@@ -55,7 +55,7 @@ export function handleVendorBillMail({
       return { status: 422, body: { error: 'Idempotency-Key was already used for another model' } };
     }
 
-    let stored = null;
+    let stored;
     try {
       stored = typeof prior.response === 'string' ? JSON.parse(prior.response) : null;
     } catch {
