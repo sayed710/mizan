@@ -214,6 +214,18 @@ function journalCardHtml(html, name) {
   return card;
 }
 
+test('general card New href and Configuration links match journal id', async () => {
+  const db = seed();
+  const general = search(db, 'account.journal').find((j) => j.type === 'general' && j.code === 'MISC');
+  const sale = search(db, 'account.journal').find((j) => j.type === 'sale' && j.code === 'INV');
+  const html = await renderDashboard(db);
+  const generalCard = journalCardHtml(html, general.name);
+  assert.match(generalCard, new RegExp(`href="#/accounting/entries/new\\?view=list&amp;rel=journal_id:${general.id}"`));
+  assert.match(generalCard, new RegExp(`href="#/accounting/journals/${general.id}">[\\s\\S]*Configuration`));
+  const saleCard = journalCardHtml(html, sale.name);
+  assert.match(saleCard, new RegExp(`href="#/accounting/journals/${sale.id}">[\\s\\S]*Configuration`));
+});
+
 test('rendered dashboard puts KPI row above journal cards and renders sale/purchase counts, amounts, links, and 13-month bars', async () => {
   let db = seed();
   const sale = search(db, 'account.journal').find((j) => j.type === 'sale' && j.code === 'INV');
