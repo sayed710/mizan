@@ -521,4 +521,28 @@ test('general card New href uses second-company journal and newDefaults infers i
   // Company 1 must be unchanged
   const c1 = read(draft.db, 'res.company', 1);
   assert.ok(c1 && c1.id === 1, 'company 1 is preserved after creating second company and draft entry');
+
+  // --- shared-journal regression: legacy journal with company_id: null ---
+  let sharedDb = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.journal': db.records['account.journal'].map((j) =>
+        j.id === c2Journal.id ? { ...j, company_id: null } : j
+      ),
+    },
+  };
+  sharedDb = setCompanies(sharedDb, { current: c2id, allowed: [1, c2id] });
+  const sharedDefaults = newDefaults(sharedDb, 'account.move', entriesLeaf, params, rel);
+  assert.notEqual(sharedDefaults.company_id, 1, 'shared journal does not force company 1');
+
+  const sharedDraft = create(sharedDb, 'account.move', {
+    move_type: sharedDefaults.move_type ?? 'entry',
+    journal_id: sharedDefaults.journal_id,
+    company_id: sharedDefaults.company_id,
+    date: '2025-06-01',
+  });
+  const sharedSaved = read(sharedDraft.db, 'account.move', sharedDraft.id);
+  assert.equal(sharedSaved.company_id, c2id, 'stored company_id is current company c2id for shared journal');
+  assert.equal(sharedSaved.journal_id, c2Journal.id, 'stored journal_id is unchanged for shared journal');
 });

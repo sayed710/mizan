@@ -12,8 +12,8 @@ export function newDefaults(db, model, leaf, params, rel) {
   if (model === 'account.move' && context.move_type === 'entry' && rel?.field === 'journal_id' && context.company_id == null) {
     const journalId = Number(context.journal_id);
     const journal = Number.isInteger(journalId) ? read(db, 'account.journal', journalId) : null;
-    if (journal && journal.type === 'general' && journal.active !== false) {
-      const journalCompanyId = Number(journal.company_id ?? 1);
+    if (journal && journal.type === 'general' && journal.active !== false && journal.company_id != null) {
+      const journalCompanyId = Number(journal.company_id);
       const allowed = db?.settings?.allowed_company_ids;
       const isAllowed = Array.isArray(allowed)
         ? allowed.map(Number).includes(journalCompanyId)
