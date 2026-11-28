@@ -506,8 +506,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
             <thead>
               <tr>
                 <th>{t('Report Lines')}</th>
-                {[...displayPeriodArray(data.headers, reversePeriods), ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header) => (
-                  <th className="num" key={header}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
+                {[...displayPeriodArray(data.headers, reversePeriods), ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
+                  <th className="num" key={index}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
                 ))}
               </tr>
             </thead>
