@@ -10,6 +10,8 @@ import { journalItems, accountId, postEntry } from './models/ledger.js';
 import { postPayment } from './models/pay.js';
 import { addDays, shiftMonth, today } from './models/common.js';
 import { journalCardListUrl } from './views/journalDashboard.js';
+import { createCompany, setCompanies } from './models/company.js';
+import { newDefaults } from './views/formDefaults.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -447,4 +449,76 @@ test('arabic translations exist for every dashboard journal empty-state string',
   } finally {
     globalThis.localStorage = prevStorage;
   }
+});
+
+test('general card New href uses second-company journal and newDefaults infers its company_id', async () => {
+  // --- build database with a second company and a dedicated general journal ---
+  let db = seed();
+
+  const c2res = createCompany(db, { name: 'PR328 Second Co', currency_id: read(db, 'res.company', 1).currency_id });
+  db = c2res.db;
+  const c2id = c2res.id;
+
+  // Always create a new general journal with a unique name so we own its id.
+  const acc = create(db, 'account.account', {
+    code: '998801', name: 'PR328 General Acct', account_type: 'expense', company_id: c2id,
+  });
+  db = acc.db;
+  const jres = create(db, 'account.journal', {
+    name: 'PR328 General Journal', code: 'P328', type: 'general', company_id: c2id,
+    default_account_id: acc.id,
+  });
+  db = jres.db;
+  const c2Journal = read(db, 'account.journal', jres.id);
+
+  db = setCompanies(db, { current: 1, allowed: [1, c2id] });
+
+  // --- render dashboard and locate the second-company general card ---
+  const html = await renderDashboard(db);
+  const card = journalCardHtml(html, c2Journal.name);
+
+  // React static markup encodes '&' as '&amp;' in href attributes.
+  // Capture the raw href, decode '&amp;' → '&', then do an exact string comparison.
+  const hrefMatch = card.match(/href="(#\/accounting\/entries\/new[^"]+)"/);
+  assert.ok(hrefMatch, 'href attribute found in card');
+  const rawHref = hrefMatch[1].replace(/&amp;/g, '&');
+
+  const expectedHref = `#/accounting/entries/new?view=list&rel=journal_id:${c2Journal.id}`;
+  assert.equal(rawHref, expectedHref, 'general card New href uses second-company journal id');
+
+  // --- parse the decoded href the same way ActionView does ---
+  const qIdx = rawHref.indexOf('?');
+  const params = new URLSearchParams(qIdx >= 0 ? rawHref.slice(qIdx + 1) : '');
+
+  const entriesLeaf = { defaults: { move_type: 'entry' } };
+
+  const relRaw = params.get('rel');
+  const { parseRel } = await import('./views/ActionView.jsx');
+  const rel = parseRel(db, 'account.move', relRaw);
+  assert.ok(rel, 'parseRel returns a rel object');
+  assert.equal(rel.field, 'journal_id', 'rel.field is journal_id');
+  assert.equal(rel.id, c2Journal.id, 'rel.id matches second-company journal id');
+
+  // --- call newDefaults: the PR 328 path sets company_id from the journal's company ---
+  const defaults = newDefaults(db, 'account.move', entriesLeaf, params, rel);
+
+  assert.equal(typeof defaults.journal_id, 'number', 'journal_id is numeric');
+  assert.equal(defaults.journal_id, c2Journal.id, 'journal_id defaults to second-company journal');
+  assert.equal(typeof defaults.company_id, 'number', 'company_id is numeric');
+  assert.equal(defaults.company_id, c2id, 'company_id inferred from second-company journal');
+
+  // --- create a draft entry and verify persistence ---
+  const draft = create(db, 'account.move', {
+    move_type: defaults.move_type ?? 'entry',
+    journal_id: defaults.journal_id,
+    company_id: defaults.company_id,
+    date: '2025-06-01',
+  });
+  const saved = read(draft.db, 'account.move', draft.id);
+  assert.equal(saved.journal_id, c2Journal.id, 'persisted journal_id matches second-company journal');
+  assert.equal(saved.company_id, c2id, 'persisted company_id matches second company');
+
+  // Company 1 must be unchanged
+  const c1 = read(draft.db, 'res.company', 1);
+  assert.ok(c1 && c1.id === 1, 'company 1 is preserved after creating second company and draft entry');
 });
