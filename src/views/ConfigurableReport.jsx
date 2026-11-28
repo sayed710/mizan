@@ -319,6 +319,25 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
         ? scopedCompanyIds.map((cId) => documentCompany(companyDb, { company_id: cId }) || companies.find((c) => c.id === cId)).filter(Boolean)
         : (printCompany ? [printCompany] : []))
     : null;
+  const periodComparisonControls = (
+    <>
+      {hasDateComparison && comparison === 'previous' && (
+        <label className="inline-select">
+          {t('Periods')}
+          <input aria-label={t('Periods')} type="number" min={1} max={MAX_PREVIOUS_PERIODS} step={1} value={previousPeriods} onChange={(e) => setPreviousPeriods(e.target.value)} style={{ width: '4.5rem' }} />
+        </label>
+      )}
+      {hasDateComparison && (
+        <label className="inline-select">
+          {t('Period order')}
+          <select aria-label={t('Period order')} value={periodOrder} onChange={(e) => setPeriodOrder(e.target.value)}>
+            <option value="desc">{t('Descending')}</option>
+            <option value="asc">{t('Ascending')}</option>
+          </select>
+        </label>
+      )}
+    </>
+  );
   const controls = (
     <>
       <div className="control-panel">
@@ -384,21 +403,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
-            {hasDateComparison && comparison === 'previous' && (
-              <label className="inline-select">
-                {t('Periods')}
-                <input aria-label={t('Periods')} type="number" min={1} max={MAX_PREVIOUS_PERIODS} step={1} value={previousPeriods} onChange={(e) => setPreviousPeriods(e.target.value)} style={{ width: '4.5rem' }} />
-              </label>
-            )}
-            {hasDateComparison && (
-              <label className="inline-select">
-                {t('Period order')}
-                <select aria-label={t('Period order')} value={periodOrder} onChange={(e) => setPeriodOrder(e.target.value)}>
-                  <option value="desc">{t('Descending')}</option>
-                  <option value="asc">{t('Ascending')}</option>
-                </select>
-              </label>
-            )}
+            {periodComparisonControls}
             {comparable && (groups.length > 0 || hasGroupSelection) && (
               <label className="inline-select">
                 {t('Horizontal Group')}
@@ -434,21 +439,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
-            {hasDateComparison && comparison === 'previous' && (
-              <label className="inline-select">
-                {t('Periods')}
-                <input aria-label={t('Periods')} type="number" min={1} max={MAX_PREVIOUS_PERIODS} step={1} value={previousPeriods} onChange={(e) => setPreviousPeriods(e.target.value)} style={{ width: '4.5rem' }} />
-              </label>
-            )}
-            {hasDateComparison && (
-              <label className="inline-select">
-                {t('Period order')}
-                <select aria-label={t('Period order')} value={periodOrder} onChange={(e) => setPeriodOrder(e.target.value)}>
-                  <option value="desc">{t('Descending')}</option>
-                  <option value="asc">{t('Ascending')}</option>
-                </select>
-              </label>
-            )}
+            {periodComparisonControls}
             {analyticAccounts.length > 0 && (
               <label className="inline-select">
                 {t('Analytic Accounts')}
