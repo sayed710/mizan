@@ -3922,6 +3922,7 @@ const ar = {
   'Digitized Sequence': 'تسلسل الرقمنة',
   'The bill was posted automatically': 'تم ترحيل الفاتورة تلقائيًا',
   'Digitization provenance cannot be changed': 'لا يمكن تغيير مصدر الرقمنة',
+  'Source document cannot be changed after creation': 'لا يمكن تغيير المستند المصدر بعد الإنشاء',
   'Digitization sequence must be unique per vendor and company': 'يجب أن يكون تسلسل الرقمنة فريدًا لكل مورد وشركة',
   'Posting Order': 'ترتيب الترحيل',
   'Draft move cannot have a posting order': 'لا يمكن أن يكون للقيد المسودة ترتيب ترحيل',

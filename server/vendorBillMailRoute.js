@@ -1,5 +1,6 @@
 // @ts-check
 
+import { read } from '../src/orm.js';
 import { applyDiff, diffDb } from '../src/sync.js';
 import {
   findAuthorizedPurchaseJournal,
@@ -8,19 +9,15 @@ import {
 
 const IDEMPOTENCY_MODEL = 'vendor-bill-mail';
 const GENERIC_ERROR = 'Vendor bill mail could not be processed.';
+const RESTORED = 'The data was restored while this was running; nothing was saved, reload and try again';
 
 function allMovesExist(db, draftIds, companyId, journalId) {
   if (!Array.isArray(draftIds) || draftIds.length === 0) return false;
-  const moves = Array.isArray(db?.records?.['account.move']) ? db.records['account.move'] : [];
-  const byId = new Map();
-  for (const m of moves) {
-    if (m && Number.isSafeInteger(m.id)) byId.set(m.id, m);
-  }
   return draftIds.every((id) => {
     if (!Number.isSafeInteger(id)) return false;
-    const move = byId.get(id);
+    const move = read(db, 'account.move', id);
     return (
-      move &&
+      Boolean(move) &&
       move.move_type === 'in_invoice' &&
       move.company_id === companyId &&
       move.journal_id === journalId
@@ -81,13 +78,14 @@ export function handleVendorBillMail({
   }
 
   let prepared;
+  let appliedDb;
   try {
     prepared = prepareVendorBillMail(db, normalized, { companies });
+    appliedDb = applyDiff(db, diffDb(db, prepared.db), writeOpts);
   } catch {
     return { status: 422, body: { error: GENERIC_ERROR } };
   }
 
-  const appliedDb = applyDiff(db, diffDb(db, prepared.db), writeOpts);
   const responseBody = { draftIds: prepared.draftIds };
   const idempotencyRecord = {
     key: idempotencyKey,
@@ -102,7 +100,14 @@ export function handleVendorBillMail({
     }),
   };
 
-  commit(appliedDb, () => idempotencyRecord, epoch);
+  try {
+    commit(appliedDb, () => idempotencyRecord, epoch);
+  } catch (err) {
+    if (err instanceof Error && err.message === RESTORED) {
+      return { status: 409, body: { error: RESTORED } };
+    }
+    throw err;
+  }
 
   return { status: 201, body: responseBody };
 }

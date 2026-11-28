@@ -718,6 +718,16 @@ const digitizedPostingChanged = (before, after) => {
   const projection = (line) => Object.fromEntries(['product_id', 'name', 'qty', 'price_unit', 'discount', 'tax'].map((key) => [key, line[key] ?? null]));
   return JSON.stringify((before.invoice_line_ids ?? []).map(projection)) !== JSON.stringify((after.invoice_line_ids ?? []).map(projection));
 };
+const sameSourceDocument = (a, b) => {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (typeof a !== 'object' || typeof b !== 'object') return a === b;
+  return (a.name ?? null) === (b.name ?? null)
+    && (a.type ?? null) === (b.type ?? null)
+    && (a.size ?? null) === (b.size ?? null)
+    && (a.data ?? null) === (b.data ?? null)
+    && (a.blob ?? null) === (b.blob ?? null);
+};
 export const nextPostingOrder = (db) => 1 + (db.records['account.move'] ?? []).reduce((max, m) => {
   const o = Number(m.posting_order);
   return Number.isFinite(o) && o > max ? o : max;
@@ -4189,6 +4199,9 @@ export const accountingModels = {
         } else if (nextVals.sepa_pain_version === undefined) {
           nextVals.sepa_pain_version = null;
         }
+        if (nextVals.type !== 'purchase' && nextVals.vendor_bill_email_alias === undefined && before?.vendor_bill_email_alias) {
+          nextVals.vendor_bill_email_alias = null;
+        }
       }
       return { db, vals: nextVals };
     },
@@ -4214,6 +4227,7 @@ export const accountingModels = {
           ...(isLiquidityJournal(r) && !r.company_id ? { company_id: db ? currentCompany(db) : 1 } : {}),
           ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : {}),
           ...(r.type === 'bank' && !r.sepa_pain_version ? { sepa_pain_version: DEFAULT_SEPA_PAIN_VERSION } : r.type !== 'bank' && r.sepa_pain_version ? { sepa_pain_version: null } : {}),
+          ...(r.type !== 'purchase' && r.vendor_bill_email_alias ? { vendor_bill_email_alias: null } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_type ? { invoice_reference_type: 'invoice' } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_model ? { invoice_reference_model: 'odoo' } : {}),
           payment_sequence: isLiquidityJournal(r),
@@ -4375,6 +4389,7 @@ export const accountingModels = {
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.digitized_document && !after.digitized_document) return 'Digitization provenance cannot be changed';
       if (before?.digitized_document && before.digitized_vendor_id && after.digitized_vendor_id !== before.digitized_vendor_id) return 'Digitization provenance cannot be changed';
+      if (before && !sameSourceDocument(before.vendor_bill_source_file, after.vendor_bill_source_file)) return 'Source document cannot be changed after creation';
       if (['in_invoice', 'in_refund'].includes(after.move_type)) {
         const previous = before?.invoice_line_ids ?? [];
         for (const [index, line] of (after.invoice_line_ids ?? []).entries()) {

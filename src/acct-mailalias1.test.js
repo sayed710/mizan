@@ -5,6 +5,7 @@ import { prepareVendorBillMail } from './models/vendorBillMail.js';
 import { seed } from './seed.js';
 import { search, write, read } from './orm.js';
 import { diffDb, applyDiff } from './sync.js';
+import { accountingModels } from './models/accounting.js';
 
 function makeFixtureDb() {
   const baseDb = seed();
@@ -174,4 +175,70 @@ test('prepareVendorBillMail rejects inaccessible company, missing alias, unsuppo
       /Vendor bill mail could not be processed\./,
     );
   }
+});
+
+test('account.move source document is immutable on update while regular edits preserve it', () => {
+  const { db, companyId } = makeFixtureDb();
+  const files = makeFiles();
+  const { db: nextDb, draftIds } = prepareVendorBillMail(
+    db,
+    { alias: 'bills@company2.example', sender: 'v@s.example', files: [files[0]] },
+    { companies: new Set([companyId]) },
+  );
+  const billId = draftIds[0];
+
+  const edited = write(nextDb, 'account.move', billId, { ref: 'BILL-001' });
+  assert.deepEqual(read(edited, 'account.move', billId).vendor_bill_source_file, files[0]);
+
+  assert.throws(
+    () => write(edited, 'account.move', billId, { vendor_bill_source_file: files[1] }),
+    /Source document cannot be changed after creation/,
+  );
+  assert.throws(
+    () => write(edited, 'account.move', billId, { vendor_bill_source_file: null }),
+    /Source document cannot be changed after creation/,
+  );
+
+  const plainMove = search(db, 'account.move').find((m) => !m.vendor_bill_source_file);
+  assert.ok(plainMove, 'expected seeded move without source document');
+  assert.throws(
+    () => write(db, 'account.move', plainMove.id, { vendor_bill_source_file: files[0] }),
+    /Source document cannot be changed after creation/,
+  );
+
+  const blobSource = { name: 'inv.pdf', type: 'application/pdf', size: 123, blob: 'sha256-aaa' };
+  const blobDb = {
+    ...nextDb,
+    records: {
+      ...nextDb.records,
+      'account.move': nextDb.records['account.move'].map((m) =>
+        m.id === billId ? { ...m, vendor_bill_source_file: blobSource } : m,
+      ),
+    },
+  };
+  const blobEdited = write(blobDb, 'account.move', billId, { ref: 'BILL-002' });
+  assert.deepEqual(read(blobEdited, 'account.move', billId).vendor_bill_source_file, blobSource);
+
+  assert.throws(
+    () => write(blobEdited, 'account.move', billId, {
+      vendor_bill_source_file: { name: 'inv.pdf', type: 'application/pdf', size: 123, blob: 'sha256-bbb' },
+    }),
+    /Source document cannot be changed after creation/,
+  );
+});
+
+test('account.journal type change from purchase clears carried-over alias unless explicitly supplied', () => {
+  const { db, journalId } = makeFixtureDb();
+  const journal = read(db, 'account.journal', journalId);
+
+  const onchangeRes = accountingModels['account.journal'].onchange({ ...journal, type: 'sale' }, 'type', db);
+  assert.equal(onchangeRes.vendor_bill_email_alias, null);
+
+  const updated = write(db, 'account.journal', journalId, { type: 'sale' });
+  assert.equal(read(updated, 'account.journal', journalId).vendor_bill_email_alias, null);
+
+  assert.throws(
+    () => write(db, 'account.journal', journalId, { type: 'sale', vendor_bill_email_alias: 'explicit@company2.example' }),
+    /Vendor bill email alias is only valid for purchase journals/,
+  );
 });
