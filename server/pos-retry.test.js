@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../src/seed.js';
-import { read, write } from '../src/orm.js';
+import { create, read, search, write } from '../src/orm.js';
 import { startSession } from '../src/models/pos.js';
 import { runPosting } from './posting.js';
 import { applyDiff, diffDb } from '../src/sync.js';
@@ -18,4 +18,45 @@ test('a POS payment retry returns its original booking and server total after ca
   assert.equal(first.body.total, read(stored, 'pos.order', first.body.id).amount_total);
   assert.equal(retry.body.total, first.body.total);
   assert.throws(() => runPosting(changed, null, '/api/pos/pay', { ...body, method: 'card' }), /already used|different payment/);
+});
+
+test('POS preset fiscal position maps product tax group and receipt_lines label on /api/pos/pay and retry', () => {
+  let db = seed();
+  const srcGroup = create(db, 'account.tax.group', { name: 'Source Group', pos_receipt_label: 'SRC-TAX' });
+  const dstGroup = create(srcGroup.db, 'account.tax.group', { name: 'Dest Group', pos_receipt_label: 'DST-TAX' });
+  const fp = create(dstGroup.db, 'account.fiscal.position', { name: 'POS Preset FP' });
+  const srcTax = create(fp.db, 'account.tax', { name: 'Source Tax 15%', amount: 15, tax_group_id: srcGroup.id });
+  const dstTax = create(srcTax.db, 'account.tax', {
+    name: 'Dest Tax 10%',
+    amount: 10,
+    tax_group_id: dstGroup.id,
+    fiscal_position_ids: [fp.id],
+    original_tax_ids: [srcTax.id],
+  });
+  const prodDb = write(dstTax.db, 'product', 1, { list_price: 100, taxes_id: [srcTax.id] });
+  const preset = create(prodDb, 'pos.preset', { name: 'Takeaway FP', fiscal_position_id: fp.id });
+  const cfg = search(preset.db, 'pos.config')[0];
+  db = write(preset.db, 'pos.config', cfg.id, {
+    available_preset_ids: [preset.id],
+    default_preset_id: preset.id,
+  });
+  db = startSession(db, 0, cfg.id).db;
+
+  const body = { request_key: 'pos-fp-label-1', method: 'cash', lines: [{ product_id: 1, qty: 1 }] };
+  const first = runPosting(db, null, '/api/pos/pay', body);
+  const order = read(first.db, 'pos.order', first.body.id);
+  const orderLines = order.lines;
+
+  assert.equal(orderLines.length, 1);
+  assert.equal(orderLines[0].tax_group_id, dstGroup.id);
+  assert.equal(first.body.total, order.amount_total);
+  assert.equal(first.body.receipt_lines.length, 1);
+  assert.equal(first.body.receipt_lines[0].tax_receipt_label, 'DST-TAX');
+  assert.ok(!first.body.receipt_lines.some((l) => l.tax_receipt_label?.includes('SRC-TAX')));
+
+  const retry = runPosting(first.db, null, '/api/pos/pay', body);
+  assert.equal(retry.body.id, first.body.id);
+  assert.equal(retry.body.total, first.body.total);
+  assert.deepEqual(retry.body.receipt_lines, first.body.receipt_lines);
+  assert.equal(search(retry.db, 'pos.order').length, search(first.db, 'pos.order').length);
 });

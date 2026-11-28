@@ -5,7 +5,7 @@ import { deliver, isPeriodicValuation, moveValued, reverseReceipt } from './valu
 import { posCashRounding, roundingAccount } from './configured-account.js';
 import { stockAccount } from './stock-accounts.js';
 import { assertCompanyAccount, invoiceLineAccount, invoiceLines, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal } from './ledger.js';
-import { computeLineTaxes, fiscalPositionFor, productTax, taxLabel, taxRepartitionLines } from './taxes.js';
+import { computeLineTaxes, fiscalPositionFor, productTax, resolveLineTaxes, taxLabel, taxRepartitionLines } from './taxes.js';
 import { convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { cashRound, companyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { priceFor } from './pricelist.js';
@@ -900,6 +900,30 @@ export function closeSession(db, session, countedCash) {
     lines: difference > 0 ? [{ account: cashJournal.default_account_id, debit: difference }, { account: differenceAccount.id, credit: difference }] : [{ account: differenceAccount.id, debit: -difference }, { account: cashJournal.default_account_id, credit: -difference }],
   }).db : db;
   return write(booked, 'pos.session', session.id, { state: 'closed', stop_at: today(), total_cash: cash, total_card: card, cash_expected: expected, cash_end: counted, cash_difference: difference });
+}
+
+/** Presentation-safe receipt line data derived from stored mapped order lines and tax group receipt labels. */
+export function posReceiptLines(db, orderOrLines) {
+  const lines = Array.isArray(orderOrLines) ? orderOrLines : (orderOrLines?.lines ?? []);
+  return lines.map((line) => {
+    const product_name = line?.product_name ?? (line?.product_id != null ? read(db, 'product', line.product_id)?.name : null) ?? '';
+    const qty = Number(line?.qty ?? 0);
+    const seen = new Set();
+    const labels = [];
+    for (const tax of resolveLineTaxes(line)) {
+      if (tax?.tax_group_id == null) continue;
+      const group = read(db, 'account.tax.group', tax.tax_group_id);
+      const label = typeof group?.pos_receipt_label === 'string' ? group.pos_receipt_label.trim() : '';
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      labels.push(label);
+    }
+    return {
+      product_name,
+      qty,
+      ...(labels.length ? { tax_receipt_label: labels.join(' ') } : {}),
+    };
+  });
 }
 
 export const posModels = {
