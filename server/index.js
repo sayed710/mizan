@@ -28,6 +28,8 @@ import { createVisitTracker, visitKey, publicAnswer, publicAsk, publicBlogPost, 
 import { smtpConfig } from './smtp.js';
 import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
+import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
+import { handleVendorBillMail } from './vendorBillMailRoute.js';
 import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement } from './mail.js';
 import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailtrack.js';
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
@@ -774,6 +776,52 @@ async function api(req, res, path) {
     if (tooMany(`key:${ip}`)) return send(res, 429, { error: 'Too many attempts, try again later' });
     const keyUser = apiKeyUser(req);
     if (!keyUser) { recordFailure(`key:${ip}`); return send(res, 401, { error: 'Invalid or missing API key' }); }
+    if (path === '/api/v1/vendor-bill-mail') {
+      if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      const preAllowed = allowedFor(keyUser);
+      if (readOnlyFor(keyUser)?.has('account.move') || (preAllowed && !preAllowed.has('account.move'))) return send(res, 403, { error: 'Forbidden' });
+      const idemKey = String(req.headers['idempotency-key'] ?? '');
+      if (!idemKey.trim()) return send(res, 400, { error: 'Idempotency-Key is required' });
+      if (idemKey.length > IDEMPOTENCY_KEY_MAX) return send(res, 400, { error: 'Idempotency-Key is too long' });
+      const observedEpoch = epoch;
+      const body = await readJson(req);
+      if (epoch !== observedEpoch) return send(res, 409, { error: RESTORED });
+      const freshUser = apiKeyUser(req);
+      if (!freshUser || freshUser.id !== keyUser.id) return send(res, 401, { error: 'Invalid or missing API key' });
+      const freshAllowed = allowedFor(freshUser);
+      if (readOnlyFor(freshUser)?.has('account.move') || (freshAllowed && !freshAllowed.has('account.move'))) return send(res, 403, { error: 'Forbidden' });
+      const out = handleVendorBillMail({
+        db,
+        normalized: normalizeVendorBillMailInput(body),
+        idempotencyKey: idemKey,
+        writeOpts: writeOptions(freshUser, freshAllowed),
+        companies: companiesFor(freshUser),
+        epoch: observedEpoch,
+        lookupIdempotency: (key) => {
+          writeSql('DELETE FROM idempotency WHERE created < ?', Date.now() - IDEMPOTENCY_TTL_MS);
+          return sql.prepare('SELECT model, record_id, response FROM idempotency WHERE user_id = ? AND key = ?').get(freshUser.id, key);
+        },
+        commit: (next, getReceipt, commitEpoch) => {
+          sameEpoch(commitEpoch);
+          commitDb(next, {
+            actor: `api:${freshUser.login}`,
+            alongside: () => {
+              const receipt = getReceipt();
+              writeSql(
+                'INSERT INTO idempotency (user_id, key, model, record_id, created, response) VALUES (?, ?, ?, ?, ?, ?)',
+                freshUser.id,
+                receipt.key,
+                receipt.model,
+                receipt.recordId,
+                Date.now(),
+                receipt.response,
+              );
+            },
+          });
+        },
+      });
+      return send(res, out.status, out.body);
+    }
     const body = ['POST', 'PATCH'].includes(req.method) ? await readJson(req) : null;
     // A retried create with the same Idempotency-Key returns the record made the first time.
     const idemKey = req.method === 'POST' ? String(req.headers['idempotency-key'] ?? '') : '';
