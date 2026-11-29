@@ -1,5 +1,5 @@
 // Stock valuation and physical inventory over warehouse-wide product quantities.
-import { create, getActiveCompany, postNote, read, search, setActiveCompany, write } from '../orm.js';
+import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
 import { postEntry } from './ledger.js';
 import { configuredAccount } from './configured-account.js';
@@ -547,7 +547,7 @@ export const valuationModels = {
     label: 'Stock Valuation',
     fields: {
       product_id: { ...relation('product', 'Product'), required: true },
-      product_categ_id: { ...relation('product.category', 'Product Category'), readonly: true, compute: (layer, db) => read(db, 'product', layer.product_id)?.categ_id ?? null },
+      product_categ_id: { ...relation('product.category', 'Product Category'), readonly: true, compute: (layer, db) => readStoredField(db, 'product', layer.product_id, 'categ_id') ?? null },
       date: { type: 'date', label: 'Date' }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
       remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
