@@ -3410,7 +3410,7 @@ const ar = {
   'Default Accounts': 'الحسابات الافتراضية',
   'Default income account for realized foreign-currency exchange gains.': 'حساب الإيراد الافتراضي لأرباح صرف العملات الأجنبية المحققة.',
   'Default expense account for realized foreign-currency exchange losses.': 'حساب المصروف الافتراضي لخسائر صرف العملات الأجنبية المحققة.',
-  'Transactions on bank statements are posted here until matched to the correct account.': 'تُرحَّل معاملات كشوف الحساب البنكية هنا حتى تُطابَق مع الحساب الصحيح.',
+  'Default suspense account for journals without their own. Set a suspense account on a journal to override it.': 'الحساب المعلق الافتراضي للدفاتر التي ليس لها حساب معلق خاص بها. عيّن حساباً معلقاً في دفتر اليومية لتجاوز الإعداد الافتراضي.',
   'Reconcilable current-asset account used as the transit counterpart for internal bank transfers.': 'حساب أصول متداولة قابل للتسوية يُستخدم حساباً مقابلاً عبورياً للتحويلات البنكية الداخلية.',
   'Account for discounts received on vendor bills.': 'حساب الخصومات المستلمة على فواتير الموردين.',
   'Account for discounts granted on customer invoices.': 'حساب الخصومات الممنوحة على فواتير العملاء.',
