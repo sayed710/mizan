@@ -5,6 +5,7 @@ import { seed } from './seed.js';
 import { create, read, write } from './orm.js';
 import { models } from './models/index.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
+import { importCsvRows } from './csv.js';
 
 function createCompany(db, vals) {
   const res = create(db, 'res.company', vals);
@@ -84,6 +85,8 @@ test('older client sending only country resolves country_id and rejects invalid 
   const updatedHistoric = read(dbHistoric, 'account.tax.unit', unitId);
   assert.equal(updatedHistoric.country_id, null);
   assert.equal(updatedHistoric.country, 'Atlantis');
+  assert.equal(updatedHistoric.legacy_country, 'Atlantis');
+  assert.equal(models['account.tax.unit'].fields.legacy_country.hideWhen(updatedHistoric), false);
 
   assert.throws(
     () => write(dbHistoric, 'account.tax.unit', unitId, { country_id: 999999 }),
@@ -107,6 +110,7 @@ test('older client sending only country resolves country_id and rejects invalid 
   });
   const updatedUae = read(dbUae, 'account.tax.unit', unitId);
   assert.equal(updatedUae.country_id, ae.id);
+  assert.equal(models['account.tax.unit'].fields.legacy_country.hideWhen(updatedUae), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -232,4 +236,35 @@ test('migrate called twice on the same pre-migration db produces equal results',
     'repeated migrate calls must produce identical unit records',
   );
   assert.equal(first.schema_version, second.schema_version);
+});
+
+test('importCsvRows creates tax unit rows with resolved country_id from country name', () => {
+  const { db, eg, c1, c2 } = setupDb();
+  const defaults = { main_company_id: c1.id, company_ids: [c1.id, c2.id] };
+
+  const result = importCsvRows(db, 'account.tax.unit', defaults, [
+    ['Name', 'Country'],
+    ['Imported Country', eg.name],
+  ]);
+
+  assert.ok(!result.errors || result.errors.length === 0, 'expected no import errors');
+
+  const rows = result.db.records['account.tax.unit'] ?? [];
+  const imported = rows.find((r) => r.name === 'Imported Country');
+  assert.ok(imported, 'imported row must exist');
+  assert.equal(imported.country_id, eg.id, 'country_id must match Egypt numeric id');
+  assert.equal(imported.country, eg.name, 'readable country must match Egypt name');
+
+  const result2 = importCsvRows(db, 'account.tax.unit', defaults, [
+    ['Name', 'country_id'],
+    ['Imported ID', String(eg.id)],
+  ]);
+
+  assert.ok(!result2.errors || result2.errors.length === 0, 'expected no import errors for country_id column');
+
+  const rows2 = result2.db.records['account.tax.unit'] ?? [];
+  const imported2 = rows2.find((r) => r.name === 'Imported ID');
+  assert.ok(imported2, 'imported row with country_id column must exist');
+  assert.equal(imported2.country_id, eg.id, 'country_id must match Egypt numeric id when imported by id');
+  assert.equal(imported2.country, eg.name, 'readable country must match Egypt name when imported by id');
 });
