@@ -14,6 +14,7 @@ import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accountin
 import { applyDiff, diffDb } from './sync.js';
 import { t } from './i18n.js';
 import { find, setupDom } from './test-support/dom.js';
+import { upsertCurrencyRate } from './models/currency.js';
 
 // -------------------------------------------------------------------------
 // Helper: create a simple posted invoice
@@ -1114,13 +1115,14 @@ test('Finding 12: linesByStatement groups lines without quadratic scans', () => 
 
 test('Finding 13: Closing foreign-currency cash statement books difference properly', () => {
   let db = seed();
-  // Ensure EUR currency exists
+  // Ensure EUR currency exists and has a rate on the statement date (2026-09-28)
   let eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
   if (!eur) {
     const res = create(db, 'res.currency', { name: 'EUR', symbol: '€', rounding: 0.01 });
     db = res.db;
     eur = read(db, 'res.currency', res.id);
   }
+  db = upsertCurrencyRate(db, eur.id, { date: '2026-09-28', rate: 0.92 });
 
   const baseCash = search(db, 'account.journal').find((j) => j.type === 'cash');
   const profitAccount = search(db, 'account.account').find((a) => a.code === '450000');
