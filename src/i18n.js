@@ -2924,6 +2924,8 @@ const ar = {
   'The balance due term must be the last one': 'يجب أن يكون شرط الرصيد المتبقي هو الأخير',
   'Payment terms must allocate 100% of the total': 'يجب أن توزع شروط الدفع 100% من الإجمالي',
   // Tax Groups & Rounding Methods (Odoo 20 parity)
+  'Total Rounding': 'تقريب الإجمالي',
+  'Enable rounding methods for invoice totals.': 'تمكين طرق التقريب لإجماليات الفواتير.',
   'The country for which this tax group is applicable.': 'البلد الذي تنطبق عليه مجموعة الضرائب هذه.',
   'Preceding Subtotal': 'المجموع الفرعي السابق',
   "If set, this value will be used on documents as the label of a subtotal excluding this tax group before displaying it. If not set, the tax group will be displayed after the 'Untaxed amount' subtotal.": 'عند التعيين، ستُستخدم هذه القيمة في المستندات كتسمية لمجموع فرعي يستبعد هذه المجموعة الضريبية قبل عرضها. وإذا لم تُعيَّن، فستُعرض المجموعة الضريبية بعد المجموع الفرعي «المبلغ غير الخاضع للضريبة».',

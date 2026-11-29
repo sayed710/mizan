@@ -83,9 +83,26 @@ async function mountMoveForm({ leaf, id, initialDb = seed() }) {
   };
 }
 
-test('customer invoice form matches Odoo 20 main sheet, tabs, and Other Info groups', async () => {
+test('customer invoice form hides Cash Rounding in Other Info when Total Rounding is disabled', async () => {
   const leaf = leafFor('Customers', 'invoices');
   const ctx = await mountMoveForm({ leaf, id: 'new' });
+  try {
+    const otherInfoTab = find(ctx.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab' && n.textContent.trim() === 'Other Info');
+    await ctx.React.act(async () => props(otherInfoTab).onClick());
+    const otherPanel = find(ctx.host, (n) => props(n)?.role === 'tabpanel');
+    const otherGroups = allFind(otherPanel, (n) => hasClass(n, 'group'));
+    const accountingGroupLabels = fieldLabelsOf(otherGroups[1]);
+    assert.ok(!accountingGroupLabels.includes('Cash Rounding'));
+  } finally {
+    await ctx.done();
+  }
+});
+
+test('customer invoice form matches Odoo 20 main sheet, tabs, and Other Info groups', async () => {
+  const leaf = leafFor('Customers', 'invoices');
+  const initialDb = seed();
+  initialDb.settings = { ...initialDb.settings, invoice_cash_rounding_enabled: true };
+  const ctx = await mountMoveForm({ leaf, id: 'new', initialDb });
   try {
     const groups = allFind(ctx.host, (n) => n.tagName === 'DIV' && hasClass(n, 'group'));
     assert.equal(groups.length, 2, 'main sheet has left and right groups');

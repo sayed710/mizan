@@ -7,6 +7,7 @@ import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency 
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
+import { invoiceCashRoundingEnabled } from '../models/configured-account.js';
 
 const isDb = (x) => x && typeof x === 'object' && x.records && typeof x.records === 'object' && x.seq && Array.isArray(x.messages);
 
@@ -516,6 +517,11 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
             <option value="">{t('None')}</option>
             {(db.records['account.incoterm'] ?? []).filter((item) => item.active !== false || item.id === company?.incoterm_id).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
+        </SettingRow>
+        <SettingRow id="invoice_cash_rounding_enabled" label="Total Rounding" description="Enable rounding methods for invoice totals.">
+          <input id="invoice_cash_rounding_enabled" type="checkbox" checked={invoiceCashRoundingEnabled(db)} disabled={readOnly}
+            onChange={(e) => commit(updateSettings(getDb(), { invoice_cash_rounding_enabled: e.target.checked }))} />
+          {invoiceCashRoundingEnabled(db) && (appOpen(db, getUser(), 'accounting') ? <a href="#/accounting/cash-roundings">{t('Rounding Methods')}</a> : <span>{t('Rounding Methods')}</span>)}
         </SettingRow>
           {hasField('account_check_printing_layout') && (
             <SettingRow id="account_check_printing_layout" label="Check Layout" description="Select the layout used when printing checks.">

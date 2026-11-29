@@ -6,7 +6,7 @@ import { distributionError } from './analytic_distribution.js';
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 
-export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD' } });
+export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD', invoice_cash_rounding_enabled: false } });
 
 export const nextId = (db, model) => (db.seq[model] ?? 0) + 1;
 
