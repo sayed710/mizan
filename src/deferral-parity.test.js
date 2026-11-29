@@ -203,7 +203,7 @@ test('migration 51 splits legacy shared deferred settings per kind and backfills
   };
 
   const upgraded = migrate(oldDb);
-  assert.equal(upgraded.schema_version, 84);
+  assert.equal(upgraded.schema_version, 85);
 
   const c1 = read(upgraded, 'res.company', 1);
   assert.equal(c1.generate_deferred_revenue_entries_method, 'manual');

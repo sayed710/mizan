@@ -363,7 +363,7 @@ test('migration 46 backfills analytic plan sequences and Arabic labels resolve c
     },
   };
   const migrated = migrate(legacy);
-  assert.equal(migrated.schema_version, 84);
+  assert.equal(migrated.schema_version, 85);
   assert.equal(migrated.records['account.analytic.plan'][0].sequence, 10);
   assert.equal(migrated.records['account.analytic.plan'][0].default_applicability, 'optional');
   assert.equal(migrated.records['account.analytic.plan'][1].sequence, 20);

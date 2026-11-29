@@ -165,7 +165,7 @@ test('migration 64 seeds electronic and SEPA methods on databases already at ver
     seq: { 'account.payment.method': 3 },
   };
   const upgraded = migrate(v63Db);
-  assert.equal(upgraded.schema_version, 84);
+  assert.equal(upgraded.schema_version, 85);
   const methods = search(upgraded, 'account.payment.method');
   assert.equal(methods.length, 5);
   assert.ok(methods.some((m) => m.code === 'electronic' && m.payment_type === 'inbound'));

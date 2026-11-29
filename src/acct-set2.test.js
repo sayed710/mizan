@@ -375,7 +375,7 @@ test('migration 64: sets use_partner_credit_limit and account_use_credit_limit w
     },
   };
   const migratedEmpty = migrate(legacyWithoutLimits);
-  assert.equal(migratedEmpty.schema_version, 84);
+  assert.equal(migratedEmpty.schema_version, 85);
   assert.equal(read(migratedEmpty, 'res.company', 1).account_use_credit_limit, undefined);
   assert.equal(read(migratedEmpty, 'res.partner', 11).use_partner_credit_limit, undefined);
 });
