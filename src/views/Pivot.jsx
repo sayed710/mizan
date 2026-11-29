@@ -17,7 +17,7 @@ function FieldSelect({ model, label, value, onChange, allowNone }) {
   );
 }
 
-export function Pivot({ db, model, records, groupBy, onDrill }) {
+export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
   const def = models[model].pivot ?? {};
   const [rowField, setRow] = useState(groupBy[0] ?? def.row ?? models[model].groupBys?.[0]);
   const [colField, setCol] = useState(groupBy[1] ?? def.col ?? null);
@@ -55,8 +55,8 @@ export function Pivot({ db, model, records, groupBy, onDrill }) {
     <div className="pivot-view">
       <div className="view-toolbar">
         <MeasureSelect model={model} value={measure} onChange={setMeasure} />
-        <FieldSelect model={model} label="Rows" value={rowField} onChange={setRow} />
-        <FieldSelect model={model} label="Columns" value={colField} onChange={setCol} allowNone />
+        <FieldSelect model={model} label="Rows" value={rowField} onChange={(v) => { setRow(v); onAxisChange?.(); }} />
+        <FieldSelect model={model} label="Columns" value={colField} onChange={(v) => { setCol(v); onAxisChange?.(); }} allowNone />
         <span className="spacer" />
         <button type="button" className="btn sm" onClick={exportCsv}>⬇ {t('Export')}</button>
       </div>

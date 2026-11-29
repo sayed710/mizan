@@ -78,8 +78,8 @@ export function ActionView({ leaf, base, params }) {
   const companyScope = db.settings?.allowed_company_ids?.join(',') ?? db.settings?.current_company_id ?? 1;
 
   // Pivot drill-down: only for account.invoice.report
-  const [drillIds, setDrillIds] = useState(null); // null = closed; Set of report row IDs
-  const [drillSelected, setDrillSelected] = useState(() => new Set());
+  const [drillState, setDrillState] = useState(null); // null = closed; { ids: Set, db }
+  const drillIds = drillState && drillState.db === db ? drillState.ids : null;
   const [drillOffset, setDrillOffset] = useState(0);
 
   // Back to the first page whenever the search, grouping or view changes.
@@ -91,7 +91,7 @@ export function ActionView({ leaf, base, params }) {
   // Clear main selection and error only when company scope changes.
   useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
   // Reset drill panel on company scope or search/view changes.
-  useEffect(() => { setDrillIds(null); setDrillSelected(new Set()); }, [companyScope, pageKey]);
+  useEffect(() => { setDrillState(null); }, [companyScope, pageKey]);
 
   const relQ = search.rel ? `&rel=${search.rel.field}:${search.rel.ids ? search.rel.ids.join(',') : search.rel.id}` : '';
   const needsArchived = Boolean(leaf.includeArchived ?? def.includeArchived)
@@ -109,8 +109,7 @@ export function ActionView({ leaf, base, params }) {
   const goToDrill = (to) => setDrillOffset(to);
   const handleDrill = model === 'account.invoice.report'
     ? (recs) => {
-        setDrillIds(new Set(recs.map((r) => r.id)));
-        setDrillSelected(new Set());
+        setDrillState({ ids: new Set(recs.map((r) => r.id)), db });
         setDrillOffset(0);
       }
     : undefined;
@@ -354,7 +353,7 @@ export function ActionView({ leaf, base, params }) {
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}
       {view === 'list' && <List key={leaf.key || model} db={db} model={model} records={records} open={open} selected={selected} setSelected={setSelected} groupBy={groupBy} page={win} list={listCols} optionalList={optionalList} listFields={listFields} listDecoration={listDecoration} optionalStorageKey={leaf.key ? `mizan-list-cols:${leaf.key}` : null} listLabels={listLabels} emptyHelp={narrowed ? null : leaf.emptyHelp ?? def.emptyHelp} />}
       {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} />}
-      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} onDrill={handleDrill} />}
+      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} onDrill={handleDrill} onAxisChange={model === 'account.invoice.report' ? () => setDrillState(null) : undefined} />}
       {view === 'pivot' && drillIds && (
         <section aria-label={t('Invoice Lines')}>
           <div className="view-toolbar">
@@ -363,7 +362,7 @@ export function ActionView({ leaf, base, params }) {
               <span aria-live="polite">{drillWin.label} / {drillWin.total}</span>
               <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={drillWin.prev == null} nextDisabled={drillWin.next == null} onPrev={() => goToDrill(drillWin.prev)} onNext={() => goToDrill(drillWin.next)} />
             </span>
-            <button type="button" className="btn sm" onClick={() => { setDrillIds(null); setDrillSelected(new Set()); }}>{t('Close')}</button>
+            <button type="button" className="btn sm" onClick={() => setDrillState(null)}>{t('Close')}</button>
           </div>
           <List
             key="invoice-report-drill"
@@ -371,8 +370,7 @@ export function ActionView({ leaf, base, params }) {
             model={model}
             records={drillRecords}
             open={open}
-            selected={drillSelected}
-            setSelected={setDrillSelected}
+            selectable={false}
             groupBy={[]}
             page={drillWin}
             list={listCols}
