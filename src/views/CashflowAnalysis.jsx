@@ -73,16 +73,17 @@ export function CashflowAnalysis() {
         const cells = pivot
           ? journals.flatMap((journal) => {
               const sums = row.journals.get(journal.id);
-              return measureKeys.map((mk) => ({ amount: sums?.[mk] ?? 0, journalId: journal.id, measure: mk }));
+              return measureKeys.map((mk) => ({ amount: sums?.[mk] ?? 0, journalId: journal.id, measure: mk, hasSums: sums != null, sums }));
             })
-          : measureKeys.map((mk) => ({ amount: row[mk], journalId: null, measure: mk }));
+          : measureKeys.map((mk) => ({ amount: row[mk], journalId: null, measure: mk, hasSums: true, sums: row }));
         return <tr key={row.month}><td>{row.month}</td>
-          {cells.map(({ amount, journalId, measure }) => {
+          {cells.map(({ amount, journalId, measure, hasSums, sums }) => {
             const isSelected = drillSel?.month === row.month && drillSel?.journalId === journalId && drillSel?.measure === measure;
             const cellKey = `${journalId ?? 'all'}-${measure}`;
             const text = money(amount);
+            const hasDrill = hasSums && (amount !== 0 || (measure === 'net' && (sums.inflow !== 0 || sums.outflow !== 0)));
             return <td key={cellKey} className="num">
-              {!isPrinting && amount !== 0
+              {!isPrinting && hasDrill
                 ? <button
                     type="button"
                     className="tax-drill-toggle"

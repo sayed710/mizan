@@ -7,7 +7,7 @@ import { setActor } from './models/authority.js';
 import { seed } from './seed.js';
 import { fromCsv, tableToRows } from './csv.js';
 import { parseCellNumber, readXlsx } from './xlsx.js';
-import { today } from './models/common.js';
+import { today, isoDate } from './models/common.js';
 import { payMove, postMove } from './models/accounting.js';
 import { accountId, postEntry } from './models/ledger.js';
 import { confirmLoan } from './models/loans.js';
@@ -263,6 +263,10 @@ test('EXP-3: LoansAnalysis and CashflowAnalysis provide Download XLSX matching d
       { account_id: accountId(db, '400000'), credit: 500 },
     ],
   }).db;
+  const now = new Date();
+  const balancedDate = isoDate(new Date(now.getFullYear(), now.getMonth() - 2, 15));
+  db = create(db, 'account.bank.statement.line', { journal_id: bankJournal.id, date: balancedDate, payment_ref: 'BALANCED IN', amount: 20 }).db;
+  db = create(db, 'account.bank.statement.line', { journal_id: bankJournal.id, date: balancedDate, payment_ref: 'BALANCED OUT', amount: -20 }).db;
   await React.act(async () => store.commit(db));
 
   const { LoansAnalysis } = await import('./views/LoansAnalysis.jsx');
@@ -304,6 +308,18 @@ test('EXP-3: LoansAnalysis and CashflowAnalysis provide Download XLSX matching d
     assert.ok(drillSection, 'Bank Transactions drill section is visible after toggle');
     const bankLinks = findAll(drillSection, (n) => n.tagName === 'A' && props(n)?.href?.startsWith('#/accounting/bank/'));
     assert.ok(bankLinks.length >= 1, 'Bank Transactions drill section has at least one bank route link');
+
+    // Find the TR whose first child textContent equals balancedDate month prefix
+    const balancedMonthTr = findAll(host, (n) => n.tagName === 'TR').find(
+      (tr) => tr.childNodes[0]?.textContent === balancedDate.slice(0, 7),
+    );
+    const balancedDrillBtn = balancedMonthTr
+      ? find(balancedMonthTr.childNodes.at(-1), (n) => n.tagName === 'BUTTON' && n.className && n.className.includes('tax-drill-toggle'))
+      : null;
+    assert.ok(balancedDrillBtn, 'tax-drill-toggle button found in balanced month row');
+    await React.act(async () => props(balancedDrillBtn).onClick());
+    const balancedDrillSection = find(host, (n) => n.tagName === 'SECTION' && n.textContent.includes('BALANCED IN') && n.textContent.includes('BALANCED OUT'));
+    assert.ok(balancedDrillSection, 'Drill section includes BALANCED IN and BALANCED OUT');
 
     // Keep drill open during summary XLSX download – verify aggregate rows exactly
     await React.act(async () => props(cfXlsxBtn).onClick());
