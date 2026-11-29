@@ -4331,6 +4331,9 @@ const ar = {
   'Short term cash forecast': 'توقعات النقد قصيرة الأجل',
   'Current assets to liabilities': 'نسبة الأصول المتداولة إلى الالتزامات',
   'Database is required': 'قاعدة البيانات مطلوبة',
+  'Loan Date From': 'تاريخ القرض من',
+  'Loan Date To': 'تاريخ القرض إلى',
+  'Loan Date From cannot be after Loan Date To': 'لا يمكن أن يكون تاريخ بداية الفترة بعد تاريخ نهايتها.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
