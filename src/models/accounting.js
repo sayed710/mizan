@@ -2,7 +2,7 @@ import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
-import { countryReferenceError } from './country.js';
+import { countryIdFor, countryReferenceError } from './country.js';
 import { create, postNote, read, search, unlink, write } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, exchangeJournal, historicalOriginAccounts, invoiceCounterpartAccount, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
@@ -5406,13 +5406,19 @@ export function taxUnitCompatibilityError(db, unit) {
   if (companyRecords.some((c) => !c)) return null;
   const mainCompany = read(db, 'res.company', unit.main_company_id);
   const normCountry = (v) => String(v ?? '').trim().toLowerCase();
-  const unitCountry = normCountry(unit.country) || normCountry(mainCompany?.country);
-  const hasAnyCompanyCountry = companyRecords.some((company) => normCountry(company?.country));
-  if (unitCountry && hasAnyCompanyCountry) {
-    if (companyRecords.some((company) => !normCountry(company?.country))) {
+  const countryIdentity = (record) => {
+    const id = record?.country_id != null ? countryIdFor(db, record.country_id) : countryIdFor(db, record?.country);
+    if (id != null) return `id:${id}`;
+    const text = normCountry(record?.country);
+    return text ? `text:${text}` : null;
+  };
+  const unitCountry = countryIdentity(unit) || countryIdentity(mainCompany);
+  const companyCountries = companyRecords.map((company) => countryIdentity(company));
+  if (unitCountry && companyCountries.some(Boolean)) {
+    if (companyCountries.some((c) => !c)) {
       return 'Set a country on every company in the tax unit';
     }
-    if (companyRecords.some((company) => normCountry(company.country) !== unitCountry)) {
+    if (companyCountries.some((c) => c !== unitCountry)) {
       return 'All companies in a tax unit must have the same country';
     }
   }
@@ -5424,6 +5430,22 @@ export function taxUnitCompatibilityError(db, unit) {
     return 'All companies in a tax unit must use the same currency';
   }
   return null;
+}
+
+function normalizeTaxUnitCountryVals(db, vals, before = null) {
+  if (!vals || typeof vals !== 'object' || !db) return vals;
+  const next = { ...vals };
+  if ('country_id' in next) {
+    const countryRec = next.country_id ? read(db, 'res.country', next.country_id) : null;
+    if (countryRec || !next.country_id) {
+      next.country = countryRec?.name ?? '';
+    }
+  } else if ('country' in next) {
+    const cid = countryIdFor(db, next.country);
+    if (cid != null) next.country_id = cid;
+    else if (before?.country_id != null || !next.country) next.country_id = null;
+  }
+  return next;
 }
 
 Object.assign(accountingModels, {
@@ -5455,7 +5477,8 @@ Object.assign(accountingModels, {
     label: 'Tax Units',
     fields: {
       name: { type: 'char', label: 'Name', required: true },
-      country: { type: 'char', label: 'Country' },
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      country: { type: 'char', label: 'Country', hidden: true },
       vat: { type: 'char', label: 'Tax ID' },
       company_ids: { type: 'many2many', relation: 'res.company', label: 'Companies', required: true },
       main_company_id: { type: 'many2one', relation: 'res.company', label: 'Main Company', required: true },
@@ -5470,7 +5493,11 @@ Object.assign(accountingModels, {
       },
     },
     defaults: () => ({ company_ids: [], member_return_type_ids: [] }),
+    prepareCreate: (db, vals) => ({ db, vals: normalizeTaxUnitCountryVals(db, vals) }),
+    prepareWrite: (db, vals, before) => ({ db, vals: normalizeTaxUnitCountryVals(db, vals, before) }),
     guard: (db, before, after) => {
+      const countryError = countryReferenceError(db, after);
+      if (countryError) return countryError;
       const companies = Array.isArray(after.company_ids) ? after.company_ids : [];
       const unitReturns = (db.records['account.return'] ?? []).filter((ret) => ret.tax_unit_id === (after.id ?? before?.id));
       const submittedReturns = unitReturns.filter((ret) => ['submitted', 'paid'].includes(ret.state));
@@ -5489,10 +5516,10 @@ Object.assign(accountingModels, {
       if (error) return error;
       return null;
     },
-    list: ['name', 'country', 'vat', 'main_company_id'],
+    list: ['name', 'country_id', 'vat', 'main_company_id'],
     form: {
       title: 'name',
-      groups: [['name', 'country', 'vat'], ['main_company_id', 'company_ids']],
+      groups: [['name', 'country_id', 'vat'], ['main_company_id', 'company_ids']],
       tabs: [{ label: 'Member Return Types', fields: ['member_return_type_ids'] }],
     },
   },
