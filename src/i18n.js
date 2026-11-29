@@ -157,6 +157,7 @@ const ar = {
   'Select an existing invoice or payment on every batch line': 'اختر فاتورة أو دفعة موجودة في كل بند من بنود الدفعة',
   'Set only one tax return type for each member company': 'حدّد نوع إقرار ضريبي واحداً فقط لكل شركة عضو',
   'Tax return type lines must use member companies in the tax unit': 'بنود نوع الإقرار الضريبي يجب أن تستخدم الشركات الأعضاء في الوحدة الضريبية',
+  'Legacy Country': 'البلد السابق',
   // Messages the server answers with.
   'Registrations for this event are closed': 'التسجيل في هذه الفعالية مغلق',
   'Choose a ticket': 'اختر تذكرة',

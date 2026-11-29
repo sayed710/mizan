@@ -5477,8 +5477,15 @@ Object.assign(accountingModels, {
     label: 'Tax Units',
     fields: {
       name: { type: 'char', label: 'Name', required: true },
-      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
       country: { type: 'char', label: 'Country', hidden: true },
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      legacy_country: {
+        type: 'char',
+        label: 'Legacy Country',
+        readonly: true,
+        compute: (r) => r.country ?? '',
+        hideWhen: (r) => Boolean(r.country_id) || !String(r.country ?? '').trim(),
+      },
       vat: { type: 'char', label: 'Tax ID' },
       company_ids: { type: 'many2many', relation: 'res.company', label: 'Companies', required: true },
       main_company_id: { type: 'many2one', relation: 'res.company', label: 'Main Company', required: true },
@@ -5516,10 +5523,10 @@ Object.assign(accountingModels, {
       if (error) return error;
       return null;
     },
-    list: ['name', 'country_id', 'vat', 'main_company_id'],
+    list: ['name', 'country', 'vat', 'main_company_id'],
     form: {
       title: 'name',
-      groups: [['name', 'country_id', 'vat'], ['main_company_id', 'company_ids']],
+      groups: [['name', 'country_id', 'legacy_country', 'vat'], ['main_company_id', 'company_ids']],
       tabs: [{ label: 'Member Return Types', fields: ['member_return_type_ids'] }],
     },
   },

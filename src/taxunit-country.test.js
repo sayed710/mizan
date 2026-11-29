@@ -59,7 +59,7 @@ test('tax unit country_id syncs legacy country and matches member codes/names/al
   assert.equal(unit.country_id, eg.id);
   assert.equal(unit.country, eg.name);
   assert.equal(models['account.tax.unit'].fields.country.hidden, true);
-  assert.ok(models['account.tax.unit'].list.includes('country_id'));
+  assert.ok(models['account.tax.unit'].list.includes('country'));
 });
 
 test('older client sending only country resolves country_id and rejects invalid country_id', () => {
