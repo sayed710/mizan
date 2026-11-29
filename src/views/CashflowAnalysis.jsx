@@ -1,4 +1,5 @@
 import { ReportPrintView } from './FinancialReportPrint.jsx';
+import { read } from '../orm.js';
 import { documentCompany } from '../models/company.js';
 import { downloadCsv, tableToRows } from '../csv.js';
 import { useRef, useState } from 'react';
@@ -11,6 +12,7 @@ import { downloadXlsx } from '../xlsx.js';
 import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
 
 const measures = ['Inflow', 'Outflow', 'Net'];
+const measureKeys = ['inflow', 'outflow', 'net'];
 
 /** Cashflow Analysis report view with date range, company filter, and journal pivot toggle. */
 export function CashflowAnalysis() {
@@ -24,22 +26,37 @@ export function CashflowAnalysis() {
     return isoDate(new Date(date.getFullYear(), date.getMonth() - 11, 1));
   });
   const [pivot, setPivot] = useState(false);
+  // { month: string, journalId: number|null, measure: string } – null means nothing selected
+  const [drillSel, setDrillSel] = useState(null);
+  const [isPrinting, setIsPrinting] = useState(false);
   const { rows, journals } = cashflowAnalysis(db, {
     from,
     to,
     ...(selectedCompany !== 'all' ? { company_id: Number(selectedCompany) } : {}),
+    includeDetails: Boolean(drillSel) && !isPrinting,
   });
-  const [isPrinting, setIsPrinting] = useState(false);
+  const drillEntries = (() => {
+    if (!drillSel) return [];
+    const row = rows.find((r) => r.month === drillSel.month);
+    if (!row) return [];
+    const lines = drillSel.journalId === null
+      ? row.lines ?? []
+      : (row.journals.get(drillSel.journalId)?.lines ?? []);
+    const { measure } = drillSel;
+    if (measure === 'inflow') return lines.filter((l) => l.amount > 0);
+    if (measure === 'outflow') return lines.filter((l) => l.amount < 0);
+    return lines;
+  })();
   const printCompanies = (selectedCompany === 'all' ? companies : companies.filter ( (company) => company.id === Number(selectedCompany))).map((company) => documentCompany(sourceDb, { company_id: company.id })).filter(Boolean);
   const exportXlsx = () => {
     if (!tableRef.current) return;
     downloadXlsx('cashflow_analysis.xlsx', tableRef.current, { sheetName: t('Cashflow Analysis') });
   };
   const controls = <div className="control-panel"><h1 className="cp-title">{t('Cashflow Analysis')}</h1>
-      <label>{t('From')} <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
-      <label>{t('To')} <input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
-      {availableCompanies.length > 1 && <CompanySelect companies={companies} value={selectedCompany} onChange={setCompanyId} />}
-      <button type="button" className="btn sm" onClick={() => setPivot(!pivot)}>{t(pivot ? 'Monthly Summary' : 'Pivot by Journal')}</button>
+      <label>{t('From')} <input type="date" value={from} onChange={(event) => { setFrom(event.target.value); setDrillSel(null); }} /></label>
+      <label>{t('To')} <input type="date" value={to} onChange={(event) => { setTo(event.target.value); setDrillSel(null); }} /></label>
+      {availableCompanies.length > 1 && <CompanySelect companies={companies} value={selectedCompany} onChange={(v) => { setCompanyId(v); setDrillSel(null); }} />}
+      <button type="button" className="btn sm" onClick={() => { setPivot(!pivot); setDrillSel(null); }}>{t(pivot ? 'Monthly Summary' : 'Pivot by Journal')}</button>
       <span className="spacer" />
       <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
       <button type="button" className="btn sm" onClick={() => downloadCsv('cashflow-analysis.csv', tableToRows(tableRef.current))}>{t('Download CSV')}</button>
@@ -51,9 +68,64 @@ export function CashflowAnalysis() {
         <tr><th>{t('Month')}</th>{journals.map((journal) => <th key={journal.id} colSpan={3}>{journal.name}</th>)}</tr>
         <tr><th />{journals.flatMap((journal) => measures.map((label) => <th key={`${journal.id}-${label}`} className="num">{t(label)}</th>))}</tr>
       </> : <tr><th>{t('Month')}</th>{measures.map((label) => <th key={label} className="num">{t(label)}</th>)}</tr>}</thead>
-      <tbody>{rows.map((row) => <tr key={row.month}><td>{row.month}</td>
-        {(pivot ? journals.flatMap((journal) => { const sums = row.journals.get(journal.id); return [sums?.inflow ?? 0, sums?.outflow ?? 0, sums?.net ?? 0]; }) : [row.inflow, row.outflow, row.net]).map((amount, index) => <td key={index} className="num">{money(amount)}</td>)}
-      </tr>)}</tbody>
+      <tbody>{rows.map((row) => {
+        // Build an array of { amount, journalId, measure } so each cell carries its own identity
+        const cells = pivot
+          ? journals.flatMap((journal) => {
+              const sums = row.journals.get(journal.id);
+              return measureKeys.map((mk) => ({ amount: sums?.[mk] ?? 0, journalId: journal.id, measure: mk }));
+            })
+          : measureKeys.map((mk) => ({ amount: row[mk], journalId: null, measure: mk }));
+        return <tr key={row.month}><td>{row.month}</td>
+          {cells.map(({ amount, journalId, measure }) => {
+            const isSelected = drillSel?.month === row.month && drillSel?.journalId === journalId && drillSel?.measure === measure;
+            const cellKey = `${journalId ?? 'all'}-${measure}`;
+            const text = money(amount);
+            return <td key={cellKey} className="num">
+              {!isPrinting && amount !== 0
+                ? <button
+                    type="button"
+                    className="tax-drill-toggle"
+                    aria-expanded={isSelected}
+                    onClick={() => setDrillSel(isSelected ? null : { month: row.month, journalId, measure })}
+                  >{text}</button>
+                : text}
+            </td>;
+          })}
+        </tr>;
+      })}</tbody>
     </table></div>
+    {!isPrinting && drillSel && (
+      <section className="list-wrap" aria-label={t('Bank Transactions')}>
+        <div className="view-toolbar">
+          <h2>{t('Bank Transactions')}</h2>
+          <button type="button" className="btn sm" onClick={() => setDrillSel(null)}>{t('Close')}</button>
+        </div>
+        <table className="list report">
+          <thead>
+            <tr>
+              <th>{t('Date')}</th>
+              <th>{t('Journal')}</th>
+              <th>{t('Label')}</th>
+              <th className="num">{t('Amount')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {drillEntries.map(({ id, amount }) => {
+              const line = read(db, 'account.bank.statement.line', id);
+              if (!line) return null;
+              return (
+                <tr key={id}>
+                  <td>{line.date}</td>
+                  <td>{read(db, 'account.journal', line.journal_id)?.name}</td>
+                  <td><a href={`#/accounting/bank/${id}`}>{line.payment_ref}</a></td>
+                  <td className="num">{money(amount)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </section>
+    )}
   </ReportPrintView>;
 }

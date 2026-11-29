@@ -269,7 +269,7 @@ export function fiscalReport(db, { from, to, company_id, analyticAccountIds, inc
 }
 
 /** Aggregate statement-line amounts by month and journal without deriving transactions from the ledger. */
-export function cashflowAnalysis(db, { from, to, company_id }) {
+export function cashflowAnalysis(db, { from, to, company_id, includeDetails = false }) {
   const months = new Map();
   const journals = new Map();
   for (const line of search(db, 'account.bank.statement.line')) {
@@ -286,13 +286,28 @@ export function cashflowAnalysis(db, { from, to, company_id }) {
     const amount = reportingBookedAmount(db, line, booked);
     sums.inflow += Math.max(amount, 0);
     sums.outflow += Math.max(-amount, 0);
+    if (includeDetails && amount !== 0) {
+      sums.lines = sums.lines ?? [];
+      sums.lines.push({ id: line.id, amount });
+    }
     amounts.set(journal.id, sums);
     journals.set(journal.id, journal);
   }
   const finish = ({ inflow, outflow }) => ({ inflow: round(inflow), outflow: round(outflow), net: round(inflow - outflow) });
   const rows = [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, amounts]) => {
     const totals = [...amounts.values()].reduce((sum, current) => ({ inflow: sum.inflow + current.inflow, outflow: sum.outflow + current.outflow }), { inflow: 0, outflow: 0 });
-    return { month, ...finish(totals), journals: new Map([...amounts].map(([id, value]) => [id, finish(value)])) };
+    const monthLines = [];
+    const journalMap = new Map([...amounts].map(([id, value]) => {
+      const finished = finish(value);
+      if (includeDetails) {
+        finished.lines = value.lines ?? [];
+        for (const entry of finished.lines) monthLines.push(entry);
+      }
+      return [id, finished];
+    }));
+    const row = { month, ...finish(totals), journals: journalMap };
+    if (includeDetails) row.lines = monthLines;
+    return row;
   });
   return { rows, journals: [...journals.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id) };
 }

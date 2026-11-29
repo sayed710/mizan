@@ -294,6 +294,18 @@ test('EXP-3: LoansAnalysis and CashflowAnalysis provide Download XLSX matching d
     const cfSummaryExpected = tableToRows(find(host, (n) => n.tagName === 'TABLE'));
     assert.ok(cfSummaryExpected.length >= 2);
 
+    // Click the first tax-drill-toggle button to open a drill section
+    const drillToggleBtn = find(host, (n) => n.tagName === 'BUTTON' && n.className && n.className.includes('tax-drill-toggle'));
+    assert.ok(drillToggleBtn, 'First tax-drill-toggle button exists');
+    await React.act(async () => props(drillToggleBtn).onClick());
+
+    // Assert the Bank Transactions drill section is open with at least one bank route link
+    const drillSection = find(host, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Bank Transactions');
+    assert.ok(drillSection, 'Bank Transactions drill section is visible after toggle');
+    const bankLinks = findAll(drillSection, (n) => n.tagName === 'A' && props(n)?.href?.startsWith('#/accounting/bank/'));
+    assert.ok(bankLinks.length >= 1, 'Bank Transactions drill section has at least one bank route link');
+
+    // Keep drill open during summary XLSX download – verify aggregate rows exactly
     await React.act(async () => props(cfXlsxBtn).onClick());
     const cfDl = await spy.takeLast();
     const cfParsed = readXlsx(cfDl.bytes);
@@ -302,9 +314,15 @@ test('EXP-3: LoansAnalysis and CashflowAnalysis provide Download XLSX matching d
       assert.deepEqual(cfParsed.rows[i].map(normCell), cfSummaryExpected[i].map(normCell));
     }
 
+    // Before pivot: assert drill section disappears after pivot click
     const pivotBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Pivot by Journal'));
     assert.ok(pivotBtn, 'Pivot by Journal button exists');
     await React.act(async () => props(pivotBtn).onClick());
+    assert.equal(
+      find(host, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Bank Transactions'),
+      null,
+      'Bank Transactions drill section is gone after pivot switch',
+    );
 
     await React.act(async () => props(find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Download XLSX'))).onClick());
     const cfPivotDl = await spy.takeLast();
