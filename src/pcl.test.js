@@ -290,7 +290,7 @@ test('pcl: migration 35 migrates legacy global settings to res.company with unpl
 
   const migrated = migrate(legacyDb);
   assert.equal(migrated.schema_version, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 84);
+  assert.equal(migrated.schema_version, 85);
 
   // Company 1 has migrated values
   const comp1 = read(migrated, 'res.company', 1);

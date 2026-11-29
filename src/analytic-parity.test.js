@@ -352,7 +352,7 @@ test('account.analytic.account form layout, Archived ribbon, Gross Margin stat b
 });
 
 test('migration 46 backfills analytic plan sequences and Arabic labels resolve cleanly', async () => {
-  assert.equal(SCHEMA_VERSION, 84);
+  assert.equal(SCHEMA_VERSION, 85);
   const legacy = {
     schema_version: 45,
     records: {

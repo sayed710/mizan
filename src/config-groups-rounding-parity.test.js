@@ -464,7 +464,7 @@ test('migration 45 backfills tax group company_id from owning taxes (else main c
   };
 
   const migrated = migrate(legacy);
-  assert.equal(SCHEMA_VERSION, 84);
+  assert.equal(SCHEMA_VERSION, 85);
   assert.equal(migrated.schema_version, 84);
 
   const migratedBranchGroup = read(migrated, 'account.tax.group', groupBranch.id);

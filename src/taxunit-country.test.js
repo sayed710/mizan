@@ -63,7 +63,7 @@ test('tax unit country_id syncs legacy country and matches member codes/names/al
 });
 
 test('older client sending only country resolves country_id and rejects invalid country_id', () => {
-  const { db: base, eg, ae, c3, c4, h1, h2 } = setupDb();
+  const { eg, ae, c3, c4, h1, h2 } = setupDb();
   const { db: baseWithEg, id: unitId } = (() => {
     const { db, c1, c2 } = setupDb();
     return create(db, 'account.tax.unit', {

@@ -90,7 +90,7 @@ test('migration 40 backfills journal parity fields without changing existing num
     },
   };
 
-  assert.equal(SCHEMA_VERSION, 84);
+  assert.equal(SCHEMA_VERSION, 85);
   const upgraded = migrate(v39Db);
   assert.equal(upgraded.schema_version, 84);
 
