@@ -547,6 +547,7 @@ export const valuationModels = {
     label: 'Stock Valuation',
     fields: {
       product_id: { ...relation('product', 'Product'), required: true },
+      product_categ_id: { ...relation('product.category', 'Product Category'), readonly: true, compute: (layer, db) => read(db, 'product', layer.product_id)?.categ_id ?? null },
       date: { type: 'date', label: 'Date' }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
       remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
@@ -560,6 +561,7 @@ export const valuationModels = {
     guard: (db, before, layer) => before && ['product_id', 'company_id', 'picking_id', 'date', 'quantity', 'value', 'unit_cost', 'kind', 'opening'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null)) ? 'Stock valuation history cannot be changed' : null,
     protectDelete: () => 'Stock valuation history cannot be deleted',
     list: ['date', 'product_id', 'quantity', 'unit_cost', 'value', 'remaining_qty', 'remaining_value', 'reference', 'move_id'],
+    groupBys: ['product_categ_id', 'product_id'],
     form: { title: 'description', lockedWhen: () => true, groups: [['product_id', 'date', 'kind', 'reference', 'picking_id'], ['quantity', 'unit_cost', 'value', 'remaining_qty', 'remaining_value', 'move_id']] },
   },
   'stock.inventory.count': {
