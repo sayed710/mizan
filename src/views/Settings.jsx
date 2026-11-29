@@ -642,7 +642,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
             {
               field: 'account_journal_suspense_account_id',
               label: fields['account_journal_suspense_account_id']?.label ?? 'Bank Suspense Account',
-              description: 'Transactions on bank statements are posted here until matched to the correct account.',
+              description: 'Default suspense account for journals without their own. Set a suspense account on a journal to override it.',
               candidateFn: (a) => ['asset_current', 'liability_current'].includes(a.account_type),
             },
             {
