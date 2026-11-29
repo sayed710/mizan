@@ -737,6 +737,7 @@ export function payOrder(db, { lines, method, payments = null, partner_id = null
   const primaryMethodId = primaryMethod?.id ?? resolvedPayments[0].payment_method_id ?? null;
   // Post from the original's recorded lines so a direct payOrder refund keeps the sale's tax and account provenance.
   const orderLines = original ? original.lines : lines;
+  const receiptSnapshot = Array.isArray(original?.receipt_snapshot) ? original.receipt_snapshot : posReceiptLines(db, orderLines);
 
   const { db: next, id } = create(db, 'pos.order', {
     partner_id: effectivePartnerId,
@@ -751,6 +752,7 @@ export function payOrder(db, { lines, method, payments = null, partner_id = null
     refund_of,
     preset_id: effectivePresetId,
     preset_snapshot: presetSnapshot,
+    receipt_snapshot: receiptSnapshot,
     fiscal_position_id: presetSnapshot.fiscal_position_id,
     rounding_difference: roundingDiff,
     accounting_entries: [],
@@ -904,6 +906,9 @@ export function closeSession(db, session, countedCash) {
 
 /** Presentation-safe receipt line data derived from stored mapped order lines and tax group receipt labels. */
 export function posReceiptLines(db, orderOrLines) {
+  if (!Array.isArray(orderOrLines) && Array.isArray(orderOrLines?.receipt_snapshot)) {
+    return orderOrLines.receipt_snapshot;
+  }
   const lines = Array.isArray(orderOrLines) ? orderOrLines : (orderOrLines?.lines ?? []);
   return lines.map((line) => {
     const product_name = line?.product_name ?? (line?.product_id != null ? read(db, 'product', line.product_id)?.name : null) ?? '';

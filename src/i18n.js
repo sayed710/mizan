@@ -4331,6 +4331,7 @@ const ar = {
   'Short term cash forecast': 'توقعات النقد قصيرة الأجل',
   'Current assets to liabilities': 'نسبة الأصول المتداولة إلى الالتزامات',
   'Database is required': 'قاعدة البيانات مطلوبة',
+  'Receipt Snapshot': 'لقطة الإيصال',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

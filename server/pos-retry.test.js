@@ -59,4 +59,12 @@ test('POS preset fiscal position maps product tax group and receipt_lines label 
   assert.equal(retry.body.total, first.body.total);
   assert.deepEqual(retry.body.receipt_lines, first.body.receipt_lines);
   assert.equal(search(retry.db, 'pos.order').length, search(first.db, 'pos.order').length);
+
+  const stored = applyDiff(db, diffDb(db, first.db), { isAdmin: true });
+  const renamedProduct = write(stored, 'product', 1, { name: 'Renamed Product' });
+  const renamed = write(renamedProduct, 'account.tax.group', dstGroup.id, { pos_receipt_label: 'RENAMED-TAX' });
+  const replay = runPosting(renamed, null, '/api/pos/pay', body);
+  assert.equal(replay.body.id, first.body.id);
+  assert.equal(replay.body.total, first.body.total);
+  assert.deepEqual(replay.body.receipt_lines, first.body.receipt_lines);
 });
