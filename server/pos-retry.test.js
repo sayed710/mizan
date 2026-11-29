@@ -67,4 +67,41 @@ test('POS preset fiscal position maps product tax group and receipt_lines label 
   assert.equal(replay.body.id, first.body.id);
   assert.equal(replay.body.total, first.body.total);
   assert.deepEqual(replay.body.receipt_lines, first.body.receipt_lines);
+
+  // Legacy no-snapshot path: strip receipt_snapshot from the already-posted row,
+  // then confirm runPosting still returns the same booking with empty receipt_lines
+  // and leaves the DB unchanged (no new writes).
+  const bookedOrders = renamed.records['pos.order'].map((row) =>
+    row.id === first.body.id
+      ? (({ receipt_snapshot, ...rest }) => rest)(row)
+      : row,
+  );
+  const noSnapshotDb = { ...renamed, records: { ...renamed.records, 'pos.order': bookedOrders } };
+  const noSnapshot = runPosting(noSnapshotDb, null, '/api/pos/pay', body);
+  assert.equal(noSnapshot.body.id, first.body.id);
+  assert.equal(noSnapshot.body.total, first.body.total);
+  assert.deepEqual(noSnapshot.body.receipt_lines, []);
+  assert.equal(noSnapshot.db, noSnapshotDb);
+});
+
+test('Odoo 20 receipt labels read mapped root taxes and independent real posting verified group root only', () => {
+  let db = seed();
+  const rootGroup = create(db, 'account.tax.group', { name: 'Root Group', pos_receipt_label: 'ROOT' });
+  const childGroup = create(rootGroup.db, 'account.tax.group', { name: 'Child Group', pos_receipt_label: 'CHILD' });
+  const childTax = create(childGroup.db, 'account.tax', { name: 'Child Tax 10%', amount: 10, tax_group_id: childGroup.id });
+  const rootTax = create(childTax.db, 'account.tax', {
+    name: 'Root Tax Group',
+    amount_type: 'group',
+    children_tax_ids: [childTax.id],
+    tax_group_id: rootGroup.id,
+  });
+  db = write(rootTax.db, 'product', 1, { taxes_id: [rootTax.id] });
+  db = startSession(db, 0).db;
+
+  const body = { request_key: 'odoo20-root-group-label-unique', method: 'cash', lines: [{ product_id: 1, qty: 1 }] };
+  const first = runPosting(db, null, '/api/pos/pay', body);
+  const order = read(first.db, 'pos.order', first.body.id);
+
+  assert.equal(first.body.receipt_lines[0].tax_receipt_label, 'ROOT');
+  assert.equal(order.lines[0].tax_breakdown[0].tax_group_id, childGroup.id);
 });

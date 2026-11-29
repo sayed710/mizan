@@ -5,7 +5,7 @@ import { deliver, isPeriodicValuation, moveValued, reverseReceipt } from './valu
 import { posCashRounding, roundingAccount } from './configured-account.js';
 import { stockAccount } from './stock-accounts.js';
 import { assertCompanyAccount, invoiceLineAccount, invoiceLines, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal } from './ledger.js';
-import { computeLineTaxes, fiscalPositionFor, productTax, resolveLineTaxes, taxLabel, taxRepartitionLines } from './taxes.js';
+import { computeLineTaxes, fiscalPositionFor, productTax, taxLabel, taxRepartitionLines } from './taxes.js';
 import { convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { cashRound, companyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { priceFor } from './pricelist.js';
@@ -909,15 +909,23 @@ export function posReceiptLines(db, orderOrLines) {
   if (!Array.isArray(orderOrLines) && Array.isArray(orderOrLines?.receipt_snapshot)) {
     return orderOrLines.receipt_snapshot;
   }
-  const lines = Array.isArray(orderOrLines) ? orderOrLines : (orderOrLines?.lines ?? []);
+  // A non-array order object with no receipt_snapshot is a historical pre-feature order: no live labels.
+  if (!Array.isArray(orderOrLines)) {
+    return [];
+  }
+  const lines = orderOrLines;
   return lines.map((line) => {
     const product_name = line?.product_name ?? (line?.product_id != null ? read(db, 'product', line.product_id)?.name : null) ?? '';
     const qty = Number(line?.qty ?? 0);
+    // Derive root tax group IDs only (Odoo 20 PR #251233 pattern: mapped top-level tax_ids after fiscal position).
+    // Use explicit mapped line.tax_ids when present; otherwise fall back to stored line.tax_group_id.
+    const groupIds = Array.isArray(line?.tax_ids) && line.tax_ids.length
+      ? line.tax_ids.map((id) => read(db, 'account.tax', id)?.tax_group_id ?? null).filter((g) => g != null)
+      : (line?.tax_group_id != null ? [line.tax_group_id] : []);
     const seen = new Set();
     const labels = [];
-    for (const tax of resolveLineTaxes(line)) {
-      if (tax?.tax_group_id == null) continue;
-      const group = read(db, 'account.tax.group', tax.tax_group_id);
+    for (const groupId of groupIds) {
+      const group = read(db, 'account.tax.group', groupId);
       const label = typeof group?.pos_receipt_label === 'string' ? group.pos_receipt_label.trim() : '';
       if (!label || seen.has(label)) continue;
       seen.add(label);
