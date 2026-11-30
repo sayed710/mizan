@@ -814,8 +814,30 @@ function verifiedAutomaticEntryOrigins(seen, original, rec, changed) {
 function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted) {
   if (!m.field) return m;
   const { field, old_value: oldValue, new_value: newValue, ...rest } = m;
-  if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return rest;
   const fieldDef = models[m.model]?.fields?.[field];
+  if (fieldDef?.shouldTrack) {
+    if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return null;
+    if (JSON.stringify(storedRec[field]) === JSON.stringify(finalRec[field])) return null;
+    const eligible = Boolean(
+      fieldDef.shouldTrack(db, storedRec, finalRec, storedRec[field], finalRec[field])
+      || fieldDef.shouldTrack(afterDb, storedRec, finalRec, storedRec[field], finalRec[field]),
+    );
+    if (!eligible) return null;
+    const formatted = formatTrackingChange(db, m.model, field, storedRec[field], finalRec[field], afterDb);
+    if (!formatted || formatted.old_value.slice(0, 1000) !== oldValue || formatted.new_value.slice(0, 1000) !== newValue) {
+      return null;
+    }
+    const { company_id: _clientCompanyId, ...cleanM } = m;
+    const ownedCompanyId = Number.isInteger(finalRec.company_id) && finalRec.company_id > 0 && storedRec.company_id === finalRec.company_id
+      ? finalRec.company_id
+      : null;
+    return {
+      ...cleanM,
+      ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
+      body: formatted.body.slice(0, 10000),
+    };
+  }
+  if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return rest;
   const audited = Boolean(models[m.model]?.audited?.(db, storedRec) || models[m.model]?.audited?.(afterDb, finalRec));
   if (!fieldDef || !(fieldDef.tracking || audited)) return rest;
   if (JSON.stringify(storedRec[field]) === JSON.stringify(finalRec[field])) return rest;
@@ -1226,8 +1248,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (m.source_model && (!source || m.model !== 'res.partner' || source.partner_id !== m.res_id || companyError(m.source_model, storedRecord(m.source_model, m.source_id), source))) throw new Error('Invalid message source');
       const wasUpserted = Boolean((d.upserts?.[m.model] ?? []).some((u) => u.id === m.res_id));
       const verified = stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted);
+      if (!verified) return null;
       return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
-    });
+    })
+    .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
   const s = d.settings && typeof d.settings === 'object' ? d.settings : null;
   const company = s && ('current_company_id' in s || 'allowed_company_ids' in s)

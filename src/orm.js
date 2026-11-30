@@ -318,13 +318,26 @@ function trackingMessages(db, model, before, after, vals) {
   const fields = models[model].fields;
   const audited = models[model].audited?.(db, before) || models[model].audited?.(db, after);
   return Object.entries(vals)
-    .filter(([k, v]) => fields[k] && (fields[k].tracking || audited) && JSON.stringify(before[k]) !== JSON.stringify(v))
+    .filter(([k, v]) => {
+      const field = fields[k];
+      if (!field || (!field.shouldTrack && !field.tracking && !audited)) return false;
+      if (JSON.stringify(before[k]) === JSON.stringify(v)) return false;
+      if (field.shouldTrack) return Boolean(field.shouldTrack(db, before, after, before[k], v));
+      return true;
+    })
     .map(([k, v]) => {
       const { body, old_value, new_value } = formatTrackingChange(db, model, k, before[k], v, db);
+      const ownedCompanyId = fields[k]?.shouldTrack
+        && Number.isInteger(after?.company_id)
+        && after.company_id > 0
+        && before?.company_id === after.company_id
+        ? after.company_id
+        : null;
       return message(model, before.id, body, 'tracking', after, null, {
         field: k,
         old_value,
         new_value,
+        ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
       });
     });
 }
