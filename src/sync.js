@@ -1226,7 +1226,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (m.source_model && (!source || m.model !== 'res.partner' || source.partner_id !== m.res_id || companyError(m.source_model, storedRecord(m.source_model, m.source_id), source))) throw new Error('Invalid message source');
       const wasUpserted = Boolean((d.upserts?.[m.model] ?? []).some((u) => u.id === m.res_id));
       const verified = stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted);
-      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
+      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : m.model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
     });
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
   const s = d.settings && typeof d.settings === 'object' ? d.settings : null;
@@ -1254,7 +1254,17 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     } : {}),
   };
   installCustomFields(settings.customFields);
-  let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...db.messages.filter((m) => !removed.has(m.id)), ...incoming] };
+  const deletedAccountCompany = new Map(
+    (d.deletes?.['account.account'] ?? [])
+      .map((id) => [id, storedRecord('account.account', id)?.company_id])
+      .filter(([, cid]) => Number.isInteger(cid) && cid > 0),
+  );
+  const existingMessages = db.messages
+    .filter((m) => !removed.has(m.id))
+    .map((m) => (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && deletedAccountCompany.has(m.res_id)
+      ? { ...m, company_id: deletedAccountCompany.get(m.res_id) }
+      : m));
+  let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...existingMessages, ...incoming] };
   // The audit trail shows the number the server finally gave, not only the one the browser proposed.
   for (const [model, id, from, to] of [...numbered.renamed, ...(d.sequenceRenamed ?? [])]) {
     const record = (next.records[model] ?? []).find((r) => r.id === id);
