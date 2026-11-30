@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from './seed.js';
-import { create, read, write } from './orm.js';
+import { create, read, write, setActiveCompany, getActiveCompany } from './orm.js';
 import { cashBasisEnabled } from './models/cash-basis-setting.js';
 import { applyDiff, diffDb } from './sync.js';
 
@@ -163,4 +163,86 @@ test('admin-only persisted option and on_payment tax blocked on explicit false w
   const legacyDb = withLegacyCompany(explicitFalseDb, 1, { tax_exigibility: undefined });
   const created = makeOnPaymentTax(legacyDb, { companyId: 1, active: true, name: 'Legacy Allowed CB' });
   assert.equal(read(created.db, 'account.tax', created.id).tax_exigibility, 'on_payment');
+});
+
+test('shared on_payment tax: legacy inference, disable guard for second company, and explicit false rejection', () => {
+  let db = cleanSeed();
+  const c2 = create(db, 'res.company', { name: 'Second Co' });
+  db = c2.db;
+
+  const sharedAcc = create(db, 'account.account', {
+    name: 'Shared Trans',
+    code: '251199',
+    account_type: 'liability_current',
+    company_id: null,
+  });
+  db = sharedAcc.db;
+
+  // Archived shared on_payment tax does not infer legacy mode or block disable for second company
+  const archivedShared = create(db, 'account.tax', {
+    name: 'Archived Shared CB',
+    company_id: null,
+    type_tax_use: 'sale',
+    amount: 14,
+    amount_type: 'percent',
+    tax_exigibility: 'on_payment',
+    active: false,
+    cash_basis_transition_account_id: sharedAcc.id,
+  });
+  const legacyC2Archived = withLegacyCompany(archivedShared.db, c2.id, {
+    tax_exigibility: undefined,
+    tax_cash_basis_journal_id: null,
+  });
+  assert.equal(cashBasisEnabled(legacyC2Archived, c2.id), false);
+  const disabledAfterArchived = write(
+    write(archivedShared.db, 'res.company', c2.id, { tax_exigibility: true }),
+    'res.company',
+    c2.id,
+    { tax_exigibility: false },
+  );
+  assert.equal(read(disabledAfterArchived, 'res.company', c2.id).tax_exigibility, false);
+
+  // Active shared on_payment tax infers legacy mode for second company and blocks disable
+  const activeShared = write(archivedShared.db, 'account.tax', archivedShared.id, { active: true });
+  const legacyC2Active = withLegacyCompany(activeShared, c2.id, {
+    tax_exigibility: undefined,
+    tax_cash_basis_journal_id: null,
+  });
+  assert.equal(cashBasisEnabled(legacyC2Active, c2.id), true);
+  assert.throws(
+    () => write(write(activeShared, 'res.company', c2.id, { tax_exigibility: true }), 'res.company', c2.id, { tax_exigibility: false }),
+    /Disable or change cash-basis taxes before turning off Cash Basis/,
+  );
+
+  // Company 2 explicitly false rejects new shared on_payment and converting company-1 tax to shared,
+  // while owned company-1 on_payment tax remains valid (even when active company is 1)
+  let dbCo2False = write(db, 'res.company', 1, { tax_exigibility: true });
+  dbCo2False = write(dbCo2False, 'res.company', c2.id, { tax_exigibility: false });
+
+  const prevActiveCompany = getActiveCompany();
+  setActiveCompany(1);
+  try {
+    assert.throws(
+      () => create(dbCo2False, 'account.tax', {
+        name: 'New Shared CB',
+        company_id: null,
+        type_tax_use: 'sale',
+        amount: 14,
+        amount_type: 'percent',
+        tax_exigibility: 'on_payment',
+        active: true,
+        cash_basis_transition_account_id: sharedAcc.id,
+      }),
+      /Enable Cash Basis for the tax company first/,
+    );
+
+    const ownedCo1 = makeOnPaymentTax(dbCo2False, { companyId: 1, active: true, name: 'Owned Co1 CB' });
+    assert.equal(read(ownedCo1.db, 'account.tax', ownedCo1.id).tax_exigibility, 'on_payment');
+    assert.throws(
+      () => write(ownedCo1.db, 'account.tax', ownedCo1.id, { company_id: null }),
+      /Enable Cash Basis for the tax company first/,
+    );
+  } finally {
+    setActiveCompany(prevActiveCompany);
+  }
 });

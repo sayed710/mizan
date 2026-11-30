@@ -852,11 +852,16 @@ export const taxModels = {
       if (after.tax_exigibility === 'on_payment' && after.active !== false) {
         const activatingOnPayment = !before
           || before.tax_exigibility !== 'on_payment'
-          || (before.company_id ?? 1) !== (after.company_id ?? 1)
+          || (before.company_id || null) !== (after.company_id || null)
           || before.active === false;
         if (activatingOnPayment) {
-          const targetCompany = read(db, 'res.company', after.company_id ?? 1);
-          if (targetCompany?.tax_exigibility === false) return 'Enable Cash Basis for the tax company first';
+          if (after.company_id) {
+            const targetCompany = read(db, 'res.company', after.company_id);
+            if (targetCompany?.tax_exigibility === false) return 'Enable Cash Basis for the tax company first';
+          } else {
+            const companies = db.records['res.company'] ?? [];
+            if (companies.some((c) => c?.tax_exigibility === false)) return 'Enable Cash Basis for the tax company first';
+          }
         }
       }
       const group = after.tax_group_id ? read(db, 'account.tax.group', after.tax_group_id) : null;

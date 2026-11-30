@@ -1,6 +1,6 @@
 export function hasCashBasisTaxes(db, companyId) {
   return (db?.records?.['account.tax'] ?? []).some(
-    (tax) => (tax.company_id ?? 1) === companyId && tax.active !== false && tax.tax_exigibility === 'on_payment',
+    (tax) => (!tax.company_id || tax.company_id === companyId) && tax.active !== false && tax.tax_exigibility === 'on_payment',
   );
 }
 
