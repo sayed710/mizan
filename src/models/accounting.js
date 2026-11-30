@@ -14,7 +14,7 @@ import { bookedStatementAmount, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount } from './configured-account.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
-import { downPaymentOvercommitted, refreshAdvanceDeductions, syncInvoicedQty } from './sales.js';
+import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
@@ -5267,7 +5267,8 @@ export const accountingModels = {
           : ['in_invoice', 'in_refund'].includes(r.move_type)
             ? duplicateBillWarning(db, r)
             : unbalancedEntryWarning(db, r);
-        return [base, quickEditWarning(db, r)].filter(Boolean).join(' · ') || '';
+        const saleWarnings = r.move_type === 'out_invoice' ? saleCustomerWarnings(db, r).map((w) => w.message) : [];
+        return [base, quickEditWarning(db, r), ...saleWarnings].filter(Boolean).join(' · ') || '';
       },
       groups: (r) => (isInvoice(r)
         ? [

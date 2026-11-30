@@ -533,7 +533,7 @@ export function defaultProductTaxes(db, vals) {
   };
 }
 
-function saleCustomerWarnings(db, order) {
+export function saleCustomerWarnings(db, order) {
   if (db?.settings?.group_warning_sale !== true || !order?.partner_id) return [];
   const companyId = order.company_id ?? db.settings?.current_company_id ?? 1;
   const companies = db?.records?.['res.company'] || [];
