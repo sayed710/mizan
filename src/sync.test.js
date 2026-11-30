@@ -1,7 +1,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyDiff, diffDb, isEmptyDiff } from './sync.js';
+import { applyDiff, dbSize, diffDb, isEmptyDiff } from './sync.js';
 import { create, messagesOf, read, unlink, write } from './orm.js';
 import { scopeAuditRows } from './companyView.js';
 import { seed } from './seed.js';
@@ -81,6 +81,7 @@ test('account.account audit ownership on local/server create, delete, shared, an
 
   // Server applyDiff on deletion stamps unstamped retained history and incoming deletion message, preserves original stamped owner
   const afterServerDelete = applyDiff(server, diffDb(localWithLegacy, localDeleted));
+  assert.equal(dbSize(afterServerDelete), JSON.stringify(afterServerDelete).length);
   const ownedServerMsgs = messagesOf(afterServerDelete, 'account.account', ownedId);
   const sharedServerMsgs = messagesOf(afterServerDelete, 'account.account', sharedId);
   assert.ok(ownedServerMsgs.length >= 3);

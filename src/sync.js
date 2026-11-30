@@ -1261,9 +1261,14 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   );
   const existingMessages = db.messages
     .filter((m) => !removed.has(m.id))
-    .map((m) => (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && deletedAccountCompany.has(m.res_id)
-      ? { ...m, company_id: deletedAccountCompany.get(m.res_id) }
-      : m));
+    .map((m) => {
+      if (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && deletedAccountCompany.has(m.res_id)) {
+        const nextMessage = { ...m, company_id: deletedAccountCompany.get(m.res_id) };
+        growth += json(nextMessage) - json(m);
+        return nextMessage;
+      }
+      return m;
+    });
   let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...existingMessages, ...incoming] };
   // The audit trail shows the number the server finally gave, not only the one the browser proposed.
   for (const [model, id, from, to] of [...numbered.renamed, ...(d.sequenceRenamed ?? [])]) {
