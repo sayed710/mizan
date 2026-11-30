@@ -283,6 +283,36 @@ function lineChangeDetail(oldDb, newDb, field, oldLines, newLines) {
 export function formatTrackingChange(oldDb, model, fieldKey, oldVal, newVal, newDb = oldDb) {
   const field = models[model]?.fields?.[fieldKey];
   if (!field) return null;
+  if (
+    model === 'account.tax'
+    && (fieldKey === 'invoice_repartition_line_ids' || fieldKey === 'refund_repartition_line_ids')
+    && (Array.isArray(newVal) || Array.isArray(oldVal))
+  ) {
+    const kind = fieldKey === 'invoice_repartition_line_ids' ? 'invoice' : 'refund';
+    const withPos = (lines) => (Array.isArray(lines) ? lines : []).map((l, i) => ({
+      ...l,
+      line_id: `${kind}:${i + 1}`,
+      name: `${kind} #${i + 1}`,
+      ordinal: i + 1,
+    }));
+    // Synthetic keys (line_id, name, ordinal) reflect the order of stored arrays and aren't persisted.
+    const repartField = {
+      ...field,
+      fields: {
+        ...field.fields,
+        line_id: { type: 'char' },
+        ordinal: { type: 'integer', label: 'Line' },
+      },
+    };
+    const detail = lineChangeDetail(oldDb, newDb, repartField, withPos(oldVal), withPos(newVal));
+    if (detail) {
+      return {
+        body: `${field.label}: ${detail.parts.join('; ')}`,
+        old_value: detail.old.join('; ') || '—',
+        new_value: detail.new.join('; ') || '—',
+      };
+    }
+  }
   if ((typeof newVal === 'object' && newVal !== null) || (newVal === null && Array.isArray(oldVal))) {
     const detail = field.type === 'one2many' && field.fields && (Array.isArray(newVal) || Array.isArray(oldVal))
       ? lineChangeDetail(oldDb, newDb, field, oldVal ?? [], newVal ?? []) : null;
