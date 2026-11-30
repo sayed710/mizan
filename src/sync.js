@@ -1251,6 +1251,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         : db.settings.companies,
       uninstalled: Array.isArray(s.uninstalled) ? s.uninstalled.filter((x) => typeof x === 'string').slice(0, 200) : db.settings.uninstalled,
       customFields: Array.isArray(s.customFields) ? s.customFields.map(cleanCustomField).filter(Boolean).slice(0, 500) : db.settings.customFields,
+      ...(typeof s.group_warning_sale === 'boolean' ? { group_warning_sale: s.group_warning_sale } : {}),
     } : {}),
   };
   installCustomFields(settings.customFields);

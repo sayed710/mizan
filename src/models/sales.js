@@ -533,6 +533,32 @@ export function defaultProductTaxes(db, vals) {
   };
 }
 
+function saleCustomerWarnings(db, order) {
+  if (db?.settings?.group_warning_sale !== true || !order?.partner_id) return [];
+  const companyId = order.company_id ?? db.settings?.current_company_id ?? 1;
+  const companies = db?.records?.['res.company'] || [];
+  const isEligibleContact = (c) => {
+    if (!c) return false;
+    if (c.company_id != null && c.company_id !== false && c.company_id !== '' && c.company_id !== companyId) return false;
+    return !companies.some((co) => co.id !== companyId && co.partner_id === c.id);
+  };
+  const partner = read(db, 'res.partner', order.partner_id);
+  if (!isEligibleContact(partner)) return [];
+  const parent = partner.parent_id ? read(db, 'res.partner', partner.parent_id) : null;
+  const candidates = isEligibleContact(parent) ? [partner, parent] : [partner];
+  const seen = new Set();
+  const warnings = [];
+  for (const p of candidates) {
+    const msg = typeof p.sale_warn_msg === 'string' ? p.sale_warn_msg.trim() : '';
+    if (!msg) continue;
+    const text = p.name ? `${p.name} - ${msg}` : msg;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    warnings.push({ key: `sale_warn_${p.id}`, level: 'warning', message: text });
+  }
+  return warnings;
+}
+
 export const salesModels = {
   'stock.picking': {
     label: 'Transfers',
@@ -1026,6 +1052,7 @@ export const salesModels = {
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables.
       warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
+      warnings: (r, db) => saleCustomerWarnings(db, r),
       groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
