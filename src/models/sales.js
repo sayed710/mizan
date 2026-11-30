@@ -754,7 +754,7 @@ export const salesModels = {
       available_in_pos: { type: 'boolean', label: 'Available in POS' },
       can_be_expensed: { type: 'boolean', label: 'Can be Expensed' },
       invoice_policy: { type: 'selection', label: 'Invoicing Policy', options: [['order', 'Ordered quantities'], ['delivery', 'Delivered quantities']] },
-      sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', hideWhen: (r, { db } = {}) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
+      sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', hideWhen: (r, db) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
       sale_tax: { type: 'float', label: 'Sales Tax %', hidden: true },
       purchase_tax: { type: 'float', label: 'Purchase Tax %', hidden: true },
       tax_id: { type: 'many2one', relation: 'account.tax', label: 'Sales Taxes', hidden: true },

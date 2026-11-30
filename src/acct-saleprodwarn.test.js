@@ -50,7 +50,12 @@ test('product warning Odoo template behavior', () => {
   );
   assert.equal(moveWarning, 'Variant Blue - Service note');
 
+  const hideWarnMsg = models.product.fields.sale_line_warn_msg.hideWhen;
+  assert.equal(hideWarnMsg({ id: 900001 }, db), false);
+  assert.equal(hideWarnMsg({ id: 900002, variant_of: 900001 }, db), true);
+
   db.settings = { ...db.settings, group_warning_sale: false };
+  assert.equal(hideWarnMsg({ id: 900001 }, db), true);
 
   const saleWarningsOff = models['sale.order'].form.warnings(
     { company_id: 1, order_line: lines },
