@@ -42,7 +42,10 @@ function setupFixture() {
   return { db, account, otherAccount, tagIds, tax };
 }
 
-function withSyntheticUsage(db, { draft = false, posted = false, reconcile = false, taxId }) {
+function withSyntheticUsage(
+  db,
+  { draft = false, posted = false, postedTaxId = false, postedTaxBreakdown = false, reconcile = false, taxId },
+) {
   const next = structuredClone(db);
   if (draft) {
     next.records['account.move'] = [
@@ -54,6 +57,18 @@ function withSyntheticUsage(db, { draft = false, posted = false, reconcile = fal
     next.records['account.move'] = [
       ...(next.records['account.move'] ?? []),
       { id: 9002, company_id: 1, state: 'posted', line_ids: [{ tax_ids: [taxId] }] },
+    ];
+  }
+  if (postedTaxId) {
+    next.records['account.move'] = [
+      ...(next.records['account.move'] ?? []),
+      { id: 9004, company_id: 1, state: 'posted', line_ids: [{ tax_id: taxId }] },
+    ];
+  }
+  if (postedTaxBreakdown) {
+    next.records['account.move'] = [
+      ...(next.records['account.move'] ?? []),
+      { id: 9005, company_id: 1, state: 'posted', line_ids: [{ tax_breakdown: [{ tax_id: taxId }] }] },
     ];
   }
   if (reconcile) {
@@ -77,7 +92,13 @@ test('unused tax produces no repartition tracking', () => {
 test('directly used tax by synthetic draft line, posted line, or reconcile line triggers tracking', () => {
   const { db, otherAccount, tagIds, tax } = setupFixture();
 
-  for (const usage of [{ draft: true }, { posted: true }, { reconcile: true }]) {
+  for (const usage of [
+    { draft: true },
+    { posted: true },
+    { postedTaxId: true },
+    { postedTaxBreakdown: true },
+    { reconcile: true },
+  ]) {
     const usedDb = withSyntheticUsage(db, { ...usage, taxId: tax.id });
     const nextDb = write(usedDb, 'account.tax', tax.id, {
       invoice_repartition_line_ids: makeTaxLines(otherAccount.id, tagIds),
@@ -105,12 +126,17 @@ test('diffDb/applyDiff of tax repartition change preserves company_id, author, s
     invoice_repartition_line_ids: makeTaxLines(otherAccount.id, tagIds),
   });
   const diff = diffDb(usedDb, updatedDb);
-  const syncedDb = applyDiff(usedDb, diff, { author: 'ServerAuditor' });
+  const serverDb = write(usedDb, 'account.account', otherAccount.id, {
+    name: 'Renamed Repartition Account',
+  });
+  const syncedDb = applyDiff(serverDb, diff, { author: 'ServerAuditor' });
   const msg = syncedDb.messages.find((m) => m.model === 'account.tax' && m.res_id === tax.id && m.field === 'invoice_repartition_line_ids');
   assert.ok(msg);
   assert.equal(msg.company_id, 1);
   assert.equal(msg.author, 'ServerAuditor');
   assert.equal(msg.field, 'invoice_repartition_line_ids');
+  assert.match(String(msg.new_value ?? ''), /Renamed Repartition Account/);
+  assert.match(msg.body, /Renamed Repartition Account/);
   assert.ok(msg.body.length > 0 && msg.body.length <= 10000);
 });
 

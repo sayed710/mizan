@@ -824,7 +824,7 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
     );
     if (!eligible) return null;
     const formatted = formatTrackingChange(db, m.model, field, storedRec[field], finalRec[field], afterDb);
-    if (!formatted || formatted.old_value.slice(0, 1000) !== oldValue || formatted.new_value.slice(0, 1000) !== newValue) {
+    if (!formatted) {
       return null;
     }
     const { company_id: _clientCompanyId, ...cleanM } = m;
@@ -834,6 +834,8 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
     return {
       ...cleanM,
       ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
+      old_value: formatted.old_value.slice(0, 1000),
+      new_value: formatted.new_value.slice(0, 1000),
       body: formatted.body.slice(0, 10000),
     };
   }

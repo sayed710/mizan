@@ -728,7 +728,8 @@ function hasTaxReference(lines, taxId) {
 function isTaxUsed(db, taxId) {
   if (!db || !taxId) return false;
   const moves = db.records?.['account.move'] ?? [];
-  if (moves.some((m) => hasTaxReference(m?.line_ids, taxId) || hasTaxReference(m?.invoice_line_ids, taxId))) {
+  const hasMoveTax = (lines) => Array.isArray(lines) && lines.some((l) => lineTaxIds(l).includes(taxId));
+  if (moves.some((m) => hasMoveTax(m?.line_ids) || hasMoveTax(m?.invoice_line_ids))) {
     return true;
   }
   const recModels = db.records?.['account.reconcile.model'] ?? [];
