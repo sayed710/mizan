@@ -3648,7 +3648,7 @@ export const accountingModels = {
       account_type: { type: 'selection', label: 'Type', options: ACCOUNT_TYPES, tracking: true },
       include_initial_balance: { type: 'boolean', label: 'Bring Accounts Balance Forward', readonly: true, compute: includeInitialBalance },
       non_trade: { type: 'boolean', label: 'Non Trade', hideWhen: (r) => !canBeNonTrade(r) },
-      note: { type: 'text', label: 'Internal Notes', tracking: true },
+      note: { type: 'text', label: 'Internal Notes' },
       currency_id: {
         type: 'many2one',
         relation: 'res.currency',
