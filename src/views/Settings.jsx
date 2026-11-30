@@ -560,7 +560,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
         </div>
       )}
 
-      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show contact warnings on quotations and sales orders.">
+      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
         <input
           id="group_warning_sale"
           type="checkbox"
