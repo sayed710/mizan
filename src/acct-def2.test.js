@@ -361,7 +361,8 @@ test('DEF-1: Wizard blocks repeat submit, dismissal, and field edits while async
   }
 });
 
-test('DEF-1: pending server save in Generate Entries blocks dismissal and stale responses never affect a replacement wizard', async () => {
+test('DEF-1: pending server save in Generate Entries blocks dismissal and stale responses never affect a replacement wizard', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-16T12:00:00Z') });
   const { makeEl } = setupDom();
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');

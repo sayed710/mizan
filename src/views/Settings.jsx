@@ -605,6 +605,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
                 onChange={(e) => onWriteCompany({ three_way_matching: e.target.checked })} />
             </SettingRow>
           )}
+          <SettingRow id="group_warning_purchase" label="Vendor Warnings" description="Show vendor warnings on purchase orders and vendor bills.">
+            <input id="group_warning_purchase" type="checkbox" checked={db.settings?.group_warning_purchase === true} disabled={readOnly}
+              onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_warning_purchase: checked })); }} />
+          </SettingRow>
         </div>
       )}
 
