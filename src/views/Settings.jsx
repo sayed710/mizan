@@ -7,6 +7,7 @@ import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency 
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
+import { cashBasisEnabled } from '../models/cash-basis-setting.js';
 
 const isDb = (x) => x && typeof x === 'object' && x.records && typeof x.records === 'object' && x.seq && Array.isArray(x.messages);
 
@@ -282,7 +283,8 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
   const hasField = (name) => Boolean(fields[name]);
   const taxesByUse = (use) => (db.records['account.tax'] ?? [])
     .filter((tax) => tax.active !== false && tax.type_tax_use === use && (!tax.company_id || !company || tax.company_id === company.id));
-  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
+  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
+  const cashBasis = cashBasisEnabled(db, company);
   const showCurrencies = hasField('currency_id') || !company;
   const showCustomerPayments = hasField('invoice_qr') || hasField('company_iban');
   const showVendorBills = hasField('three_way_matching') || hasField('autopost_bills');
@@ -367,7 +369,13 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
               </select>
             </SettingRow>
           )}
-          {hasField('tax_cash_basis_journal_id') && (
+          {hasField('tax_exigibility') && (
+            <SettingRow id="tax_exigibility" label="Cash Basis" description="Allow taxes to be configured on a cash basis.">
+              <input id="tax_exigibility" type="checkbox" checked={cashBasis} disabled={readOnly || !company}
+                onChange={(e) => onWriteCompany({ tax_exigibility: e.target.checked })} />
+            </SettingRow>
+          )}
+          {hasField('tax_cash_basis_journal_id') && (!hasField('tax_exigibility') || cashBasis) && (
             <SettingRow id="tax_cash_basis_journal_id" label="Cash Basis Journal" description="General journal used for cash-basis tax release entries.">
               <select id="tax_cash_basis_journal_id" disabled={readOnly || !company} value={company?.tax_cash_basis_journal_id ?? ''}
                 onChange={(e) => onWriteCompany({ tax_cash_basis_journal_id: e.target.value ? Number(e.target.value) : null })}>

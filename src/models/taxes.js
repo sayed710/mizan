@@ -2,6 +2,7 @@
 import { getActiveCompany, nextSequence, read, search } from '../orm.js';
 import { allocateCents, roundCurrency } from '../money.js';
 
+import { cashBasisEnabled } from './cash-basis-setting.js';
 import { configuredAccount } from './configured-account.js';
 import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 
@@ -848,6 +849,16 @@ export const taxModels = {
       if (after.cash_basis_transition_account_id || after.tax_exigibility === 'on_payment') {
         try { configuredAccount(db, after.cash_basis_transition_account_id, after.company_id, 'cash basis transition', after.name); } catch (error) { return error.message; }
       }
+      if (after.tax_exigibility === 'on_payment' && after.active !== false) {
+        const activatingOnPayment = !before
+          || before.tax_exigibility !== 'on_payment'
+          || (before.company_id ?? 1) !== (after.company_id ?? 1)
+          || before.active === false;
+        if (activatingOnPayment) {
+          const targetCompany = read(db, 'res.company', after.company_id ?? 1);
+          if (targetCompany?.tax_exigibility === false) return 'Enable Cash Basis for the tax company first';
+        }
+      }
       const group = after.tax_group_id ? read(db, 'account.tax.group', after.tax_group_id) : null;
       if (group?.company_id && group.company_id !== (after.company_id ?? 1)) return 'The tax group must belong to the tax company';
       for (const row of [...(after.invoice_repartition_line_ids ?? []), ...(after.refund_repartition_line_ids ?? [])]) {
@@ -925,7 +936,13 @@ export const taxModels = {
       },
       include_base_amount: { type: 'boolean', label: 'Affect Base of Subsequent Taxes' },
       is_base_affected: { type: 'boolean', label: 'Base Affected by Previous Taxes' },
-      tax_exigibility: { type: 'selection', label: 'Tax Exigibility', tracking: true, options: [['on_invoice', 'Based on Invoice'], ['on_payment', 'Based on Payment']] },
+      tax_exigibility: {
+        type: 'selection',
+        label: 'Tax Exigibility',
+        tracking: true,
+        options: [['on_invoice', 'Based on Invoice'], ['on_payment', 'Based on Payment']],
+        hideWhen: (r, db) => r?.amount_type === 'group' || (!cashBasisEnabled(db, r?.company_id ?? db?.settings?.current_company_id ?? 1) && r?.tax_exigibility !== 'on_payment'),
+      },
       cash_basis_transition_account_id: {
         type: 'many2one',
         relation: 'account.account',
