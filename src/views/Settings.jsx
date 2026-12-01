@@ -627,6 +627,104 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
         </div>
       )}
 
+      {/** Default Accounts block – rows defined once, rendered with inline selects (no nested component). */
+        (() => {
+          /** Company currency id from the currency_id FK on the company record. */
+          const companyCurrencyId = company?.currency_id ?? null;
+
+          const defaultAccountRows = [
+            {
+              field: 'income_currency_exchange_account_id',
+              label: fields['income_currency_exchange_account_id']?.label ?? 'Currency Exchange Gain Account',
+              description: 'Default income account for realized foreign-currency exchange gains.',
+              candidateFn: (a) => ['income', 'income_other'].includes(a.account_type),
+            },
+            {
+              field: 'expense_currency_exchange_account_id',
+              label: fields['expense_currency_exchange_account_id']?.label ?? 'Currency Exchange Loss Account',
+              description: 'Default expense account for realized foreign-currency exchange losses.',
+              candidateFn: (a) => ['expense', 'expense_other'].includes(a.account_type),
+            },
+            {
+              field: 'account_journal_suspense_account_id',
+              label: fields['account_journal_suspense_account_id']?.label ?? 'Bank Suspense Account',
+              description: 'Default suspense account for journals without their own. Set a suspense account on a journal to override it.',
+              candidateFn: (a) => ['asset_current', 'liability_current'].includes(a.account_type),
+            },
+            {
+              field: 'transfer_account_id',
+              label: fields['transfer_account_id']?.label ?? 'Internal Transfer Account',
+              description: 'Reconcilable current-asset account used as the transit counterpart for internal bank transfers.',
+              candidateFn: (a) =>
+                a.account_type === 'asset_current' &&
+                a.reconcile === true &&
+                (!a.currency_id || a.currency_id === companyCurrencyId),
+            },
+            {
+              field: 'income_early_payment_discount_account_id',
+              label: fields['income_early_payment_discount_account_id']?.label ?? 'Early Payment Discount Income Account',
+              description: 'Account for discounts received on vendor bills.',
+              candidateFn: (a) => ['income', 'income_other', 'expense', 'expense_other'].includes(a.account_type),
+            },
+            {
+              field: 'expense_early_payment_discount_account_id',
+              label: fields['expense_early_payment_discount_account_id']?.label ?? 'Early Payment Discount Expense Account',
+              description: 'Account for discounts granted on customer invoices.',
+              candidateFn: (a) => ['income', 'income_other', 'expense', 'expense_other'].includes(a.account_type),
+            },
+          ].filter(({ field }) => hasField(field));
+
+          if (!defaultAccountRows.length) return null;
+
+          const acctLabel = (a) => (a.code ? `${a.code} ${a.name}` : a.name);
+
+          return (
+            <div className="settings-block" data-block="default_accounts">
+              <h3>{t('Default Accounts')}</h3>
+              {defaultAccountRows.map(({ field, label, description, candidateFn }) => {
+                const currentId = company?.[field] ?? null;
+                const candidates = company ? companyAccounts.filter(candidateFn) : [];
+                const inCandidates = candidates.some((a) => a.id === currentId);
+                // Show a disabled ghost option only when company exists and the stored account
+                // is shared/owned by the company (no foreign-company name exposure).
+                const ghostAccount = company && currentId && !inCandidates
+                  ? (db.records['account.account'] ?? []).find(
+                      (a) => a.id === currentId && (!a.company_id || a.company_id === company.id)
+                    )
+                  : null;
+                const selectedValue = ghostAccount
+                  ? currentId
+                  : (currentId && inCandidates
+                    ? currentId
+                    : (currentId && !ghostAccount ? 'unavailable' : ''));
+                return (
+                  <SettingRow key={field} id={field} label={label} description={description}>
+                    <select
+                      id={field}
+                      disabled={readOnly || !company}
+                      value={selectedValue}
+                      onChange={(e) => onWriteCompany({ [field]: e.target.value ? (e.target.value === 'unavailable' ? null : Number(e.target.value)) : null })}
+                    >
+                      <option value="">{t('None')}</option>
+                      {ghostAccount && (
+                        <option value={currentId} disabled>
+                          {acctLabel(ghostAccount)}{ghostAccount.active === false ? ` (${t('Archived')})` : ` (${t('Current')})`}
+                        </option>
+                      )}
+                      {currentId && !inCandidates && !ghostAccount && (
+                        <option value="unavailable" disabled>{t('Unavailable')}</option>
+                      )}
+                      {candidates.map((a) => (
+                        <option key={a.id} value={a.id}>{acctLabel(a)}</option>
+                      ))}
+                    </select>
+                  </SettingRow>
+                );
+              })}
+          </div>
+        );
+      })()}
+
       {showFiscalPeriods && (
         <div className="settings-block" data-block="fiscal_periods">
           <h3>{t('Fiscal Periods')}</h3>

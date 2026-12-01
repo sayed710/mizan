@@ -60,11 +60,11 @@ test('Accounting Settings renders Odoo block order with descriptions, currency l
     const blocks = collect(accountingSection, (n) => props(n)?.['data-block']);
     assert.deepEqual(
       blocks.map((b) => props(b)['data-block']),
-      ['taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
+      ['taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'default_accounts', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
     );
     assert.deepEqual(
       blocks.map((b) => find(b, (n) => n.tagName === 'H3')?.textContent),
-      ['Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
+      ['Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Default Accounts', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
     );
 
     const rows = collect(accountingSection, (n) => props(n)?.['data-setting']);
@@ -256,6 +256,78 @@ test('Settings Accounting labels and descriptions have Arabic translations in i1
     'Prevent altering posted entries, logs and sequences once permanently enabled.',
   ]) {
     assert.ok(i18nSrc.includes(key), `i18n includes translation for "${key}"`);
+  }
+});
+
+test('Default Accounts options are scoped to the active company, eligible defaults persist via onChange, exchange journal stays present, and transfer picker accepts same-currency reconcilable current assets but rejects foreign forced currency', async () => {
+  const { create: createRec, read: readRec } = await import('./orm.js');
+  const ctx = await renderSettings((base) => {
+    // Ensure a reconcilable asset_current account with same currency exists for transfer picker tests
+    const company = (base.records['res.company'] ?? []).find((c) => c.id === (base.settings?.current_company_id ?? 1));
+    const companyCurrencyId = company?.currency_id ?? null;
+    // Add a reconcilable transfer account (same currency as company)
+    const withTransfer = createRec(base, 'account.account', {
+      code: '101500',
+      name: 'Internal Transfer Clearing',
+      account_type: 'asset_current',
+      reconcile: true,
+      currency_id: companyCurrencyId,
+      company_id: company?.id ?? 1,
+      active: true,
+    });
+    return withTransfer.db;
+  });
+  try {
+    const db0 = ctx.getDb();
+    const accounts = (db0.records['account.account'] ?? []);
+    const company = (db0.records['res.company'] ?? []).find((c) => c.id === (db0.settings?.current_company_id ?? 1));
+    assert.ok(company, 'Active company record exists');
+
+    // 1. Options in Default Accounts pickers must be scoped to the active company (no other-company-only accounts)
+    const transferSelect = ctx.control('transfer_account_id');
+    assert.ok(transferSelect, 'transfer_account_id select renders');
+    // All rendered option values must correspond to accounts visible to this company
+    const optionValues = collect(transferSelect, (n) => n.tagName === 'OPTION')
+      .map((o) => Number(props(o)?.value))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    for (const id of optionValues) {
+      const acct = accounts.find((a) => a.id === id);
+      assert.ok(acct, `Option account ${id} exists`);
+      assert.ok(!acct.company_id || acct.company_id === company.id, `Option account ${id} belongs to active company or is shared`);
+    }
+
+    // 2. A known eligible transfer account (asset_current, reconcile, same currency) persists via onChange
+    const eligibleTransfer = accounts.find(
+      (a) => a.account_type === 'asset_current' && a.reconcile === true &&
+        (!a.company_id || a.company_id === company.id) &&
+        (!a.currency_id || a.currency_id === company.currency_id) &&
+        a.active !== false,
+    );
+    assert.ok(eligibleTransfer, 'An eligible transfer account exists in setup db');
+    assert.ok(optionValues.includes(eligibleTransfer.id), 'Eligible transfer account appears in picker options');
+    await ctx.React.act(async () => props(transferSelect).onChange({ target: { value: String(eligibleTransfer.id) } }));
+    assert.equal(readRec(ctx.getDb(), 'res.company', company.id).transfer_account_id, eligibleTransfer.id,
+      'Eligible transfer account persists to active company');
+
+    // 3. Currency Exchange Difference Journal remains present in the Currencies block
+    const exchSelect = ctx.control('currency_exchange_journal_id');
+    assert.ok(exchSelect, 'currency_exchange_journal_id select renders');
+
+    // 4. Transfer picker must reject accounts with a foreign forced currency (currency_id pointing to a different currency)
+    const companyCurrencyId = company.currency_id ?? null;
+    const foreignForcedCurrencyAcct = accounts.find(
+      (a) => a.account_type === 'asset_current' && a.reconcile === true &&
+        (!a.company_id || a.company_id === company.id) &&
+        a.currency_id && a.currency_id !== companyCurrencyId &&
+        a.active !== false,
+    );
+    if (foreignForcedCurrencyAcct) {
+      const optionIds = collect(transferSelect, (n) => n.tagName === 'OPTION').map((o) => Number(props(o)?.value));
+      assert.ok(!optionIds.includes(foreignForcedCurrencyAcct.id),
+        'Foreign forced-currency account must not appear in transfer picker options');
+    }
+  } finally {
+    await ctx.cleanup();
   }
 });
 
