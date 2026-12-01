@@ -11,6 +11,8 @@ import { importStatement, importStatementLines, parseCamtBalances } from './mode
 import { bookToAccount, reconcileWith, unreconcile } from './models/bank.js';
 import { closeStatement, roundStatementAmount } from './models/bankstatement.js';
 import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accounting.js';
+import { addDays, today } from './models/common.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { applyDiff, diffDb } from './sync.js';
 import { t } from './i18n.js';
 import { find, setupDom } from './test-support/dom.js';
@@ -969,20 +971,23 @@ test('Finding 9: Older imports do not inherit balances from future statements', 
   let db = seed();
   const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank');
   const defaults = { journal_id: bankJournal.id };
+  // Use dates after seed()'s opening balance (<= today - 60) and before seed()'s later bank payments (>= today - 10)
+  const futurePosted = addDays(today(), -20).replaceAll('-', '');
+  const olderPosted = addDays(today(), -40).replaceAll('-', '');
 
-  // 1. Import a future statement on 2026-10-01 with balance 500
+  // 1. Import a future statement with balance 500
   const FUTURE_OFX = `OFXHEADER:100
 <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
-<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261001<TRNAMT>100.00<FITID>FUT-1<NAME>Future</STMTTRN></BANKTRANLIST>
+<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${futurePosted}<TRNAMT>100.00<FITID>FUT-1<NAME>Future</STMTTRN></BANKTRANLIST>
 <LEDGERBAL><BALAMT>500.00</BALAMT></LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
 
   const res1 = importStatement(db, 'future.ofx', FUTURE_OFX, defaults);
   db = res1.db;
 
-  // 2. Import an older statement on 2026-08-01 without balances
+  // 2. Import an older statement without balances
   const OLD_OFX = `OFXHEADER:100
 <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
-<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260801<TRNAMT>50.00<FITID>OLD-1<NAME>Older</STMTTRN></BANKTRANLIST>
+<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${olderPosted}<TRNAMT>50.00<FITID>OLD-1<NAME>Older</STMTTRN></BANKTRANLIST>
 </STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
 
   const res2 = importStatement(db, 'older.ofx', OLD_OFX, defaults);
@@ -1121,6 +1126,8 @@ test('Finding 13: Closing foreign-currency cash statement books difference prope
     db = res.db;
     eur = read(db, 'res.currency', res.id);
   }
+  // rates are seeded explicitly so the test does not depend on today's date
+  db = upsertCurrencyRate(db, eur.id, { date: '2026-09-28', rate: 0.92 });
 
   const baseCash = search(db, 'account.journal').find((j) => j.type === 'cash');
   const profitAccount = search(db, 'account.account').find((a) => a.code === '450000');

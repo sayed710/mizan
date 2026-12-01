@@ -3,6 +3,7 @@ import { register } from 'node:module';
 import assert from 'node:assert/strict';
 import { seed } from './seed.js';
 import { create, read, write } from './orm.js';
+import { addUtcDays, shiftMonth, today } from './models/common.js';
 import { accountId } from './models/ledger.js';
 import { models } from './registry.js';
 import { menusFor } from './models/index.js';
@@ -412,10 +413,16 @@ test('ordinary invoice-reset reversals are preserved and do not revive cancelled
   const confirmBtn = models['account.move'].form.buttons.find((b) => b.label === 'Confirm');
 
   // Create an invoice with deferral spanning past and future relative to today() so only first period posts on confirm
+  const curDate = today();
+  const curMonthStart = `${curDate.slice(0, 7)}-01`;
+  const curMonthEnd = addUtcDays(shiftMonth(curMonthStart, 1), -1);
+  const startDate = curDate === curMonthEnd ? curMonthStart : shiftMonth(curMonthStart, -1);
+  const firstPeriodEnd = addUtcDays(shiftMonth(startDate, 1), -1);
+  const endDate = addUtcDays(shiftMonth(startDate, 3), -1);
   const invRes = create(db, 'account.move', {
     move_type: 'out_invoice',
     partner_id: 1,
-    invoice_date: '2026-10-01',
+    invoice_date: startDate,
     invoice_line_ids: [
       {
         name: 'Quarterly Subscription',
@@ -423,8 +430,8 @@ test('ordinary invoice-reset reversals are preserved and do not revive cancelled
         price_unit: 300,
         tax: 0,
         account_id: accountId(db, '400000'),
-        deferred_start_date: '2026-10-01',
-        deferred_end_date: '2026-12-31',
+        deferred_start_date: startDate,
+        deferred_end_date: endDate,
       },
     ],
   });
@@ -449,14 +456,14 @@ test('ordinary invoice-reset reversals are preserved and do not revive cancelled
   assert.equal(migratedSched.board[0].credit_adjustments, undefined);
 
   // scheduleAsOf on cancelledSched does not reopen it
-  const asOf = scheduleAsOf(migrated, migratedSched, '2026-10-31');
+  const asOf = scheduleAsOf(migrated, migratedSched, firstPeriodEnd);
   assert.equal(asOf.state, 'cancel');
 
   // Repost invoice
   curDb = confirmBtn.run(migrated, read(migrated, 'account.move', invRes.id)).db;
 
-  // Oct deferredReport does not double-count the old cancelled schedule
-  const octReport = reports.deferredReport(curDb, { from: '2026-10-01', to: '2026-10-31', company_id: 1 }, 'revenue');
+  // First-period deferredReport does not double-count the old cancelled schedule
+  const octReport = reports.deferredReport(curDb, { from: startDate, to: firstPeriodEnd, company_id: 1 }, 'revenue');
   assert.equal(octReport.length, 1);
   assert.equal(octReport[0].total, 300);
 });
