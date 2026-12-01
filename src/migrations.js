@@ -30,6 +30,7 @@ import { deferredEntryTypeForKind, mapLegacyDeferredGenerationMethod, normalizeD
 import { formatTaxReturnName } from './models/taxreturn.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
+import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -2642,9 +2643,10 @@ MIGRATIONS.push({ version: 83, name: 'accounting-report-options', up: (db) => ({
 })) } }) });
 
 MIGRATIONS.push({ version: 84, name: 'statement-growth-directions', up: migrateStatementGrowthDirections });
+MIGRATIONS.push({ version: 85, name: 'indirect-cash-flow-account-tags', up: ensureIndirectCashFlowTags });
 
 /** Preserve legacy loan entries and account semantics while normalizing the cancelled state. */
-export function migrateLoans85(db) {
+export function migrateLoans86(db) {
   const loans = db.records['account.loan'];
   if (!Array.isArray(loans)) return db;
   return { ...db, records: { ...db.records, 'account.loan': loans.map((loan) => {
@@ -2660,7 +2662,7 @@ export function migrateLoans85(db) {
     };
   }) } };
 }
-MIGRATIONS.push({ version: 85, name: 'loan-entry-history', up: migrateLoans85 });
+MIGRATIONS.push({ version: 86, name: 'loan-entry-history', up: migrateLoans86 });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

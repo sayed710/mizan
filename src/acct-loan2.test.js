@@ -144,12 +144,12 @@ test('close wizard cancels future drafts and preserves already posted moves', ()
 
 test('migration preserves old loan lines and entry references', () => {
   const { db, id } = modernLoan();
-  const legacy = { ...db, schema_version: 84, records: { ...db.records, 'account.loan': [
+  const legacy = { ...db, schema_version: 85, records: { ...db.records, 'account.loan': [
     { id, name: 'Old', state: 'running', principal_account_id: 42, line_ids: [{ date: '2020-01-31', principal: 10, posted: true, move_id: 77 }] },
     { id: id + 1, name: 'Old Cancelled', state: 'cancel', principal_account_id: 42, line_ids: [] },
   ] } };
   const result = migrate(legacy);
-  assert.equal(result.schema_version, 85);
+  assert.equal(result.schema_version, 86);
   assert.deepEqual(result.records['account.loan'][0].line_ids[0], { date: '2020-01-31', principal: 10, posted: true, move_id: 77, generated_move_ids: [77] });
   assert.equal(result.records['account.loan'][1].state, 'cancelled');
 });
@@ -361,11 +361,11 @@ test('Finding 7: confirmation guard rejects generated moves with extra balanced 
   }), /Generated loan entries do not match the schedule/);
 });
 
-test('Finding 8: migration 85 backfills missing interest totals without overwriting existing totals', () => {
+test('Finding 8: migration 86 backfills missing interest totals without overwriting existing totals', () => {
   const { db, id } = legacyLoan();
   const legacy = {
     ...db,
-    schema_version: 84,
+    schema_version: 85,
     records: {
       ...db.records,
       'account.loan': [
