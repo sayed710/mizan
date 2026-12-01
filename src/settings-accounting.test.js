@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { find, setupDom } from './test-support/dom.js';
 import { create, read, search, write } from './orm.js';
-import { models } from './models/index.js';
+import { models, menusFor } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { seed } from './seed.js';
 
@@ -271,4 +271,95 @@ test('Vendor Bills block remains visible when only auto-post is available', asyn
     fields.three_way_matching = saved;
     await ctx.cleanup();
   }
+});
+
+test('Total Rounding checkbox is off in fresh seed, writes global settings, and toggles Rounding Methods link', async () => {
+  const ctx = await renderSettings();
+  try {
+    const checkbox = ctx.control('invoice_cash_rounding_enabled');
+    assert.ok(checkbox, 'Total Rounding checkbox renders');
+    assert.equal(props(checkbox).checked, false);
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, false);
+
+    const findRoundingLink = () => collect(ctx.host, (n) => n.tagName === 'A' && props(n)?.href === '#/accounting/cash-roundings');
+    assert.equal(findRoundingLink().length, 0, 'Rounding Methods link hidden while off');
+
+    await ctx.React.act(async () => {
+      props(checkbox).onChange({ target: { checked: true } });
+    });
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, true);
+    assert.equal(props(ctx.control('invoice_cash_rounding_enabled')).checked, true);
+    assert.equal(findRoundingLink().length, 1, 'Rounding Methods link appears while on');
+
+    await ctx.React.act(async () => {
+      props(ctx.control('invoice_cash_rounding_enabled')).onChange({ target: { checked: false } });
+    });
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, false);
+    assert.equal(props(ctx.control('invoice_cash_rounding_enabled')).checked, false);
+    assert.equal(findRoundingLink().length, 0, 'Rounding Methods link disappears after turning off');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('Total Rounding syncs via diffDb/applyDiff for admin booleans, ignores non-admin/invalid, defaults absent key enabled, and keeps selected invoice method visible', async () => {
+  const { diffDb, applyDiff } = await import('./sync.js');
+  const { invoiceCashRoundingEnabled } = await import('./models/configured-account.js');
+
+  const before = seed();
+  const after = { ...before, settings: { ...before.settings, invoice_cash_rounding_enabled: true } };
+  const diff = diffDb(before, after);
+  assert.equal(diff.settings.invoice_cash_rounding_enabled, true);
+
+  const applied = applyDiff(before, diff, { isAdmin: true });
+  assert.equal(applied.settings.invoice_cash_rounding_enabled, true);
+
+  const nonAdmin = applyDiff(before, diff, { isAdmin: false });
+  assert.equal(nonAdmin.settings.invoice_cash_rounding_enabled, false);
+
+  const invalidPayload = applyDiff(before, { settings: { invoice_cash_rounding_enabled: 'yes' } }, { isAdmin: true });
+  assert.equal(invalidPayload.settings.invoice_cash_rounding_enabled, false);
+
+  const absentKeyDb = { ...before, settings: { ...before.settings } };
+  delete absentKeyDb.settings.invoice_cash_rounding_enabled;
+  assert.equal(invoiceCashRoundingEnabled(absentKeyDb), true);
+
+  const roundingRes = create(before, 'account.cash.rounding', {
+    name: 'Half-Up 0.05',
+    rounding: 0.05,
+    rounding_method: 'HALF-UP',
+    strategy: 'biggest_tax',
+  });
+  const inv = create(roundingRes.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_cash_rounding_id: roundingRes.id,
+  });
+  const invRec = read(inv.db, 'account.move', inv.id);
+  assert.equal(invRec.invoice_cash_rounding_id, roundingRes.id);
+  const cashRoundingField = models['account.move'].fields.invoice_cash_rounding_id;
+  assert.equal(cashRoundingField.hideWhen(invRec, inv.db), false);
+});
+
+test('Accounting rounding menu hides while disabled even with analytic accounting on, while analytic menus and POS leaf remain', async () => {
+  const { visibleAccountingMenus } = await import('./models/analytic-setting.js');
+
+  const db = seed();
+  const company = search(db, 'res.company')[0];
+  const dbAnalyticOn = write(db, 'res.company', company.id, { group_analytic_accounting: true });
+
+  const accountingMenus = menusFor('accounting');
+  const posMenus = menusFor('pos');
+  const leafKeys = (menus) => menus.flatMap((m) => (m.children ? leafKeys(m.children) : [m.key]));
+
+  const visibleDisabled = leafKeys(visibleAccountingMenus(accountingMenus, dbAnalyticOn));
+  assert.ok(!visibleDisabled.includes('cash-roundings'), 'Accounting cash-roundings hidden when disabled');
+  assert.ok(visibleDisabled.includes('analytic-items'), 'Analytic menus remain when analytic accounting is on');
+
+  const dbRoundingOn = { ...dbAnalyticOn, settings: { ...dbAnalyticOn.settings, invoice_cash_rounding_enabled: true } };
+  const visibleEnabled = leafKeys(visibleAccountingMenus(accountingMenus, dbRoundingOn));
+  assert.ok(visibleEnabled.includes('cash-roundings'), 'Accounting cash-roundings visible when enabled');
+
+  const posLeaves = leafKeys(posMenus);
+  assert.ok(posLeaves.includes('cash-roundings'), 'POS cash-rounding leaf exists regardless');
 });
