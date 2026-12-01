@@ -151,18 +151,18 @@ test('dashboard hides journals with show_on_dashboard off and applies color clas
   assert.ok(html.includes('journal-color-3'), 'Colored journal must render its color class');
 });
 
-test('migration 85 backfills color and show_on_dashboard on existing journals', () => {
+test('migration 87 backfills color and show_on_dashboard on existing journals', () => {
   const base = seed();
   const legacy = {
     ...base,
-    schema_version: 84,
+    schema_version: 86,
     records: {
       ...base.records,
       'account.journal': base.records['account.journal'].map(({ color: _c, show_on_dashboard: _s, ...j }) => j),
     },
   };
   const migrated = migrate(legacy, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 85);
+  assert.equal(migrated.schema_version, 87);
   for (const j of migrated.records['account.journal']) {
     assert.equal(j.color, 0);
     assert.equal(j.show_on_dashboard, true);

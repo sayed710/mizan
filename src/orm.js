@@ -6,7 +6,7 @@ import { distributionError } from './analytic_distribution.js';
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 
-export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD' } });
+export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD', invoice_cash_rounding_enabled: false } });
 
 export const nextId = (db, model) => (db.seq[model] ?? 0) + 1;
 
@@ -81,6 +81,11 @@ function locate(list, id) {
   return list.find((x) => x.id === id);
 }
 
+/** One stored field by id without running unrelated compute callbacks. */
+export function readStoredField(db, model, id, field) {
+  return locate(rawRecords(db, model), id)?.[field];
+}
+
 /** One record by id regardless of company (cross-company links still display). */
 export function read(db, model, id) {
   const def = models[model];
@@ -142,7 +147,7 @@ const message = (model, resId, body, kind, record, source, meta = null) => ({
   kind,
   author,
   date: new Date().toISOString(),
-  ...(source ? { source_model: source.model, source_id: source.id, company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(model) ? { company_id: record.company_id || 1 } : {}),
+  ...(source ? { source_model: source.model, source_id: source.id, company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(model) ? { company_id: record.company_id || 1 } : model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}),
   ...(meta && typeof meta === 'object' ? meta : {}),
 });
 
@@ -283,6 +288,36 @@ function lineChangeDetail(oldDb, newDb, field, oldLines, newLines) {
 export function formatTrackingChange(oldDb, model, fieldKey, oldVal, newVal, newDb = oldDb) {
   const field = models[model]?.fields?.[fieldKey];
   if (!field) return null;
+  if (
+    model === 'account.tax'
+    && (fieldKey === 'invoice_repartition_line_ids' || fieldKey === 'refund_repartition_line_ids')
+    && (Array.isArray(newVal) || Array.isArray(oldVal))
+  ) {
+    const kind = fieldKey === 'invoice_repartition_line_ids' ? 'invoice' : 'refund';
+    const withPos = (lines) => (Array.isArray(lines) ? lines : []).map((l, i) => ({
+      ...l,
+      line_id: `${kind}:${i + 1}`,
+      name: `${kind} #${i + 1}`,
+      ordinal: i + 1,
+    }));
+    // Synthetic keys (line_id, name, ordinal) reflect the order of stored arrays and aren't persisted.
+    const repartField = {
+      ...field,
+      fields: {
+        ...field.fields,
+        line_id: { type: 'char' },
+        ordinal: { type: 'integer', label: 'Line' },
+      },
+    };
+    const detail = lineChangeDetail(oldDb, newDb, repartField, withPos(oldVal), withPos(newVal));
+    if (detail) {
+      return {
+        body: `${field.label}: ${detail.parts.join('; ')}`,
+        old_value: detail.old.join('; ') || '—',
+        new_value: detail.new.join('; ') || '—',
+      };
+    }
+  }
   if ((typeof newVal === 'object' && newVal !== null) || (newVal === null && Array.isArray(oldVal))) {
     const detail = field.type === 'one2many' && field.fields && (Array.isArray(newVal) || Array.isArray(oldVal))
       ? lineChangeDetail(oldDb, newDb, field, oldVal ?? [], newVal ?? []) : null;
@@ -458,10 +493,18 @@ export function unlink(db, model, ids) {
   if (blocked) throw new Error(blocked);
   const removed = (db.records[model] ?? []).filter((r) => drop.has(r.id));
   const retainAuditOnDelete = Boolean(models[model].auditDelete);
+  const removedAccountCompany = model === 'account.account'
+    ? new Map(removed.filter((r) => Number.isInteger(r.company_id) && r.company_id > 0).map((r) => [r.id, r.company_id]))
+    : null;
+  const baseMessages = removedAccountCompany?.size
+    ? db.messages.map((m) => (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && removedAccountCompany.has(m.res_id)
+      ? { ...m, company_id: removedAccountCompany.get(m.res_id) }
+      : m))
+    : db.messages;
   const next = {
     ...db,
     records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) },
-    messages: retainAuditOnDelete ? [...db.messages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id))),
+    messages: retainAuditOnDelete ? [...baseMessages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id))),
   };
   const result = removed.reduce((acc, r) => models[model].onUnlink?.(acc, r) ?? acc, next);
   // Checked after onUnlink, so records it removes along with these don't block the delete.
@@ -551,7 +594,9 @@ export function groupRecords(db, model, records, name, context = {}) {
       const match = stageList.find((s) => s.name.toLowerCase() === k.toLowerCase() || (k === 'won' && s.is_won));
       if (match) k = match.id;
     }
-    buckets.set(k, [...(buckets.get(k) ?? []), r]);
+    const bucket = buckets.get(k);
+    if (bucket) bucket.push(r);
+    else buckets.set(k, [r]);
   }
   const groups = [...buckets].map(([key, recs]) => ({ key, label: groupLabel(db, field, key), records: recs }));
   if (field.type === 'selection' || isStageRel) return groups;
