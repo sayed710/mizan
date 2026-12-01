@@ -554,6 +554,51 @@ export function incrementPartnerRank(db, partnerId, field) {
   return { ...db, records: { ...db.records, 'res.partner': db.records['res.partner'].map((row) => row.id === id ? { ...row, [field]: 1 } : row) } };
 }
 
+function isAllowedPartner(partner, docCompany) {
+  return Boolean(partner && (!partner.company_id || partner.company_id === docCompany));
+}
+
+function formatWarning(partner) {
+  const msg = typeof partner?.purchase_warn_msg === 'string' ? partner.purchase_warn_msg.trim() : '';
+  if (!msg) return '';
+  const name = typeof partner?.name === 'string' ? partner.name.trim() : '';
+  return name ? `${name}: ${msg}` : msg;
+}
+
+export function vendorWarnings(db, record) {
+  if (!db || db.settings?.group_warning_purchase !== true || !record?.partner_id) {
+    return [];
+  }
+
+  const docCompany = record.company_id ?? db.settings?.current_company_id ?? 1;
+  const vendor = read(db, 'res.partner', record.partner_id);
+  if (!isAllowedPartner(vendor, docCompany)) {
+    return [];
+  }
+
+  const candidates = [vendor];
+  if (vendor.parent_id && vendor.parent_id !== vendor.id) {
+    const parent = read(db, 'res.partner', vendor.parent_id);
+    if (isAllowedPartner(parent, docCompany)) {
+      candidates.push(parent);
+    }
+  }
+
+  const seen = new Set();
+  const warnings = [];
+  for (const partner of candidates) {
+    const message = formatWarning(partner);
+    if (!message || seen.has(message)) continue;
+    seen.add(message);
+    warnings.push({
+      key: `vendor-warning-${partner.id}`,
+      level: 'warning',
+      message,
+    });
+  }
+  return warnings;
+}
+
 export function isRotting(db, model, r) {
   if (!r) return false;
   const stageModel = model === 'crm.lead' ? 'crm.stage' : model === 'project.task' ? 'project.task.type' : null;
@@ -787,6 +832,11 @@ export const crmModels = {
       },
       autopost_bills: { type: 'selection', label: 'Auto-post bills', options: [['always', 'Always'], ['ask', 'Ask after 3 validations without edits'], ['never', 'Never']], default: 'ask', hideWhen: (_r, db) => !read(db, 'res.company', db?.settings?.current_company_id ?? 1)?.autopost_bills },
       property_supplier_payment_term_id: { type: 'many2one', relation: 'account.payment.term', label: 'Supplier Payment Terms' },
+      purchase_warn_msg: {
+        type: 'text',
+        label: 'Warning on Purchase Orders and Bills',
+        hideWhen: (_r, db) => db?.settings?.group_warning_purchase !== true,
+      },
       property_account_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
       property_account_receivable_id: { type: 'many2one', relation: 'account.account', label: 'Receivable Account' },
       property_account_payable_id: { type: 'many2one', relation: 'account.account', label: 'Payable Account' },
@@ -1109,7 +1159,7 @@ export const crmModels = {
           label: 'Sales & Purchase',
           groups: [
             { title: 'Sales', fields: ['user_id', 'property_payment_term_id', 'pricelist_id', 'sale_warn_msg'] },
-            { title: 'Purchase', fields: ['property_supplier_payment_term_id'] },
+            { title: 'Purchase', fields: ['property_supplier_payment_term_id', 'purchase_warn_msg'] },
             { title: 'Misc', fields: ['ref', 'company_id', 'industry_id'] },
           ],
         },
