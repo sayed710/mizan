@@ -971,14 +971,15 @@ test('Finding 9: Older imports do not inherit balances from future statements', 
   let db = seed();
   const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank');
   const defaults = { journal_id: bankJournal.id };
-  // Use dates after seed()'s opening balance (<= today - 60) and before seed()'s later bank payments (>= today - 10)
-  const futurePosted = addDays(today(), -20).replaceAll('-', '');
+  // Invariant: newer statement (today-20) must post after older statement (today-40),
+  // and both must fall after seed()'s opening balance (<= today-60) and before seed()'s later bank payments (>= today-10).
+  const newerPosted = addDays(today(), -20).replaceAll('-', '');
   const olderPosted = addDays(today(), -40).replaceAll('-', '');
 
-  // 1. Import a future statement with balance 500
+  // 1. Import a newer statement with balance 500
   const FUTURE_OFX = `OFXHEADER:100
 <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
-<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${futurePosted}<TRNAMT>100.00<FITID>FUT-1<NAME>Future</STMTTRN></BANKTRANLIST>
+<BANKTRANLIST><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${newerPosted}<TRNAMT>100.00<FITID>FUT-1<NAME>Future</STMTTRN></BANKTRANLIST>
 <LEDGERBAL><BALAMT>500.00</BALAMT></LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
 
   const res1 = importStatement(db, 'future.ofx', FUTURE_OFX, defaults);
