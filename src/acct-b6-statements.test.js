@@ -10,9 +10,9 @@ import { models } from './models/index.js';
 import { importStatement, importStatementLines, parseCamtBalances } from './models/statements.js';
 import { bookToAccount, reconcileWith, unreconcile } from './models/bank.js';
 import { closeStatement, roundStatementAmount } from './models/bankstatement.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accounting.js';
 import { addDays, today } from './models/common.js';
-import { upsertCurrencyRate } from './models/currency.js';
 import { applyDiff, diffDb } from './sync.js';
 import { t } from './i18n.js';
 import { find, setupDom } from './test-support/dom.js';
@@ -1119,7 +1119,7 @@ test('Finding 12: linesByStatement groups lines without quadratic scans', () => 
 
 test('Finding 13: Closing foreign-currency cash statement books difference properly', () => {
   let db = seed();
-  // Ensure EUR currency exists
+  // Ensure EUR currency and an applicable rate on or before the statement date exist
   let eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
   if (!eur) {
     const res = create(db, 'res.currency', { name: 'EUR', symbol: '€', rounding: 0.01 });

@@ -404,7 +404,8 @@ test('migration throws when amount or date cannot be determined rather than gues
   assert.throws(() => migrateDeferralCreditAdjustments(dbNoMove), /Cannot determine move and date/);
 });
 
-test('ordinary invoice-reset reversals are preserved and do not revive cancelled schedules after migration and repost', () => {
+test('ordinary invoice-reset reversals are preserved and do not revive cancelled schedules after migration and repost', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-16T12:00:00Z') });
   let db = write(seed(), 'res.company', 1, {
     deferred_revenue_account_id: accountId(seed(), '212000'),
     deferred_amount_computation_method: 'full_months',

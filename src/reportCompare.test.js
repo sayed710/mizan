@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { create } from './orm.js';
 import { balanceSheet, postEntry, profitAndLoss } from './models/ledger.js';
 import { seed } from './seed.js';
-import { balanceColumns, periodsFor, pnlColumns } from './views/reportCompare.js';
+import { balanceColumns, MAX_PREVIOUS_PERIODS, periodsFor, pnlColumns } from './views/reportCompare.js';
 
 test('monthly comparisons use complete months, including leap February and year rollover', () => {
   assert.deepEqual(periodsFor('month', 'none', '2024-02-29'), [
@@ -137,4 +137,90 @@ test('account detail is a sorted union with zeroes where an account has no perio
   const sheet = balanceColumns(db, earlier);
   assert.deepEqual(sheet.sections[0].rows.find((r) => r.account.code === '199991').values, [0, 100, 100, 100]);
   assert.deepEqual(sheet.sections[1].rows.find((r) => r.account.code === '299991').values, [0, 100, 100, 100]);
+});
+
+test('previous mode supports count for calendar, fiscal, and custom periods with default equivalence', () => {
+  // Default equivalence (omitted count vs count: 1)
+  assert.deepEqual(
+    periodsFor('month', 'previous', '2024-03-31', { count: 1 }),
+    periodsFor('month', 'previous', '2024-03-31'),
+  );
+  assert.deepEqual(
+    periodsFor('custom', 'previous', { from: '2024-03-01', to: '2024-03-31' }, { count: 1 }),
+    periodsFor('custom', 'previous', { from: '2024-03-01', to: '2024-03-31' }),
+  );
+
+  // Calendar: 2 and 3 previous periods (oldest-to-current)
+  assert.deepEqual(periodsFor('month', 'previous', '2024-03-31', { count: 2 }), [
+    { from: '2024-01-01', to: '2024-01-31', label: 'Jan 2024' },
+    { from: '2024-02-01', to: '2024-02-29', label: 'Feb 2024' },
+    { from: '2024-03-01', to: '2024-03-31', label: 'Mar 2024' },
+  ]);
+  assert.deepEqual(periodsFor('quarter', 'previous', '2024-02-29', { count: 3 }), [
+    { from: '2023-04-01', to: '2023-06-30', label: 'Q2 2023' },
+    { from: '2023-07-01', to: '2023-09-30', label: 'Q3 2023' },
+    { from: '2023-10-01', to: '2023-12-31', label: 'Q4 2023' },
+    { from: '2024-01-01', to: '2024-03-31', label: 'Q1 2024' },
+  ]);
+  assert.deepEqual(periodsFor('year', 'previous', '2024-02-29', { count: 2 }), [
+    { from: '2022-01-01', to: '2022-12-31', label: '2022' },
+    { from: '2023-01-01', to: '2023-12-31', label: '2023' },
+    { from: '2024-01-01', to: '2024-12-31', label: '2024' },
+  ]);
+
+  // Fiscal via db
+  const db = seed();
+  assert.deepEqual(
+    periodsFor('month', 'previous', '2024-03-31', { db, count: 1 }),
+    periodsFor('month', 'previous', '2024-03-31', { db }),
+  );
+  assert.deepEqual(periodsFor('month', 'previous', '2024-03-31', { db, count: 2 }), [
+    { from: '2024-01-01', to: '2024-01-31', label: 'Jan 2024' },
+    { from: '2024-02-01', to: '2024-02-29', label: 'Feb 2024' },
+    { from: '2024-03-01', to: '2024-03-31', label: 'Mar 2024' },
+  ]);
+
+  // Custom: whole-calendar-month and inclusive-day
+  assert.deepEqual(periodsFor('custom', 'previous', { from: '2024-03-01', to: '2024-03-31' }, { count: 2 }), [
+    { from: '2024-01-01', to: '2024-01-31', label: '2024-01-01 → 2024-01-31' },
+    { from: '2024-02-01', to: '2024-02-29', label: '2024-02-01 → 2024-02-29' },
+    { from: '2024-03-01', to: '2024-03-31', label: '2024-03-01 → 2024-03-31' },
+  ]);
+  assert.deepEqual(periodsFor('custom', 'previous', { from: '2024-03-10', to: '2024-03-14' }, { count: 3 }), [
+    { from: '2024-02-24', to: '2024-02-28', label: '2024-02-24 → 2024-02-28' },
+    { from: '2024-02-29', to: '2024-03-04', label: '2024-02-29 → 2024-03-04' },
+    { from: '2024-03-05', to: '2024-03-09', label: '2024-03-05 → 2024-03-09' },
+    { from: '2024-03-10', to: '2024-03-14', label: '2024-03-10 → 2024-03-14' },
+  ]);
+
+  // All Dates preserves previous behavior regardless of count
+  assert.deepEqual(periodsFor('all', 'previous', '2024-03-31', { count: 3 }), [{ from: '', to: '9999-12-31', label: 'All Dates' }]);
+});
+
+test('previous mode rejects invalid or out-of-bounds count', () => {
+  assert.equal(MAX_PREVIOUS_PERIODS, 12);
+  for (const invalid of [0, -1, 1.5, NaN, Infinity, '2', 13, 1e9]) {
+    assert.throws(() => periodsFor('month', 'previous', '2024-03-31', { count: invalid }), /valid previous period count/);
+    assert.throws(() => periodsFor('custom', 'previous', { from: '2024-03-01', to: '2024-03-31' }, { count: invalid }), /valid previous period count/);
+  }
+});
+
+test('non-previous modes ignore count even when invalid', () => {
+  const db = seed();
+  for (const mode of ['none', 'lastYear', 'last3']) {
+    for (const ignoredCount of [0, -1, '2', 13]) {
+      assert.deepEqual(
+        periodsFor('month', mode, '2024-03-31', { count: ignoredCount }),
+        periodsFor('month', mode, '2024-03-31'),
+      );
+      assert.deepEqual(
+        periodsFor('month', mode, '2024-03-31', { db, count: ignoredCount }),
+        periodsFor('month', mode, '2024-03-31', { db }),
+      );
+      assert.deepEqual(
+        periodsFor('custom', mode, { from: '2024-03-01', to: '2024-03-31' }, { count: ignoredCount }),
+        periodsFor('custom', mode, { from: '2024-03-01', to: '2024-03-31' }),
+      );
+    }
+  }
 });
