@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { find, setupDom } from './test-support/dom.js';
 import { create, read, search, write } from './orm.js';
-import { models } from './models/index.js';
+import { models, menusFor } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { seed } from './seed.js';
 
@@ -60,11 +60,11 @@ test('Accounting Settings renders Odoo block order with descriptions, currency l
     const blocks = collect(accountingSection, (n) => props(n)?.['data-block']);
     assert.deepEqual(
       blocks.map((b) => props(b)['data-block']),
-      ['taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
+      ['taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'default_accounts', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
     );
     assert.deepEqual(
       blocks.map((b) => find(b, (n) => n.tagName === 'H3')?.textContent),
-      ['Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
+      ['Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Default Accounts', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
     );
 
     const rows = collect(accountingSection, (n) => props(n)?.['data-setting']);
@@ -290,6 +290,78 @@ test('Settings Accounting labels and descriptions have Arabic translations in i1
   }
 });
 
+test('Default Accounts options are scoped to the active company, eligible defaults persist via onChange, exchange journal stays present, and transfer picker accepts same-currency reconcilable current assets but rejects foreign forced currency', async () => {
+  const { create: createRec, read: readRec } = await import('./orm.js');
+  const ctx = await renderSettings((base) => {
+    // Ensure a reconcilable asset_current account with same currency exists for transfer picker tests
+    const company = (base.records['res.company'] ?? []).find((c) => c.id === (base.settings?.current_company_id ?? 1));
+    const companyCurrencyId = company?.currency_id ?? null;
+    // Add a reconcilable transfer account (same currency as company)
+    const withTransfer = createRec(base, 'account.account', {
+      code: '101500',
+      name: 'Internal Transfer Clearing',
+      account_type: 'asset_current',
+      reconcile: true,
+      currency_id: companyCurrencyId,
+      company_id: company?.id ?? 1,
+      active: true,
+    });
+    return withTransfer.db;
+  });
+  try {
+    const db0 = ctx.getDb();
+    const accounts = (db0.records['account.account'] ?? []);
+    const company = (db0.records['res.company'] ?? []).find((c) => c.id === (db0.settings?.current_company_id ?? 1));
+    assert.ok(company, 'Active company record exists');
+
+    // 1. Options in Default Accounts pickers must be scoped to the active company (no other-company-only accounts)
+    const transferSelect = ctx.control('transfer_account_id');
+    assert.ok(transferSelect, 'transfer_account_id select renders');
+    // All rendered option values must correspond to accounts visible to this company
+    const optionValues = collect(transferSelect, (n) => n.tagName === 'OPTION')
+      .map((o) => Number(props(o)?.value))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    for (const id of optionValues) {
+      const acct = accounts.find((a) => a.id === id);
+      assert.ok(acct, `Option account ${id} exists`);
+      assert.ok(!acct.company_id || acct.company_id === company.id, `Option account ${id} belongs to active company or is shared`);
+    }
+
+    // 2. A known eligible transfer account (asset_current, reconcile, same currency) persists via onChange
+    const eligibleTransfer = accounts.find(
+      (a) => a.account_type === 'asset_current' && a.reconcile === true &&
+        (!a.company_id || a.company_id === company.id) &&
+        (!a.currency_id || a.currency_id === company.currency_id) &&
+        a.active !== false,
+    );
+    assert.ok(eligibleTransfer, 'An eligible transfer account exists in setup db');
+    assert.ok(optionValues.includes(eligibleTransfer.id), 'Eligible transfer account appears in picker options');
+    await ctx.React.act(async () => props(transferSelect).onChange({ target: { value: String(eligibleTransfer.id) } }));
+    assert.equal(readRec(ctx.getDb(), 'res.company', company.id).transfer_account_id, eligibleTransfer.id,
+      'Eligible transfer account persists to active company');
+
+    // 3. Currency Exchange Difference Journal remains present in the Currencies block
+    const exchSelect = ctx.control('currency_exchange_journal_id');
+    assert.ok(exchSelect, 'currency_exchange_journal_id select renders');
+
+    // 4. Transfer picker must reject accounts with a foreign forced currency (currency_id pointing to a different currency)
+    const companyCurrencyId = company.currency_id ?? null;
+    const foreignForcedCurrencyAcct = accounts.find(
+      (a) => a.account_type === 'asset_current' && a.reconcile === true &&
+        (!a.company_id || a.company_id === company.id) &&
+        a.currency_id && a.currency_id !== companyCurrencyId &&
+        a.active !== false,
+    );
+    if (foreignForcedCurrencyAcct) {
+      const optionIds = collect(transferSelect, (n) => n.tagName === 'OPTION').map((o) => Number(props(o)?.value));
+      assert.ok(!optionIds.includes(foreignForcedCurrencyAcct.id),
+        'Foreign forced-currency account must not appear in transfer picker options');
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test('Vendor Bills block remains visible when only auto-post is available', async () => {
   const fields = models['res.company'].fields;
   const saved = fields.three_way_matching;
@@ -302,4 +374,95 @@ test('Vendor Bills block remains visible when only auto-post is available', asyn
     fields.three_way_matching = saved;
     await ctx.cleanup();
   }
+});
+
+test('Total Rounding checkbox is off in fresh seed, writes global settings, and toggles Rounding Methods link', async () => {
+  const ctx = await renderSettings();
+  try {
+    const checkbox = ctx.control('invoice_cash_rounding_enabled');
+    assert.ok(checkbox, 'Total Rounding checkbox renders');
+    assert.equal(props(checkbox).checked, false);
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, false);
+
+    const findRoundingLink = () => collect(ctx.host, (n) => n.tagName === 'A' && props(n)?.href === '#/accounting/cash-roundings');
+    assert.equal(findRoundingLink().length, 0, 'Rounding Methods link hidden while off');
+
+    await ctx.React.act(async () => {
+      props(checkbox).onChange({ target: { checked: true } });
+    });
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, true);
+    assert.equal(props(ctx.control('invoice_cash_rounding_enabled')).checked, true);
+    assert.equal(findRoundingLink().length, 1, 'Rounding Methods link appears while on');
+
+    await ctx.React.act(async () => {
+      props(ctx.control('invoice_cash_rounding_enabled')).onChange({ target: { checked: false } });
+    });
+    assert.equal(ctx.getDb().settings.invoice_cash_rounding_enabled, false);
+    assert.equal(props(ctx.control('invoice_cash_rounding_enabled')).checked, false);
+    assert.equal(findRoundingLink().length, 0, 'Rounding Methods link disappears after turning off');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('Total Rounding syncs via diffDb/applyDiff for admin booleans, ignores non-admin/invalid, defaults absent key enabled, and keeps selected invoice method visible', async () => {
+  const { diffDb, applyDiff } = await import('./sync.js');
+  const { invoiceCashRoundingEnabled } = await import('./models/configured-account.js');
+
+  const before = seed();
+  const after = { ...before, settings: { ...before.settings, invoice_cash_rounding_enabled: true } };
+  const diff = diffDb(before, after);
+  assert.equal(diff.settings.invoice_cash_rounding_enabled, true);
+
+  const applied = applyDiff(before, diff, { isAdmin: true });
+  assert.equal(applied.settings.invoice_cash_rounding_enabled, true);
+
+  const nonAdmin = applyDiff(before, diff, { isAdmin: false });
+  assert.equal(nonAdmin.settings.invoice_cash_rounding_enabled, false);
+
+  const invalidPayload = applyDiff(before, { settings: { invoice_cash_rounding_enabled: 'yes' } }, { isAdmin: true });
+  assert.equal(invalidPayload.settings.invoice_cash_rounding_enabled, false);
+
+  const absentKeyDb = { ...before, settings: { ...before.settings } };
+  delete absentKeyDb.settings.invoice_cash_rounding_enabled;
+  assert.equal(invoiceCashRoundingEnabled(absentKeyDb), true);
+
+  const roundingRes = create(before, 'account.cash.rounding', {
+    name: 'Half-Up 0.05',
+    rounding: 0.05,
+    rounding_method: 'HALF-UP',
+    strategy: 'biggest_tax',
+  });
+  const inv = create(roundingRes.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_cash_rounding_id: roundingRes.id,
+  });
+  const invRec = read(inv.db, 'account.move', inv.id);
+  assert.equal(invRec.invoice_cash_rounding_id, roundingRes.id);
+  const cashRoundingField = models['account.move'].fields.invoice_cash_rounding_id;
+  assert.equal(cashRoundingField.hideWhen(invRec, inv.db), false);
+});
+
+test('Accounting rounding menu hides while disabled even with analytic accounting on, while analytic menus and POS leaf remain', async () => {
+  const { visibleAccountingMenus } = await import('./models/analytic-setting.js');
+
+  const db = seed();
+  const company = search(db, 'res.company')[0];
+  const dbAnalyticOn = write(db, 'res.company', company.id, { group_analytic_accounting: true });
+
+  const accountingMenus = menusFor('accounting');
+  const posMenus = menusFor('pos');
+  const leafKeys = (menus) => menus.flatMap((m) => (m.children ? leafKeys(m.children) : [m.key]));
+
+  const visibleDisabled = leafKeys(visibleAccountingMenus(accountingMenus, dbAnalyticOn));
+  assert.ok(!visibleDisabled.includes('cash-roundings'), 'Accounting cash-roundings hidden when disabled');
+  assert.ok(visibleDisabled.includes('analytic-items'), 'Analytic menus remain when analytic accounting is on');
+
+  const dbRoundingOn = { ...dbAnalyticOn, settings: { ...dbAnalyticOn.settings, invoice_cash_rounding_enabled: true } };
+  const visibleEnabled = leafKeys(visibleAccountingMenus(accountingMenus, dbRoundingOn));
+  assert.ok(visibleEnabled.includes('cash-roundings'), 'Accounting cash-roundings visible when enabled');
+
+  const posLeaves = leafKeys(posMenus);
+  assert.ok(posLeaves.includes('cash-roundings'), 'POS cash-rounding leaf exists regardless');
 });

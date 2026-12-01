@@ -1,5 +1,5 @@
 import { analyticAccountingEnabled } from './analytic-setting.js';
-import { incrementPartnerRank } from './crm.js';
+import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryReferenceError } from './country.js';
@@ -11,7 +11,7 @@ import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, 
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedStatementAmount, eligibleCounterpart } from './bank.js';
-import { cashRoundingApplies, cashRoundingError, configuredAccount } from './configured-account.js';
+import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
 import { downPaymentOvercommitted, refreshAdvanceDeductions, syncInvoicedQty } from './sales.js';
@@ -4668,6 +4668,7 @@ export const accountingModels = {
       invoice_cash_rounding_id: {
         type: 'many2one', relation: 'account.cash.rounding', label: 'Cash Rounding',
         domain: (r, move, db) => r.active !== false && cashRoundingApplies(r, move?.company_id ?? 1, move?.currency_id ?? findCompanyCurrencyRecord(db, move?.company_id ?? 1)?.id),
+        hideWhen: (move, db) => !move?.invoice_cash_rounding_id && !invoiceCashRoundingEnabled(db),
       },
       fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
       subscription_id: { type: 'many2one', relation: 'sale.subscription', label: 'Subscription', readonly: true },
@@ -5269,6 +5270,7 @@ export const accountingModels = {
             : unbalancedEntryWarning(db, r);
         return [base, quickEditWarning(db, r)].filter(Boolean).join(' · ') || '';
       },
+      warnings: (r, db) => (r.move_type === 'in_invoice' ? vendorWarnings(db, r) : []),
       groups: (r) => (isInvoice(r)
         ? [
           [{ field: 'partner_id', label: isPurchase(r) ? 'Vendor' : 'Customer' }, ...(isPurchase(r) ? ['purchase_id', { field: 'ref', label: 'Bill Reference' }] : []), 'quick_edit_total_amount'],
