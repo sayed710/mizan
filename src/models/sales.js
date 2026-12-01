@@ -1,4 +1,4 @@
-import { incrementPartnerRank } from './crm.js';
+import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { adjustQuantity, moveValued, revalue } from './valuation.js';
@@ -1112,6 +1112,7 @@ export const salesModels = {
       ],
       ribbon: (r) => (r.receipt_done ? 'Received' : null),
       title: 'name',
+      warnings: (r, db) => vendorWarnings(db, r),
       groups: [['partner_id', 'origin', 'dropship_partner_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'date_planned', 'payment_term_id', 'fiscal_position_id']],
       tabs: [{ label: 'Products', fields: ['order_line'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],

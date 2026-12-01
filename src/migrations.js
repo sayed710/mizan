@@ -30,6 +30,7 @@ import { formatTaxReturnName } from './models/taxreturn.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
+import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -2642,7 +2643,8 @@ MIGRATIONS.push({ version: 83, name: 'accounting-report-options', up: (db) => ({
 })) } }) });
 
 MIGRATIONS.push({ version: 84, name: 'statement-growth-directions', up: migrateStatementGrowthDirections });
-MIGRATIONS.push({ version: 85, name: 'revaluation-defaults', up: (db) => {
+MIGRATIONS.push({ version: 85, name: 'indirect-cash-flow-account-tags', up: ensureIndirectCashFlowTags });
+MIGRATIONS.push({ version: 88, name: 'revaluation-defaults', up: (db) => {
   const journalsById = new Map((db.records['account.journal'] ?? []).map((j) => [j.id, j]));
   const accountsById = new Map((db.records['account.account'] ?? []).map((a) => [a.id, a]));
   return {

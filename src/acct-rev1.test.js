@@ -462,16 +462,16 @@ test('pre-change revaluation adjustment pairs without revaluation_options pass v
   assert.equal(isRevaluationMovePair(legacyDb, tampered, reversal), false);
 });
 
-test('migration 85 skips archived default general journal and archived exchange accounts so company saves remain valid', () => {
+test('migration 88 skips archived default general journal and archived exchange accounts so company saves remain valid', () => {
   let db = seed();
   const archivedGeneral = create(db, 'account.journal', { name: 'Archived Gen', code: 'AGNJ', type: 'general', company_id: 1, active: false });
   const archivedIncome = create(archivedGeneral.db, 'account.account', { code: '450166', name: 'Archived Gain', account_type: 'income_other', company_id: 1, active: false });
   const archivedExpense = create(archivedIncome.db, 'account.account', { code: '690166', name: 'Archived Loss', account_type: 'expense_other', company_id: 1, active: false });
   db = archivedExpense.db;
 
-  const preV85ArchivedAccounts = {
+  const preV88ArchivedAccounts = {
     ...db,
-    schema_version: 84,
+    schema_version: 87,
     records: {
       ...db.records,
       'res.company': db.records['res.company'].map((c) => (c.id !== 1 ? c : {
@@ -485,16 +485,16 @@ test('migration 85 skips archived default general journal and archived exchange 
       })),
     },
   };
-  const migratedWithArchivedAccounts = migrate(preV85ArchivedAccounts);
+  const migratedWithArchivedAccounts = migrate(preV88ArchivedAccounts);
   const compArchivedAccounts = read(migratedWithArchivedAccounts, 'res.company', 1);
   assert.equal(compArchivedAccounts.account_revaluation_journal_id, null);
   assert.equal(compArchivedAccounts.account_revaluation_income_provision_account_id, null);
   assert.equal(compArchivedAccounts.account_revaluation_expense_provision_account_id, null);
 
   // With only default_general_journal_id archived (which companyGuard allows on legacy records), unrelated company writes still succeed.
-  const preV85ArchivedJournal = {
+  const preV88ArchivedJournal = {
     ...db,
-    schema_version: 84,
+    schema_version: 87,
     records: {
       ...db.records,
       'res.company': db.records['res.company'].map((c) => (c.id !== 1 ? c : {
@@ -506,7 +506,7 @@ test('migration 85 skips archived default general journal and archived exchange 
       })),
     },
   };
-  const migrated = migrate(preV85ArchivedJournal);
+  const migrated = migrate(preV88ArchivedJournal);
   assert.equal(read(migrated, 'res.company', 1).account_revaluation_journal_id, null);
   const renamed = write(migrated, 'res.company', 1, { name: 'Updated Co Name' });
   assert.equal(read(renamed, 'res.company', 1).name, 'Updated Co Name');
