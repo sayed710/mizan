@@ -9,7 +9,7 @@ import { money } from '../ui.jsx';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
-import { periodsFor, selectedOptionIds } from './reportCompare.js';
+import { MAX_PREVIOUS_PERIODS, periodsFor, selectedOptionIds } from './reportCompare.js';
 import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
@@ -80,12 +80,18 @@ export function reportHierarchyRows(db, line, openCodes) {
   return rows;
 }
 
+export function displayPeriodArray(items, reverse = false) {
+  return reverse ? [...items].reverse() : items;
+}
+
 /** Build structured CSV/XLSX rows from computed report data (preserving hierarchy indentation and numeric values). */
 export function configurableReportExportRows(data, openCodes = new Set(), unit = 'decimals') {
   if (!data) return [];
-  const headerLabels = [...data.headers, ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])]
+  const reversePeriods = Boolean(data.reversePeriods);
+  const headers = displayPeriodArray(data.headers, reversePeriods);
+  const headerLabels = [...headers, ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])]
     .map((header) => header.split(' ').map((part) => t(part)).join(' '));
-  if (data.unitLabel) for (let index = 0; index < data.headers.length; index++) headerLabels[index] += ` (${data.unitLabel})`;
+  if (data.unitLabel) for (let index = 0; index < headers.length; index++) headerLabels[index] += ` (${data.unitLabel})`;
   const rows = [[t('Report Lines'), ...headerLabels]];
   const formatVariance = (variance) => (
     data.showVariance
@@ -95,18 +101,20 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const indent = (depth, label) => `${'  '.repeat(Math.max(0, Number(depth) || 0))}${label}`;
   for (const line of data.rows) {
     const depth = Number(line.depth) || 0;
+    const lineValues = displayPeriodArray(line.values, reversePeriods);
     rows.push([
       indent(depth, t(line.name)),
-      ...line.values.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
-      ...(data.lineComparison ? [linePercentage(line.values[0], data.baseValue) == null ? '' : `${linePercentage(line.values[0], data.baseValue)}${t('%')}`] : []),
+      ...lineValues.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
+      ...(data.lineComparison ? [linePercentage(lineValues[0], data.baseValue) == null ? '' : `${linePercentage(lineValues[0], data.baseValue)}${t('%')}`] : []),
       ...formatVariance(line.variance),
     ]);
     if (isExpandableLine(line) && openCodes?.has(reportLineKey(line))) {
       for (const acc of data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))) {
+        const accValues = displayPeriodArray(acc.values, reversePeriods);
         rows.push([
           indent(depth + acc.depth, acc.group ? `${acc.group.code_prefix_start ?? ''} ${acc.group.name}` : `${acc.account.code} ${acc.account.name}`),
-          ...acc.values.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
-          ...(data.lineComparison ? [linePercentage(acc.values[0], data.baseValue) == null ? '' : `${linePercentage(acc.values[0], data.baseValue)}${t('%')}`] : []),
+          ...accValues.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
+          ...(data.lineComparison ? [linePercentage(accValues[0], data.baseValue) == null ? '' : `${linePercentage(accValues[0], data.baseValue)}${t('%')}`] : []),
           ...formatVariance(acc.variance),
         ]);
       }
@@ -124,6 +132,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const [companyId, setCompanyId] = useState('all');
   const [periodKey, setPeriodKey] = useState(initialPeriodKey);
   const [comparison, setComparison] = useState('none');
+  const [previousPeriods, setPreviousPeriods] = useState('1');
+  const [periodOrder, setPeriodOrder] = useState('desc');
   const [roundingUnit, setRoundingUnit] = useState('decimals');
   const [hierarchy, setHierarchy] = useState(initialReport?.filter_hierarchy === 'by_default');
   const [baseLine, setBaseLine] = useState('');
@@ -207,8 +217,15 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       : reportPeriodRange(companyDb, preset, { companyId: periodCompanyId, offset: periodKey.startsWith('previous_') ? -1 : 0 });
   const comparable = periodKey !== 'all';
   const activePeriodKey = ['month', 'quarter', 'year'].includes(periodKey) ? periodKey : 'custom';
-  const periodError = customPeriodError(activePeriodKey, period, { requireFrom: report.filter_date_range !== false && comparable && comparison !== 'none' && comparison !== 'report_line' });
-  const canComputePeriods = !periodError;
+  const hasDateComparison = comparable && comparison !== 'none' && comparison !== 'report_line';
+  const parsedPreviousPeriods = Number(previousPeriods);
+  const isValidPreviousPeriods = previousPeriods !== '' && Number.isInteger(parsedPreviousPeriods) && parsedPreviousPeriods >= 1 && parsedPreviousPeriods <= MAX_PREVIOUS_PERIODS;
+  const previousPeriodError = hasDateComparison && comparison === 'previous' && !isValidPreviousPeriods
+    ? 'Choose a valid previous period count'
+    : null;
+  const reversePeriods = hasDateComparison && periodOrder === 'desc';
+  const periodError = customPeriodError(activePeriodKey, period, { requireFrom: report.filter_date_range !== false && hasDateComparison });
+  const canComputePeriods = !periodError && !previousPeriodError;
   const groups = comparable
     ? search(companyDb, 'account.report.horizontal.group').filter((g) => (
       (g.company_id ?? 1) === (statementKind ? primaryCompanyId : reportCompany)
@@ -223,13 +240,13 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   );
   let data = null;
   let computeError = null;
-  if (!periodError && !groupSelectionError) {
+  if (!periodError && !previousPeriodError && !groupSelectionError) {
     try {
       const comparisonPeriod = period.from ? period : { ...period, from: period.to };
-      const periods = comparable && comparison !== 'none' && comparison !== 'report_line' && canComputePeriods
+      const periods = hasDateComparison && canComputePeriods
         ? (activePeriodKey !== 'custom'
-          ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId })
-          : periodsFor(activePeriodKey, comparison, comparisonPeriod))
+          ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId, count: parsedPreviousPeriods })
+          : periodsFor(activePeriodKey, comparison, comparisonPeriod, { count: parsedPreviousPeriods }))
         : [{ ...period, label: '' }];
       data = compareConfigurableReport(
         db,
@@ -242,6 +259,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       data.showGrowth = report.filter_growth_comparison !== false && data.showVariance;
       data.growthDisplay = growthDisplay;
       data.lineComparison = comparison === 'report_line';
+      data.reversePeriods = reversePeriods;
       data.baseValue = data.rows.find((line) => reportLineKey(line) === baseLine)?.values[0] ?? null;
       if (hierarchy && report.filter_hierarchy !== 'never') data.hierarchyDb = db;
     } catch (error) {
@@ -254,7 +272,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       computeError = error?.message || 'Could not compute report';
     }
   }
-  const inlineError = periodError ?? groupSelectionError ?? computeError;
+  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError;
 
   const expandableCodes = data ? data.rows.filter(isExpandableLine).flatMap((line) => {
     const keys = [reportLineKey(line)];
@@ -301,6 +319,25 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
         ? scopedCompanyIds.map((cId) => documentCompany(companyDb, { company_id: cId }) || companies.find((c) => c.id === cId)).filter(Boolean)
         : (printCompany ? [printCompany] : []))
     : null;
+  const periodComparisonControls = (
+    <>
+      {hasDateComparison && comparison === 'previous' && (
+        <label className="inline-select">
+          {t('Periods')}
+          <input aria-label={t('Periods')} type="number" min={1} max={MAX_PREVIOUS_PERIODS} step={1} value={previousPeriods} onChange={(e) => setPreviousPeriods(e.target.value)} style={{ width: '4.5rem' }} />
+        </label>
+      )}
+      {hasDateComparison && (
+        <label className="inline-select">
+          {t('Period order')}
+          <select aria-label={t('Period order')} value={periodOrder} onChange={(e) => setPeriodOrder(e.target.value)}>
+            <option value="desc">{t('Descending')}</option>
+            <option value="asc">{t('Ascending')}</option>
+          </select>
+        </label>
+      )}
+    </>
+  );
   const controls = (
     <>
       <div className="control-panel">
@@ -366,6 +403,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
+            {periodComparisonControls}
             {comparable && (groups.length > 0 || hasGroupSelection) && (
               <label className="inline-select">
                 {t('Horizontal Group')}
@@ -401,6 +439,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
+            {periodComparisonControls}
             {analyticAccounts.length > 0 && (
               <label className="inline-select">
                 {t('Analytic Accounts')}
@@ -458,8 +497,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
             <thead>
               <tr>
                 <th>{t('Report Lines')}</th>
-                {[...data.headers, ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header) => (
-                  <th className="num" key={header}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
+                {[...displayPeriodArray(data.headers, reversePeriods), ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
+                  <th className="num" key={index}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
                 ))}
               </tr>
             </thead>
@@ -480,12 +519,12 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                         {canExpand && !isPrinting && <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />}
                         {t(line.name)}
                       </td>
-                      <RowCells values={line.values} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
+                      <RowCells values={displayPeriodArray(line.values, reversePeriods)} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
                     </tr>
                     {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
                       <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
                         <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
-                        <RowCells values={acc.values} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
                       </tr>
                     ) : (
                       <tr
@@ -501,7 +540,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                             </>
                           )}
                         </td>
-                        <RowCells values={acc.values} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
                       </tr>
                     ))}
                   </Fragment>

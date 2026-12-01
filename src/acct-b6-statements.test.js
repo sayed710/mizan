@@ -10,7 +10,7 @@ import { models } from './models/index.js';
 import { importStatement, importStatementLines, parseCamtBalances } from './models/statements.js';
 import { bookToAccount, reconcileWith, unreconcile } from './models/bank.js';
 import { closeStatement, roundStatementAmount } from './models/bankstatement.js';
-import { upsertCurrencyRate } from './models/currency.js'; // #332 fixture: seed EUR rate for Finding 13
+import { upsertCurrencyRate } from './models/currency.js';
 import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accounting.js';
 import { applyDiff, diffDb } from './sync.js';
 import { t } from './i18n.js';

@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregate, applyFilters, create, groupRecords, matches, messagesOf, read, search, unlink, write } from './orm.js';
+import { aggregate, applyFilters, create, formatTrackingChange, groupRecords, matches, messagesOf, read, search, unlink, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { postEntry } from './models/ledger.js';
+import { collectAuditTrailRows } from './models/auditTrail.js';
 
 const runButton = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id));
 
@@ -109,4 +110,85 @@ test('invoice from sale order, posting numbers it, payment state follows amount 
   db = write(settled.db, 'account.move', inv.id, { amount_paid: posted.amount_total, payments: [{ date: read(settled.db, 'account.move', settled.id).invoice_date, amount: posted.amount_total, move_id: settled.id }] });
   assert.equal(read(db, 'account.move', inv.id).payment_state, 'paid');
   assert.equal(read(db, 'account.move', inv.id).amount_residual, 0);
+});
+
+test('account.tax repartition line tracking formats ordinals, invoice/refund labels, additions/removals, reorder, and mixed Based On/factor', () => {
+  const db = seed();
+  const baseLine = { repartition_type: 'base', factor_percent: 100 };
+  const taxLine = { repartition_type: 'tax', factor_percent: 100 };
+
+  const sameOrdinal = formatTrackingChange(
+    db,
+    'account.tax',
+    'invoice_repartition_line_ids',
+    [baseLine, taxLine],
+    [baseLine, { ...taxLine, factor_percent: 50 }],
+  );
+  assert.match(sameOrdinal.body, /\[invoice #2\].*100 → 50/);
+
+  const refundEdit = formatTrackingChange(
+    db,
+    'account.tax',
+    'refund_repartition_line_ids',
+    [baseLine, taxLine],
+    [baseLine, { ...taxLine, factor_percent: 50 }],
+  );
+  assert.match(refundEdit.body, /\[refund #2\].*100 → 50/);
+
+  const added = formatTrackingChange(
+    db,
+    'account.tax',
+    'invoice_repartition_line_ids',
+    [baseLine],
+    [baseLine, taxLine],
+  );
+  assert.match(added.body, /added \(.*Line 2.*\)/);
+
+  const removed = formatTrackingChange(
+    db,
+    'account.tax',
+    'refund_repartition_line_ids',
+    [baseLine, taxLine],
+    [baseLine],
+  );
+  assert.match(removed.body, /removed \(.*Line 2.*\)/);
+
+  const reordered = formatTrackingChange(
+    db,
+    'account.tax',
+    'invoice_repartition_line_ids',
+    [baseLine, taxLine],
+    [taxLine, baseLine],
+  );
+  assert.match(reordered.body, /\[invoice #1\]/);
+  assert.match(reordered.body, /\[invoice #2\]/);
+
+  const mixed = formatTrackingChange(
+    db,
+    'account.tax',
+    'invoice_repartition_line_ids',
+    [baseLine, taxLine],
+    [baseLine, { repartition_type: 'base', factor_percent: 50 }],
+  );
+  assert.match(mixed.body, /\[invoice #2\]/);
+  assert.match(mixed.body, /Based On/);
+  assert.match(mixed.body, /100 → 50/);
+
+  const tax = db.records['account.tax'][0];
+  const serverLog = [{
+    id: 9001,
+    at: '2026-11-30 10:00:00',
+    actor: 'Admin',
+    model: 'account.tax',
+    res_id: tax.id,
+    company_id: tax.company_id,
+    action: 'write',
+    changes: {
+      invoice_repartition_line_ids: [[baseLine, taxLine], [baseLine, { ...taxLine, factor_percent: 50 }]],
+    },
+  }];
+  const rows = collectAuditTrailRows(db, db, null, serverLog);
+  const row = rows.find((r) => r.fieldKey === 'invoice_repartition_line_ids');
+  assert.ok(row, 'expected server audit trail row for invoice_repartition_line_ids');
+  assert.match(row.body || row.newValue || '', /\[invoice #2\]/);
 });
