@@ -114,19 +114,19 @@ test('older client sending only country resolves country_id and rejects invalid 
 });
 
 // ---------------------------------------------------------------------------
-// Migration tests: migrateTaxUnitCountryReference (version 85)
+// Migration tests: migrateTaxUnitCountryReference (version 90)
 // ---------------------------------------------------------------------------
 
-test('migrate resolves alias/name country text into country_id on tax units at schema_version 84', () => {
+test('migrate resolves alias/name country text into country_id on tax units at schema_version 89', () => {
   const base = seed();
   const ae = (base.records['res.country'] ?? []).find((c) => c.code === 'AE');
   assert.ok(ae, 'AE country must exist in seed');
 
-  // Build a pre-migration snapshot: schema_version 84, raw account.tax.unit rows
+  // Build a pre-migration snapshot: schema_version 89, raw account.tax.unit rows
   // with a resolvable alias ("UAE") and no country_id yet.
   const preDb = {
     ...base,
-    schema_version: 84,
+    schema_version: 89,
     records: {
       ...base.records,
       'account.tax.unit': [
@@ -148,7 +148,7 @@ test('migrate leaves unknown country text intact (no country_id set)', () => {
 
   const preDb = {
     ...base,
-    schema_version: 84,
+    schema_version: 89,
     records: {
       ...base.records,
       'account.tax.unit': [
@@ -174,7 +174,7 @@ test('migrate preserves already-set country_id even when legacy country text con
   // country_id already points to AE; country text says Egypt — migration must not overwrite.
   const preDb = {
     ...base,
-    schema_version: 84,
+    schema_version: 89,
     records: {
       ...base.records,
       'account.tax.unit': [
@@ -195,7 +195,7 @@ test('migrate does not mutate the input database object', () => {
 
   const preDb = {
     ...base,
-    schema_version: 84,
+    schema_version: 89,
     records: {
       ...base.records,
       'account.tax.unit': [
@@ -209,7 +209,7 @@ test('migrate does not mutate the input database object', () => {
 
   // Input row must be unchanged
   assert.equal(originalUnit.country_id, null, 'input row country_id must not be mutated');
-  assert.equal(preDb.schema_version, 84, 'input schema_version must not be mutated');
+  assert.equal(preDb.schema_version, 89, 'input schema_version must not be mutated');
 });
 
 test('migrate called twice on the same pre-migration db produces equal results', () => {
@@ -217,7 +217,7 @@ test('migrate called twice on the same pre-migration db produces equal results',
 
   const preDb = {
     ...base,
-    schema_version: 84,
+    schema_version: 89,
     records: {
       ...base.records,
       'account.tax.unit': [
