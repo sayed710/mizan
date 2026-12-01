@@ -1,5 +1,5 @@
 import { analyticAccountingEnabled } from './analytic-setting.js';
-import { incrementPartnerRank } from './crm.js';
+import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryReferenceError } from './country.js';
@@ -5270,6 +5270,7 @@ export const accountingModels = {
             : unbalancedEntryWarning(db, r);
         return [base, quickEditWarning(db, r)].filter(Boolean).join(' · ') || '';
       },
+      warnings: (r, db) => (r.move_type === 'in_invoice' ? vendorWarnings(db, r) : []),
       groups: (r) => (isInvoice(r)
         ? [
           [{ field: 'partner_id', label: isPurchase(r) ? 'Vendor' : 'Customer' }, ...(isPurchase(r) ? ['purchase_id', { field: 'ref', label: 'Bill Reference' }] : []), 'quick_edit_total_amount'],
