@@ -923,8 +923,8 @@ export const taxModels = {
         hidden: true,
         compute: (r, db) => taxPriceInclude(db, r),
       },
-      include_base_amount: { type: 'boolean', label: 'Affect Base of Subsequent Taxes' },
-      is_base_affected: { type: 'boolean', label: 'Base Affected by Previous Taxes' },
+      include_base_amount: { type: 'boolean', label: 'Affect Base of Subsequent Taxes', tracking: true },
+      is_base_affected: { type: 'boolean', label: 'Base Affected by Previous Taxes', tracking: true },
       tax_exigibility: { type: 'selection', label: 'Tax Exigibility', tracking: true, options: [['on_invoice', 'Based on Invoice'], ['on_payment', 'Based on Payment']] },
       cash_basis_transition_account_id: {
         type: 'many2one',
