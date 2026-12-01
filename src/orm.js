@@ -147,7 +147,7 @@ const message = (model, resId, body, kind, record, source, meta = null) => ({
   kind,
   author,
   date: new Date().toISOString(),
-  ...(source ? { source_model: source.model, source_id: source.id, company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(model) ? { company_id: record.company_id || 1 } : {}),
+  ...(source ? { source_model: source.model, source_id: source.id, company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(model) ? { company_id: record.company_id || 1 } : model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}),
   ...(meta && typeof meta === 'object' ? meta : {}),
 });
 
@@ -463,10 +463,18 @@ export function unlink(db, model, ids) {
   if (blocked) throw new Error(blocked);
   const removed = (db.records[model] ?? []).filter((r) => drop.has(r.id));
   const retainAuditOnDelete = Boolean(models[model].auditDelete);
+  const removedAccountCompany = model === 'account.account'
+    ? new Map(removed.filter((r) => Number.isInteger(r.company_id) && r.company_id > 0).map((r) => [r.id, r.company_id]))
+    : null;
+  const baseMessages = removedAccountCompany?.size
+    ? db.messages.map((m) => (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && removedAccountCompany.has(m.res_id)
+      ? { ...m, company_id: removedAccountCompany.get(m.res_id) }
+      : m))
+    : db.messages;
   const next = {
     ...db,
     records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) },
-    messages: retainAuditOnDelete ? [...db.messages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id))),
+    messages: retainAuditOnDelete ? [...baseMessages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id))),
   };
   const result = removed.reduce((acc, r) => models[model].onUnlink?.(acc, r) ?? acc, next);
   // Checked after onUnlink, so records it removes along with these don't block the delete.
