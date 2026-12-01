@@ -12,6 +12,7 @@ import { bookToAccount, reconcileWith, unreconcile } from './models/bank.js';
 import { closeStatement, roundStatementAmount } from './models/bankstatement.js';
 import { upsertCurrencyRate } from './models/currency.js';
 import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accounting.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { applyDiff, diffDb } from './sync.js';
 import { t } from './i18n.js';
 import { find, setupDom } from './test-support/dom.js';
