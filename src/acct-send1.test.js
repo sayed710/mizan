@@ -275,7 +275,7 @@ afterEach(() => {
 test('SEND1-1: Invoice and Credit Note sending templates are seeded with EN/AR text and migrated cleanly', () => {
   const db = seed();
   assert.equal(db.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 85);
+  assert.equal(SCHEMA_VERSION, 89);
   const templates = search(db, 'mail.template').filter((t) => t.model === 'account.move');
   const invTpl = templates.find((t) => t.name === 'Invoice: Sending');
   const cnTpl = templates.find((t) => t.name === 'Credit Note: Sending');
@@ -288,17 +288,17 @@ test('SEND1-1: Invoice and Credit Note sending templates are seeded with EN/AR t
   assert.match(cnTpl.subject, /Credit Note \{\{\s*object\.name\s*\}\}/);
   assert.match(cnTpl.subject_ar, /الإشعار الدائن \{\{\s*object\.name\s*\}\}/);
 
-  // Migration 85 adds missing templates to existing schema v84 databases idempotently.
+  // Migration 89 adds missing templates to existing schema v85 databases idempotently.
   const withoutTemplates = {
     ...db,
-    schema_version: 84,
+    schema_version: 85,
     records: {
       ...db.records,
       'mail.template': (db.records['mail.template'] ?? []).filter((t) => t.model !== 'account.move'),
     },
   };
   const migrated = migrate(withoutTemplates);
-  assert.equal(migrated.schema_version, 85);
+  assert.equal(migrated.schema_version, 89);
   assert.ok(search(migrated, 'mail.template').some((t) => t.name === 'Invoice: Sending'));
   assert.ok(search(migrated, 'mail.template').some((t) => t.name === 'Credit Note: Sending'));
   assert.equal(migrate(migrated), migrated);
