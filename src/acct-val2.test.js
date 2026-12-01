@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-import { create, read } from './orm.js';
+import { create, groupRecords, read } from './orm.js';
 import { seed } from './seed.js';
 import { today } from './models/common.js';
 import { valuationReport } from './models/valuation.js';
@@ -200,6 +200,26 @@ test('VAL-1 filter: product category narrows rows to category and its subcategor
   assert.equal(repChild[pRoot.id], undefined, 'Parent category product is excluded');
   assert.ok(repChild[pChild.id], 'Child category product is included');
   assert.equal(repChild[pOther.id], undefined, 'Unrelated category product is excluded');
+
+  // Grouping raw layers by product_categ_id groups by each product's category
+  const orderpoints = Object.assign([], {
+    some() {
+      throw new Error('orderpoint computation should not run');
+    },
+  });
+  const guardedDb = {
+    ...db,
+    records: {
+      ...db.records,
+      'stock.warehouse.orderpoint': orderpoints,
+    },
+  };
+  const groups = groupRecords(guardedDb, 'stock.valuation.layer', guardedDb.records['stock.valuation.layer'], 'product_categ_id');
+  const byCateg = new Map(groups.map((g) => [g.key, g.records.map((r) => r.id)]));
+  assert.deepEqual(byCateg.get(rootCat.id), [9301]);
+  assert.deepEqual(byCateg.get(childCat.id), [9302]);
+  assert.deepEqual(byCateg.get(otherCat.id), [9303, 9304]);
+  assert.equal(read(guardedDb, 'stock.valuation.layer', 9301).product_categ_id, rootCat.id);
 });
 
 test('VAL-1 filter: product filter narrows rows to the selected product and totals follow', async () => {

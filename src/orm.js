@@ -81,6 +81,11 @@ function locate(list, id) {
   return list.find((x) => x.id === id);
 }
 
+/** One stored field by id without running unrelated compute callbacks. */
+export function readStoredField(db, model, id, field) {
+  return locate(rawRecords(db, model), id)?.[field];
+}
+
 /** One record by id regardless of company (cross-company links still display). */
 export function read(db, model, id) {
   const def = models[model];
@@ -551,7 +556,9 @@ export function groupRecords(db, model, records, name, context = {}) {
       const match = stageList.find((s) => s.name.toLowerCase() === k.toLowerCase() || (k === 'won' && s.is_won));
       if (match) k = match.id;
     }
-    buckets.set(k, [...(buckets.get(k) ?? []), r]);
+    const bucket = buckets.get(k);
+    if (bucket) bucket.push(r);
+    else buckets.set(k, [r]);
   }
   const groups = [...buckets].map(([key, recs]) => ({ key, label: groupLabel(db, field, key), records: recs }));
   if (field.type === 'selection' || isStageRel) return groups;
