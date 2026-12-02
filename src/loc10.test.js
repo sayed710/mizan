@@ -357,7 +357,9 @@ test('res.company audit trail uses structural m.field (not body labels), protect
   assert.equal(forgedCleaned.new_value, undefined);
 });
 
-test('audit trail paginates past 500 move events, exports ALL matching rows to CSV, and is read-only', async () => {
+test('audit trail paginates past 500 move events, exports ALL matching rows to CSV, and is read-only', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { setupDom, find } = await import('./test-support/dom.js');
   const { initStore, commit } = await import('./store.js');
   const { Reports } = await import('./views/Reports.jsx');
@@ -444,6 +446,9 @@ test('audit trail paginates past 500 move events, exports ALL matching rows to C
   } finally {
     await React.act(async () => root.unmount());
     globalThis.Blob = origBlob;
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 

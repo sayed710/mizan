@@ -9,6 +9,15 @@ import { shiftMonth, validDate } from '../models/common.js';
 import { reportPeriodRange } from './reportNavigation.js';
 
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// Practical upper bound for configurable UI previous-period columns to prevent unbounded array allocation.
+export const MAX_PREVIOUS_PERIODS = 12;
+const validatePreviousCount = (count) => {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_PREVIOUS_PERIODS) {
+    throw new Error('Choose a valid previous period count');
+  }
+  return count;
+};
+const previousOffsets = (count, step = 1) => Array.from({ length: count + 1 }, (_, i) => (i - count) * step);
 const iso = (date) => date.toISOString().slice(0, 10);
 const addUtcDays = (isoStr, days) => {
   const date = new Date(`${isoStr}T00:00:00Z`);
@@ -30,9 +39,10 @@ export const selectedOptionIds = (event) => (
 /** Horizontal groups are defined only for the balance sheet and profit and loss comparisons. */
 export const supportsHorizontalGroupComparison = (report) => ['pnl', 'balance'].includes(report);
 
-function customRangePeriods(from, to, mode) {
+function customRangePeriods(from, to, mode, count = 1) {
   if (!validDate(from) || !validDate(to) || from > to) throw new Error('Choose a valid period and date');
   if (!['none', 'previous', 'lastYear', 'last3'].includes(mode)) throw new Error('Choose a valid comparison');
+  if (mode === 'previous') validatePreviousCount(count);
   const fmt = (f, t) => ({ from: f, to: t, label: `${f} → ${t}` });
   if (mode === 'none') return [fmt(from, to)];
   if (mode === 'lastYear') return [fmt(shiftMonth(from, -12), shiftMonth(to, -12)), fmt(from, to)];
@@ -53,29 +63,32 @@ function customRangePeriods(from, to, mode) {
     const pTo = addUtcDays(from, -((steps - 1) * spanDays + 1));
     return fmt(addUtcDays(pTo, -(spanDays - 1)), pTo);
   };
-  return (mode === 'previous' ? [1, 0] : [2, 1, 0]).map(shiftBack);
+  const steps = mode === 'previous' ? previousOffsets(count, -1) : [2, 1, 0];
+  return steps.map(shiftBack);
 }
 
 /** Full calendar, fiscal or custom periods, oldest first; modes are none, previous, lastYear and last3. */
-export function periodsFor(periodKey, mode, anchor, { db = null, companyId = null } = {}) {
+export function periodsFor(periodKey, mode, anchor, { db = null, companyId = null, count = 1 } = {}) {
   if (periodKey === 'all') return [{ from: '', to: '9999-12-31', label: 'All Dates' }];
   if (periodKey === 'custom') {
     const from = typeof anchor === 'object' && anchor !== null ? anchor.from : anchor;
     const to = typeof anchor === 'object' && anchor !== null ? anchor.to : anchor;
-    return customRangePeriods(from, to, mode);
+    return customRangePeriods(from, to, mode, count);
   }
   const anchorIso = typeof anchor === 'object' && anchor !== null ? (anchor.to || anchor.from || '') : anchor;
   const unit = { month: 1, quarter: 3, year: 12 }[periodKey];
   const date = new Date(`${anchorIso}T00:00:00Z`);
   if (!unit || !Number.isFinite(date.getTime()) || iso(date) !== anchorIso) throw new Error('Choose a valid period and date');
   if (!['none', 'previous', 'lastYear', 'last3'].includes(mode)) throw new Error('Choose a valid comparison');
+  if (mode === 'previous') validatePreviousCount(count);
   if (db) {
-    const stepOffsets = {
-      none: [0],
-      previous: [-1, 0],
-      lastYear: [periodKey === 'month' ? -12 : periodKey === 'quarter' ? -4 : -1, 0],
-      last3: [-2, -1, 0],
-    }[mode];
+    const stepOffsets = mode === 'previous'
+      ? previousOffsets(count)
+      : {
+        none: [0],
+        lastYear: [periodKey === 'month' ? -12 : periodKey === 'quarter' ? -4 : -1, 0],
+        last3: [-2, -1, 0],
+      }[mode];
     const resolvedCompanyId = companyId ?? db?.settings?.current_company_id ?? 1;
     return stepOffsets.map((step) => {
       const range = reportPeriodRange(db, periodKey, { companyId: resolvedCompanyId, date: anchorIso, offset: step });
@@ -98,7 +111,13 @@ export function periodsFor(periodKey, mode, anchor, { db = null, companyId = nul
   }
   const year = date.getUTCFullYear();
   const month = Math.floor(date.getUTCMonth() / unit) * unit;
-  const offsets = { none: [0], previous: [-unit, 0], lastYear: [-12, 0], last3: [-2 * unit, -unit, 0] }[mode];
+  const offsets = mode === 'previous'
+    ? previousOffsets(count, unit)
+    : {
+      none: [0],
+      lastYear: [-12, 0],
+      last3: [-2 * unit, -unit, 0],
+    }[mode];
   return offsets.map((offset) => {
     const start = new Date(Date.UTC(year, month + offset, 1));
     const y = start.getUTCFullYear();

@@ -9,6 +9,7 @@ import { postPayment, reversePayment } from './models/pay.js';
 import { postMove, payMove } from './models/accounting.js';
 import { unreconcile } from './models/bank.js';
 import { companySum } from './models/money.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { actionRecords } from './companyView.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -379,7 +380,9 @@ test('a draft payment can target one open invoice in that invoice currency', () 
   assert.ok(invoiceCurrency, 'picking the invoice sets the payment currency');
   assert.equal(models['account.payment'].fields.currency_id.readonly?.(read(linked, 'account.payment', draft.id)) ?? false, false);
   const other = search(linked, 'res.currency').find((c) => c.id !== invoiceCurrency && c.active !== false);
-  const forged = { ...linked, records: { ...linked.records, 'account.payment': linked.records['account.payment'].map((p) => (p.id === draft.id ? { ...p, currency_id: other.id } : p)) } };
+  // rates are seeded explicitly so the test does not depend on today's date
+  const rated = upsertCurrencyRate(linked, other.id, { date: '2026-10-01', rate: other.name === 'SAR' ? 3.75 : 0.92 });
+  const forged = { ...rated, records: { ...rated.records, 'account.payment': rated.records['account.payment'].map((p) => (p.id === draft.id ? { ...p, currency_id: other.id } : p)) } };
   assert.doesNotThrow(() => postPayment(forged, read(forged, 'account.payment', draft.id)));
 });
 
