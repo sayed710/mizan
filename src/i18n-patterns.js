@@ -234,6 +234,7 @@ const patterns = {
   "You can't link a provider in the enabled or test state to an archived payment method.\nLinked provider(s): {1}": 'لا يمكنك ربط مزود في حالة مُفعّل أو اختبار بطريقة دفع مؤرشفة.\nالمزودون المرتبطون: {1}',
   "You can't enable a payment provider that is linked to an archived payment method.\nArchived method(s): {1}": 'لا يمكنك تفعيل مزود دفع مرتبط بطريقة دفع مؤرشفة.\nطرق الدفع المؤرشفة: {1}',
   'Clear the {1} of company {2} before archiving this journal or changing its type or company': 'امسح {1*} للشركة {2} قبل أرشفة دفتر اليومية أو تغيير نوعه أو شركته',
+  'files must contain between 1 and {1} items': 'يجب أن يحتوي حقل الملفات على ما بين 1 و{1} عنصر',
   'Resequenced from {1} to {2}': 'تمت إعادة تسلسل القيد من {1} إلى {2}',
 };
 

@@ -33,6 +33,7 @@ import { openActivitiesText } from './mail.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
+import { validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
   computeJournalMethodLines,
@@ -724,6 +725,16 @@ const digitizedPostingChanged = (before, after) => {
   if (before.invoice_date_due && before.invoice_date_due !== after.invoice_date_due && !before.invoice_payment_term_id) return true;
   const projection = (line) => Object.fromEntries(['product_id', 'name', 'qty', 'price_unit', 'discount', 'tax'].map((key) => [key, line[key] ?? null]));
   return JSON.stringify((before.invoice_line_ids ?? []).map(projection)) !== JSON.stringify((after.invoice_line_ids ?? []).map(projection));
+};
+const sameSourceDocument = (a, b) => {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (typeof a !== 'object' || typeof b !== 'object') return a === b;
+  return (a.name ?? null) === (b.name ?? null)
+    && (a.type ?? null) === (b.type ?? null)
+    && (a.size ?? null) === (b.size ?? null)
+    && (a.data ?? null) === (b.data ?? null)
+    && (a.blob ?? null) === (b.blob ?? null);
 };
 export const nextPostingOrder = (db) => 1 + (db.records['account.move'] ?? []).reduce((max, m) => {
   const o = Number(m.posting_order);
@@ -4288,6 +4299,17 @@ export const accountingModels = {
         if (after.type !== 'bank') return 'SEPA Pain Version is only valid for bank journals';
         if (!isValidSepaPainVersion(after.sepa_pain_version)) return 'Select a valid SEPA Pain Version';
       }
+      const alias = typeof after.vendor_bill_email_alias === 'string' ? after.vendor_bill_email_alias.trim() : '';
+      if (alias) {
+        if (after.type !== 'purchase') return 'Vendor bill email alias is only valid for purchase journals';
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias)) return 'Enter a valid email address for the vendor bill alias';
+        const duplicate = (db.records['account.journal'] ?? []).find(
+          (j) => j.id !== (before?.id ?? after.id) && j.active !== false &&
+            typeof j.vendor_bill_email_alias === 'string' &&
+            j.vendor_bill_email_alias.trim().toLowerCase() === alias.toLowerCase(),
+        );
+        if (duplicate) return 'This vendor bill email alias is already used by another active journal';
+      }
       return journalSequenceGuard(db, before, after) ?? secureHeadsGuard(db, before, after) ?? journalMethodLineGuard(db, before, after, vals);
     },
     protectDelete: (db, journal, staged) => ((journal.secure_chain_heads ?? []).length ? 'Journals with secure chains cannot be deleted' : null)
@@ -4454,6 +4476,11 @@ export const accountingModels = {
         last_hash: { type: 'char', label: 'Hash' }, last_move_id: { type: 'many2one', relation: 'account.move', label: 'Last Entry' },
         last_move_name: { type: 'char', label: 'Last Entry Number' },
       } },
+      vendor_bill_email_alias: {
+        type: 'char',
+        label: 'Vendor Bills Email Alias',
+        help: 'Full routing address (e.g. bills@example.com) where vendor invoices sent to this address are associated with this purchase journal. Leave blank if not used.',
+      },
     },
     defaults: () => ({
       type: 'general', active: true, sequence: 10, color: 0, show_on_dashboard: true,
@@ -4498,6 +4525,9 @@ export const accountingModels = {
         } else if (nextVals.sepa_pain_version === undefined) {
           nextVals.sepa_pain_version = null;
         }
+        if (nextVals.type !== 'purchase' && nextVals.vendor_bill_email_alias === undefined && before?.vendor_bill_email_alias) {
+          nextVals.vendor_bill_email_alias = null;
+        }
       }
       return { db, vals: nextVals };
     },
@@ -4523,6 +4553,7 @@ export const accountingModels = {
           ...(isLiquidityJournal(r) && !r.company_id ? { company_id: db ? currentCompany(db) : 1 } : {}),
           ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : {}),
           ...(r.type === 'bank' && !r.sepa_pain_version ? { sepa_pain_version: DEFAULT_SEPA_PAIN_VERSION } : r.type !== 'bank' && r.sepa_pain_version ? { sepa_pain_version: null } : {}),
+          ...(r.type !== 'purchase' && r.vendor_bill_email_alias ? { vendor_bill_email_alias: null } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_type ? { invoice_reference_type: 'invoice' } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_model ? { invoice_reference_model: 'odoo' } : {}),
           payment_sequence: isLiquidityJournal(r),
@@ -4613,6 +4644,7 @@ export const accountingModels = {
               ? ['invoice_reference_type']
               : ['invoice_reference_type', 'invoice_reference_model'],
           }] : []),
+          ...(j.type === 'purchase' ? [{ title: 'Email Routing', fields: ['vendor_bill_email_alias'] }] : []),
         ];
         return [
           { label: 'Journal Entries', groups: entryGroups },
@@ -4683,6 +4715,12 @@ export const accountingModels = {
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.digitized_document && !after.digitized_document) return 'Digitization provenance cannot be changed';
       if (before?.digitized_document && before.digitized_vendor_id && after.digitized_vendor_id !== before.digitized_vendor_id) return 'Digitization provenance cannot be changed';
+      if (!before && after.vendor_bill_source_file != null && after.vendor_bill_source_file !== '') {
+        if (after.move_type !== 'in_invoice') return 'Source document is only valid on vendor bills';
+        const sourceCheck = validateVendorBillSourceFile(after.vendor_bill_source_file);
+        if (!sourceCheck.ok) return sourceCheck.error;
+      }
+      if (before && !sameSourceDocument(before.vendor_bill_source_file, after.vendor_bill_source_file)) return 'Source document cannot be changed after creation';
       if (['in_invoice', 'in_refund'].includes(after.move_type)) {
         const previous = before?.invoice_line_ids ?? [];
         for (const [index, line] of (after.invoice_line_ids ?? []).entries()) {
@@ -5102,6 +5140,9 @@ export const accountingModels = {
       digitized_document: { type: 'boolean', label: 'Digitized Document', hidden: true },
       digitized_unedited: { type: 'boolean', label: 'Digitized Unedited', hidden: true },
       digitized_vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Digitized Vendor', hidden: true },
+      // Source document received via the purchase-journal email alias (one per draft).
+      // Written once at ingestion time; readonly thereafter so the original is preserved.
+      vendor_bill_source_file: { type: 'binary', label: 'Source Document', readonly: true, hidden: true, copy: false },
       posting_order: { type: 'integer', label: 'Posting Order', readonly: true, hidden: true, copy: false },
       should_be_paid: { type: 'selection', label: 'Should Be Paid', compute: (r, db) => shouldBePaid(db, r), options: [['yes', 'Yes'], ['no', 'No'], ['exception', 'Exception']] },
       payment_date: { type: 'date', label: 'Paid on', readonly: true },
@@ -5621,6 +5662,7 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
+                  ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                 ],
               },
               {
