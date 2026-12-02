@@ -2,6 +2,7 @@
 import { getActiveCompany, nextSequence, read, search } from '../orm.js';
 import { allocateCents, roundCurrency } from '../money.js';
 
+import { cashBasisEnabled } from './cash-basis-setting.js';
 import { configuredAccount } from './configured-account.js';
 import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 
@@ -721,9 +722,48 @@ function validateRepartitionSide(lines, sideName) {
   return null;
 }
 
+function hasTaxReference(lines, taxId) {
+  return Array.isArray(lines) && lines.some((l) => Array.isArray(l?.tax_ids) && l.tax_ids.includes(taxId));
+}
+
+function isTaxUsed(db, taxId) {
+  if (!db || !taxId) return false;
+  const moves = db.records?.['account.move'] ?? [];
+  const hasMoveTax = (lines) => Array.isArray(lines) && lines.some((l) => lineTaxIds(l).includes(taxId));
+  if (moves.some((m) => hasMoveTax(m?.line_ids) || hasMoveTax(m?.invoice_line_ids))) {
+    return true;
+  }
+  const recModels = db.records?.['account.reconcile.model'] ?? [];
+  return recModels.some((rm) => hasTaxReference(rm?.line_ids, taxId));
+}
+
+const normalizedTagIds = (tags) => (Array.isArray(tags) ? [...tags].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)) : []);
+
+function repartitionChanged(oldLines, newLines) {
+  const prev = Array.isArray(oldLines) ? oldLines : [];
+  const next = Array.isArray(newLines) ? newLines : [];
+  if (prev.length !== next.length) return true;
+  return prev.some((a, i) => {
+    const b = next[i];
+    return (
+      Number(a?.factor_percent ?? 0) !== Number(b?.factor_percent ?? 0)
+      || (a?.account_id ?? null) !== (b?.account_id ?? null)
+      || JSON.stringify(normalizedTagIds(a?.tag_ids)) !== JSON.stringify(normalizedTagIds(b?.tag_ids))
+      || Boolean(a?.use_in_tax_closing) !== Boolean(b?.use_in_tax_closing)
+    );
+  });
+}
+
+function shouldTrackRepartitionChange(db, before, after, oldVal, newVal) {
+  if (!before?.id || (before?.company_id ?? null) !== (after?.company_id ?? null)) return false;
+  if (!repartitionChanged(oldVal, newVal)) return false;
+  return isTaxUsed(db, before.id);
+}
+
 const repartitionField = (label) => ({
   type: 'one2many',
   label,
+  shouldTrack: shouldTrackRepartitionChange,
   fields: {
     factor_percent: { type: 'float', label: '%', required: true },
     repartition_type: { type: 'selection', label: 'Based On', options: [['base', 'Base'], ['tax', 'of Tax']], required: true },
@@ -848,6 +888,21 @@ export const taxModels = {
       if (after.cash_basis_transition_account_id || after.tax_exigibility === 'on_payment') {
         try { configuredAccount(db, after.cash_basis_transition_account_id, after.company_id, 'cash basis transition', after.name); } catch (error) { return error.message; }
       }
+      if (after.tax_exigibility === 'on_payment' && after.active !== false) {
+        const activatingOnPayment = !before
+          || before.tax_exigibility !== 'on_payment'
+          || (before.company_id || null) !== (after.company_id || null)
+          || before.active === false;
+        if (activatingOnPayment) {
+          if (after.company_id) {
+            const targetCompany = read(db, 'res.company', after.company_id);
+            if (targetCompany?.tax_exigibility === false) return 'Enable Cash Basis for the tax company first';
+          } else {
+            const companies = db.records['res.company'] ?? [];
+            if (companies.some((c) => c?.tax_exigibility === false)) return 'Enable Cash Basis for the tax company first';
+          }
+        }
+      }
       const group = after.tax_group_id ? read(db, 'account.tax.group', after.tax_group_id) : null;
       if (group?.company_id && group.company_id !== (after.company_id ?? 1)) return 'The tax group must belong to the tax company';
       for (const row of [...(after.invoice_repartition_line_ids ?? []), ...(after.refund_repartition_line_ids ?? [])]) {
@@ -925,7 +980,13 @@ export const taxModels = {
       },
       include_base_amount: { type: 'boolean', label: 'Affect Base of Subsequent Taxes', tracking: true },
       is_base_affected: { type: 'boolean', label: 'Base Affected by Previous Taxes', tracking: true },
-      tax_exigibility: { type: 'selection', label: 'Tax Exigibility', tracking: true, options: [['on_invoice', 'Based on Invoice'], ['on_payment', 'Based on Payment']] },
+      tax_exigibility: {
+        type: 'selection',
+        label: 'Tax Exigibility',
+        tracking: true,
+        options: [['on_invoice', 'Based on Invoice'], ['on_payment', 'Based on Payment']],
+        hideWhen: (r, db) => r?.amount_type === 'group' || (!cashBasisEnabled(db, r?.company_id ?? db?.settings?.current_company_id ?? 1) && r?.tax_exigibility !== 'on_payment'),
+      },
       cash_basis_transition_account_id: {
         type: 'many2one',
         relation: 'account.account',

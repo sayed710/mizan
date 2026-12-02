@@ -12,6 +12,7 @@ import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
 import { fiscalYearStart } from './ledger.js';
+import { hasCashBasisTaxes } from './cash-basis-setting.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
 // After Confirm returns its new database, call interCompanyRules(next, saleId).
@@ -298,7 +299,7 @@ const CONTROL_FIELDS = [
   'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'company_iban', 'tax_periodicity', 'tax_start_date', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
   'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
-  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_cash_basis_journal_id',
+  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id',
   'currency_exchange_journal_id',
   'account_revaluation_journal_id',
   'account_revaluation_expense_provision_account_id',
@@ -390,6 +391,10 @@ function companyGuard(db, before, r, ctx) {
   }
   if (before?.hard_lock_date && (!r.hard_lock_date || r.hard_lock_date < before.hard_lock_date)) return 'The hard lock date cannot be moved back or removed';
   if (before?.audit_trail && !r.audit_trail) return 'The audit trail cannot be disabled once enabled';
+  if (r.tax_exigibility != null && typeof r.tax_exigibility !== 'boolean') return 'Cash Basis setting must be a boolean';
+  if (before?.tax_exigibility !== false && r.tax_exigibility === false) {
+    if (hasCashBasisTaxes(db, r.id)) return 'Disable or change cash-basis taxes before turning off Cash Basis';
+  }
   if (ctx && !ctx.isAdmin && CONTROL_FIELDS.some((field) => (
     JSON.stringify(before?.[field] ?? null) !== JSON.stringify(r[field] ?? null)
     && !(field === 'tax_lock_date' && returnLockChange(db, r.id, before?.tax_lock_date || null, r.tax_lock_date || null))
@@ -865,6 +870,7 @@ export const companyModels = {
       account_sale_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Default Sales Tax' },
       account_purchase_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Default Purchase Tax' },
       account_price_include: { type: 'selection', label: 'Default Sales Price Include', options: [['tax_included', 'Tax Included'], ['tax_excluded', 'Tax Excluded']] },
+      tax_exigibility: { type: 'boolean', label: 'Cash Basis' },
       tax_cash_basis_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Cash Basis Journal' },
       account_storno: { type: 'boolean', label: 'Storno accounting', default: false },
       three_way_matching: { type: 'boolean', label: 'Three-Way Matching' },
