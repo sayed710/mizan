@@ -737,6 +737,7 @@ export function payOrder(db, { lines, method, payments = null, partner_id = null
   const primaryMethodId = primaryMethod?.id ?? resolvedPayments[0].payment_method_id ?? null;
   // Post from the original's recorded lines so a direct payOrder refund keeps the sale's tax and account provenance.
   const orderLines = original ? original.lines : lines;
+  const receiptSnapshot = Array.isArray(original?.receipt_snapshot) ? original.receipt_snapshot : posReceiptLines(db, orderLines);
 
   const { db: next, id } = create(db, 'pos.order', {
     partner_id: effectivePartnerId,
@@ -751,6 +752,7 @@ export function payOrder(db, { lines, method, payments = null, partner_id = null
     refund_of,
     preset_id: effectivePresetId,
     preset_snapshot: presetSnapshot,
+    receipt_snapshot: receiptSnapshot,
     fiscal_position_id: presetSnapshot.fiscal_position_id,
     rounding_difference: roundingDiff,
     accounting_entries: [],
@@ -900,6 +902,41 @@ export function closeSession(db, session, countedCash) {
     lines: difference > 0 ? [{ account: cashJournal.default_account_id, debit: difference }, { account: differenceAccount.id, credit: difference }] : [{ account: differenceAccount.id, debit: -difference }, { account: cashJournal.default_account_id, credit: -difference }],
   }).db : db;
   return write(booked, 'pos.session', session.id, { state: 'closed', stop_at: today(), total_cash: cash, total_card: card, cash_expected: expected, cash_end: counted, cash_difference: difference });
+}
+
+/** Presentation-safe receipt line data derived from stored mapped order lines and tax group receipt labels. */
+export function posReceiptLines(db, orderOrLines) {
+  if (!Array.isArray(orderOrLines) && Array.isArray(orderOrLines?.receipt_snapshot)) {
+    return orderOrLines.receipt_snapshot;
+  }
+  // A non-array order object with no receipt_snapshot is a historical pre-feature order: no live labels.
+  if (!Array.isArray(orderOrLines)) {
+    return [];
+  }
+  const lines = orderOrLines;
+  return lines.map((line) => {
+    const product_name = line?.product_name ?? (line?.product_id != null ? read(db, 'product', line.product_id)?.name : null) ?? '';
+    const qty = Number(line?.qty ?? 0);
+    // Derive root tax group IDs only (Odoo 20 PR #251233 pattern: mapped top-level tax_ids after fiscal position).
+    // Use explicit mapped line.tax_ids when present; otherwise fall back to stored line.tax_group_id.
+    const groupIds = Array.isArray(line?.tax_ids) && line.tax_ids.length
+      ? line.tax_ids.map((id) => read(db, 'account.tax', id)?.tax_group_id ?? null).filter((g) => g != null)
+      : (line?.tax_group_id != null ? [line.tax_group_id] : []);
+    const seen = new Set();
+    const labels = [];
+    for (const groupId of groupIds) {
+      const group = read(db, 'account.tax.group', groupId);
+      const label = typeof group?.pos_receipt_label === 'string' ? group.pos_receipt_label.trim() : '';
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      labels.push(label);
+    }
+    return {
+      product_name,
+      qty,
+      ...(labels.length ? { tax_receipt_label: labels.join(' ') } : {}),
+    };
+  });
 }
 
 export const posModels = {
