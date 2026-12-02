@@ -574,15 +574,17 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
         </div>
       )}
 
-      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
-        <input
-          id="group_warning_sale"
-          type="checkbox"
-          checked={db.settings?.group_warning_sale === true}
-          disabled={readOnly}
-          onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
-        />
-      </SettingRow>
+      <div className="settings-block">
+        <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
+          <input
+            id="group_warning_sale"
+            type="checkbox"
+            checked={db.settings?.group_warning_sale === true}
+            disabled={readOnly}
+            onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
+          />
+        </SettingRow>
+      </div>
 
       {(hasField('account_use_credit_limit') || hasField('account_default_credit_limit')) && (
         <div className="settings-block" data-block="credit_limit">
@@ -884,6 +886,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
 export function Settings() {
   const db = useDb();
   const [status, setStatus] = useState(null);
+  const [error, setError] = useState(null);
   const company = (db.records['res.company'] ?? []).find((c) => c.id === currentCompany(db).id);
   const total = Object.values(db.records).reduce((s, recs) => s + recs.length, 0);
   // The server keeps company-wide settings for administrators; others see them read-only instead of edits that vanish.
@@ -899,15 +902,16 @@ export function Settings() {
   };
   const restore = async (file) => {
     setStatus(null);
+    setError(null);
     let data;
     try {
       data = JSON.parse(await file.text());
     } catch {
-      setStatus(t('Invalid backup file.'));
+      setError(t('Invalid backup file.'));
       return;
     }
     if (!isServer()) {
-      if (!isDb(data)) { setStatus(t('Invalid backup file.')); return; }
+      if (!isDb(data)) { setError(t('Invalid backup file.')); return; }
       if (confirm(t('Replace all data in this browser with the backup?'))) { commit(migrate(data)); setStatus(t('Backup restored.')); }
       return;
     }
@@ -919,20 +923,22 @@ export function Settings() {
       await restoreBackup(data, 'RESTORE');
       setStatus(t('Backup restored.'));
     } catch (e) {
-      setStatus(`${t('Backup not restored')}: ${e.message}`);
+      setError(`${t('Backup not restored')}: ${e.message}`);
     }
   };
   const canReplaceData = !isServer() || getUser()?.isAdmin;
   const writeCompany = (vals) => {
     if (!company) return;
     const currentDb = getDb();
-    const error = validateCompanySettingWrite(currentDb, company, vals);
-    if (error) { setStatus(t(error)); return; }
+    const validationError = validateCompanySettingWrite(currentDb, company, vals);
+    if (validationError) { setError(t(validationError)); return; }
     try {
-      setStatus(null);
-      commit(write(currentDb, 'res.company', company.id, vals));
+      setError(null);
+      commit(write(currentDb, 'res.company', company.id, vals), { quiet: true })?.then?.((r) => {
+        if (r && !r.ok && r.error) setError(r.error);
+      });
     } catch (e) {
-      setStatus(t(e.message));
+      setError(t(e.message));
     }
   };
 
@@ -940,6 +946,12 @@ export function Settings() {
     <main className="action settings">
       <div className="control-panel"><h1 className="cp-title">{t('General Settings')}</h1></div>
       <section className="sheet settings-sheet">
+        {error && (
+          <div className="alert settings-alert" role="alert">
+            <span>{error}</span>
+            <button type="button" className="settings-alert-close" aria-label={t('Close')} onClick={() => setError(null)}>×</button>
+          </div>
+        )}
         {readOnly && <p className="muted">{t('Only administrators can change company settings.')}</p>}
         <div className="field">
           <label htmlFor="company">{t('Company Name')}</label>
