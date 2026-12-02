@@ -198,6 +198,37 @@ test('With a company record, the Currencies block shows the currency read-only a
   }
 });
 
+test('Cash Basis toggle defaults off, reveals journal when enabled, and hides it when disabled', async () => {
+  const ctx = await renderSettings((base) => ({
+    ...base,
+    records: {
+      ...base.records,
+      'account.tax': base.records['account.tax'].map((tax) =>
+        tax.tax_exigibility === 'on_payment' ? { ...tax, active: false } : tax,
+      ),
+    },
+  }));
+  try {
+    const toggle = () => ctx.control('tax_exigibility');
+    assert.equal(props(toggle()).checked, false, 'Cash Basis defaults off');
+    assert.equal(ctx.control('tax_cash_basis_journal_id'), null, 'Cash Basis Journal hidden when off');
+
+    await ctx.React.act(async () => {
+      await props(toggle()).onChange({ target: { checked: true } });
+    });
+    assert.equal(props(toggle()).checked, true, 'Cash Basis turns on for selected company');
+    assert.ok(ctx.control('tax_cash_basis_journal_id'), 'Cash Basis Journal visible when on');
+
+    await ctx.React.act(async () => {
+      await props(toggle()).onChange({ target: { checked: false } });
+    });
+    assert.equal(props(toggle()).checked, false, 'Cash Basis turns off again');
+    assert.equal(ctx.control('tax_cash_basis_journal_id'), null, 'Cash Basis Journal hidden again when off');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test('Settings omits skipped Odoo features and omits any setting whose res.company field is missing', async () => {
   const companyFields = models['res.company'].fields;
   const savedVat = companyFields.vat;
@@ -210,7 +241,7 @@ test('Settings omits skipped Odoo features and omits any setting whose res.compa
   try {
     const labels = collect(ctx.host, (n) => ['LABEL', 'H2', 'H3'].includes(n.tagName)).map((n) => n.textContent);
     for (const omitted of [
-      'Fiscal Localization', 'Verify VAT Numbers', 'Cash Basis',
+      'Fiscal Localization', 'Verify VAT Numbers',
       'Snail Mail', 'Sale Credit Limit', 'Units & Packagings',
       'Invoice Online Payment', 'Batch Payments', 'Vendor Payments',
       'Digitization', 'Accounting Firms Mode',
