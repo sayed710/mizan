@@ -115,7 +115,9 @@ test('journalAudit model: date sort keeps plain name order for same-day entries;
   assert.deepEqual(names('number'), ['MISC/9', 'MISC/10']);
 });
 
-test('JournalAudit view: sort option selector toggles between Date and Journal Entry Number ordering', async () => {
+test('JournalAudit view: sort option selector toggles between Date and Journal Entry Number ordering', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   globalThis.location = { hash: '#/accounting/journal-audit' };
   const React = await import('react');
@@ -183,6 +185,9 @@ test('JournalAudit view: sort option selector toggles between Date and Journal E
     assert.match(allJournalsText, /Miscellaneous/);
   } finally {
     await React.act(async () => root.unmount());
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
