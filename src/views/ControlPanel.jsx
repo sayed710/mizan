@@ -107,7 +107,14 @@ function SearchPanel({ model, search, setSearch, onClose, filters = null, groupB
         <ul>
           {favorites.map((f) => (
             <li key={f.name}>
-              <button type="button" onClick={() => { setSearch({ ...f.search, rel: search.rel }); onClose(); }}>{f.name}</button>
+              <button type="button" onClick={() => {
+                const allowed = groupBys ?? def.groupBys;
+                const nextGroupBy = Array.isArray(f.search?.groupBy)
+                  ? (allowed ? f.search.groupBy.filter((g) => allowed.includes(g)) : f.search.groupBy)
+                  : [];
+                setSearch({ ...f.search, groupBy: nextGroupBy, rel: search.rel });
+                onClose();
+              }}>{f.name}</button>
             </li>
           ))}
           <li><button type="button" className="link" onClick={saveFavorite}>{t('Save current search')}</button></li>

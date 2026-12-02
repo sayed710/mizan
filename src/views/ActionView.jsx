@@ -57,7 +57,10 @@ export function ActionView({ leaf, base, params }) {
   const baseFilters = leaf.filters ?? def.filters;
   const selectablePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db) : [];
   const planFields = leaf.key === 'analytic-items' ? Object.fromEntries(activeRootPlans(db).map((plan) => { const key = `analytic_plan_${plan.id}`; return [key, analyticPlanField(db, key)]; })) : {};
-  const groupBys = [...(leaf.groupBys ?? def.groupBys ?? []), ...(leaf.key === 'analytic-items' ? ['analytic_line_account'] : []), ...Object.keys(planFields)];
+  const baseGroupBys = leaf.groupBys ?? def.groupBys ?? [];
+  const groupBys = leaf.key === 'analytic-items'
+    ? [...new Set([...baseGroupBys.flatMap((key) => (key === 'account_id' ? ['analytic_line_account'] : [key])), 'analytic_line_account', ...Object.keys(planFields)])]
+    : [...baseGroupBys, ...Object.keys(planFields)];
   const baseList = leaf.list ?? def.list;
   const listCols = leaf.key === 'analytic-items' ? baseList.flatMap((key) => key === 'account_id' ? Object.keys(planFields) : [key]) : baseList;
   const optionalList = leaf.optionalList ?? def.optionalList ?? [];
@@ -65,7 +68,7 @@ export function ActionView({ leaf, base, params }) {
   const listLabels = leaf.listLabels ?? def.listLabels ?? null;
   const listFields = { ...(leaf.listFields ?? def.listFields ?? {}), ...(leaf.key === 'analytic-items' ? { analytic_line_account: analyticPlanField(db, 'analytic_line_account') } : {}), ...planFields };
   const listDecoration = leaf.listDecoration ?? def.listDecoration ?? null;
-  const groupByLabels = { analytic_line_account: 'Analytic Account', ...(leaf.groupByLabels ?? def.groupByLabels ?? {}), ...Object.fromEntries(Object.entries(planFields).map(([key, field]) => [key, field.label])) };
+  const groupByLabels = { ...(leaf.key === 'analytic-items' ? { analytic_line_account: 'Analytic Account' } : {}), ...(leaf.groupByLabels ?? def.groupByLabels ?? {}), ...Object.fromEntries(Object.entries(planFields).map(([key, field]) => [key, field.label])) };
   // ?filter=<id> (repeatable) preselects the model's named filters, e.g. links from dashboard tiles.
   const urlFilters = params.getAll('filter').filter(
     (id) => (baseFilters ?? []).flat().some((f) => f.id === id)
@@ -149,7 +152,10 @@ export function ActionView({ leaf, base, params }) {
     }
   };
   const importCsv = (file) => importModelFile(model, importDefaults, file, listLabels);
-  const groupBy = search.groupBy.filter((key) => !/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key]));
+  const allowedGroupBys = new Set(groupBys);
+  const groupBy = leaf.key === 'analytic-items'
+    ? search.groupBy.filter((key) => allowedGroupBys.has(key))
+    : search.groupBy.filter((key) => !/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key]));
   const kanbanGroup = groupBy[0] ?? def.kanban?.groupBy;
   const win = pageWindow(records.length, offset);
   const paged = (view === 'list' && !groupBy.length) || (view === 'kanban' && !kanbanGroup);
@@ -358,12 +364,12 @@ export function ActionView({ leaf, base, params }) {
   return (
     <main className="action">
       <ControlPanel model={model} title={leaf.label} newHref={newHref} base={`${base}?${relQ.slice(1)}`.replace(/\?$/, '')}
-        view={view} search={search} setSearch={setSearch} extra={extra} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
+        view={view} search={leaf.key === 'analytic-items' ? { ...search, groupBy } : search} setSearch={setSearch} extra={extra} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}
       {view === 'list' && <List key={leaf.key || model} db={db} model={model} records={records} open={open} selected={selected} setSelected={setSelected} groupBy={groupBy} page={win} list={listCols} optionalList={optionalList} listFields={listFields} listDecoration={listDecoration} optionalStorageKey={leaf.key ? `mizan-list-cols:${leaf.key}` : null} listLabels={listLabels} emptyHelp={narrowed ? null : leaf.emptyHelp ?? def.emptyHelp} />}
-      {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} />}
+      {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} listFields={listFields} />}
       {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} groupBys={groupBys} listFields={listFields} onDrill={handleDrill} onAxisChange={model === 'account.invoice.report' ? () => setDrillState(null) : undefined} />}
       {view === 'pivot' && drillIds && (
         <section aria-label={t('Invoice Lines')}>

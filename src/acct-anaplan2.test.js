@@ -1,6 +1,8 @@
 import './models/index.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import { apps, findLeaf } from './models/index.js';
 import { create, search, groupRecords, updateSettings, write, unlink } from './orm.js';
 import { seed } from './seed.js';
 import { postMove } from './models/accounting.js';
@@ -9,6 +11,76 @@ import { analyticActuals } from './models/finance.js';
 import { analyticPlanField, normalizeDistribution } from './analytic_distribution.js';
 import { migrate } from './migrations.js';
 import { diffDb, applyDiff } from './sync.js';
+import { setupDom, find } from './test-support/dom.js';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
+
+const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+const classOf = (node) => props(node)?.className ?? node?.className ?? '';
+const hasClass = (node, cls) => typeof classOf(node) === 'string' && classOf(node).split(/\s+/).includes(cls);
+const allFind = (root, pred, out = []) => {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const child of root.childNodes ?? []) allFind(child, pred, out);
+  return out;
+};
+
+async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=list')) {
+  const prevStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+  };
+  setupDom();
+  const origCreate = globalThis.document.createElement;
+  globalThis.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.insertBefore = (child, before) => {
+      const idx = before ? el.childNodes.indexOf(before) : -1;
+      if (idx >= 0) el.childNodes.splice(idx, 0, child);
+      else el.childNodes.push(child);
+      child.parentNode = el;
+      if (child.tagName === 'OPTION') el.options.push(child);
+      return el;
+    };
+    return el;
+  };
+  globalThis.document.createElementNS = (_, tag) => globalThis.document.createElement(tag);
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit, getDb } = await import('./store.js');
+  const { ActionView } = await import('./views/ActionView.jsx');
+  await initStore();
+  await commit(initialDb);
+  const host = globalThis.document.createElement('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const leaf = findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items');
+  const render = async (nextParams = params) => {
+    await React.act(async () => {
+      root.render(React.createElement(ActionView, {
+        leaf,
+        base: '#/accounting/analytic-items',
+        params: nextParams,
+      }));
+    });
+  };
+  await render();
+  return {
+    React,
+    host,
+    getDb,
+    render,
+    done: async () => {
+      await React.act(async () => root.unmount());
+      if (prevStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevStorage;
+    },
+  };
+}
 
 const fixture = () => {
   const db = seed();
@@ -154,4 +226,85 @@ test('reparenting a child plan moves line accounts across root slots', () => {
   assert.equal(synced.records['account.analytic.line'].find((item) => item.id === made.id).plan_accounts[second.plan_id], account.id);
   const forged = { ...db, records: { ...db.records, 'account.analytic.plan': db.records['account.analytic.plan'].map((plan) => plan.id === child.id ? { ...plan, parent_id: second.plan_id } : plan) } };
   assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Invalid analytic plan accounts/);
+});
+
+test('analytic-items group-by offers one Analytic Account, one per active root plan, groups Regions-only lines, and handles removed-key favorites', async () => {
+  let { db, second } = fixture();
+  const regionsLine = create(db, 'account.analytic.line', { name: 'Regions Only Item', date: '2026-10-05', account_id: second.id, amount: 42 });
+  db = regionsLine.db;
+  assert.equal(search(db, 'account.analytic.line').find((l) => l.id === regionsLine.id).account_id, null);
+
+  db = updateSettings(db, {
+    favorites: {
+      'account.analytic.line': [
+        { name: 'Removed Account Only', search: { terms: [], filters: [], groupBy: ['account_id'], archived: false, rel: null } },
+        { name: 'Removed Account + Date', search: { terms: [], filters: [], groupBy: ['account_id', 'date'], archived: false, rel: null } },
+      ],
+    },
+  });
+
+  const roots = activeRootPlans(db);
+  assert.ok(roots.length >= 2);
+
+  // List view: SearchPanel group-by list and default grouping for Regions-only lines
+  const listCtx = await mountAnalyticItems(db, new URLSearchParams('view=list'));
+  try {
+    const groupRows = allFind(listCtx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row')).map((n) => n.textContent);
+    assert.equal(groupRows.some((t) => t.includes(second.name)), true, 'Regions-only line groups under its Regions account');
+    const secondGroupRow = find(listCtx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row') && n.textContent.includes(second.name));
+    await listCtx.React.act(async () => { props(secondGroupRow).onClick(); });
+    assert.equal(listCtx.host.textContent.includes('Regions Only Item'), true, 'Regions-only line is inside its Regions account group');
+
+    const toggleBtn = find(listCtx.host, (n) => n.tagName === 'BUTTON' && hasClass(n, 'search-toggle'));
+    await listCtx.React.act(async () => { props(toggleBtn).onClick(); });
+
+    const groupBySection = find(listCtx.host, (n) => n.tagName === 'SECTION' && n.textContent.includes('Group By'));
+    const groupByButtons = allFind(groupBySection, (n) => n.tagName === 'BUTTON').map((n) => n.textContent);
+    assert.equal(groupByButtons.filter((l) => l === 'Analytic Account').length, 1, 'SearchPanel offers exactly one Analytic Account group-by');
+    for (const plan of roots) {
+      assert.equal(groupByButtons.filter((l) => l === plan.name).length, 1, `SearchPanel offers root plan group-by ${plan.name}`);
+    }
+
+    // Favorite referencing only removed key (`account_id`) falls back to ungrouped without crashing
+    const removedOnlyFav = find(listCtx.host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Removed Account Only');
+    await listCtx.React.act(async () => { props(removedOnlyFav).onClick(); });
+    assert.equal(allFind(listCtx.host, (n) => hasClass(n, 'facet')).length, 0, 'removed group-by key must not leave a facet');
+    assert.equal(allFind(listCtx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row')).length, 0, 'falls back to no group-by');
+    assert.ok(listCtx.host.textContent.includes('Regions Only Item'), 'records remain visible when ungrouped');
+
+    // Favorite referencing removed key + valid key (`['account_id', 'date']`) falls back to grouping only by `date`
+    await listCtx.React.act(async () => { props(toggleBtn).onClick(); });
+    const removedPlusDateFav = find(listCtx.host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Removed Account + Date');
+    await listCtx.React.act(async () => { props(removedPlusDateFav).onClick(); });
+    const facets = allFind(listCtx.host, (n) => hasClass(n, 'facet')).map((n) => n.textContent);
+    assert.equal(facets.some((t) => t.includes('Analytic Account')), false, 'removed key must not appear in facet');
+    assert.equal(facets.some((t) => t.includes('Date')), true, 'valid key remains in facet');
+    assert.ok(allFind(listCtx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row')).some((tr) => tr.textContent.includes('October 2026')));
+  } finally {
+    await listCtx.done();
+  }
+
+  // Pivot view: Rows and Columns selects have exactly one Analytic Account and one per active root plan
+  const pivotCtx = await mountAnalyticItems(db, new URLSearchParams('view=pivot'));
+  try {
+    const selects = allFind(pivotCtx.host, (n) => n.tagName === 'SELECT');
+    const rowColSelects = selects.filter((s) => allFind(s, (o) => o.tagName === 'OPTION' && o.textContent === 'Analytic Account').length > 0);
+    assert.equal(rowColSelects.length, 2, 'Pivot Rows and Columns selects both offer Analytic Account');
+    for (const sel of rowColSelects) {
+      const labels = allFind(sel, (o) => o.tagName === 'OPTION').map((o) => o.textContent);
+      assert.equal(labels.filter((l) => l === 'Analytic Account').length, 1, 'Pivot select offers exactly one Analytic Account');
+      for (const plan of roots) {
+        assert.equal(labels.filter((l) => l === plan.name).length, 1, `Pivot select offers root plan ${plan.name}`);
+      }
+    }
+
+    // Applying removed-key favorite in Pivot view does not crash
+    const toggleBtn = find(pivotCtx.host, (n) => n.tagName === 'BUTTON' && hasClass(n, 'search-toggle'));
+    await pivotCtx.React.act(async () => { props(toggleBtn).onClick(); });
+    const removedOnlyFav = find(pivotCtx.host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Removed Account Only');
+    await pivotCtx.React.act(async () => { props(removedOnlyFav).onClick(); });
+    assert.ok(find(pivotCtx.host, (n) => n.tagName === 'TABLE' && hasClass(n, 'pivot')), 'Pivot table renders without crashing');
+  } finally {
+    await pivotCtx.done();
+  }
 });
