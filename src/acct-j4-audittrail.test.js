@@ -1,11 +1,17 @@
 import './models/index.js';
 import { test } from 'node:test';
+import { register } from 'node:module';
 import assert from 'node:assert/strict';
-import { create, read, write, formatTrackingChange } from './orm.js';
+import { create, postNote, read, write, formatTrackingChange } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { accountId } from './models/ledger.js';
-import { collectAuditTrailRows, auditTrailToCsv } from './models/auditTrail.js';
+import { createCompany } from './models/company.js';
+import { models } from './registry.js';
+import { AUDIT_MODELS, collectAuditTrailRows, auditTrailToCsv, isAuditedPartner } from './models/auditTrail.js';
+import { find, setupDom } from './test-support/dom.js';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 const setup = () => {
   const db = seed();
@@ -236,4 +242,191 @@ test('account.account tag_ids server-log write resolves past/current, archived, 
   const csv = auditTrailToCsv(rows);
   assert.match(csv, /Operating, Archived Tag/);
   assert.match(csv, /#999999/);
+});
+
+test('res.partner audit trail covers used and line-referenced partners when audit_trail is active, excludes unused/unaudited partners, and rejects message tampering via sync', () => {
+  const { db: base, cash, sales } = setup();
+  const headerPartner = create(base, 'res.partner', { name: 'Header Partner Old' });
+  const linePartner = create(headerPartner.db, 'res.partner', { name: 'Line Partner Old' });
+  const unusedPartner = create(linePartner.db, 'res.partner', { name: 'Unused Partner Old' });
+
+  // 1. With audit_trail off, editing a used partner produces no res.partner audit rows.
+  const moveOff = create(unusedPartner.db, 'account.move', {
+    move_type: 'entry',
+    company_id: 1,
+    partner_id: headerPartner.id,
+    date: '2026-03-01',
+    line_ids: [
+      { account_id: cash, partner_id: linePartner.id, name: 'Debit', debit: 100, credit: 0 },
+      { account_id: sales, name: 'Credit', debit: 0, credit: 100 },
+    ],
+  });
+  let offDb = write(moveOff.db, 'res.partner', headerPartner.id, { name: 'Header Partner Mid' });
+  offDb = write(offDb, 'res.partner', unusedPartner.id, { name: 'Unused Partner Mid' });
+  assert.equal(isAuditedPartner(offDb, headerPartner.id), false);
+  assert.equal(models['res.partner'].audited(offDb, read(offDb, 'res.partner', headerPartner.id)), false);
+  assert.equal(collectAuditTrailRows(offDb, offDb, null, null, { model: 'res.partner' }).length, 0);
+
+  // 2. Enable audit_trail on company 1: referenced partners become audited, unused does not.
+  let db = write(offDb, 'res.company', 1, { audit_trail: true });
+  assert.ok(AUDIT_MODELS.includes('res.partner'));
+  assert.equal(isAuditedPartner(db, headerPartner.id), true);
+  assert.equal(isAuditedPartner(db, linePartner.id), true);
+  assert.equal(isAuditedPartner(db, unusedPartner.id), false);
+  assert.equal(models['res.partner'].audited(db, read(db, 'res.partner', headerPartner.id)), true);
+  assert.equal(models['res.partner'].audited(db, read(db, 'res.partner', unusedPartner.id)), false);
+
+  db = write(db, 'res.partner', headerPartner.id, { name: 'Header Partner New' });
+  db = write(db, 'res.partner', linePartner.id, { name: 'Line Partner New' });
+  db = write(db, 'res.partner', unusedPartner.id, { name: 'Unused Partner New' });
+
+  const partnerRows = collectAuditTrailRows(db, db, null, null, { model: 'res.partner' });
+  assert.ok(partnerRows.some((r) => r.model === 'res.partner' && r.res_id === headerPartner.id && r.fieldKey === 'name' && r.oldValue === 'Header Partner Mid' && r.newValue === 'Header Partner New'));
+  assert.ok(partnerRows.some((r) => r.model === 'res.partner' && r.res_id === linePartner.id && r.fieldKey === 'name' && r.oldValue === 'Line Partner Old' && r.newValue === 'Line Partner New'));
+  assert.ok(!partnerRows.some((r) => r.res_id === unusedPartner.id), 'Unused partner must not appear in audit trail rows');
+
+  // 3. CSV export includes audited partner rows and excludes unused partner.
+  const csv = auditTrailToCsv(partnerRows);
+  assert.match(csv, /Header Partner New/);
+  assert.match(csv, /Line Partner New/);
+  assert.doesNotMatch(csv, /Unused Partner/);
+
+  // 4. Server log rows drop res.partner entries that fail isAuditedPartner.
+  const serverLog = [
+    { id: 1001, model: 'res.partner', res_id: headerPartner.id, action: 'write', actor: 'Admin', at: '2026-03-02T10:00:00Z', changes: { name: ['Header Partner Mid', 'Header Partner New'] } },
+    { id: 1002, model: 'res.partner', res_id: unusedPartner.id, action: 'write', actor: 'Admin', at: '2026-03-02T10:01:00Z', changes: { name: ['Unused Partner Mid', 'Unused Partner New'] } },
+  ];
+  const serverPartnerRows = collectAuditTrailRows(db, db, null, serverLog, { model: 'res.partner' });
+  assert.equal(serverPartnerRows.length, 1);
+  assert.equal(serverPartnerRows[0].res_id, headerPartner.id);
+
+  // 5. diffDb + applyDiff removing or editing a protected partner tracking message is rejected (even for admin).
+  const protectedMsg = db.messages.find((m) => m.model === 'res.partner' && m.res_id === headerPartner.id && m.field === 'name');
+  assert.ok(protectedMsg);
+  const withoutProtected = { ...db, messages: db.messages.filter((m) => m.id !== protectedMsg.id) };
+  assert.throws(() => applyDiff(db, diffDb(db, withoutProtected), { isAdmin: false }), /audited partners/i);
+  assert.throws(() => applyDiff(db, diffDb(db, withoutProtected), { isAdmin: true }), /audited partners/i);
+  assert.throws(() => applyDiff(db, { messages: [{ ...protectedMsg, body: 'Tampered' }] }, { isAdmin: true }), /audited partners/i);
+
+  // Ordinary notes on an audited partner and tracking messages on an unused partner remain removable.
+  const withNote = postNote(db, 'res.partner', headerPartner.id, 'Regular partner note');
+  const noteMsg = withNote.messages.at(-1);
+  const withoutNote = { ...withNote, messages: withNote.messages.filter((m) => m.id !== noteMsg.id) };
+  const afterNoteDelete = applyDiff(withNote, diffDb(withNote, withoutNote), { isAdmin: false });
+  assert.ok(!afterNoteDelete.messages.some((m) => m.id === noteMsg.id));
+
+  const unusedMsg = db.messages.find((m) => m.model === 'res.partner' && m.res_id === unusedPartner.id);
+  assert.ok(unusedMsg);
+  const withoutUnused = { ...db, messages: db.messages.filter((m) => m.id !== unusedMsg.id) };
+  const afterUnusedDelete = applyDiff(db, diffDb(db, withoutUnused), { isAdmin: false });
+  assert.ok(!afterUnusedDelete.messages.some((m) => m.id === unusedMsg.id));
+});
+
+test('Audit Trail supports Restricted filter, Group By None/Date/Record, res.partner filter in Reports.jsx, and Arabic labels', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-06-15T12:00:00Z') });
+  const prevStorage = globalThis.localStorage;
+  try {
+    const { makeEl } = setupDom();
+    globalThis.location = { hash: '#/accounting' };
+    const textOf = (node) => (node.nodeType === 3 ? node.nodeValue : (node.childNodes ?? []).map(textOf).join(''));
+    const props = (node) => node[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+
+    let db = seed();
+    const branch = createCompany(db, { name: 'Unaudited Branch' });
+    db = write(branch.db, 'res.company', 1, { audit_trail: true });
+    db = { ...db, settings: { ...db.settings, current_company_id: 1, allowed_company_ids: [1, branch.id] } };
+
+    const partner = create(db, 'res.partner', { name: 'Audited Co Partner' });
+    const auditedMove = create(partner.db, 'account.move', {
+      move_type: 'entry',
+      company_id: 1,
+      partner_id: partner.id,
+      date: '2026-06-10',
+      ref: 'AUDITED-MOVE-REF',
+      line_ids: [],
+    });
+    const branchMove = create(auditedMove.db, 'account.move', {
+      move_type: 'entry',
+      company_id: branch.id,
+      date: '2026-06-11',
+      ref: 'UNAUDITED-BRANCH-REF',
+      line_ids: [],
+    });
+    db = write(branchMove.db, 'res.partner', partner.id, { name: 'Audited Co Partner Renamed' });
+    db = write(db, 'account.move', auditedMove.id, { ref: 'AUDITED-MOVE-UPDATED' });
+    db = write(db, 'account.move', branchMove.id, { ref: 'UNAUDITED-BRANCH-UPDATED' });
+
+    // 1. Restricted filter keeps only rows from audited companies (company 1 + audited partner).
+    const allRows = collectAuditTrailRows(db, db, null, null);
+    const restrictedRows = collectAuditTrailRows(db, db, null, null, { restricted: true });
+    assert.ok(allRows.some((r) => r.model === 'account.move' && r.res_id === branchMove.id));
+    assert.ok(!restrictedRows.some((r) => r.model === 'account.move' && r.res_id === branchMove.id));
+    assert.ok(restrictedRows.some((r) => r.model === 'account.move' && r.res_id === auditedMove.id));
+    assert.ok(restrictedRows.some((r) => r.model === 'res.partner' && r.res_id === partner.id));
+
+    // 2. Group By Date and Record inside collectAuditTrailRows.
+    const byDate = collectAuditTrailRows(db, db, null, null, { groupBy: 'date' });
+    assert.equal(byDate.length, allRows.length);
+    assert.ok(byDate.every((r) => r.groupKey === String(r.date).slice(0, 10) && r.groupLabel === r.groupKey));
+    const byRecord = collectAuditTrailRows(db, db, null, null, { groupBy: 'record' });
+    assert.equal(byRecord.length, allRows.length);
+    assert.ok(byRecord.every((r) => r.groupKey === `${r.model}:${r.res_id}` && r.groupLabel === r.recordName));
+
+    // 3. Reports.jsx UI: Updated Data header, Partners option, Restricted checkbox, Group By select.
+    const React = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { initStore, commit } = await import('./store.js');
+    await initStore();
+    await React.act(async () => commit(db));
+    const { Reports } = await import('./views/Reports.jsx');
+    const host = makeEl('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    try {
+      await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'audit' } })));
+      assert.match(textOf(host), /Updated Data/);
+      assert.match(textOf(host), /UNAUDITED-BRANCH-UPDATED/);
+      assert.match(textOf(host), /Audited Co Partner Renamed/);
+
+      const modelSelect = find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Model');
+      const partnerOption = find(modelSelect, (n) => n.tagName === 'OPTION' && props(n)?.value === 'res.partner');
+      assert.ok(partnerOption, 'Model select includes res.partner option');
+      assert.equal(textOf(partnerOption), 'Partners');
+
+      const restrictedCheckbox = find(host, (n) => n.tagName === 'INPUT' && props(n)?.['aria-label'] === 'Restricted');
+      assert.ok(restrictedCheckbox, 'Restricted filter checkbox rendered');
+      await React.act(async () => props(restrictedCheckbox).onChange({ target: { checked: true } }));
+      assert.doesNotMatch(textOf(host), /UNAUDITED-BRANCH-UPDATED/);
+      assert.match(textOf(host), /AUDITED-MOVE-UPDATED/);
+
+      await React.act(async () => props(modelSelect).onChange({ target: { value: 'res.partner' } }));
+      assert.doesNotMatch(textOf(host), /AUDITED-MOVE-UPDATED/);
+      assert.match(textOf(host), /Audited Co Partner Renamed/);
+
+      const groupSelect = find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Group By');
+      assert.ok(groupSelect, 'Group By select rendered');
+      const groupValues = groupSelect.childNodes.map((o) => props(o)?.value);
+      assert.deepEqual(groupValues, ['', 'date', 'record']);
+      await React.act(async () => props(groupSelect).onChange({ target: { value: 'record' } }));
+      assert.ok(find(host, (n) => n.tagName === 'TR' && props(n)?.className === 'rep-section'), 'Group header row rendered');
+      await React.act(async () => props(groupSelect).onChange({ target: { value: 'date' } }));
+      assert.ok(find(host, (n) => n.tagName === 'TR' && props(n)?.className === 'rep-section'), 'Date group header row rendered');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+
+    // 4. Arabic translations.
+    globalThis.localStorage = { getItem: () => 'ar', setItem: () => {} };
+    const { t: tAr } = await import(`./i18n.js?lang_ar_aud2=${Date.now()}`);
+    assert.equal(tAr('Partners'), 'الشركاء');
+    assert.equal(tAr('Restricted'), 'مقيّد');
+    assert.equal(tAr('Updated Data'), 'البيانات المحدّثة');
+    assert.notEqual(
+      tAr('Tracking messages of audited partners cannot be edited or deleted'),
+      'Tracking messages of audited partners cannot be edited or deleted',
+    );
+  } finally {
+    globalThis.localStorage = prevStorage;
+    t.mock.timers.reset();
+  }
 });

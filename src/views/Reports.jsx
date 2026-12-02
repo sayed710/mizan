@@ -1145,13 +1145,23 @@ function AuditTrail({ db, rows, loading, denied, error }) {
 function AuditRows({ db, rows }) {
   return (
     <tbody>
-      {rows.map((m) => (
-        <tr key={m.id} className="rep-detail">
-          <td><a href={`#/open/${m.model || 'account.move'}/${m.res_id}`}>{m.recordName ?? read(db, m.model || 'account.move', m.res_id)?.name ?? `#${m.res_id}`}</a> <span className="muted">{m.body}</span></td>
-          <td className="num">{m.author}</td>
-          <td className="num">{String(m.date ?? '').slice(0, 16).replace('T', ' ')}</td>
-        </tr>
-      ))}
+      {rows.map((m, i) => {
+        const showGroup = m.groupKey != null && (i === 0 || rows[i - 1].groupKey !== m.groupKey);
+        return (
+          <Fragment key={m.id}>
+            {showGroup && (
+              <tr className="rep-section">
+                <td colSpan={3}>{m.groupLabel}{m.groupCount != null ? ` (${m.groupCount})` : ''}</td>
+              </tr>
+            )}
+            <tr className="rep-detail">
+              <td><a href={`#/open/${m.model || 'account.move'}/${m.res_id}`}>{m.recordName ?? read(db, m.model || 'account.move', m.res_id)?.name ?? `#${m.res_id}`}</a> <span className="muted">{m.body}</span></td>
+              <td className="num">{m.author}</td>
+              <td className="num">{String(m.date ?? '').slice(0, 16).replace('T', ' ')}</td>
+            </tr>
+          </Fragment>
+        );
+      })}
     </tbody>
   );
 }
@@ -1384,6 +1394,8 @@ export function DeferredBody({ db, period, companyId, kind }) {
   })}</tbody>;
 }
 
+const AUDIT_MODEL_LABELS = { 'res.partner': 'Partners' };
+
 export const REPORTS = {
   deferredRevenue: { title: 'Deferred Revenue', Body: DeferredBody, firstCol: 'Account', cols: ['Total', 'Not Started', 'Before', 'Current', 'Recognized', '<= 12 Months', '> 12 Months'] },
   deferredExpense: { title: 'Deferred Expense', Body: DeferredBody, firstCol: 'Account', cols: ['Total', 'Not Started', 'Before', 'Current', 'Recognized', '<= 12 Months', '> 12 Months'] },
@@ -1396,7 +1408,7 @@ export const REPORTS = {
   executive: { title: 'Executive Summary', Body: ExecutiveSummary, cols: ['Value'] },
   depreciation: { title: 'Depreciation Schedule', Body: Depreciation, cols: ['Acquisition Date', 'Original Value', 'Depreciation', 'Cumulative Depreciation', 'Book Value'] },
   valuation: { title: 'Stock Valuation', Body: Valuation, cols: ['On Hand', 'Unit Cost', 'Total Value'] },
-  audit: { title: 'Audit Trail', Body: AuditTrail, cols: ['Author', 'Date'] },
+  audit: { title: 'Audit Trail', Body: AuditTrail, firstCol: 'Updated Data', cols: ['Author', 'Date'] },
   tax: { title: 'Tax Report', Body: Tax, cols: ['Base', 'Tax'] },
   agedReceivable: { title: 'Aged Receivable', Body: Aged('receivable'), cols: [] },
   agedPayable: { title: 'Aged Payable', Body: Aged('payable'), cols: [] },
@@ -1776,6 +1788,8 @@ function ReportPage({ leaf, params }) {
   const [auditModel, setAuditModel] = useState('');
   const [auditRecord, setAuditRecord] = useState('');
   const [auditField, setAuditField] = useState('');
+  const [auditRestricted, setAuditRestricted] = useState(false);
+  const [auditGroupBy, setAuditGroupBy] = useState('');
   const [serverAuditLog, setServerAuditLog] = useState(undefined);
   const [auditError, setAuditError] = useState(null);
   const [auditPage, setAuditPage] = useState({ key: '', offset: 0 });
@@ -1896,7 +1910,7 @@ function ReportPage({ leaf, params }) {
   const requestedStatementIds = [...new Set(requestedIds)].filter((id) => read(db, 'res.partner', id));
   const statementIds = requestedStatementIds.length ? requestedStatementIds : (selectedStatementId && read(db, 'res.partner', selectedStatementId) ? [selectedStatementId] : []);
   const auditScopeKey = JSON.stringify(sourceDb.settings?.allowed_company_ids ?? [sourceDb.settings?.current_company_id ?? 1]);
-  const auditFiltersKey = `${auditUser}:${auditModel}:${auditRecord}:${auditField}:${period.from ?? ''}:${period.to ?? ''}`;
+  const auditFiltersKey = `${auditUser}:${auditModel}:${auditRecord}:${auditField}:${auditRestricted}:${auditGroupBy}:${period.from ?? ''}:${period.to ?? ''}`;
   useEffect(() => {
     let active = true;
     if (isAudit && isServer() && !periodError) {
@@ -1933,7 +1947,9 @@ function ReportPage({ leaf, params }) {
     model: auditModel,
     record: auditRecord ? auditRecord.replace(/^#/, '').trim() : '',
     field: auditField,
-  }), [auditUser, auditModel, auditRecord, auditField]);
+    restricted: auditRestricted,
+    groupBy: auditGroupBy,
+  }), [auditUser, auditModel, auditRecord, auditField, auditRestricted, auditGroupBy]);
   const auditAllRows = isAudit && !periodError && (!isServer() || Array.isArray(serverAuditLog))
     ? collectAuditTrailRows(db, sourceDb, period, isServer() ? serverAuditLog : null, auditFilters)
     : [];
@@ -2102,7 +2118,7 @@ function ReportPage({ leaf, params }) {
             >
               <option value="">{t('All Models')}</option>
               {AUDIT_MODELS.map((m) => (
-                <option key={m} value={m}>{t(models[m]?.label ?? m)}</option>
+                <option key={m} value={m}>{t(AUDIT_MODEL_LABELS[m] ?? models[m]?.label ?? m)}</option>
               ))}
             </select>
           </label>
@@ -2125,6 +2141,26 @@ function ReportPage({ leaf, params }) {
               onChange={(e) => { setAuditField(e.target.value); setAuditPage({ key: '', offset: 0 }); }}
               placeholder={t('Field name')}
             />
+          </label>
+          <label className="inline-select">
+            <input
+              aria-label={t('Restricted')}
+              type="checkbox"
+              checked={auditRestricted}
+              onChange={(e) => { setAuditRestricted(e.target.checked); setAuditPage({ key: '', offset: 0 }); }}
+            /> {t('Restricted')}
+          </label>
+          <label className="inline-select">
+            {t('Group By')}
+            <select
+              aria-label={t('Group By')}
+              value={auditGroupBy}
+              onChange={(e) => { setAuditGroupBy(e.target.value); setAuditPage({ key: '', offset: 0 }); }}
+            >
+              <option value="">{t('None')}</option>
+              <option value="date">{t('Date')}</option>
+              <option value="record">{t('Record')}</option>
+            </select>
           </label>
         </>
       )}

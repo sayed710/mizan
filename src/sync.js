@@ -1213,9 +1213,22 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const seq = { ...db.seq, ...stagedSeq };
   for (const model of new Set([...Object.keys(d.upserts ?? {}), 'account.payment.method.line', 'account.bank.statement.line'])) seq[model] = Math.max(seq[model] ?? 0, maxId(records[model]));
   const known = new Set(db.messages.map((m) => m.id));
+  const afterDb = { ...db, records };
+  const protectedPartnerMsgIds = new Set(
+    db.messages
+      .filter((m) => m.model === 'res.partner' && (isProtectedAuditMessage(m, db) || isProtectedAuditMessage(m, afterDb)))
+      .map((m) => m.id),
+  );
+  if (Array.isArray(d.removedMessages) && d.removedMessages.some((id) => protectedPartnerMsgIds.has(id))) {
+    throw new Error('Tracking messages of audited partners cannot be edited or deleted');
+  }
+  if (Array.isArray(d.messages) && d.messages.some((m) => m && protectedPartnerMsgIds.has(m.id))) {
+    throw new Error('Tracking messages of audited partners cannot be edited or deleted');
+  }
   const auditRecords = new Map();
   const kept = new Set(db.messages.filter((m) => {
-    if (isProtectedAuditMessage(m) && (m.model !== 'account.move' || !isAdmin)) return true;
+    if (m.model === 'res.partner') return protectedPartnerMsgIds.has(m.id);
+    if (isProtectedAuditMessage(m, db) && (m.model !== 'account.move' || !isAdmin)) return true;
     if (!models[m.model]?.audited) return false;
     if (!auditRecords.has(m.model)) auditRecords.set(m.model, byId(db.records[m.model]));
     const record = auditRecords.get(m.model).get(m.res_id);
@@ -1235,7 +1248,6 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const hiddenMessages = new Set(db.messages.filter((m) => !onVisibleRecord(m) && !removedVisibleRecord(m)).map((m) => m.id));
   if (companies) for (const m of db.messages) if (m.company_id && !companies.has(m.company_id)) hiddenMessages.add(m.id);
   const modelOf = new Map(db.messages.map((m) => [m.id, m.model]));
-  const afterDb = { ...db, records };
   const removed = new Set((Array.isArray(d.removedMessages) ? d.removedMessages : [])
     .filter((id) => !kept.has(id) && !hiddenMessages.has(id) && (!allowed || allowed.has(modelOf.get(id)))));
   const incoming = (Array.isArray(d.messages) ? d.messages : [])
