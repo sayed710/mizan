@@ -328,13 +328,13 @@ test('Finding 4: all-company totals separate companies by base currency and omit
   const eur = create(state, 'res.currency', { name: 'EUR', symbol: '€', position: 'before', rounding: 0.01, rate_ids: [{ date: '2026-08-01', rate: 1 }] });
   state = eur.db;
   const comp2 = createCompanyWithDefaultInvoiceJournals(state, { name: 'Euro Branch', currency_id: eur.id });
-  const eurIncome = create(comp2.db, 'account.account', { name: 'Euro Sales Income', code: '400000', account_type: 'income', company_id: comp2.id });
-  const eurSalesJournal = create(eurIncome.db, 'account.journal', {
+  const eurIncomeId = accountId(comp2.db, '400000', comp2.id);
+  const eurSalesJournal = create(comp2.db, 'account.journal', {
     name: 'Euro Sales',
     code: 'EINV',
     type: 'sale',
     company_id: comp2.id,
-    default_account_id: eurIncome.id,
+    default_account_id: eurIncomeId,
     invoice_sequence_prefix: 'EINV/',
     invoice_sequence_next_number: 1,
   });
@@ -439,13 +439,13 @@ test('All Companies filtered down to only foreign-base-currency company B render
   const eur = create(state, 'res.currency', { name: 'EUR', symbol: '€', position: 'before', rounding: 0.01, rate_ids: [{ date: '2031-08-01', rate: 1 }] });
   state = eur.db;
   const comp2 = createCompanyWithDefaultInvoiceJournals(state, { name: 'Euro Branch', currency_id: eur.id });
-  const eurIncome = create(comp2.db, 'account.account', { name: 'Euro Sales Income', code: '400000', account_type: 'income', company_id: comp2.id });
-  const eurSalesJournal = create(eurIncome.db, 'account.journal', {
+  const eurIncomeId = accountId(comp2.db, '400000', comp2.id);
+  const eurSalesJournal = create(comp2.db, 'account.journal', {
     name: 'Euro Sales',
     code: 'EINV',
     type: 'sale',
     company_id: comp2.id,
-    default_account_id: eurIncome.id,
+    default_account_id: eurIncomeId,
     invoice_sequence_prefix: 'EINV/',
     invoice_sequence_next_number: 1,
   });
@@ -808,13 +808,13 @@ test('General Ledger under All Companies with a foreign-company journal filter k
   const eur = create(state, 'res.currency', { name: 'EUR', symbol: '€', position: 'before', rounding: 0.01, rate_ids: [{ date: '2031-01-01', rate: 1 }] });
   state = eur.db;
   const comp2 = createCompanyWithDefaultInvoiceJournals(state, { name: 'Euro Branch', currency_id: eur.id });
-  const eurIncome = create(comp2.db, 'account.account', { name: 'Euro Sales Income', code: '400000', account_type: 'income', company_id: comp2.id });
-  const eurSalesJournal = create(eurIncome.db, 'account.journal', {
+  const eurIncomeId = accountId(comp2.db, '400000', comp2.id);
+  const eurSalesJournal = create(comp2.db, 'account.journal', {
     name: 'Euro Sales',
     code: 'EINV',
     type: 'sale',
     company_id: comp2.id,
-    default_account_id: eurIncome.id,
+    default_account_id: eurIncomeId,
     invoice_sequence_prefix: 'EINV/',
     invoice_sequence_next_number: 1,
   });
