@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { read } from './orm.js';
+import { today } from './models/common.js';
 import { models } from './models/index.js';
 import {
   completePlanName,
@@ -174,8 +175,8 @@ test('ANP-3: Analytic Report renders one column per root analytic plan', async (
         { id: 20, name: 'Core Engine Dev', plan_id: 3, company_id: 1, active: true }, // under R&D, root is Departments
       ],
       'account.analytic.line': [
-        { id: 101, account_id: 10, amount: -500, date: '2026-03-01', name: 'Design Services' },
-        { id: 102, account_id: 20, amount: -300, date: '2026-03-02', name: 'Software Licenses' },
+        { id: 101, account_id: 10, amount: -500, date: `${today().slice(0, 4)}-03-01`, name: 'Design Services' },
+        { id: 102, account_id: 20, amount: -300, date: `${today().slice(0, 4)}-03-02`, name: 'Software Licenses' },
       ],
       'account.move': [],
       'account.move.line': [],
@@ -266,9 +267,9 @@ test('Finding 1: Accounts without a resolvable root plan render in Unassigned co
         { id: 30, name: 'Orphaned Account', plan_id: 999, company_id: 1, active: true },
       ],
       'account.analytic.line': [
-        { id: 101, account_id: 10, amount: -500, date: '2026-03-01', name: 'Design Services' },
-        { id: 102, account_id: 20, amount: -200, date: '2026-03-02', name: 'Office Supplies' },
-        { id: 103, account_id: 30, amount: -150, date: '2026-03-03', name: 'Legacy Expense' },
+        { id: 101, account_id: 10, amount: -500, date: `${today().slice(0, 4)}-03-01`, name: 'Design Services' },
+        { id: 102, account_id: 20, amount: -200, date: `${today().slice(0, 4)}-03-02`, name: 'Office Supplies' },
+        { id: 103, account_id: 30, amount: -150, date: `${today().slice(0, 4)}-03-03`, name: 'Legacy Expense' },
       ],
       'account.move': [],
       'account.move.line': [],

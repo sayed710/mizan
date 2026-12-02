@@ -5,12 +5,15 @@ import { companyAmount, companySum, currencyCode } from './models/money.js';
 import { journalCards } from './models/finance.js';
 import { seed } from './seed.js';
 import { postMove } from './models/accounting.js';
+import { upsertCurrencyRate } from './models/currency.js';
 
 const sarInvoice = () => {
   const db0 = seed();
   const sar = search(db0, 'res.currency').find((c) => c.name === 'SAR');
-  const journal_id = search(db0, 'account.journal').find((j) => j.code === 'INV').id;
-  const { db, id } = create(db0, 'account.move', {
+  // rates are seeded explicitly so the test does not depend on today's date
+  const dbRated = upsertCurrencyRate(db0, sar.id, { date: '2026-10-01', rate: 3.75 });
+  const journal_id = search(dbRated, 'account.journal').find((j) => j.code === 'INV').id;
+  const { db, id } = create(dbRated, 'account.move', {
     journal_id, move_type: 'out_invoice', state: 'draft', partner_id: 3, currency_id: sar.id, invoice_date: '2026-10-01',
     invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 37500, discount: 0, tax: 0 }],
   });
