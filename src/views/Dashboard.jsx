@@ -1,7 +1,8 @@
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { search } from '../orm.js';
 import { today } from '../models/index.js';
-import { useDb, commit, getDb } from '../store.js';
+import { useDb, commit, getDb, getUser } from '../store.js';
+import { appOpen } from '../access.js';
 import { t } from '../i18n.js';
 import { money, display } from '../ui.jsx';
 import { Graph } from './Graph.jsx';
@@ -77,7 +78,7 @@ function OnlineSyncControls({ sync, journalId, primary = false }) {
 }
 
 /** Journal card: the journal's figures and the shortcuts Odoo puts on it. */
-function JournalCard({ card, companyId }) {
+function JournalCard({ card, companyId, canConfigure }) {
   const moveUpload = useMoveUpload({ moveType: card.kind === 'purchase' ? 'in_invoice' : 'out_invoice', companyId, journalId: card.journal.id });
   // A journal whose card cannot be computed keeps its title and shows why, so the rest of the dashboard still renders.
   if (card.kind === 'error') {
@@ -89,6 +90,12 @@ function JournalCard({ card, companyId }) {
     );
   }
   const list = journalCardListUrl(card);
+  const optionsDisclosure = canConfigure && (
+    <details className="journal-options">
+      <summary>{t('Options')}</summary>
+      <a href={`#/accounting/journals/${card.journal.id}`}>{t('Configuration')}</a>
+    </details>
+  );
   if (card.kind === 'sale' || card.kind === 'purchase') {
     const sale = card.kind === 'sale';
     const [actionLabel, actionHref] = sale ? ['New Invoice', '#/accounting/invoices/new'] : ['New Bill', '#/accounting/bills/new'];
@@ -101,6 +108,7 @@ function JournalCard({ card, companyId }) {
     return (
       <section className="panel journal-card">
         <h2><a href={list}>{card.journal.name}</a></h2>
+        {optionsDisclosure}
         {empty ? (
           <p className="journal-empty muted">{t(sale ? 'Get paid online and send your invoices.' : 'Record your vendor bills and pay them easily.')}</p>
         ) : (
@@ -152,6 +160,7 @@ function JournalCard({ card, companyId }) {
     return (
       <section className="panel journal-card">
         <h2><a href={list}>{card.journal.name}</a></h2>
+        {optionsDisclosure}
         {empty ? (
           isOnlineFeedJournal(card.kind) && card.onlineSync ? (
             <OnlineSyncControls sync={card.onlineSync} journalId={card.journal.id} primary />
@@ -217,10 +226,14 @@ function JournalCard({ card, companyId }) {
   return (
     <section className="panel journal-card">
       <h2><a href={list}>{card.journal.name}</a></h2>
+      {optionsDisclosure}
       <dl>
         <div><dt>{t('Posted Entries')}</dt><dd>{card.entries}</dd></div>
         <div><dt>{t('Drafts')}</dt><dd>{card.draft}</dd></div>
       </dl>
+      {card.journal.type === 'general' && (
+        <a className="btn primary sm" href={`#/accounting/entries/new?view=list&rel=journal_id:${card.journal.id}`}>{t('New')}</a>
+      )}
     </section>
   );
 }
@@ -229,6 +242,7 @@ function JournalCard({ card, companyId }) {
 export function Dashboard() {
   const db = companyViewDb(useDb());
   const activeCompanyId = currentCompany(db);
+  const canConfigure = appOpen(db, getUser(), 'accounting');
   const invoices = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === 'out_invoice');
   const kpi = invoiceKpis(db, today().slice(0, 7));
   const byPartner = kpi.topCustomers;
@@ -255,7 +269,7 @@ export function Dashboard() {
           </a>
         ))}
       </div>
-      <div className="journal-cards">{journalCards(db).map((c) => <JournalCard key={c.journal.id} card={c} companyId={c.journal.company_id ?? activeCompanyId} />)}</div>
+      <div className="journal-cards">{journalCards(db).map((c) => <JournalCard key={c.journal.id} card={c} companyId={c.journal.company_id ?? activeCompanyId} canConfigure={canConfigure} />)}</div>
       <div className="dash-grid">
         <section className="panel">
           <h2>{t('Monthly invoiced')}</h2>

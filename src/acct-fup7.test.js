@@ -199,8 +199,10 @@ test('FU7-3 multi-currency: amounts are converted to company currency using exch
   const base = seed();
   const eur = (base.records['res.currency'] || []).find((c) => c.name === 'EUR');
   assert.ok(eur, 'EUR currency should exist');
+  // rates are seeded explicitly so the test does not depend on today's date
+  const rated = upsertCurrencyRates(base, [{ currency_id: eur.id, date: '2026-10-01', rate: 0.92 }]);
 
-  const partner = create(base, 'res.partner', { name: 'Foreign Currency Cust' });
+  const partner = create(rated, 'res.partner', { name: 'Foreign Currency Cust' });
   // Invoice in EUR for USD company (company 1 has USD, EUR rate on 2026-10-01 is 0.92 EUR/USD)
   // 100 EUR / 0.92 = 108.70 USD
   const inv = create(partner.db, 'account.move', {
