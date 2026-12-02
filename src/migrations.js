@@ -2664,6 +2664,20 @@ export function migrateLoans86(db) {
 }
 MIGRATIONS.push({ version: 86, name: 'loan-entry-history', up: migrateLoans86 });
 
+export const migrateJournalDashboardDisplay = (db) => ({
+  ...db,
+  records: {
+    ...db.records,
+    'account.journal': (db.records['account.journal'] ?? []).map((journal) => ({
+      ...journal,
+      color: journal.color ?? 0,
+      show_on_dashboard: journal.show_on_dashboard ?? true,
+    })),
+  },
+});
+
+MIGRATIONS.push({ version: 87, name: 'journal-dashboard-display', up: migrateJournalDashboardDisplay });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
