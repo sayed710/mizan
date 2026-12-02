@@ -37,12 +37,20 @@ export function checkBackup(data) {
     ...(data.schema_version === undefined ? {} : { schema_version: data.schema_version }),
     records: { ...records },
     seq,
-    messages: data.messages.map(cleanMessage).filter(Boolean),
+    messages: data.messages.map(checkMessage).filter(Boolean),
     settings: checkSettings(data.settings),
   };
 }
 
 const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function checkMessage(m) {
+  const cleaned = cleanMessage(m);
+  if (!cleaned) return null;
+  if (m.company_id === undefined || m.company_id === null) return cleaned;
+  if (!Number.isSafeInteger(m.company_id) || m.company_id < 1) throw new Error('Invalid message company_id in the backup');
+  return { ...cleaned, company_id: m.company_id };
+}
 
 /**
  * The first declared field whose value has a structure the app cannot read. Only structure is checked (lists where
