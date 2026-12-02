@@ -149,7 +149,7 @@ export function seed() {
     const id = add('account.account', {
       code, name, account_type,
       ...(account_type === 'asset_fixed' ? { create_asset: 'draft' } : {}),
-      reconcile: ['asset_receivable', 'liability_payable'].includes(account_type),
+      reconcile: ['asset_receivable', 'liability_payable'].includes(account_type) || ['101402', '101403'].includes(code),
       tag_ids: [cashFlowTags[chartActivity[code] ?? defaultCashFlowActivity(account_type)], ...indirectIds],
     });
     installedByCode[code] = id;

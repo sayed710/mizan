@@ -265,3 +265,141 @@ test('a company rate stored with a text company id still wins for that company',
   const next = { ...db, records: { ...db.records, 'res.currency': db.records['res.currency'].map((c) => (c.id === foreign.id ? { ...c, rate_ids } : c)) } };
   assert.notEqual(rateAt(next, foreign.id, '2026-02-01', c2.id), rateAt(next, foreign.id, '2026-02-01', 1));
 });
+
+test('non-admin sync cannot change newly protected accounting control fields on res.company while admin sync applies valid values', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Control Field Branch' });
+  db = c2.db;
+
+  const mkAccount = (code, account_type, extra = {}) => {
+    const res = create(db, 'account.account', { code, name: `Test ${code}`, account_type, company_id: 1, ...extra });
+    db = res.db;
+    return res.id;
+  };
+  const mkJournal = (code, type, default_account_id = null) => {
+    const res = create(db, 'account.journal', { code, name: `Test ${code}`, type, company_id: 1, ...(default_account_id ? { default_account_id } : {}) });
+    db = res.db;
+    return res.id;
+  };
+  const fpRes = create(db, 'account.fiscal.position', { name: 'Test Domestic FP', company_id: 1 });
+  db = fpRes.db;
+  const saleAcct = mkAccount('CTL-JINC', 'income');
+  const purchAcct = mkAccount('CTL-JEXP', 'expense');
+  const salPayable = mkAccount('CTL-SPAY', 'liability_current');
+  const genJournalId = mkJournal('CTLG', 'general');
+  const payrollRes = create(db, 'hr.payroll.structure', {
+    name: 'Test Payroll', company_id: 1, journal_id: genJournalId,
+    salary_expense_account_id: purchAcct, salary_payable_account_id: salPayable,
+    rules: [{ sequence: 100, code: 'NET', name: 'Net Salary', category: 'net', amount_type: 'wage', base: '', value: 0, account_credit_id: salPayable }],
+  });
+  db = payrollRes.db;
+  const eur = db.records['res.currency'].find((c) => c.name === 'EUR');
+  assert.ok(eur, 'EUR currency exists in seed');
+
+  const cases = [
+    ['account_default_receivable_id', mkAccount('CTL-AR', 'asset_receivable', { reconcile: true })],
+    ['account_default_payable_id', mkAccount('CTL-AP', 'liability_payable', { reconcile: true })],
+    ['outstanding_receipts_account_id', mkAccount('CTL-OR', 'asset_current', { reconcile: true })],
+    ['outstanding_payments_account_id', mkAccount('CTL-OP', 'asset_current', { reconcile: true })],
+    ['account_journal_suspense_account_id', mkAccount('CTL-SUSP', 'asset_current', { reconcile: true })],
+    ['income_currency_exchange_account_id', mkAccount('CTL-FXG', 'income_other')],
+    ['expense_currency_exchange_account_id', mkAccount('CTL-FXL', 'expense_other')],
+    ['income_early_payment_discount_account_id', mkAccount('CTL-EPDG', 'income_other')],
+    ['expense_early_payment_discount_account_id', mkAccount('CTL-EPDL', 'expense_other')],
+    ['account_stock_valuation_id', mkAccount('CTL-STKV', 'asset_current')],
+    ['account_stock_input_id', mkAccount('CTL-STKI', 'asset_current')],
+    ['account_stock_output_id', mkAccount('CTL-STKO', 'asset_current')],
+    ['account_cogs_id', mkAccount('CTL-COGS', 'expense_direct_cost')],
+    ['account_price_difference_id', mkAccount('CTL-PDIFF', 'expense')],
+    ['account_production_id', mkAccount('CTL-PROD', 'expense')],
+    ['default_sale_journal_id', mkJournal('CTLS', 'sale', saleAcct)],
+    ['default_purchase_journal_id', mkJournal('CTLP', 'purchase', purchAcct)],
+    ['default_general_journal_id', genJournalId],
+    ['intercompany_journal_id', mkJournal('CTLIC', 'purchase', purchAcct)],
+    ['intercompany_rule', 'invoice_bill'],
+    ['domestic_fiscal_position_id', fpRes.id],
+    ['current_year_earnings_account_id', mkAccount('CTL-CYE', 'equity')],
+    ['opening_equity_account_id', mkAccount('CTL-OPEQ', 'equity')],
+    ['down_payment_account_id', mkAccount('CTL-DP', 'liability_current')],
+    ['gain_account_id', mkAccount('CTL-GAIN', 'income_other')],
+    ['loss_account_id', mkAccount('CTL-LOSS', 'expense_other')],
+    ['rental_deposit_account_id', mkAccount('CTL-RDEP', 'liability_current')],
+    ['rental_withheld_deposit_account_id', mkAccount('CTL-RWTH', 'income_other')],
+    ['deferred_generation_method', 'manual_grouped'],
+    ['deferred_amount_computation_method', 'full_months'],
+    ['default_payroll_structure_id', payrollRes.id],
+  ];
+
+  for (const [field, val] of cases) {
+    const edited = write(db, 'res.company', 1, { [field]: val });
+    const diff = diffDb(db, edited);
+    assert.throws(
+      () => applyDiff(db, diff, { isAdmin: false }),
+      /Only administrators can change lock dates or the audit trail or other company accounting settings/,
+      `Expected non-admin diff for ${field} to be rejected`,
+    );
+    const applied = applyDiff(db, diff, { isAdmin: true });
+    assert.equal(read(applied, 'res.company', 1)[field], val, `Admin diff for ${field} should persist`);
+  }
+
+  // currency_id is also admin-protected on res.company (use branch c2 with no tax units or child branches)
+  const currencyEdited = write(db, 'res.company', c2.id, { currency_id: eur.id });
+  const currencyDiff = diffDb(db, currencyEdited);
+  assert.throws(
+    () => applyDiff(db, currencyDiff, { isAdmin: false }),
+    /Only administrators can change lock dates or the audit trail or other company accounting settings/,
+  );
+  const currencyApplied = applyDiff(db, currencyDiff, { isAdmin: true });
+  assert.equal(read(currencyApplied, 'res.company', c2.id).currency_id, eur.id);
+});
+
+test('companyGuard validates changed outstanding accounts via sync for active, company/shared, asset_current and reconcilable, without blocking legacy stored values', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Other Outstanding Co' });
+  db = c2.db;
+
+  const mkAcc = (code, vals) => {
+    const res = create(db, 'account.account', { code, name: `Acc ${code}`, ...vals });
+    db = res.db;
+    return res.id;
+  };
+
+  const validOwn = mkAcc('OUT-OWN', { account_type: 'asset_current', reconcile: true, company_id: 1 });
+  const validShared = mkAcc('OUT-SHR', { account_type: 'asset_current', reconcile: true, company_id: null });
+  const wrongType = mkAcc('OUT-EXP', { account_type: 'expense', reconcile: true, company_id: 1 });
+  const nonReconcilable = mkAcc('OUT-NOREC', { account_type: 'asset_current', reconcile: false, company_id: 1 });
+  const archived = mkAcc('OUT-ARC', { account_type: 'asset_current', reconcile: true, active: false, company_id: 1 });
+  const otherCompany = mkAcc('OUT-C2', { account_type: 'asset_current', reconcile: true, company_id: c2.id });
+
+  const stageCompanyPatch = (base, patch) => ({
+    ...base,
+    records: {
+      ...base.records,
+      'res.company': base.records['res.company'].map((c) => (c.id === 1 ? { ...c, ...patch } : c)),
+    },
+  });
+
+  for (const field of ['outstanding_receipts_account_id', 'outstanding_payments_account_id']) {
+    for (const badId of [wrongType, nonReconcilable, archived, otherCompany]) {
+      const forged = stageCompanyPatch(db, { [field]: badId });
+      assert.throws(
+        () => applyDiff(db, diffDb(db, forged), { isAdmin: true }),
+        /active, reconcilable current-asset account/i,
+        `Expected ${field}=${badId} to be rejected by companyGuard`,
+      );
+    }
+
+    const appliedOwn = applyDiff(db, diffDb(db, stageCompanyPatch(db, { [field]: validOwn })), { isAdmin: true });
+    assert.equal(read(appliedOwn, 'res.company', 1)[field], validOwn);
+
+    const appliedShared = applyDiff(db, diffDb(db, stageCompanyPatch(db, { [field]: validShared })), { isAdmin: true });
+    assert.equal(read(appliedShared, 'res.company', 1)[field], validShared);
+
+    // Pre-existing legacy stored invalid value must not block unrelated edits on res.company
+    const legacyDb = stageCompanyPatch(db, { [field]: nonReconcilable });
+    const unrelatedEdit = stageCompanyPatch(legacyDb, { phone: '+201000000000' });
+    const syncedUnrelated = applyDiff(legacyDb, diffDb(legacyDb, unrelatedEdit), { isAdmin: true });
+    assert.equal(read(syncedUnrelated, 'res.company', 1).phone, '+201000000000');
+    assert.equal(read(syncedUnrelated, 'res.company', 1)[field], nonReconcilable);
+  }
+});
