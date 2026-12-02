@@ -202,7 +202,8 @@ test('zero-value and periodic counts obey hard and closed fiscal-year locks', ()
   const q = quants(db, product).find((q) => q.quantity);
   db = write(db, 'stock.quant', q.id, { inventory_quantity: 6 });
   assert.throws(() => applyInventory(write({ ...db, settings: { ...db.settings, hard_lock_date: date } }, 'res.company', 1, { hard_lock_date: date }), [q.id], { date }), /lock|closed/i);
-  const closed = { ...db, records: { ...db.records, 'account.fiscal.year': [{ id: 1, company_id: 1, date_from: '2026-01-01', date_to: '2026-12-31', state: 'closed' }] } };
+  const year = date.slice(0, 4);
+  const closed = { ...db, records: { ...db.records, 'account.fiscal.year': [{ id: 1, company_id: 1, date_from: `${year}-01-01`, date_to: `${year}-12-31`, state: 'closed' }] } };
   assert.throws(() => applyInventory(closed, [q.id], { date }), /lock|closed/i);
 });
 
