@@ -180,7 +180,9 @@ test('FIN-1: ExecutiveSummary view component respects companyId prop and period.
   }
 });
 
-test('the Executive Summary report page offers a company selector that scopes the figures', async () => {
+test('the Executive Summary report page offers a company selector that scopes the figures', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { db, company2Id } = multiCompanyBooks();
   const { setupDom, find } = await import('./test-support/dom.js');
   const { makeEl } = setupDom();
@@ -204,5 +206,8 @@ test('the Executive Summary report page offers a company selector that scopes th
     assert.doesNotMatch(textOf(host), /35,000\.00/);
   } finally {
     await React.act(async () => root.unmount());
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });

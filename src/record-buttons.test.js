@@ -115,12 +115,17 @@ test('stations plan visits with a badge for a named host', () => {
   assert.throws(() => press(station.db, 'frontdesk.station', station.id, 'Plan Visit', ['Laila', 'Nobody', '2027-01-05', '10:30']), /No employee/);
 });
 
-test('planning shifts auto-plan and publish their week', () => {
+test('planning shifts auto-plan and publish their week', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const made = create(seed(), 'planning.slot', { name: 'Open shift', start: '2027-03-03', allocated_hours: 8, state: 'draft' });
   const planned = press(made.db, 'planning.slot', made.id, 'Auto Plan Week').db;
   assert.ok(read(planned, 'planning.slot', made.id).employee_id);
   const published = press(planned, 'planning.slot', made.id, 'Publish Week').db;
   assert.equal(read(published, 'planning.slot', made.id).state, 'published');
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('project updates made in the form are published with a task summary', () => {

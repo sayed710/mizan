@@ -13,7 +13,9 @@ import { assetAccounts } from './test-support/asset-accounts.js';
 
 const button = (model, label, db, id) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 
-test('sale uses the posted invoice line account and reverses depreciation before reposting', () => {
+test('sale uses the posted invoice line account and reverses depreciation before reposting', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const invoice = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 2, invoice_date: '2026-01-01', invoice_line_ids: [{ name: 'Sale', qty: 1, price_unit: 50, tax: 0, account_id: accountId(db, '410000') }] });
   db = button('account.move', 'Confirm', invoice.db, invoice.id);
@@ -32,6 +34,9 @@ test('sale uses the posted invoice line account and reverses depreciation before
   assert.equal(disposal.line_ids.find((l) => l.account_id === accountId(db, '410000')).debit, 50);
   assert.equal(read(db, 'account.asset', asset.id).state, 'close');
   assert.ok(read(db, 'account.asset', asset.id).cancelled_depreciation_ids.every((l) => l.cancelled && !l.posted));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('reversing and reposting depreciation offsets analytic actuals through synced actions', () => {
