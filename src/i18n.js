@@ -4365,6 +4365,7 @@ const ar = {
   'Historical stock valuation is unavailable': 'تقييم المخزون التاريخي غير متاح',
   'Periodic valuation stock has no comparable booked balance': 'مخزون التقييم الدوري ليس له رصيد مقيد قابل للمقارنة',
   'Stock layer and journal entry dates cannot be reconciled': 'تواريخ طبقات المخزون والقيود اليومية غير متوافقة',
+  'Receipt Snapshot': 'لقطة الإيصال',
   'Indirect Cash Flow Statement': 'قائمة التدفقات النقدية (الطريقة غير المباشرة)',
   'Cash Flows from operating activities': 'التدفقات النقدية من الأنشطة التشغيلية',
   'Adjustments to reconcile net profit/(loss) to net cash flows:': 'تعديلات لتسوية صافي الربح / (الخسارة) إلى صافي التدفقات النقدية:',
@@ -4414,6 +4415,8 @@ const ar = {
   'Variation of Cash': 'التغير في النقدية',
   'Variation of NON Cash': 'التغير في البنود غير النقدية',
   'Cash and cash equivalents at end': 'النقدية وما في حكمها في نهاية الفترة',
+  'Type a warning message…': 'اكتب رسالة تحذير…',
+  'Subsequent edits were not saved.': 'لم يتم حفظ التعديلات اللاحقة.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
