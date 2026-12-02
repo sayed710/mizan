@@ -1251,7 +1251,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       const wasUpserted = Boolean((d.upserts?.[m.model] ?? []).some((u) => u.id === m.res_id));
       const verified = stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted);
       if (!verified) return null;
-      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
+      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : m.model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
     })
     .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
@@ -1271,16 +1271,33 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
           return db.settings.currency;
         }
       })(),
+      ...(typeof s.group_warning_purchase === 'boolean' ? { group_warning_purchase: s.group_warning_purchase } : {}),
       companies: Array.isArray(s.companies)
         ? s.companies.filter((c) => c && Number.isInteger(c.id) && c.id > 0 && typeof c.name === 'string').slice(0, 20)
           .map((c) => ({ id: c.id, name: c.name.slice(0, 200), currency: /^[A-Z]{3}$/.test(c.currency ?? '') ? c.currency : 'USD' }))
         : db.settings.companies,
       uninstalled: Array.isArray(s.uninstalled) ? s.uninstalled.filter((x) => typeof x === 'string').slice(0, 200) : db.settings.uninstalled,
       customFields: Array.isArray(s.customFields) ? s.customFields.map(cleanCustomField).filter(Boolean).slice(0, 500) : db.settings.customFields,
+      ...(typeof s.invoice_cash_rounding_enabled === 'boolean' ? { invoice_cash_rounding_enabled: s.invoice_cash_rounding_enabled } : {}),
     } : {}),
   };
   installCustomFields(settings.customFields);
-  let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...db.messages.filter((m) => !removed.has(m.id)), ...incoming] };
+  const deletedAccountCompany = new Map(
+    (d.deletes?.['account.account'] ?? [])
+      .map((id) => [id, storedRecord('account.account', id)?.company_id])
+      .filter(([, cid]) => Number.isInteger(cid) && cid > 0),
+  );
+  const existingMessages = db.messages
+    .filter((m) => !removed.has(m.id))
+    .map((m) => {
+      if (m.model === 'account.account' && !(Number.isInteger(m.company_id) && m.company_id > 0) && deletedAccountCompany.has(m.res_id)) {
+        const nextMessage = { ...m, company_id: deletedAccountCompany.get(m.res_id) };
+        growth += json(nextMessage) - json(m);
+        return nextMessage;
+      }
+      return m;
+    });
+  let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...existingMessages, ...incoming] };
   // The audit trail shows the number the server finally gave, not only the one the browser proposed.
   for (const [model, id, from, to] of [...numbered.renamed, ...(d.sequenceRenamed ?? [])]) {
     const record = (next.records[model] ?? []).find((r) => r.id === id);

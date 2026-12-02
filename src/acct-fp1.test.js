@@ -493,9 +493,15 @@ test('FP1: ConfigurableReport uses selected company fiscal year and fiscal compa
 
     // Enabling "Previous Period" comparison produces fiscal-year columns matching Company 2 (not calendar columns)
     await React.act(async () => props(comparisonSelect()).onChange({ target: { value: 'previous' } }));
-    assert.deepEqual(headers(), ['Report Lines', `${c2PrevFy.from} → ${c2PrevFy.to}`, `${c2CurFy.from} → ${c2CurFy.to}`, 'Variance', '%']);
+    assert.deepEqual(headers(), ['Report Lines', `${c2CurFy.from} → ${c2CurFy.to}`, `${c2PrevFy.from} → ${c2PrevFy.to}`, 'Variance', '%']);
     assert.ok(textOf(host).includes('111.00'), 'Previous FY revenue appears in previous FY column');
     assert.ok(textOf(host).includes('222.00'), 'Current FY revenue appears in current FY column');
+
+    const periodOrderSelect = () => find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Period order');
+    await React.act(async () => props(periodOrderSelect()).onChange({ target: { value: 'asc' } }));
+    await React.act(async () => props(comparisonSelect()).onChange({ target: { value: 'none' } }));
+    await React.act(async () => props(comparisonSelect()).onChange({ target: { value: 'previous' } }));
+    assert.deepEqual(headers().slice(-4), [`${c2PrevFy.from} → ${c2PrevFy.to}`, `${c2CurFy.from} → ${c2CurFy.to}`, 'Variance', '%']);
 
     // Custom period comparison continues using custom range math
     await React.act(async () => props(periodSelect()).onChange({ target: { value: 'custom' } }));
