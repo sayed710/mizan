@@ -574,6 +574,16 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
         </div>
       )}
 
+      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
+        <input
+          id="group_warning_sale"
+          type="checkbox"
+          checked={db.settings?.group_warning_sale === true}
+          disabled={readOnly}
+          onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
+        />
+      </SettingRow>
+
       {(hasField('account_use_credit_limit') || hasField('account_default_credit_limit')) && (
         <div className="settings-block" data-block="credit_limit">
           <h3>{t('Credit Limit')}</h3>
