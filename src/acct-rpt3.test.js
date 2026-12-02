@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from './seed.js';
 import { expressionPeriod, validateReportExpressions, evaluateStoredReport } from './models/reportEngine.js';
