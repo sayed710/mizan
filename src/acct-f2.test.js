@@ -375,13 +375,12 @@ test('Switching company prunes analyticAccountIds that do not exist in the new c
   const a2 = create(db, 'account.analytic.account', { name: 'Analytic Co 2', company_id: co2.id, plan_id: planId });
   db = a2.db;
 
-  const yr = Number(today().slice(0, 4));
   const bank1 = search(db, 'account.account').find((a) => a.code === '101401' && (a.company_id ?? 1) === 1);
   const cap1 = search(db, 'account.account').find((a) => a.code === '301000' && (a.company_id ?? 1) === 1);
   db = postEntry(db, {
     journal: 'MISC',
     company: 1,
-    date: `${yr}-02-01`,
+    date: today(),
     lines: [
       { account_id: bank1.id, debit: 500, analytic_distribution: { [a1.id]: 100 } },
       { account_id: cap1.id, credit: 500 },
@@ -398,7 +397,7 @@ test('Switching company prunes analyticAccountIds that do not exist in the new c
   db = postEntry(db, {
     journal: j2.id,
     company: co2.id,
-    date: `${yr}-02-01`,
+    date: today(),
     lines: [
       { account_id: bank2.id, debit: 800, analytic_distribution: { [a2.id]: 100 } },
       { account_id: cap2.id, credit: 800 },

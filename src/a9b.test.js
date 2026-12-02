@@ -78,7 +78,9 @@ test('multi-ledger selector limits journals to selected ledger on financial repo
   }
 });
 
-test('horizontal grouping by analytic group provides comparison columns in financial reports', () => {
+test('horizontal grouping by analytic group provides comparison columns in financial reports', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const planId = db.records['account.analytic.plan'][0].id;
   const a1 = create(db, 'account.analytic.account', { name: 'Alpha Project', plan_id: planId });
@@ -143,6 +145,9 @@ test('horizontal grouping by analytic group provides comparison columns in finan
   const whole = balanceSheet(db, period.to);
   const assets = bsData.totals.find((t) => t.label === 'Total Assets').values;
   assert.equal(Math.round(assets.reduce((s, v) => s + v, 0) * 100) / 100, whole.totalAssets, 'Bucket columns add up to the normal balance sheet');
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('fiscal year closing locks the year until reopened, carries forward retained earnings, and next year reports start from carried-forward balances', () => {
@@ -394,7 +399,9 @@ test('partial invoicing with down payments invoices delivered quantities only an
   assert.equal(read(db, 'sale.order', order.id).order_line[0].qty_invoiced, 10);
 });
 
-test('cash flow statement classifies accounts by tag activity, builds report sections, and dynamically shows/hides unclassified section', async () => {
+test('cash flow statement classifies accounts by tag activity, builds report sections, and dynamically shows/hides unclassified section', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
@@ -488,5 +495,8 @@ test('cash flow statement classifies accounts by tag activity, builds report sec
     assert.ok(host.textContent.includes('Miscellaneous Mystery'), 'Miscellaneous Mystery is now under Operating');
   } finally {
     await React.act(async () => root.unmount());
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
