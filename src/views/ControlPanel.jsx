@@ -10,7 +10,7 @@ export const emptySearch = (model, rel = null) => ({ terms: [], filters: models[
 
 const filterLabel = (model, id, filters = null) => t((filters ?? models[model].filters ?? []).flat().find((f) => f.id === id)?.label ?? id);
 
-const groupByLabel = (def, g, listLabels, groupByLabels) => t(groupByLabels?.[g] ?? def.groupByLabels?.[g] ?? listLabels?.[g] ?? def.fields[g].label);
+const groupByLabel = (def, g, listLabels, groupByLabels) => t(groupByLabels?.[g] ?? def.groupByLabels?.[g] ?? listLabels?.[g] ?? def.fields[g]?.label ?? g);
 
 function Facets({ model, search, setSearch, filters = null, listLabels = null, groupByLabels = null }) {
   const def = models[model];

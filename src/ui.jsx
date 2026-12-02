@@ -10,7 +10,6 @@ import { currentCompany } from './models/company.js';
 import { parseAmount, today } from './models/common.js';
 import { replaceTaxSnapshot, taxSnapshot } from './models/taxes.js';
 import {
-  analyticAccountKey,
   distributionError,
   distributionRowsError,
   distributionToRows,
@@ -97,14 +96,13 @@ export function formatDistribution(db, value, field = { type: 'distribution', la
   if (distributionError({ analytic_distribution: field }, { analytic_distribution: value }, db)) {
     return typeof value === 'string' ? value : JSON.stringify(value);
   }
-  return formatDistributionEntries(db, Object.entries(normalizeDistribution(value, db)).map(([id, percent]) => [analyticAccountKey(id), percent]));
+  return formatDistributionEntries(db, Object.entries(normalizeDistribution(value, db)).map(([id, percent]) => [id, percent]));
 }
 
 /** "Account 60%, Account 40%" for [accountId, percent] pairs; a non-numeric percent is shown as typed. */
 function formatDistributionEntries(db, entries) {
   return entries.map(([accountId, percent]) => {
-    const account = read(db, 'account.analytic.account', accountId);
-    const name = account?.display_name ?? account?.name ?? accountId;
+    const name = String(accountId).split(',').map((id) => { const account = read(db, 'account.analytic.account', Number(id)); return account?.display_name ?? account?.name ?? id; }).join(' / ');
     return `${name} ${typeof percent === 'number' && Number.isFinite(percent) ? Number(percent.toFixed(2)) : percent}%`;
   }).join(', ');
 }
@@ -704,6 +702,7 @@ export function DistributionInput({ value, onChange, db = null, record = null, f
           onChange={(e) => handleUpdateRow(row._id, 'accountId', e.target.value)}
         >
           <option value="">{t('Select an analytic account…')}</option>
+          {String(row.accountId).includes(',') && <option value={row.accountId}>{String(row.accountId).split(',').map((id) => read(db, 'account.analytic.account', Number(id))?.name ?? id).join(' / ')}</option>}
           {choices.map((acc) => (
             <option key={acc.id} value={acc.id}>
               {acc.display_name ?? acc.name ?? acc.id}

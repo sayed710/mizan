@@ -3,18 +3,71 @@ export function analyticAccountKey(id) {
   return Number(id);
 }
 
+/** Resolve an account's top-level plan without depending on model initialization. */
+export function analyticRootPlanId(db, account) {
+  let id = account?.plan_id;
+  const plans = db?.records?.['account.analytic.plan'] ?? [];
+  const seen = new Set();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const plan = plans.find((item) => item.id === id);
+    if (!plan?.parent_id) return id;
+    id = plan.parent_id;
+  }
+  return id ?? null;
+}
+
+export function distributionKeyAccounts(key) {
+  return key.split(',').map(analyticAccountKey);
+}
+
+export function analyticLineAccountIds(line) {
+  return [...new Set([line.account_id, ...Object.values(line.plan_accounts ?? {})].filter(Boolean))];
+}
+
+/** Virtual view fields use the stored map without changing the model schema. */
+export function analyticPlanField(db, name) {
+  if (name === 'analytic_line_account') return { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account', compute: (line) => analyticLineAccountIds(line)[0] ?? null };
+  const match = /^analytic_plan_(\d+)$/.exec(name);
+  if (!match) return null;
+  const id = Number(match[1]);
+  const plan = (db?.records?.['account.analytic.plan'] ?? []).find((p) => p.id === id && !p.parent_id);
+  if (!plan) return null;
+  return { type: 'many2one', relation: 'account.analytic.account', label: plan.name,
+    compute: (line, data) => line.plan_accounts?.[id] ?? (analyticRootPlanId(data, (data.records['account.analytic.account'] ?? []).find((a) => a.id === line.account_id)) === id ? line.account_id : null) };
+}
+
+/** Stable project plan setting, with the pre-migration ordering as a legacy fallback. */
+export function projectPlanId(db) {
+  if (db?.settings?.analytic_project_plan_id) return db.settings.analytic_project_plan_id;
+  return (db?.records?.['account.analytic.plan'] ?? []).filter((p) => !p.parent_id)
+    .sort((a, b) => (a.sequence ?? 10) - (b.sequence ?? 10) || a.id - b.id)[0]?.id ?? null;
+}
+
+export function projectPlanSettingError(db, id) {
+  if (!Number.isSafeInteger(id) || id <= 0 || !(db.records['account.analytic.plan'] ?? []).some((p) => p.id === id && !p.parent_id)) return 'Select an existing root analytic plan for Projects';
+  if (id !== projectPlanId(db) && (db.records['account.analytic.line'] ?? []).length) return 'Cannot change the Project analytic plan while analytic items exist';
+  return null;
+}
+
 /** Validate analytic account allocations against their independent plan totals. */
 export function normalizeDistribution(distribution, db) {
   if (distribution == null) return {};
   if (typeof distribution !== 'object' || Array.isArray(distribution) || (Object.getPrototypeOf(distribution) !== Object.prototype && Object.getPrototypeOf(distribution) !== null)) throw new Error('Analytic distribution must be an object');
   const totals = new Map();
   const entries = Object.entries(distribution).map(([id, percent]) => {
-    analyticAccountKey(id);
+    const ids = distributionKeyAccounts(id);
+    if (new Set(ids).size !== ids.length) throw new Error('Only one analytic account per root plan is allowed in a distribution key');
     if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0) throw new Error('Analytic percentages must be non-negative numbers');
-    const account = db && (db.records['account.analytic.account'] ?? []).find((r) => r.id === Number(id));
-    if (db && !account) throw new Error('Analytic account not found');
-    const plan = db ? planOf(account) : 'all';
-    totals.set(plan, (totals.get(plan) ?? 0) + percent);
+    const keyPlans = new Set();
+    for (const accountId of ids) {
+      const account = db && (db.records['account.analytic.account'] ?? []).find((r) => r.id === accountId);
+      if (db && !account) throw new Error('Analytic account not found');
+      const plan = db ? `plan:${analyticRootPlanId(db, account)}` : (ids.length === 1 ? 'all' : `account:${accountId}`);
+      if (keyPlans.has(plan)) throw new Error('Only one analytic account per root plan is allowed in a distribution key');
+      keyPlans.add(plan);
+      totals.set(plan, (totals.get(plan) ?? 0) + percent);
+    }
     return [id, percent];
   });
   if ([...totals.values()].some((n) => n > 100 + 1e-9)) throw new Error('Analytic distribution cannot exceed 100% per plan');
@@ -60,11 +113,11 @@ export function distributionRowsError(rows, db = null) {
       return 'Select a valid analytic account';
     }
     try {
-      analyticAccountKey(String(row.accountId));
+      distributionKeyAccounts(String(row.accountId));
     } catch (e) {
       return e.message;
     }
-    const accId = Number(row.accountId);
+    const accId = String(row.accountId);
     if (seenAccounts.has(accId)) {
       return 'Select a valid analytic account';
     }
@@ -90,7 +143,7 @@ export function rowsToDistribution(rows, db = null) {
   const error = distributionRowsError(rows, db);
   if (error) return NaN;
   const entries = rows.map((r) => [
-    Number(r.accountId),
+    String(r.accountId),
     typeof r.percent === 'string' ? Number(r.percent) : r.percent,
   ]);
   return normalizeDistribution(Object.fromEntries(entries), db);

@@ -1,3 +1,4 @@
+import { projectPlanSettingError } from './analytic_distribution.js';
 // @ts-check
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
 // to different records don't overwrite each other.
@@ -457,6 +458,9 @@ function remapTaxSnapshot(snap, to) {
 function remapRefs(model, rec, remapped) {
   const to = (relation, v) => (Number.isInteger(v) && remapped[relation]?.[v]) || v;
   const out = { ...rec };
+  if (model === 'account.analytic.line' && out.plan_accounts && typeof out.plan_accounts === 'object' && !Array.isArray(out.plan_accounts)) {
+    out.plan_accounts = Object.fromEntries(Object.entries(out.plan_accounts).map(([root, account]) => [/^[1-9]\d*$/.test(root) ? to('account.analytic.plan', Number(root)) : root, to('account.analytic.account', account)]));
+  }
   for (const [key, f] of Object.entries(models[model]?.fields ?? {})) {
     if (!(key in out)) continue;
     if (key === 'analytic_distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
@@ -526,8 +530,9 @@ export function remapDiff(d, remapped) {
     Array.isArray(ids) ? ids.map((id) => remapped[model]?.[id] ?? id) : ids]));
   const company = (id) => remapped['res.company']?.[id] ?? id;
   const s = d.settings;
-  const settings = s && typeof s === 'object' && remapped['res.company'] ? {
+  const settings = s && typeof s === 'object' && (remapped['res.company'] || remapped['account.analytic.plan']) ? {
     ...s,
+    ...('analytic_project_plan_id' in s ? { analytic_project_plan_id: remapped['account.analytic.plan']?.[s.analytic_project_plan_id] ?? s.analytic_project_plan_id } : {}),
     ...('current_company_id' in s ? { current_company_id: company(s.current_company_id) } : {}),
     ...(Array.isArray(s.allowed_company_ids) ? { allowed_company_ids: s.allowed_company_ids.map(company) } : {}),
   } : s;
@@ -1256,6 +1261,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
   const s = d.settings && typeof d.settings === 'object' ? d.settings : null;
+  if (isAdmin && s && Object.hasOwn(s, 'analytic_project_plan_id')) {
+    const error = projectPlanSettingError({ ...db, records }, s.analytic_project_plan_id);
+    if (error) throw new Error(error);
+  }
   const company = s && ('current_company_id' in s || 'allowed_company_ids' in s)
     ? setCompanies({ ...db, records }, { current: s.current_company_id, allowed: s.allowed_company_ids }).settings : null;
   const settings = !s ? db.settings : {
@@ -1263,6 +1272,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     ...(company ? { current_company_id: company.current_company_id, allowed_company_ids: company.allowed_company_ids } : {}),
     favorites: s.favorites === undefined ? db.settings.favorites : cleanFavorites(s.favorites, db.settings.favorites),
     ...(isAdmin ? {
+      ...(Number.isSafeInteger(s.analytic_project_plan_id) ? { analytic_project_plan_id: s.analytic_project_plan_id } : {}),
       company: String(s.company ?? db.settings.company).slice(0, 200),
       currency: /^[A-Z]{3}$/.test(s.currency ?? '') ? s.currency : (() => {
         try {

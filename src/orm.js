@@ -2,7 +2,7 @@
 // Pure ORM over a plain db object: { records: {model: [rec]}, seq: {model: n}, messages: [] }.
 // Every function returns a new db; nothing is mutated.
 import { models } from './registry.js';
-import { distributionError } from './analytic_distribution.js';
+import { distributionError, analyticPlanField, projectPlanSettingError } from './analytic_distribution.js';
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 
@@ -485,6 +485,10 @@ export const postNotes = (db, notes) => (notes.length
  */
 export function referenceTo(db, model, ids) {
   const drop = new Set(ids);
+  if (model === 'account.analytic.account') {
+    const line = (db.records['account.analytic.line'] ?? []).find((item) => Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id)));
+    if (line) return `${models['account.analytic.line'].label} ${line.name ?? `#${line.id}`}`;
+  }
   for (const [source, def] of Object.entries(models)) {
     for (const [key, f] of Object.entries(def.fields)) {
       const direct = f.type === 'many2one' && f.relation === model && !f.compute;
@@ -540,6 +544,10 @@ export const messagesOf = (db, model, id) =>
   db.messages.filter((m) => m.model === model && m.res_id === id).sort((a, b) => b.date.localeCompare(a.date));
 
 export const updateSettings = (db, vals) => {
+  if (Object.hasOwn(vals, 'analytic_project_plan_id')) {
+    const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
+    if (error) throw new Error(error);
+  }
   const companyAccountingSettings = [
     'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'tax_lock_dates', 'hard_lock_date',
     'audit_trail', 'three_way_matching', 'invoice_qr', 'company_vat', 'vat', 'company_iban',
@@ -582,7 +590,7 @@ export function groupLabel(db, field, key) {
  * @returns {{key: any, label: string, records: object[]}[]}
  */
 export function groupRecords(db, model, records, name, context = {}) {
-  const field = models[model].fields[name];
+  const field = models[model].fields[name] ?? (model === 'account.analytic.line' && analyticPlanField(db, name));
   const isStageRel = field.type === 'many2one' && ['crm.stage', 'project.task.type'].includes(field.relation);
   let stageList = isStageRel
     ? (db?.records?.[field.relation] ?? []).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)

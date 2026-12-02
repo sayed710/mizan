@@ -1,3 +1,4 @@
+import { analyticLineAccountIds } from '../analytic_distribution.js';
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { read, search } from '../orm.js';
 import { models } from '../registry.js';
@@ -1074,7 +1075,7 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
       {displayedAccounts.map((a) => {
         const rootId = a.plan_id ? (rootPlanByPlanId.get(a.plan_id) ?? null) : null;
         const isAssigned = rootId != null && rootPlanIds.has(rootId);
-        const accountLines = lines.filter((line) => line.account_id === a.id);
+        const accountLines = lines.filter((line) => analyticLineAccountIds(line).includes(a.id));
         return (
           <Fragment key={a.id}>
             <tr className="rep-total">

@@ -13,7 +13,7 @@ function sortRecords(db, fields, records, sort) {
   if (!sort) return records;
   const [f, dir] = sort;
   const field = fields[f];
-  const value = (r) => field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
+  const value = (r) => field?.compute ? field.compute(r, db) : field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
   const text = (r) => (field?.type === 'date' ? String(value(r) ?? '') : display(db, field, value(r), r));
   return [...records].sort((a, b) => {
     const x = value(a);
@@ -39,7 +39,7 @@ export const colLabel = (fields, f, listLabels) => t(listLabels?.[f] ?? fields[f
 const resolveListFields = (fields, listFields, db = null) => {
   const base = listFields ? { ...fields } : fields;
   if (listFields) {
-    for (const [k, v] of Object.entries(listFields)) if (base[k]) base[k] = { ...base[k], ...v };
+    for (const [k, v] of Object.entries(listFields)) base[k] = { ...base[k], ...v };
   }
   if (!db) return base;
   const resolved = { ...base };
@@ -154,7 +154,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
         }
         const editable = def.editableList?.includes(f);
         const isTags = !editable && field.type === 'many2many' && field.widget === 'many2many_tags';
-        const cellVal = field.valueFallback && !(r[f]?.length) ? field.valueFallback(r) : r[f];
+        const cellVal = field.compute ? field.compute(r, db) : field.valueFallback && !(r[f]?.length) ? field.valueFallback(r) : r[f];
         const hiddenByRule = Boolean(field.hideWhen?.(r, db));
         const text = editable || isTags ? null : display(db, field, cellVal, r);
         const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);

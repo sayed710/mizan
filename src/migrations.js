@@ -1,3 +1,4 @@
+import { analyticRootPlanId, projectPlanId } from './analytic_distribution.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
 import { ensureOnlinePaymentMethods, ensurePaymentMethods, migratePaymentMethods } from './models/paymentmethod.js';
@@ -2643,6 +2644,20 @@ MIGRATIONS.push({ version: 83, name: 'accounting-report-options', up: (db) => ({
 
 MIGRATIONS.push({ version: 84, name: 'statement-growth-directions', up: migrateStatementGrowthDirections });
 MIGRATIONS.push({ version: 85, name: 'indirect-cash-flow-account-tags', up: ensureIndirectCashFlowTags });
+
+/** Backfill the root-plan account slot on historical analytic items. */
+export function migrateAnalyticLinePlanAccounts(db) {
+  const projectId = projectPlanId({ ...db, settings: { ...db.settings, analytic_project_plan_id: null } });
+  const accounts = new Map((db.records['account.analytic.account'] ?? []).map((account) => [account.id, account]));
+  const lines = (db.records['account.analytic.line'] ?? []).map((line) => {
+    const root = analyticRootPlanId(db, accounts.get(line.account_id));
+    if (!root) return line;
+    const slots = { ...line.plan_accounts, [root]: line.account_id };
+    return { ...line, account_id: slots[projectId] ?? null, plan_accounts: slots };
+  });
+  return { ...db, settings: { ...db.settings, analytic_project_plan_id: projectId }, records: { ...db.records, 'account.analytic.line': lines } };
+}
+MIGRATIONS.push({ version: 91, name: 'analytic-line-plan-accounts', up: migrateAnalyticLinePlanAccounts });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

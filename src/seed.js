@@ -553,6 +553,7 @@ export function seed() {
   add('iot.device', { name: 'Warehouse scale', device_type: 'scale', location: 'Warehouse A', unit: 'kg' });
   add('marketplace.connector', { name: 'Amazon.eg store', platform: 'amazon' });
   const projectsPlan = add('account.analytic.plan', { name: 'Projects', sequence: 10, default_applicability: 'optional', color: 0 });
+  db = { ...db, settings: { ...db.settings, analytic_project_plan_id: projectsPlan } };
   const regionsPlan = add('account.analytic.plan', { name: 'Regions', sequence: 20, default_applicability: 'optional', color: 0 });
   const office = add('account.analytic.account', { name: 'Office Projects', code: 'PRJ-OFF', plan_id: projectsPlan });
   add('account.analytic.account', { name: 'Cairo Branch', code: 'REG-CAI', plan_id: regionsPlan });

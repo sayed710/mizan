@@ -24,7 +24,7 @@ const allocatedShares = (db, distribution, base) => {
   const amounts = entries.map(([, percent]) => round(base * percent / 100));
   const plans = new Map();
   entries.forEach(([id, percent], index) => {
-    const plan = planOf(read(db, 'account.analytic.account', Number(id)));
+    const plan = planOf(read(db, 'account.analytic.account', distributionKeyAccounts(id)[0]));
     const group = plans.get(plan) ?? [];
     group.push({ index, percent });
     plans.set(plan, group);
@@ -37,7 +37,7 @@ const allocatedShares = (db, distribution, base) => {
   return entries.map(([id], index) => [id, amounts[index]]);
 };
 export { normalizeDistribution } from '../analytic_distribution.js';
-import { normalizeDistribution, planOf, storedLineDistribution } from '../analytic_distribution.js';
+import { normalizeDistribution, planOf, storedLineDistribution, distributionKeyAccounts, analyticRootPlanId, analyticLineAccountIds, analyticPlanField, projectPlanId } from '../analytic_distribution.js';
 export { findAnalyticDistribution } from './analytic-distribution-models.js';
 
 const canonicalDistribution = (distribution) => Object.entries(distribution ?? {})
@@ -151,8 +151,10 @@ export function checkMandatoryPlans(db, move, { systemGenerated = false } = {}) 
     const distribution = normalizeDistribution(distributionOfLine(line, db, move), db);
     const allocated = new Map();
     for (const [id, percent] of Object.entries(distribution)) {
-      const planId = read(db, 'account.analytic.account', Number(id))?.plan_id;
-      if (planId) allocated.set(planId, (allocated.get(planId) ?? 0) + percent);
+      for (const accountId of distributionKeyAccounts(id)) {
+        const planId = read(db, 'account.analytic.account', accountId)?.plan_id;
+        if (planId) allocated.set(planId, (allocated.get(planId) ?? 0) + percent);
+      }
     }
     for (const plan of plans) {
       const applicability = planApplicability(db, plan, line, move);
@@ -173,13 +175,69 @@ export function analyticMoveCategory(move) {
   return 'invoice';
 }
 
+/** Reclassify existing slots when a plan or account moves to another root. */
+function reclassifyAnalyticLines(db, proposed, verifyOnly = false) {
+  const accounts = new Map((proposed.records['account.analytic.account'] ?? []).map((account) => [account.id, account]));
+  const project = projectPlanId(proposed);
+  let changed = false;
+  const lines = (db.records['account.analytic.line'] ?? []).map((line) => {
+    const ids = analyticLineAccountIds(line);
+    if (!ids.length) return line;
+    const slots = {};
+    for (const id of ids) {
+      const root = analyticRootPlanId(proposed, accounts.get(id));
+      if (!root || (slots[root] && slots[root] !== id)) throw new Error('Invalid analytic plan accounts');
+      slots[root] = id;
+    }
+    const current = line.plan_accounts ?? {};
+    const mismatch = (line.account_id ?? null) !== (slots[project] ?? null)
+      || Object.keys(slots).length !== Object.keys(current).length
+      || Object.entries(slots).some(([root, id]) => current[root] !== id);
+    if (!mismatch) return line;
+    if (verifyOnly) throw new Error('Invalid analytic plan accounts');
+    changed = true;
+    return { ...line, account_id: slots[project] ?? null, plan_accounts: slots };
+  });
+  return changed ? { ...db, records: { ...db.records, 'account.analytic.line': lines } } : db;
+}
+
+/** Validate stored plan slots through both local writes and sync. */
+export function analyticLinePlanAccountsError(db, line) {
+  const slots = line.plan_accounts;
+  if (slots == null) {
+    const account = (db.records['account.analytic.account'] ?? []).find((a) => a.id === line.account_id);
+    return account && analyticRootPlanId(db, account) !== projectPlanId(db) ? 'Invalid analytic plan accounts' : null;
+  }
+  if (typeof slots !== 'object' || Array.isArray(slots) || ![Object.prototype, null].includes(Object.getPrototypeOf(slots))) return 'Invalid analytic plan accounts';
+  for (const [key, id] of Object.entries(slots)) {
+    if (!/^[1-9]\d*$/.test(key) || !Number.isSafeInteger(id) || id <= 0) return 'Invalid analytic plan accounts';
+    const account = (db.records['account.analytic.account'] ?? []).find((item) => item.id === id);
+    if (!account || analyticRootPlanId(db, account) !== Number(key)) return 'Invalid analytic plan accounts';
+  }
+  if (line.account_id && (slots[projectPlanId(db)] !== line.account_id || analyticRootPlanId(db, (db.records['account.analytic.account'] ?? []).find((a) => a.id === line.account_id)) !== projectPlanId(db))) return 'Invalid analytic plan accounts';
+  if (!line.account_id && slots[projectPlanId(db)]) return 'Invalid analytic plan accounts';
+  return null;
+}
+
+/** Store every account under its root; retain the primary account for legacy consumers. */
+export function analyticLineAccounts(db, key) {
+  const ids = distributionKeyAccounts(key);
+  const plan_accounts = {};
+  for (const id of ids) {
+    const account = read(db, 'account.analytic.account', id);
+    const root = analyticRootPlanId(db, account);
+    if (root) plan_accounts[root] = id;
+  }
+  return { account_id: plan_accounts[projectPlanId(db)] ?? null, plan_accounts };
+}
+
 /** Build untaxed analytic allocations for a customer invoice or vendor bill. */
 export function analyticLinesForMove(db, move, { historical = false } = {}) {
   const category = analyticMoveCategory(move);
   if (move.move_type === 'entry') return (move.line_ids ?? []).flatMap((line) => {
     const base = (Number(line.credit) || 0) - (Number(line.debit) || 0);
     return allocatedShares(db, distributionOfLine(line), base).map(([id, amount]) => ({
-    name: line.name || move.name || '/', date: move.date || move.invoice_date || today(), account_id: Number(id),
+    name: line.name || move.name || '/', date: move.date || move.invoice_date || today(), ...analyticLineAccounts(db, id),
     amount,
     general_account: line.account_id ?? null, move_id: move.id,
     partner_id: line.partner_id ?? move.partner_id ?? null, category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
@@ -204,7 +262,7 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
     return allocatedShares(db, distributionOfLine(line, db, move), lineAmount).map(([id, amount]) => {
       return {
         name: line.name || product?.name || move.name || '/', date: move.date ?? move.invoice_date ?? today(),
-        account_id: Number(id), amount: round(amount * (purchase !== refund ? -1 : 1)),
+        ...analyticLineAccounts(db, id), amount: round(amount * (purchase !== refund ? -1 : 1)),
         general_account: account ?? null,
         move_id: move.id, partner_id: move.partner_id ?? null, product_id: line.product_id ?? null,
         category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
@@ -239,8 +297,10 @@ const linesByAccount = (db) => {
   if (!grouped) {
     grouped = new Map();
     for (const line of db.records['account.analytic.line'] ?? []) {
-      const list = grouped.get(line.account_id);
-      if (list) list.push(line); else grouped.set(line.account_id, [line]);
+      for (const id of analyticLineAccountIds(line)) {
+        const list = grouped.get(id);
+        if (list) list.push(line); else grouped.set(id, [line]);
+      }
     }
     linesByAccountCache.set(db.records, grouped);
   }
@@ -674,8 +734,9 @@ export const activeRootPlans = (db) => (db?.records?.['account.analytic.plan'] ?
 
 /** Resolve the root analytic plan id for an analytic line via indexed account and plan maps. */
 export function analyticLineRootPlanId(r, db) {
-  if (!r?.account_id || !db?.records) return null;
-  const planId = accountPlanMap(db)?.get(r.account_id);
+  if (!db?.records) return null;
+  const accountId = r?.account_id ?? Object.values(r?.plan_accounts ?? {})[0];
+  const planId = accountPlanMap(db)?.get(accountId);
   if (planId == null) return null;
   return getPlanHierarchy(db.records['account.analytic.plan'] ?? []).roots.get(planId) ?? null;
 }
@@ -695,10 +756,23 @@ export function analyticPlanFilters(db, activeFilterIds = []) {
   const out = active.map((p) => ({
     id: `analytic-plan-${p.id}`,
     label: p.name,
-    fn: (r, data) => analyticLineRootPlanId(r, data) === p.id,
+    fn: (r, data) => Boolean(r.plan_accounts?.[p.id]) || analyticLineRootPlanId(r, data) === p.id,
   }));
+  for (const account of db?.records?.['account.analytic.account'] ?? []) {
+    const root = analyticRootPlanId(db, account);
+    const plan = active.find((item) => item.id === root);
+    if (!plan || account.active === false || !isAllowedPlan(account)) continue;
+    const id = `analytic-plan-account-${root}-${account.id}`;
+    seen.add(id);
+    out.push({ id, label: `${plan.name}: ${account.name}`, fn: (line, data) => analyticPlanField(data, `analytic_plan_${root}`)?.compute(line, data) === account.id });
+  }
   const plans = getPlanHierarchy(db?.records?.['account.analytic.plan'] ?? []).rawPlans;
   for (const id of activeFilterIds) {
+    const accountMatch = /^analytic-plan-account-(\d+)-(\d+)$/.exec(id);
+    if (accountMatch) {
+      if (!seen.has(id)) out.push({ id, label: 'Deleted Analytic Plan', hidden: true, fn: () => false });
+      continue;
+    }
     const match = /^analytic-plan-(\d+)$/.exec(id);
     if (!match) continue;
     const planId = Number(match[1]);
@@ -706,7 +780,7 @@ export function analyticPlanFilters(db, activeFilterIds = []) {
     seen.add(planId);
     const plan = plans.get(planId);
     out.push(plan && isAllowedPlan(plan)
-      ? { id, label: plan.name, hidden: true, fn: (r, data) => analyticLineRootPlanId(r, data) === planId }
+      ? { id, label: plan.name, hidden: true, fn: (r, data) => Boolean(r.plan_accounts?.[planId]) || analyticLineRootPlanId(r, data) === planId }
       : { id, label: 'Deleted Analytic Plan', hidden: true, fn: () => false });
   }
   return out;
@@ -839,7 +913,19 @@ export const analyticPlusModels = {
     },
     defaults: () => ({ default_applicability: 'optional', color: 0, description: '', applicability_ids: [] }),
     createDefaults: (db) => ({ sequence: nextSequence(db, 'account.analytic.plan') }),
-    guard: (db, _before, after) => planHierarchyError(db, after),
+    prepareWrite: (db, vals, before) => {
+      if (!Object.hasOwn(vals, 'parent_id') || vals.parent_id === before.parent_id) return { db, vals };
+      const proposed = { ...db, records: { ...db.records, 'account.analytic.plan': (db.records['account.analytic.plan'] ?? []).map((p) => p.id === before.id ? { ...p, ...vals } : p) } };
+      return { db: reclassifyAnalyticLines(db, proposed), vals };
+    },
+    guard: (db, before, after) => {
+      const error = after.id === db.settings?.analytic_project_plan_id && after.parent_id ? 'The Project analytic plan must remain a root plan' : planHierarchyError(db, after);
+      if (error || !before || before.parent_id === after.parent_id) return error;
+      const proposed = { ...db, records: { ...db.records, 'account.analytic.plan': (db.records['account.analytic.plan'] ?? []).map((p) => p.id === after.id ? after : p) } };
+      try { reclassifyAnalyticLines(db, proposed, true); } catch (e) { return e.message; }
+      return null;
+    },
+    protectDelete: (db, plan) => plan.id === db.settings?.analytic_project_plan_id ? 'The Project analytic plan must remain a root plan' : null,
     sort: (a, b) => (a.sequence ?? 10) - (b.sequence ?? 10) || a.id - b.id,
     views: ['list', 'kanban'],
     list: ['sequence', 'name', 'default_applicability', 'color'],
@@ -858,6 +944,17 @@ export const analyticPlusModels = {
   },
   'account.analytic.account': {
     ...accountModel,
+    prepareWrite: (db, vals, before) => {
+      if (!Object.hasOwn(vals, 'plan_id') || vals.plan_id === before.plan_id) return { db, vals };
+      const proposed = { ...db, records: { ...db.records, 'account.analytic.account': (db.records['account.analytic.account'] ?? []).map((a) => a.id === before.id ? { ...a, ...vals } : a) } };
+      return { db: reclassifyAnalyticLines(db, proposed), vals };
+    },
+    guard: (db, before, after) => {
+      if (!before || before.plan_id === after.plan_id) return null;
+      const proposed = { ...db, records: { ...db.records, 'account.analytic.account': (db.records['account.analytic.account'] ?? []).map((a) => a.id === after.id ? after : a) } };
+      try { reclassifyAnalyticLines(db, proposed, true); } catch (e) { return e.message; }
+      return null;
+    },
     fields: {
       ...accountModel.fields,
       name: { ...accountModel.fields.name, placeholder: 'e.g. Project XYZ' },
@@ -892,9 +989,27 @@ export const analyticPlusModels = {
   },
   'account.analytic.line': {
     ...timesheetModel,
+    guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after),
+    prepareCreate: (db, vals) => {
+      if (!vals.account_id || Object.hasOwn(vals, 'plan_accounts')) return { db, vals };
+      const account = read(db, 'account.analytic.account', vals.account_id);
+      const root = analyticRootPlanId(db, account);
+      return { db, vals: root ? { ...vals, account_id: root === projectPlanId(db) ? vals.account_id : null, plan_accounts: { [root]: vals.account_id } } : vals };
+    },
+    prepareWrite: (db, vals, before) => {
+      if (!Object.hasOwn(vals, 'account_id') || Object.hasOwn(vals, 'plan_accounts') || !before.plan_accounts) return { db, vals };
+      const slots = Object.fromEntries(Object.entries(before.plan_accounts).filter(([, id]) => id !== before.account_id));
+      if (vals.account_id) {
+        const account = read(db, 'account.analytic.account', vals.account_id);
+        const root = analyticRootPlanId(db, account);
+        if (root) slots[root] = vals.account_id;
+      }
+      return { db, vals: { ...vals, account_id: slots[projectPlanId(db)] ?? null, plan_accounts: slots } };
+    },
     fields: {
       ...timesheetModel.fields,
       amount: { type: 'monetary', label: 'Amount' },
+      plan_accounts: { type: 'json', label: 'Analytic Accounts', hidden: true },
       account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account' },
       plan_id: { type: 'many2one', relation: 'account.analytic.plan', label: 'Analytic Plan', readonly: true, compute: (r, db) => analyticLineRootPlanId(r, db) },
       general_account: { type: 'many2one', relation: 'account.account', label: 'General Account', readonly: (r) => !!r.move_id },

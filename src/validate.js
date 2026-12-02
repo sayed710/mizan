@@ -69,7 +69,7 @@ export function cleanValue(field, value, where) {
     case 'distribution': {
       // { [analytic account id]: percentage }
       const entries = isPlain(value) ? Object.entries(value) : null;
-      if (!entries || entries.length > 50 || !entries.every(([k, n]) => /^[1-9]\d*$/.test(k) && typeof n === 'number' && n >= 0 && n <= 100)) fail(where);
+      if (!entries || entries.length > 50 || !entries.every(([k, n]) => /^[1-9]\d*(,[1-9]\d*)*$/.test(k) && typeof n === 'number' && n >= 0 && n <= 100)) fail(where);
       return Object.fromEntries(entries);
     }
     case 'json': {
@@ -145,7 +145,7 @@ export function cleanFavorites(v, fallback) {
       search: {
         terms: (Array.isArray(f.search.terms) ? f.search.terms : []).filter((x) => typeof x === 'string').slice(0, 20),
         filters: (Array.isArray(f.search.filters) ? f.search.filters : []).filter((x) => typeof x === 'string').slice(0, 20),
-        groupBy: (Array.isArray(f.search.groupBy) ? f.search.groupBy : []).filter((x) => typeof x === 'string' && models[model].fields[x]).slice(0, 5),
+        groupBy: (Array.isArray(f.search.groupBy) ? f.search.groupBy : []).filter((x) => typeof x === 'string' && (models[model].fields[x] || (model === 'account.analytic.line' && /^(analytic_line_account|analytic_plan_[1-9]\d*)$/.test(x)))).slice(0, 5),
         archived: !!f.search.archived,
         rel: null,
       },
