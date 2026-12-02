@@ -24,7 +24,9 @@ const invoiceIn = (db) => db.records['account.move'].map((m) => read(db, 'accoun
   .find((m) => m.state === 'posted' && m.move_type === 'out_invoice' && m.invoice_date <= LOCK && m.amount_residual > 0);
 const save = (db, next) => applyDiff(db, diffDb(db, next), { author: 'clerk', isAdmin: false });
 
-test('a hard-locked entry cannot be marked paid, archived, or moved to another company or journal', () => {
+test('a hard-locked entry cannot be marked paid, archived, or moved to another company or journal', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const db = locked();
   const inv = invoiceIn(db);
   assert.ok(inv, 'seed has a posted invoice in the locked period');
@@ -38,17 +40,27 @@ test('a hard-locked entry cannot be marked paid, archived, or moved to another c
   ]) {
     assert.throws(() => save(db, write(db, 'account.move', inv.id, vals)), /locked/, JSON.stringify(vals));
   }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('a payment dated after the lock still settles a locked invoice', () => {
+test('a payment dated after the lock still settles a locked invoice', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const db = locked();
   const inv = invoiceIn(db);
   const paid = payMove(db, inv.id, inv.amount_residual, '2027-01-05');
   const saved = save(db, paid);
   assert.equal(read(saved, 'account.move', inv.id).payment_state, 'paid');
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('a payment cannot be booked into, or changed inside, the locked period', () => {
+test('a payment cannot be booked into, or changed inside, the locked period', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const db = locked();
   const inv = invoiceIn(db);
   assert.throws(() => save(db, payMove(db, inv.id, inv.amount_residual, '2026-06-01')), /locked/);
@@ -58,9 +70,14 @@ test('a payment cannot be booked into, or changed inside, the locked period', ()
   assert.throws(() => applyDiff(db, forged, { author: 'clerk', isAdmin: false }), /locked/);
   const draft = create(db, 'account.payment', { state: 'draft', amount: 10, date: '2026-06-01', payment_type: 'inbound' });
   assert.doesNotThrow(() => save(db, draft.db));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('a forged payment object cannot mark a locked invoice paid', () => {
+test('a forged payment object cannot mark a locked invoice paid', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const db = locked();
   const inv = invoiceIn(db);
   const other = db.records['account.move'].find((m) => m.state === 'posted' && m.id !== inv.id && !(m.line_ids ?? []).some((l) => l.partner_id === inv.partner_id));
@@ -68,6 +85,9 @@ test('a forged payment object cannot mark a locked invoice paid', () => {
     const vals = { amount_paid: (Number(inv.amount_paid) || 0) + inv.amount_residual, payment_date: '2027-01-05', payments: [...(inv.payments ?? []), forged] };
     const next = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, ...vals } : m) } };
     assert.throws(() => save(db, next), /locked|posted journal entry/, JSON.stringify(forged));
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
