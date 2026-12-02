@@ -257,7 +257,9 @@ test('depreciation model action posts allocated expense and analytic lines with 
   assert.equal(allocated.length, 1); assert.equal(allocated[0].account_id, analytic.id); assert.equal(allocated[0].amount, -600);
 });
 
-test('asset disposal and deferred expense and revenue actions allocate profit and loss lines', () => {
+test('asset disposal and deferred expense and revenue actions allocate profit and loss lines', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed(); const analytic = create(db, 'account.analytic.account', { name: 'Project', code: 'PROJ', plan_id: db.records['account.analytic.plan'][0].id }); db = analytic.db;
   const distribution = { [analytic.id]: 100 };
   const asset = create(db, 'account.asset', { ...assetAccounts(db), name: 'Disposal', original_value: 1200, acquisition_date: '2026-01-01', method_number: 3, method_period: '12', analytic_distribution: distribution }); db = asset.db;
@@ -278,6 +280,9 @@ test('asset disposal and deferred expense and revenue actions allocate profit an
     const moveId = read(db, 'account.deferral', deferral.id).board[0].move_id;
     assert.deepEqual(read(db, 'account.move', moveId).line_ids.find((l) => l.analytic_distribution).analytic_distribution, distribution);
     assert.equal(db.records['account.analytic.line'].find((l) => l.move_id === moveId).amount, kind === 'expense' ? -300 : 300);
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
