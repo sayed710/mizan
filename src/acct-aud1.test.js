@@ -65,7 +65,9 @@ function setupDownloadSpy(makeEl) {
   return { takeLast, restore };
 }
 
-test('AUD-1: Audit Trail (Review > Control) filters: user, model, record, field changed, date range, pagination, and admin access rule', async () => {
+test('AUD-1: Audit Trail (Review > Control) filters: user, model, record, field changed, date range, pagination, and admin access rule', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   globalThis.location = { hash: '#/accounting' };
 
@@ -293,9 +295,14 @@ test('AUD-1: Audit Trail (Review > Control) filters: user, model, record, field 
     globalThis.fetch = oldFetch;
     globalThis.setInterval = oldInterval;
   }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('AUD-2: Export the filtered audit rows as CSV/XLSX', async () => {
+test('AUD-2: Export the filtered audit rows as CSV/XLSX', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   const spy = setupDownloadSpy(makeEl);
   globalThis.location = { hash: '#/accounting' };
@@ -423,5 +430,8 @@ test('AUD-2: Export the filtered audit rows as CSV/XLSX', async () => {
     await React.act(async () => root.unmount());
     globalThis.fetch = oldFetch;
     globalThis.setInterval = oldInterval;
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });

@@ -366,7 +366,7 @@ test('TAX-15: Cash Basis Transition Account is shown on account.tax form only wh
   assert.equal(models['account.tax'].fields.cash_basis_transition_account_id.hideWhen({ amount_type: 'group', tax_exigibility: 'on_payment' }), false);
   assert.equal(models['account.tax'].fields.cash_basis_transition_account_id.hideWhen({ amount_type: 'percent', tax_exigibility: 'on_payment' }), false);
 
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { tax_exigibility: true });
   const vat = db.records['account.tax'].find((t) => t.name === 'VAT 14%' && t.type_tax_use === 'sale');
   const groupTax = create(db, 'account.tax', {
     name: 'Group Exigibility Check',
@@ -389,6 +389,11 @@ test('TAX-15: Cash Basis Transition Account is shown on account.tax form only wh
     };
 
     assert.equal(getAdvLabels().includes('Cash Basis Transition Account'), false, 'hidden for group tax when on_invoice');
+    assert.equal(getAdvLabels().includes('Tax Exigibility'), false, 'Tax Exigibility hidden on group tax');
+
+    const topGroup = find(ctx.host, (n) => n.tagName === 'DIV' && hasClass(n, 'group'));
+    const compSelect = find(topGroup, (n) => n.tagName === 'SELECT');
+    await ctx.React.act(async () => props(compSelect).onChange({ target: { value: 'percent' } }));
 
     const advPanel = find(ctx.host, (n) => props(n)?.role === 'tabpanel');
     const selects = allFind(advPanel, (n) => n.tagName === 'SELECT');

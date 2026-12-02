@@ -403,62 +403,67 @@ test('migration throws when amount or date cannot be determined rather than gues
   assert.throws(() => migrateDeferralCreditAdjustments(dbNoMove), /Cannot determine move and date/);
 });
 
-test('ordinary invoice-reset reversals are preserved and do not revive cancelled schedules after migration and repost', () => {
-  let db = write(seed(), 'res.company', 1, {
-    deferred_revenue_account_id: accountId(seed(), '212000'),
-    deferred_amount_computation_method: 'full_months',
-  });
-  const resetBtn = models['account.move'].form.buttons.find((b) => b.label === 'Reset to Draft');
-  const confirmBtn = models['account.move'].form.buttons.find((b) => b.label === 'Confirm');
+test('ordinary invoice-reset reversals are preserved and do not revive cancelled schedules after migration and repost', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
+    let db = write(seed(), 'res.company', 1, {
+      deferred_revenue_account_id: accountId(seed(), '212000'),
+      deferred_amount_computation_method: 'full_months',
+    });
+    const resetBtn = models['account.move'].form.buttons.find((b) => b.label === 'Reset to Draft');
+    const confirmBtn = models['account.move'].form.buttons.find((b) => b.label === 'Confirm');
 
-  // Create an invoice with deferral spanning past and future relative to today() so only first period posts on confirm
-  const invRes = create(db, 'account.move', {
-    move_type: 'out_invoice',
-    partner_id: 1,
-    invoice_date: '2026-10-01',
-    invoice_line_ids: [
-      {
-        name: 'Quarterly Subscription',
-        qty: 1,
-        price_unit: 300,
-        tax: 0,
-        account_id: accountId(db, '400000'),
-        deferred_start_date: '2026-10-01',
-        deferred_end_date: '2026-12-31',
-      },
-    ],
-  });
-  let curDb = confirmBtn.run(invRes.db, read(invRes.db, 'account.move', invRes.id)).db;
-  const sched1 = (curDb.records['account.deferral'] ?? []).find((s) => s.source_move_id === invRes.id);
-  assert.ok(sched1);
-  assert.equal(sched1.state, 'running');
-  assert.equal(sched1.board[0].posted, true);
-  assert.equal(sched1.board[1].posted, false);
+    // Create an invoice with deferral spanning Oct-Dec 2026 so only the first period (2026-10-31) is due as of 2026-11-15
+    const invRes = create(db, 'account.move', {
+      move_type: 'out_invoice',
+      partner_id: 1,
+      invoice_date: '2026-10-01',
+      invoice_line_ids: [
+        {
+          name: 'Quarterly Subscription',
+          qty: 1,
+          price_unit: 300,
+          tax: 0,
+          account_id: accountId(db, '400000'),
+          deferred_start_date: '2026-10-01',
+          deferred_end_date: '2026-12-31',
+        },
+      ],
+    });
+    let curDb = confirmBtn.run(invRes.db, read(invRes.db, 'account.move', invRes.id)).db;
+    const sched1 = (curDb.records['account.deferral'] ?? []).find((s) => s.source_move_id === invRes.id);
+    assert.ok(sched1);
+    assert.equal(sched1.state, 'running');
+    assert.equal(sched1.board[0].posted, true);
+    assert.equal(sched1.board[1].posted, false);
 
-  // Reset invoice to draft (triggers reverseInvoiceDeferrals)
-  curDb = resetBtn.run(curDb, read(curDb, 'account.move', invRes.id)).db;
+    // Reset invoice to draft (triggers reverseInvoiceDeferrals)
+    curDb = resetBtn.run(curDb, read(curDb, 'account.move', invRes.id)).db;
 
-  const cancelledSched = read(curDb, 'account.deferral', sched1.id);
-  assert.equal(cancelledSched.state, 'cancel');
-  assert.ok(cancelledSched.board[0].reversal_move_id);
+    const cancelledSched = read(curDb, 'account.deferral', sched1.id);
+    assert.equal(cancelledSched.state, 'cancel');
+    assert.ok(cancelledSched.board[0].reversal_move_id);
 
-  // Run migration
-  const migrated = migrateDeferralCreditAdjustments(curDb);
-  const migratedSched = read(migrated, 'account.deferral', sched1.id);
-  assert.ok(migratedSched.board[0].reversal_move_id);
-  assert.equal(migratedSched.board[0].credit_adjustments, undefined);
+    // Run migration
+    const migrated = migrateDeferralCreditAdjustments(curDb);
+    const migratedSched = read(migrated, 'account.deferral', sched1.id);
+    assert.ok(migratedSched.board[0].reversal_move_id);
+    assert.equal(migratedSched.board[0].credit_adjustments, undefined);
 
-  // scheduleAsOf on cancelledSched does not reopen it
-  const asOf = scheduleAsOf(migrated, migratedSched, '2026-10-31');
-  assert.equal(asOf.state, 'cancel');
+    // scheduleAsOf on cancelledSched does not reopen it
+    const asOf = scheduleAsOf(migrated, migratedSched, '2026-10-31');
+    assert.equal(asOf.state, 'cancel');
 
-  // Repost invoice
-  curDb = confirmBtn.run(migrated, read(migrated, 'account.move', invRes.id)).db;
+    // Repost invoice
+    curDb = confirmBtn.run(migrated, read(migrated, 'account.move', invRes.id)).db;
 
-  // Oct deferredReport does not double-count the old cancelled schedule
-  const octReport = reports.deferredReport(curDb, { from: '2026-10-01', to: '2026-10-31', company_id: 1 }, 'revenue');
-  assert.equal(octReport.length, 1);
-  assert.equal(octReport[0].total, 300);
+    // First-period deferredReport does not double-count the old cancelled schedule
+    const octReport = reports.deferredReport(curDb, { from: '2026-10-01', to: '2026-10-31', company_id: 1 }, 'revenue');
+    assert.equal(octReport.length, 1);
+    assert.equal(octReport[0].total, 300);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('past-period report retains full credited schedule when no lines were recognized', () => {

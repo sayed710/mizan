@@ -15,6 +15,17 @@ const inPeriod = (date, period) => (!period?.from || String(date ?? '').slice(0,
 /** Old/new display values and summary for a server-logged change; line collections get per-line detail. */
 const changeDetailOf = (db, model, key, oldVal, newVal) => {
   const field = fieldLabelOf(model, key);
+  if (
+    model === 'account.account'
+    && key === 'tag_ids'
+    && (oldVal === null || Array.isArray(oldVal))
+    && (newVal === null || Array.isArray(newVal))
+  ) {
+    const formatTags = (ids) => (ids?.length ? ids.map((id) => recordTitleOf(db, 'account.account.tag', id)).join(', ') : '—');
+    const oldValue = formatTags(oldVal);
+    const newValue = formatTags(newVal);
+    return { oldValue, newValue, body: `${field}: ${oldValue} → ${newValue}` };
+  }
   if ((newVal && typeof newVal === 'object') || Array.isArray(oldVal)) {
     const d = formatTrackingChange(db, model, key, oldVal, newVal);
     if (d && d.new_value !== 'updated') {

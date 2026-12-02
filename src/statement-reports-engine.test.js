@@ -11,6 +11,7 @@ import { ensureStatementReports, findStatementReport } from './models/statementR
 import { compareConfigurableReport, configurableReport } from './models/configurableReports.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { periodsFor } from './views/reportCompare.js';
+import { today } from './models/common.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -35,7 +36,7 @@ function tableRows(host) {
 function buildProbe5Scenario() {
   let db = seed();
   db = { ...db, records: { ...db.records, 'account.move': [], 'account.payment': [] } };
-  const yr = new Date().getUTCFullYear();
+  const yr = Number(today().slice(0, 4));
   const ymd = (m, d) => `${yr}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
   db = write(db, 'res.currency', eur.id, {
@@ -139,7 +140,9 @@ test('seeded Balance Sheet and Profit and Loss exist per company using Odoo acco
   assert.ok(findStatementReport(db, 'pnl', co2.id), 'new company gets Profit and Loss');
 });
 
-test('Probe 5 ledger ties exactly (BS diff 0, Net Profit = Current Year Earnings = 945) through Reports menus', async () => {
+test('Probe 5 ledger ties exactly (BS diff 0, Net Profit = Current Year Earnings = 945) through Reports menus', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   globalThis.location = { hash: '#/accounting' };
   const React = await import('react');
@@ -189,6 +192,9 @@ test('Probe 5 ledger ties exactly (BS diff 0, Net Profit = Current Year Earnings
     assert.ok(customRow, 'Added line on seeded Balance Sheet appears immediately in menu output');
   } finally {
     await React.act(async () => root.unmount());
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
@@ -289,7 +295,7 @@ test('migration 50 creates standard statement reports once and is idempotent', (
   };
   const upgraded = migrate(legacyDb);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 84);
+  assert.equal(SCHEMA_VERSION, 85);
   for (const cId of [1, company2.id]) {
     assert.ok(findStatementReport(upgraded, 'balance', cId));
     assert.ok(findStatementReport(upgraded, 'pnl', cId));

@@ -7,6 +7,8 @@ import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency 
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
+import { cashBasisEnabled } from '../models/cash-basis-setting.js';
+import { invoiceCashRoundingEnabled } from '../models/configured-account.js';
 
 const isDb = (x) => x && typeof x === 'object' && x.records && typeof x.records === 'object' && x.seq && Array.isArray(x.messages);
 
@@ -282,7 +284,8 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
   const hasField = (name) => Boolean(fields[name]);
   const taxesByUse = (use) => (db.records['account.tax'] ?? [])
     .filter((tax) => tax.active !== false && tax.type_tax_use === use && (!tax.company_id || !company || tax.company_id === company.id));
-  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
+  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
+  const cashBasis = cashBasisEnabled(db, company);
   const showCurrencies = hasField('currency_id') || !company;
   const showCustomerPayments = hasField('invoice_qr') || hasField('company_iban');
   const showVendorBills = hasField('three_way_matching') || hasField('autopost_bills');
@@ -367,7 +370,13 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
               </select>
             </SettingRow>
           )}
-          {hasField('tax_cash_basis_journal_id') && (
+          {hasField('tax_exigibility') && (
+            <SettingRow id="tax_exigibility" label="Cash Basis" description="Allow taxes to be configured on a cash basis.">
+              <input id="tax_exigibility" type="checkbox" checked={cashBasis} disabled={readOnly || !company}
+                onChange={(e) => onWriteCompany({ tax_exigibility: e.target.checked })} />
+            </SettingRow>
+          )}
+          {hasField('tax_cash_basis_journal_id') && (!hasField('tax_exigibility') || cashBasis) && (
             <SettingRow id="tax_cash_basis_journal_id" label="Cash Basis Journal" description="General journal used for cash-basis tax release entries.">
               <select id="tax_cash_basis_journal_id" disabled={readOnly || !company} value={company?.tax_cash_basis_journal_id ?? ''}
                 onChange={(e) => onWriteCompany({ tax_cash_basis_journal_id: e.target.value ? Number(e.target.value) : null })}>
@@ -517,6 +526,11 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
             {(db.records['account.incoterm'] ?? []).filter((item) => item.active !== false || item.id === company?.incoterm_id).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </SettingRow>
+        <SettingRow id="invoice_cash_rounding_enabled" label="Total Rounding" description="Enable rounding methods for invoice totals.">
+          <input id="invoice_cash_rounding_enabled" type="checkbox" checked={invoiceCashRoundingEnabled(db)} disabled={readOnly}
+            onChange={(e) => commit(updateSettings(getDb(), { invoice_cash_rounding_enabled: e.target.checked }))} />
+          {invoiceCashRoundingEnabled(db) && (appOpen(db, getUser(), 'accounting') ? <a href="#/accounting/cash-roundings">{t('Rounding Methods')}</a> : <span>{t('Rounding Methods')}</span>)}
+        </SettingRow>
           {hasField('account_check_printing_layout') && (
             <SettingRow id="account_check_printing_layout" label="Check Layout" description="Select the layout used when printing checks.">
               <select
@@ -559,6 +573,16 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
           )}
         </div>
       )}
+
+      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
+        <input
+          id="group_warning_sale"
+          type="checkbox"
+          checked={db.settings?.group_warning_sale === true}
+          disabled={readOnly}
+          onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
+        />
+      </SettingRow>
 
       {(hasField('account_use_credit_limit') || hasField('account_default_credit_limit')) && (
         <div className="settings-block" data-block="credit_limit">
@@ -605,6 +629,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
                 onChange={(e) => onWriteCompany({ three_way_matching: e.target.checked })} />
             </SettingRow>
           )}
+          <SettingRow id="group_warning_purchase" label="Vendor Warnings" description="Show vendor warnings on purchase orders and vendor bills.">
+            <input id="group_warning_purchase" type="checkbox" checked={db.settings?.group_warning_purchase === true} disabled={readOnly}
+              onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_warning_purchase: checked })); }} />
+          </SettingRow>
         </div>
       )}
 
@@ -620,6 +648,104 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
           </SettingRow>
         </div>
       )}
+
+      {/** Default Accounts block – rows defined once, rendered with inline selects (no nested component). */
+        (() => {
+          /** Company currency id from the currency_id FK on the company record. */
+          const companyCurrencyId = company?.currency_id ?? null;
+
+          const defaultAccountRows = [
+            {
+              field: 'income_currency_exchange_account_id',
+              label: fields['income_currency_exchange_account_id']?.label ?? 'Currency Exchange Gain Account',
+              description: 'Default income account for realized foreign-currency exchange gains.',
+              candidateFn: (a) => ['income', 'income_other'].includes(a.account_type),
+            },
+            {
+              field: 'expense_currency_exchange_account_id',
+              label: fields['expense_currency_exchange_account_id']?.label ?? 'Currency Exchange Loss Account',
+              description: 'Default expense account for realized foreign-currency exchange losses.',
+              candidateFn: (a) => ['expense', 'expense_other'].includes(a.account_type),
+            },
+            {
+              field: 'account_journal_suspense_account_id',
+              label: fields['account_journal_suspense_account_id']?.label ?? 'Bank Suspense Account',
+              description: 'Default suspense account for journals without their own. Set a suspense account on a journal to override it.',
+              candidateFn: (a) => ['asset_current', 'liability_current'].includes(a.account_type),
+            },
+            {
+              field: 'transfer_account_id',
+              label: fields['transfer_account_id']?.label ?? 'Internal Transfer Account',
+              description: 'Reconcilable current-asset account used as the transit counterpart for internal bank transfers.',
+              candidateFn: (a) =>
+                a.account_type === 'asset_current' &&
+                a.reconcile === true &&
+                (!a.currency_id || a.currency_id === companyCurrencyId),
+            },
+            {
+              field: 'income_early_payment_discount_account_id',
+              label: fields['income_early_payment_discount_account_id']?.label ?? 'Early Payment Discount Income Account',
+              description: 'Account for discounts received on vendor bills.',
+              candidateFn: (a) => ['income', 'income_other', 'expense', 'expense_other'].includes(a.account_type),
+            },
+            {
+              field: 'expense_early_payment_discount_account_id',
+              label: fields['expense_early_payment_discount_account_id']?.label ?? 'Early Payment Discount Expense Account',
+              description: 'Account for discounts granted on customer invoices.',
+              candidateFn: (a) => ['income', 'income_other', 'expense', 'expense_other'].includes(a.account_type),
+            },
+          ].filter(({ field }) => hasField(field));
+
+          if (!defaultAccountRows.length) return null;
+
+          const acctLabel = (a) => (a.code ? `${a.code} ${a.name}` : a.name);
+
+          return (
+            <div className="settings-block" data-block="default_accounts">
+              <h3>{t('Default Accounts')}</h3>
+              {defaultAccountRows.map(({ field, label, description, candidateFn }) => {
+                const currentId = company?.[field] ?? null;
+                const candidates = company ? companyAccounts.filter(candidateFn) : [];
+                const inCandidates = candidates.some((a) => a.id === currentId);
+                // Show a disabled ghost option only when company exists and the stored account
+                // is shared/owned by the company (no foreign-company name exposure).
+                const ghostAccount = company && currentId && !inCandidates
+                  ? (db.records['account.account'] ?? []).find(
+                      (a) => a.id === currentId && (!a.company_id || a.company_id === company.id)
+                    )
+                  : null;
+                const selectedValue = ghostAccount
+                  ? currentId
+                  : (currentId && inCandidates
+                    ? currentId
+                    : (currentId && !ghostAccount ? 'unavailable' : ''));
+                return (
+                  <SettingRow key={field} id={field} label={label} description={description}>
+                    <select
+                      id={field}
+                      disabled={readOnly || !company}
+                      value={selectedValue}
+                      onChange={(e) => onWriteCompany({ [field]: e.target.value ? (e.target.value === 'unavailable' ? null : Number(e.target.value)) : null })}
+                    >
+                      <option value="">{t('None')}</option>
+                      {ghostAccount && (
+                        <option value={currentId} disabled>
+                          {acctLabel(ghostAccount)}{ghostAccount.active === false ? ` (${t('Archived')})` : ` (${t('Current')})`}
+                        </option>
+                      )}
+                      {currentId && !inCandidates && !ghostAccount && (
+                        <option value="unavailable" disabled>{t('Unavailable')}</option>
+                      )}
+                      {candidates.map((a) => (
+                        <option key={a.id} value={a.id}>{acctLabel(a)}</option>
+                      ))}
+                    </select>
+                  </SettingRow>
+                );
+              })}
+          </div>
+        );
+      })()}
 
       {showFiscalPeriods && (
         <div className="settings-block" data-block="fiscal_periods">
