@@ -47,7 +47,9 @@ test('budgets default to the selected database company and reject missing compan
   assert.throws(() => budget(db, a.id, { company_id: 99999 }), /company/i);
 });
 
-test('budget commitments track confirmed unbilled allocations through partial bills and cancellation', async () => {
+test('budget commitments track confirmed unbilled allocations through partial bills and cancellation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const db0 = seed();
   const a = create(db0, 'account.analytic.account', { name: 'Purchase budget', plan_id: db0.records['account.analytic.plan'][0].id });
   const po = create(a.db, 'purchase.order', { partner_id: 2, date_order: '2026-01-10', order_line: [{ product_id: 5, qty: 10, price_unit: 100, discount: 10, tax: 0, analytic_distribution: { [a.id]: 60 } }] });
@@ -75,6 +77,9 @@ test('budget commitments track confirmed unbilled allocations through partial bi
   assert.match(html, />\$540\.00<\/td>/);
   const cancelled = write(db, 'purchase.order', po.id, { state: 'cancel' });
   assert.equal(actual(cancelled, b.id).committed, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('commitments use explicit line IDs for repeated products and reject unlinked posted bills', () => {

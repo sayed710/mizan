@@ -195,3 +195,45 @@ test('a synced journal item edit keeps its audit field and old/new values, even 
   assert.match(msg.old_value, /Debit 50/);
   assert.match(msg.new_value, /Debit 80/);
 });
+
+test('account.account tag_ids server-log write resolves past/current, archived, missing #id, and empty side', () => {
+  const { db: base, cash } = setup();
+  const t1 = create(base, 'account.account.tag', { name: 'Operating' });
+  const t2 = create(t1.db, 'account.account.tag', { name: 'Archived Tag', active: false });
+  const db = t2.db;
+  const serverLog = [
+    {
+      id: 901,
+      model: 'account.account',
+      res_id: cash,
+      action: 'write',
+      changes: { tag_ids: [[t1.id, t2.id], [999999]] },
+      actor: 'admin',
+      at: '2026-02-10T10:00:00Z',
+    },
+    {
+      id: 902,
+      model: 'account.account',
+      res_id: cash,
+      action: 'write',
+      changes: { tag_ids: [null, [t1.id]] },
+      actor: 'admin',
+      at: '2026-02-11T10:00:00Z',
+    },
+  ];
+  const rows = collectAuditTrailRows(db, db, null, serverLog);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].author, 'admin');
+  assert.equal(rows[0].date, '2026-02-10T10:00:00Z');
+  assert.equal(rows[0].oldValue, 'Operating, Archived Tag');
+  assert.equal(rows[0].newValue, '#999999');
+  assert.equal(rows[0].body, 'Tags: Operating, Archived Tag → #999999');
+  assert.equal(rows[1].author, 'admin');
+  assert.equal(rows[1].date, '2026-02-11T10:00:00Z');
+  assert.equal(rows[1].oldValue, '—');
+  assert.equal(rows[1].newValue, 'Operating');
+  assert.equal(rows[1].body, 'Tags: — → Operating');
+  const csv = auditTrailToCsv(rows);
+  assert.match(csv, /Operating, Archived Tag/);
+  assert.match(csv, /#999999/);
+});

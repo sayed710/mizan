@@ -122,7 +122,7 @@ test('taxes menu opens as a list with the six Odoo columns, orders by sequence, 
 
 test('account.tax form shows one Tax Group, conditional Child Taxes, Definition side-by-side repartitions, and Advanced Options', async () => {
   const leaf = taxesLeaf();
-  const baseDb = seed();
+  const baseDb = write(seed(), 'res.company', 1, { tax_exigibility: true });
   const vatTax = search(baseDb, 'account.tax').find((t) => t.name === 'VAT 14%' && t.type_tax_use === 'sale');
   const { FormView } = await import('./views/FormView.jsx');
   const ctx = await mountView(
@@ -171,9 +171,19 @@ test('account.tax form shows one Tax Group, conditional Child Taxes, Definition 
       'Affect Base of Subsequent Taxes',
       'Base Affected by Previous Taxes',
       'Active',
+    ]);
+    assert.equal(allFind(ctx.host, (n) => hasClass(n, 'field') && n.childNodes[0]?.textContent?.trim() === 'Tax Group').length, 1);
+
+    // Switch back to percent -> Tax Exigibility reappears in Advanced Options.
+    await ctx.React.act(async () => props(compSelect).onChange({ target: { value: 'percent' } }));
+    const percentAdvGroups = allFind(find(ctx.host, (n) => props(n)?.role === 'tabpanel'), (n) => hasClass(n, 'group'));
+    assert.deepEqual(fieldLabelsOf(percentAdvGroups[1]), [
+      'Included in Price',
+      'Affect Base of Subsequent Taxes',
+      'Base Affected by Previous Taxes',
+      'Active',
       'Tax Exigibility',
     ]); // TAX-15: the transition account shows only for taxes due on payment, group taxes included.
-    assert.equal(allFind(ctx.host, (n) => hasClass(n, 'field') && n.childNodes[0]?.textContent?.trim() === 'Tax Group').length, 1);
   } finally {
     await ctx.done();
   }

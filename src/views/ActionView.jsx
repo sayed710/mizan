@@ -19,6 +19,7 @@ import { Gantt } from './Gantt.jsx';
 import { Wizard } from './Wizard.jsx';
 import { actionRecords } from '../companyView.js';
 import { currentCompany, documentCompany } from '../models/company.js';
+import { analyticPlanFilters } from '../models/analyticplus.js';
 import { pageWindow } from './paging.js';
 import { statementImportJournalChoices, withSelectedStatementJournal } from '../models/statements.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
@@ -52,7 +53,8 @@ export function ActionView({ leaf, base, params }) {
   const views = viewsOf(model);
   const view = views.includes(params.get('view')) ? params.get('view') : views.includes(leaf.view) ? leaf.view : views[0];
   const relRaw = params.get('rel');
-  const filters = leaf.filters ?? def.filters;
+  const baseFilters = leaf.filters ?? def.filters;
+  const selectablePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db) : [];
   const groupBys = leaf.groupBys ?? def.groupBys;
   const listCols = leaf.list ?? def.list;
   const optionalList = leaf.optionalList ?? def.optionalList ?? [];
@@ -62,12 +64,18 @@ export function ActionView({ leaf, base, params }) {
   const listDecoration = leaf.listDecoration ?? def.listDecoration ?? null;
   const groupByLabels = leaf.groupByLabels ?? def.groupByLabels ?? null;
   // ?filter=<id> (repeatable) preselects the model's named filters, e.g. links from dashboard tiles.
-  const urlFilters = params.getAll('filter').filter((id) => (filters ?? []).flat().some((f) => f.id === id));
+  const urlFilters = params.getAll('filter').filter(
+    (id) => (baseFilters ?? []).flat().some((f) => f.id === id)
+      || selectablePlanFilters.some((f) => f.id === id)
+      || (leaf.key === 'analytic-items' && /^analytic-plan-\d+$/.test(id)),
+  );
   const [search, setSearch] = useState(() => {
     const initial = emptySearch(model, parseRel(db, model, relRaw));
     const defaultFilters = leaf.defaultFilters ?? models[model].defaultFilters ?? [];
     return { ...initial, filters: urlFilters.length ? urlFilters : defaultFilters, groupBy: leaf.groupBy ?? [] };
   });
+  const activePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db, search.filters) : [];
+  const filters = activePlanFilters.length ? [...(baseFilters ?? []), activePlanFilters] : baseFilters;
   const [selected, setSelected] = useState(() => new Set());
   const [selectedImportJournalId, setSelectedImportJournalId] = useState('');
   const [wizard, setWizard] = useState(null);
@@ -76,13 +84,22 @@ export function ActionView({ leaf, base, params }) {
   const [isPrinting, setIsPrinting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const companyScope = db.settings?.allowed_company_ids?.join(',') ?? db.settings?.current_company_id ?? 1;
-  useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
+
+  // Pivot drill-down: only for account.invoice.report
+  const [drillState, setDrillState] = useState(null); // null = closed; { ids: Set, db }
+  const drillIds = drillState && drillState.db === db ? drillState.ids : null;
+  const [drillOffset, setDrillOffset] = useState(0);
 
   // Back to the first page whenever the search, grouping or view changes.
   const pageKey = JSON.stringify([search, view]);
   const [page, setPage] = useState({ key: pageKey, offset: 0 });
   const offset = page.key === pageKey ? page.offset : 0;
   const goTo = (to) => setPage({ key: pageKey, offset: to });
+
+  // Clear main selection and error only when company scope changes.
+  useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
+  // Reset drill panel on company scope or search/view changes.
+  useEffect(() => { setDrillState(null); }, [companyScope, pageKey]);
 
   const relQ = search.rel ? `&rel=${search.rel.field}:${search.rel.ids ? search.rel.ids.join(',') : search.rel.id}` : '';
   const needsArchived = Boolean(leaf.includeArchived ?? def.includeArchived)
@@ -93,6 +110,17 @@ export function ActionView({ leaf, base, params }) {
   const records = def.sort ? [...filtered].sort(def.sort) : filtered;
   // The "how to start" help belongs to a truly empty list, not to a search or filter that matched nothing.
   const narrowed = search.terms.length > 0 || search.filters.length > 0 || search.archived;
+
+  // Drill-down: filter current scoped records by drillIds set
+  const drillRecords = drillIds ? records.filter((r) => drillIds.has(r.id)) : [];
+  const drillWin = pageWindow(drillRecords.length, drillOffset);
+  const goToDrill = (to) => setDrillOffset(to);
+  const handleDrill = model === 'account.invoice.report'
+    ? (recs) => {
+        setDrillState({ ids: new Set(recs.map((r) => r.id)), db });
+        setDrillOffset(0);
+      }
+    : undefined;
   const open = (id) => {
     const target = def.openHash?.(records.find((r) => r.id === id));
     location.hash = target ?? `${base}/${id}?view=${view}${relQ}`;
@@ -333,7 +361,34 @@ export function ActionView({ leaf, base, params }) {
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}
       {view === 'list' && <List key={leaf.key || model} db={db} model={model} records={records} open={open} selected={selected} setSelected={setSelected} groupBy={groupBy} page={win} list={listCols} optionalList={optionalList} listFields={listFields} listDecoration={listDecoration} optionalStorageKey={leaf.key ? `mizan-list-cols:${leaf.key}` : null} listLabels={listLabels} emptyHelp={narrowed ? null : leaf.emptyHelp ?? def.emptyHelp} />}
       {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} />}
-      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} />}
+      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} onDrill={handleDrill} onAxisChange={model === 'account.invoice.report' ? () => setDrillState(null) : undefined} />}
+      {view === 'pivot' && drillIds && (
+        <section aria-label={t('Invoice Lines')}>
+          <div className="view-toolbar">
+            <strong>{t('Invoice Lines')}</strong>
+            <span className="pager" role="group" aria-label={t('Pager')}>
+              <span aria-live="polite">{drillWin.label} / {drillWin.total}</span>
+              <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={drillWin.prev == null} nextDisabled={drillWin.next == null} onPrev={() => goToDrill(drillWin.prev)} onNext={() => goToDrill(drillWin.next)} />
+            </span>
+            <button type="button" className="btn sm" onClick={() => setDrillState(null)}>{t('Close')}</button>
+          </div>
+          <List
+            key="invoice-report-drill"
+            db={db}
+            model={model}
+            records={drillRecords}
+            open={open}
+            selectable={false}
+            groupBy={[]}
+            page={drillWin}
+            list={listCols}
+            optionalList={optionalList}
+            listFields={listFields}
+            listDecoration={listDecoration}
+            listLabels={listLabels}
+          />
+        </section>
+      )}
       {view === 'calendar' && <CalendarView db={db} model={model} records={records} open={open} newHref={newHref} />}
       {view === 'gantt' && <Gantt db={db} model={model} records={records} open={open} />}
       {exporting && <ExportDialog db={db} model={model} records={selected.size ? records.filter((r) => selected.has(r.id)) : records}

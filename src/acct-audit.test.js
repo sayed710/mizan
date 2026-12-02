@@ -215,7 +215,9 @@ test('Working Files: menu route rendering, default filters, separation from tax 
   }
 });
 
-test('Annual Report: menu route, body pre-filling, Refresh, Mark as Done, read-only when done, Reset to Draft', async () => {
+test('Annual Report: menu route, body pre-filling, Refresh, Mark as Done, read-only when done, Reset to Draft', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { setupDom, find } = await import('./test-support/dom.js');
   const { initStore, commit, getDb } = await import('./store.js');
   const { create, read, write } = await import('./orm.js');
@@ -357,6 +359,9 @@ test('Annual Report: menu route, body pre-filling, Refresh, Mark as Done, read-o
   } finally {
     await React.act(async () => rootForm.unmount());
   }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('Annual Report: HTML field edits and saves through the public form path', async () => {
@@ -425,7 +430,9 @@ test('Annual Report: HTML field edits and saves through the public form path', a
   }
 });
 
-test('Two-company isolation: Working Files and Annual Report are strictly scoped by company', async () => {
+test('Two-company isolation: Working Files and Annual Report are strictly scoped by company', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { initStore, commit, getDb } = await import('./store.js');
   const { create, read } = await import('./orm.js');
   const { seed } = await import('./seed.js');
@@ -554,6 +561,9 @@ test('Two-company isolation: Working Files and Annual Report are strictly scoped
   const arRecordsC2 = actionRecords(dbScopedC2, arLeaf);
   assert.ok(arRecordsC2.some((r) => r.id === arC2.id), 'Company 2 view shows AR C2');
   assert.ok(!arRecordsC2.some((r) => r.id === arC1.id), 'Company 2 view hides AR C1');
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('annual report bodies escape account names and stored HTML keeps only structural markup (XSS)', async () => {
