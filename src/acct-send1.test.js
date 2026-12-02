@@ -1,5 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -855,12 +856,76 @@ test('SEND1-8: Arabic translations exist for all new send wizard labels, alerts,
     'Partner Nile Co has no email address.',
     'Partner Nile Co has an invalid email address.',
     '2 invoice(s) cannot be emailed because the partner has no email address: A, B.',
+    '2 invoice(s) have a partner with an invalid email address: A, B.',
+    'Email',
+    'Download',
     'Email: 2 invoice(s)',
     'Download: 1 invoice(s)',
   ]) {
     const translated = tAr(label);
     assert.ok(translated && translated !== label, `Missing Arabic translation for: ${label}`);
   }
+  assert.equal(tAr('{n} invoice(s)', { n: 2 }), '2 فاتورة');
+
+  // Render Wizard send_summary and alerts in Arabic in an isolated ESM process so i18n reads lang === 'ar'.
+  const script = `
+    import assert from 'node:assert/strict';
+    import { register } from 'node:module';
+    register(new URL('./scripts/jsx-loader.mjs', import.meta.url));
+    globalThis.localStorage = { getItem: (k) => (k === 'mizan-lang' ? 'ar' : null), setItem() {}, removeItem() {}, clear() {} };
+    const { setupDom, find } = await import('./src/test-support/dom.js');
+    setupDom();
+    const React = (await import('react')).default;
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { Wizard } = await import('./src/views/Wizard.jsx');
+    const { create, read } = await import('./src/orm.js');
+    const { seed } = await import('./src/seed.js');
+    const { postMove, sendMovesWizard } = await import('./src/models/accounting.js');
+    const { today } = await import('./src/models/common.js');
+
+    let db = seed();
+    const noEmail = create(db, 'res.partner', { name: 'NoMail AR', email: '' });
+    const manualCo = create(noEmail.db, 'res.partner', { name: 'Manual AR', email: '', invoice_sending_method: 'manual' });
+    const mkInv = (d, pid) => {
+      const r = create(d, 'account.move', { move_type: 'out_invoice', partner_id: pid, invoice_date: today(), invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }] });
+      return { db: postMove(r.db, r.id), id: r.id };
+    };
+    const inv1 = mkInv(manualCo.db, noEmail.id);
+    const inv2 = mkInv(inv1.db, manualCo.id);
+    db = inv2.db;
+
+    const spec = sendMovesWizard(db, [inv1.id, inv2.id]);
+    const host = globalThis.document.createElement('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    const propsOf = (n) => n?.[Object.keys(n).find((k) => k.startsWith('__reactProps$'))];
+
+    await act(async () => {
+      root.render(React.createElement(Wizard, { db, spec, onConfirm() {}, onCancel() {} }));
+    });
+    const summaryEl = find(host, (n) => propsOf(n)?.id === 'w-summary');
+    assert.ok(summaryEl, 'w-summary rendered');
+    assert.ok(summaryEl.textContent.includes('البريد الإلكتروني: 1 فاتورة'), 'Email count in Arabic: ' + summaryEl.textContent);
+    assert.ok(summaryEl.textContent.includes('تنزيل: 1 فاتورة'), 'Download count in Arabic: ' + summaryEl.textContent);
+    const alertsEl = find(host, (n) => propsOf(n)?.id === 'w-alerts');
+    assert.ok(alertsEl, 'w-alerts rendered');
+    assert.ok(alertsEl.textContent.includes('لا يمكن إرسال 1 فاتورة بالبريد الإلكتروني لعدم وجود بريد إلكتروني للشريك: NoMail AR.'), 'Alert in Arabic: ' + alertsEl.textContent);
+
+    // Empty summary fallback renders in Arabic
+    const emptySpec = { title: 'Send', fields: [{ name: 'summary', type: 'send_summary', label: 'Sending Summary', readonly: true, default: { items: [] } }] };
+    await act(async () => {
+      root.render(React.createElement(Wizard, { db, spec: emptySpec, onConfirm() {}, onCancel() {} }));
+    });
+    const emptyEl = find(host, (n) => propsOf(n)?.id === 'w-summary');
+    assert.ok(emptyEl.textContent.includes('لم يتم تحديد أي فواتير.'), 'Empty summary in Arabic: ' + emptyEl.textContent);
+    await act(async () => root.unmount());
+  `;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, `Arabic Wizard render failed:\n${run.stderr}\n${run.stdout}`);
 });
 
 test('SEND1-9: sendDocument enforces 3 MB attachment cap, rejects invalid attachments, and never marks sent on failure', async () => {
@@ -1689,8 +1754,8 @@ test('SEND1-14: sendDocument validates state/chatter transition before SMTP for 
     let midCookie = null;
     let bumped = false;
     midSmtp = await fakeSmtp({
-      onData: async () => {
-        if (bumped || !appServer || !midCookie) return;
+      onData: async (seen) => {
+        if (bumped || !appServer || !midCookie || !seen.some((l) => l === 'Subject: Mid-Delivery Restore')) return;
         bumped = true;
         const backupRes = await fetch(`${appServer.origin}/api/backup`, { headers: { Cookie: midCookie } });
         const backup = await backupRes.json();
@@ -1925,5 +1990,103 @@ test('SEND1-17: invoice PDF separators never cross text, RTL line-table columns 
         }
       }
     }
+  }
+});
+
+test('SEND1-18: seeded INV/2026/00001 and tax_ids-only lines show tax labels in both PDF and PrintDoc line rows', async () => {
+  const db0 = seed();
+  const seededInv = search(db0, 'account.move').find((m) => m.name === 'INV/2026/00001');
+  assert.ok(seededInv, 'Seeded posted invoice INV/2026/00001 exists');
+
+  // Also test an invoice whose line carries tax_ids without inline tax_invoice_label/tax_name/tax_breakdown snapshots.
+  const vat = create(db0, 'account.tax', { name: 'Internal VAT 14', invoice_label: '14% VAT', type_tax_use: 'sale', amount: 14 });
+  const stamp = create(vat.db, 'account.tax', { name: 'Internal Stamp', invoice_label: 'Stamp', type_tax_use: 'sale', amount: 1 });
+  const multiInv = create(stamp.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: seededInv.partner_id,
+    invoice_date: today(),
+    invoice_line_ids: [
+      { product_id: 1, name: 'Multi-Tax Chair', qty: 1, price_unit: 100, tax_ids: [vat.id, stamp.id] },
+    ],
+  });
+  const db1 = postMove(multiInv.db, multiInv.id);
+  const postedMulti = read(db1, 'account.move', multiInv.id);
+
+  // 1. PDF output: "14%" appears in each line row of INV/2026/00001, and "14% VAT, Stamp" appears for tax_ids-only lines.
+  const seededPdfInfo = inspectPdf(await generateInvoicePdf(db0, seededInv, { pdfReportId: 'invoices', lang: 'en' }));
+  assert.ok(seededPdfInfo.text.includes('14%'), 'PDF text contains 14%');
+  const seededSpans = seededPdfInfo.pageLayouts[0].spans;
+  for (const desc of ['Standing Desk', 'LED Desk Lamp']) {
+    const descSpan = seededSpans.find((s) => s.actual.includes(desc));
+    assert.ok(descSpan, `PDF line row for ${desc} exists`);
+    const sameRowTax = seededSpans.find((s) => Math.abs(s.baselineTop - descSpan.baselineTop) < 0.5 && s.actual === '14%');
+    assert.ok(sameRowTax, `PDF line row for ${desc} renders "14%" in Taxes column`);
+  }
+
+  const multiPdfInfo = inspectPdf(await generateInvoicePdf(db1, postedMulti, { pdfReportId: 'invoices', lang: 'en' }));
+  const multiSpans = multiPdfInfo.pageLayouts[0].spans;
+  const multiDesc = multiSpans.find((s) => s.actual.includes('Multi-Tax Chair'));
+  assert.ok(multiDesc, 'PDF line row for Multi-Tax Chair exists');
+  const multiRowTax = multiSpans.find((s) => Math.abs(s.baselineTop - multiDesc.baselineTop) < 0.5 && s.actual === '14% VAT, Stamp');
+  assert.ok(multiRowTax, 'PDF line row resolves tax_ids via taxInvoiceLabel');
+
+  // 2. HTML PrintDoc output: "14%" appears in the Taxes column of INV/2026/00001 line rows, and "14% VAT, Stamp" for tax_ids-only.
+  const prevStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+    clear: () => mem.clear(),
+  };
+  const { makeEl } = setupDom();
+  globalThis.document.createElementNS ??= (_, tag) => makeEl(tag);
+  const origSetInterval = globalThis.setInterval;
+  globalThis.setInterval = () => ({ unref() {} });
+  globalThis.fetch = async (url) => {
+    if (url === '/api/session') return new Response(JSON.stringify({ name: 'Admin', isAdmin: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify(db1), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { PrintDoc } = await import('./views/PrintDoc.jsx');
+
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await act(async () => { await initStore(); });
+    await act(async () => { await commit(db1); });
+
+    await act(async () => {
+      root.render(React.createElement(PrintDoc, { model: 'account.move', id: seededInv.id, preview: true }));
+    });
+    const linesTable = find(host, (n) => n.tagName === 'TABLE' && hasClass(n, 'paper-lines') && !hasClass(n, 'paper-taxes'));
+    assert.ok(linesTable, 'PrintDoc renders invoice lines table');
+    const taxColIdx = allFind(find(linesTable, (n) => n.tagName === 'THEAD'), (n) => n.tagName === 'TH').findIndex((th) => th.textContent === 'Taxes');
+    assert.ok(taxColIdx >= 0, 'PrintDoc lines table has Taxes column');
+    const bodyRows = allFind(find(linesTable, (n) => n.tagName === 'TBODY'), (n) => n.tagName === 'TR');
+    assert.equal(bodyRows.length, 2);
+    for (const tr of bodyRows) {
+      const tds = allFind(tr, (n) => n.tagName === 'TD');
+      assert.equal(tds[taxColIdx].textContent, '14%', 'PrintDoc line row Taxes cell shows 14%');
+    }
+
+    await act(async () => {
+      root.render(React.createElement(PrintDoc, { model: 'account.move', id: postedMulti.id, preview: true }));
+    });
+    const multiTable = find(host, (n) => n.tagName === 'TABLE' && hasClass(n, 'paper-lines') && !hasClass(n, 'paper-taxes'));
+    const multiTaxIdx = allFind(find(multiTable, (n) => n.tagName === 'THEAD'), (n) => n.tagName === 'TH').findIndex((th) => th.textContent === 'Taxes');
+    const multiRows = allFind(find(multiTable, (n) => n.tagName === 'TBODY'), (n) => n.tagName === 'TR');
+    assert.equal(allFind(multiRows[0], (n) => n.tagName === 'TD')[multiTaxIdx].textContent, '14% VAT, Stamp');
+  } finally {
+    globalThis.fetch = () => Promise.reject(new Error('offline'));
+    await act(async () => root.unmount());
+    globalThis.setInterval = origSetInterval;
+    globalThis.localStorage = prevStorage;
+    await initStore();
   }
 });

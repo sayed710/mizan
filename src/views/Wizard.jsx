@@ -133,7 +133,7 @@ function WizardField({ db, field, value, values, onChange, id, disabled = false 
     return (
       <div id={id} className="wizard-summary">
         {items.length ? items.map((item) => (
-          <div key={item.method} className="wizard-summary-item">{t(`${item.label}: ${item.count} invoice(s)`)}</div>
+          <div key={item.method} className="wizard-summary-item">{`${t(item.label)}: ${t('{n} invoice(s)', { n: item.count })}`}</div>
         )) : <span className="muted">{t('No invoices selected.')}</span>}
       </div>
     );

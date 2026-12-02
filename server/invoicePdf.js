@@ -8,7 +8,7 @@ import { subtotal, today, validDate } from '../src/models/common.js';
 import { addressLines, documentCompany, documentTaxBreakdown } from '../src/models/company.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
-import { invoiceTaxLegalNotes, isSectionOrNote, taxInvoiceLabel } from '../src/models/taxes.js';
+import { invoiceTaxLegalNotes, isSectionOrNote, lineTaxDisplay } from '../src/models/taxes.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../src/models/terms.js';
 import { documentCurrency, formatCurrency } from '../src/money.js';
 import { translate } from '../src/i18n.js';
@@ -299,15 +299,6 @@ function moveTitle(rec, tr = (s) => s) {
   return showName ? `${base} ${rec.name}` : base;
 }
 
-function lineTaxDisplay(l) {
-  if (Array.isArray(l.tax_ids) && l.tax_ids.length > 1 && Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
-    return l.tax_breakdown.map((t) => taxInvoiceLabel(t)).join(', ');
-  }
-  if (l.tax_invoice_label) return l.tax_invoice_label;
-  if (l.tax_name) return l.tax_name;
-  return '';
-}
-
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
 export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', company = null, lang = 'en' } = {}) {
   const docCompany = company ?? documentCompany(db, move);
@@ -478,7 +469,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
     const descText = prodName && l.name && l.name !== prodName ? `${prodName} - ${l.name}` : (prodName || l.name || '');
     const descWrapped = pdf.wrapText(descText, cols[0].w, 9);
     const taxCol = cols.find((c) => c.key === 'tax');
-    const taxWrapped = pdf.wrapText(lineTaxDisplay(l), taxCol.w, 8.5);
+    const taxWrapped = pdf.wrapText(lineTaxDisplay(db, l), taxCol.w, 8.5);
     const lineCount = Math.max(descWrapped.length, taxWrapped.length, 1);
     const rowH = lineCount * ROW_LINE_H + ROW_PAD_BOTTOM;
     pdf.ensureSpace(rowH <= singlePageLinesCap ? rowH : ROW_LINE_H + ROW_PAD_BOTTOM, drawLinesHeader);

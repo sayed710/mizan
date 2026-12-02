@@ -10,7 +10,7 @@ import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown } from '../models/company.js';
-import { invoiceTaxLegalNotes, taxInvoiceLabel } from '../models/taxes.js';
+import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../models/terms.js';
 import { SafeHtml } from '../HtmlEditor.jsx';
@@ -278,11 +278,7 @@ function DepositSlip({ db, batch }) {
 
 function printCell(db, model, k, f, l, rec) {
   if (model === 'account.move' && (k === 'tax_id' || k === 'tax_ids')) {
-    if (Array.isArray(l.tax_ids) && l.tax_ids.length > 1 && Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
-      return l.tax_breakdown.map((t) => taxInvoiceLabel(t)).join(', ');
-    }
-    if (l.tax_invoice_label) return l.tax_invoice_label;
-    if (l.tax_name) return l.tax_name;
+    return lineTaxDisplay(db, l);
   }
   const value = f.valueFallback && !(l[k]?.length) ? f.valueFallback(l) : l[k];
   return display(db, f, value, { ...l, company_id: l.company_id ?? rec.company_id, currency_id: l.currency_id ?? rec.currency_id });

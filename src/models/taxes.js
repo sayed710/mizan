@@ -491,6 +491,43 @@ export const taxLabel = (l) => l.tax_name || `${Number(l.tax) || 0}%`;
 /** Invoice-facing label for a tax or snapshot: its invoice label when set, else its tax label. */
 export const taxInvoiceLabel = (l) => (l ? String(l.tax_invoice_label ?? l.invoice_label ?? '').trim() || l.name || taxLabel(l) : '');
 
+/** Comma-joined invoice-facing tax labels for a line, resolving tax_ids/tax_id via snapshots and tax records, else plain rate. */
+export function lineTaxDisplay(db, l) {
+  if (!l || isSectionOrNote(l)) return '';
+  const ids = Array.isArray(l.tax_ids) && l.tax_ids.length
+    ? l.tax_ids
+    : (l.tax_id != null && l.tax_id !== '' ? [l.tax_id] : []);
+  const breakdownById = new Map(
+    (Array.isArray(l.tax_breakdown) ? l.tax_breakdown : [])
+      .filter((b) => b?.tax_id != null)
+      .map((b) => [Number(b.tax_id), b]),
+  );
+  if (ids.length) {
+    const labels = ids.map((rawId) => {
+      const id = Number(rawId);
+      const breakdownSnap = breakdownById.get(id);
+      if (breakdownSnap) return taxInvoiceLabel(breakdownSnap);
+      if (Number(l.tax_id) === id) {
+        const lineSnap = String(l.tax_invoice_label ?? '').trim() || l.tax_name;
+        if (lineSnap) return lineSnap;
+      }
+      const tax = db ? read(db, 'account.tax', id) : null;
+      return tax ? taxInvoiceLabel(tax) : '';
+    }).filter(Boolean);
+    if (labels.length) return labels.join(', ');
+  }
+  if (Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
+    const labels = l.tax_breakdown.map((t) => taxInvoiceLabel(t)).filter(Boolean);
+    if (labels.length) return labels.join(', ');
+  }
+  const snapLabel = String(l.tax_invoice_label ?? '').trim() || l.tax_name;
+  if (snapLabel) return snapLabel;
+  if (Number.isFinite(Number(l.tax)) && Number(l.tax) !== 0) {
+    return `${Number(l.tax)}%`;
+  }
+  return '';
+}
+
 /** Display-only lines must not contribute to accounting amounts. */
 export const isSectionOrNote = (line) => Boolean(line && ['line_section', 'line_note'].includes(line.display_type));
 

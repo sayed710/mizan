@@ -4364,6 +4364,7 @@ const ar = {
   'Select at least one recipient': 'اختر مستلماً واحداً على الأقل',
   'No recipient selected.': 'لم يتم تحديد أي مستلم.',
   'Sending Summary': 'ملخص الإرسال',
+  '{n} invoice(s)': '{n} فاتورة',
   'No invoices selected.': 'لم يتم تحديد أي فواتير.',
   'Arabic Subject': 'الموضوع بالعربية',
   'Arabic Body': 'النص بالعربية',
