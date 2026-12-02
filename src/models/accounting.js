@@ -33,6 +33,7 @@ import { openActivitiesText } from './mail.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
+import { isAccountingManager } from './lockexception.js';
 import {
   computeJournalMethodLines,
   defaultJournalLinesForForm,
@@ -3008,7 +3009,21 @@ function prefixForPeriod(db, format, dateStr, companyId) {
   throw new Error('Cannot derive sequence prefix for this period');
 }
 
-function validateResequenceMoves(db, ids) {
+/** Enforce manager access, hash immutability, audit trail, and lock dates for resequencing a posted move. */
+function resequenceMovePolicyError(db, move, ctx = null) {
+  if (!isAccountingManager(ctx)) return 'Only accounting managers can resequence journal entries';
+  if (move.inalterable_hash) return 'Secured entries cannot be resequenced';
+  const companyId = move.company_id ?? 1;
+  if (read(db, 'res.company', companyId)?.audit_trail) {
+    return 'Posted entries keep their number while the audit trail is active';
+  }
+  const lock = recordLockDate(db, move, ctx);
+  if (lock && moveDate(move) <= lock) return `The period up to ${lock} is locked`;
+  return null;
+}
+
+function validateResequenceMoves(db, ids, ctx = null) {
+  if (!isAccountingManager(ctx)) throw new Error('Only accounting managers can resequence journal entries');
   const uniqueIds = [...new Set((ids ?? []).map(Number).filter(Boolean))];
   if (!uniqueIds.length) throw new Error('Select at least one journal entry to resequence');
   const selected = uniqueIds.map((id) => read(db, 'account.move', id)).filter(Boolean);
@@ -3017,22 +3032,19 @@ function validateResequenceMoves(db, ids) {
   if (new Set(selected.map((m) => `${m.company_id ?? 1}:${m.journal_id ?? ''}`)).size > 1) {
     throw new Error('Only entries from the same journal can be resequenced together');
   }
-  if (selected.some((m) => m.inalterable_hash)) throw new Error('Secured entries cannot be resequenced');
-  const companyId = selected[0].company_id ?? 1;
-  if (read(db, 'res.company', companyId)?.audit_trail) {
-    throw new Error('Posted entries keep their number while the audit trail is active');
-  }
   for (const m of selected) {
-    const lock = recordLockDate(db, m);
-    if (lock && moveDate(m) <= lock) throw new Error(`The period up to ${lock} is locked`);
+    const err = resequenceMovePolicyError(db, m, ctx);
+    if (err) throw new Error(err);
   }
   return selected;
 }
 
 /** Validate per-move and cross-move resequence constraints (used by both `resequenceMoves` and `applyDiff`). */
-export function resequenceError(db, after, before, stored = null) {
+export function resequenceError(db, after, before, stored = null, ctx = null) {
   if (before?.state !== 'posted' || after?.state !== 'posted' || before.name === after.name) return null;
   if (!resequenceAllowed(before, after)) return 'Posted entries cannot be edited; reset them to draft first';
+  const policyErr = resequenceMovePolicyError(db, after, ctx);
+  if (policyErr) return policyErr;
   const companyId = after.company_id ?? 1;
   if ((db.records['account.move'] ?? []).some((m) => m.id !== after.id && m.state === 'posted' && (m.company_id ?? 1) === companyId && m.name === after.name)) {
     return 'Sequence numbers must be unique per posted entry';
@@ -3051,8 +3063,8 @@ export function resequenceError(db, after, before, stored = null) {
 }
 
 /** Preview old -> new names for a resequence selection without writing records. */
-export function resequencePreview(db, ids, values = {}) {
-  const selected = validateResequenceMoves(db, ids);
+export function resequencePreview(db, ids, values = {}, ctx = null) {
+  const selected = validateResequenceMoves(db, ids, ctx);
   const ordering = values.ordering ?? 'keep';
   if (!['keep', 'date'].includes(ordering)) throw new Error('Choose a valid sequence ordering');
   const sorted = [...selected].sort((a, b) => (ordering === 'date'
@@ -3104,8 +3116,8 @@ export function resequencePreview(db, ids, values = {}) {
 }
 
 /** Apply resequencing to selected posted entries from the same journal. */
-export function resequenceMoves(db, ids, values = {}) {
-  const preview = resequencePreview(db, ids, values);
+export function resequenceMoves(db, ids, values = {}, ctx = null) {
+  const preview = resequencePreview(db, ids, values, ctx);
   let nextDb = db;
   for (const row of preview) {
     if (row.current_name === row.new_name) continue;
@@ -3118,12 +3130,12 @@ export function resequenceMoves(db, ids, values = {}) {
 }
 
 /** Wizard specification for Resequence list action (Odoo `account.resequence.wizard` parity). */
-export function resequenceWizard(db, ids = []) {
-  const selected = validateResequenceMoves(db, ids);
+export function resequenceWizard(db, ids = [], ctx = null) {
+  const selected = validateResequenceMoves(db, ids, ctx);
   const byName = [...selected].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '') || a.id - b.id);
   const dates = selected.map((m) => moveDate(m)).filter(Boolean).sort();
   const defaultFirstName = byName[0].name;
-  const initialPreview = resequencePreview(db, ids, { first_name: defaultFirstName, ordering: 'keep' });
+  const initialPreview = resequencePreview(db, ids, { first_name: defaultFirstName, ordering: 'keep' }, ctx);
   return {
     title: 'Resequence',
     fields: [
@@ -3156,7 +3168,7 @@ export function resequenceWizard(db, ids = []) {
     ],
     onchange: (vals, _key, currentDb) => {
       if (!vals?.first_name) return { preview_moves: [] };
-      return { preview_moves: resequencePreview(currentDb ?? db, ids, vals) };
+      return { preview_moves: resequencePreview(currentDb ?? db, ids, vals, ctx) };
     },
   };
 }
@@ -3164,8 +3176,10 @@ export function resequenceWizard(db, ids = []) {
 export const resequenceListAction = {
   label: 'Resequence',
   requiresSelection: true,
-  wizard: (db, ids) => resequenceWizard(db, ids),
-  run: (db, ids, values = {}) => resequenceMoves(db, ids, values),
+  admin: true,
+  when: (_db, user) => isAccountingManager(user),
+  wizard: (db, ids, opts) => resequenceWizard(db, ids, opts?.user ?? null),
+  run: (db, ids, values = {}, opts) => resequenceMoves(db, ids, values, opts?.user ?? null),
 };
 
 /** Whether a posted manual entry is in an unhashed restricted journal and can be hash-locked. */
@@ -4752,7 +4766,7 @@ export const accountingModels = {
       const err = secureMoveInvariant(db, after, before, ctx?.secureOwnershipCache)
         ?? lockedSettlementInvariant(db, after, before, ctx)
         ?? moveInvariant(db, after, before, stored)
-        ?? resequenceError(db, after, before, stored);
+        ?? resequenceError(db, after, before, stored, ctx);
       if (err) return err;
       if (before?.state === 'posted' && after.state !== 'posted'
         && (db.records['account.asset'] ?? []).some((a) => a.source_move_id === after.id && a.state !== 'cancel')) {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
-import { applyCreditNote, journalEntriesView, payMove, resetMove, resequenceListAction, resequenceMoves, resequencePreview, resequenceWizard } from './models/accounting.js';
+import { applyCreditNote, journalEntriesView, payMove, resetMove, resequenceError, resequenceListAction, resequenceMoves, resequencePreview, resequenceWizard } from './models/accounting.js';
 import { applyPaymentCredit, postPayment, unapplyCreditNoteSettlement, unreconcileJournalItems } from './models/pay.js';
 import { accountId, journalId, journalItemIdentity, postEntry } from './models/ledger.js';
 import { secureEntries } from './models/hash_chain.js';
@@ -11,6 +11,7 @@ import { seed } from './seed.js';
 
 const button = (label) => models['account.move'].form.buttons.find((b) => b.label === label);
 const sync = (base, next) => applyDiff(base, diffDb(base, next));
+const syncAdmin = (base, next) => applyDiff(base, diffDb(base, next), { isAdmin: true });
 
 function makeDocument(db, {
   move_type = 'out_invoice',
@@ -299,7 +300,7 @@ test('mv1: resequence list action supports keep & date ordering, live preview, u
       'account.move': baseDb.records['account.move'].map((m) => (m.id === p1.id ? { ...m, name: 'MISC/2026/0091' } : m.id === p3Other.id ? { ...m, name: 'MSC2/2026/0092' } : m)),
     },
   };
-  assert.throws(() => sync(baseDb, forgedMixed), /same journal/);
+  assert.throws(() => syncAdmin(baseDb, forgedMixed), /same journal/);
 
   // Draft move refusal
   const draftMove = create(baseDb, 'account.move', { move_type: 'entry', journal_id: jMisc.id, date: '2026-05-25', company_id: 1 });
@@ -321,21 +322,21 @@ test('mv1: resequence list action supports keep & date ordering, live preview, u
   ]);
 
   // Apply keep ordering and verify diffDb + applyDiff
-  const keepDb = sync(baseDb, resequenceMoves(baseDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'keep' }).db);
+  const keepDb = syncAdmin(baseDb, resequenceMoves(baseDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'keep' }).db);
   assert.equal(read(keepDb, 'account.move', p1.id).name, 'MISC/2026/0100');
   assert.equal(read(keepDb, 'account.move', p2.id).name, 'MISC/2026/0101');
   assert.ok(keepDb.messages.some((m) => m.res_id === p1.id && m.body.includes(`Resequenced from ${n1} to MISC/2026/0100`)));
 
   // Apply date ordering (swapping two names!) and verify diffDb + applyDiff
-  const swappedDb = sync(keepDb, resequenceMoves(keepDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'date' }).db);
+  const swappedDb = syncAdmin(keepDb, resequenceMoves(keepDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'date' }).db);
   assert.equal(read(swappedDb, 'account.move', p2.id).name, 'MISC/2026/0100', 'earlier date must receive first number');
   assert.equal(read(swappedDb, 'account.move', p1.id).name, 'MISC/2026/0101', 'later date must receive second number');
   // Keep ordering retains the swapped numbers when starting from a new prefix/base
-  const keptSwappedDb = sync(swappedDb, resequenceMoves(swappedDb, [p1.id, p2.id], { first_name: 'MISC/2026/0150', ordering: 'keep' }).db);
+  const keptSwappedDb = syncAdmin(swappedDb, resequenceMoves(swappedDb, [p1.id, p2.id], { first_name: 'MISC/2026/0150', ordering: 'keep' }).db);
   assert.equal(read(keptSwappedDb, 'account.move', p2.id).name, 'MISC/2026/0150');
   assert.equal(read(keptSwappedDb, 'account.move', p1.id).name, 'MISC/2026/0151');
   // Put back to 0100 / 0101 by date for downstream assertions
-  const normalizedDb = sync(keptSwappedDb, resequenceMoves(keptSwappedDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'date' }).db);
+  const normalizedDb = syncAdmin(keptSwappedDb, resequenceMoves(keptSwappedDb, [p1.id, p2.id], { first_name: 'MISC/2026/0100', ordering: 'date' }).db);
   assert.equal(read(normalizedDb, 'account.move', p2.id).name, 'MISC/2026/0100');
   assert.equal(read(normalizedDb, 'account.move', p1.id).name, 'MISC/2026/0101');
 
@@ -343,7 +344,7 @@ test('mv1: resequence list action supports keep & date ordering, live preview, u
   const collideName = read(swappedDb, 'account.move', p1.id).name;
   assert.throws(() => resequenceMoves(swappedDb, [p2.id], { first_name: collideName, ordering: 'keep' }), /unique/);
   const forgedDup = write(swappedDb, 'account.move', p2.id, { name: collideName });
-  assert.throws(() => sync(swappedDb, forgedDup), /unique/);
+  assert.throws(() => syncAdmin(swappedDb, forgedDup), /unique/);
 
   // Lock date refusal
   const lockedDb = write(swappedDb, 'res.company', 1, { lock_date: '2026-05-15' });
@@ -355,7 +356,7 @@ test('mv1: resequence list action supports keep & date ordering, live preview, u
       'account.move': lockedDb.records['account.move'].map((m) => (m.id === p2.id ? { ...m, name: 'MISC/2026/0200' } : m)),
     },
   };
-  assert.throws(() => sync(lockedDb, forgedLock), /locked/);
+  assert.throws(() => syncAdmin(lockedDb, forgedLock), /locked/);
 
   // Secured entry & secured chain refusal (dedicated journal so pre-seeded MISC entries do not precede it)
   const secMisc = create(normalizedDb, 'account.journal', { name: 'Secured Misc', code: 'MSEC', type: 'general', company_id: 1, restrict_mode_hash_table: true });
@@ -374,7 +375,7 @@ test('mv1: resequence list action supports keep & date ordering, live preview, u
       'account.move': securedDb.records['account.move'].map((m) => (m.id === sm2.id ? { ...m, name: 'MSEC/2026/0000' } : m)),
     },
   };
-  assert.throws(() => sync(securedDb, forgedBeforeSecured), /before the secured entries|Secured entries/);
+  assert.throws(() => syncAdmin(securedDb, forgedBeforeSecured), /before the secured entries|Secured entries/);
 });
 
 test('mv1: Arabic translations exist for new resequence and reset messages', async () => {
@@ -400,6 +401,7 @@ test('mv1: Arabic translations exist for new resequence and reset messages', asy
       'Sequence numbers must be unique per posted entry',
       'Secured entries cannot be resequenced',
       'Cannot derive sequence prefix for this period',
+      'Only accounting managers can resequence journal entries',
       'A posted payment can only reference a non-posted invoice that it previously settled',
     ]) {
       const translated = t(label);
@@ -694,7 +696,7 @@ test('mv1: resequencing across year boundaries formats short years, month resets
   // 1) Two-digit year (INV/24/0005 -> INV/25/0001)
   const shortYearPreview = resequencePreview(db, [e1.id, e2.id], { first_name: 'INV/24/0005', ordering: 'date' });
   assert.deepEqual(shortYearPreview.map((r) => r.new_name), ['INV/24/0005', 'INV/25/0001']);
-  const shortYearApplied = sync(db, resequenceMoves(db, [e1.id, e2.id], { first_name: 'INV/24/0005', ordering: 'date' }).db);
+  const shortYearApplied = syncAdmin(db, resequenceMoves(db, [e1.id, e2.id], { first_name: 'INV/24/0005', ordering: 'date' }).db);
   assert.equal(read(shortYearApplied, 'account.move', e1.id).name, 'INV/24/0005');
   assert.equal(read(shortYearApplied, 'account.move', e2.id).name, 'INV/25/0001');
 
@@ -718,7 +720,7 @@ test('mv1: resequencing across year boundaries formats short years, month resets
   assert.deepEqual(mixedWidthPreview.map((r) => r.new_name), ['INV/2025-26/0005', 'INV/2025-26/0006', 'INV/2026-27/0001']);
 
   // year_range_month across fiscal boundary (BILL/2025-26/02/0005 -> BILL/2026-27/04/0001)
-  const fyMonthApplied = sync(fyDb, resequenceMoves(fyDb, [f2.id, f3.id], { first_name: 'BILL/2025-26/02/0005', ordering: 'date' }).db);
+  const fyMonthApplied = syncAdmin(fyDb, resequenceMoves(fyDb, [f2.id, f3.id], { first_name: 'BILL/2025-26/02/0005', ordering: 'date' }).db);
   assert.equal(read(fyMonthApplied, 'account.move', f2.id).name, 'BILL/2025-26/02/0005');
   assert.equal(read(fyMonthApplied, 'account.move', f3.id).name, 'BILL/2026-27/04/0001');
 
@@ -818,4 +820,134 @@ test('mv1: repeated equal-amount same-day FX credit-note settlements with differ
   assert.ok(search(unappliedSecond, 'account.move').some((m) => m.reversed_entry_id === fx2.id && m.state === 'posted'));
   assert.ok(!search(unappliedSecond, 'account.move').some((m) => m.reversed_entry_id === fx1.id && m.state !== 'cancel'));
   assert.equal(read(unappliedSecond, 'account.move', invId).amount_paid, 10);
+});
+
+test('mv1: resequence audit_trail, lock_date, and manager-only access are enforced in resequenceError, applyDiff, and listAction', () => {
+  let db = seed();
+  const jMisc = search(db, 'account.journal').find((j) => j.code === 'MISC' && (j.company_id ?? 1) === 1);
+  const ar = accountId(db, '121000');
+  const rev = accountId(db, '400000');
+
+  const p1 = postEntry(db, { journal: jMisc.code, journal_id: jMisc.id, company: 1, date: '2026-05-10', ref: 'R1', lines: [{ account_id: ar, debit: 50 }, { account_id: rev, credit: 50 }] });
+  const p2 = postEntry(p1.db, { journal: jMisc.code, journal_id: jMisc.id, company: 1, date: '2026-05-20', ref: 'R2', lines: [{ account_id: ar, debit: 60 }, { account_id: rev, credit: 60 }] });
+  db = p2.db;
+
+  const move1 = read(db, 'account.move', p1.id);
+  const renamedMove1 = {
+    ...move1,
+    name: 'MISC/2026/0901',
+    line_ids: move1.line_ids.map((l) => (l.name === move1.name ? { ...l, name: 'MISC/2026/0901' } : l)),
+  };
+  const forgedDb = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === p1.id ? renamedMove1 : m)),
+    },
+  };
+  const forgedDiff = diffDb(db, forgedDb);
+  assert.equal(forgedDiff.bases['account.move'][p1.id].name, move1.name);
+
+  // 1) Manager-only access (Odoo account.group_account_manager parity)
+  assert.equal(resequenceListAction.admin, true);
+  assert.equal(resequenceListAction.when(db, { isAdmin: false }), false);
+  assert.equal(resequenceListAction.when(db, { isAdmin: true }), true);
+  assert.equal(resequenceListAction.when(db, null), true);
+  assert.throws(() => resequenceWizard(db, [p1.id, p2.id], { isAdmin: false }), /Only accounting managers/);
+  assert.throws(() => resequenceMoves(db, [p1.id, p2.id], { first_name: 'MISC/2026/0900' }, { isAdmin: false }), /Only accounting managers/);
+  assert.match(resequenceError(forgedDb, renamedMove1, move1, db, { isAdmin: false }) ?? '', /Only accounting managers/);
+  assert.throws(() => applyDiff(db, forgedDiff), /Only accounting managers/);
+  assert.throws(() => applyDiff(db, forgedDiff, { isAdmin: false }), /Only accounting managers/);
+
+  // 2) Audit trail active: enforced by resequenceMoves, resequenceError, invariant, and diffDb + applyDiff
+  const auditedDb = write(db, 'res.company', 1, { audit_trail: true });
+  const auditedForgedDb = { ...forgedDb, records: { ...forgedDb.records, 'res.company': auditedDb.records['res.company'] } };
+  assert.throws(() => resequenceMoves(auditedDb, [p1.id, p2.id], { first_name: 'MISC/2026/0900' }), /audit trail/);
+  assert.match(resequenceError(auditedForgedDb, renamedMove1, move1, auditedDb, { isAdmin: true }) ?? '', /audit trail/);
+  assert.match(models['account.move'].invariant(auditedForgedDb, renamedMove1, move1, auditedDb, { isAdmin: true }) ?? '', /audit trail/);
+  assert.throws(() => applyDiff(auditedDb, diffDb(auditedDb, auditedForgedDb), { isAdmin: true }), /audit trail/);
+
+  // 3) Lock date active: enforced by resequenceMoves, resequenceError, invariant, and diffDb + applyDiff
+  const lockedDb = write(db, 'res.company', 1, { lock_date: '2026-05-15' });
+  const lockedForgedDb = { ...forgedDb, records: { ...forgedDb.records, 'res.company': lockedDb.records['res.company'] } };
+  assert.throws(() => resequenceMoves(lockedDb, [p1.id], { first_name: 'MISC/2026/0901' }), /locked/);
+  assert.match(resequenceError(lockedForgedDb, renamedMove1, move1, lockedDb, { isAdmin: true }) ?? '', /locked/);
+  assert.match(models['account.move'].invariant(lockedForgedDb, renamedMove1, move1, lockedDb, { isAdmin: true }) ?? '', /locked/);
+  assert.throws(() => applyDiff(lockedDb, diffDb(lockedDb, lockedForgedDb), { isAdmin: true }), /locked/);
+
+  // Admin succeeds when neither audit_trail nor lock_date blocks
+  const syncedOk = syncAdmin(db, resequenceMoves(db, [p1.id, p2.id], { first_name: 'MISC/2026/0901', ordering: 'keep' }).db);
+  assert.equal(read(syncedOk, 'account.move', p1.id).name, 'MISC/2026/0901');
+  assert.equal(read(syncedOk, 'account.move', p2.id).name, 'MISC/2026/0902');
+});
+
+test('mv1: resetting an open invoice refuses when the payment or credit-note side is in a locked period', () => {
+  // 1) Open invoice (2026-04-20) paid by payment (2026-04-05) with lock_date = 2026-04-10
+  const { db: invDb, id: invId } = makeDocument(seed(), { invoice_date: '2026-04-20', price_unit: 500 });
+  const paidDb = payMove(invDb, invId, 500, '2026-04-05');
+  const paidInv = read(paidDb, 'account.move', invId);
+  const payment = search(paidDb, 'account.payment').find((p) => p.move_id === paidInv.payments[0].move_id);
+  assert.ok(payment);
+  const lockedPayDb = write(paidDb, 'res.company', 1, { lock_date: '2026-04-10' });
+
+  // Direct resetMove (via unreconcileLedgerItems) must refuse on the locked payment
+  assert.throws(() => resetMove(lockedPayDb, invId), /locked/);
+
+  // Forged diff via diffDb + applyDiff unapplying the locked payment must also refuse
+  const forgedPayReset = {
+    ...lockedPayDb,
+    records: {
+      ...lockedPayDb.records,
+      'account.move': lockedPayDb.records['account.move'].map((m) => (m.id === invId
+        ? {
+            ...m,
+            state: 'draft',
+            line_ids: [],
+            amount_paid: 0,
+            payment_date: null,
+            payments: m.payments.map((p) => ({ ...p, reversed: true, unapplied: true, reversal_date: '2026-04-20' })),
+          }
+        : m)),
+      'account.payment': lockedPayDb.records['account.payment'].map((p) => (p.id === payment.id
+        ? { ...p, unapplied: 500 }
+        : p)),
+    },
+  };
+  assert.throws(() => applyDiff(lockedPayDb, diffDb(lockedPayDb, forgedPayReset), { isAdmin: true }), /locked/);
+
+  // 2) Open invoice (2026-04-20) settled by credit note (2026-04-05) with sale_lock_date = 2026-04-10
+  const { db: inv2Db, id: inv2Id } = makeDocument(seed(), { invoice_date: '2026-04-20', price_unit: 300 });
+  const { db: cnDb, id: cnId } = makeDocument(inv2Db, { move_type: 'out_refund', invoice_date: '2026-04-05', price_unit: 300 });
+  const settledCnDb = applyCreditNote(cnDb, cnId, inv2Id, '2026-04-20', 300);
+  const lockedCnDb = write(settledCnDb, 'res.company', 1, { sale_lock_date: '2026-04-10' });
+
+  assert.throws(() => resetMove(lockedCnDb, inv2Id), /locked/);
+  const forgedCnReset = {
+    ...lockedCnDb,
+    records: {
+      ...lockedCnDb.records,
+      'account.move': lockedCnDb.records['account.move'].map((m) => {
+        if (m.id === inv2Id) {
+          return {
+            ...m,
+            state: 'draft',
+            line_ids: [],
+            amount_paid: 0,
+            payment_date: null,
+            payments: m.payments.map((p) => ({ ...p, reversed: true, unapplied: true, reversal_date: '2026-04-20' })),
+          };
+        }
+        if (m.id === cnId) {
+          return {
+            ...m,
+            amount_paid: 0,
+            payment_date: null,
+            payments: m.payments.map((p) => ({ ...p, reversed: true, unapplied: true, reversal_date: '2026-04-20' })),
+          };
+        }
+        return m;
+      }),
+    },
+  };
+  assert.throws(() => applyDiff(lockedCnDb, diffDb(lockedCnDb, forgedCnReset), { isAdmin: true }), /locked/);
 });

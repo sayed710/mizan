@@ -4372,6 +4372,7 @@ const ar = {
   'Some selected entries were not found': 'تعذّر العثور على بعض القيود المحددة',
   'Only posted entries can be resequenced': 'يمكن إعادة تسلسل القيود المرحّلة فقط',
   'Only entries from the same journal can be resequenced together': 'لا يمكن إعادة تسلسل قيود من دفاتر يومية مختلفة معاً',
+  'Only accounting managers can resequence journal entries': 'مديرو المحاسبة فقط يمكنهم إعادة تسلسل قيود اليومية',
   'Secured entries cannot be resequenced': 'لا يمكن إعادة تسلسل القيود المؤمَّنة',
   'Sequence numbers must be unique per posted entry': 'يجب أن تكون أرقام التسلسل فريدة لكل قيد مرحّل',
   'Choose a valid sequence ordering': 'اختر طريقة ترتيب تسلسل صالحة',

@@ -17,7 +17,7 @@ import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, for
 import { paymentCompanyAmount, settlementCompanyAmount, settlementCompanyAllocations, applicationEffectiveDate, applicationActiveAt } from './settlement.js';
 import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
-import { effectiveCompanyLockDates } from './lockexception.js';
+import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
 
 export { applicationEffectiveDate };
 
@@ -498,7 +498,7 @@ function bankStatementMoveRewriteError(db, before, after, ctx) {
   if (before.inalterable_hash) {
     return 'Secured entries cannot be modified';
   }
-  if (resequencing) return null;
+  if (resequencing) return isAccountingManager(ctx) ? null : 'Only accounting managers can resequence journal entries';
   const defaultAccountId = journal?.default_account_id;
   if (!defaultAccountId) {
     return 'The bank liquidity line cannot be changed';
@@ -555,7 +555,9 @@ function postedMoveRule(db, before, after, ctx = null) {
     if (isBankStatementMove(db, after.id)) {
       const bankErr = bankStatementMoveRewriteError(db, before, after, ctx);
       if (bankErr) return bankErr;
-    } else if (!resequenceAllowed(before, after) && changedFields(before, after, pinningJournal ? POSTED_FIELDS.filter((field) => field !== 'journal_id') : POSTED_FIELDS)) return 'Posted entries cannot be edited; reset them to draft first';
+    } else if (resequenceAllowed(before, after)) {
+      if (!isAccountingManager(ctx)) return 'Only accounting managers can resequence journal entries';
+    } else if (changedFields(before, after, pinningJournal ? POSTED_FIELDS.filter((field) => field !== 'journal_id') : POSTED_FIELDS)) return 'Posted entries cannot be edited; reset them to draft first';
     if (before.reversed_entry_id && before.reversed_entry_id !== after.reversed_entry_id) return 'Posted entries cannot be edited; reset them to draft first';
     if ((before.is_storno || after.is_storno) && before.reversed_entry_id !== after.reversed_entry_id) return 'Posted entries cannot be edited; reset them to draft first';
   }
