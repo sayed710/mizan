@@ -312,6 +312,32 @@ test('Invoice Analysis UI renders pivot, graph, and list views without New butto
     assert.ok(textOf(container).includes('Invoice Analysis'));
     assert.ok(textOf(container).includes('Posted'), 'Posted default filter chip active');
     assert.ok(textOf(container).includes('Untaxed Total'));
+    const drillToggle = find(container, (n) => n.tagName === 'BUTTON' && props(n)?.className === 'tax-drill-toggle');
+    assert.ok(drillToggle, 'tax-drill-toggle button rendered');
+    await React.act(async () => props(drillToggle).onClick());
+    const drillSection = find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines');
+    assert.ok(drillSection, 'Invoice Lines section rendered after drill toggle');
+    assert.ok(textOf(drillSection).includes('Invoice Number'), 'Invoice Lines section includes Invoice Number');
+    assert.equal(find(drillSection, (n) => n.tagName === 'INPUT' && props(n)?.type === 'checkbox'), null, 'no checkbox inputs inside Invoice Lines drill section');
+
+    const rowsLabel = find(container, (n) => n.tagName === 'LABEL' && n.childNodes?.[0] && textOf(n.childNodes[0]) === 'Rows');
+    const rowsSelect = find(rowsLabel, (n) => n.tagName === 'SELECT');
+    await React.act(async () => props(rowsSelect).onChange({ target: { value: 'partner_id' } }));
+    assert.equal(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), null, 'Invoice Lines drill section closes on Rows change');
+
+    await React.act(async () => props(find(container, (n) => n.tagName === 'BUTTON' && props(n)?.className === 'tax-drill-toggle')).onClick());
+    assert.ok(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), 'Invoice Lines section reopened after Rows change');
+
+    const colsLabel = find(container, (n) => n.tagName === 'LABEL' && n.childNodes?.[0] && textOf(n.childNodes[0]) === 'Columns');
+    const colsSelect = find(colsLabel, (n) => n.tagName === 'SELECT');
+    await React.act(async () => props(colsSelect).onChange({ target: { value: 'product_id' } }));
+    assert.equal(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), null, 'Invoice Lines drill section closes on Columns change');
+
+    await React.act(async () => props(find(container, (n) => n.tagName === 'BUTTON' && props(n)?.className === 'tax-drill-toggle')).onClick());
+    assert.ok(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), 'Invoice Lines section reopened after Columns change');
+
+    await React.act(async () => commit({ ...db }));
+    assert.equal(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), null, 'Invoice Lines drill section closes on DB snapshot replacement');
     assert.equal(find(container, (n) => n.tagName === 'A' && textOf(n) === 'New'), null);
     for (const label of ['Product', 'Product Category', 'Average Price', 'Salesperson', 'Partner', 'Status', 'Company']) {
       assert.ok(textOf(container).includes(label) || find(container, (n) => n.tagName === 'OPTION' && textOf(n) === label), `missing ${label}`);
@@ -331,6 +357,7 @@ test('Invoice Analysis UI renders pivot, graph, and list views without New butto
     await React.act(async () => globalThis.window.dispatchEvent(new Event('hashchange')));
     await waitFor(React, () => find(container, (n) => props(n)?.className === 'graph-view'));
     assert.ok(find(container, (n) => props(n)?.className === 'graph-view'), 'graph view rendered');
+    assert.equal(find(container, (n) => n.tagName === 'SECTION' && props(n)?.['aria-label'] === 'Invoice Lines'), null, 'Invoice Lines drill section absent in graph view');
 
     globalThis.location.hash = '#/accounting/invoice-analysis?view=list';
     await React.act(async () => globalThis.window.dispatchEvent(new Event('hashchange')));
