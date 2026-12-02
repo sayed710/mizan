@@ -83,7 +83,7 @@ const Totals = ({ db, cols, fields, records }) =>
     );
   });
 
-export function List({ db, model, records, open, selected, setSelected, groupBy, page, list = null, optionalList = null, listFields = null, listDecoration = null, optionalStorageKey = null, listLabels = null, emptyHelp = null }) {
+export function List({ db, model, records, open, selected, setSelected, groupBy, page, list = null, optionalList = null, listFields = null, listDecoration = null, optionalStorageKey = null, listLabels = null, emptyHelp = null, selectable = true }) {
   const def = models[model];
   const fields = resolveListFields(def.fields, listFields, db);
   const [optionalState, , toggleCol] = useOptionalColumns(optionalStorageKey ?? `mizan-list-cols:${model}`);
@@ -94,11 +94,11 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
   const [expanded, setExpanded] = useState(() => new Set());
   const [shown, setShown] = useState(() => ({}));
   const canDrag = Boolean(handleField) && !sort && !groupBy.length;
-  const totalCols = cols.length + 1 + (optionalCols.length > 0 ? 1 : 0);
+  const totalCols = cols.length + Number(selectable) + (optionalCols.length > 0 ? 1 : 0);
   // Ungrouped lists render one page (sorted across all records first); grouped lists cap each open group.
   const pageRecords = groupBy.length || !page ? null : sortRecords(db, fields, records, sort).slice(page.start, page.end);
   const visible = pageRecords ?? records;
-  const allOn = visible.length > 0 && visible.every((r) => selected.has(r.id));
+  const allOn = selectable && visible.length > 0 && visible.every((r) => selected.has(r.id));
   const toggleRow = (id) => {
     const next = new Set(selected);
     if (next.has(id)) next.delete(id); else next.add(id);
@@ -133,11 +133,13 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
       onDrop={canDrag ? (e) => { e.preventDefault(); dropRow(r.id); } : undefined}
       onClick={() => open(r.id)}
       onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(r.id); }}
-      className={`${selected.has(r.id) ? 'selected' : ''} ${(listDecoration ?? def.listDecoration)?.(r, db) ?? ''}`}
+      className={`${selectable && selected.has(r.id) ? 'selected' : ''} ${(listDecoration ?? def.listDecoration)?.(r, db) ?? ''}`}
     >
-      <td className="check" onClick={(e) => e.stopPropagation()} style={{ paddingInlineStart: 10 + depth * 18 }}>
-        <input type="checkbox" aria-label={r.name} checked={selected.has(r.id)} onChange={() => toggleRow(r.id)} />
-      </td>
+      {selectable && (
+        <td className="check" onClick={(e) => e.stopPropagation()} style={{ paddingInlineStart: 10 + depth * 18 }}>
+          <input type="checkbox" aria-label={r.name} checked={selected.has(r.id)} onChange={() => toggleRow(r.id)} />
+        </td>
+      )}
       {cols.map((f) => {
         const field = fields[f];
         if (field.widget === 'boolean_favorite') {
@@ -218,14 +220,16 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
       <table className="list">
         <thead>
           <tr>
-            <th className="check">
-              <input type="checkbox" aria-label={t('Select all')} checked={allOn}
-                onChange={() => {
-                  const next = new Set(selected);
-                  for (const r of visible) if (allOn) next.delete(r.id); else next.add(r.id);
-                  setSelected(next);
-                }} />
-            </th>
+            {selectable && (
+              <th className="check">
+                <input type="checkbox" aria-label={t('Select all')} checked={allOn}
+                  onChange={() => {
+                    const next = new Set(selected);
+                    for (const r of visible) if (allOn) next.delete(r.id); else next.add(r.id);
+                    setSelected(next);
+                  }} />
+              </th>
+            )}
             {cols.map((f) => (
               fields[f]?.widget === 'handle'
                 ? <th key={f} className="handle-col" aria-label={colLabel(fields, f, listLabels)} />
@@ -264,7 +268,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
         {records.length > 0 && (
           <tfoot>
             <tr>
-              <td />
+              {selectable && <td />}
               <Totals db={db} cols={cols} fields={fields} records={records} />
               {optionalCols.length > 0 && <td />}
             </tr>
