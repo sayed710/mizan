@@ -12,7 +12,9 @@ import { tableToRows, toCsv } from './csv.js';
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const props = (node) => node[Object.keys(node).find((key) => key.startsWith('__reactProps$'))];
 
-test('P&L Other Income and Other Expenses detail rows appear in comparison and section views (finding 6)', async () => {
+test('P&L Other Income and Other Expenses detail rows appear in comparison and section views (finding 6)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const otherInc = create(db, 'account.account', {
     code: '701000',
@@ -104,6 +106,9 @@ test('P&L Other Income and Other Expenses detail rows appear in comparison and s
       root.unmount();
     });
   }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('Financial reports and configurable report offer Download CSV export (finding 7)', async () => {
@@ -165,7 +170,9 @@ test('Financial reports and configurable report offer Download CSV export (findi
   }
 });
 
-test('P&L, Balance Sheet, and Trial Balance account rows link to account records (finding 8)', async () => {
+test('P&L, Balance Sheet, and Trial Balance account rows link to account records (finding 8)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   globalThis.location = { hash: '#/accounting' };
   const React = await import('react');
@@ -232,5 +239,8 @@ test('P&L, Balance Sheet, and Trial Balance account rows link to account records
     await React.act(async () => {
       root.unmount();
     });
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
