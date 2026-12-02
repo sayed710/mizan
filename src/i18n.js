@@ -4382,6 +4382,7 @@ const ar = {
   'Short term cash forecast': 'توقعات النقد قصيرة الأجل',
   'Current assets to liabilities': 'نسبة الأصول المتداولة إلى الالتزامات',
   'Database is required': 'قاعدة البيانات مطلوبة',
+  'Receipt Snapshot': 'لقطة الإيصال',
   'Indirect Cash Flow Statement': 'قائمة التدفقات النقدية (الطريقة غير المباشرة)',
   'Cash Flows from operating activities': 'التدفقات النقدية من الأنشطة التشغيلية',
   'Adjustments to reconcile net profit/(loss) to net cash flows:': 'تعديلات لتسوية صافي الربح / (الخسارة) إلى صافي التدفقات النقدية:',
@@ -4431,6 +4432,8 @@ const ar = {
   'Variation of Cash': 'التغير في النقدية',
   'Variation of NON Cash': 'التغير في البنود غير النقدية',
   'Cash and cash equivalents at end': 'النقدية وما في حكمها في نهاية الفترة',
+  'Type a warning message…': 'اكتب رسالة تحذير…',
+  'Subsequent edits were not saved.': 'لم يتم حفظ التعديلات اللاحقة.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

@@ -792,7 +792,7 @@ export const crmModels = {
       industry_id: { type: 'many2one', relation: 'res.partner.industry', label: 'Industry' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, optional: 'hide', placeholder: 'Visible to all', readonly: (r) => Boolean(r?.parent_id) },
       pricelist_id: { type: 'many2one', relation: 'product.pricelist', label: 'Pricelist' },
-      sale_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', hideWhen: (_r, db) => db?.settings?.group_warning_sale !== true },
+      sale_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', placeholder: 'Type a warning message…', showLabel: true, hideWhen: (_r, db) => db?.settings?.group_warning_sale !== true },
       use_partner_credit_limit: { type: 'boolean', label: 'Partner Limit', hideWhen: (_r, db) => !creditLimitEnabled(db) },
       credit_limit: {
         type: 'monetary',
@@ -835,6 +835,8 @@ export const crmModels = {
       purchase_warn_msg: {
         type: 'text',
         label: 'Warning on Purchase Orders and Bills',
+        placeholder: 'Type a warning message…',
+        showLabel: true,
         hideWhen: (_r, db) => db?.settings?.group_warning_purchase !== true,
       },
       property_account_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
