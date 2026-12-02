@@ -198,7 +198,9 @@ test('invalid valuation actions refuse safely, including overselling and backdat
   assert.deepEqual(db, snapshot);
 });
 
-test('seed loads with preserved product fields, defaults, opening quantities and historical report cutoff', () => {
+test('seed loads with preserved product fields, defaults, opening quantities and historical report cutoff', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const base = seed();
   for (const field of Object.keys(salesModels.product.fields)) assert.ok(valuationModels.product.fields[field]);
   assert.equal(valuationModels.product.defaults(1).cost_method, 'standard');
@@ -216,4 +218,7 @@ test('seed loads with preserved product fields, defaults, opening quantities and
   assert.deepEqual([balance(db, entry, '110100'), balance(db, entry, '301000')], [40, -40]);
   assert.equal(report(db, typed.id, '2026-09-30').qty, 10);
   assert.equal(report(db, typed.id).qty, read(db, 'product', typed.id).qty_available);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
