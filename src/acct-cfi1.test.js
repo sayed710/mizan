@@ -1135,7 +1135,7 @@ test('CFI-1 regression: configurableReportLegacy earnings include earlier fiscal
   assert.equal(rowOf(legacyBsControl, 'LIAB_EQUITY').values[0], -390);
 });
 
-test('CFI-1 regression: CF_OP_WCAP_OTH_REC and CF_OP_WCAP_OTH_PAY require asset_current / liability_current even when tagged', () => {
+test('CFI-1 regression: tagged non-current accounts stay in CF_OP_WCAP_OTH_REC / CF_OP_WCAP_OTH_PAY instead of CF_NOT_RECON', () => {
   let db = seed();
   db = {
     ...db,
@@ -1169,7 +1169,7 @@ test('CFI-1 regression: CF_OP_WCAP_OTH_REC and CF_OP_WCAP_OTH_PAY require asset_
   assert.equal(acc251000.account_type, 'liability_current');
   assert.ok(!acc251000.tag_ids.includes(othPayTagId));
 
-  // Tagged accounts whose account_type does not match must be excluded.
+  // Explicit cash-flow tags remain authoritative even on non-current accounts (matching Odoo 20 l10n / generic CoA).
   const nonCurrentRec = create(db, 'account.account', {
     code: '170100',
     name: 'Long-term Deposit',
@@ -1187,21 +1187,24 @@ test('CFI-1 regression: CF_OP_WCAP_OTH_REC and CF_OP_WCAP_OTH_PAY require asset_
   db = nonCurrentPay.db;
 
   db = postEntry(db, {
-    journal: 'MISC',
+    journal: 'BNK1',
     date: '2041-03-10',
     ref: 'WCAP other rec/pay domain parity',
     lines: [
       { account: '132000', debit: 300 }, // tagged + asset_current -> included (-300)
       { account: '131000', debit: 140 }, // untagged tax-linked + asset_current -> included (-140)
-      { account: '170100', debit: 500 }, // tagged + asset_non_current -> excluded
+      { account: '170100', debit: 500 }, // tagged + asset_non_current -> included (-500)
       { account: '230000', credit: 400 }, // tagged + liability_current -> included (+400)
       { account: '251000', credit: 280 }, // untagged tax-linked + liability_current -> included (+280)
-      { account: '270100', credit: 700 }, // tagged + liability_non_current -> excluded
+      { account: '270100', credit: 700 }, // tagged + liability_non_current -> included (+700)
       { account: '101401', debit: 440 },
     ],
   }).db;
 
   const { byCode } = cashFlowIndirect(db, { from: '2041-03-01', to: '2041-03-31', company_id: 1 });
-  assert.equal(byCode.CF_OP_WCAP_OTH_REC, -440);
-  assert.equal(byCode.CF_OP_WCAP_OTH_PAY, 680);
+  assert.equal(byCode.CF_OP_WCAP_OTH_REC, -940);
+  assert.equal(byCode.CF_OP_WCAP_OTH_PAY, 1380);
+  assert.equal(byCode.CF_OP_WCAP, 440);
+  assert.equal(byCode.CF_NOT_RECON, 0);
+  assert.equal(byCode.CF_CASH, 440);
 });

@@ -247,24 +247,19 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     + CF_OP_ADJ_ANALYTIC_OFFSET,
   );
 
+  const wcapOtherBalance = (refNum, taxAccountType) => sumItems(
+    classifiedPeriodItems,
+    (l) => {
+      const acc = accountsById.get(l.account_id);
+      return hasTag(acc, refNum) || (taxLinkedAccountIds.has(l.account_id) && acc?.account_type === taxAccountType);
+    },
+    -1,
+  );
+
   const CF_OP_WCAP_TRA_REC = tagBalance(12, -1);
-  const CF_OP_WCAP_OTH_REC = sumItems(
-    classifiedPeriodItems,
-    (l) => {
-      const acc = accountsById.get(l.account_id);
-      return (hasTag(acc, 13) || taxLinkedAccountIds.has(l.account_id)) && acc?.account_type === 'asset_current';
-    },
-    -1,
-  );
+  const CF_OP_WCAP_OTH_REC = wcapOtherBalance(13, 'asset_current');
   const CF_OP_WCAP_TRA_PAY = tagBalance(14, -1);
-  const CF_OP_WCAP_OTH_PAY = sumItems(
-    classifiedPeriodItems,
-    (l) => {
-      const acc = accountsById.get(l.account_id);
-      return (hasTag(acc, 15) || taxLinkedAccountIds.has(l.account_id)) && acc?.account_type === 'liability_current';
-    },
-    -1,
-  );
+  const CF_OP_WCAP_OTH_PAY = wcapOtherBalance(15, 'liability_current');
   const CF_OP_WCAP_INV = tagBalance(16, -1);
   const CF_OP_WCAP_DEF_REV = tagBalance(17, -1);
   const CF_OP_WCAP = round(

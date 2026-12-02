@@ -17,7 +17,7 @@ function FieldSelect({ model, label, value, onChange, allowNone }) {
   );
 }
 
-export function Pivot({ db, model, records, groupBy }) {
+export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
   const def = models[model].pivot ?? {};
   const [rowField, setRow] = useState(groupBy[0] ?? def.row ?? models[model].groupBys?.[0]);
   const [colField, setCol] = useState(groupBy[1] ?? def.col ?? null);
@@ -28,6 +28,17 @@ export function Pivot({ db, model, records, groupBy }) {
   const cols = colField ? groupRecords(db, model, records, colField).filter((g) => g.records.length) : [];
   const cell = (recs) => fmt(aggregate(recs, measure, model));
   const inCol = (recs, col) => recs.filter((r) => col.records.includes(r));
+  const cellNode = (recs) => {
+    const text = cell(recs);
+    if (onDrill && recs.length > 0) {
+      return (
+        <button type="button" className="tax-drill-toggle" onClick={() => onDrill(recs)}>
+          {text}
+        </button>
+      );
+    }
+    return text;
+  };
 
   const exportCsv = () => {
     const head = [t(models[model].fields[rowField]?.label ?? ''), ...cols.map((c) => t(c.label)), t('Total')];
@@ -44,8 +55,8 @@ export function Pivot({ db, model, records, groupBy }) {
     <div className="pivot-view">
       <div className="view-toolbar">
         <MeasureSelect model={model} value={measure} onChange={setMeasure} />
-        <FieldSelect model={model} label="Rows" value={rowField} onChange={setRow} />
-        <FieldSelect model={model} label="Columns" value={colField} onChange={setCol} allowNone />
+        <FieldSelect model={model} label="Rows" value={rowField} onChange={(v) => { setRow(v); onAxisChange?.(); }} />
+        <FieldSelect model={model} label="Columns" value={colField} onChange={(v) => { setCol(v); onAxisChange?.(); }} allowNone />
         <span className="spacer" />
         <button type="button" className="btn sm" onClick={exportCsv}>⬇ {t('Export')}</button>
       </div>
@@ -62,16 +73,16 @@ export function Pivot({ db, model, records, groupBy }) {
             {rows.map((r) => (
               <tr key={String(r.key)}>
                 <th scope="row">{t(r.label)}</th>
-                {cols.map((c) => <td key={String(c.key)} className="num">{cell(inCol(r.records, c))}</td>)}
-                <td className="num"><b>{cell(r.records)}</b></td>
+                {cols.map((c) => <td key={String(c.key)} className="num">{cellNode(inCol(r.records, c))}</td>)}
+                <td className="num"><b>{cellNode(r.records)}</b></td>
               </tr>
             ))}
           </tbody>
           <tfoot>
             <tr>
               <th scope="row">{t('Total')}</th>
-              {cols.map((c) => <td key={String(c.key)} className="num">{cell(c.records)}</td>)}
-              <td className="num">{cell(records)}</td>
+              {cols.map((c) => <td key={String(c.key)} className="num">{cellNode(c.records)}</td>)}
+              <td className="num">{cellNode(records)}</td>
             </tr>
           </tfoot>
         </table>
