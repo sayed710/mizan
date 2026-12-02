@@ -325,7 +325,9 @@ test('Area 3: auto_post at_date and monthly/quarterly/yearly recurrence until en
   ]);
 });
 
-test('Area 4: budgets support account_id and analytic_account_id lines, compute actuals from posted entries and achievement %, and render in the budget report', async () => {
+test('Area 4: budgets support account_id and analytic_account_id lines, compute actuals from posted entries and achievement %, and render in the budget report', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const analytic = create(db, 'account.analytic.account', { name: 'Marketing Campaign', plan_id: db.records['account.analytic.plan'][0].id });
   db = analytic.db;
@@ -417,4 +419,7 @@ test('Area 4: budgets support account_id and analytic_account_id lines, compute 
   assert.match(html, /Marketing Campaign · 600000/);
   assert.match(html, /50%/);
   assert.doesNotMatch(html, /Cancelled Budget/);
+  } finally {
+    t.mock.timers.reset();
+  }
 });

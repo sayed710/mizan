@@ -204,7 +204,9 @@ test('annualReportToRows preserves line breaks in multiline notes for non-DOM an
   }
 });
 
-test('annual report regenerates body when sections change then dates change before saving', () => {
+test('annual report regenerates body when sections change then dates change before saving', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const entry2025 = postEntry(db, {
     journal: 'MISC',
@@ -270,5 +272,8 @@ test('annual report regenerates body when sections change then dates change befo
   const newSaved = read(newCreated.db, 'audit.report', newCreated.id);
   assert.ok(newSaved.body.includes('5,000.00'), 'New record body reflects 2025 figures');
   assert.ok(!newSaved.body.includes('8,400.00'), 'New record body does not reflect 2026 figures');
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 

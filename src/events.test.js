@@ -22,7 +22,9 @@ test('back-office bookings respect the slot capacity', () => {
   assert.throws(() => create(db, 'appointment.booking', { name: 'Z', type_id: id, start: '2027-03-01 10:00' }), /YYYY-MM-DDTHH:MM/);
 });
 
-test('planning flags overlapping shifts and time off, fills from templates and copies a week ahead', async () => {
+test('planning flags overlapping shifts and time off, fills from templates and copies a week ahead', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { models } = await import('./models/index.js');
   const { shiftConflict } = await import('./models/extra.js');
   const { db: d0, id: tpl } = create(seed(), 'planning.template', { name: 'Morning', role: 'support', duration: 6 });
@@ -36,6 +38,9 @@ test('planning flags overlapping shifts and time off, fills from templates and c
   assert.match(shiftConflict(withLeave, { employee_id: 5, start: '2027-06-02' }), /time off/);
   const copied = models['planning.slot'].form.buttons.find((b) => b.label === 'Copy to Next Week').run(templated, read(templated, 'planning.slot', id));
   assert.ok(Object.values(copied.db.records['planning.slot']).some((s) => s.start === '2027-05-11' && s.state === 'draft'));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('documents are signed by every signer in order, then complete', async () => {

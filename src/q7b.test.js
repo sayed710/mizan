@@ -251,7 +251,9 @@ test('tax-unit submission fails explicitly when a member company is missing its 
   assert.throws(() => submitReturn(db, ret.id), /Missing tax payable account configuration/);
 });
 
-test('horizontal group reports exclude entries from other allowed companies and omit false variance columns', async () => {
+test('horizontal group reports exclude entries from other allowed companies and omit false variance columns', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
@@ -336,6 +338,9 @@ test('horizontal group reports exclude entries from other allowed companies and 
     assert.equal(detailRow.childNodes.length, 1 + pnl.headers.length, 'Detail row has no extra variance cells');
   } finally {
     await React.act(async () => root.unmount());
+  }
+  } finally {
+    t.mock.timers.reset();
   }
 });
 
