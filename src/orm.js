@@ -685,7 +685,7 @@ export function matches(db, model, rec, terms, searchFields = null, extraFields 
         return relationText('account.analytic.account', Object.values(rec.plan_accounts ?? {}), true);
       }
       if (f.type === 'many2one') {
-        const val = db && f.compute && (!(k in rec) || extraFields?.[k]?.compute) ? f.compute(rec, db) : rec[k];
+        const val = db && f.compute ? f.compute(rec, db) : rec[k];
         const ids = model === 'account.analytic.line' && k === 'account_id'
           ? [...new Set([val, ...Object.values(rec.plan_accounts ?? {})].filter((id) => id != null))]
           : [val];

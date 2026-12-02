@@ -573,7 +573,7 @@ test('Finding 8: project plan setting is persisted on first root plan and cannot
   assert.equal(resequenced.settings.analytic_project_plan_id, p2.id);
 });
 
-test('Finding 9: List reuses materialized and lazy computed fields and precomputes virtual values once when sorting', async () => {
+test('Finding 9: List caches computed fields once per record/field per render and shares cache across sort and cells', async () => {
   setupDom();
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
@@ -631,29 +631,31 @@ test('Finding 9: List reuses materialized and lazy computed fields and precomput
           listFields,
         }));
       });
-      assert.equal(materializedCalls, 0, 'materialized field is read from record without re-running compute');
-      assert.equal(lazyCalls, 4, 'lazy getter runs once per record and memoizes');
-      assert.equal(virtualCalls, 8, 'virtual field runs once per cell per render (mount + optionalCols effect)');
+      assert.equal(materializedCalls, 8, 'materialized compute runs once per record per render (mount + optionalCols effect)');
+      assert.equal(lazyCalls, 8, 'lazy compute runs once per record per render (mount + optionalCols effect)');
+      assert.equal(virtualCalls, 8, 'virtual field runs once per record per render (mount + optionalCols effect)');
 
+      materializedCalls = 0;
       virtualCalls = 0;
       lazyCalls = 0;
       const virtSortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Virtual'));
       await React.act(async () => {
         props(virtSortBtn).onClick();
       });
-      // 4 in sortRecords (precomputed once per record) + 4 in cell render = 8 (not O(n log n) + 4).
-      assert.equal(virtualCalls, 8, 'sorting precomputes virtual column once per record');
-      assert.equal(materializedCalls, 0);
-      assert.equal(lazyCalls, 0, 'lazy getter stays memoized across sort and re-render');
+      // 4 in sortRecords cached in WeakMap and reused by cell rendering (not O(n log n) + 4, and not 8).
+      assert.equal(virtualCalls, 4, 'sorting shares per-render WeakMap cache with cell rendering');
+      assert.equal(materializedCalls, 4);
+      assert.equal(lazyCalls, 4);
 
-      // Sorting by a materialized or lazy model field does not re-run compute either.
+      materializedCalls = 0;
       virtualCalls = 0;
+      lazyCalls = 0;
       const matSortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Materialized'));
       await React.act(async () => {
         props(matSortBtn).onClick();
       });
-      assert.equal(materializedCalls, 0);
-      assert.equal(lazyCalls, 0);
+      assert.equal(materializedCalls, 4, 'sorting by model compute field shares cache with cell rendering');
+      assert.equal(lazyCalls, 4);
       assert.equal(virtualCalls, 4);
     } finally {
       await React.act(async () => root.unmount());
@@ -748,4 +750,109 @@ test('Finding 11: planTotals and remainingInPlan include combined distribution r
   assert.equal(reg.over, true);
   assert.equal(remainingInPlan([{ accountId: `${first.id},${subAcc.id}`, percent: 60 }], first, db), 40);
   assert.equal(remainingInPlan([{ accountId: `${first.id},${subAcc.id}`, percent: 60 }], second, db), 40);
+});
+
+test('compute always wins over stale stored values in List cells, List sort, and orm matches', async () => {
+  setupDom();
+  const origCreate = globalThis.document.createElement;
+  globalThis.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.appendChild = (child) => {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      el.childNodes.push(child);
+      child.parentNode = el;
+      if (child.tagName === 'OPTION') el.options.push(child);
+      return child;
+    };
+    el.insertBefore = (child, before) => {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = before ? el.childNodes.indexOf(before) : -1;
+      if (idx >= 0) el.childNodes.splice(idx, 0, child);
+      else el.childNodes.push(child);
+      child.parentNode = el;
+      if (child.tagName === 'OPTION') el.options.push(child);
+      return child;
+    };
+    return el;
+  };
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { List } = await import('./views/List.jsx');
+
+  const db = seed();
+  const partners = search(db, 'res.partner');
+  const p1 = partners[0];
+  const p2 = partners[1];
+  assert.ok(p1 && p2 && p1.name !== p2.name);
+
+  models['test.compute.wins'] = {
+    label: 'Compute Wins',
+    fields: {
+      name: { type: 'char', label: 'Name' },
+      score: { type: 'integer', label: 'Score', compute: (r) => r.base * 10 },
+      partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', compute: (r) => r.actual_partner_id },
+    },
+    list: ['name', 'score', 'partner_id'],
+  };
+  try {
+    // Raw records carry stale stored values for `score` and `partner_id` that disagree with compute().
+    const records = [
+      { id: 1, name: 'Row A', base: 3, score: 1, actual_partner_id: p2.id, partner_id: p1.id },
+      { id: 2, name: 'Row B', base: 1, score: 999, actual_partner_id: p1.id, partner_id: p2.id },
+      { id: 3, name: 'Row C', base: 2, score: 500, actual_partner_id: p2.id, partner_id: p1.id },
+    ];
+
+    assert.equal(matches(db, 'test.compute.wins', records[0], [p2.name]), true, 'matches uses computed many2one value');
+    assert.equal(matches(db, 'test.compute.wins', records[0], [p1.name]), false, 'matches ignores stale stored many2one value');
+
+    const host = globalThis.document.createElement('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(List, {
+          db,
+          model: 'test.compute.wins',
+          records,
+          open: () => {},
+          selected: new Set(),
+          setSelected: () => {},
+          groupBy: [],
+          page: { start: 0, end: 10 },
+        }));
+      });
+
+      const bodyRows = () => allFind(host, (n) => n.tagName === 'TBODY').flatMap((tb) => allFind(tb, (n) => n.tagName === 'TR'));
+      const rowCells = (tr) => allFind(tr, (n) => n.tagName === 'TD').slice(1).map((td) => td.textContent);
+
+      assert.deepEqual(bodyRows().map(rowCells), [
+        ['Row A', '30', p2.name],
+        ['Row B', '10', p1.name],
+        ['Row C', '20', p2.name],
+      ], 'List cells display computed values instead of stale stored values');
+
+      const scoreSortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Score'));
+      await React.act(async () => {
+        props(scoreSortBtn).onClick();
+      });
+      assert.deepEqual(bodyRows().map(rowCells), [
+        ['Row B', '10', p1.name],
+        ['Row C', '20', p2.name],
+        ['Row A', '30', p2.name],
+      ], 'List ascending sort uses computed values (10, 20, 30), not stale stored values (1, 500, 999)');
+
+      await React.act(async () => {
+        props(scoreSortBtn).onClick();
+      });
+      assert.deepEqual(bodyRows().map(rowCells), [
+        ['Row A', '30', p2.name],
+        ['Row C', '20', p2.name],
+        ['Row B', '10', p1.name],
+      ], 'List descending sort uses computed values');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  } finally {
+    delete models['test.compute.wins'];
+  }
 });
