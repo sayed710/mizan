@@ -2,15 +2,15 @@ import './models/index.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-import { apps, findLeaf } from './models/index.js';
-import { create, search, groupRecords, updateSettings, write, unlink } from './orm.js';
+import { apps, findLeaf, models } from './models/index.js';
+import { create, search, groupRecords, matches, read, updateSettings, write, unlink } from './orm.js';
 import { seed } from './seed.js';
 import { postMove } from './models/accounting.js';
-import { analyticBalance, analyticPlanFilters, budgetReport, activeRootPlans } from './models/analyticplus.js';
+import { analyticBalance, analyticPlanFilters, budgetReport, activeRootPlans, findAnalyticDistribution } from './models/analyticplus.js';
 import { analyticActuals } from './models/finance.js';
-import { analyticPlanField, normalizeDistribution } from './analytic_distribution.js';
+import { analyticPlanField, normalizeDistribution, planTotals, remainingInPlan } from './analytic_distribution.js';
 import { migrate } from './migrations.js';
-import { diffDb, applyDiff } from './sync.js';
+import { diffDb, applyDiff, assignIds, remapDiff } from './sync.js';
 import { setupDom, find } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -307,4 +307,445 @@ test('analytic-items group-by offers one Analytic Account, one per active root p
   } finally {
     await pivotCtx.done();
   }
+});
+
+test('Finding 1: admin settings sync works on plan-less databases and with stale project plan snapshots', () => {
+  const { db, first, second } = fixture();
+  const baseSettings = { ...db.settings };
+  delete baseSettings.analytic_project_plan_id;
+  const planlessLegacy = {
+    ...db,
+    schema_version: 90,
+    settings: baseSettings,
+    records: {
+      ...db.records,
+      'account.analytic.plan': [],
+      'account.analytic.account': [],
+      'account.analytic.line': [],
+    },
+  };
+  const migrated = migrate(planlessLegacy);
+  assert.equal('analytic_project_plan_id' in migrated.settings, false);
+
+  const renamed = updateSettings(migrated, { company: 'Planless Co' });
+  const synced = applyDiff(migrated, diffDb(migrated, renamed), { isAdmin: true });
+  assert.equal(synced.settings.company, 'Planless Co');
+
+  // Existing DBs that already persisted analytic_project_plan_id: null can still sync settings.
+  const nullPersisted = { ...migrated, settings: { ...migrated.settings, analytic_project_plan_id: null } };
+  const renamedNull = updateSettings(nullPersisted, { ...nullPersisted.settings, company: 'Legacy Null Co' });
+  const syncedNull = applyDiff(nullPersisted, diffDb(nullPersisted, renamedNull), { isAdmin: true });
+  assert.equal(syncedNull.settings.company, 'Legacy Null Co');
+
+  // Stale client snapshot still holding first.plan_id can sync unrelated settings after server moved to second.plan_id and lines exist.
+  const clientSnapshot = { ...db, records: { ...db.records, 'account.analytic.line': [] } };
+  const movedServer = updateSettings(clientSnapshot, { analytic_project_plan_id: second.plan_id });
+  const serverWithLines = create(movedServer, 'account.analytic.line', { name: 'After switch', date: '2026-10-01', account_id: second.id }).db;
+  const clientRename = updateSettings(clientSnapshot, { company: 'Client Rename' });
+  const syncedStale = applyDiff(serverWithLines, diffDb(clientSnapshot, clientRename), { isAdmin: true });
+  assert.equal(syncedStale.settings.company, 'Client Rename');
+  assert.equal(syncedStale.settings.analytic_project_plan_id, second.plan_id);
+
+  // Explicit invalid changes to analytic_project_plan_id are still rejected.
+  assert.throws(() => updateSettings(db, { analytic_project_plan_id: null }), /existing root/);
+  assert.throws(() => applyDiff(serverWithLines, { settings: { analytic_project_plan_id: first.plan_id } }, { isAdmin: true }), /while analytic items exist/);
+});
+
+test('Finding 2: budget commitments include combined distribution keys for every represented budget account', () => {
+  let { db, first, second } = fixture();
+  const third = create(db, 'account.analytic.account', { name: 'Other Project', plan_id: first.plan_id });
+  db = third.db;
+  const partner = search(db, 'res.partner')[0];
+  const product = search(db, 'product')[0];
+  const po = create(db, 'purchase.order', {
+    partner_id: partner.id,
+    date_order: '2026-10-15',
+    state: 'purchase',
+    company_id: 1,
+    order_line: [
+      {
+        id: 501,
+        product_id: product.id,
+        qty: 1,
+        price_unit: 100,
+        uom_id: product.uom_id,
+        analytic_distribution: { [`${first.id},${second.id}`]: 60, [`${third.id},${second.id}`]: 40 },
+      },
+    ],
+  });
+  db = po.db;
+  const budget = create(db, 'account.budget', {
+    name: 'Combined Commitment Budget',
+    budget_type: 'expense',
+    company_id: 1,
+    date_from: '2026-10-01',
+    date_to: '2026-10-31',
+    lines: [
+      { analytic_account_id: first.id, planned: 100 },
+      { analytic_account_id: second.id, planned: 100 },
+      { analytic_account_id: third.id, planned: 100 },
+    ],
+  });
+  const rows = budgetReport(budget.db, budget.id, '2026-10-31');
+  assert.deepEqual(rows.map((r) => r.committed), [-60, -100, -40]);
+});
+
+test('Finding 3: findAnalyticDistribution retains combined keys and checks all represented root plans', () => {
+  let { db, first, second } = fixture();
+  const subFirstPlan = create(db, 'account.analytic.plan', { name: 'Sub Project', parent_id: first.plan_id });
+  const subFirstAcc = create(subFirstPlan.db, 'account.analytic.account', { name: 'Sub Proj Acc', plan_id: subFirstPlan.id });
+  const thirdPlan = create(subFirstAcc.db, 'account.analytic.plan', { name: 'Departments' });
+  const thirdAcc = create(thirdPlan.db, 'account.analytic.account', { name: 'Engineering', plan_id: thirdPlan.id });
+  db = thirdAcc.db;
+
+  const partner = search(db, 'res.partner')[0];
+  const product = search(db, 'product')[0];
+  db = create(db, 'account.analytic.distribution.model', {
+    partner_id: partner.id,
+    product_id: product.id,
+    sequence: 1,
+    company_id: 1,
+    analytic_distribution: { [`${first.id},${second.id}`]: 100 },
+  }).db;
+  db = create(db, 'account.analytic.distribution.model', {
+    partner_id: partner.id,
+    sequence: 2,
+    company_id: 1,
+    analytic_distribution: { [subFirstAcc.id]: 100 },
+  }).db;
+  db = create(db, 'account.analytic.distribution.model', {
+    account_prefix: '400',
+    sequence: 3,
+    company_id: 1,
+    analytic_distribution: { [thirdAcc.id]: 100 },
+  }).db;
+
+  const dist = findAnalyticDistribution(db, { partner_id: partner.id, product_id: product.id, account_code: '400000', company_id: 1 });
+  assert.deepEqual(dist, { [`${first.id},${second.id}`]: 100, [thirdAcc.id]: 100 });
+
+  const lineOnchange = models['account.move'].fields.invoice_line_ids.onchange;
+  const changed = lineOnchange({ product_id: product.id, qty: 1, price_unit: 100 }, 'product_id', db, { move_type: 'out_invoice', partner_id: partner.id, company_id: 1 });
+  assert.deepEqual(changed.analytic_distribution, { [`${first.id},${second.id}`]: 100, [thirdAcc.id]: 100 });
+});
+
+test('Finding 4: sync ID remapping handles combined distribution keys and detects collisions', () => {
+  let { db, first, second, expense, cash } = fixture();
+  const rival = create(db, 'account.analytic.account', { name: 'Server Analytic', plan_id: first.plan_id });
+  const server = applyDiff(db, diffDb(db, rival.db), { isAdmin: true });
+
+  const clientAcc = create(db, 'account.analytic.account', { name: 'Client Analytic', plan_id: first.plan_id });
+  const move = create(clientAcc.db, 'account.move', {
+    move_type: 'entry',
+    date: '2026-10-20',
+    line_ids: [
+      { account_id: expense.id, debit: 100, analytic_distribution: { [`${clientAcc.id},${second.id}`]: 100 } },
+      { account_id: cash.id, credit: 100 },
+    ],
+  });
+  const model = create(move.db, 'account.analytic.distribution.model', {
+    company_id: 1,
+    analytic_distribution: { [`${clientAcc.id},${second.id}`]: 100 },
+  });
+
+  const { diff, remapped } = assignIds(server, diffDb(db, model.db));
+  const remappedAccId = remapped['account.analytic.account'][clientAcc.id];
+  assert.ok(remappedAccId > clientAcc.id);
+  const applied = applyDiff(server, diff, { isAdmin: true });
+
+  const savedMove = applied.records['account.move'].find((m) => m.id === (remapped['account.move']?.[move.id] ?? move.id));
+  assert.deepEqual(savedMove.line_ids[0].analytic_distribution, { [`${remappedAccId},${second.id}`]: 100 });
+  const savedModel = applied.records['account.analytic.distribution.model'].find((m) => m.id === (remapped['account.analytic.distribution.model']?.[model.id] ?? model.id));
+  assert.deepEqual(savedModel.analytic_distribution, { [`${remappedAccId},${second.id}`]: 100 });
+
+  assert.throws(
+    () => remapDiff({ upserts: { 'account.analytic.distribution.model': [{ id: 1, analytic_distribution: { '5,2': 50, '6,2': 50 } }] } }, { 'account.analytic.account': { 5: 6 } }),
+    /collision/,
+  );
+  assert.throws(
+    () => remapDiff({ upserts: { 'account.analytic.distribution.model': [{ id: 1, analytic_distribution: { '5,6': 100 } }] } }, { 'account.analytic.account': { 5: 6 } }),
+    /collision/,
+  );
+});
+
+test('Finding 5: exporting related subfields of virtual plan columns resolves computed parent accounts', async () => {
+  const { exportTable } = await import('./views/ExportDialog.jsx');
+  const { db, first, second } = fixture();
+  const created = create(db, 'account.analytic.line', { name: 'Regions Export Line', date: '2026-10-05', account_id: second.id, amount: 25 });
+  const line = search(created.db, 'account.analytic.line').find((l) => l.id === created.id);
+  const listFields = {
+    analytic_line_account: analyticPlanField(created.db, 'analytic_line_account'),
+    [`analytic_plan_${first.plan_id}`]: analyticPlanField(created.db, `analytic_plan_${first.plan_id}`),
+    [`analytic_plan_${second.plan_id}`]: analyticPlanField(created.db, `analytic_plan_${second.plan_id}`),
+  };
+  const table = exportTable(
+    created.db,
+    'account.analytic.line',
+    [line],
+    [`analytic_plan_${second.plan_id}/name`, 'analytic_line_account/name', `analytic_plan_${first.plan_id}/name`, `analytic_plan_${second.plan_id}`],
+    false,
+    {},
+    listFields,
+  );
+  assert.deepEqual(table.rows[1], [second.name, second.name, '', second.name]);
+});
+
+test('Finding 6: cross-company accounts in combined distribution keys are rejected on distribution models', () => {
+  let { db, first } = fixture();
+  const c2 = create(db, 'res.company', { name: 'Branch Co', currency_id: db.records['res.currency'][0].id });
+  const foreignAcc = create(c2.db, 'account.analytic.account', { name: 'Foreign Region', plan_id: first.plan_id === 1 ? 2 : 1, company_id: c2.id });
+  db = foreignAcc.db;
+
+  assert.throws(
+    () => create(db, 'account.analytic.distribution.model', {
+      company_id: 1,
+      analytic_distribution: { [`${first.id},${foreignAcc.id}`]: 100 },
+    }),
+    /must belong to the model company/,
+  );
+});
+
+test('Finding 7: analytic-item search finds non-project lines by plan_accounts account names', async () => {
+  let { db, second } = fixture();
+  const created = create(db, 'account.analytic.line', { name: 'Non-project search item', date: '2026-10-05', account_id: second.id, amount: 42 });
+  db = created.db;
+  const line = search(db, 'account.analytic.line').find((l) => l.id === created.id);
+  assert.equal(line.account_id, null);
+  assert.equal(matches(db, 'account.analytic.line', line, ['Cairo']), true);
+  assert.equal(matches(db, 'account.analytic.line', line, ['Cairo'], ['name', 'account_id']), true);
+
+  const listCtx = await mountAnalyticItems(db, new URLSearchParams('view=list'));
+  try {
+    const searchInput = find(listCtx.host, (n) => n.tagName === 'INPUT' && props(n)?.placeholder === 'Search...');
+    assert.ok(searchInput, 'search input exists');
+    await listCtx.React.act(async () => {
+      props(searchInput).onChange({ target: { value: 'Cairo' } });
+    });
+    await listCtx.React.act(async () => {
+      props(searchInput).onKeyDown({ key: 'Enter', preventDefault: () => {} });
+    });
+    const cairoGroupRow = find(listCtx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row') && n.textContent.includes(second.name));
+    assert.ok(cairoGroupRow, 'matching non-project account group appears after search');
+    await listCtx.React.act(async () => {
+      props(cairoGroupRow).onClick();
+    });
+    assert.equal(listCtx.host.textContent.includes('Non-project search item'), true);
+  } finally {
+    await listCtx.done();
+  }
+});
+
+test('Finding 8: project plan setting is persisted on first root plan and cannot shift via sequence or reparenting', () => {
+  const { db } = fixture();
+  const cleanSettings = { ...db.settings };
+  delete cleanSettings.analytic_project_plan_id;
+  const empty = {
+    ...db,
+    settings: cleanSettings,
+    records: {
+      ...db.records,
+      'account.analytic.plan': [],
+      'account.analytic.account': [],
+      'account.analytic.line': [],
+    },
+  };
+  const p1 = create(empty, 'account.analytic.plan', { name: 'Initial Project', sequence: 20 });
+  assert.equal(p1.db.settings.analytic_project_plan_id, p1.id);
+
+  const p2 = create(p1.db, 'account.analytic.plan', { name: 'Earlier Sequence', sequence: 5 });
+  assert.equal(p2.db.settings.analytic_project_plan_id, p1.id);
+
+  assert.throws(() => write(p2.db, 'account.analytic.plan', p1.id, { parent_id: p2.id }), /must remain a root/);
+  assert.throws(() => unlink(p2.db, 'account.analytic.plan', [p1.id]), /must remain a root/);
+
+  // Even if a pre-existing DB lacked analytic_project_plan_id, guard protects the implicit project plan (lowest sequence: p2) and re-sequencing freezes it.
+  const implicit = { ...p2.db, settings: cleanSettings };
+  assert.throws(() => write(implicit, 'account.analytic.plan', p2.id, { parent_id: p1.id }), /must remain a root/);
+  assert.throws(() => unlink(implicit, 'account.analytic.plan', [p2.id]), /must remain a root/);
+  const forgedImplicitReparent = {
+    ...implicit,
+    records: {
+      ...implicit.records,
+      'account.analytic.plan': implicit.records['account.analytic.plan'].map((p) => (p.id === p2.id ? { ...p, parent_id: p1.id, sequence: 99 } : p)),
+    },
+  };
+  assert.throws(() => applyDiff(implicit, diffDb(implicit, forgedImplicitReparent), { isAdmin: true }), /must remain a root/);
+  const resequenced = write(implicit, 'account.analytic.plan', p1.id, { sequence: 1 });
+  assert.equal(resequenced.settings.analytic_project_plan_id, p2.id);
+});
+
+test('Finding 9: List reuses materialized and lazy computed fields and precomputes virtual values once when sorting', async () => {
+  setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { List } = await import('./views/List.jsx');
+
+  let materializedCalls = 0;
+  let lazyCalls = 0;
+  let virtualCalls = 0;
+  models['test.list.perf'] = {
+    label: 'List Perf',
+    fields: {
+      name: { type: 'char', label: 'Name' },
+      mat: { type: 'integer', label: 'Materialized', compute: (r) => { materializedCalls += 1; return r.base * 2; } },
+      laz: { type: 'integer', label: 'Lazy', lazy: true, compute: (r) => { lazyCalls += 1; return r.base * 3; } },
+    },
+    list: ['name', 'mat', 'laz'],
+  };
+  try {
+    const baseDb = {
+      ...seed(),
+      records: {
+        ...seed().records,
+        'test.list.perf': [
+          { id: 1, name: 'Row A', base: 3 },
+          { id: 2, name: 'Row B', base: 1 },
+          { id: 3, name: 'Row C', base: 2 },
+          { id: 4, name: 'Row D', base: 4 },
+        ],
+      },
+    };
+    const records = search(baseDb, 'test.list.perf');
+    assert.equal(materializedCalls, 4);
+    assert.equal(lazyCalls, 0);
+    materializedCalls = 0;
+
+    const listFields = {
+      virt: { type: 'integer', label: 'Virtual', compute: (r) => { virtualCalls += 1; return r.base * 5; } },
+    };
+
+    const host = globalThis.document.createElement('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(List, {
+          db: baseDb,
+          model: 'test.list.perf',
+          records,
+          open: () => {},
+          selected: new Set(),
+          setSelected: () => {},
+          groupBy: [],
+          page: { start: 0, end: 10 },
+          list: ['name', 'mat', 'laz', 'virt'],
+          listFields,
+        }));
+      });
+      assert.equal(materializedCalls, 0, 'materialized field is read from record without re-running compute');
+      assert.equal(lazyCalls, 4, 'lazy getter runs once per record and memoizes');
+      assert.equal(virtualCalls, 8, 'virtual field runs once per cell per render (mount + optionalCols effect)');
+
+      virtualCalls = 0;
+      lazyCalls = 0;
+      const virtSortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Virtual'));
+      await React.act(async () => {
+        props(virtSortBtn).onClick();
+      });
+      // 4 in sortRecords (precomputed once per record) + 4 in cell render = 8 (not O(n log n) + 4).
+      assert.equal(virtualCalls, 8, 'sorting precomputes virtual column once per record');
+      assert.equal(materializedCalls, 0);
+      assert.equal(lazyCalls, 0, 'lazy getter stays memoized across sort and re-render');
+
+      // Sorting by a materialized or lazy model field does not re-run compute either.
+      virtualCalls = 0;
+      const matSortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Materialized'));
+      await React.act(async () => {
+        props(matSortBtn).onClick();
+      });
+      assert.equal(materializedCalls, 0);
+      assert.equal(lazyCalls, 0);
+      assert.equal(virtualCalls, 4);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  } finally {
+    delete models['test.list.perf'];
+  }
+});
+
+test('Finding 10: combined-key rounding totals remain consistent across all represented plans', () => {
+  let { db, first, second, expense, cash } = fixture();
+  const p2 = create(db, 'account.analytic.account', { name: 'Project Two', plan_id: first.plan_id });
+  const p3 = create(p2.db, 'account.analytic.account', { name: 'Project Three', plan_id: first.plan_id });
+  const r2 = create(p3.db, 'account.analytic.account', { name: 'Region Two', plan_id: second.plan_id });
+  const thirdPlan = create(r2.db, 'account.analytic.plan', { name: 'Dept' });
+  const d1 = create(thirdPlan.db, 'account.analytic.account', { name: 'Dept One', plan_id: thirdPlan.id });
+  db = d1.db;
+
+  // Case A: 0.03 split 50% single-plan P1 and 50% combined (R1, P2) -> P1 gets -0.01, R1/P2 gets -0.02.
+  const moveA = create(db, 'account.move', {
+    move_type: 'entry',
+    date: '2026-10-20',
+    line_ids: [
+      { account_id: expense.id, debit: 0.03, analytic_distribution: { [first.id]: 50, [`${second.id},${p2.id}`]: 50 } },
+      { account_id: cash.id, credit: 0.03 },
+    ],
+  });
+  const postedA = postMove(moveA.db, moveA.id);
+  const linesA = search(postedA, 'account.analytic.line').filter((l) => l.move_id === moveA.id);
+  assert.equal(Number(linesA.reduce((s, l) => s + l.amount, 0).toFixed(2)), -0.03);
+  assert.equal(read(postedA, 'account.analytic.account', second.id).balance, -0.02);
+  assert.equal(read(postedA, 'account.analytic.account', first.id).balance, -0.01);
+  assert.equal(read(postedA, 'account.analytic.account', p2.id).balance, -0.02);
+
+  // Case B: 1.00 with 33.33% combined (R1, P1) and 33.33% single-plan P2 -> R1 = -0.33, P1+P2 = -0.67.
+  const moveB = create(db, 'account.move', {
+    move_type: 'entry',
+    date: '2026-10-20',
+    line_ids: [
+      { account_id: expense.id, debit: 1.00, analytic_distribution: { [`${second.id},${first.id}`]: 33.33, [p2.id]: 33.33 } },
+      { account_id: cash.id, credit: 1.00 },
+    ],
+  });
+  const postedB = postMove(moveB.db, moveB.id);
+  const linesB = search(postedB, 'account.analytic.line').filter((l) => l.move_id === moveB.id);
+  assert.equal(Number(linesB.reduce((s, l) => s + l.amount, 0).toFixed(2)), -0.67);
+  assert.equal(read(postedB, 'account.analytic.account', second.id).balance, -0.33);
+  assert.equal(read(postedB, 'account.analytic.account', p2.id).balance, -0.34);
+
+  // Case C: 1.00 across 3 plans: (R1,P1) 33.33%, (R2,P2) 33.33%, (D1,P3) 33.34% -> R=-0.67, P=-1.00, D=-0.33.
+  const moveC = create(db, 'account.move', {
+    move_type: 'entry',
+    date: '2026-10-20',
+    line_ids: [
+      {
+        account_id: expense.id,
+        debit: 1.00,
+        analytic_distribution: {
+          [`${second.id},${first.id}`]: 33.33,
+          [`${r2.id},${p2.id}`]: 33.33,
+          [`${d1.id},${p3.id}`]: 33.34,
+        },
+      },
+      { account_id: cash.id, credit: 1.00 },
+    ],
+  });
+  const postedC = postMove(moveC.db, moveC.id);
+  const linesC = search(postedC, 'account.analytic.line').filter((l) => l.move_id === moveC.id);
+  const sumForPlan = (planId) => Number(linesC.filter((l) => l.plan_accounts?.[planId]).reduce((s, l) => s + l.amount, 0).toFixed(2));
+  assert.equal(sumForPlan(first.plan_id), -1.00);
+  assert.equal(sumForPlan(second.plan_id), -0.67);
+  assert.equal(sumForPlan(thirdPlan.id), -0.33);
+});
+
+test('Finding 11: planTotals and remainingInPlan include combined distribution rows across all represented root plans', () => {
+  let { db, first, second } = fixture();
+  const sub = create(db, 'account.analytic.plan', { name: 'Sub Regions', parent_id: second.plan_id });
+  const subAcc = create(sub.db, 'account.analytic.account', { name: 'Alexandria', plan_id: sub.id });
+  db = subAcc.db;
+
+  const totals = planTotals([
+    { accountId: `${first.id},${subAcc.id}`, percent: 60 },
+    { accountId: second.id, percent: 50 },
+  ], db);
+
+  const proj = totals.find((g) => g.key === `plan:${first.plan_id}`);
+  const reg = totals.find((g) => g.key === `plan:${second.plan_id}`);
+  assert.ok(proj && reg);
+  assert.equal(proj.total, 60);
+  assert.equal(proj.over, false);
+  assert.equal(reg.total, 110);
+  assert.equal(reg.over, true);
+  assert.equal(remainingInPlan([{ accountId: `${first.id},${subAcc.id}`, percent: 60 }], first, db), 40);
+  assert.equal(remainingInPlan([{ accountId: `${first.id},${subAcc.id}`, percent: 60 }], second, db), 40);
 });

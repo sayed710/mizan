@@ -1,9 +1,8 @@
-import { projectPlanSettingError } from './analytic_distribution.js';
 // @ts-check
+import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
 // to different records don't overwrite each other.
 import { models } from './registry.js';
-import { analyticAccountKey } from './analytic_distribution.js';
 import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED_MODELS } from './orm.js';
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
@@ -199,7 +198,13 @@ export function diffDb(prev, next) {
     messages: next.messages.filter((m) => !prevMsg.has(m.id)),
     removedMessages: [...prevMsg].filter((id) => !nextMsg.has(id)),
     seq: next.seq,
-    settings: prev.settings === next.settings ? null : next.settings,
+    settings: prev.settings === next.settings
+      ? null
+      : (next.settings && typeof next.settings === 'object'
+          && same(prev.settings?.analytic_project_plan_id) === same(next.settings.analytic_project_plan_id)
+          && Object.hasOwn(next.settings, 'analytic_project_plan_id')
+        ? Object.fromEntries(Object.entries(next.settings).filter(([k]) => k !== 'analytic_project_plan_id'))
+        : next.settings),
   };
 }
 
@@ -427,11 +432,15 @@ function remapDistribution(distribution, remapped) {
   if (!distribution || typeof distribution !== 'object' || Array.isArray(distribution)) return distribution;
   const result = {};
   for (const [key, share] of Object.entries(distribution)) {
-    const id = analyticAccountKey(key);
-    const target = remapped['account.analytic.account']?.[id] ?? id;
-    if (!Number.isSafeInteger(target) || target < 1) throw new Error('Select a valid analytic account');
-    if (Object.hasOwn(result, target)) throw new Error('Analytic distribution account remapping collision');
-    result[target] = share;
+    const targets = distributionKeyAccounts(key).map((id) => {
+      const target = remapped['account.analytic.account']?.[id] ?? id;
+      if (!Number.isSafeInteger(target) || target < 1) throw new Error('Select a valid analytic account');
+      return target;
+    });
+    if (new Set(targets).size !== targets.length) throw new Error('Analytic distribution account remapping collision');
+    const nextKey = targets.join(',');
+    if (Object.hasOwn(result, nextKey)) throw new Error('Analytic distribution account remapping collision');
+    result[nextKey] = share;
   }
   return result;
 }
@@ -463,7 +472,7 @@ function remapRefs(model, rec, remapped) {
   }
   for (const [key, f] of Object.entries(models[model]?.fields ?? {})) {
     if (!(key in out)) continue;
-    if (key === 'analytic_distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
+    if (f.type === 'distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
     else if (f.type === 'many2one' && f.relation) out[key] = to(f.relation, out[key]);
     else if (f.type === 'many2many' && Array.isArray(out[key])) out[key] = out[key].map((id) => to(f.relation, id));
     else if (f.type === 'one2many' && Array.isArray(out[key])) {
@@ -472,10 +481,9 @@ function remapRefs(model, rec, remapped) {
         if (!line || typeof line !== 'object') return line;
         const target = (s) => (['many2one', 'many2many'].includes(s.type) ? s.relation : s.ref);
         const subs = Object.entries(f.fields ?? {}).filter(([k, s]) => target(s) && k in line);
-        const distribution = line.analytic_distribution;
-        const analytic = distribution && typeof distribution === 'object' && !Array.isArray(distribution)
-          ? { analytic_distribution: remapDistribution(distribution, remapped) }
-          : null;
+        const dists = Object.entries(f.fields ?? {})
+          .filter(([k, s]) => s.type === 'distribution' && line[k] && typeof line[k] === 'object' && !Array.isArray(line[k]))
+          .map(([k]) => [k, remapDistribution(line[k], remapped)]);
         // JSON rows (e.g. tax repartition snapshots) declare which of their keys hold record ids.
         const rows = Object.entries(f.fields ?? {}).filter(([k, s]) => s.type === 'json' && s.refs && Array.isArray(line[k]))
           .map(([k, s]) => [k, line[k].map((row) => (row && typeof row === 'object' ? { ...row, ...Object.fromEntries(Object.entries(s.refs).filter(([rk]) => rk in row)
@@ -483,7 +491,7 @@ function remapRefs(model, rec, remapped) {
         const breakdown = Array.isArray(line.tax_breakdown)
           ? { tax_breakdown: line.tax_breakdown.map((s) => remapTaxSnapshot(s, to)) }
           : null;
-        return subs.length || analytic || rows.length || breakdown ? { ...line, ...Object.fromEntries(subs.map(([k, s]) => [k, s.type === 'many2many' && Array.isArray(line[k]) ? line[k].map((id) => to(target(s), id)) : to(target(s), line[k])])), ...Object.fromEntries(rows), ...analytic, ...breakdown } : line;
+        return subs.length || dists.length || rows.length || breakdown ? { ...line, ...Object.fromEntries(subs.map(([k, s]) => [k, s.type === 'many2many' && Array.isArray(line[k]) ? line[k].map((id) => to(target(s), id)) : to(target(s), line[k])])), ...Object.fromEntries(rows), ...Object.fromEntries(dists), ...breakdown } : line;
       });
     }
   }
@@ -1261,13 +1269,13 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
   const s = d.settings && typeof d.settings === 'object' ? d.settings : null;
-  if (isAdmin && s && Object.hasOwn(s, 'analytic_project_plan_id')) {
+  if (isAdmin && s && s.analytic_project_plan_id != null && s.analytic_project_plan_id !== db.settings?.analytic_project_plan_id) {
     const error = projectPlanSettingError({ ...db, records }, s.analytic_project_plan_id);
     if (error) throw new Error(error);
   }
   const company = s && ('current_company_id' in s || 'allowed_company_ids' in s)
     ? setCompanies({ ...db, records }, { current: s.current_company_id, allowed: s.allowed_company_ids }).settings : null;
-  const settings = !s ? db.settings : {
+  let settings = !s ? db.settings : {
     ...db.settings,
     ...(company ? { current_company_id: company.current_company_id, allowed_company_ids: company.allowed_company_ids } : {}),
     favorites: s.favorites === undefined ? db.settings.favorites : cleanFavorites(s.favorites, db.settings.favorites),
@@ -1292,6 +1300,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       ...(typeof s.invoice_cash_rounding_enabled === 'boolean' ? { invoice_cash_rounding_enabled: s.invoice_cash_rounding_enabled } : {}),
     } : {}),
   };
+  if (!settings.analytic_project_plan_id) {
+    const autoProjectId = projectPlanId(db) ?? projectPlanId({ ...db, records, settings });
+    if (autoProjectId) settings = { ...settings, analytic_project_plan_id: autoProjectId };
+  }
   installCustomFields(settings.customFields);
   const deletedAccountCompany = new Map(
     (d.deletes?.['account.account'] ?? [])

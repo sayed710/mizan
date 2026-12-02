@@ -2655,7 +2655,10 @@ export function migrateAnalyticLinePlanAccounts(db) {
     const slots = { ...line.plan_accounts, [root]: line.account_id };
     return { ...line, account_id: slots[projectId] ?? null, plan_accounts: slots };
   });
-  return { ...db, settings: { ...db.settings, analytic_project_plan_id: projectId }, records: { ...db.records, 'account.analytic.line': lines } };
+  const settings = projectId != null
+    ? { ...db.settings, analytic_project_plan_id: projectId }
+    : Object.fromEntries(Object.entries(db.settings ?? {}).filter(([k, v]) => k !== 'analytic_project_plan_id' || v != null));
+  return { ...db, settings, records: { ...db.records, 'account.analytic.line': lines } };
 }
 MIGRATIONS.push({ version: 91, name: 'analytic-line-plan-accounts', up: migrateAnalyticLinePlanAccounts });
 

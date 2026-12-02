@@ -152,22 +152,38 @@ export function rowsToDistribution(rows, db = null) {
 /** Per-plan totals of the editor rows that have an account, in first-seen order; `account` names the plan. */
 export function planTotals(rows, db) {
   const totals = new Map();
+  const accounts = db.records['account.analytic.account'] ?? [];
   for (const row of rows ?? []) {
-    const account = (db.records['account.analytic.account'] ?? []).find((r) => r.id === Number(row.accountId));
-    if (!account) continue;
-    const key = planOf(account);
-    const current = totals.get(key) ?? { key, account, total: 0, rows: [] };
-    current.total += Number.isFinite(row.percent) ? row.percent : 0;
-    current.rows.push(row);
-    current.over = current.total > 100 + 1e-9;
-    totals.set(key, current);
+    if (row?.accountId == null || row.accountId === '') continue;
+    let ids;
+    try {
+      ids = distributionKeyAccounts(String(row.accountId));
+    } catch {
+      continue;
+    }
+    const seenPlans = new Set();
+    for (const id of ids) {
+      const account = accounts.find((r) => r.id === id);
+      if (!account) continue;
+      const rootId = analyticRootPlanId(db, account);
+      const key = rootId ? `plan:${rootId}` : planOf(account);
+      if (seenPlans.has(key)) continue;
+      seenPlans.add(key);
+      const current = totals.get(key) ?? { key, account, total: 0, rows: [] };
+      current.total += Number.isFinite(row.percent) ? row.percent : 0;
+      current.rows.push(row);
+      current.over = current.total > 100 + 1e-9;
+      totals.set(key, current);
+    }
   }
   return [...totals.values()];
 }
 
 /** What is left of `account`'s plan after the other rows: the default for a row that just picked it. */
 export function remainingInPlan(otherRows, account, db) {
-  const used = planTotals(otherRows, db).find((g) => g.key === planOf(account))?.total ?? 0;
+  const rootId = analyticRootPlanId(db, account);
+  const key = rootId ? `plan:${rootId}` : planOf(account);
+  const used = planTotals(otherRows, db).find((g) => g.key === key)?.total ?? 0;
   return Math.max(0, Number((100 - used).toFixed(2)));
 }
 

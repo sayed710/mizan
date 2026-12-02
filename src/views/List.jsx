@@ -9,18 +9,31 @@ import { PAGE_SIZE } from './paging.js';
 import { today } from '../models/common.js';
 import { RateNote } from './RateNote.jsx';
 
+const fieldValue = (db, field, f, r) => (field?.compute && !(f in r)
+  ? field.compute(r, db)
+  : field?.valueFallback && !r[f]?.length
+    ? field.valueFallback(r)
+    : r[f]);
+
 function sortRecords(db, fields, records, sort) {
   if (!sort) return records;
   const [f, dir] = sort;
   const field = fields[f];
-  const value = (r) => field?.compute ? field.compute(r, db) : field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
-  const text = (r) => (field?.type === 'date' ? String(value(r) ?? '') : display(db, field, value(r), r));
-  return [...records].sort((a, b) => {
-    const x = value(a);
-    const y = value(b);
-    const c = typeof x === 'number' && typeof y === 'number' ? x - y : text(a).localeCompare(text(b));
-    return c * dir;
+  const items = records.map((r) => {
+    const val = fieldValue(db, field, f, r);
+    let cachedText;
+    return {
+      r,
+      val,
+      text: () => (cachedText ??= field?.type === 'date' ? String(val ?? '') : display(db, field, val, r)),
+    };
   });
+  return items.sort((a, b) => {
+    const c = typeof a.val === 'number' && typeof b.val === 'number'
+      ? a.val - b.val
+      : a.text().localeCompare(b.text());
+    return c * dir;
+  }).map((item) => item.r);
 }
 
 /** Build sequence update map when moving `fromId` to the position of `toId` in `records`. */
@@ -154,7 +167,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
         }
         const editable = def.editableList?.includes(f);
         const isTags = !editable && field.type === 'many2many' && field.widget === 'many2many_tags';
-        const cellVal = field.compute ? field.compute(r, db) : field.valueFallback && !(r[f]?.length) ? field.valueFallback(r) : r[f];
+        const cellVal = fieldValue(db, field, f, r);
         const hiddenByRule = Boolean(field.hideWhen?.(r, db));
         const text = editable || isTags ? null : display(db, field, cellVal, r);
         const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);

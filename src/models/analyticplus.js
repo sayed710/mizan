@@ -19,25 +19,82 @@ const accountModel = financeModels['account.analytic.account'];
 const budgetModel = financeModels['account.budget'];
 const timesheetModel = moreModels['account.analytic.line'];
 const inPeriod = (r, from, to) => (!from || r.date >= from) && (!to || r.date <= to);
+const betterScore = (a, b) => {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+};
 const allocatedShares = (db, distribution, base) => {
   const entries = Object.entries(normalizeDistribution(distribution, db)).filter(([, n]) => n > 0);
+  if (!entries.length) return [];
   const amounts = entries.map(([, percent]) => round(base * percent / 100));
   const plans = new Map();
-  entries.forEach(([id, percent], index) => {
-    const plan = planOf(read(db, 'account.analytic.account', distributionKeyAccounts(id)[0]));
-    const group = plans.get(plan) ?? [];
-    group.push({ index, percent });
-    plans.set(plan, group);
+  const entryPlans = entries.map(([id, percent], index) => {
+    const keys = [];
+    for (const accountId of distributionKeyAccounts(id)) {
+      const account = read(db, 'account.analytic.account', accountId);
+      const root = analyticRootPlanId(db, account);
+      const key = root ? `plan:${root}` : planOf(account);
+      if (!keys.includes(key)) {
+        keys.push(key);
+        const group = plans.get(key) ?? { key, items: [], percent: 0 };
+        group.items.push({ index, percent });
+        group.percent += percent;
+        plans.set(key, group);
+      }
+    }
+    return keys;
   });
-  for (const group of plans.values()) {
-    const largest = group.reduce((a, b) => b.percent > a.percent ? b : a);
-    const expected = round(base * group.reduce((sum, item) => sum + item.percent, 0) / 100);
-    amounts[largest.index] = round(amounts[largest.index] + expected - group.reduce((sum, item) => sum + amounts[item.index], 0));
+  const planList = [...plans.values()].sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+  const residualOf = (group) => {
+    const expected = round(base * group.percent / 100);
+    return round(expected - group.items.reduce((sum, item) => sum + amounts[item.index], 0));
+  };
+  const maxSteps = planList.length * entries.length + 1;
+  for (let step = 0; step < maxSteps; step += 1) {
+    const residuals = new Map(planList.map((group) => [group.key, residualOf(group)]));
+    let adjusted = false;
+    for (const group of planList) {
+      const diff = residuals.get(group.key);
+      if (!diff) continue;
+      let best = null;
+      for (const item of group.items) {
+        const others = entryPlans[item.index].filter((k) => k !== group.key);
+        let harmed = 0;
+        let helped = 0;
+        let minOtherAbs = Infinity;
+        for (const otherKey of others) {
+          const otherDiff = residuals.get(otherKey);
+          if (otherDiff && Math.sign(otherDiff) === Math.sign(diff)) {
+            helped += 1;
+            minOtherAbs = Math.min(minOtherAbs, Math.abs(otherDiff));
+          } else {
+            harmed += 1;
+          }
+        }
+        if (harmed > 0) continue;
+        const score = [helped, -others.length, item.percent, -item.index];
+        if (!best || betterScore(score, best.score)) {
+          best = {
+            item,
+            score,
+            delta: minOtherAbs < Infinity ? Math.sign(diff) * Math.min(Math.abs(diff), minOtherAbs) : diff,
+          };
+        }
+      }
+      if (best) {
+        amounts[best.item.index] = round(amounts[best.item.index] + best.delta);
+        adjusted = true;
+        break;
+      }
+    }
+    if (!adjusted) break;
   }
   return entries.map(([id], index) => [id, amounts[index]]);
 };
 export { normalizeDistribution } from '../analytic_distribution.js';
-import { normalizeDistribution, planOf, storedLineDistribution, distributionKeyAccounts, analyticRootPlanId, analyticLineAccountIds, analyticPlanField, projectPlanId } from '../analytic_distribution.js';
+import { normalizeDistribution, planOf, storedLineDistribution, distributionKeyAccounts, analyticRootPlanId, analyticLineAccountIds, analyticPlanField, projectPlanId, projectPlanSettingError } from '../analytic_distribution.js';
 export { findAnalyticDistribution } from './analytic-distribution-models.js';
 
 const canonicalDistribution = (distribution) => Object.entries(distribution ?? {})
@@ -383,13 +440,19 @@ function budgetCommitmentLines(db, budgetLine, { from, to, company_id }) {
       const qty = Math.max(0, (Number(line.qty) || 0) - (billed.get(line.id) ?? 0));
       if (!qty) return [];
       const distribution = distributionOfLine(line, db, { ...order, move_type: 'in_invoice' });
-      if (budgetLine.analytic_account_id && !normalizeDistribution(distribution, db)[budgetLine.analytic_account_id]) return [];
+      const normalized = normalizeDistribution(distribution, db);
+      const hasAccount = !budgetLine.analytic_account_id || Object.entries(normalized).some(([id, percent]) => percent > 0 && distributionKeyAccounts(id).includes(budgetLine.analytic_account_id));
+      if (!hasAccount) return [];
       const accountId = budgetLine.account_id || budgetLine.general_account
         ? invoiceLineAccount(db, { ...order, move_type: 'in_invoice' }, line) : null;
       const code = accountId ? read(db, 'account.account', accountId)?.code : '';
       if ((budgetLine.account_id && accountId !== budgetLine.account_id) || (budgetLine.general_account && !code?.startsWith(budgetLine.general_account))) return [];
       const amount = -toCompany(db, documentCurrency(db, order).id, subtotal({ ...line, qty }), dayOf(order.date_order), company_id);
-      const allocated = budgetLine.analytic_account_id ? allocatedShares(db, distribution, amount).find(([id]) => Number(id) === budgetLine.analytic_account_id)?.[1] ?? 0 : amount;
+      const allocated = budgetLine.analytic_account_id
+        ? round(allocatedShares(db, normalized, amount)
+            .filter(([id]) => distributionKeyAccounts(id).includes(budgetLine.analytic_account_id))
+            .reduce((sum, [, share]) => sum + share, 0))
+        : amount;
       return [{ purchase_id: order.id, purchase_line_key: line.purchase_line_key, date: dayOf(order.date_order), amount: allocated }];
     });
   });
@@ -849,10 +912,14 @@ export function distributionModelCompanyError(db, record) {
   if (!record?.company_id || !record.analytic_distribution || typeof record.analytic_distribution !== 'object' || Array.isArray(record.analytic_distribution)) {
     return null;
   }
-  for (const id of Object.keys(record.analytic_distribution)) {
-    const account = read(db, 'account.analytic.account', Number(id));
-    if (account?.company_id && account.company_id !== record.company_id) {
-      return 'Analytic accounts in the distribution must belong to the model company';
+  for (const key of Object.keys(record.analytic_distribution)) {
+    let ids;
+    try { ids = distributionKeyAccounts(key); } catch (e) { return e.message; }
+    for (const id of ids) {
+      const account = read(db, 'account.analytic.account', id);
+      if (account?.company_id && account.company_id !== record.company_id) {
+        return 'Analytic accounts in the distribution must belong to the model company';
+      }
     }
   }
   return null;
@@ -913,19 +980,35 @@ export const analyticPlusModels = {
     },
     defaults: () => ({ default_applicability: 'optional', color: 0, description: '', applicability_ids: [] }),
     createDefaults: (db) => ({ sequence: nextSequence(db, 'account.analytic.plan') }),
-    prepareWrite: (db, vals, before) => {
-      if (!Object.hasOwn(vals, 'parent_id') || vals.parent_id === before.parent_id) return { db, vals };
-      const proposed = { ...db, records: { ...db.records, 'account.analytic.plan': (db.records['account.analytic.plan'] ?? []).map((p) => p.id === before.id ? { ...p, ...vals } : p) } };
-      return { db: reclassifyAnalyticLines(db, proposed), vals };
+    onCreate: (db, rec) => {
+      if (db.settings?.analytic_project_plan_id) return db;
+      const existing = projectPlanId({ ...db, records: { ...db.records, 'account.analytic.plan': (db.records['account.analytic.plan'] ?? []).filter((p) => p.id !== rec.id) } });
+      const id = existing ?? (!rec.parent_id ? rec.id : null);
+      return id ? { ...db, settings: { ...db.settings, analytic_project_plan_id: id } } : db;
     },
-    guard: (db, before, after) => {
-      const error = after.id === db.settings?.analytic_project_plan_id && after.parent_id ? 'The Project analytic plan must remain a root plan' : planHierarchyError(db, after);
+    prepareWrite: (db, vals, before) => {
+      let nextDb = db;
+      if (!nextDb.settings?.analytic_project_plan_id) {
+        const pid = projectPlanId(nextDb);
+        if (pid) nextDb = { ...nextDb, settings: { ...nextDb.settings, analytic_project_plan_id: pid } };
+      }
+      if (!Object.hasOwn(vals, 'parent_id') || vals.parent_id === before.parent_id) return { db: nextDb, vals };
+      const proposed = { ...nextDb, records: { ...nextDb.records, 'account.analytic.plan': (nextDb.records['account.analytic.plan'] ?? []).map((p) => p.id === before.id ? { ...p, ...vals } : p) } };
+      return { db: reclassifyAnalyticLines(nextDb, proposed), vals };
+    },
+    guard: (db, before, after, ctx) => {
+      const base = ctx?.originalDb ?? db;
+      const targetDb = ctx?.settings?.analytic_project_plan_id && !projectPlanSettingError(base, ctx.settings.analytic_project_plan_id)
+        ? { ...base, settings: { ...base.settings, analytic_project_plan_id: ctx.settings.analytic_project_plan_id } }
+        : base;
+      const error = planHierarchyError(db, after)
+        ?? (after.id === projectPlanId(targetDb) && after.parent_id ? 'The Project analytic plan must remain a root plan' : null);
       if (error || !before || before.parent_id === after.parent_id) return error;
       const proposed = { ...db, records: { ...db.records, 'account.analytic.plan': (db.records['account.analytic.plan'] ?? []).map((p) => p.id === after.id ? after : p) } };
       try { reclassifyAnalyticLines(db, proposed, true); } catch (e) { return e.message; }
       return null;
     },
-    protectDelete: (db, plan) => plan.id === db.settings?.analytic_project_plan_id ? 'The Project analytic plan must remain a root plan' : null,
+    protectDelete: (db, plan) => plan.id === projectPlanId(db) ? 'The Project analytic plan must remain a root plan' : null,
     sort: (a, b) => (a.sequence ?? 10) - (b.sequence ?? 10) || a.id - b.id,
     views: ['list', 'kanban'],
     list: ['sequence', 'name', 'default_applicability', 'color'],

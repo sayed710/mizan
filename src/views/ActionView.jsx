@@ -112,7 +112,7 @@ export function ActionView({ leaf, base, params }) {
     || search.filters.some((id) => (filters ?? []).flat().find((f) => f.id === id)?.includeArchived);
   const archiveMode = search.archived ? true : (needsArchived ? 'all' : false);
   const filtered = applyFilters(model, actionRecords(db, leaf, search.rel, archiveMode), search.filters, db, filters)
-    .filter((r) => matches(db, model, r, search.terms, searchFields));
+    .filter((r) => matches(db, model, r, search.terms, searchFields, listFields));
   const records = def.sort ? [...filtered].sort(def.sort) : filtered;
   // The "how to start" help belongs to a truly empty list, not to a search or filter that matched nothing.
   const narrowed = search.terms.length > 0 || search.filters.length > 0 || search.archived;

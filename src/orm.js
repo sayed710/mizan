@@ -544,9 +544,18 @@ export const messagesOf = (db, model, id) =>
   db.messages.filter((m) => m.model === model && m.res_id === id).sort((a, b) => b.date.localeCompare(a.date));
 
 export const updateSettings = (db, vals) => {
+  let cleanVals = vals;
   if (Object.hasOwn(vals, 'analytic_project_plan_id')) {
-    const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
-    if (error) throw new Error(error);
+    if (vals.analytic_project_plan_id == null) {
+      if (db.settings?.analytic_project_plan_id != null) {
+        const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
+        if (error) throw new Error(error);
+      }
+      cleanVals = Object.fromEntries(Object.entries(vals).filter(([k]) => k !== 'analytic_project_plan_id'));
+    } else if (vals.analytic_project_plan_id !== db.settings?.analytic_project_plan_id) {
+      const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
+      if (error) throw new Error(error);
+    }
   }
   const companyAccountingSettings = [
     'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'tax_lock_dates', 'hard_lock_date',
@@ -556,7 +565,7 @@ export const updateSettings = (db, vals) => {
   if (companyAccountingSettings.some((key) => Object.hasOwn(vals, key))) {
     throw new Error('Accounting lock dates must be set on the company; other accounting settings must also be set on the company');
   }
-  return { ...db, settings: { ...db.settings, ...vals } };
+  return { ...db, settings: { ...db.settings, ...cleanVals } };
 };
 
 const groupKey = (field, v) => {
@@ -653,26 +662,37 @@ export function isMultiCompany(db) {
 }
 
 /** Text search: every term must match some searchable field value on the record. */
-export function matches(db, model, rec, terms, searchFields = null) {
-  const fields = models[model].fields;
+export function matches(db, model, rec, terms, searchFields = null, extraFields = null) {
+  const baseFields = models[model].fields;
+  const fields = extraFields
+    ? { ...baseFields, ...Object.fromEntries(Object.entries(extraFields).map(([k, v]) => [k, { ...baseFields[k], ...v }])) }
+    : baseFields;
   const keys = searchFields ?? models[model].searchFields ?? Object.keys(fields);
   const explicitSearch = Boolean(searchFields ?? models[model].searchFields);
   const multiCompany = isMultiCompany(db);
+  const relationText = (relation, ids, numeric = false) => ids
+    .filter((id) => id != null)
+    .map((id) => (db ? read(db, relation, numeric ? Number(id) : id) : null))
+    .filter(Boolean)
+    .map((target) => `${target.name ?? ''} ${target.display_name ?? ''}`.trim())
+    .filter(Boolean)
+    .join(' ');
   const haystack = keys
     .map((k) => {
       const f = fields[k];
       if (!f || (f.multiCompanyOnly && !multiCompany)) return '';
+      if (model === 'account.analytic.line' && k === 'plan_accounts') {
+        return relationText('account.analytic.account', Object.values(rec.plan_accounts ?? {}), true);
+      }
       if (f.type === 'many2one') {
-        const target = db && rec[k] != null ? read(db, f.relation, rec[k]) : null;
-        return `${target?.name ?? ''} ${target?.display_name ?? ''}`.trim();
+        const val = db && f.compute && (!(k in rec) || extraFields?.[k]?.compute) ? f.compute(rec, db) : rec[k];
+        const ids = model === 'account.analytic.line' && k === 'account_id'
+          ? [...new Set([val, ...Object.values(rec.plan_accounts ?? {})].filter((id) => id != null))]
+          : [val];
+        return relationText(f.relation, ids);
       }
       if (f.type === 'many2many') {
-        return (Array.isArray(rec[k]) ? rec[k] : [])
-          .map((id) => (db ? read(db, f.relation, Number(id)) : null))
-          .filter(Boolean)
-          .map((target) => `${target.name ?? ''} ${target.display_name ?? ''}`.trim())
-          .filter(Boolean)
-          .join(' ');
+        return relationText(f.relation, Array.isArray(rec[k]) ? rec[k] : [], true);
       }
       if (f.type === 'tags') return (rec[k] ?? []).join(' ');
       if (explicitSearch && (f.type === 'date' || f.type === 'datetime')) return String(rec[k] ?? '');

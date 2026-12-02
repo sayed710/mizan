@@ -35,8 +35,14 @@ export function exportTable(db, model, records, paths, compatible, labels = {}, 
   const rows = records.map((record) => info.map(({ path, field }) => {
     if (path === '.id') return record.id;
     const [first, second] = path.split('/');
-    const parent = second ? read(db, (models[model].fields[first] ?? listFields?.[first])?.relation, record[first]) : record;
-    const raw = !second && !models[model].fields[first] && field.compute ? field.compute(record, db) : parent?.[second ?? first];
+    const firstField = listFields?.[first]
+      ? { ...models[model].fields[first], ...listFields[first] }
+      : models[model].fields[first];
+    const firstVal = firstField?.compute && (!models[model].fields[first] || !(first in record) || listFields?.[first]?.compute)
+      ? firstField.compute(record, db)
+      : record[first];
+    const parent = second ? read(db, firstField?.relation, firstVal) : record;
+    const raw = second ? parent?.[second] : firstVal;
     const value = parent && field.valueFallback && !raw?.length ? field.valueFallback(parent) : raw;
     if (!parent || (value == null && compatible)) return '';
     if (compatible) return Array.isArray(value) && field.type === 'many2many' ? value.join(',') : typeof value === 'object' ? JSON.stringify(value) : value;
