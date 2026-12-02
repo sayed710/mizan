@@ -32,6 +32,7 @@ import { openActivitiesText } from './mail.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
+import { validateVendorBillSourceFile } from './vendorBillMail.js';
 import {
   computeJournalMethodLines,
   defaultJournalLinesForForm,
@@ -4389,6 +4390,11 @@ export const accountingModels = {
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.digitized_document && !after.digitized_document) return 'Digitization provenance cannot be changed';
       if (before?.digitized_document && before.digitized_vendor_id && after.digitized_vendor_id !== before.digitized_vendor_id) return 'Digitization provenance cannot be changed';
+      if (!before && after.vendor_bill_source_file != null && after.vendor_bill_source_file !== '') {
+        if (after.move_type !== 'in_invoice') return 'Source document is only valid on vendor bills';
+        const sourceCheck = validateVendorBillSourceFile(after.vendor_bill_source_file);
+        if (!sourceCheck.ok) return sourceCheck.error;
+      }
       if (before && !sameSourceDocument(before.vendor_bill_source_file, after.vendor_bill_source_file)) return 'Source document cannot be changed after creation';
       if (['in_invoice', 'in_refund'].includes(after.move_type)) {
         const previous = before?.invoice_line_ids ?? [];

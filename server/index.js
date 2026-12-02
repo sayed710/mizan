@@ -374,8 +374,9 @@ function sessionUser(req) {
 function apiKeyUser(req) {
   const key = /^Bearer (mzn_[\w-]{20,})$/.exec(req.headers.authorization ?? '')?.[1];
   if (!key) return null;
-  const row = sql.prepare('SELECT u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(sha256(key));
-  return row ? userOf(row) : null;
+  const keyHash = sha256(key);
+  const row = sql.prepare('SELECT u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(keyHash);
+  return row ? { ...userOf(row), apiKeyHash: keyHash } : null;
 }
 
 // Secure cookies by default in production; MIZAN_SECURE_COOKIE=0 to serve plain HTTP (e.g. LAN), =1 to force.
@@ -497,6 +498,7 @@ const CART_PRICINGS_PER_WINDOW = 120;
 const WHATSAPP_HOOKS_PER_WINDOW = 600;
 const PAYMENT_WEBHOOKS_PER_WINDOW = 600;
 const ACCOUNT_FAILURES_PER_WINDOW = 50;
+const VENDOR_BILL_MAIL_PER_WINDOW = 60;
 const hits = (k) => sql.prepare('SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND at > ?').get(k, Date.now() - WINDOW).n;
 const tooMany = (k) => hits(k) >= 10;
 const recordFailure = (k) => writeSql('INSERT INTO rate_events (key, at) VALUES (?, ?)', k, Date.now());
@@ -778,6 +780,9 @@ async function api(req, res, path) {
     if (!keyUser) { recordFailure(`key:${ip}`); return send(res, 401, { error: 'Invalid or missing API key' }); }
     if (path === '/api/v1/vendor-bill-mail') {
       if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      const mailLimitKey = `vbm:${keyUser.apiKeyHash}`;
+      if (hits(mailLimitKey) >= VENDOR_BILL_MAIL_PER_WINDOW) return send(res, 429, { error: 'Too many requests, try again later' });
+      recordFailure(mailLimitKey);
       const preAllowed = allowedFor(keyUser);
       if (readOnlyFor(keyUser)?.has('account.move') || (preAllowed && !preAllowed.has('account.move'))) return send(res, 403, { error: 'Forbidden' });
       const idemKey = String(req.headers['idempotency-key'] ?? '');
@@ -797,6 +802,7 @@ async function api(req, res, path) {
         writeOpts: writeOptions(freshUser, freshAllowed),
         companies: companiesFor(freshUser),
         epoch: observedEpoch,
+        log,
         lookupIdempotency: (key) => {
           writeSql('DELETE FROM idempotency WHERE created < ?', Date.now() - IDEMPOTENCY_TTL_MS);
           return sql.prepare('SELECT model, record_id, response FROM idempotency WHERE user_id = ? AND key = ?').get(freshUser.id, key);

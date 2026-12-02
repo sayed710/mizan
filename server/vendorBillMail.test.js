@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer as spawnTestServer } from './test-server.js';
+import { handleVendorBillMail } from './vendorBillMailRoute.js';
+import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
+import { seed } from '../src/seed.js';
+import { create, search, write } from '../src/orm.js';
 
 async function startServer() {
   const dir = mkdtempSync(join(tmpdir(), 'mizan-vbm-'));
@@ -220,4 +224,318 @@ test('POST /api/v1/vendor-bill-mail creates draft in_invoice bills, enforces ide
   }
 
   assert.equal(seenNames.size, 2);
+
+  // Unknown alias -> 404
+  const unknownAliasRes = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+    method: 'POST',
+    headers: { ...bearerHeaders, 'Idempotency-Key': 'vbm-unknown-alias' },
+    body: JSON.stringify({ ...payload, alias: 'missing@example.test' }),
+  });
+  assert.equal(unknownAliasRes.status, 404);
+
+  // Disguised PDF (bad magic bytes) -> 400
+  const fakePdfRes = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+    method: 'POST',
+    headers: { ...bearerHeaders, 'Idempotency-Key': 'vbm-bad-magic' },
+    body: JSON.stringify({
+      alias,
+      sender: 'supplier@example.test',
+      files: [{ name: 'fake.pdf', type: 'application/pdf', base64: Buffer.from('not-a-pdf', 'utf8').toString('base64') }],
+    }),
+  });
+  assert.equal(fakePdfRes.status, 400);
+
+  // Company access failure -> 403 (journal in company 1, user scoped to company 2)
+  const companiesRes = await fetch(`${base}/api/v1/res.company`, { headers: adminHeaders });
+  assert.equal(companiesRes.status, 200);
+  const allCompanies = (await companiesRes.json()).records;
+  const otherCompany = allCompanies.find((c) => c.id !== (purchaseJournal.company_id ?? 1));
+  if (otherCompany) {
+    const createOtherAcctRes = await fetch(`${base}/api/users`, {
+      method: 'POST',
+      headers: adminJsonHeaders,
+      body: JSON.stringify({
+        login: 'vbm-other-co',
+        password: 'vbm-other-pass-1',
+        apps: 'accounting',
+        companies: String(otherCompany.id),
+      }),
+    });
+    assert.equal(createOtherAcctRes.status, 201);
+    const otherAuth = await loginAndCreateKey(base, 'vbm-other-co', 'vbm-other-pass-1', 'vbm-other-co-key');
+    const wrongCompanyRes = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${otherAuth.key}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'vbm-wrong-company',
+      },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(wrongCompanyRes.status, 403);
+  }
+
+  // Odoo parity: partner_id matched from sender email
+  const partnerCreateRes = await fetch(`${base}/api/v1/res.partner`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      name: 'Matched Mail Vendor',
+      is_company: true,
+      email: 'Matched.Vendor@Example.Test',
+      company_id: purchaseJournal.company_id ?? 1,
+    }),
+  });
+  assert.equal(partnerCreateRes.status, 201);
+  const matchedPartner = await partnerCreateRes.json();
+
+  const matchedMailRes = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+    method: 'POST',
+    headers: { ...bearerHeaders, 'Idempotency-Key': 'vbm-partner-match' },
+    body: JSON.stringify({
+      alias,
+      sender: 'matched.vendor@example.test',
+      files: [{ name: 'matched.pdf', type: 'application/pdf', base64: pdfBytes.toString('base64') }],
+    }),
+  });
+  assert.equal(matchedMailRes.status, 201);
+  const matchedMailBody = await matchedMailRes.json();
+  const matchedMoveRes = await fetch(`${base}/api/v1/account.move/${matchedMailBody.draftIds[0]}`, {
+    headers: bearerHeaders,
+  });
+  assert.equal(matchedMoveRes.status, 200);
+  const matchedMove = await matchedMoveRes.json();
+  assert.equal(matchedMove.partner_id, matchedPartner.id);
+});
+
+test('handleVendorBillMail logs errors safely without secrets/file contents and distinguishes 404, 403, and 422 guard messages', () => {
+  const baseDb = seed();
+  const journals = search(baseDb, 'account.journal');
+  const purchaseJournals = journals.filter((j) => j.type === 'purchase');
+  assert.ok(purchaseJournals.length >= 1);
+  const j1 = purchaseJournals[0];
+  const companyId = j1.company_id ?? 1;
+  const otherCompanyId = companyId === 1 ? 2 : 1;
+
+  const db = write(baseDb, 'account.journal', j1.id, {
+    vendor_bill_email_alias: 'ap@company.test',
+  });
+
+  const secretContent = 'TOP_SECRET_PDF_BODY_CONTENT_12345';
+  const pdfBase64 = Buffer.from(`%PDF-1.4\n${secretContent}`, 'utf8').toString('base64');
+  const validNormalized = normalizeVendorBillMailInput({
+    alias: 'ap@company.test',
+    sender: 'vendor@supplier.test',
+    files: [{ name: 'bill.pdf', type: 'application/pdf', base64: pdfBase64 }],
+  });
+  assert.equal(validNormalized.ok, true);
+
+  const logs = [];
+  const log = (level, msg, fields = {}) => {
+    logs.push({ level, msg, fields });
+  };
+
+  // 1. Unknown alias -> 404
+  const unknownRes = handleVendorBillMail({
+    db,
+    normalized: { ...validNormalized, alias: 'missing@company.test' },
+    idempotencyKey: 'k-404-unknown',
+    writeOpts: { author: 'API', isAdmin: false, companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(unknownRes.status, 404);
+
+  // 2. Ambiguous alias (two active purchase journals with same alias) -> 404
+  const secondPurchase = create(db, 'account.journal', {
+    name: 'Purchase 2',
+    code: 'PUR2',
+    type: 'purchase',
+    company_id: companyId,
+    default_account_id: j1.default_account_id,
+  });
+  const ambigDb = {
+    ...secondPurchase.db,
+    records: {
+      ...secondPurchase.db.records,
+      'account.journal': secondPurchase.db.records['account.journal'].map((j) =>
+        j.id === secondPurchase.id ? { ...j, vendor_bill_email_alias: 'ap@company.test' } : j,
+      ),
+    },
+  };
+  const ambigRes = handleVendorBillMail({
+    db: ambigDb,
+    normalized: validNormalized,
+    idempotencyKey: 'k-404-ambig',
+    writeOpts: { author: 'API', isAdmin: false, companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(ambigRes.status, 404);
+
+  // 3. Company failure -> 403
+  const companyFailRes = handleVendorBillMail({
+    db,
+    normalized: validNormalized,
+    idempotencyKey: 'k-403-company',
+    writeOpts: { author: 'API', isAdmin: false, companies: new Set([otherCompanyId]) },
+    companies: new Set([otherCompanyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(companyFailRes.status, 403);
+
+  // 4. Rights failure (allowed lacks account.move / readOnly has account.move) -> 403
+  const rightsFailRes = handleVendorBillMail({
+    db,
+    normalized: validNormalized,
+    idempotencyKey: 'k-403-rights',
+    writeOpts: { author: 'API', isAdmin: false, allowed: new Set(['res.partner']), companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(rightsFailRes.status, 403);
+
+  const readOnlyFailRes = handleVendorBillMail({
+    db,
+    normalized: validNormalized,
+    idempotencyKey: 'k-403-readonly',
+    writeOpts: { author: 'API', isAdmin: false, readOnly: new Set(['account.move']), companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(readOnlyFailRes.status, 403);
+
+  // 5. Validation/guard rejection -> 422 with the guard's English message
+  const badMagicData = `data:application/pdf;base64,${Buffer.from('not-a-pdf-secret', 'utf8').toString('base64')}`;
+  const guardFailRes = handleVendorBillMail({
+    db,
+    normalized: {
+      ok: true,
+      alias: 'ap@company.test',
+      sender: 'vendor@supplier.test',
+      bodyHash: 'abc',
+      files: [{ name: 'bad.pdf', type: 'application/pdf', size: 16, data: badMagicData }],
+    },
+    idempotencyKey: 'k-422-guard',
+    writeOpts: { author: 'API', isAdmin: false, companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => null,
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(guardFailRes.status, 422);
+  assert.equal(guardFailRes.body.error, 'File content does not match a valid PDF or XML document');
+
+  // 6. Corrupt JSON in stored idempotency record -> 422 and logs real error
+  const corruptIdemRes = handleVendorBillMail({
+    db,
+    normalized: validNormalized,
+    idempotencyKey: 'k-corrupt-idem',
+    writeOpts: { author: 'API', isAdmin: false, companies: new Set([companyId]) },
+    companies: new Set([companyId]),
+    epoch: 1,
+    lookupIdempotency: () => ({ model: 'vendor-bill-mail', record_id: 1, response: '{not-valid-json' }),
+    commit: () => {
+      throw new Error('should not commit');
+    },
+    log,
+  });
+  assert.equal(corruptIdemRes.status, 422);
+
+  assert.ok(logs.length >= 6, 'expected server-side log entries for all failures');
+  const serializedLogs = JSON.stringify(logs);
+  assert.equal(serializedLogs.includes(secretContent), false, 'logs must not contain file contents');
+  assert.equal(serializedLogs.includes(pdfBase64), false, 'logs must not contain base64 file contents');
+  assert.equal(serializedLogs.includes('not-valid-json'), false, 'logs must not dump stored payload');
+});
+
+test('POST /api/v1/vendor-bill-mail enforces per-key request rate limit including successful requests', async (t) => {
+  const { base, stop } = await startServer();
+  t.after(stop);
+
+  const adminAuth = await loginAndCreateKey(base, 'admin', 'vbm-test-pass-1', 'vbm-rl-key-1');
+  const secondKeyRes = await fetch(`${base}/api/keys`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'mizan', Cookie: adminAuth.cookie },
+    body: JSON.stringify({ name: 'vbm-rl-key-2' }),
+  });
+  assert.equal(secondKeyRes.status, 201);
+  const secondAuth = await secondKeyRes.json();
+
+  const headers1 = { Authorization: `Bearer ${adminAuth.key}`, 'Content-Type': 'application/json' };
+  const headers2 = { Authorization: `Bearer ${secondAuth.key}`, 'Content-Type': 'application/json' };
+
+  const journalsRes = await fetch(`${base}/api/v1/account.journal`, { headers: headers1 });
+  assert.equal(journalsRes.status, 200);
+  const purchaseJournal = (await journalsRes.json()).records.find((j) => j.type === 'purchase');
+  assert.ok(purchaseJournal);
+
+  const alias = 'rl-bills@example.test';
+  const patchRes = await fetch(`${base}/api/v1/account.journal/${purchaseJournal.id}`, {
+    method: 'PATCH',
+    headers: headers1,
+    body: JSON.stringify({ vendor_bill_email_alias: alias }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  const pdfBytes = Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8');
+  const payload = {
+    alias,
+    sender: 'supplier@example.test',
+    files: [{ name: 'rl.pdf', type: 'application/pdf', base64: pdfBytes.toString('base64') }],
+  };
+
+  // 60 successful requests with key 1 (1 create -> 201, 59 idempotent replays -> 200)
+  for (let i = 0; i < 60; i++) {
+    const res = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+      method: 'POST',
+      headers: { ...headers1, 'Idempotency-Key': 'vbm-rl-idem-1' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(res.status, i === 0 ? 201 : 200, `expected success on request ${i + 1}`);
+  }
+
+  // 61st request with key 1 hits 429
+  const limitedRes = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+    method: 'POST',
+    headers: { ...headers1, 'Idempotency-Key': 'vbm-rl-idem-1' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(limitedRes.status, 429);
+
+  // Key 2 (even for the same user & IP) still succeeds -> limit is per-key
+  const key2Res = await fetch(`${base}/api/v1/vendor-bill-mail`, {
+    method: 'POST',
+    headers: { ...headers2, 'Idempotency-Key': 'vbm-rl-idem-2' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(key2Res.status, 201);
 });
