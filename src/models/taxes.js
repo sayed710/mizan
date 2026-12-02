@@ -722,9 +722,48 @@ function validateRepartitionSide(lines, sideName) {
   return null;
 }
 
+function hasTaxReference(lines, taxId) {
+  return Array.isArray(lines) && lines.some((l) => Array.isArray(l?.tax_ids) && l.tax_ids.includes(taxId));
+}
+
+function isTaxUsed(db, taxId) {
+  if (!db || !taxId) return false;
+  const moves = db.records?.['account.move'] ?? [];
+  const hasMoveTax = (lines) => Array.isArray(lines) && lines.some((l) => lineTaxIds(l).includes(taxId));
+  if (moves.some((m) => hasMoveTax(m?.line_ids) || hasMoveTax(m?.invoice_line_ids))) {
+    return true;
+  }
+  const recModels = db.records?.['account.reconcile.model'] ?? [];
+  return recModels.some((rm) => hasTaxReference(rm?.line_ids, taxId));
+}
+
+const normalizedTagIds = (tags) => (Array.isArray(tags) ? [...tags].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)) : []);
+
+function repartitionChanged(oldLines, newLines) {
+  const prev = Array.isArray(oldLines) ? oldLines : [];
+  const next = Array.isArray(newLines) ? newLines : [];
+  if (prev.length !== next.length) return true;
+  return prev.some((a, i) => {
+    const b = next[i];
+    return (
+      Number(a?.factor_percent ?? 0) !== Number(b?.factor_percent ?? 0)
+      || (a?.account_id ?? null) !== (b?.account_id ?? null)
+      || JSON.stringify(normalizedTagIds(a?.tag_ids)) !== JSON.stringify(normalizedTagIds(b?.tag_ids))
+      || Boolean(a?.use_in_tax_closing) !== Boolean(b?.use_in_tax_closing)
+    );
+  });
+}
+
+function shouldTrackRepartitionChange(db, before, after, oldVal, newVal) {
+  if (!before?.id || (before?.company_id ?? null) !== (after?.company_id ?? null)) return false;
+  if (!repartitionChanged(oldVal, newVal)) return false;
+  return isTaxUsed(db, before.id);
+}
+
 const repartitionField = (label) => ({
   type: 'one2many',
   label,
+  shouldTrack: shouldTrackRepartitionChange,
   fields: {
     factor_percent: { type: 'float', label: '%', required: true },
     repartition_type: { type: 'selection', label: 'Based On', options: [['base', 'Base'], ['tax', 'of Tax']], required: true },
