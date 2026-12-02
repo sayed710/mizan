@@ -224,7 +224,7 @@ test('CYE unfolds to income/expense accounts whose sum equals the CYE line; bala
   // Expense: 1500, Depreciation: 500 -> Total Expense: 2000
   // Net CYE = 6000 - 2000 = 4000
   db = postEntry(db, {
-    journal: 'MISC', company: 1, date: `${yr}-04-10`,
+    journal: 'MISC', company: 1, date: `${yr}-01-01`,
     lines: [
       { account_id: cashAcc.id, debit: 4000 },
       { account_id: expAcc.id, debit: 1500 },

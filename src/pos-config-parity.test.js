@@ -9,6 +9,7 @@ import { payWithMethods, posCategories, posPaymentMethods, posProducts, refundBi
 import { runOperation } from './operations.js';
 import { accountId, journalId, postEntry } from './models/ledger.js';
 import { payMove, postMove } from './models/accounting.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { runPosting } from '../server/posting.js';
 import { deliver, receive } from './models/valuation.js';
 import { createCompany, setCompanies } from './models/company.js';
@@ -517,6 +518,8 @@ test('checkout rejects presets outside the active POS and requires its default',
 test('foreign rounded invoices and credit notes retain currency amounts and can be settled', () => {
   let db = seed();
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
+  // rates are seeded explicitly so the test does not depend on today's date
+  db = upsertCurrencyRate(db, currency.id, { date: '2026-10-01', rate: 3.75 });
   const rounding = create(db, 'account.cash.rounding', { name: 'Up', rounding: 0.05, rounding_method: 'UP', strategy: 'add_invoice_line', profit_account_id: accountId(db, '450000'), loss_account_id: accountId(db, '690000') });
   db = rounding.db;
   for (const move_type of ['out_invoice', 'out_refund']) {
@@ -904,7 +907,7 @@ test('migration 11 repairs schema 10 databases by resolving tenders within order
     seq: { ...base.seq, 'pos.payment.method': 102, 'pos.config': 2, 'pos.order': 1 },
   };
   const repaired = migrate(schema10Db);
-  assert.equal(repaired.schema_version, 84);
+  assert.equal(repaired.schema_version, 85);
   const order = read(repaired, 'pos.order', 1);
   assert.equal(order.payment_method_id, 102, 'Order tender repaired to match the configuration payment method');
   assert.equal(order.payment_ids[0].payment_method_id, 102);
@@ -949,6 +952,8 @@ test('migration preserves explicit configured tenders of the same type and repai
 test('biggest_tax strategy without taxes applies no rounding and posts a balanced document', () => {
   let db = seed();
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
+  // rates are seeded explicitly so the test does not depend on today's date
+  db = upsertCurrencyRate(db, currency.id, { date: '2026-10-01', rate: 3.75 });
   const rounding = create(db, 'account.cash.rounding', {
     name: '0.05 UP biggest_tax',
     rounding: 0.05,
