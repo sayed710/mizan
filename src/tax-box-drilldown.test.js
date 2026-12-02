@@ -117,7 +117,9 @@ test('Must hold 1: Net/PAYABLE box: item contributions signed (purchase negative
   assert.equal(egSum, payableBoxEg.tax);
 });
 
-test('Must hold 2: Base is the deduplicated base (a document with two taxes on the same line does not count the base twice)', () => {
+test('Must hold 2: Base is the deduplicated base (a document with two taxes on the same line does not count the base twice)', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const yr = new Date().getFullYear();
   const period = { from: `${yr}-04-01`, to: `${yr}-04-30`, company_id: 1 };
@@ -195,9 +197,14 @@ test('Must hold 2: Base is the deduplicated base (a document with two taxes on t
   assert.equal(boxEgBox1.base, 1000);
   assert.equal(drillEgBox1.base, boxEgBox1.base);
   assert.equal(drillEgBox1.tax, 150);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('Must hold 3: Cash-basis: with a cash-basis tax, before payment the box has no items; after payment the release items appear and sum to the box', () => {
+test('Must hold 3: Cash-basis: with a cash-basis tax, before payment the box has no items; after payment the release items appear and sum to the box', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const yr = new Date().getFullYear();
   const period = { from: `${yr}-05-01`, to: `${yr}-05-31`, company_id: 1 };
@@ -242,6 +249,9 @@ test('Must hold 3: Cash-basis: with a cash-basis tax, before payment the box has
   assert.equal(afterDrill.tax, afterBox.tax);
   assert.equal(afterDrill.base, afterBox.base);
   assert.equal(round(afterDrill.items.reduce((s, it) => s + it.tax, 0)), afterBox.tax);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('Must hold 4: A refund contributes negatively', () => {

@@ -157,7 +157,9 @@ test('Qodo 56: budget commitments resolve explicit purchase distribution models'
   assert.equal(row.commitment_lines[0].amount, -50);
 });
 
-test('Qodo 57: one unlinked posted bill line does not abort other budget rows', async () => {
+test('Qodo 57: one unlinked posted bill line does not abort other budget rows', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   let db = seed();
   const analytic = create(db, 'account.analytic.account', { name: 'Unlinked purchase', plan_id: db.records['account.analytic.plan'][0].id }); db = analytic.db;
   const order = create(db, 'purchase.order', {
@@ -184,6 +186,9 @@ test('Qodo 57: one unlinked posted bill line does not abort other budget rows', 
   assert.match(text, /Unaffected budget/);
   assert.match(text, /Link each posted bill line/);
   assert.match(text, /100\.00/);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('Qodo 58: journal reconciliation finds statement matches through the indexed payment links', () => {

@@ -101,9 +101,9 @@ test('invoice from sale order, posting numbers it, payment state follows amount 
   assert.equal(inv.state, 'draft');
   db = runButton(db, 'account.move', inv.id, 'Confirm').db;
   const posted = read(db, 'account.move', inv.id);
-  // Numbering restarts each year; the seed's invoices may belong to the previous one.
+  // INV uses invoice_sequence_next_number across years unless sequence_override_regex is configured.
   const year = posted.invoice_date.slice(0, 4);
-  const numbered = search(db, 'account.move').filter((m) => m.id !== inv.id && m.name?.startsWith(`INV/${year}/`)).length;
+  const numbered = search(db, 'account.move').filter((m) => m.id !== inv.id && /^INV\/\d{4}\//.test(m.name ?? '')).length;
   assert.equal(posted.name, `INV/${year}/${String(numbered + 1).padStart(5, '0')}`);
   assert.equal(posted.payment_state, 'not_paid');
   const settled = postEntry(db, { journal: 'BNK1', ref: 'pay', lines: [{ account: '101401', debit: posted.amount_total }, { account: '121000', credit: posted.amount_total, partner_id: posted.partner_id }] });
