@@ -120,10 +120,23 @@ test('cashflow analysis converts foreign statement amounts', () => {
   db = write(db, 'res.currency', fx, { rate_ids: [{ date: '2025-01-01', rate: 0.8 }, { date: '2025-02-01', rate: 0.5 }] });
   const line = create(db, LINE, { payment_ref: 'Q6', date: '2025-01-02', amount: 100, journal_id: journal });
   const outgoing = create(line.db, LINE, { payment_ref: 'Q6 outgoing', date: '2025-02-02', amount: -50, journal_id: journal });
-  const [row, february] = cashflowAnalysis(outgoing.db, { from: '2025-01-01', to: '2025-02-28' }).rows;
+  const params = { from: '2025-01-01', to: '2025-02-28' };
+  const [row, february] = cashflowAnalysis(outgoing.db, params).rows;
   assert.equal(row.inflow, 125); assert.equal(row.journals.get(journal).net, 125);
   assert.equal(february.outflow, 100); assert.equal(february.net, -100);
   assert.equal(february.journals.get(journal).outflow, 100); assert.equal(february.journals.get(journal).net, -100);
+  // baseline must carry no detail lines
+  assert.equal(row.lines, undefined);
+  assert.equal(row.journals.get(journal).lines, undefined);
+  assert.equal(february.lines, undefined);
+  assert.equal(february.journals.get(journal).lines, undefined);
+  // includeDetails: true — same numeric totals plus correct detail entries
+  const [rowD, februaryD] = cashflowAnalysis(outgoing.db, { ...params, includeDetails: true }).rows;
+  assert.equal(rowD.inflow, 125); assert.equal(rowD.journals.get(journal).net, 125);
+  assert.equal(februaryD.outflow, 100); assert.equal(februaryD.net, -100);
+  assert.equal(februaryD.journals.get(journal).outflow, 100); assert.equal(februaryD.journals.get(journal).net, -100);
+  assert.deepEqual(rowD.journals.get(journal).lines, [{ id: line.id, amount: 125 }]);
+  assert.deepEqual(februaryD.journals.get(journal).lines, [{ id: outgoing.id, amount: -100 }]);
 });
 
 test('invoice matching rule compares company values at statement date', () => {
