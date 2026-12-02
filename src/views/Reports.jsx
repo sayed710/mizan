@@ -23,7 +23,7 @@ import { valuationAccountingComparison, valuationByCategory, valuationProductLay
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, t } from '../i18n.js';
-import { money, PagerButtons } from '../ui.jsx';
+import { formatDate, money, PagerButtons } from '../ui.jsx';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
 import { downloadCsv, downloadXml, tableToRows } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -1166,6 +1166,14 @@ const VALUATION_COMPARISON_REASONS = {
   time_basis_mismatch: 'Stock layer and journal entry dates cannot be reconciled',
 };
 
+// Opening-stock layers carry the sentinel date 0001-01-01; it reads as "Opening" instead of a date.
+const OPENING_LAYER_DATE = '0001-01-01';
+const layerDateLabel = (date) => {
+  if (!date) return '—';
+  if (date === OPENING_LAYER_DATE) return t('Opening');
+  return formatDate(date);
+};
+
 /** Stock value per product from its valuation layers (revaluations and landed costs included), largest first. */
 function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, groupBy = '', money: moneyProp }) {
   const [openProducts, setOpenProducts] = useState(() => new Set());
@@ -1231,6 +1239,12 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
       : [];
     const rawLayerTotal = productLayers.reduce((s, l) => s + (Number(l.value) || 0), 0);
     const layerTotal = currency ? roundCurrency(rawLayerTotal, currency) : round(rawLayerTotal);
+    const rowValue = value == null ? null : (currency ? roundCurrency(value, currency) : round(value));
+    // A warehouse or location filter values the selected quantity at the company-wide layer cost, so the
+    // layers listed below do not add up to the row value: show the row value and say how it is built.
+    const scopedToPlaces = Boolean(warehouseId || locationId);
+    const layersMatchRow = rowValue != null && Math.abs(layerTotal - rowValue) <= 0.005;
+    const showRowValue = scopedToPlaces && productLayers.length > 0 && rowValue != null && !layersMatchRow;
     return (
       <Fragment key={p.id}>
         <tr className="rep-detail">
@@ -1266,7 +1280,7 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
                     <tr><td colSpan={4} className="muted">{t('No records found.')}</td></tr>
                   ) : productLayers.map((l) => (
                     <tr key={l.id}>
-                      <td>{l.date || '—'}</td>
+                      <td>{layerDateLabel(l.date)}</td>
                       <td>{l.reference || l.description || '—'}</td>
                       <td className="num">{l.quantity}</td>
                       <td className="num">{fmtMoney(l.value)}</td>
@@ -1279,9 +1293,20 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
                       <td colSpan={3}>{t('Total')}</td>
                       <td className="num">{fmtMoney(layerTotal)}</td>
                     </tr>
+                    {showRowValue && (
+                      <tr className="rep-total">
+                        <td colSpan={3}>{t('Product value')}</td>
+                        <td className="num">{fmtMoney(rowValue)}</td>
+                      </tr>
+                    )}
                   </tfoot>
                 )}
               </table>
+              {showRowValue && (
+                <p className="muted" style={{ margin: '4px 0 0' }}>
+                  {t('Product value = selected quantity valued at the company-wide average layer cost')}
+                </p>
+              )}
             </td>
           </tr>
         )}
@@ -1293,7 +1318,7 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
       {groups
         ? groups.map((group) => {
             const hasUnavailable = group.products.some((item) => item.qty === null);
-            const groupValue = currency ? roundCurrency(group.value, currency) : group.value;
+            const groupValue = group.value == null ? null : (currency ? roundCurrency(group.value, currency) : group.value);
             return (
               <Fragment key={group.categ_id ?? 'none'}>
                 <tr className="rep-section">
@@ -1314,7 +1339,7 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
                   <td>{t('Subtotal')}</td>
                   <td className="num">{hasUnavailable ? t('Historical valuation unavailable') : (group.qty ?? '')}</td>
                   <td />
-                  <td className="num">{fmtMoney(groupValue)}</td>
+                  <td className="num">{groupValue == null ? '-' : fmtMoney(groupValue)}</td>
                 </tr>
               </Fragment>
             );

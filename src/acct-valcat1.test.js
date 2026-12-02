@@ -268,6 +268,153 @@ test('valuationProductLayers filters by companyId when multiple companies share 
   assert.equal(layersCo2.reduce((s, l) => s + l.value, 0), repCo2[prod.id].value);
 });
 
+test('valuationProductLayers: a warehouse drill-down keeps the unlocated opening layer the filtered report values', () => {
+  let db = cleanValuationDb();
+  const cat = create(db, 'product.category', { name: 'Opening Basis Cat' });
+  db = cat.db;
+  const loc1 = create(db, 'stock.location', { name: 'WH1/Stock', usage: 'internal', company_id: 1 });
+  db = loc1.db;
+  const wh1 = create(db, 'stock.warehouse', { name: 'North WH', code: 'NWH', lot_stock_id: loc1.id, company_id: 1 });
+  db = wh1.db;
+  const loc2 = create(db, 'stock.location', { name: 'WH2/Stock', usage: 'internal', company_id: 1 });
+  db = loc2.db;
+  const wh2 = create(db, 'stock.warehouse', { name: 'South WH', code: 'SWH', lot_stock_id: loc2.id, company_id: 1 });
+  db = wh2.db;
+
+  const prod = create(db, 'product', { name: 'Opening Item', type: 'goods', categ_id: cat.id, cost: 10, cost_method: 'fifo', valuation: 'real_time' });
+  db = prod.db;
+
+  // The stock sits in two warehouses, so one of them is only a part of the company stock.
+  db.records['stock.quant'] = [
+    { id: 9301, product_id: prod.id, location_id: loc1.id, company_id: 1, quantity: 4 },
+    { id: 9302, product_id: prod.id, location_id: loc2.id, company_id: 1, quantity: 6 },
+  ];
+
+  db.records['stock.valuation.layer'] = [
+    { id: 9311, product_id: prod.id, company_id: 1, date: '0001-01-01', reference: 'Opening stock', opening: true, quantity: 10, unit_cost: 10, value: 100 },
+    { id: 9312, product_id: prod.id, company_id: 1, date: '2026-01-10', reference: 'REC-N', location_id: loc1.id, warehouse_id: wh1.id, quantity: 4, unit_cost: 12, value: 48 },
+    { id: 9313, product_id: prod.id, company_id: 1, date: '2026-01-12', reference: 'REC-S', location_id: loc2.id, warehouse_id: wh2.id, quantity: 6, unit_cost: 14, value: 84 },
+  ];
+
+  // The opening layer carries no location metadata, but it is part of the company-wide layer cost
+  // the filtered report values the selected quantity from, so it belongs in the drill-down.
+  const layersWh1 = valuationProductLayers(db, prod.id, { at: '2026-01-31', warehouseId: wh1.id });
+  assert.deepEqual(layersWh1.map((l) => l.reference), ['Opening stock', 'REC-N']);
+
+  const repWh1 = valuationReport(db, { at: '2026-01-31', warehouseId: wh1.id });
+  assert.equal(repWh1[prod.id].qty, 4);
+  assert.equal(repWh1[prod.id].value, 46.4, 'the selected quantity is valued at the company-wide layer cost (232 / 20)');
+  assert.notEqual(
+    layersWh1.reduce((s, l) => s + l.value, 0),
+    repWh1[prod.id].value,
+    'the raw layer sum is not the row value, so the drill-down must not present it as one',
+  );
+
+  // Without a filter the drill-down is the whole company stack and does reconcile with the row.
+  const repAll = valuationReport(db, { at: '2026-01-31' });
+  const layersAll = valuationProductLayers(db, prod.id, { at: '2026-01-31' });
+  assert.equal(layersAll.reduce((s, l) => s + l.value, 0), repAll[prod.id].value);
+});
+
+test('valuationProductLayers: a layer without a date is left out, like valuationReport leaves it out', () => {
+  let db = cleanValuationDb();
+  const prod = create(db, 'product', { name: 'Undated Layer Item', type: 'goods', cost: 10 });
+  db = prod.db;
+  db.records['stock.valuation.layer'] = [
+    { id: 9321, product_id: prod.id, company_id: 1, date: '2026-01-10', reference: 'DATED', quantity: 2, unit_cost: 10, value: 20 },
+    { id: 9322, product_id: prod.id, company_id: 1, reference: 'UNDATED', quantity: 3, unit_cost: 10, value: 30 },
+  ];
+
+  const layers = valuationProductLayers(db, prod.id, { at: '2026-01-31' });
+  assert.deepEqual(layers.map((l) => l.reference), ['DATED']);
+
+  // The report values the same layers, so both sides share one basis.
+  const rep = valuationReport(db, { at: '2026-01-31' });
+  assert.equal(rep[prod.id].qty, 2);
+  assert.equal(rep[prod.id].value, 20);
+  assert.equal(layers.reduce((s, l) => s + l.value, 0), rep[prod.id].value);
+});
+
+test('valuationByCategory: a category without any known value is unavailable, a mixed one keeps the known subtotal', () => {
+  let db = cleanValuationDb();
+  const catUnknown = create(db, 'product.category', { name: 'All Unknown' });
+  db = catUnknown.db;
+  const catMixed = create(db, 'product.category', { name: 'Mixed Known' });
+  db = catMixed.db;
+
+  // Legacy stock without layers: its quantity at a past date is unknown, so its value is unavailable.
+  const pUnknown = create(db, 'product', { name: 'Unknown Value Item', type: 'goods', categ_id: catUnknown.id, cost: 12, qty_available: 5 });
+  db = pUnknown.db;
+  const pKnown = create(db, 'product', { name: 'Known Value Item', type: 'goods', categ_id: catMixed.id, cost: 30 });
+  db = pKnown.db;
+  const pMixedUnknown = create(db, 'product', { name: 'Mixed Unknown Item', type: 'goods', categ_id: catMixed.id, cost: 8, qty_available: 3 });
+  db = pMixedUnknown.db;
+
+  db.records['stock.valuation.layer'] = [
+    { id: 9331, product_id: pKnown.id, company_id: 1, date: '2026-01-10', quantity: 2, unit_cost: 30, value: 60 },
+  ];
+
+  const report = valuationReport(db, { at: '2026-01-31' });
+  assert.equal(report[pUnknown.id].value, null);
+  assert.equal(report[pMixedUnknown.id].value, null);
+
+  const groups = valuationByCategory(report, db);
+  const unknownGroup = groups.find((g) => g.categ_id === catUnknown.id);
+  assert.equal(unknownGroup.value, null, 'a category without a known member value is unavailable, not zero');
+  assert.equal(unknownGroup.qty, null);
+
+  const mixedGroup = groups.find((g) => g.categ_id === catMixed.id);
+  assert.equal(mixedGroup.value, 60, 'a mixed category keeps the subtotal of its known members');
+  assert.equal(mixedGroup.qty, null);
+});
+
+test('valuationByCategory: the category path and the legacy unit lookup are memoized for the length of one call', () => {
+  const build = (count) => {
+    let db = cleanValuationDb();
+    const cat = create(db, 'product.category', { name: 'Memo Cat' });
+    db = cat.db;
+    const ids = [];
+    for (let i = 0; i < count; i++) {
+      const p = create(db, 'product', { name: `Memo Item ${i}`, type: 'goods', categ_id: cat.id, uom: 'unit', cost: 10 });
+      db = p.db;
+      ids.push(p.id);
+    }
+    db.records['stock.valuation.layer'] = ids.map((id, i) => ({
+      id: 9400 + i, product_id: id, company_id: 1, date: '2026-01-10', quantity: 1, unit_cost: 10, value: 10,
+    }));
+    return { db, report: valuationReport(db, { at: '2026-01-31' }) };
+  };
+
+  // Count the record scans the grouping does on the category tree and on the unit list.
+  // Reading a category record computes its own full path, so those scans are counted apart.
+  const scans = (data, model) => {
+    const list = data.db.records[model] ?? [];
+    let count = 0;
+    const counting = new Proxy(list, {
+      get(target, prop, receiver) {
+        if (prop === 'find') return (...args) => {
+          if (!(new Error().stack ?? '').includes('withComputed')) count += 1;
+          return target.find(...args);
+        };
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    valuationByCategory(data.report, { ...data.db, records: { ...data.db.records, [model]: counting } });
+    return count;
+  };
+
+  const small = build(3);
+  const large = build(9);
+  assert.equal(scans(large, 'product.category'), scans(small, 'product.category'), 'the category path is not rebuilt per product');
+  assert.equal(scans(large, 'uom.uom'), scans(small, 'uom.uom'), 'the legacy unit lookup is not repeated per product');
+
+  // The grouping itself is unchanged.
+  const groups = valuationByCategory(large.report, large.db);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].value, 90);
+  assert.equal(groups[0].qty, 9);
+});
+
 test('Valuation UI: Group By Product Category renders sections + subtotals, exports consistent columns to CSV/XLSX, and drills down to valuation layers', async () => {
   const { makeEl } = setupDom();
   const spy = setupDownloadSpy(makeEl);
@@ -337,7 +484,7 @@ test('Valuation UI: Group By Product Category renders sections + subtotals, expo
     assert.ok(rowTexts.some((cells) => cells[0] === 'Legacy Stock'));
     assert.ok(rowTexts.some((cells) => cells[0] === 'Undefined'));
 
-    // Check Subtotal rows: Devices / Sensors (shared UoM qty=3, $150.00), Bulk Goods (mixed UoM blank qty, $70.00), Legacy Stock (Historical valuation unavailable qty, $0.00)
+    // Check Subtotal rows: Devices / Sensors (shared UoM qty=3, $150.00), Bulk Goods (mixed UoM blank qty, $70.00), Legacy Stock (Historical valuation unavailable qty, no value)
     const sensorsIdx = rowTexts.findIndex((c) => c[0] === 'Devices / Sensors');
     assert.deepEqual(rowTexts[sensorsIdx + 2], ['Subtotal', '3', '', '$150.00']);
 
@@ -345,7 +492,7 @@ test('Valuation UI: Group By Product Category renders sections + subtotals, expo
     assert.deepEqual(rowTexts[bulkIdx + 3], ['Subtotal', '', '', '$70.00']);
 
     const legacyIdx = rowTexts.findIndex((c) => c[0] === 'Legacy Stock');
-    assert.deepEqual(rowTexts[legacyIdx + 2], ['Subtotal', 'Historical valuation unavailable', '', '$0.00']);
+    assert.deepEqual(rowTexts[legacyIdx + 2], ['Subtotal', 'Historical valuation unavailable', '', '-'], 'a category without a known value shows no amount');
 
     // Expand Temp Sensor layer drill-down and verify layers + sum at date <= 2026-01-31
     const sensorRow = trs.find((tr) => textOf(tr).includes('Temp Sensor'));
@@ -360,6 +507,7 @@ test('Valuation UI: Group By Product Category renders sections + subtotals, expo
     assert.ok(drillText.includes('SENS-IN-2'));
     assert.ok(!drillText.includes('SENS-FUTURE'), 'Future layer after report date is excluded from drill-down');
     assert.ok(drillText.includes('$150.00'), 'Layer drill-down total sums to product report value at the date');
+    assert.ok(!drillText.includes('Product value'), 'without a warehouse or location filter the layer total is the row value');
 
     // tableToRows keeps uniform 4-column width and excludes expanded no-export drill row
     const exportedRows = tableToRows(table);
@@ -383,6 +531,96 @@ test('Valuation UI: Group By Product Category renders sections + subtotals, expo
     assert.ok(xlsxParsed.rows.some((r) => r[0] === 'Subtotal' && r[3] === 150));
   } finally {
     spy.restore();
+    await React.act(async () => root.unmount());
+  }
+});
+
+test('Valuation UI: a warehouse drill-down keeps the opening layer, dates it, and shows the row value basis', async () => {
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const store = await import('./store.js');
+  await store.initStore();
+
+  let db = cleanValuationDb();
+  const cat = create(db, 'product.category', { name: 'Opening UI Cat' });
+  db = cat.db;
+  const loc1 = create(db, 'stock.location', { name: 'WH1/Stock', usage: 'internal', company_id: 1 });
+  db = loc1.db;
+  const wh1 = create(db, 'stock.warehouse', { name: 'North WH', code: 'NWH', lot_stock_id: loc1.id, company_id: 1 });
+  db = wh1.db;
+  const loc2 = create(db, 'stock.location', { name: 'WH2/Stock', usage: 'internal', company_id: 1 });
+  db = loc2.db;
+  const wh2 = create(db, 'stock.warehouse', { name: 'South WH', code: 'SWH', lot_stock_id: loc2.id, company_id: 1 });
+  db = wh2.db;
+
+  const prod = create(db, 'product', { name: 'Opening Item', type: 'goods', categ_id: cat.id, cost: 10, cost_method: 'fifo', valuation: 'real_time' });
+  db = prod.db;
+  db.records['stock.quant'] = [
+    { id: 9501, product_id: prod.id, location_id: loc1.id, company_id: 1, quantity: 4 },
+    { id: 9502, product_id: prod.id, location_id: loc2.id, company_id: 1, quantity: 6 },
+  ];
+  db.records['stock.valuation.layer'] = [
+    { id: 9511, product_id: prod.id, company_id: 1, date: '0001-01-01', reference: 'Opening stock', opening: true, quantity: 10, unit_cost: 10, value: 100 },
+    { id: 9512, product_id: prod.id, company_id: 1, date: '2026-01-10', reference: 'REC-N', location_id: loc1.id, warehouse_id: wh1.id, quantity: 4, unit_cost: 12, value: 48 },
+    { id: 9513, product_id: prod.id, company_id: 1, date: '2026-01-12', reference: 'REC-S', location_id: loc2.id, warehouse_id: wh2.id, quantity: 6, unit_cost: 14, value: 84 },
+  ];
+
+  await React.act(async () => store.commit(db));
+
+  const { Reports } = await import('./views/Reports.jsx');
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+
+  try {
+    await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'valuation' } })));
+    const asOfInput = find(host, (n) => props(n)?.['aria-label'] === 'As of');
+    await React.act(async () => props(asOfInput).onChange({ target: { value: '2026-01-31' } }));
+
+    const whSelect = find(host, (n) => props(n)?.['aria-label'] === 'Warehouse');
+    assert.ok(whSelect, 'Warehouse select exists');
+    await React.act(async () => props(whSelect).onChange({ target: { value: String(wh1.id) } }));
+
+    const table = find(host, (n) => n.tagName === 'TABLE');
+    const tbody = find(table, (n) => n.tagName === 'TBODY');
+    const trs = (tbody.childNodes ?? []).filter((n) => n.tagName === 'TR');
+    const rowTexts = trs.map((tr) => (tr.childNodes ?? []).filter((n) => n.tagName === 'TD').map((td) => textOf(td)));
+
+    // The row shows the selected quantity valued at the company-wide layer cost: 4 x (232 / 20).
+    const productRow = rowTexts.find((cells) => cells[0]?.includes('Opening Item'));
+    assert.ok(productRow, 'the product is listed under the warehouse filter');
+    assert.equal(productRow[1], '4');
+    assert.equal(productRow[3], '$46.40');
+
+    const productTr = trs.find((tr) => textOf(tr).includes('Opening Item'));
+    const toggleBtn = find(productTr, (n) => n.tagName === 'BUTTON' && props(n)?.['aria-label'] === 'Valuation Layers');
+    assert.ok(toggleBtn, 'layer drill-down button exists');
+    await React.act(async () => props(toggleBtn).onClick());
+
+    const drillTable = find(host, (n) => n.tagName === 'TABLE' && props(n)?.['aria-label'] === 'Valuation Layers');
+    assert.ok(drillTable, 'the drill-down table renders');
+    const drillText = textOf(drillTable);
+    assert.ok(drillText.includes('Opening stock'), 'the unlocated opening layer is listed');
+    assert.ok(drillText.includes('REC-N'));
+    assert.ok(!drillText.includes('REC-S'), 'the layer of the other warehouse stays out');
+    assert.ok(drillText.includes('$148.00'), 'the layer total is the sum of the listed layers');
+    assert.ok(drillText.includes('Product value'), 'the row value is labelled');
+    assert.ok(drillText.includes('$46.40'), 'the row value is shown next to the layer total');
+
+    const drillRows = (find(drillTable, (n) => n.tagName === 'TBODY').childNodes ?? []).filter((n) => n.tagName === 'TR');
+    const cellsOf = (row) => (row.childNodes ?? []).filter((n) => n.tagName === 'TD').map((td) => textOf(td));
+    const openingRow = drillRows.find((tr) => textOf(tr).includes('Opening stock'));
+    assert.equal(cellsOf(openingRow)[0], 'Opening', 'the opening-stock sentinel date reads as Opening');
+    const datedRow = drillRows.find((tr) => textOf(tr).includes('REC-N'));
+    assert.match(cellsOf(datedRow)[0], /2026/, 'layer dates use the report date formatter');
+    assert.notEqual(cellsOf(datedRow)[0], '2026-01-10', 'layer dates are formatted, not raw ISO');
+
+    assert.ok(
+      textOf(host).includes('Product value = selected quantity valued at the company-wide average layer cost'),
+      'the drill-down says how the row value is built',
+    );
+  } finally {
     await React.act(async () => root.unmount());
   }
 });
