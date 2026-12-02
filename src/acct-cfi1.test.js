@@ -1134,3 +1134,74 @@ test('CFI-1 regression: configurableReportLegacy earnings include earlier fiscal
   assert.equal(rowOf(legacyBsControl, 'ASSETS').values[0], -390);
   assert.equal(rowOf(legacyBsControl, 'LIAB_EQUITY').values[0], -390);
 });
+
+test('CFI-1 regression: CF_OP_WCAP_OTH_REC and CF_OP_WCAP_OTH_PAY require asset_current / liability_current even when tagged', () => {
+  let db = seed();
+  db = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': [],
+      'account.payment': [],
+      'account.asset': [],
+      'account.bank.statement.line': [],
+      'account.deferral': [],
+    },
+  };
+
+  const othRecTagId = tagByName(db, 'Working Capital - Other Receivable').id;
+  const othPayTagId = tagByName(db, 'Working Capital - Other Payable').id;
+
+  // Verify preconditions on seeded accounts used for included cases.
+  const acc132000 = read(db, 'account.account', accountId(db, '132000'));
+  assert.equal(acc132000.account_type, 'asset_current');
+  assert.ok(acc132000.tag_ids.includes(othRecTagId));
+
+  const acc131000 = read(db, 'account.account', accountId(db, '131000'));
+  assert.equal(acc131000.account_type, 'asset_current');
+  assert.ok(!acc131000.tag_ids.includes(othRecTagId));
+
+  const acc230000 = read(db, 'account.account', accountId(db, '230000'));
+  assert.equal(acc230000.account_type, 'liability_current');
+  assert.ok(acc230000.tag_ids.includes(othPayTagId));
+
+  const acc251000 = read(db, 'account.account', accountId(db, '251000'));
+  assert.equal(acc251000.account_type, 'liability_current');
+  assert.ok(!acc251000.tag_ids.includes(othPayTagId));
+
+  // Tagged accounts whose account_type does not match must be excluded.
+  const nonCurrentRec = create(db, 'account.account', {
+    code: '170100',
+    name: 'Long-term Deposit',
+    account_type: 'asset_non_current',
+    tag_ids: [othRecTagId],
+  });
+  db = nonCurrentRec.db;
+
+  const nonCurrentPay = create(db, 'account.account', {
+    code: '270100',
+    name: 'Long-term Other Payable',
+    account_type: 'liability_non_current',
+    tag_ids: [othPayTagId],
+  });
+  db = nonCurrentPay.db;
+
+  db = postEntry(db, {
+    journal: 'MISC',
+    date: '2041-03-10',
+    ref: 'WCAP other rec/pay domain parity',
+    lines: [
+      { account: '132000', debit: 300 }, // tagged + asset_current -> included (-300)
+      { account: '131000', debit: 140 }, // untagged tax-linked + asset_current -> included (-140)
+      { account: '170100', debit: 500 }, // tagged + asset_non_current -> excluded
+      { account: '230000', credit: 400 }, // tagged + liability_current -> included (+400)
+      { account: '251000', credit: 280 }, // untagged tax-linked + liability_current -> included (+280)
+      { account: '270100', credit: 700 }, // tagged + liability_non_current -> excluded
+      { account: '101401', debit: 440 },
+    ],
+  }).db;
+
+  const { byCode } = cashFlowIndirect(db, { from: '2041-03-01', to: '2041-03-31', company_id: 1 });
+  assert.equal(byCode.CF_OP_WCAP_OTH_REC, -440);
+  assert.equal(byCode.CF_OP_WCAP_OTH_PAY, 680);
+});

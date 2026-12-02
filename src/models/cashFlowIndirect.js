@@ -252,7 +252,7 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     classifiedPeriodItems,
     (l) => {
       const acc = accountsById.get(l.account_id);
-      return hasTag(acc, 13) || (taxLinkedAccountIds.has(l.account_id) && acc?.account_type === 'asset_current');
+      return (hasTag(acc, 13) || taxLinkedAccountIds.has(l.account_id)) && acc?.account_type === 'asset_current';
     },
     -1,
   );
@@ -261,7 +261,7 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     classifiedPeriodItems,
     (l) => {
       const acc = accountsById.get(l.account_id);
-      return hasTag(acc, 15) || (taxLinkedAccountIds.has(l.account_id) && acc?.account_type === 'liability_current');
+      return (hasTag(acc, 15) || taxLinkedAccountIds.has(l.account_id)) && acc?.account_type === 'liability_current';
     },
     -1,
   );
