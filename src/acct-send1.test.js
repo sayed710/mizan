@@ -142,18 +142,49 @@ function readPdfLiteralString(txt, startParen) {
   return Buffer.from(bytes).toString('latin1');
 }
 
+function parsePdfFontWidths(body, objects) {
+  const df = /\/DescendantFonts\s+\[(\d+)\s+0\s+R\]/.exec(body);
+  if (!df) return null;
+  const wm = /\/W\s+\[([\s\S]*?)\]/.exec(objects.get(df[1]) ?? '');
+  if (!wm) return null;
+  const tokens = wm[1].trim().split(/\s+/);
+  const wMap = new Map();
+  let i = 0;
+  while (i < tokens.length) {
+    if (tokens[i + 1]?.startsWith('[')) {
+      let cid = parseInt(tokens[i], 10);
+      let arr = tokens[++i];
+      while (!arr.endsWith(']') && i + 1 < tokens.length) arr += ' ' + tokens[++i];
+      for (const n of arr.replace(/[[\]]/g, '').trim().split(/\s+/).filter(Boolean)) wMap.set(cid++, Number(n));
+      i++;
+    } else {
+      const c1 = parseInt(tokens[i], 10);
+      const c2 = parseInt(tokens[i + 1], 10);
+      const w = Number(tokens[i + 2]);
+      for (let c = c1; c <= c2; c++) wMap.set(c, w);
+      i += 3;
+    }
+  }
+  return wMap;
+}
+
 function inspectPdf(pdfBuffer) {
   const raw = pdfBuffer.toString('latin1');
   const cmaps = new Map();
+  const baseFontByObj = new Map();
+  const objects = new Map();
   const pageFontRefs = {};
   const contentStreams = [];
 
   for (const m of raw.matchAll(/(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g)) {
     const objId = m[1];
     const body = m[2];
+    objects.set(objId, body);
     if (body.includes('/Font <<')) {
       for (const fm of body.matchAll(/\/(F\d+)\s+(\d+)\s+0\s+R/g)) pageFontRefs[fm[1]] = fm[2];
     }
+    const bf = /\/BaseFont\s+\/([^\s/\]]+)/.exec(body);
+    if (bf) baseFontByObj.set(objId, bf[1]);
     if (body.includes('/ToUnicode')) {
       const um = /\/ToUnicode\s+(\d+)\s+0\s+R/.exec(body);
       if (um) pageFontRefs[`obj_${objId}`] = um[1];
@@ -190,15 +221,31 @@ function inspectPdf(pdfBuffer) {
   }
 
   const fontToCmap = new Map();
+  const fontWidths = new Map();
   for (const [fName, fontObjId] of Object.entries(pageFontRefs)) {
-    if (!fName.startsWith('obj_') && pageFontRefs[`obj_${fontObjId}`]) {
-      fontToCmap.set(fName, cmaps.get(pageFontRefs[`obj_${fontObjId}`]));
+    if (!fName.startsWith('obj_')) {
+      if (pageFontRefs[`obj_${fontObjId}`]) fontToCmap.set(fName, cmaps.get(pageFontRefs[`obj_${fontObjId}`]));
+      const wMap = parsePdfFontWidths(objects.get(fontObjId) ?? '', objects);
+      if (wMap) fontWidths.set(fName, wMap);
     }
   }
 
   const actualTexts = [];
   const glyphBlocks = [];
+  const pageLayouts = [];
   for (const cs of contentStreams) {
+    const lines = [];
+    const textRuns = [];
+    const spans = [];
+    for (const rawLine of cs.split(/\r?\n/)) {
+      const m1 = /^([\d.]+)\s+([\d.]+)\s+m$/.exec(rawLine.trim());
+      if (m1) lines.push({ x1: parseFloat(m1[1]), yTop: parseFloat(m1[2]) });
+      const m2 = /^([\d.]+)\s+([\d.]+)\s+l$/.exec(rawLine.trim());
+      if (m2 && lines.length && lines.at(-1).x2 === undefined) {
+        lines.at(-1).x2 = parseFloat(m2[1]);
+        lines.at(-1).y2Top = parseFloat(m2[2]);
+      }
+    }
     let idx = 0;
     while ((idx = cs.indexOf('/ActualText', idx)) !== -1) {
       const paren = cs.indexOf('(', idx);
@@ -206,38 +253,93 @@ function inspectPdf(pdfBuffer) {
       actualTexts.push(readPdfLiteralString(cs, paren));
       idx = paren + 1;
     }
-    for (const bt of cs.matchAll(/BT\r?\n([\s\S]*?)\r?\nET/g)) {
+    const parseBt = (btBody) => {
       let curFont = null;
+      let curSize = null;
       let firstX = null;
+      let curX = 0;
       let curY = null;
       const chars = [];
-      for (const line of bt[1].split(/\r?\n/)) {
-        const fm = /\/(F\d+)\s+[\d.]+\s+Tf/.exec(line);
-        if (fm) curFont = fm[1];
+      const runs = [];
+      for (const line of btBody.split(/\r?\n/)) {
+        const fm = /\/(F\d+)\s+([\d.]+)\s+Tf/.exec(line);
+        if (fm) {
+          curFont = fm[1];
+          curSize = parseFloat(fm[2]);
+        }
         const tm = /1\s+0\s+0\s+1\s+([\d.]+)\s+([\d.]+)\s+Tm/.exec(line);
         if (tm) {
-          if (firstX === null) firstX = parseFloat(tm[1]);
+          curX = parseFloat(tm[1]);
           curY = parseFloat(tm[2]);
+          if (firstX === null) firstX = curX;
         }
         const jm = /\[([^\]]+)\]\s+TJ/.exec(line);
-        if (jm && curFont && fontToCmap.has(curFont)) {
-          const cmap = fontToCmap.get(curFont);
-          for (const hm of jm[1].matchAll(/<([0-9a-f]+)>/gi)) {
-            const hex = hm[1].toLowerCase();
-            for (let i = 0; i < hex.length; i += 4) {
-              chars.push(cmap.get(hex.slice(i, i + 4)) ?? '');
+        if (jm && curFont && curY !== null) {
+          let x2 = curX;
+          const wMap = fontWidths.get(curFont);
+          if (wMap && curSize !== null) {
+            let wUnits = 0;
+            for (const tok of jm[1].matchAll(/<([0-9a-f]+)>|(-?[\d.]+)/gi)) {
+              if (tok[1]) {
+                for (let i = 0; i < tok[1].length; i += 4) wUnits += wMap.get(parseInt(tok[1].slice(i, i + 4), 16)) ?? 0;
+              } else if (tok[2]) {
+                wUnits -= parseFloat(tok[2]);
+              }
+            }
+            x2 = curX + (wUnits * curSize) / 1000;
+          }
+          if (curSize !== null) {
+            const baseFont = pageFontRefs[curFont] ? baseFontByObj.get(pageFontRefs[curFont]) ?? curFont : curFont;
+            runs.push({ font: curFont, baseFont, size: curSize, x: curX, x2, baselineTop: 841.89 - curY });
+          }
+          if (fontToCmap.has(curFont)) {
+            const cmap = fontToCmap.get(curFont);
+            for (const hm of jm[1].matchAll(/<([0-9a-f]+)>/gi)) {
+              const hex = hm[1].toLowerCase();
+              for (let i = 0; i < hex.length; i += 4) {
+                chars.push(cmap.get(hex.slice(i, i + 4)) ?? '');
+              }
             }
           }
         }
       }
+      textRuns.push(...runs);
       if (chars.length) glyphBlocks.push({ x: firstX, y: curY, visualLtr: chars.join('') });
+      return runs;
+    };
+    const spanRe = /\/Span\s+<<[\s\S]*?\/ActualText\s*\(/g;
+    let sm;
+    while ((sm = spanRe.exec(cs)) !== null) {
+      const paren = sm.index + sm[0].length - 1;
+      const actual = readPdfLiteralString(cs, paren);
+      const emc = cs.indexOf('\nEMC', paren);
+      if (emc === -1) continue;
+      const spanBody = cs.slice(paren, emc);
+      const spanRuns = [];
+      for (const bt of spanBody.matchAll(/BT\r?\n([\s\S]*?)\r?\nET/g)) spanRuns.push(...parseBt(bt[1]));
+      if (spanRuns.length) {
+        spans.push({
+          actual,
+          size: spanRuns[0].size,
+          baseFonts: [...new Set(spanRuns.map((r) => r.baseFont))],
+          x1: Math.min(...spanRuns.map((r) => r.x)),
+          x2: Math.max(...spanRuns.map((r) => r.x2)),
+          baselineTop: spanRuns.find((r) => Math.abs(r.baselineTop - Math.round(r.baselineTop * 2) / 2) < 0.01)?.baselineTop ?? spanRuns[0].baselineTop,
+        });
+      }
     }
+    if (!spans.length) {
+      for (const bt of cs.matchAll(/BT\r?\n([\s\S]*?)\r?\nET/g)) parseBt(bt[1]);
+    }
+    pageLayouts.push({ lines, textRuns, spans });
   }
 
   return {
     raw,
     actualTexts,
     glyphBlocks,
+    pageLayouts,
+    baseFonts: [...new Set(baseFontByObj.values())],
     cmapsCount: fontToCmap.size,
     text: actualTexts.length ? actualTexts.join('\n') : glyphBlocks.map((g) => g.visualLtr).join('\n'),
   };
@@ -1729,4 +1831,99 @@ test('SEND1-16: renders Cyrillic and Greek original text via scoped Noto Sans fo
     () => generateInvoicePdf(unsupportedDb, unsupportedMove, { pdfReportId: 'invoices', lang: 'en' }),
     { message: 'The invoice PDF cannot render some characters. Attach a PDF or remove the generated attachment.' },
   );
+});
+
+test('SEND1-17: invoice PDF separators never cross text, RTL line-table columns stay separated, and Arabic bold uses bold font variation', async () => {
+  const db0 = seed();
+  const seededInv = search(db0, 'account.move').find((m) => m.name === 'INV/2026/00001');
+  assert.ok(seededInv, 'Seeded posted invoice INV/2026/00001 exists');
+  const seededMove = read(db0, 'account.move', seededInv.id);
+
+  const taxRec = search(db0, 'account.tax').find((t) => t.type_tax_use === 'sale');
+  const taxSnap = taxRec ? taxSnapshot(taxRec, db0) : { tax: 0 };
+  const partner = search(db0, 'res.partner')[0];
+  const discInv = create(db0, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    invoice_date: today(),
+    invoice_line_ids: [
+      { display_type: 'line_section', name: 'Section A - Consulting and Hardware' },
+      {
+        product_id: 1,
+        name: 'Enterprise Workstation Bundle with extended multi-year onsite support and installation services',
+        qty: 12,
+        price_unit: 540,
+        discount: 0,
+        ...taxSnap,
+      },
+      { display_type: 'line_note', name: 'Note: All amounts include applicable service warranty coverage.' },
+      { product_id: 2, name: 'LED Desk Lamp', qty: 12, price_unit: 35, discount: 5, ...taxSnap },
+    ],
+  });
+  const discDb = postMove(discInv.db, discInv.id);
+  const discMove = read(discDb, 'account.move', discInv.id);
+
+  for (const [label, db, move] of [
+    ['seeded', db0, seededMove],
+    ['discount', discDb, discMove],
+  ]) {
+    for (const lang of ['en', 'ar']) {
+      const pdf = await generateInvoicePdf(db, move, { pdfReportId: 'invoices', lang });
+      const info = inspectPdf(pdf);
+
+      for (const page of info.pageLayouts) {
+        for (const sep of page.lines) {
+          if (Math.abs(sep.yTop - (sep.y2Top ?? sep.yTop)) > 0.01) continue;
+          for (const run of page.textRuns) {
+            assert.ok(
+              sep.yTop < run.baselineTop - run.size || sep.yTop > run.baselineTop,
+              `${label} [${lang}] separator y=${sep.yTop} must not fall inside [${run.baselineTop - run.size}, ${run.baselineTop}] (x=${run.x}, size=${run.size})`,
+            );
+          }
+        }
+      }
+
+      if (lang === 'ar') {
+        const boldFonts = info.baseFonts.filter((bf) => bf.endsWith('-Bold'));
+        const regFonts = info.baseFonts.filter((bf) => bf.endsWith('-Regular'));
+        assert.ok(boldFonts.length >= 2, `Arabic PDF (${label}) must embed separate -Bold fonts for Arabic and Latin (got ${info.baseFonts.join(', ')})`);
+        assert.ok(regFonts.length >= 2, `Arabic PDF (${label}) must embed -Regular fonts for Arabic and Latin`);
+
+        // Arabic title (size 16) and line-table header spans must use -Bold fonts.
+        const page1 = info.pageLayouts[0];
+        const titleSpans = page1.spans.filter((s) => s.size === 16);
+        assert.ok(titleSpans.length > 0 && titleSpans.every((s) => s.baseFonts.every((bf) => bf.endsWith('-Bold'))), 'Arabic title must render with -Bold font');
+        const headerSpanY = page1.spans.find((s) => s.actual === 'الوصف')?.baselineTop;
+        assert.ok(headerSpanY != null, 'Arabic line-table header Description span must exist');
+        const headerCols = page1.spans
+          .filter((s) => Math.abs(s.baselineTop - headerSpanY) < 0.5)
+          .sort((a, b) => a.x1 - b.x1);
+        assert.ok(headerCols.every((s) => s.baseFonts.every((bf) => bf.endsWith('-Bold'))), 'RTL table headers must render with -Bold font');
+
+        // Verify RTL header columns are distinct and separated by >= 8pt clear bounding-box gap.
+        const expectedCols = label === 'discount' ? 6 : 5;
+        assert.equal(headerCols.length, expectedCols, `RTL header must have ${expectedCols} columns (got ${headerCols.map((c) => c.actual).join(', ')})`);
+        for (let i = 1; i < headerCols.length; i++) {
+          const gap = headerCols[i].x1 - headerCols[i - 1].x2;
+          assert.ok(gap >= 8, `RTL header clear gap too small (${gap.toFixed(2)}pt) between "${headerCols[i - 1].actual}" [${headerCols[i - 1].x1.toFixed(1)}..${headerCols[i - 1].x2.toFixed(1)}] and "${headerCols[i].actual}" [${headerCols[i].x1.toFixed(1)}..${headerCols[i].x2.toFixed(1)}]`);
+        }
+
+        // Verify no row cells overlap horizontally (including "$6,480.00" on the discount invoice).
+        const byRow = new Map();
+        for (const s of page1.spans) {
+          if (s.baselineTop <= headerSpanY + 1 || s.baselineTop >= 800) continue;
+          const k = Math.round(s.baselineTop * 2) / 2;
+          if (!byRow.has(k)) byRow.set(k, []);
+          byRow.get(k).push(s);
+        }
+        for (const [ry, rowCells] of byRow) {
+          const sorted = rowCells.sort((a, b) => a.x1 - b.x1);
+          for (let i = 1; i < sorted.length; i++) {
+            const gap = sorted[i].x1 - sorted[i - 1].x2;
+            assert.ok(gap >= 8, `${label} [ar] row y=${ry} clear gap too small (${gap.toFixed(2)}pt) between "${sorted[i - 1].actual}" and "${sorted[i].actual}"`);
+          }
+        }
+      }
+    }
+  }
 });

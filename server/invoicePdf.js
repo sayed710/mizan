@@ -100,7 +100,19 @@ function createPdfBuilder(footerLeft, isRtl, tr) {
   const ensureFont = (key, bold = false) => {
     const id = `${key}${bold ? 'Bold' : 'Reg'}`;
     if (!loadedFonts.has(id)) {
-      doc.registerFont(id, FONT_PATHS[key], bold ? 'Bold' : 'Regular');
+      if (bold) {
+        const reg = ensureFont(key, false);
+        const varied = reg.raw.variationAxes?.wght ? reg.raw.getVariation({ wght: 700 }) : reg.raw;
+        if (varied !== reg.raw) {
+          Object.defineProperty(varied, 'postscriptName', {
+            value: `${reg.raw.postscriptName.replace(/-Regular$/, '')}-Bold`,
+            configurable: true,
+          });
+        }
+        doc.registerFont(id, varied);
+      } else {
+        doc.registerFont(id, FONT_PATHS[key], 'Regular');
+      }
       doc.font(id);
       loadedFonts.set(id, { id, raw: doc._font.font });
     }
@@ -393,18 +405,18 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
     ? hasDiscount
       ? [
           { key: 'desc', label: tr('Description'), x: PAGE_W - MARGIN_X - 4, w: 185, align: 'right' },
-          { key: 'qty', label: tr('Quantity'), x: MARGIN_X + 270, w: 45, align: 'left' },
-          { key: 'price', label: tr('Unit Price'), x: MARGIN_X + 195, w: 68, align: 'left' },
-          { key: 'disc', label: tr('Disc %'), x: MARGIN_X + 152, w: 36, align: 'left' },
-          { key: 'tax', label: tr('Taxes'), x: MARGIN_X + 144, w: 68, align: 'right' },
-          { key: 'amt', label: tr('Amount'), x: MARGIN_X + 4, w: 66, align: 'left' },
+          { key: 'qty', label: tr('Quantity'), x: MARGIN_X + 270, w: 44, align: 'left' },
+          { key: 'price', label: tr('Unit Price'), x: MARGIN_X + 198, w: 60, align: 'left' },
+          { key: 'disc', label: tr('Disc %'), x: MARGIN_X + 150, w: 36, align: 'left' },
+          { key: 'tax', label: tr('Taxes'), x: MARGIN_X + 132, w: 60, align: 'right' },
+          { key: 'amt', label: tr('Amount'), x: MARGIN_X + 4, w: 60, align: 'left' },
         ]
       : [
-          { key: 'desc', label: tr('Description'), x: PAGE_W - MARGIN_X - 4, w: 220, align: 'right' },
-          { key: 'qty', label: tr('Quantity'), x: MARGIN_X + 232, w: 50, align: 'left' },
-          { key: 'price', label: tr('Unit Price'), x: MARGIN_X + 154, w: 70, align: 'left' },
-          { key: 'tax', label: tr('Taxes'), x: MARGIN_X + 146, w: 68, align: 'right' },
-          { key: 'amt', label: tr('Amount'), x: MARGIN_X + 4, w: 68, align: 'left' },
+          { key: 'desc', label: tr('Description'), x: PAGE_W - MARGIN_X - 4, w: 215, align: 'right' },
+          { key: 'qty', label: tr('Quantity'), x: MARGIN_X + 240, w: 44, align: 'left' },
+          { key: 'price', label: tr('Unit Price'), x: MARGIN_X + 160, w: 64, align: 'left' },
+          { key: 'tax', label: tr('Taxes'), x: MARGIN_X + 136, w: 62, align: 'right' },
+          { key: 'amt', label: tr('Amount'), x: MARGIN_X + 4, w: 62, align: 'left' },
         ]
     : hasDiscount
       ? [
@@ -436,6 +448,11 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
   drawLinesHeader();
   const ROW_LINE_H = 12;
   const ROW_PAD_BOTTOM = 6;
+  const finishLineRow = () => {
+    // Draw separator 6pt below the row's last baseline; next row starts 12pt below the line.
+    pdf.drawLine(MARGIN_X, pdf.y - ROW_LINE_H + 6, PAGE_W - MARGIN_X, pdf.y - ROW_LINE_H + 6, { width: 0.4, color: [0.89, 0.91, 0.94] });
+    pdf.y += ROW_PAD_BOTTOM;
+  };
   const singlePageLinesCap = PAGE_H - MARGIN_BOTTOM - (MARGIN_TOP + 34);
   const fullRowX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
   for (const l of lines) {
@@ -453,8 +470,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
         });
         pdf.y += ROW_LINE_H;
       }
-      pdf.y += ROW_PAD_BOTTOM;
-      pdf.drawLine(MARGIN_X, pdf.y - 4, PAGE_W - MARGIN_X, pdf.y - 4, { width: 0.4, color: [0.89, 0.91, 0.94] });
+      finishLineRow();
       continue;
     }
 
@@ -485,8 +501,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
       }
       pdf.y += ROW_LINE_H;
     }
-    pdf.y += ROW_PAD_BOTTOM;
-    pdf.drawLine(MARGIN_X, pdf.y - 4, PAGE_W - MARGIN_X, pdf.y - 4, { width: 0.4, color: [0.89, 0.91, 0.94] });
+    finishLineRow();
   }
 
   pdf.y += 8;
@@ -548,10 +563,11 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
     const valX = isRtl ? MARGIN_X + 4 : PAGE_W - MARGIN_X - 4;
     const lineStart = isRtl ? MARGIN_X : labelX;
     const lineEnd = isRtl ? labelX : PAGE_W - MARGIN_X;
-    pdf.ensureSpace(totalRows.length * 16 + 12);
+    pdf.ensureSpace(totalRows.length * 16 + 16);
     for (const [label, val, strong] of totalRows) {
       if (strong) {
         pdf.drawLine(lineStart, pdf.y - 10, lineEnd, pdf.y - 10, { width: 0.75, color: [0.12, 0.14, 0.19] });
+        pdf.y += 4;
       }
       pdf.drawText(labelX, pdf.y, label, { size: strong ? 10.5 : 9.5, bold: strong, color: dark, align: textAlign });
       pdf.drawText(valX, pdf.y, val, { size: strong ? 10.5 : 9.5, bold: strong, color: dark, align: numAlign });
