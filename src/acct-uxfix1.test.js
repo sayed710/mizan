@@ -255,7 +255,7 @@ test('UX-3: warning text fields show visible labels and warning placeholder when
   }
 });
 
-test('uxfix1 i18n: Arabic translations exist for warning placeholder, warning labels, close, and cash-basis refusal', async () => {
+test('uxfix1 i18n: Arabic translations exist for warning placeholder, warning labels, close, cash-basis refusal, and rollback notices', async () => {
   const prevStorage = globalThis.localStorage;
   globalThis.localStorage = { getItem: (k) => (k === 'mizan-lang' ? 'ar' : null), setItem() {} };
   try {
@@ -266,11 +266,169 @@ test('uxfix1 i18n: Arabic translations exist for warning placeholder, warning la
       'Warning on Purchase Orders and Bills',
       'Disable or change cash-basis taxes before turning off Cash Basis',
       'Close',
+      'Subsequent edits were not saved.',
+      'Showing the last saved data; please redo any edits made since.',
     ]) {
       const translated = t(key);
       assert.ok(translated && translated !== key, `Missing Arabic translation for: ${key}`);
     }
   } finally {
     globalThis.localStorage = prevStorage;
+  }
+});
+
+async function renderServerSettings(baseDb, onDiff) {
+  const original = {
+    fetch: globalThis.fetch,
+    document: globalThis.document,
+    window: globalThis.window,
+    alert: globalThis.alert,
+    confirm: globalThis.confirm,
+    setInterval: globalThis.setInterval,
+  };
+  const alerts = [];
+  const { makeEl } = setupDom();
+  globalThis.alert = (msg) => alerts.push(msg);
+  globalThis.confirm = () => true;
+  globalThis.setInterval = () => 0;
+
+  const reply = (body, status = 200) => new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', 'x-mizan-epoch': '1' },
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    if (url === '/api/session') return reply({ name: 'Admin', isAdmin: true });
+    if (url === '/api/db') return reply(baseDb);
+    if (url === '/api/users' || url === '/api/keys') return reply([]);
+    if (url === '/api/diff') return onDiff(JSON.parse(opts.body), reply);
+    throw new Error(`Unexpected request ${url}`);
+  };
+
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, getDb } = await import('./store.js');
+  const { Settings } = await import('./views/Settings.jsx');
+  await initStore();
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  await React.act(async () => {
+    root.render(React.createElement(Settings));
+  });
+  return {
+    React,
+    host,
+    alerts,
+    getDb,
+    control: (id) => find(host, (n) => props(n)?.id === id),
+    cleanup: async () => {
+      await React.act(async () => root.unmount());
+      Object.assign(globalThis, original);
+      await initStore();
+    },
+  };
+}
+
+function serverCompanyBaseDb(companyValues) {
+  const base = seed();
+  return write({
+    ...base,
+    records: {
+      ...base.records,
+      'account.tax': base.records['account.tax'].map((tax) =>
+        tax.tax_exigibility === 'on_payment' ? { ...tax, active: false } : tax,
+      ),
+    },
+  }, 'res.company', 1, companyValues);
+}
+
+test('UX-1 server refusal: quiet company refusal renders reason plus localized rollback/redo guidance without browser alert', async () => {
+  const baseDb = serverCompanyBaseDb({ tax_exigibility: true });
+  const ctx = await renderServerSettings(baseDb, (_diff, reply) => reply(
+    { error: 'Disable or change cash-basis taxes before turning off Cash Basis' },
+    400,
+  ));
+  try {
+    const toggle = ctx.control('tax_exigibility');
+    assert.equal(props(toggle).checked, true);
+
+    await ctx.React.act(async () => {
+      props(toggle).onChange({ target: { checked: false } });
+    });
+
+    assert.equal(read(ctx.getDb(), 'res.company', 1).tax_exigibility, true, 'Rolled back company setting');
+    assert.equal(ctx.alerts.length, 0, 'Does not emit a browser alert');
+
+    const sheet = find(ctx.host, (n) => String(props(n)?.className ?? '').includes('settings-sheet'));
+    const alertEl = find(sheet, (n) => props(n)?.role === 'alert');
+    assert.ok(alertEl, 'Renders on-screen role=alert');
+    const text = alertEl.textContent ?? '';
+    assert.match(text, /Disable or change cash-basis taxes before turning off Cash Basis/);
+    assert.match(text, /Showing the last saved data; please redo any edits made since\./);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('UX-1 queued saves: refused company setting keeps specific refusal reason and marks subsequent edits unsaved', async () => {
+  const baseDb = serverCompanyBaseDb({ tax_exigibility: true, three_way_matching: false });
+  let releaseFirstDiff;
+  const firstGate = new Promise((resolve) => { releaseFirstDiff = resolve; });
+  let diffCalls = 0;
+
+  const ctx = await renderServerSettings(baseDb, async (diff, reply) => {
+    diffCalls += 1;
+    if (diffCalls === 1) {
+      await firstGate;
+      return reply({ error: 'Disable or change cash-basis taxes before turning off Cash Basis' }, 400);
+    }
+    const updated = write(baseDb, 'res.company', 1, diff.upserts['res.company'][0]);
+    return reply(updated, 200);
+  });
+
+  try {
+    const cashToggle = ctx.control('tax_exigibility');
+    const matchToggle = ctx.control('three_way_matching');
+    assert.equal(props(cashToggle).checked, true);
+    assert.equal(props(matchToggle).checked, false);
+
+    // Trigger first company-setting edit (in-flight), then a second before the first settles.
+    await ctx.React.act(async () => {
+      props(cashToggle).onChange({ target: { checked: false } });
+      props(matchToggle).onChange({ target: { checked: true } });
+    });
+
+    assert.equal(read(ctx.getDb(), 'res.company', 1).tax_exigibility, false, 'First optimistic edit applied');
+    assert.equal(read(ctx.getDb(), 'res.company', 1).three_way_matching, true, 'Second optimistic edit applied');
+
+    await ctx.React.act(async () => {
+      releaseFirstDiff();
+    });
+
+    assert.equal(diffCalls, 1, 'Queued second edit is skipped instead of sent on top of failed generation');
+    assert.equal(read(ctx.getDb(), 'res.company', 1).tax_exigibility, true, 'First edit rolled back');
+    assert.equal(read(ctx.getDb(), 'res.company', 1).three_way_matching, false, 'Second edit rolled back');
+    assert.equal(ctx.alerts.length, 0, 'Does not emit browser alerts');
+
+    const sheet = find(ctx.host, (n) => String(props(n)?.className ?? '').includes('settings-sheet'));
+    const alertEl = find(sheet, (n) => props(n)?.role === 'alert');
+    assert.ok(alertEl, 'Renders on-screen role=alert');
+    const text = alertEl.textContent ?? '';
+    assert.match(text, /Disable or change cash-basis taxes before turning off Cash Basis/);
+    assert.match(text, /Subsequent edits were not saved\./);
+    assert.match(text, /Showing the last saved data; please redo any edits made since\./);
+    assert.equal(text.includes('Could not save changes'), false, 'Generic skipped-save error does not overwrite refusal reason');
+
+    // A subsequent valid edit after the failure sequence clears the alert and saves.
+    await ctx.React.act(async () => {
+      props(ctx.control('three_way_matching')).onChange({ target: { checked: true } });
+    });
+    assert.equal(diffCalls, 2);
+    assert.equal(read(ctx.getDb(), 'res.company', 1).three_way_matching, true);
+    assert.equal(find(sheet, (n) => props(n)?.role === 'alert'), null);
+  } finally {
+    releaseFirstDiff?.();
+    await ctx.cleanup();
   }
 });

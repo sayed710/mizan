@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { updateSettings, write } from '../orm.js';
-import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb } from '../store.js';
+import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
 import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
@@ -927,15 +927,25 @@ export function Settings() {
     }
   };
   const canReplaceData = !isServer() || getUser()?.isAdmin;
+  const writeStateRef = useRef({ seq: 0, failedGen: null, minSeq: 0 });
   const writeCompany = (vals) => {
     if (!company) return;
     const currentDb = getDb();
     const validationError = validateCompanySettingWrite(currentDb, company, vals);
     if (validationError) { setError(t(validationError)); return; }
     try {
+      const seq = ++writeStateRef.current.seq;
+      if (writeStateRef.current.failedGen !== null) {
+        writeStateRef.current.minSeq = seq;
+        writeStateRef.current.failedGen = null;
+      }
       setError(null);
       commit(write(currentDb, 'res.company', company.id, vals), { quiet: true })?.then?.((r) => {
-        if (r && !r.ok && r.error) setError(r.error);
+        if (!r || r.ok || seq < writeStateRef.current.minSeq) return;
+        writeStateRef.current.failedGen = r.generation ?? null;
+        const reason = r.cause ?? r.error;
+        if (!reason) return;
+        setError(withRollbackNotice(reason, { subsequentSkipped: Boolean(r.skipped) }));
       });
     } catch (e) {
       setError(t(e.message));
