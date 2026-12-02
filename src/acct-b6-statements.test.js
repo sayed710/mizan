@@ -10,6 +10,7 @@ import { models } from './models/index.js';
 import { importStatement, importStatementLines, parseCamtBalances } from './models/statements.js';
 import { bookToAccount, reconcileWith, unreconcile } from './models/bank.js';
 import { closeStatement, roundStatementAmount } from './models/bankstatement.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { cashMove, postMove, putMoneyIn, takeMoneyOut } from './models/accounting.js';
 import { addDays, today } from './models/common.js';
 import { applyDiff, diffDb } from './sync.js';
