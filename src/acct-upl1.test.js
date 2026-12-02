@@ -6,9 +6,11 @@ import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { applyDiff, assignIds, diffDb } from './sync.js';
 import { createCompany, setCompanies } from './models/company.js';
-import { apps, findLeaf } from './models/index.js';
+import { apps, findLeaf, models } from './models/index.js';
 import { createUploadedMoves, MAX_SERVER_DIFF_BYTES, MAX_UPLOAD_BATCH_BYTES, uploadMoves } from './views/uploadMoves.js';
-import { finishDigitizedBill } from '../server/integrations.js';
+import { BILL_DIGITIZE_MIME_TYPES } from './models/accounting.js';
+import { digitizeBill, finishDigitizedBill } from '../server/integrations.js';
+import { MAX_BINARY_BYTES } from './validate.js';
 import { applyDigitizedBill } from '../server/digitized-store.js';
 import { setupDom } from './test-support/dom.js';
 
@@ -29,7 +31,7 @@ const largeFile = (name, rawBytes = 2 * 1024 * 1024) => {
 };
 const options = { moveType: 'in_invoice', companyId: 1 };
 
-async function mountActionView(db, { base, leafKey, query, serverHandler }) {
+async function mountActionView(db, { base, leafKey, query, serverHandler, session = { name: 'Admin', isAdmin: true, integrations: { ai: false } } }) {
   const prevStorage = globalThis.localStorage;
   const prevLocation = globalThis.location;
   const prevFetch = globalThis.fetch;
@@ -71,7 +73,7 @@ async function mountActionView(db, { base, leafKey, query, serverHandler }) {
   };
   let serverDb = db;
   globalThis.fetch = async (url, init) => {
-    if (url === '/api/session') return new Response(JSON.stringify({ name: 'Admin', isAdmin: true, integrations: { ai: false } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (url === '/api/session') return new Response(JSON.stringify(session), { status: 200, headers: { 'Content-Type': 'application/json' } });
     if (url === '/api/db') return new Response(JSON.stringify(serverDb), { status: 200, headers: { 'Content-Type': 'application/json' } });
     if (url === '/api/diff') {
       const byteSize = Buffer.byteLength(init.body, 'utf8');
@@ -436,10 +438,13 @@ test('ActionView single company relation selects its matching journal, and disal
 
   // Blocked company, ambiguous relations, and empty relations never create documents in active company 1.
   const mainPurchase = read(db, 'res.company', 1).default_purchase_journal_id;
+  await assert.rejects(
+    () => uploadMoves([file('a.pdf')], { moveType: 'in_invoice', companyId: 1, journalId: [mainPurchase, j2.id] }, { getDb: () => db, commit: async (next) => { db = next; return { ok: true }; } }),
+    /Select an active journal for this company and document type/,
+  );
   for (const [query, expectedAlert] of [
     [`view=list&rel=company_id:${comp3.id}`, /No access to that company/],
     [`view=list&rel=journal_id:${j3.id}`, /No access to that company/],
-    [`view=list&rel=journal_id:${mainPurchase},${j2.id}`, /Select an active journal for this company and document type/],
     [`view=list&rel=company_id:1,${comp2.id}`, /Select an existing active company/],
     ['view=list&rel=journal_id:', /Selected journal does not exist/],
     ['view=list&rel=company_id:', /Select an existing active company/],
@@ -496,4 +501,258 @@ test('uploadMoves rebases flush onto latest store db across awaited FileReader a
   assert.deepEqual(commitDiff.deletes, {}, 'Concurrent record added during awaited FileReader is not deleted');
   assert.ok(!('res.partner' in (commitDiff.upserts ?? {})), 'Concurrent partner is not reverted');
   assert.equal(read(db, 'res.partner', concurrentPartner.id)?.name, 'Concurrent Poll Partner');
+});
+
+test('sync applyDiff enforces account.move journal type, company and active rules on create and write', () => {
+  let db = seed();
+  const currencyId = read(db, 'res.company', 1).currency_id;
+  const comp2 = createCompany(db, { name: 'Co2', currency_id: currencyId });
+  db = comp2.db;
+  const saleJ1 = search(db, 'account.journal').find((j) => j.type === 'sale' && (!j.company_id || j.company_id === 1));
+  const purJ1 = search(db, 'account.journal').find((j) => j.type === 'purchase' && (!j.company_id || j.company_id === 1));
+  const bankJ1 = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const miscJ1 = search(db, 'account.journal').find((j) => j.type === 'general' && (!j.company_id || j.company_id === 1));
+  const co2Exp = create(db, 'account.account', { code: '600050', name: 'Co2 Exp', account_type: 'expense', company_id: comp2.id });
+  const co2Pur = create(co2Exp.db, 'account.journal', { name: 'Co2 Pur', code: 'C2P', type: 'purchase', company_id: comp2.id, default_account_id: co2Exp.id, invoice_sequence_prefix: 'C2P/' });
+  const co1Pur = create(co2Pur.db, 'account.journal', { name: 'Co1 Pur', code: 'C1P', type: 'purchase', company_id: 1, default_account_id: purJ1.default_account_id, invoice_sequence_prefix: 'C1P/' });
+  const archPur = create(co1Pur.db, 'account.journal', { name: 'Arch Pur', code: 'ARCP', type: 'purchase', company_id: 1, active: false, default_account_id: purJ1.default_account_id, invoice_sequence_prefix: 'ARP/' });
+  db = archPur.db;
+
+  const syncApply = (base, next, opts = { isAdmin: false }) => applyDiff(base, diffDb(base, next), opts);
+  const rawMove = (base, vals) => {
+    const id = (base.seq?.['account.move'] ?? 0) + 1;
+    return {
+      ...base,
+      seq: { ...base.seq, 'account.move': id },
+      records: { ...base.records, 'account.move': [...base.records['account.move'], { id, name: '/', state: 'draft', ...vals }] },
+    };
+  };
+  const patchMove = (base, id, vals) => ({
+    ...base,
+    records: { ...base.records, 'account.move': base.records['account.move'].map((m) => (m.id === id ? { ...m, ...vals } : m)) },
+  });
+
+  // Rejected creates through diffDb + applyDiff({ isAdmin: false })
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: saleJ1.id })), /Journal must be of type purchase/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_refund', company_id: 1, journal_id: saleJ1.id })), /Journal must be of type purchase/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: bankJ1.id })), /Journal must be of type purchase/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'out_invoice', company_id: 1, journal_id: purJ1.id })), /Journal must be of type sale/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'out_refund', company_id: 1, journal_id: miscJ1.id })), /Journal must be of type sale/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: co2Pur.id })), /select a record shared with or belonging to this company|Journal belongs to another company/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: archPur.id })), /Select an active journal for this company and document type/);
+  assert.throws(() => syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: 999999 })), /Selected journal does not exist/);
+
+  // Accepted creates through diffDb + applyDiff({ isAdmin: false })
+  const billDb = syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: 1, journal_id: purJ1.id }));
+  const billId = billDb.seq['account.move'];
+  assert.equal(read(billDb, 'account.move', billId).journal_id, purJ1.id);
+  const invDb = syncApply(billDb, rawMove(billDb, { move_type: 'out_invoice', company_id: 1, journal_id: saleJ1.id }));
+  assert.equal(read(invDb, 'account.move', invDb.seq['account.move']).journal_id, saleJ1.id);
+  const entryDb = syncApply(invDb, rawMove(invDb, { move_type: 'entry', company_id: 1, journal_id: bankJ1.id }));
+  assert.equal(read(entryDb, 'account.move', entryDb.seq['account.move']).journal_id, bankJ1.id);
+
+  // Rejected writes on an existing move (changing journal_id, move_type, or company_id)
+  assert.throws(() => syncApply(billDb, patchMove(billDb, billId, { journal_id: saleJ1.id })), /Journal must be of type purchase/);
+  assert.throws(() => syncApply(billDb, patchMove(billDb, billId, { move_type: 'out_invoice' })), /Journal must be of type sale/);
+  assert.throws(() => syncApply(billDb, patchMove(billDb, billId, { journal_id: co2Pur.id })), /select a record shared with or belonging to this company|Journal belongs to another company/);
+  assert.throws(() => syncApply(billDb, patchMove(billDb, billId, { company_id: comp2.id, journal_id: co1Pur.id })), /select a record shared with or belonging to this company|Journal belongs to another company/);
+
+  // Rejected write on company-specific move changing company_id away from its company-specific journal
+  const co2BillDb = syncApply(db, rawMove(db, { move_type: 'in_invoice', company_id: comp2.id, journal_id: co2Pur.id }));
+  const co2BillId = co2BillDb.seq['account.move'];
+  assert.throws(() => syncApply(co2BillDb, patchMove(co2BillDb, co2BillId, { company_id: 1 })), /select a record shared with or belonging to this company|Journal belongs to another company/);
+
+  // Accepted write (e.g. changing ref on valid move)
+  const editedDb = syncApply(billDb, patchMove(billDb, billId, { ref: 'OK-REF' }));
+  assert.equal(read(editedDb, 'account.move', billId).ref, 'OK-REF');
+});
+
+test('sync applyDiff rejects documents.document with missing or inaccessible res_model/res_id and accepts valid linked records', () => {
+  let db = seed();
+  const currencyId = read(db, 'res.company', 1).currency_id;
+  const comp2 = createCompany(db, { name: 'Hidden Branch', currency_id: currencyId });
+  const co2Exp = create(comp2.db, 'account.account', { code: '600051', name: 'Co2 Exp', account_type: 'expense', company_id: comp2.id });
+  const co2Pur = create(co2Exp.db, 'account.journal', { name: 'Co2 Pur', code: 'C2P', type: 'purchase', company_id: comp2.id, default_account_id: co2Exp.id, invoice_sequence_prefix: 'C2P/' });
+  const co2Bill = create(co2Pur.db, 'account.move', { move_type: 'in_invoice', company_id: comp2.id, journal_id: co2Pur.id, state: 'draft' });
+  const co1Pur = search(co2Bill.db, 'account.journal').find((j) => j.type === 'purchase' && (!j.company_id || j.company_id === 1));
+  const co1Bill = create(co2Bill.db, 'account.move', { move_type: 'in_invoice', company_id: 1, journal_id: co1Pur.id, state: 'draft' });
+  db = co1Bill.db;
+
+  const rawDoc = (base, vals) => {
+    const id = (base.seq?.['documents.document'] ?? 0) + 1;
+    return {
+      ...base,
+      seq: { ...base.seq, 'documents.document': id },
+      records: { ...base.records, 'documents.document': [...base.records['documents.document'], { id, name: 'att.pdf', file: file('att.pdf'), folder: 'finance', ...vals }] },
+    };
+  };
+  const syncApply = (base, next, opts = { isAdmin: false }) => applyDiff(base, diffDb(base, next), opts);
+
+  // Missing target record
+  assert.throws(
+    () => syncApply(db, rawDoc(db, { company_id: 1, res_model: 'account.move', res_id: 99999 })),
+    /Linked record does not exist/,
+  );
+  // Half-specified link
+  assert.throws(
+    () => syncApply(db, rawDoc(db, { company_id: 1, res_model: 'account.move', res_id: null })),
+    /Linked model and record ID must both be set/,
+  );
+  // Cross-company link (doc in company 1 pointing to move in company 2)
+  assert.throws(
+    () => syncApply(db, rawDoc(db, { company_id: 1, res_model: 'account.move', res_id: co2Bill.id })),
+    /Linked record belongs to another company/,
+  );
+  // Inaccessible company via companies option
+  assert.throws(
+    () => syncApply(db, rawDoc(db, { company_id: 1, res_model: 'account.move', res_id: co2Bill.id }), { isAdmin: false, companies: new Set([1]) }),
+    /No access to this company's account\.move records/,
+  );
+
+  // Accepted: doc in company 1 pointing to existing move in company 1
+  const validDoc = syncApply(db, rawDoc(db, { company_id: 1, res_model: 'account.move', res_id: co1Bill.id }), { isAdmin: false, companies: new Set([1]) });
+  const createdDoc = read(validDoc, 'documents.document', validDoc.seq['documents.document']);
+  assert.equal(createdDoc.res_model, 'account.move');
+  assert.equal(createdDoc.res_id, co1Bill.id);
+
+  // Reject updating an existing valid document to point at a non-existent record
+  const brokenUpdate = {
+    ...validDoc,
+    records: { ...validDoc.records, 'documents.document': validDoc.records['documents.document'].map((d) => (d.id === createdDoc.id ? { ...d, res_id: 99999 } : d)) },
+  };
+  assert.throws(() => syncApply(validDoc, brokenUpdate, { isAdmin: false }), /Linked record does not exist/);
+});
+
+test('uploadMoves only digitizes server-accepted PDF/image MIME types and attaches other files silently', async () => {
+  let db = seed();
+  const digitizedFiles = [];
+  const docFile = (name, type) => ({
+    name,
+    type,
+    size: 2,
+    data: `data:${type};base64,AQI=`,
+  });
+  const mixed = [
+    docFile('bill.pdf', 'application/pdf'),
+    docFile('scan.png', 'image/png'),
+    docFile('items.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+    docFile('ubl.xml', 'application/xml'),
+    docFile('notes.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
+  ];
+  const result = await uploadMoves(mixed, options, {
+    getDb: () => db,
+    commit: async (next) => {
+      const assigned = assignIds(db, diffDb(db, next));
+      db = applyDiff(db, assigned.diff, { isAdmin: false });
+      return { ok: true, remapped: assigned.remapped };
+    },
+    ai: true,
+    digitize: async ({ id, file: f }) => {
+      digitizedFiles.push({ id, name: f.name, type: f.type });
+      assert.ok(BILL_DIGITIZE_MIME_TYPES.has(f.type));
+      return { ok: true };
+    },
+  });
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.ids.length, 5);
+  assert.deepEqual(digitizedFiles.map((d) => d.name), ['bill.pdf', 'scan.png']);
+  for (const [i, id] of result.ids.entries()) {
+    assert.equal(read(db, 'account.move', id).state, 'draft');
+    const doc = search(db, 'documents.document').find((d) => d.res_model === 'account.move' && d.res_id === id);
+    assert.equal(doc.file.name, mixed[i].name);
+  }
+  await assert.rejects(
+    () => digitizeBill(db, { id: result.ids[2], file: { name: 'items.xlsx', type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: 'AQI=' } }),
+    /Upload a PDF or an image/,
+  );
+});
+
+test('server-side sync and documents.document enforce the 2 MB per-file limit', () => {
+  const db = seed();
+  const over2MbBytes = MAX_BINARY_BYTES + 1;
+  const over2MbB64 = Buffer.alloc(over2MbBytes, 65).toString('base64');
+  const over2MbDataUrl = `data:application/pdf;base64,${over2MbB64}`;
+  // Base64 length (~2.67 MB) is under the generic 3 MB string cap, but decoded size exceeds 2 MB.
+  assert.ok(over2MbDataUrl.length < 3 * 1024 * 1024);
+
+  const nextId = (db.seq?.['documents.document'] ?? 0) + 1;
+  const spoofedDocDb = {
+    ...db,
+    seq: { ...db.seq, 'documents.document': nextId },
+    records: {
+      ...db.records,
+      'documents.document': [
+        ...db.records['documents.document'],
+        { id: nextId, name: 'too-big.pdf', folder: 'finance', company_id: 1, file: { name: 'too-big.pdf', type: 'application/pdf', size: 10, data: over2MbDataUrl } },
+      ],
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, spoofedDocDb), { isAdmin: false }), /Invalid value for documents\.document\.file/);
+  assert.throws(() => create(db, 'documents.document', { name: 'too-big.pdf', folder: 'finance', file: { name: 'too-big.pdf', type: 'application/pdf', size: 10, data: over2MbDataUrl } }), /File is larger than 2 MB/);
+
+  const exact2Mb = largeFile('exact-2mb.pdf', MAX_BINARY_BYTES);
+  const exactDocDb = create(db, 'documents.document', { name: 'exact-2mb.pdf', folder: 'finance', company_id: 1, file: exact2Mb }).db;
+  const saved = applyDiff(db, diffDb(db, exactDocDb), { isAdmin: false });
+  assert.equal(read(saved, 'documents.document', exactDocDb.seq['documents.document']).file.name, 'exact-2mb.pdf');
+});
+
+test('ActionView hides Upload button and ignores file drops when user cannot create model or journal relation is ambiguous', async () => {
+  let db = seed();
+  const currencyId = read(db, 'res.company', 1).currency_id;
+  const comp2 = createCompany(db, { name: 'Co2', currency_id: currencyId });
+  const exp2 = create(comp2.db, 'account.account', { code: '600060', name: 'Co2 Exp', account_type: 'expense', company_id: comp2.id });
+  const j2 = create(exp2.db, 'account.journal', { name: 'Co2 Bills', code: 'C2B', type: 'purchase', company_id: comp2.id, default_account_id: exp2.id, invoice_sequence_prefix: 'C2B/' });
+  db = setCompanies(j2.db, { current: 1, allowed: [1, comp2.id] });
+  const mainPurchase = read(db, 'res.company', 1).default_purchase_journal_id;
+
+  // 1. Ambiguous journal relation hides Upload button and ignores drop
+  const ambCtx = await mountActionView(db, { base: '#/accounting/bills', leafKey: 'bills', query: `view=list&rel=journal_id:${mainPurchase},${j2.id}` });
+  try {
+    assert.equal(ambCtx.uploadInput(), undefined, 'Upload input is hidden when journal relation is ambiguous');
+    const main = allFind(ambCtx.host, (n) => n.tagName === 'MAIN')[0];
+    let prevented = false;
+    await ambCtx.React.act(async () => {
+      props(main).onDragOver({ dataTransfer: { types: ['Files'] }, preventDefault: () => { prevented = true; } });
+      props(main).onDrop({ dataTransfer: { files: [{ name: 'drop.pdf', type: 'application/pdf', size: 12 }] }, preventDefault: () => { prevented = true; } });
+    });
+    assert.equal(prevented, false, 'Drop handling is disabled when journal relation is ambiguous');
+    assert.equal(ambCtx.getServerDb().records['account.move'].length, db.records['account.move'].length);
+  } finally {
+    await ambCtx.done();
+  }
+
+  // 2. Non-accounting user cannot create account.move: both New and Upload are hidden and drop is ignored
+  const roCtx = await mountActionView(db, {
+    base: '#/accounting/bills',
+    leafKey: 'bills',
+    query: 'view=list',
+    session: { name: 'Sales User', isAdmin: false, apps: ['sales'], integrations: { ai: false } },
+  });
+  try {
+    assert.equal(roCtx.uploadInput(), undefined, 'Upload input is hidden when user cannot create model');
+    const newBtn = allFind(roCtx.host, (n) => n.tagName === 'A' && props(n)?.href?.includes('/new'));
+    assert.equal(newBtn.length, 0, 'New button is hidden for the same condition');
+    const main = allFind(roCtx.host, (n) => n.tagName === 'MAIN')[0];
+    let prevented = false;
+    await roCtx.React.act(async () => {
+      props(main).onDragOver({ dataTransfer: { types: ['Files'] }, preventDefault: () => { prevented = true; } });
+      props(main).onDrop({ dataTransfer: { files: [{ name: 'drop.pdf', type: 'application/pdf', size: 12 }] }, preventDefault: () => { prevented = true; } });
+    });
+    assert.equal(prevented, false, 'Drop handling is disabled when user cannot create model');
+  } finally {
+    await roCtx.done();
+  }
+
+  // 3. Readonly model definition (same condition as New button) hides Upload and ignores drop
+  const prevReadonly = models['account.move'].readonly;
+  models['account.move'].readonly = true;
+  const defRoCtx = await mountActionView(db, { base: '#/accounting/bills', leafKey: 'bills', query: 'view=list' });
+  try {
+    assert.equal(defRoCtx.uploadInput(), undefined);
+    const newBtn = allFind(defRoCtx.host, (n) => n.tagName === 'A' && props(n)?.href?.includes('/new'));
+    assert.equal(newBtn.length, 0);
+  } finally {
+    models['account.move'].readonly = prevReadonly;
+    await defRoCtx.done();
+  }
 });

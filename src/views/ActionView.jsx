@@ -1,9 +1,9 @@
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { useEffect, useState } from 'react';
-import { models, viewsOf } from '../models/index.js';
+import { models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
 import { PagerButtons, readOptionalCols, SimulatedNote } from '../ui.jsx';
-import { commit, getDb, getUser, serverAction, useDb } from '../store.js';
+import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
 import { appOpen } from '../access.js';
 import { FollowUpBatchResultModal, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
@@ -146,7 +146,11 @@ export function ActionView({ leaf, base, params }) {
     const target = def.openHash?.(records.find((r) => r.id === id));
     location.hash = target ?? `${base}/${id}?view=${view}${relQ}`;
   };
-  const newHref = def.readonly ? null : `${base}/new?view=${view}${relQ}`;
+  const user = getUser();
+  const canCreate = !def.readonly && (!isServer() || !user || user.isAdmin || !user.apps?.length
+    || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
+  const newHref = canCreate ? `${base}/new?view=${view}${relQ}` : null;
+  const canUpload = Boolean(uploadType && view === 'list' && newHref && !ambiguousJournalRel);
   const defaults = { ...leaf.defaults, ...(search.rel && models[model].fields[search.rel.field] ? { [search.rel.field]: search.rel.id } : {}) };
   const statementImport = model === 'account.bank.statement.line' && !!def.importFile;
   const importJournals = statementImport && !defaults.journal_id
@@ -177,9 +181,8 @@ export function ActionView({ leaf, base, params }) {
       <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={win.prev == null} nextDisabled={win.next == null} onPrev={() => goTo(win.prev)} onNext={() => goTo(win.next)} />
     </span>
   );
-  const user = getUser();
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
-    .filter((a) => (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
+    .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
   const applyActionResult = (res) => {
     if (res?.go) {
       if (res.db) commit(res.db);
@@ -202,7 +205,7 @@ export function ActionView({ leaf, base, params }) {
         getDb(),
         wizard.ids,
         hasEmail && live ? { ...values, live: true } : values,
-        { defaults: leaf?.defaults ?? {} },
+        { defaults: leaf?.defaults ?? {}, user },
       );
       const nextDb = res?.db ?? (res && !('db' in res) && !('go' in res) && !('message' in res) && !('results' in res) ? res : null);
       if (nextDb) {
@@ -293,7 +296,7 @@ export function ActionView({ leaf, base, params }) {
             );
           }
           if (action.wizard) {
-            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {} }) : action.wizard;
+            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {}, user }) : action.wizard;
             if (spec) {
               setWizard({ action, ids, allIds: ids, spec, error: null, hasRecordingError: false, recordingError: null });
               return;
@@ -319,7 +322,7 @@ export function ActionView({ leaf, base, params }) {
             if (duration == null) return;
             options = duration;
           }
-          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {} });
+          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {}, user });
           if (res && typeof res.then === 'function') {
             return res.then(applyActionResult, (e) => alert(t(e.message)));
           }
@@ -374,9 +377,9 @@ export function ActionView({ leaf, base, params }) {
     );
   }
   return (
-    <main className="action" onDragOver={(e) => { if (uploadType && view === 'list' && e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={(e) => { if (uploadType && view === 'list' && e.dataTransfer.files.length) { e.preventDefault(); moveUpload.upload(e.dataTransfer.files); } }}>
+    <main className="action" onDragOver={(e) => { if (canUpload && e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={(e) => { if (canUpload && e.dataTransfer.files.length) { e.preventDefault(); moveUpload.upload(e.dataTransfer.files); } }}>
       <ControlPanel model={model} title={leaf.label} newHref={newHref} base={`${base}?${relQ.slice(1)}`.replace(/\?$/, '')}
-        view={view} search={search} setSearch={setSearch} extra={extra} besideNew={uploadType && view === 'list' ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
+        view={view} search={search} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}

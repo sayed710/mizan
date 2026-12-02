@@ -1,21 +1,20 @@
 import { create, read } from '../orm.js';
 import { currentCompany } from '../models/company.js';
+import { BILL_DIGITIZE_MIME_TYPES, moveJournalError } from '../models/accounting.js';
 import { models } from '../models/index.js';
 import { resolveDocumentJournal } from '../models/ledger.js';
 import { diffDb } from '../sync.js';
-import { cleanValue } from '../validate.js';
+import { MAX_BINARY_BYTES, binaryByteLength, cleanValue } from '../validate.js';
 
 export const MAX_SERVER_DIFF_BYTES = 5 * 1024 * 1024;
 export const MAX_UPLOAD_BATCH_BYTES = 4.5 * 1024 * 1024;
 const MAX_SINGLE_DIFF_BYTES = MAX_SERVER_DIFF_BYTES - 16 * 1024;
-const MAX_RAW_FOR_ENCODED = Math.floor((3 * 1024 * 1024 - 'data:;base64,'.length) / 4) * 3;
 const encoder = new TextEncoder();
 const utf8Bytes = (value) => encoder.encode(JSON.stringify(value)).length;
 const formatFileError = (file, message) => (file?.name ? `${file.name}: ${message}` : message);
 
 function resolveUploadTarget(db, { moveType, companyId, journalId }) {
   if (!['in_invoice', 'out_invoice'].includes(moveType)) throw new Error('Invalid document type');
-  const expectedType = moveType === 'in_invoice' ? 'purchase' : 'sale';
   const allowedCompanies = db.settings?.allowed_company_ids ?? [currentCompany(db)];
   const explicitJournal = journalId !== undefined && journalId !== null;
   let journal = null;
@@ -43,7 +42,7 @@ function resolveUploadTarget(db, { moveType, companyId, journalId }) {
   if (!explicitJournal) {
     journal = resolveDocumentJournal(db, { move_type: moveType, company_id: targetCompanyId }, { required: true });
   }
-  if (journal.type !== expectedType || (journal.company_id && journal.company_id !== targetCompanyId) || journal.active === false) {
+  if (moveJournalError(db, { move_type: moveType, company_id: targetCompanyId, journal_id: journal.id }, null, { requireActive: true })) {
     throw new Error('Select an active journal for this company and document type');
   }
   return { companyId: targetCompanyId, journal };
@@ -52,6 +51,8 @@ function resolveUploadTarget(db, { moveType, companyId, journalId }) {
 function validateUploadedFile(file) {
   if (!file || typeof file !== 'object') throw new Error('Could not read file');
   if (!String(file.name ?? '').trim()) throw new Error('Name is required');
+  const bytes = binaryByteLength(file);
+  if (bytes !== null && bytes > MAX_BINARY_BYTES) throw new Error('File is larger than 2 MB');
   cleanValue(models['documents.document'].fields.file, file, 'documents.document.file');
 }
 
@@ -143,6 +144,7 @@ export async function uploadMoves(files, options, { getDb, commit, ai, digitize,
       }
       if (ai && options.moveType === 'in_invoice') {
         for (const { id, file } of chunkItems) {
+          if (!BILL_DIGITIZE_MIME_TYPES.has(file.type)) continue;
           try {
             const result = await digitize({ model: 'account.move', id, draft_only: true, file: { name: file.name, type: file.type, data: file.data.split(',')[1] } });
             if (result?.ok === false) throw new Error(result.error || 'Could not save changes');
@@ -155,7 +157,7 @@ export async function uploadMoves(files, options, { getDb, commit, ai, digitize,
   };
 
   for (const rawFile of list) {
-    if (readFile && Number.isFinite(rawFile?.size) && rawFile.size > MAX_RAW_FOR_ENCODED) {
+    if (readFile && Number.isFinite(rawFile?.size) && rawFile.size > MAX_BINARY_BYTES) {
       errors.push(formatFileError(rawFile, 'File is larger than 2 MB'));
       continue;
     }

@@ -1,7 +1,8 @@
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { search } from '../orm.js';
 import { today } from '../models/index.js';
-import { useDb, commit, getDb, getUser } from '../store.js';
+import { useDb, commit, getDb, getUser, isServer } from '../store.js';
+import { models, readOnlyForApps, writableModelsForApps } from '../models/index.js';
 import { appOpen } from '../access.js';
 import { t } from '../i18n.js';
 import { money, display } from '../ui.jsx';
@@ -78,12 +79,12 @@ function OnlineSyncControls({ sync, journalId, primary = false }) {
 }
 
 /** Journal card: the journal's figures and the shortcuts Odoo puts on it. */
-function JournalCard({ card, companyId, canConfigure }) {
+function JournalCard({ card, companyId, canConfigure, canCreateMove }) {
   const moveUpload = useMoveUpload({ moveType: card.kind === 'purchase' ? 'in_invoice' : 'out_invoice', companyId, journalId: card.journal.id });
   // A journal whose card cannot be computed keeps its title and shows why, so the rest of the dashboard still renders.
   if (card.kind === 'error') {
     return (
-      <section className="panel journal-card journal-card-error">
+      <section className={`panel journal-card journal-card-error${card.journal.color ? ` journal-color-${card.journal.color}` : ''}`}>
         <h2>{card.journal.name}</h2>
         <p className="journal-error" role="alert">{t(card.error)}</p>
       </section>
@@ -106,7 +107,7 @@ function JournalCard({ card, companyId, canConfigure }) {
       ['Late', card.late, card.lateAmount, `${list}&filter=overdue`],
     ];
     return (
-      <section className="panel journal-card">
+      <section className={`panel journal-card${card.journal.color ? ` journal-color-${card.journal.color}` : ''}`}>
         <h2><a href={list}>{card.journal.name}</a></h2>
         {optionsDisclosure}
         {empty ? (
@@ -122,14 +123,14 @@ function JournalCard({ card, companyId, canConfigure }) {
           </dl>
         )}
         <RateNote count={card.unratedCount} />
-        {empty && !sale ? (
+        {canCreateMove && (empty && !sale ? (
           <UploadButton {...moveUpload} className="btn primary sm" />
         ) : (
           <>
             <a className="btn primary sm" href={actionHref}>{t(actionLabel)}</a>
             {!empty && <UploadButton {...moveUpload} />}
           </>
-        )}
+        ))}
         {empty && (
           sale ? (
             <div className="journal-onboarding">
@@ -158,7 +159,7 @@ function JournalCard({ card, companyId, canConfigure }) {
     const empty = !card.hasPosted && !card.toReconcile;
     const isStatement = isStatementJournal(card.kind);
     return (
-      <section className="panel journal-card">
+      <section className={`panel journal-card${card.journal.color ? ` journal-color-${card.journal.color}` : ''}`}>
         <h2><a href={list}>{card.journal.name}</a></h2>
         {optionsDisclosure}
         {empty ? (
@@ -224,7 +225,7 @@ function JournalCard({ card, companyId, canConfigure }) {
     );
   }
   return (
-    <section className="panel journal-card">
+    <section className={`panel journal-card${card.journal.color ? ` journal-color-${card.journal.color}` : ''}`}>
       <h2><a href={list}>{card.journal.name}</a></h2>
       {optionsDisclosure}
       <dl>
@@ -242,7 +243,10 @@ function JournalCard({ card, companyId, canConfigure }) {
 export function Dashboard() {
   const db = companyViewDb(useDb());
   const activeCompanyId = currentCompany(db);
-  const canConfigure = appOpen(db, getUser(), 'accounting');
+  const user = getUser();
+  const canConfigure = appOpen(db, user, 'accounting');
+  const canCreateMove = !models['account.move']?.readonly && (!isServer() || !user || user.isAdmin || !user.apps?.length
+    || (writableModelsForApps(user.apps).has('account.move') && !readOnlyForApps(user.apps)?.has('account.move')));
   const invoices = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === 'out_invoice');
   const kpi = invoiceKpis(db, today().slice(0, 7));
   const byPartner = kpi.topCustomers;
@@ -269,7 +273,7 @@ export function Dashboard() {
           </a>
         ))}
       </div>
-      <div className="journal-cards">{journalCards(db).map((c) => <JournalCard key={c.journal.id} card={c} companyId={c.journal.company_id ?? activeCompanyId} canConfigure={canConfigure} />)}</div>
+      <div className="journal-cards">{journalCards(db).map((c) => <JournalCard key={c.journal.id} card={c} companyId={c.journal.company_id ?? activeCompanyId} canConfigure={canConfigure} canCreateMove={canCreateMove} />)}</div>
       <div className="dash-grid">
         <section className="panel">
           <h2>{t('Monthly invoiced')}</h2>

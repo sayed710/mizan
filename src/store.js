@@ -19,6 +19,7 @@ let user = null;
 let db = null;
 let confirmed = null; // last state the server acknowledged
 let generation = 0; // bumped when a save fails, so saves queued on top of it are dropped
+let lastFailure = null; // { generation, error } for the most recent failed save
 const enqueue = createQueue(); // saves and polls, in order
 // Which database generation this browser last synced with; the server refuses edits made before a restore.
 let epoch = null;
@@ -88,7 +89,10 @@ async function api(path, body, headers = {}) {
     ? { credentials: 'same-origin', headers }
     : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'mizan', ...(path === '/api/diff' && epoch ? { 'X-Mizan-Epoch': epoch } : {}) }, body: JSON.stringify(body) });
   const nextEpoch = res.headers.get('x-mizan-epoch') ?? epoch;
-  if (epoch && nextEpoch !== epoch) generation++; // drop edits queued against the replaced database
+  if (epoch && nextEpoch !== epoch) {
+    generation++; // drop edits queued against the replaced database
+    lastFailure = null;
+  }
   epoch = nextEpoch;
   const isJson = res.headers.get('content-type')?.includes('application/json');
   const data = isJson ? await res.json() : null;
@@ -111,6 +115,7 @@ const pollFailed = (e) => console.warn('Mizan: refresh failed, will retry', e);
 
 /** Detect the backend; resolves to { mode, user }. A non-JSON answer means no backend (static/dev hosting). */
 export async function initStore() {
+  lastFailure = null;
   let session = null;
   try {
     session = await api('/api/session');
@@ -145,6 +150,17 @@ export const isServer = () => mode === 'server';
 const remaps = [];
 const pending = new Set();
 
+const endSentence = (s) => (!s || /[.!?؟…]$/.test(s) ? s : `${s}.`);
+
+/** Combine a save failure reason with localized rollback and redo guidance. */
+export function withRollbackNotice(message, { subsequentSkipped = false } = {}) {
+  const parts = [];
+  if (message) parts.push(endSentence(message));
+  if (subsequentSkipped) parts.push(t('Subsequent edits were not saved.'));
+  parts.push(t('Showing the last saved data; please redo any edits made since.'));
+  return parts.join(' ');
+}
+
 /**
  * Apply a pure ORM transition: optimistic locally, then synced (server) or persisted (local).
  * Returns a promise of { ok, error } that settles once the server has accepted or refused the change, so callers
@@ -169,14 +185,18 @@ export function commit(next, { quiet = false } = {}) {
     db = confirmed ?? db;
     notify();
     const error = t(message);
-    if (!quiet) alert(`${error} ${t('Showing the last saved data; please redo any edits made since.')}`);
-    return { ok: false, error };
+    lastFailure = { generation, error };
+    if (!quiet) alert(withRollbackNotice(error));
+    return { ok: false, error, rolledBack: true, generation };
   };
   pending.add(job);
   return enqueue(async () => {
     pending.delete(job);
     if (isEmptyDiff(job.diff)) return { ok: true };
-    if (gen !== generation) return { ok: false, error: t('Could not save changes') }; // built on top of a failed save
+    if (gen !== generation) {
+      const cause = lastFailure?.generation === generation ? lastFailure.error : null;
+      return { ok: false, error: t('Could not save changes'), skipped: true, ...(cause ? { cause } : {}), generation }; // built on top of a failed save
+    }
     const r = await api('/api/diff', job.diff);
     dbTag = null;
     if (r.ok) {
@@ -255,7 +275,7 @@ export async function restoreBackup(backup, confirm) {
 export async function resetDemo() {
   if (mode === 'local') return commit(await demoData());
   const r = await api('/api/reset', { confirm: 'RESET' });
-  if (r.ok) { db = confirmed = r.data; dbTag = null; notify(); } else alert(r.data?.error ?? 'Reset failed');
+  if (r.ok) { db = confirmed = r.data; dbTag = null; lastFailure = null; notify(); } else alert(r.data?.error ?? 'Reset failed');
 }
 
 export async function login(loginName, password) {

@@ -10,7 +10,7 @@ import { isIP } from 'node:net';
 import { request as httpsRequest } from 'node:https';
 import { createHash, randomBytes } from 'node:crypto';
 import { models } from '../src/models/index.js';
-import { postMove } from '../src/models/accounting.js';
+import { BILL_DIGITIZE_MIME_TYPES, postMove } from '../src/models/accounting.js';
 import { create, messagesOf, postNote, read, search, write } from '../src/orm.js';
 import { addShipping, orderWeight } from '../src/models/logistics.js';
 import { markSms, normalizePhone, queueSms } from '../src/models/sms.js';
@@ -165,7 +165,7 @@ export async function aiDraft(db, user, { model, id, instruction }) {
 
 // ---- bill digitization (OCR): Claude reads an uploaded vendor bill into a draft bill ----
 const MAX_DOC_BASE64 = 4 * 1024 * 1024; // ≈3 MB file
-const DOC_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
+const DOC_TYPES = BILL_DIGITIZE_MIME_TYPES;
 const BILL_TOOL = {
   name: 'record_bill',
   description: 'Record the fields read from the vendor bill document.',

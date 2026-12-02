@@ -322,9 +322,10 @@ test('Finding 1 / JE-11 regression: Reset to Draft never cancels an ordinary dra
   const origMove = read(db, 'account.move', posted.id);
 
   // 1. Create ordinary draft credit note (auto_post 'no' from refund flow)
+  const saleJournal = search(db, 'account.journal').find((j) => j.type === 'sale' && (!j.company_id || j.company_id === 1));
   const cn = create(db, 'account.move', {
     move_type: 'out_refund',
-    journal_id: misc.id,
+    journal_id: saleJournal.id,
     company_id: 1,
     reversed_entry_id: origMove.id,
     auto_post: 'no',
