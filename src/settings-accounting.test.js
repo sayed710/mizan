@@ -164,12 +164,12 @@ test('Accounting Settings writes every shown setting to the active res.company r
     // Invalid input is rejected before writing without corrupting res.company.
     await change('tax_start_date', 'not-a-date');
     assert.equal(read(ctx.getDb(), 'res.company', secondCompanyId).tax_start_date, '2026-01-01');
-    const status = find(ctx.host, (n) => props(n)?.role === 'status');
+    const status = find(ctx.host, (n) => props(n)?.role === 'alert');
     assert.match(status?.textContent ?? '', /valid date/i);
 
     await change('tax_calculation_rounding_method', 'bogus_rounding');
     assert.equal(read(ctx.getDb(), 'res.company', secondCompanyId).tax_calculation_rounding_method, 'round_per_line');
-    const status2 = find(ctx.host, (n) => props(n)?.role === 'status');
+    const status2 = find(ctx.host, (n) => props(n)?.role === 'alert');
     assert.match(status2?.textContent ?? '', /rounding method/i);
 
     // Creating a tax with wrong type cannot bypass companyGuard.
