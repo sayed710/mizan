@@ -72,7 +72,9 @@ test('Reports navigation resets custom Journal Audit period before rendering a c
   } finally { await React.act(async () => root.unmount()); }
 });
 
-test('reports exclude legacy company-less assets and budgets when another company is selected', async () => {
+test('reports exclude legacy company-less assets and budgets when another company is selected', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom();
   globalThis.location = { hash: '#/accounting' };
   const React = await import('react');
@@ -103,9 +105,14 @@ test('reports exclude legacy company-less assets and budgets when another compan
     await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'analytic' } })));
     assert.match(textOf(host), /Second analytic/); assert.match(textOf(host), /222\.00/); assert.doesNotMatch(textOf(host), /999\.00|1,221\.00/);
   } finally { await React.act(async () => root.unmount()); }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('local Audit Trail excludes other company and deleted record messages', async () => {
+test('local Audit Trail excludes other company and deleted record messages', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom(); globalThis.location = { hash: '#/accounting' };
   const React = await import('react'); const { createRoot } = await import('react-dom/client');
   const { initStore, getDb, commit } = await import('./store.js'); await initStore(); const base = getDb();
@@ -118,6 +125,9 @@ test('local Audit Trail excludes other company and deleted record messages', asy
   try { await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'audit' } })));
     assert.match(textOf(host), /Message 72/); assert.doesNotMatch(textOf(host), /Message 71|Message 73/);
   } finally { await React.act(async () => root.unmount()); }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('local Audit Trail does not assign unknown deleted history to company one', async () => {
@@ -134,7 +144,9 @@ test('local Audit Trail does not assign unknown deleted history to company one',
   } finally { await React.act(async () => root.unmount()); }
 });
 
-test('local Audit Trail keeps older selected-company history behind 501 foreign messages', async () => {
+test('local Audit Trail keeps older selected-company history behind 501 foreign messages', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom(); globalThis.location = { hash: '#/accounting' };
   const React = await import('react'); const { createRoot } = await import('react-dom/client');
   const { initStore, getDb, commit } = await import('./store.js'); await initStore(); const base = getDb();
@@ -150,9 +162,14 @@ test('local Audit Trail keeps older selected-company history behind 501 foreign 
     assert.match(textOf(host), /Older selected history/);
     assert.doesNotMatch(textOf(host), /Foreign history/);
   } finally { await React.act(async () => root.unmount()); }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('local Audit Trail retains deleted record history only for its company', async () => {
+test('local Audit Trail retains deleted record history only for its company', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { makeEl } = setupDom(); globalThis.location = { hash: '#/accounting' };
   const React = await import('react'); const { createRoot } = await import('react-dom/client');
   const { initStore, getDb, commit } = await import('./store.js'); const { postTracking, unlink } = await import('./orm.js');
@@ -168,6 +185,9 @@ test('local Audit Trail retains deleted record history only for its company', as
   try { await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'audit' } })));
     assert.match(textOf(host), /Second deleted history/); assert.doesNotMatch(textOf(host), /First deleted history/);
   } finally { await React.act(async () => root.unmount()); }
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('Inalterability report hides period controls and explains its all-time scope', async () => {

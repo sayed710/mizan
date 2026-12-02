@@ -14,11 +14,16 @@ test('one batched diff cannot overbook an event', () => {
   assert.throws(() => applyDiff(db, { upserts: { 'event.registration': regs }, deletes: {} }), /sold out/);
 });
 
-test('a staff member cannot hold overlapping bookings, even at different start times', () => {
+test('a staff member cannot hold overlapping bookings, even at different start times', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { db, id } = create(seed(), 'appointment.type', { name: 'Call', duration: 60, capacity: 1 });
   const first = create(db, 'appointment.booking', { name: 'A', type_id: id, staff_id: 2, start: '2027-03-01T10:00', end: '2027-03-01T11:00' });
   assert.throws(() => create(first.db, 'appointment.booking', { name: 'B', type_id: id, staff_id: 2, start: '2027-03-01T10:30', end: '2027-03-01T11:30' }), /already booked/);
   assert.ok(create(first.db, 'appointment.booking', { name: 'B', type_id: id, staff_id: 2, start: '2027-03-01T11:00', end: '2027-03-01T12:00' }).id);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('an overdue rental still out keeps its units busy', () => {

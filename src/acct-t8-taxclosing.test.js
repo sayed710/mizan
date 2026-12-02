@@ -681,7 +681,9 @@ test('TAX-8: resolveTaxGroupAccount throws when configured account is invalid (a
   assert.ok(spec.lines.some((l) => l.account_id === env.defPayableAccId));
 });
 
-test('TAX-8: closing entry balances and payable equals report.payable with rounding difference across two groups', () => {
+test('TAX-8: closing entry balances and payable equals report.payable with rounding difference across two groups', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const env = setupBaseTaxClosingEnv(seed());
   let { db } = env;
 
@@ -797,6 +799,9 @@ test('TAX-8: closing entry balances and payable equals report.payable with round
   // Tax accounts completely cleared
   assert.equal(accountBalanceUpTo(synced, tax1OutAcc.id, '2027-01-31'), 0);
   assert.equal(accountBalanceUpTo(synced, tax2OutAcc.id, '2027-01-31'), 0);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('TAX-8: paying a return with group-configured payable accounts settles every closing obligation', () => {
@@ -1065,7 +1070,9 @@ test('TAX-8: tax unit settlement clears member group-account obligations across 
   assert.equal(memberSettlementMove.line_ids.find((l) => l.account_id === memIcRec.id)?.debit, 25);
 });
 
-test('TAX-13: per-line exclusion works when included/excluded rows share an account and when invoice/refund flags differ', () => {
+test('TAX-13: per-line exclusion works when included/excluded rows share an account and when invoice/refund flags differ', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const env = setupBaseTaxClosingEnv(seed());
   let { db } = env;
 
@@ -1164,6 +1171,9 @@ test('TAX-13: per-line exclusion works when included/excluded rows share an acco
   assert.equal(closeB.line_ids.find((l) => l.account_id === sharedSaleAcc.id)?.debit, 10);
   // Refund debit of +4 remains unclosed on sharedSaleAcc
   assert.equal(accountBalanceUpTo(syncedB, sharedSaleAcc.id, '2027-06-30'), 4);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('TAX-13: use_in_tax_closing stored defaults on create, migration v60, and strict stored-value read', () => {

@@ -150,7 +150,7 @@ test('FIN-5 canonical: single reportReviewMode helper enforces priority (explici
 test('FIN-7: Journals filter is multi-select on P&L, Balance Sheet, Cash Flow, and Executive Summary', async () => {
   let db = seed();
   db = { ...db, records: { ...db.records, 'account.move': [], 'account.payment': [] } };
-  const date = `${today().slice(0, 4)}-05-10`;
+  const date = today();
   db = postEntry(db, { journal: 'MISC', company: 1, date, lines: [{ account: '101401', debit: 100 }, { account: '400000', credit: 100 }] }).db;
   db = postEntry(db, { journal: 'SAL', company: 1, date, lines: [{ account: '101401', debit: 200 }, { account: '400000', credit: 200 }] }).db;
   db = postEntry(db, { journal: 'BNK1', company: 1, date, lines: [{ account: '101401', debit: 400 }, { account: '400000', credit: 400 }] }).db;
@@ -530,7 +530,7 @@ test('Qodo 1: targetCompanyIds with explicit company rule and Company=all only s
 
 test('Qodo 2: Cash flow with a bank journal filter resolves invoice income accounts from unfiltered company db', async () => {
   let db = seed();
-  const date = addDays(today(), -2);
+  const date = today();
   const period = { from: addDays(today(), -7), to: addDays(today(), 7) };
 
   // Customer invoice in sales journal (INV)
