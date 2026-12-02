@@ -19,7 +19,9 @@ test('the public site lists published types with staff names and no emails', () 
   assert.ok(!JSON.stringify(publicSite(db).appointments).includes('@'));
 });
 
-test('the slots endpoint returns availableSlots computed on the server', () => {
+test('the slots endpoint returns availableSlots computed on the server', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { db, id } = published();
   const type = read(db, 'appointment.type', id);
   const out = publicSlots(db, String(id), new URLSearchParams({ from: '2027-03-01', staff: '3' }), NOW);
@@ -27,9 +29,14 @@ test('the slots endpoint returns availableSlots computed on the server', () => {
   assert.deepEqual(out.body.slots, availableSlots(db, type, { from: '2027-03-01', days: 14, staffId: 3, now: NOW }));
   assert.equal(out.body.slots.length, 14);
   assert.equal(publicSlots(db, '9999', new URLSearchParams(), NOW).status, 404);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
-test('a booked slot is refused to the next visitor and the answer carries the meeting link', () => {
+test('a booked slot is refused to the next visitor and the answer carries the meeting link', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { db, id } = published();
   const body = { type_id: id, staff_id: 2, start: '2027-03-01T09:00', name: 'Hala', email: 'hala@example.com', answers: [{ question: 'Topic?', answer: 'Desks' }] };
   const ok = publicBook(db, body, NOW);
@@ -44,4 +51,7 @@ test('a booked slot is refused to the next visitor and the answer carries the me
   assert.match(publicBook(db, { ...body, answers: [] }, NOW).body.error, /Please answer/);
   const slots = publicSlots(ok.db, String(id), new URLSearchParams({ from: '2027-03-01', staff: '2' }), NOW).body.slots[0].times.map((t) => t.start);
   assert.ok(!slots.includes('2027-03-01T09:00'));
+  } finally {
+    t.mock.timers.reset();
+  }
 });

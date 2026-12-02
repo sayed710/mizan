@@ -14,6 +14,7 @@ import { taxesByTax } from './models/finance.js';
 import {currentCompany} from './models/company.js';
 import { customerStatement } from './models/reports.js';
 import { recordAnalyses } from './models/analysis.js';
+import { today } from './models/common.js';
 
 const runBtn = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 
@@ -414,7 +415,7 @@ test('Item 3: Customer Statement scopes to company and defaults to current compa
   const partner = create(db, 'res.partner', { name: 'Multi-Company Client' });
   db = partner.db;
 
-  const yr = (db.records['account.move']?.[0]?.invoice_date ?? '2026').slice(0, 4);
+  const yr = today().slice(0, 4);
 
   // Company 1: Invoice of 100
   const inv1 = create(db, 'account.move', {
