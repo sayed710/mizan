@@ -135,8 +135,12 @@ test('DEF-1: Generate Entries opens confirmation step with editable period end d
       await ctx.React.act(async () => {
         reactProps(periodSelect).onChange({ target: { value: 'custom' } });
       });
+      const fromInput = find(ctx.host, (n) => n.tagName === 'INPUT' && reactProps(n)?.['aria-label'] === 'From');
       const toInput = find(ctx.host, (n) => n.tagName === 'INPUT' && reactProps(n)?.['aria-label'] === 'To');
-      assert.ok(toInput, 'Custom period To input rendered');
+      assert.ok(fromInput && toInput, 'Custom period From/To inputs rendered');
+      await ctx.React.act(async () => {
+        reactProps(fromInput).onChange({ target: { value: '2026-01-01' } });
+      });
       await ctx.React.act(async () => {
         reactProps(toInput).onChange({ target: { value: '2026-03-31' } });
       });
@@ -441,10 +445,18 @@ test('DEF-1: pending server save in Generate Entries blocks dismissal and stale 
     assert.equal(diffRequests.length, 1, 'Repeat submit blocked while pending');
     assert.ok(find(host, (n) => reactProps(n)?.role === 'dialog'), 'Dialog must remain open while save is pending');
 
-    // Switch context period so activeGenerateWizard changes, then open a replacement wizard (wizard 2).
+    // Switch context period to a distinct explicit end date so activeGenerateWizard changes regardless of today's date, then open a replacement wizard (wizard 2).
     const periodSelect = find(host, (n) => n.tagName === 'SELECT' && reactProps(n)?.value === 'year');
     await React.act(async () => {
-      reactProps(periodSelect).onChange({ target: { value: 'month' } });
+      reactProps(periodSelect).onChange({ target: { value: 'custom' } });
+    });
+    const fromInput2 = find(host, (n) => n.tagName === 'INPUT' && reactProps(n)?.['aria-label'] === 'From');
+    const toInput2 = find(host, (n) => n.tagName === 'INPUT' && reactProps(n)?.['aria-label'] === 'To');
+    await React.act(async () => {
+      reactProps(fromInput2).onChange({ target: { value: '2026-01-01' } });
+    });
+    await React.act(async () => {
+      reactProps(toInput2).onChange({ target: { value: '2026-03-31' } });
     });
     const generateBtn2 = find(host, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Generate Entries');
     await React.act(async () => {
@@ -464,14 +476,15 @@ test('DEF-1: pending server save in Generate Entries blocks dismissal and stale 
     assert.ok(dialog2AfterErr, 'Replacement wizard stays open after stale error');
     assert.equal(find(dialog2AfterErr, (n) => reactProps(n)?.role === 'alert'), null, 'Stale error must not populate replacement wizard');
 
-    // Repeat the isolation check for a stale SUCCESS response: start save in 'month', switch to 'custom', open wizard 3, resolve wizard 2 with 200 OK.
+    // Repeat the isolation check for a stale SUCCESS response: start save in '2026-03-31', switch to '2026-06-30', open wizard 3, resolve wizard 2 with 200 OK.
     await React.act(async () => {
       reactProps(dialog2AfterErr).onSubmit({ preventDefault: () => {} });
     });
     assert.equal(diffRequests.length, 2, 'Wizard 2 started its own server save');
 
+    const toInput3 = find(host, (n) => n.tagName === 'INPUT' && reactProps(n)?.['aria-label'] === 'To');
     await React.act(async () => {
-      reactProps(periodSelect).onChange({ target: { value: 'custom' } });
+      reactProps(toInput3).onChange({ target: { value: '2026-06-30' } });
     });
     const generateBtn3 = find(host, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Generate Entries');
     await React.act(async () => {

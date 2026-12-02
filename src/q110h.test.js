@@ -229,7 +229,9 @@ test('Finding 20: direct creation without explicit company resolves active compa
 // -----------------------------------------------------------------------------
 // Finding 21: Annual reports lose their table formatting
 // -----------------------------------------------------------------------------
-test('Finding 21: renderAnnualReportHtml styles tables with approved classes that survive strict sanitization', async () => {
+test('Finding 21: renderAnnualReportHtml styles tables with approved classes that survive strict sanitization', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+  try {
   const { sanitizeHtml } = await import('./HtmlEditor.jsx');
   const db = seed();
   globalThis.DOMParser = createMockDomParser();
@@ -258,6 +260,9 @@ test('Finding 21: renderAnnualReportHtml styles tables with approved classes tha
   assert.ok(sanitized.includes('class="section-header"'));
   assert.ok(sanitized.includes('class="total-row"'));
   assert.ok(sanitized.includes('class="grand-total-row"'));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 // -----------------------------------------------------------------------------

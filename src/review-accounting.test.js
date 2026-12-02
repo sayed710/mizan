@@ -7,9 +7,14 @@ import { accountId, invoiceLines, journalId } from './models/ledger.js';
 import { lockedSettlementInvariant } from './models/finance.js';
 import { payMove, postMove } from './models/accounting.js';
 import { installments } from './models/terms.js';
-import { rateAt } from './models/currency.js';
+import { rateAt, upsertCurrencyRate } from './models/currency.js';
 
 const cents = (n) => Math.round(n * 100);
+// rates are seeded explicitly so the test does not depend on today's date
+const seedSarRate = (db, date = '2026-10-01', rate = 3.75) => {
+  const sar = search(db, 'res.currency').find((c) => c.name === 'SAR');
+  return upsertCurrencyRate(db, sar.id, { date, rate });
+};
 
 test('review #1: negative invoice buckets always post nonnegative debit and credit', () => {
   const db = seed();
@@ -55,7 +60,7 @@ test('review #3: closed-year settlements require a backing entry after the lates
 });
 
 test('review #4: foreign term instalments and their company settlements conserve invoice totals', () => {
-  const db = seed();
+  const db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   const made = create(db, 'account.move', {
     move_type: 'out_invoice', partner_id: 3, currency_id: currency.id, invoice_date: '2026-10-01',
@@ -77,7 +82,7 @@ test('review #4: foreign term instalments and their company settlements conserve
 });
 
 test('review #5: foreign account buckets absorb rounding while preserving the counterpart total', () => {
-  const db = seed();
+  const db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   for (const move_type of ['out_invoice', 'in_invoice', 'out_refund', 'in_refund']) {
     const lines = invoiceLines(db, { move_type, journal_id: journalId(db, ['in_invoice', 'in_refund'].includes(move_type) ? 'BILL' : 'INV'), currency_id: currency.id, invoice_date: '2026-10-01', invoice_line_ids: [
@@ -90,7 +95,7 @@ test('review #5: foreign account buckets absorb rounding while preserving the co
 });
 
 test('posted invoices and refunds retain dated payment-term counterparts in both currencies', () => {
-  let db = seed();
+  let db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   const term = create(db, 'account.payment.term', { name: 'Two instalments', line_ids: [
     { value: 50, value_type: 'percent', nb_days: 0 }, { value: 50, value_type: 'percent', nb_days: 30 },
@@ -108,7 +113,7 @@ test('posted invoices and refunds retain dated payment-term counterparts in both
 });
 
 test('posted foreign invoice preserves zero-conversion account buckets', () => {
-  const db = seed();
+  const db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   const made = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 3, currency_id: currency.id, invoice_date: '2026-10-01', invoice_line_ids: [
     { qty: 1, price_unit: 0.02, tax: 0 }, { qty: 1, price_unit: 0.02, tax: 0, account_id: accountId(db, '450000') },
@@ -167,7 +172,7 @@ test('posted two-cent invoices and refunds never reverse an instalment in either
 });
 
 test('review #4: rounded invoice payment-term instalments conserve rounded document total', () => {
-  let db = seed();
+  let db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   const rounding = create(db, 'account.cash.rounding', {
     name: '0.05 UP',
@@ -203,7 +208,7 @@ test('review #4: rounded invoice payment-term instalments conserve rounded docum
 });
 
 test('review #4: second company foreign payment-term instalments conserve company and document currency', () => {
-  let db = seed();
+  let db = seedSarRate(seed());
   const currency = search(db, 'res.currency').find((c) => c.name === 'SAR');
   const c2 = create(db, 'res.company', { name: 'Second Co', currency_id: db.settings.base_currency_id }); db = c2.db;
   for (const [code, type] of [['121000', 'asset_receivable'], ['400000', 'income']]) {
