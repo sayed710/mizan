@@ -18,6 +18,7 @@ import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
+import { cents } from './money.js';
 import { today, validDate } from './models/common.js';
 import { CHART, isLiquidityJournal, journalId, STOCK_CHART_ROLES } from './models/ledger.js';
 import { INCOTERMS_2020 } from './models/accounting.js';
@@ -30,6 +31,7 @@ import { deferredEntryTypeForKind, mapLegacyDeferredGenerationMethod, normalizeD
 import { formatTaxReturnName } from './models/taxreturn.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
+import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
 import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 
 export function migrateStages(db) {
@@ -2644,6 +2646,62 @@ MIGRATIONS.push({ version: 83, name: 'accounting-report-options', up: (db) => ({
 
 MIGRATIONS.push({ version: 84, name: 'statement-growth-directions', up: migrateStatementGrowthDirections });
 MIGRATIONS.push({ version: 85, name: 'indirect-cash-flow-account-tags', up: ensureIndirectCashFlowTags });
+
+/** Preserve legacy loan entries and account semantics while normalizing the cancelled state. */
+export function migrateLoans86(db) {
+  const loans = db.records['account.loan'];
+  if (!Array.isArray(loans)) return db;
+  return { ...db, records: { ...db.records, 'account.loan': loans.map((loan) => {
+    const line_ids = (loan.line_ids ?? []).map((line) => ({ ...line, generated_move_ids: line.generated_move_ids ?? (line.move_id ? [line.move_id] : []) }));
+    const interest = loan.interest == null && line_ids.length
+      ? line_ids.reduce((sum, line) => sum + cents(line.interest), 0) / 100
+      : loan.interest;
+    return {
+      ...loan,
+      ...(interest !== undefined ? { interest } : {}),
+      state: loan.state === 'cancel' ? 'cancelled' : loan.state,
+      line_ids,
+    };
+  }) } };
+}
+MIGRATIONS.push({ version: 86, name: 'loan-entry-history', up: migrateLoans86 });
+
+export const migrateJournalDashboardDisplay = (db) => ({
+  ...db,
+  records: {
+    ...db.records,
+    'account.journal': (db.records['account.journal'] ?? []).map((journal) => ({
+      ...journal,
+      color: journal.color ?? 0,
+      show_on_dashboard: journal.show_on_dashboard ?? true,
+    })),
+  },
+});
+
+MIGRATIONS.push({ version: 87, name: 'journal-dashboard-display', up: migrateJournalDashboardDisplay });
+
+MIGRATIONS.push({ version: 88, name: 'revaluation-defaults', up: (db) => {
+  const journalsById = new Map((db.records['account.journal'] ?? []).map((j) => [j.id, j]));
+  const accountsById = new Map((db.records['account.account'] ?? []).map((a) => [a.id, a]));
+  return {
+    ...db,
+    records: {
+      ...db.records,
+      'res.company': (db.records['res.company'] ?? []).map((c) => {
+        const defaultJournal = c.default_general_journal_id ? journalsById.get(c.default_general_journal_id) : null;
+        const expenseExchange = c.expense_currency_exchange_account_id ? accountsById.get(c.expense_currency_exchange_account_id) : null;
+        const incomeExchange = c.income_currency_exchange_account_id ? accountsById.get(c.income_currency_exchange_account_id) : null;
+        return {
+          ...c,
+          account_revaluation_journal_id: c.account_revaluation_journal_id ?? (isValidCompanyJournal(defaultJournal, c.id, 'general') ? defaultJournal.id : null),
+          account_revaluation_expense_provision_account_id: c.account_revaluation_expense_provision_account_id ?? (isValidCompanyAccount(expenseExchange, c.id) ? expenseExchange.id : null),
+          account_revaluation_income_provision_account_id: c.account_revaluation_income_provision_account_id ?? (isValidCompanyAccount(incomeExchange, c.id) ? incomeExchange.id : null),
+        };
+      }),
+    },
+  };
+} });
+
 MIGRATIONS.push({ version: 89, name: 'invoice-send-mail-templates', up: ensureInvoiceMailTemplates });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;

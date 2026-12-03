@@ -238,6 +238,9 @@ const patterns = {
   '{1} invoice(s) cannot be emailed because the partner has no email address: {2}.': 'لا يمكن إرسال {1} فاتورة بالبريد الإلكتروني لعدم وجود بريد إلكتروني للشريك: {2}.',
   '{1} invoice(s) have a partner with an invalid email address: {2}.': '{1} فاتورة لشريك لديه عنوان بريد إلكتروني غير صالح: {2}.',
   '{1}: {2} invoice(s)': '{1*}: {2} فاتورة',
+  'Clear the {1} of company {2} before archiving this journal or changing its type or company': 'امسح {1*} للشركة {2} قبل أرشفة دفتر اليومية أو تغيير نوعه أو شركته',
+  'files must contain between 1 and {1} items': 'يجب أن يحتوي حقل الملفات على ما بين 1 و{1} عنصر',
+  'Resequenced from {1} to {2}': 'تمت إعادة تسلسل القيد من {1} إلى {2}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

@@ -24,7 +24,7 @@ test('POS payment blocks repeated clicks and renders the authoritative server re
       calls++;
       assert.ok(JSON.parse(opts.body).request_key);
       await waiting;
-      return response({ id: 999, name: 'POS/server', total: 123.45 });
+      return response({ id: 999, name: 'POS/server', total: 123.45, receipt_lines: [{ product_name: 'Test Product', qty: 2, tax_receipt_label: 'VAT-A' }] });
     }
     throw new Error(`Unexpected request ${url}`);
   };
@@ -49,6 +49,8 @@ test('POS payment blocks repeated clicks and renders the authoritative server re
     await React.act(async () => { await Promise.all([first, second]); });
     assert.equal(calls, 1);
     assert.ok(find(host, (n) => n.textContent?.includes('123.45')), 'receipt shows the server total rather than the pre-request cart calculation');
+    assert.ok(find(host, (n) => n.textContent?.includes('Test Product')), 'receipt shows the synthetic receipt line product name');
+    assert.ok(find(host, (n) => n.textContent?.includes('VAT-A')), 'receipt shows the synthetic receipt line tax receipt label');
   } finally {
     finish();
     await React.act(async () => root.unmount());

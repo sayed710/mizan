@@ -3,7 +3,7 @@ import { companyCurrencyRecord, roundCurrency } from '../money.js';
 import { read, search } from '../orm.js';
 import { amounts } from '../models/common.js';
 import { posCashRounding } from '../models/configured-account.js';
-import { closeSession, openSession, payOrder, posOrderTotal, priceLines, sessionTotals, startSession } from '../models/pos.js';
+import { closeSession, openSession, payOrder, posOrderTotal, posReceiptLines, priceLines, sessionTotals, startSession } from '../models/pos.js';
 import { posCategories, posPaymentMethods, posProducts } from '../models/posplus.js';
 import { commit, getDb, isServer, serverAction, useDb } from '../store.js';
 import { t } from '../i18n.js';
@@ -178,7 +178,13 @@ export function Pos() {
           preset_id: presetId ?? null,
         });
         commit(booked);
-        receipt = { id, name: read(booked, 'pos.order', id).name, total: total ?? roundMoney(read(booked, 'pos.order', id).amount_total + (Number(read(booked, 'pos.order', id).rounding_difference) || 0)) };
+        const order = read(booked, 'pos.order', id);
+        receipt = {
+          id,
+          name: order.name,
+          total: total ?? roundMoney(order.amount_total + (Number(order.rounding_difference) || 0)),
+          receipt_lines: posReceiptLines(booked, order),
+        };
       }
     } catch (e) {
       alert(e.message);
@@ -218,6 +224,15 @@ export function Pos() {
           <h2>{receipt.name}</h2>
           <p className="big">{money(receipt.total)}</p>
           <p className="muted">{t(receipt.method)}</p>
+          {receipt.receipt_lines?.length ? (
+            <div className="receipt-lines">
+              {receipt.receipt_lines.map((line, idx) => (
+                <div key={idx} className="receipt-line muted">
+                  <span>{`${line.qty} x ${line.product_name}${line.tax_receipt_label ? ` (${line.tax_receipt_label})` : ''}`}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
           <div className="row">
             <button type="button" className="btn" onClick={() => window.print()}>{t('Print')}</button>
             <a className="btn" href={`#/pos/orders/${receipt.id}`}>{t('Orders')}</a>

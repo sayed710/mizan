@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { updateSettings, write } from '../orm.js';
-import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb } from '../store.js';
+import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
 import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
@@ -231,18 +231,18 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.account_check_printing_layout !== undefined && vals.account_check_printing_layout !== null && !['none', 'top', 'middle', 'bottom'].includes(vals.account_check_printing_layout)) {
     return 'Select a valid check layout';
   }
-  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id']) {
+  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const journal = (db.records['account.journal'] ?? []).find((x) => x.id === vals[field]);
     if (!journal || journal.active === false || journal.type !== 'general' || (journal.company_id && journal.company_id !== company.id)) {
       return 'Select an active general journal belonging to this company';
     }
   }
-  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id']) {
+  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
     if (!account || account.active === false || (account.company_id && account.company_id !== company.id)) {
-      return 'Select an active deferred account belonging to this company';
+      return 'Select an active account belonging to this company';
     }
   }
   for (const field of ['generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method']) {
@@ -508,6 +508,18 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
               </SettingRow>
             </div>
           )}
+          {['account_revaluation_journal_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id'].some(hasField) && (
+            <div className="settings-block">
+              <h3>{t('Revaluation')}</h3>
+              {[['account_revaluation_journal_id', 'Revaluation Journal', generalJournals, false], ['account_revaluation_expense_provision_account_id', 'Expense Provision Account', companyAccounts, true], ['account_revaluation_income_provision_account_id', 'Income Provision Account', companyAccounts, true]].filter(([field]) => hasField(field)).map(([field, label, choices, isAccount]) => (
+                <SettingRow key={field} id={field} label={label} description="Default for currency adjustment entries.">
+                  <select id={field} disabled={readOnly || !company} value={company?.[field] ?? ''} onChange={(e) => onWriteCompany({ [field]: e.target.value ? Number(e.target.value) : null })}>
+                    <option value="">{t('None')}</option>{choices.map((choice) => <option key={choice.id} value={choice.id}>{isAccount && choice.code ? `${choice.code} ${choice.name}` : choice.name}</option>)}
+                  </select>
+                </SettingRow>
+              ))}
+            </div>
+          )}
         </>
       )}
 
@@ -574,15 +586,17 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
         </div>
       )}
 
-      <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
-        <input
-          id="group_warning_sale"
-          type="checkbox"
-          checked={db.settings?.group_warning_sale === true}
-          disabled={readOnly}
-          onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
-        />
-      </SettingRow>
+      <div className="settings-block">
+        <SettingRow id="group_warning_sale" label="Sale Warnings" description="Show customer and product warnings on quotations, sales orders, and customer invoices.">
+          <input
+            id="group_warning_sale"
+            type="checkbox"
+            checked={db.settings?.group_warning_sale === true}
+            disabled={readOnly}
+            onChange={(e) => commit(updateSettings(getDb(), { group_warning_sale: e.target.checked }))}
+          />
+        </SettingRow>
+      </div>
 
       {(hasField('account_use_credit_limit') || hasField('account_default_credit_limit')) && (
         <div className="settings-block" data-block="credit_limit">
@@ -884,6 +898,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
 export function Settings() {
   const db = useDb();
   const [status, setStatus] = useState(null);
+  const [error, setError] = useState(null);
   const company = (db.records['res.company'] ?? []).find((c) => c.id === currentCompany(db).id);
   const total = Object.values(db.records).reduce((s, recs) => s + recs.length, 0);
   // The server keeps company-wide settings for administrators; others see them read-only instead of edits that vanish.
@@ -899,15 +914,16 @@ export function Settings() {
   };
   const restore = async (file) => {
     setStatus(null);
+    setError(null);
     let data;
     try {
       data = JSON.parse(await file.text());
     } catch {
-      setStatus(t('Invalid backup file.'));
+      setError(t('Invalid backup file.'));
       return;
     }
     if (!isServer()) {
-      if (!isDb(data)) { setStatus(t('Invalid backup file.')); return; }
+      if (!isDb(data)) { setError(t('Invalid backup file.')); return; }
       if (confirm(t('Replace all data in this browser with the backup?'))) { commit(migrate(data)); setStatus(t('Backup restored.')); }
       return;
     }
@@ -919,20 +935,32 @@ export function Settings() {
       await restoreBackup(data, 'RESTORE');
       setStatus(t('Backup restored.'));
     } catch (e) {
-      setStatus(`${t('Backup not restored')}: ${e.message}`);
+      setError(`${t('Backup not restored')}: ${e.message}`);
     }
   };
   const canReplaceData = !isServer() || getUser()?.isAdmin;
+  const writeStateRef = useRef({ seq: 0, failedGen: null, minSeq: 0 });
   const writeCompany = (vals) => {
     if (!company) return;
     const currentDb = getDb();
-    const error = validateCompanySettingWrite(currentDb, company, vals);
-    if (error) { setStatus(t(error)); return; }
+    const validationError = validateCompanySettingWrite(currentDb, company, vals);
+    if (validationError) { setError(t(validationError)); return; }
     try {
-      setStatus(null);
-      commit(write(currentDb, 'res.company', company.id, vals));
+      const seq = ++writeStateRef.current.seq;
+      if (writeStateRef.current.failedGen !== null) {
+        writeStateRef.current.minSeq = seq;
+        writeStateRef.current.failedGen = null;
+      }
+      setError(null);
+      commit(write(currentDb, 'res.company', company.id, vals), { quiet: true })?.then?.((r) => {
+        if (!r || r.ok || seq < writeStateRef.current.minSeq) return;
+        writeStateRef.current.failedGen = r.generation ?? null;
+        const reason = r.cause ?? r.error;
+        if (!reason) return;
+        setError(withRollbackNotice(reason, { subsequentSkipped: Boolean(r.skipped) }));
+      });
     } catch (e) {
-      setStatus(t(e.message));
+      setError(t(e.message));
     }
   };
 
@@ -940,6 +968,12 @@ export function Settings() {
     <main className="action settings">
       <div className="control-panel"><h1 className="cp-title">{t('General Settings')}</h1></div>
       <section className="sheet settings-sheet">
+        {error && (
+          <div className="alert settings-alert" role="alert">
+            <span>{error}</span>
+            <button type="button" className="settings-alert-close" aria-label={t('Close')} onClick={() => setError(null)}>×</button>
+          </div>
+        )}
         {readOnly && <p className="muted">{t('Only administrators can change company settings.')}</p>}
         <div className="field">
           <label htmlFor="company">{t('Company Name')}</label>

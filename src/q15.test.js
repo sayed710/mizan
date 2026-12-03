@@ -105,7 +105,7 @@ test('Qodo 2: revalueForeignBalances runtime error informs user to set default g
     invoice_line_ids: [{ name: 'Receivable line', qty: 1, price_unit: 100, tax: 0 }],
   });
   const posted = postMove(invoice.db, invoice.id);
-  const unconfigured = write(posted, 'res.company', 1, { default_general_journal_id: null });
+  const unconfigured = write(posted, 'res.company', 1, { default_general_journal_id: null, account_revaluation_journal_id: null });
 
   // Company has foreign exposure needing adjustment, but no default general journal
   assert.throws(

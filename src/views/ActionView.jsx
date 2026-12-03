@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { models, viewsOf } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
 import { PagerButtons, readOptionalCols, SimulatedNote } from '../ui.jsx';
-import { commit, getDb, getUser, serverAction, useDb } from '../store.js';
+import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
 import { appOpen } from '../access.js';
 import { FollowUpBatchResultModal, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
@@ -158,7 +158,7 @@ export function ActionView({ leaf, base, params }) {
   );
   const user = getUser();
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
-    .filter((a) => (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
+    .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
   const applyActionResult = (res) => {
     if (res?.go) {
       if (res.db) commit(res.db);
@@ -181,7 +181,7 @@ export function ActionView({ leaf, base, params }) {
         getDb(),
         wizard.ids,
         hasEmail && live ? { ...values, live: true } : values,
-        { defaults: leaf?.defaults ?? {} },
+        { defaults: leaf?.defaults ?? {}, user },
       );
       const nextDb = res?.db ?? (res && !('db' in res) && !('go' in res) && !('message' in res) && !('results' in res) ? res : null);
       if (nextDb) {
@@ -273,7 +273,7 @@ export function ActionView({ leaf, base, params }) {
             );
           }
           if (action.wizard) {
-            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {} }) : action.wizard;
+            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {}, user }) : action.wizard;
             if (spec) {
               setWizard({ action, ids, allIds: ids, spec, error: null, hasRecordingError: false, recordingError: null });
               return;
@@ -299,7 +299,7 @@ export function ActionView({ leaf, base, params }) {
             if (duration == null) return;
             options = duration;
           }
-          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {} });
+          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {}, user });
           if (res && typeof res.then === 'function') {
             return res.then(applyActionResult, (e) => alert(t(e.message)));
           }
