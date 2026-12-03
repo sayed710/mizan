@@ -361,8 +361,8 @@ test('AST-5 Reports.jsx Depreciation renders 14 Odoo columns, analytic filter, g
     assert.deepEqual(csvRowsUngrouped[0], ['', '', '', '', '', 'Assets', '', '', '', 'Depreciation', '', '', '', '']);
     assert.deepEqual(csvRowsUngrouped[1], [
       '', 'Acquisition Date', 'First Depreciation', 'Method', 'Duration / Rate',
-      'Opening', 'Additions', 'Disposals', 'Closing',
-      'Opening', 'Additions', 'Disposals', 'Closing',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
       'Book Value',
     ]);
 
@@ -401,4 +401,193 @@ test('AST-5 Reports.jsx Depreciation renders 14 Odoo columns, analytic filter, g
   } finally {
     await React.act(async () => root.unmount());
   }
+});
+
+test('AST-5 depreciationReport keeps an asset disposed inside the period even without posted depreciation lines', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+
+  // Land disposed inside the period: it never had a depreciation line.
+  const land = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Disposed Land',
+    acquisition_date: '2026-02-01',
+    original_value: 5000,
+    method: 'no_depreciation',
+  });
+  db = confirmAsset(land.db, read(land.db, 'account.asset', land.id));
+  db = disposeAsset(db, read(db, 'account.asset', land.id), { date: '2026-06-30', saleValue: 0 });
+
+  // Land disposed before the period keeps the previous treatment and stays out.
+  const oldLand = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Old Land',
+    acquisition_date: '2025-01-01',
+    original_value: 3000,
+    method: 'no_depreciation',
+  });
+  db = confirmAsset(oldLand.db, read(oldLand.db, 'account.asset', oldLand.id));
+  db = disposeAsset(db, read(db, 'account.asset', oldLand.id), { date: '2025-06-30', saleValue: 0 });
+
+  const report = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1);
+  const row = report.rows.find((r) => r.a.id === land.id);
+  assert.ok(row, 'the asset disposed inside the period is part of the schedule');
+  assertBlockInvariants(row);
+  assert.equal(row.assets_opening, 0);
+  assert.equal(row.assets_additions, 5000);
+  assert.equal(row.assets_disposals, 5000);
+  assert.equal(row.assets_closing, 0);
+  assert.equal(row.depreciation_closing, 0);
+  assert.equal(row.book, 0);
+  assert.equal(report.totals.assets_disposals, 5000, 'the disposal is part of the report totals');
+  assert.equal(report.totals.assets_closing, 0);
+  assert.ok(!report.rows.some((r) => r.a.id === oldLand.id), 'an asset disposed before the period stays out of the schedule');
+});
+
+test('AST-5 depreciationReport gives each analytic account its full share when an asset is allocated 100% in each of two plans', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const plans = db.records['account.analytic.plan'];
+  const projectsPlan = plans.find((plan) => plan.name === 'Projects');
+  const regionsPlan = plans.find((plan) => plan.name === 'Regions');
+  const alpha = create(db, 'account.analytic.account', { name: 'Alpha', company_id: 1, plan_id: projectsPlan.id });
+  const beta = create(alpha.db, 'account.analytic.account', { name: 'Beta', company_id: 1, plan_id: regionsPlan.id });
+  db = beta.db;
+
+  const asset = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Shared Machine',
+    acquisition_date: '2026-01-01',
+    original_value: 1000,
+    salvage_value: 0,
+    method: 'linear',
+    method_number: 5,
+    method_period: '12',
+    analytic_distribution: { [alpha.id]: 100, [beta.id]: 100 },
+  });
+  db = confirmAsset(asset.db, read(asset.db, 'account.asset', asset.id));
+  db = postDepreciation(db, read(db, 'account.asset', asset.id), '2026-12-31');
+
+  // The analytic ledger holds the full share of each plan.
+  const analyticLines = db.records['account.analytic.line']
+    .filter((line) => line.account_id === alpha.id || line.account_id === beta.id);
+  assert.equal(analyticLines.length, 2);
+  for (const line of analyticLines) {
+    assert.equal(Math.abs(line.amount), 200, 'the posted analytic line holds the full share of its plan');
+  }
+
+  const grouped = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1, { groupBy: 'analytic' });
+  const alphaGroup = grouped.groups.find((group) => group.id === alpha.id);
+  const betaGroup = grouped.groups.find((group) => group.id === beta.id);
+  assert.equal(alphaGroup.totals.assets_closing, 1000, 'the account of the first plan keeps its full share');
+  assert.equal(betaGroup.totals.assets_closing, 1000, 'the account of the second plan keeps its full share');
+  assert.equal(alphaGroup.totals.depreciation_closing, 200);
+  assert.equal(betaGroup.totals.depreciation_closing, 200);
+  // The two plans overlap on the same asset: the group subtotals add up to more than the
+  // grand total, which stays the value of the asset itself.
+  const groupedClosing = grouped.groups.reduce((sum, group) => sum + cents(group.totals.assets_closing), 0);
+  assert.equal(groupedClosing / 100, 2000, 'both plans carry the whole asset');
+  assert.equal(grouped.totals.assets_closing, 1000, 'the grand total is the value of the asset, counted once');
+  assert.equal(grouped.totals.depreciation_closing, 200);
+
+  const filtered = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1, { analyticAccountIds: [alpha.id] });
+  assert.equal(filtered.rows.length, 1);
+  assert.equal(filtered.totals.assets_closing, 1000, 'the analytic filter keeps the full share of the plan');
+  assert.equal(filtered.totals.depreciation_closing, 200);
+});
+
+test('AST-5 depreciationReport splits a three-cent depreciation 50/30/20 like the posted analytic lines', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const planId = db.records['account.analytic.plan'][0].id;
+  const first = create(db, 'account.analytic.account', { name: 'First', company_id: 1, plan_id: planId });
+  const second = create(first.db, 'account.analytic.account', { name: 'Second', company_id: 1, plan_id: planId });
+  const third = create(second.db, 'account.analytic.account', { name: 'Third', company_id: 1, plan_id: planId });
+  db = third.db;
+
+  const asset = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Tiny Tool',
+    acquisition_date: '2026-01-01',
+    original_value: 0.03,
+    salvage_value: 0,
+    method: 'linear',
+    method_number: 1,
+    method_period: '12',
+    analytic_distribution: { [first.id]: 50, [second.id]: 30, [third.id]: 20 },
+  });
+  db = confirmAsset(asset.db, read(asset.db, 'account.asset', asset.id));
+  db = postDepreciation(db, read(db, 'account.asset', asset.id), '2026-12-31');
+
+  const analyticLines = db.records['account.analytic.line']
+    .filter((line) => [first.id, second.id, third.id].includes(line.account_id));
+  assert.equal(analyticLines.length, 3);
+  for (const line of analyticLines) {
+    assert.equal(Math.abs(line.amount), 0.01, 'the posted analytic line holds one cent');
+  }
+
+  const filtered = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1, { analyticAccountIds: [third.id] });
+  assert.equal(filtered.rows.length, 1);
+  assert.equal(filtered.totals.depreciation_additions, 0.01, 'the last account of the plan still receives its cent');
+  assert.equal(filtered.totals.depreciation_closing, 0.01);
+  assert.equal(filtered.totals.inPeriod, 0.01);
+});
+
+test('AST-5 depreciationReport leaves the first depreciation blank for an asset closed by a reduction before any depreciation', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const asset = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Written Down Machine',
+    acquisition_date: '2026-01-01',
+    original_value: 1000,
+    salvage_value: 200,
+    already_depreciated: 800,
+    method: 'linear',
+    method_number: 5,
+    method_period: '12',
+  });
+  db = confirmAsset(asset.db, read(asset.db, 'account.asset', asset.id));
+  assert.equal((read(db, 'account.asset', asset.id).depreciation_ids ?? []).length, 0, 'the asset has no depreciation line');
+
+  db = modifyAsset(db, read(db, 'account.asset', asset.id), {
+    date: '2026-06-01',
+    valueChange: -200,
+    salvageValue: 0,
+    accountId: accountId(db, '680000'),
+  });
+  const closed = read(db, 'account.asset', asset.id);
+  assert.equal(closed.state, 'close', 'the reduction closed the asset');
+  assert.equal((closed.depreciation_ids ?? []).length, 0, 'the closed asset has no posted or remaining depreciation line');
+
+  const report = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1);
+  const row = report.rows.find((r) => r.a.id === asset.id);
+  assert.ok(row, 'the closed asset is part of the schedule');
+  assert.equal(row.first_depreciation, '', 'without a depreciation line there is no first depreciation date');
+});
+
+test('AST-5 depreciationReport shows the duration of a declining asset that kept its rate settings', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const declining = create(db, 'account.asset', {
+    ...accounts,
+    name: 'Old Press',
+    acquisition_date: '2026-01-01',
+    original_value: 1000,
+    salvage_value: 0,
+    method: 'degressive',
+    method_mode: 'rate',
+    method_rate: 0.25,
+    method_number: 4,
+    method_period: '12',
+    method_progress_factor: 0.3,
+  });
+  db = confirmAsset(declining.db, read(declining.db, 'account.asset', declining.id));
+  const board = read(db, 'account.asset', declining.id).depreciation_ids ?? [];
+  assert.equal(board.length, 4, 'the declining board runs on its duration, not on the rate');
+
+  const report = depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1);
+  const row = report.rows.find((r) => r.a.id === declining.id);
+  assert.equal(row.method, 'Declining');
+  assert.equal(row.duration, '4 Years', 'the schedule shows the duration the board uses');
 });

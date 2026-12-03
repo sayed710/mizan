@@ -23,7 +23,7 @@ import { valuationAccountingComparison, valuationReport } from '../models/valuat
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, t } from '../i18n.js';
-import { money, PagerButtons } from '../ui.jsx';
+import { formatDate, money, PagerButtons } from '../ui.jsx';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
 import { downloadCsv, downloadXml, tableToRows } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -1283,8 +1283,8 @@ function Depreciation({ db, period, companyId, analyticAccountIds, groupBy = '',
   const renderRow = (row, idx) => (
     <tr key={`${row.analytic_account_id ?? 'all'}-${row.a.id}-${idx}`} className="rep-detail">
       <td><a href={`#/open/account.asset/${row.a.id}`}>{row.a.name}</a></td>
-      <td>{row.a.acquisition_date || ''}</td>
-      <td>{row.first_depreciation || ''}</td>
+      <td>{row.a.acquisition_date ? formatDate(row.a.acquisition_date) : ''}</td>
+      <td>{row.first_depreciation ? formatDate(row.first_depreciation) : ''}</td>
       <td>{row.method ? t(row.method) : ''}</td>
       <td>{formatDepreciationDuration(row.duration)}</td>
       {DEPRECIATION_VALUE_KEYS.map((key) => <td key={key} className="num">{fmtMoney(row[key])}</td>)}
@@ -1417,8 +1417,8 @@ export const REPORTS = {
     Body: Depreciation,
     cols: [
       'Acquisition Date', 'First Depreciation', 'Method', 'Duration / Rate',
-      'Opening', 'Additions', 'Disposals', 'Closing',
-      'Opening', 'Additions', 'Disposals', 'Closing',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
       'Book Value',
     ],
   },
@@ -2510,11 +2510,11 @@ function ReportPage({ leaf, params }) {
                     <th className="num">{t('Opening')}</th>
                     <th className="num">{t('Additions')}</th>
                     <th className="num">{t('Disposals')}</th>
-                    <th className="num">{t('Closing')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
                     <th className="num">{t('Opening')}</th>
                     <th className="num">{t('Additions')}</th>
                     <th className="num">{t('Disposals')}</th>
-                    <th className="num">{t('Closing')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
                     <th className="num">{t('Book Value')}</th>
                   </tr>
                 </>

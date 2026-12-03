@@ -4,6 +4,7 @@ import { addDays, subtotal, today, validDate } from './common.js';
 import { journalId, journalItemIdentity, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
 import { cents } from '../money.js';
+import { allocateAnalyticShares, planOf } from '../analytic_distribution.js';
 import { configuredAccount } from './configured-account.js';
 import { currentCompany } from './company.js';
 import { toCompany } from './currency.js';
@@ -954,7 +955,8 @@ const REPORT_SUM_KEYS = [
 const formatReportDuration = (asset) => {
   const method = asset.method || 'linear';
   if (method === 'no_depreciation') return '';
-  if (asset.method_mode === 'rate' && Number(asset.method_rate) > 0) {
+  // Only the straight-line board runs on a rate; a declining board always uses its duration.
+  if (method === 'linear' && asset.method_mode === 'rate' && Number(asset.method_rate) > 0) {
     return `${Number((Number(asset.method_rate) * 100).toFixed(2))}%`;
   }
   const num = Number(asset.method_number);
@@ -962,30 +964,65 @@ const formatReportDuration = (asset) => {
   return `${num} ${String(asset.method_period ?? '12') === '1' ? 'Months' : 'Years'}`;
 };
 
-const analyticSharesForAsset = (asset) => {
-  const entries = Object.entries(asset.analytic_distribution ?? {})
-    .map(([k, v]) => [Number(k), Number(v)])
-    .filter(([id, pct]) => Number.isSafeInteger(id) && id > 0 && Number.isFinite(pct) && pct > 0);
-  if (entries.length === 0) return [{ id: null, pct: 100 }];
-  const totalPct = entries.reduce((s, [, pct]) => s + pct, 0);
-  if (totalPct < 100 - 1e-6) {
-    return [...entries.map(([id, pct]) => ({ id, pct })), { id: null, pct: 100 - totalPct }];
-  }
-  return entries.map(([id, pct]) => ({
-    id,
-    pct: totalPct > 100 + 1e-6 ? (pct / totalPct) * 100 : pct,
-  }));
+/** Plan key of the bucket holding the part of an asset that no analytic plan allocated. */
+const UNDEFINED_PLAN = 'undefined';
+
+/**
+ * The analytic shares of an asset: every analytic account with the plan that owns its
+ * percentage, plus the undefined bucket. The percentages of two plans are independent,
+ * exactly as analytic posting allocates them, so an asset allocated 100% in each of two
+ * plans gives each account its full share.
+ */
+const analyticSharesForAsset = (db, asset) => {
+  const accounts = new Map((db?.records?.['account.analytic.account'] ?? []).map((account) => [account.id, account]));
+  const entries = Object.entries(asset?.analytic_distribution ?? {})
+    .map(([key, value]) => [Number(key), Number(value)])
+    .filter(([id, pct]) => Number.isSafeInteger(id) && id > 0 && Number.isFinite(pct) && pct > 0 && accounts.get(id)?.plan_id)
+    .map(([id, pct]) => ({ id, pct, plan: planOf(accounts.get(id)) }));
+  if (!entries.length) return [{ id: null, plan: UNDEFINED_PLAN }];
+  return [...entries, { id: null, plan: UNDEFINED_PLAN }];
 };
 
+/**
+ * Split an amount across the analytic shares of an asset the way analytic posting does:
+ * every analytic account receives its own plan's rounded share, and the undefined bucket
+ * keeps the part of the amount that no plan allocated.
+ */
+const splitAmountByShares = (amount, shares) => {
+  const amounts = shares.map(() => 0);
+  const analytic = shares.map((share, index) => ({ share, index })).filter(({ share }) => share.id != null);
+  const parts = allocateAnalyticShares(amount, analytic.map(({ share }) => ({ pct: share.pct, plan: share.plan })));
+  let allocated = 0;
+  analytic.forEach(({ index }, position) => {
+    amounts[index] = parts[position];
+    allocated += parts[position];
+  });
+  const rest = amount - allocated;
+  shares.forEach((share, index) => {
+    if (share.id == null) amounts[index] = rest > 0 ? rest : 0;
+  });
+  return amounts;
+};
+
+/** Split a total in cents across the analytic shares of an asset. */
 const splitCentsByShares = (totalCents, shares) => {
   if (shares.length === 1) return [totalCents];
-  let allocated = 0;
-  return shares.map((share, idx) => {
-    if (idx === shares.length - 1) return totalCents - allocated;
-    const part = Math.round((totalCents * share.pct) / 100);
-    allocated += part;
-    return part;
-  });
+  return splitAmountByShares(totalCents / 100, shares).map((amount) => cents(amount));
+};
+
+/**
+ * Split posted depreciation lines across the analytic shares line by line, the way analytic
+ * posting allocates every journal line, so the report matches the analytic ledger instead
+ * of re-splitting an aggregate the ledger already allocated.
+ */
+const splitPostedLines = (lines, shares) => {
+  const totals = shares.map(() => 0);
+  for (const line of lines) {
+    splitAmountByShares(cents(line.amount) / 100, shares).forEach((amount, index) => {
+      totals[index] += cents(amount);
+    });
+  }
+  return totals;
 };
 
 const splitDepreciationRow = (row, shares) => {
@@ -997,17 +1034,17 @@ const splitDepreciationRow = (row, shares) => {
     : splitCentsByShares(cents(row.assets_disposals), shares);
   const ac = shares.map((_, i) => ao[i] + aa[i] - ad[i]);
 
-  const depOpen = splitCentsByShares(cents(row.depreciation_opening), shares);
-  const depAdd = splitCentsByShares(cents(row.depreciation_additions), shares);
-  const depDisp = cents(row.depreciation_closing) === 0
-    ? shares.map((_, i) => depOpen[i] + depAdd[i])
-    : splitCentsByShares(cents(row.depreciation_disposals), shares);
-  const depClose = shares.map((_, i) => depOpen[i] + depAdd[i] - depDisp[i]);
+  // The depreciation movements are allocated on the posted lines themselves, so the
+  // schedule matches the analytic ledger instead of re-splitting an aggregate.
+  const depOpen = row.analytic_depreciation.opening;
+  const depAdd = row.analytic_depreciation.additions;
+  const depDisp = row.analytic_depreciation.disposals;
+  const depClose = row.analytic_depreciation.closing;
 
   const book = shares.map((_, i) => ac[i] - depClose[i]);
   const orig = cents(row.original) === cents(row.assets_closing) ? ac : splitCentsByShares(cents(row.original), shares);
-  const acc = cents(row.accumulated) === cents(row.depreciation_closing) ? depClose : splitCentsByShares(cents(row.accumulated), shares);
-  const inp = splitCentsByShares(cents(row.inPeriod), shares);
+  const acc = row.analytic_depreciation.accumulated;
+  const inp = row.analytic_depreciation.in_period;
 
   return shares.map((share, i) => ({
     ...row,
@@ -1024,7 +1061,9 @@ const splitDepreciationRow = (row, shares) => {
     depreciation_additions: depAdd[i] / 100,
     depreciation_disposals: depDisp[i] / 100,
     depreciation_closing: depClose[i] / 100,
-  }));
+  // A fully allocated asset leaves the undefined bucket empty: it is not a report line.
+  })).filter((share) => share.analytic_account_id != null
+    || REPORT_SUM_KEYS.some((key) => cents(share[key]) !== 0));
 };
 
 const sumReportRows = (items) => Object.fromEntries(
@@ -1047,12 +1086,15 @@ export function depreciationReport(db, period, companyId = 'all', options = {}) 
     }
   }
   const hasInPeriod = (a) => (a.depreciation_ids ?? []).some((l) => l.posted && (!from || l.date >= from) && l.date <= to);
+  // An asset disposed inside the period belongs to the schedule even without a posted
+  // depreciation line, so its disposal shows up in the movements and the totals.
+  const disposedInPeriod = (a) => Boolean(a.disposal_date) && (!from || a.disposal_date >= from) && a.disposal_date <= to;
   const baseRows = allAssets.filter((a) => (
     (companyId === 'all' || (a.company_id ?? 1) === Number(companyId))
     && a.state !== 'cancel'
     && (includeDraft || a.state !== 'draft')
     && (!a.acquisition_date || a.acquisition_date <= to)
-    && (!a.disposal_date || a.disposal_date > to || hasInPeriod(a))
+    && (!a.disposal_date || a.disposal_date > to || hasInPeriod(a) || disposedInPeriod(a))
     && (!a.activation_date || a.activation_date > to || hasInPeriod(a))
   )).map((a) => {
     const childActDate = originActivationDate.get(a.id) ?? null;
@@ -1129,12 +1171,54 @@ export function depreciationReport(db, period, companyId = 'all', options = {}) 
       depClosingCents = depOpeningCents + depAdditionsCents - depDisposalsCents;
     }
 
-    const first_depreciation = a.depreciation_ids?.[0]?.date ?? (a.method === 'no_depreciation' ? '' : (a.prorata_date || a.acquisition_date || ''));
+    // The analytic shares of the asset and its depreciation movements, allocated on the
+    // posted lines the way analytic posting allocates every journal line.
+    const shares = analyticSharesForAsset(db, a);
+    const zeroSplit = () => shares.map(() => 0);
+    const beforeLines = from ? posted.filter((l) => l.date < from) : [];
+    const periodLines = posted.filter((l) => (!from || l.date >= from) && l.date <= to);
+    const alreadySplit = splitCentsByShares(alreadyDepCents, shares);
+    const beforeSplit = splitPostedLines(beforeLines, shares);
+    const periodSplit = splitPostedLines(periodLines, shares);
+    const accumulatedSplit = shares.map((_, i) => alreadySplit[i] + beforeSplit[i] + periodSplit[i]);
+    let depOpenSplit = zeroSplit();
+    let depAddSplit = zeroSplit();
+    let depDispSplit = zeroSplit();
+    let depCloseSplit = zeroSplit();
+    if (removedBeforeFrom) {
+      depAddSplit = postedInPeriodCents >= 0 ? periodSplit : periodSplit.map((value) => -value);
+      depDispSplit = depAddSplit;
+    } else if (acquiredBeforeFrom) {
+      depOpenSplit = shares.map((_, i) => alreadySplit[i] + beforeSplit[i]);
+      depAddSplit = postedInPeriodCents >= 0 ? periodSplit : zeroSplit();
+      const extraNegSplit = postedInPeriodCents < 0 ? periodSplit.map((value) => -value) : zeroSplit();
+      depDispSplit = depClosingCents === 0 ? shares.map((_, i) => depOpenSplit[i] + depAddSplit[i]) : extraNegSplit;
+      depCloseSplit = shares.map((_, i) => depOpenSplit[i] + depAddSplit[i] - depDispSplit[i]);
+    } else {
+      depAddSplit = accAtToCents >= 0 ? accumulatedSplit : zeroSplit();
+      const extraNegSplit = accAtToCents < 0 ? accumulatedSplit.map((value) => -value) : zeroSplit();
+      depDispSplit = depClosingCents === 0 ? shares.map((_, i) => depOpenSplit[i] + depAddSplit[i]) : extraNegSplit;
+      depCloseSplit = shares.map((_, i) => depOpenSplit[i] + depAddSplit[i] - depDispSplit[i]);
+    }
+    const analyticDepreciation = {
+      opening: depOpenSplit,
+      additions: depAddSplit,
+      disposals: depDispSplit,
+      closing: depCloseSplit,
+      accumulated: activated ? zeroSplit() : accumulatedSplit,
+      in_period: periodSplit,
+    };
+
+    // The first depreciation is the date of a real scheduled or posted line: an asset
+    // whose board is empty, closed by a reduction before any depreciation, has none.
+    const first_depreciation = (a.depreciation_ids ?? []).map((l) => l.date).filter(Boolean).sort()[0] ?? '';
     const method = REPORT_METHOD_LABELS[a.method || 'linear'] ?? (a.method || 'Straight Line');
     const duration = formatReportDuration(a);
 
     return {
       a,
+      shares,
+      analytic_depreciation: analyticDepreciation,
       first_depreciation,
       method,
       duration,
@@ -1156,7 +1240,7 @@ export function depreciationReport(db, period, companyId = 'all', options = {}) 
   const selectedAnalytic = analyticAccountIds?.length ? new Set(analyticAccountIds.map(Number)) : null;
   const rows = selectedAnalytic
     ? baseRows.flatMap((row) => {
-        const matched = splitDepreciationRow(row, analyticSharesForAsset(row.a))
+        const matched = splitDepreciationRow(row, row.shares)
           .filter((share) => share.analytic_account_id != null && selectedAnalytic.has(share.analytic_account_id));
         if (matched.length === 0) return [];
         if (matched.length === 1) return [matched[0]];
@@ -1164,10 +1248,13 @@ export function depreciationReport(db, period, companyId = 'all', options = {}) 
       })
     : baseRows;
 
+  // The grand total is the value of the assets themselves: every analytic group holds the
+  // full allocation of its own plan, so the groups add up to more than the total when one
+  // asset is allocated in several plans at once.
   const totals = sumReportRows(rows);
   if (groupBy === 'analytic') {
     const splitRows = baseRows.flatMap((row) => {
-      const shares = splitDepreciationRow(row, analyticSharesForAsset(row.a));
+      const shares = splitDepreciationRow(row, row.shares);
       return selectedAnalytic
         ? shares.filter((share) => share.analytic_account_id != null && selectedAnalytic.has(share.analytic_account_id))
         : shares;
