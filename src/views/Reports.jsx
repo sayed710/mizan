@@ -19,11 +19,11 @@ import { commit, companiesOf, getDb, getUser, isServer, listAuditAll, serverActi
 import { appOpen } from '../access.js';
 import { AUDIT_MODELS, auditTrailToCsv, collectAuditTrailRows } from '../models/auditTrail.js';
 import { PAGE_SIZE, pageWindow } from './paging.js';
-import { valuationAccountingComparison, valuationReport } from '../models/valuation.js';
+import { valuationAccountingComparison, valuationByCategory, valuationProductLayers, valuationReport } from '../models/valuation.js';
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, t } from '../i18n.js';
-import { money, PagerButtons } from '../ui.jsx';
+import { formatDate, money, PagerButtons } from '../ui.jsx';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
 import { downloadCsv, downloadXml, tableToRows } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -1166,8 +1166,23 @@ const VALUATION_COMPARISON_REASONS = {
   time_basis_mismatch: 'Stock layer and journal entry dates cannot be reconciled',
 };
 
+// Opening-stock layers carry the sentinel date 0001-01-01; it reads as "Opening" instead of a date.
+const OPENING_LAYER_DATE = '0001-01-01';
+const layerDateLabel = (date) => {
+  if (!date) return '—';
+  if (date === OPENING_LAYER_DATE) return t('Opening');
+  return formatDate(date);
+};
+
 /** Stock value per product from its valuation layers (revaluations and landed costs included), largest first. */
-function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, money: moneyProp }) {
+function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, groupBy = '', money: moneyProp }) {
+  const [openProducts, setOpenProducts] = useState(() => new Set());
+  const toggleProduct = (id) => setOpenProducts((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
   const fmtMoney = moneyProp ?? reportMoney(db, companyId);
   const report = valuationReport(db, {
     at: period.to || today(),
@@ -1181,6 +1196,7 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
   const unavailable = Object.values(report).some((v) => v.qty === null);
   const rows = Object.entries(report).filter(([, v]) => v.qty === null || Math.abs(v.qty) > 1e-8 || Math.abs(Number(v.value) || 0) > 1e-8)
     .map(([id, v]) => ({ p: { ...read(db, 'product', Number(id)), qty_available: v.qty, cost: v.unitCost }, value: v.value })).sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
+  const groups = groupBy === 'categ_id' ? valuationByCategory(report, db) : null;
   const comparison = valuationAccountingComparison(db, {
     at,
     companyId,
@@ -1215,19 +1231,120 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
     && !comparison.hasSubsetFilter
     && appOpen(db, getUser(), 'inventory'),
   );
+  const renderProductRow = ({ p, value }) => {
+    const zeroQty = p.qty_available != null && Math.abs(p.qty_available) <= 1e-8;
+    const isOpen = openProducts.has(p.id);
+    const productLayers = isOpen
+      ? valuationProductLayers(db, p.id, { at, companyId, warehouseId, locationId })
+      : [];
+    const rawLayerTotal = productLayers.reduce((s, l) => s + (Number(l.value) || 0), 0);
+    const layerTotal = currency ? roundCurrency(rawLayerTotal, currency) : round(rawLayerTotal);
+    const rowValue = value == null ? null : (currency ? roundCurrency(value, currency) : round(value));
+    // A warehouse or location filter values the selected quantity at the company-wide layer cost, so the
+    // layers listed below do not add up to the row value: show the row value and say how it is built.
+    const scopedToPlaces = Boolean(warehouseId || locationId);
+    const layersMatchRow = rowValue != null && Math.abs(layerTotal - rowValue) <= 0.005;
+    const showRowValue = scopedToPlaces && productLayers.length > 0 && rowValue != null && !layersMatchRow;
+    return (
+      <Fragment key={p.id}>
+        <tr className="rep-detail">
+          <td>
+            <button
+              type="button"
+              className={`tax-drill-toggle no-export caret fold-caret${isOpen ? ' open' : ''}`}
+              aria-label={t('Valuation Layers')}
+              aria-expanded={isOpen}
+              onClick={() => toggleProduct(p.id)}
+              style={{ textDecoration: 'none', marginInlineEnd: 4 }}
+            />
+            <a href={`#/open/product/${p.id}`}>{p.default_code ? `[${p.default_code}] ` : ''}{p.name}</a>
+          </td>
+          <td className="num">{p.qty_available ?? t('Historical valuation unavailable')}</td>
+          <td className="num">{zeroQty ? '' : (p.cost == null ? '-' : fmtMoney(p.cost))}</td>
+          <td className="num">{value == null ? '-' : fmtMoney(value)}</td>
+        </tr>
+        {isOpen && (
+          <tr className="tax-drill no-export">
+            <td colSpan={4}>
+              <table className="list report" aria-label={t('Valuation Layers')}>
+                <thead>
+                  <tr>
+                    <th>{t('Date')}</th>
+                    <th>{t('Reference')}</th>
+                    <th className="num">{t('Quantity')}</th>
+                    <th className="num">{t('Value')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {productLayers.length === 0 ? (
+                    <tr><td colSpan={4} className="muted">{t('No records found.')}</td></tr>
+                  ) : productLayers.map((l) => (
+                    <tr key={l.id}>
+                      <td>{layerDateLabel(l.date)}</td>
+                      <td>{l.reference || l.description || '—'}</td>
+                      <td className="num">{l.quantity}</td>
+                      <td className="num">{fmtMoney(l.value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                {productLayers.length > 0 && (
+                  <tfoot>
+                    <tr className="rep-total">
+                      <td colSpan={3}>{t('Total')}</td>
+                      <td className="num">{fmtMoney(layerTotal)}</td>
+                    </tr>
+                    {showRowValue && (
+                      <tr className="rep-total">
+                        <td colSpan={3}>{t('Product value')}</td>
+                        <td className="num">{fmtMoney(rowValue)}</td>
+                      </tr>
+                    )}
+                  </tfoot>
+                )}
+              </table>
+              {showRowValue && (
+                <p className="muted" style={{ margin: '4px 0 0' }}>
+                  {t('Product value = selected quantity valued at the company-wide average layer cost')}
+                </p>
+              )}
+            </td>
+          </tr>
+        )}
+      </Fragment>
+    );
+  };
   return (
     <tbody>
-      {rows.map(({ p, value }) => {
-        const zeroQty = p.qty_available != null && Math.abs(p.qty_available) <= 1e-8;
-        return (
-          <tr key={p.id} className="rep-detail">
-            <td><a href={`#/open/product/${p.id}`}>{p.default_code ? `[${p.default_code}] ` : ''}{p.name}</a></td>
-            <td className="num">{p.qty_available ?? t('Historical valuation unavailable')}</td>
-            <td className="num">{zeroQty ? '' : (p.cost == null ? '-' : fmtMoney(p.cost))}</td>
-            <td className="num">{value == null ? '-' : fmtMoney(value)}</td>
-          </tr>
-        );
-      })}
+      {groups
+        ? groups.map((group) => {
+            const hasUnavailable = group.products.some((item) => item.qty === null);
+            const groupValue = group.value == null ? null : (currency ? roundCurrency(group.value, currency) : group.value);
+            return (
+              <Fragment key={group.categ_id ?? 'none'}>
+                <tr className="rep-section">
+                  <td colSpan={4}>{group.categ_id == null ? t('Undefined') : group.name}</td>
+                </tr>
+                {group.products.map((item) => renderProductRow({
+                  p: {
+                    ...read(db, 'product', item.product_id),
+                    id: item.product_id,
+                    name: item.name,
+                    default_code: item.default_code,
+                    qty_available: item.qty,
+                    cost: item.unitCost,
+                  },
+                  value: item.value,
+                }))}
+                <tr className="rep-total">
+                  <td>{t('Subtotal')}</td>
+                  <td className="num">{hasUnavailable ? t('Historical valuation unavailable') : (group.qty ?? '')}</td>
+                  <td />
+                  <td className="num">{groupValue == null ? '-' : fmtMoney(groupValue)}</td>
+                </tr>
+              </Fragment>
+            );
+          })
+        : rows.map(renderProductRow)}
       <tr className="rep-total strong"><td>{t('Total')}</td><td /><td /><td className="num">{unavailable ? t('Historical valuation unavailable') : fmtMoney(stockTotal)}</td></tr>
       <tr className="rep-section"><td>{t('Accounting Comparison')}</td><td /><td /><td /></tr>
       <tr className="rep-detail">
@@ -1460,6 +1577,7 @@ function ReportPage({ leaf, params }) {
   const [valuationProductId, setValuationProductId] = useState('');
   const [valuationWarehouseId, setValuationWarehouseId] = useState('');
   const [valuationLocationId, setValuationLocationId] = useState('');
+  const [valuationGroupBy, setValuationGroupBy] = useState('');
   const [valuationCompany, setValuationCompany] = useState(selectedCompany);
   if (valuationCompany !== selectedCompany) {
     setValuationCompany(selectedCompany);
@@ -2231,6 +2349,13 @@ function ReportPage({ leaf, params }) {
               ))}
             </select>
           </label>
+          <label className="inline-select">
+            {t('Group By')}
+            <select aria-label={t('Group By')} value={valuationGroupBy} onChange={(e) => setValuationGroupBy(e.target.value)}>
+              <option value="">{t('None')}</option>
+              <option value="categ_id">{t('Product Category')}</option>
+            </select>
+          </label>
         </>
       )}
       {leaf.report === 'cashflow' && (
@@ -2527,7 +2652,7 @@ function ReportPage({ leaf, params }) {
                 sort={auditSort}
                 includePayments={auditPayments}
                 kind={deferredKind}
-                groupBy={isTrial ? trialGroupBy : isBudget ? budgetGroupBy : depreciationGroupBy}
+                groupBy={isTrial ? trialGroupBy : isBudget ? budgetGroupBy : isValuation ? valuationGroupBy : depreciationGroupBy}
                 budgetId={isBudget ? activeBudgetId : undefined}
                 journalId={leaf.report === 'inalterability' ? activeInalterabilityJournalId : undefined}
                 agedData={agedData}
