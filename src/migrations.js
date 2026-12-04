@@ -2704,6 +2704,23 @@ MIGRATIONS.push({ version: 88, name: 'revaluation-defaults', up: (db) => {
 
 MIGRATIONS.push({ version: 89, name: 'invoice-send-mail-templates', up: ensureInvoiceMailTemplates });
 
+function migrateTaxUnitCountryReference(db) {
+  const units = db.records['account.tax.unit'];
+  if (!units) return db;
+  let changed = false;
+  const nextUnits = units.map((unit) => {
+    if (unit.country_id != null) return unit;
+    if (!unit.country) return unit;
+    const resolved = countryIdFor(db, unit.country);
+    if (resolved == null) return unit;
+    changed = true;
+    return { ...unit, country_id: resolved };
+  });
+  if (!changed) return db;
+  return { ...db, records: { ...db.records, 'account.tax.unit': nextUnits } };
+}
+MIGRATIONS.push({ version: 90, name: 'tax-unit-country-reference', up: migrateTaxUnitCountryReference });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
