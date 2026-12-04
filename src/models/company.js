@@ -12,7 +12,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { fiscalYearStart } from './ledger.js';
+import { createCompanyFreeCodeAccount, fiscalYearStart, journalBooksCompanySuspense, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
@@ -299,9 +299,10 @@ const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
   'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'company_iban', 'tax_periodicity', 'tax_start_date', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
-  'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
-  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id',
-  'currency_exchange_journal_id',
+  'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
+  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id',
+  'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id',
+  'currency_exchange_journal_id', 'intercompany_journal_id', 'intercompany_rule',
   'account_revaluation_journal_id',
   'account_revaluation_expense_provision_account_id',
   'account_revaluation_income_provision_account_id',
@@ -310,7 +311,18 @@ const CONTROL_FIELDS = [
   'generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method',
   'deferred_revenue_amount_computation_method', 'deferred_expense_amount_computation_method',
   'deferred_revenue_periodicity', 'deferred_expense_periodicity',
-  'transfer_account_id', 'account_storno', 'account_check_printing_layout',
+  'deferred_generation_method', 'deferred_amount_computation_method',
+  'account_default_receivable_id', 'account_default_payable_id',
+  'outstanding_receipts_account_id', 'outstanding_payments_account_id',
+  'account_journal_suspense_account_id', 'transfer_account_id',
+  'income_currency_exchange_account_id', 'expense_currency_exchange_account_id',
+  'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id',
+  'current_year_earnings_account_id', 'opening_equity_account_id',
+  'down_payment_account_id', 'gain_account_id', 'loss_account_id',
+  'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
+  ...Object.keys(STOCK_CHART_ROLES),
+  'default_payroll_structure_id',
+  'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
   'use_invoice_terms', 'invoice_terms', 'incoterm_id',
 ];
@@ -348,6 +360,39 @@ function hardLockValidationError(db, companyId, hardLockDate, fiscalLockDate) {
     return 'There are still unreconciled bank transactions in the period you want to lock. You should either reconcile or delete them.';
   }
   return null;
+}
+
+/** Canonical account reference check for res.company fields (active, company scope, type, reconcilability). */
+function companyAccountError(db, accountId, companyId, message, { type = null, types = null, reconcile = false, allowShared = true, checkActive = true } = {}) {
+  const account = record(db, 'account.account', accountId);
+  const companyOk = account && (allowShared ? (shared(account.company_id) || account.company_id === companyId) : account.company_id === companyId);
+  const typeOk = account && (!type || account.account_type === type) && (!types || types.includes(account.account_type));
+  const activeOk = account && (!checkActive || account.active !== false);
+  const reconcileOk = account && (!reconcile || Boolean(account.reconcile));
+  return !account || !activeOk || !companyOk || !typeOk || !reconcileOk ? message : null;
+}
+
+/**
+ * Whether a non-admin write fills or repairs the company's bank suspense account with a valid company-owned,
+ * reconcilable asset_current account: an empty field is filled, and a stored account that became unusable for bank
+ * booking (missing, archived, another company's, or the default account of an active journal that books through the
+ * company suspense account) is replaced the way ensureBankSuspense replaces it. Replacing an account that is still
+ * usable stays admin-only, and the replacement must stay usable for the journals that book through the company
+ * suspense account.
+ */
+function canFillSuspenseAccount(db, before, r) {
+  if (!before || !r.account_journal_suspense_account_id) return false;
+  const previousId = before.account_journal_suspense_account_id;
+  if (!shared(previousId) && !suspenseAccountNeedsRepair(db, r.id, previousId)) return false;
+  if (companyAccountError(db, r.account_journal_suspense_account_id, r.id, 'Invalid suspense account', {
+    type: 'asset_current',
+    reconcile: true,
+    allowShared: false,
+  })) return false;
+  // The replacement must stay usable for every journal that books through the company's suspense account.
+  return (db.records['account.journal'] ?? [])
+    .filter((journal) => journalBooksCompanySuspense(r.id, journal))
+    .every((journal) => usableSuspenseAccount(db, r.id, r.account_journal_suspense_account_id, journal));
 }
 
 function companyGuard(db, before, r, ctx) {
@@ -399,6 +444,7 @@ function companyGuard(db, before, r, ctx) {
   if (ctx && !ctx.isAdmin && CONTROL_FIELDS.some((field) => (
     JSON.stringify(before?.[field] ?? null) !== JSON.stringify(r[field] ?? null)
     && !(field === 'tax_lock_date' && returnLockChange(db, r.id, before?.tax_lock_date || null, r.tax_lock_date || null))
+    && !(field === 'account_journal_suspense_account_id' && canFillSuspenseAccount(db, before, r))
   ))) {
     return 'Only administrators can change lock dates or the audit trail or other company accounting settings';
   }
@@ -485,32 +531,39 @@ function companyGuard(db, before, r, ctx) {
   }
   for (const [field, type, label] of [['account_default_receivable_id', 'asset_receivable', 'receivable'], ['account_default_payable_id', 'liability_payable', 'payable']]) {
     if (!r[field]) continue;
-    const account = record(db, 'account.account', r[field]);
-    if (!account || account.company_id !== r.id || account.account_type !== type || account.active === false) return `Select an active ${label} account belonging to this company`;
+    const err = companyAccountError(db, r[field], r.id, `Select an active ${label} account belonging to this company`, { type, allowShared: false });
+    if (err) return err;
   }
   if (r.transfer_account_id) {
+    const err = companyAccountError(db, r.transfer_account_id, r.id, 'Internal Transfer Account must be an active, reconcilable current-asset account belonging to this company', { type: 'asset_current', reconcile: true });
+    if (err) return err;
     const account = record(db, 'account.account', r.transfer_account_id);
-    if (!account || account.active === false || (!shared(account.company_id) && account.company_id !== r.id) || account.account_type !== 'asset_current' || !account.reconcile) {
-      return 'Internal Transfer Account must be an active, reconcilable current-asset account belonging to this company';
-    }
     const companyCurrencyId = r.currency_id ?? record(db, 'res.company', r.id)?.currency_id;
     if (account.currency_id && account.currency_id !== companyCurrencyId) {
       return 'Internal Transfer Account currency must match the company currency';
     }
   }
+  for (const [field, label] of [
+    ['outstanding_receipts_account_id', 'Outstanding Receipts'],
+    ['outstanding_payments_account_id', 'Outstanding Payments'],
+  ]) {
+    // Only validate a value changed by this write so existing stored references never block unrelated edits.
+    if (!r[field] || (before && (before[field] ?? null) === (r[field] ?? null))) continue;
+    const err = companyAccountError(db, r[field], r.id, `${label} must be an active, reconcilable current-asset account shared with or belonging to this company`, { type: 'asset_current', reconcile: true });
+    if (err) return err;
+  }
   if (r.down_payment_account_id) {
-    const account = record(db, 'account.account', r.down_payment_account_id);
-    if (!account || account.active === false || (!shared(account.company_id) && account.company_id !== r.id)) return 'Select an active down payment account for this company';
+    const err = companyAccountError(db, r.down_payment_account_id, r.id, 'Select an active down payment account for this company');
+    if (err) return err;
   }
   for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
-    const account = record(db, 'account.account', r[field]);
-    if (!isValidCompanyAccount(account, r.id)) return `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`;
+    const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
+    if (err) return err;
   }
   if (r.current_year_earnings_account_id) {
-    const account = record(db, 'account.account', r.current_year_earnings_account_id);
-    if (!account || !['equity', 'equity_unaffected'].includes(account.account_type)
-      || (!shared(account.company_id) && account.company_id !== r.id)) return 'Select an equity earnings account shared with or belonging to this company';
+    const err = companyAccountError(db, r.current_year_earnings_account_id, r.id, 'Select an equity earnings account shared with or belonging to this company', { types: ['equity', 'equity_unaffected'], checkActive: false });
+    if (err) return err;
   }
   if (r.default_payroll_structure_id) {
     const structure = record(db, 'hr.payroll.structure', r.default_payroll_structure_id);
@@ -655,11 +708,13 @@ export function createCompany(db, vals, legacyMain = false) {
       account_default_receivable_id: byCode['121000'], account_default_payable_id: byCode['211000'],
       opening_equity_account_id: byCode['301000'], deferred_revenue_account_id: byCode['212000'], deferred_expense_account_id: byCode['132000'], down_payment_account_id: byCode['212000'],
       gain_account_id: byCode['450300'], loss_account_id: byCode['690300'], income_currency_exchange_account_id: byCode['450100'], expense_currency_exchange_account_id: byCode['690100'], income_early_payment_discount_account_id: byCode['450200'], expense_early_payment_discount_account_id: byCode['690200'], rental_deposit_account_id: byCode['230100'], rental_withheld_deposit_account_id: byCode['450000'], account_journal_suspense_account_id: byCode['101404'],
+      outstanding_receipts_account_id: byCode['101402'], outstanding_payments_account_id: byCode['101403'],
       default_sale_journal_id: chart.companyJournals.sales, default_purchase_journal_id: chart.companyJournals.purchases, default_general_journal_id: chart.companyJournals.general, deferred_revenue_journal_id: chart.companyJournals.general, deferred_expense_journal_id: chart.companyJournals.general,
       account_sale_tax_id: chart.vatSale, account_purchase_tax_id: chart.vatPurchase, default_payroll_structure_id: payrollId,
       ...Object.fromEntries(Object.entries(STOCK_CHART_ROLES).map(([field, [code]]) => [field, byCode[code]])),
     };
-    const missing = Object.fromEntries(Object.entries(defaults).filter(([field]) => !values[field]));
+    // A field the caller wrote is kept as written, including an explicit null that clears a default.
+    const missing = Object.fromEntries(Object.entries(defaults).filter(([field]) => values[field] === undefined));
     return { ...res, db: ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, missing)), res.id) };
   }
   const accounts = {};
@@ -698,6 +753,16 @@ export function createCompany(db, vals, legacyMain = false) {
     accounts[field] = installed.get(key);
   }
   if (!values.opening_equity_account_id) accounts.opening_equity_account_id = accounts.current_year_earnings_account_id ?? values.current_year_earnings_account_id;
+  for (const [field, startCode, name] of [
+    ['outstanding_receipts_account_id', 101402, 'Outstanding Receipts'],
+    ['outstanding_payments_account_id', 101403, 'Outstanding Payments'],
+    ['account_journal_suspense_account_id', 101404, 'Bank Suspense Account'],
+  ]) {
+    if (values[field] !== undefined) continue;
+    const account = createCompanyFreeCodeAccount(next, res.id, { startCode, name, account_type: 'asset_current', reconcile: true });
+    next = account.db;
+    accounts[field] = account.id;
+  }
   const incomeExchangeId = accounts.income_currency_exchange_account_id ?? values.income_currency_exchange_account_id;
   if (!values.account_revaluation_income_provision_account_id && incomeExchangeId) {
     const account = record(next, 'account.account', incomeExchangeId);

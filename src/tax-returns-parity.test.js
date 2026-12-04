@@ -373,7 +373,9 @@ test('tax return actions post closing and payment to the company chart when acco
   const paymentMove = read(db, 'account.move', payment.move_id);
   assert.equal(payment.state, 'posted');
   assert.equal(paymentMove.company_id, company.id);
-  assert.deepEqual(paymentMove.line_ids.map((line) => line.account_id), [accounts['251000'], accounts['101401']]);
+  const payCreditAccount = read(db, 'res.company', company.id).outstanding_payments_account_id ?? accounts['101401'];
+  assert.equal(read(db, 'account.account', payCreditAccount).company_id, company.id);
+  assert.deepEqual(paymentMove.line_ids.map((line) => line.account_id), [accounts['251000'], payCreditAccount]);
 });
 
 test('partner bank partial updates retain the account number and reject foreign IDs', () => {
