@@ -87,6 +87,15 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'PDF': 'ملف PDF',
+  'The PDF export needs the server': 'تصدير PDF يحتاج إلى الخادم',
+  'Could not generate the PDF': 'تعذر إنشاء ملف PDF',
+  'Annual Report PDF': 'ملف PDF التقرير السنوي',
+  'Posted entries only': 'القيود المرحلة فقط',
+  'Cash at Beginning': 'النقدية في بداية الفترة',
+  'Cash at End': 'النقدية في نهاية الفترة',
+  'Cash Flow': 'التدفق النقدي',
+  'Unknown report': 'تقرير غير معروف',
   'Show on Dashboard': 'إظهار في لوحة المعلومات',
   'Demo setup needs exactly one default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً واحداً بالضبط',
   'Demo setup needs a default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً',

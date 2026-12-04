@@ -32,6 +32,8 @@ import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStar
 import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
 import { handleVendorBillMail } from './vendorBillMailRoute.js';
 import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement } from './mail.js';
+import { renderReportPdf } from './reportPdf.js';
+import { buildReportTable, REPORT_PDF_KINDS } from './reportTables.js';
 import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailtrack.js';
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
 import { handleWebhook, MAX_WEBHOOK_BODY, readRaw, verifyWebhook, WEBHOOK_WRITE } from './whatsapp.js';
@@ -944,6 +946,76 @@ async function api(req, res, path) {
       return send(res, out.status, stored.notice ? { ...out.body, message: stored.notice } : out.body);
     } catch (e) {
       return send(res, 502, { error: delivered ? `The email was sent, but its status could not be recorded: ${e.message}` : `Email could not be sent: ${e.message}`, ...(delivered ? { delivered: true } : {}) });
+    }
+  }
+  if (path === '/api/report/pdf' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJson(req);
+    } catch (e) {
+      return send(res, e.message === 'Request too large' ? 413 : 400, { error: e.message });
+    }
+    const report = String(body?.report ?? '');
+    if (!REPORT_PDF_KINDS.includes(report)) return send(res, 400, { error: 'Unknown report' });
+    const selection = selectionFor(user);
+    const requested = body?.company_id == null ? selection.current_company_id : Number(body.company_id);
+    // The report may only cover a company the user may work in.
+    if (!Number.isSafeInteger(requested) || !selection.allowed_company_ids.includes(requested)) {
+      return send(res, 403, { error: 'No access to that company' });
+    }
+    const allowed = allowedFor(user);
+    if (allowed && !allowed.has('account.move')) return send(res, 403, { error: 'No access to account.move' });
+    // An annual report may only be exported for a company the user may work in.
+    if (body.annualReportId != null) {
+      const record = read(scopeFor(user), 'audit.report', Number(body.annualReportId));
+      if (!record) return send(res, 404, { error: 'Record not found' });
+      if (!selection.allowed_company_ids.includes(record.company_id ?? 1)) {
+        return send(res, 403, { error: 'No access to that company' });
+      }
+    }
+    const scope = scopeFor(user);
+    try {
+      const table = buildReportTable(scope, {
+        report,
+        from: body.from ? String(body.from) : '',
+        to: body.to ? String(body.to) : '',
+        companyId: requested,
+        analyticAccountIds: Array.isArray(body.analyticAccountIds) ? body.analyticAccountIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : [],
+        includeUnposted: Boolean(body.includeUnposted),
+        reviewMode: body.reviewMode === 'all' ? 'all' : undefined,
+        partnerIds: Array.isArray(body.partnerIds) ? body.partnerIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : null,
+        unreconciledOnly: Boolean(body.unreconciledOnly),
+        partnerKind: ['receivable', 'payable', 'both'].includes(body.partnerKind) ? body.partnerKind : 'receivable',
+        agingInterval: Number(body.agingInterval) || 30,
+        agingBasis: body.agingBasis === 'base_on_invoice_date' ? 'base_on_invoice_date' : 'base_on_maturity_date',
+        annualReportId: body.annualReportId == null ? null : Number(body.annualReportId),
+        periods: Array.isArray(body.periods)
+          ? body.periods
+            .map((entry) => ({ from: String(entry?.from ?? ''), to: String(entry?.to ?? ''), label: String(entry?.label ?? '') }))
+            .slice(0, 12)
+          : null,
+        journalIds: Array.isArray(body.journalIds) ? body.journalIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : null,
+        lang: body.lang === 'ar' ? 'ar' : 'en',
+      });
+      const pdf = await renderReportPdf({
+        title: table.title,
+        subtitle: table.subtitle,
+        filters: table.filters,
+        columns: table.columns,
+        rows: table.rows,
+        company: table.company,
+        lang: body.lang === 'ar' ? 'ar' : 'en',
+      });
+      const filename = `${String(table.title || report).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'report'}.pdf`;
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(pdf);
+    } catch (e) {
+      return send(res, 400, { error: e.message });
     }
   }
   const sessionToken = (req.headers.cookie ?? '').match(new RegExp(`${COOKIE}=([^;]+)`))?.[1] ?? '';

@@ -2,11 +2,13 @@
 import { read, write } from '../orm.js';
 import { today } from './common.js';
 import { configurableReport, findStatementReport } from './configurableReports.js';
-import { currentCompany } from './company.js';
-import { t } from '../i18n.js';
+import { currentCompany, documentCompany } from './company.js';
+import { LANGUAGES, lang as currentUiLang, t } from '../i18n.js';
 import { round } from '../money.js';
 import { downloadCsv, htmlToText } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
+import { renderTemplate } from './mailing.js';
+import { isValidEmailAddress } from './invoiceSend.js';
 
 function formatMoney(n) {
   return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -189,19 +191,32 @@ function sectionError(db, sections, company) {
   return null;
 }
 
-export function renderAnnualReportHtml(db, { start_date, end_date, company_id, section_ids }) {
+/**
+ * The annual report sections in display order, each with the report data the body and the PDF export render.
+ * Report sections carry the evaluated `configurableReport` rows; note sections carry their text.
+ */
+export function annualReportSections(db, { start_date, end_date, company_id, section_ids } = {}) {
   const company = company_id ?? (db ? currentCompany(db) : 1);
   const from = start_date || `${today().slice(0, 4)}-01-01`;
   const to = end_date || `${today().slice(0, 4)}-12-31`;
   const sections = section_ids ?? defaultSections(db, company);
   const error = sectionError(db, sections, company);
   if (error) throw new Error(error);
-  const content = [...sections].sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0)).map((section) => {
+  return [...sections]
+    .sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0))
+    .map((section) => {
+      if (section.type === 'note') return { type: 'note', note: section.note ?? '', sequence: Number(section.sequence) || 0 };
+      const report = read(db, 'account.report', section.report_id);
+      const data = configurableReport(db, report, { from, to }, null, { companyId: company });
+      return { type: 'report', name: report.name, kind: report.kind, data, sequence: Number(section.sequence) || 0 };
+    });
+}
+
+export function renderAnnualReportHtml(db, { start_date, end_date, company_id, section_ids }) {
+  const content = annualReportSections(db, { start_date, end_date, company_id, section_ids }).map((section) => {
     if (section.type === 'note') return `<table class="report-table"><tbody><tr><td>${escapeHtml(section.note ?? '').replace(/\n/g, '<br>')}</td></tr></tbody></table>`;
-    const report = read(db, 'account.report', section.report_id);
-    const data = configurableReport(db, report, { from, to }, null, { companyId: company });
-    const tableClass = report.kind === 'balance' ? 'balance-sheet-table' : report.kind === 'pnl' ? 'pnl-table' : '';
-    return renderReportTable(report.name, data, tableClass, report.kind === 'balance' ? 'Balance' : 'Total');
+    const tableClass = section.kind === 'balance' ? 'balance-sheet-table' : section.kind === 'pnl' ? 'pnl-table' : '';
+    return renderReportTable(section.name, section.data, tableClass, section.kind === 'balance' ? 'Balance' : 'Total');
   }).join('\n\n');
   return `<div class="annual-report-body">\n${content}\n</div>`;
 }
@@ -213,6 +228,179 @@ function sectionBody(db, r) {
   if (sectionError(db, r.section_ids, company_id)) return null;
   const year = today().slice(0, 4);
   return { body: renderAnnualReportHtml(db, { start_date: r.start_date || `${year}-01-01`, end_date: r.end_date || `${year}-12-31`, company_id, section_ids: r.section_ids }) };
+}
+
+/** The default email template for the annual report: one that applies to it, or the first usable one. */
+export function defaultAnnualReportMailTemplate(db) {
+  const templates = (db?.records?.['mail.template'] ?? []).filter((tpl) => !tpl.model || tpl.model === 'audit.report');
+  if (!templates.length) return null;
+  return templates.find((tpl) => tpl.code === 'annual_report_sending')
+    ?? templates.find((tpl) => tpl.model === 'audit.report')
+    ?? templates[0];
+}
+
+/** The placeholder context of an annual report for the mail template rendering. */
+export function annualReportTemplateContext(db, record) {
+  const company = documentCompany(db, record);
+  return {
+    ...record,
+    company_id: company ?? {},
+    start_date: record?.start_date ?? '',
+    end_date: record?.end_date ?? '',
+  };
+}
+
+/** The subject and body the annual report email carries without a template of its own. */
+export function annualReportMailDefaults(db, record, langCode = 'en') {
+  const company = documentCompany(db, record);
+  const name = company?.name ?? '';
+  const title = record?.title ?? (langCode === 'ar' ? 'التقرير السنوي' : 'Annual Report');
+  const period = `${record?.start_date ?? ''} - ${record?.end_date ?? ''}`;
+  if (langCode === 'ar') {
+    return {
+      subject: `${name} - ${title}`,
+      body: [
+        'تحية طيبة وبعد،',
+        '',
+        `يرجى الإطلاع على التقرير السنوي المرفق «${title}» للفترة من ${record?.start_date ?? ''} إلى ${record?.end_date ?? ''}.`,
+        '',
+        'مع أطيب التحيات،',
+        name,
+      ].join('\n'),
+    };
+  }
+  return {
+    subject: `${name} - ${title}`,
+    body: [
+      'Dear colleague,',
+      '',
+      `Please find attached the annual report ${title} for the period ${period}.`,
+      '',
+      'Best regards,',
+      name,
+    ].join('\n'),
+  };
+}
+
+/** Render the annual report email from a mail template, in the requested language. */
+export function renderAnnualReportMailTemplate(db, template, record, langCode = 'en') {
+  if (!template) return { subject: '', body: '' };
+  const rawSubject = langCode === 'ar' ? (template.subject_ar || template.subject || '') : (template.subject || '');
+  const rawBody = langCode === 'ar' ? (template.body_ar || template.body || '') : (template.body || '');
+  const ctx = annualReportTemplateContext(db, record);
+  return { subject: renderTemplate(rawSubject, ctx).trim(), body: renderTemplate(rawBody, ctx).trim() };
+}
+
+/** The generated PDF of the annual report, as the attachment descriptor of the Send wizard. */
+export function annualReportPdfAttachment(record) {
+  const safeName = String(record?.title || 'annual-report').replace(/[^A-Za-z0-9._-]+/g, '_');
+  return {
+    id: `annual_report_pdf_${record?.id ?? 'doc'}`,
+    kind: 'annual_report_pdf',
+    name: `${safeName}.pdf`,
+    type: 'application/pdf',
+  };
+}
+
+/** The Send wizard of the annual report: the recipients, the message and the report PDF. */
+export function annualReportSendWizard(db, record) {
+  const tpl = defaultAnnualReportMailTemplate(db);
+  const langCode = LANGUAGES.some(([code]) => code === currentUiLang) ? currentUiLang : 'en';
+  const defaults = tpl
+    ? renderAnnualReportMailTemplate(db, tpl, record, langCode)
+    : annualReportMailDefaults(db, record, langCode);
+  return {
+    title: 'Send',
+    confirmLabel: 'Send',
+    fields: [
+      { name: 'email', type: 'boolean', label: 'Email', default: true },
+      {
+        name: 'mail_partner_ids',
+        type: 'many2many',
+        widget: 'many2many_tags',
+        relation: 'res.partner',
+        label: 'To',
+        default: [],
+        domain: (p) => p.active !== false,
+        invisible: (vals) => !vals?.email,
+      },
+      {
+        name: 'template_id',
+        type: 'many2one',
+        relation: 'mail.template',
+        label: 'Mail Template',
+        default: tpl?.id ?? null,
+        domain: (template) => !template?.model || template.model === 'audit.report',
+        invisible: (vals) => !vals?.email,
+      },
+      { name: 'lang', type: 'selection', label: 'Language', options: LANGUAGES, default: langCode, invisible: (vals) => !vals?.email },
+      { name: 'subject', type: 'char', label: 'Subject', default: defaults.subject, invisible: (vals) => !vals?.email },
+      { name: 'body', type: 'text', label: 'Body', default: defaults.body, invisible: (vals) => !vals?.email },
+      {
+        name: 'attachments',
+        type: 'attachments',
+        label: 'Attachments',
+        default: [annualReportPdfAttachment(record)],
+        invisible: (vals) => !vals?.email,
+      },
+    ],
+    onchange: (vals, key, currentDb) => {
+      const activeDb = currentDb ?? db;
+      if (key === 'template_id' || key === 'lang') {
+        const template = vals.template_id ? read(activeDb, 'mail.template', vals.template_id) : null;
+        const nextLang = vals.lang || langCode;
+        const rendered = template
+          ? renderAnnualReportMailTemplate(activeDb, template, record, nextLang)
+          : annualReportMailDefaults(activeDb, record, nextLang);
+        const attachments = Array.isArray(vals.attachments) ? vals.attachments : [];
+        return {
+          ...rendered,
+          attachments: attachments.some((att) => att?.kind === 'annual_report_pdf')
+            ? attachments
+            : [annualReportPdfAttachment(record)],
+        };
+      }
+      return {};
+    },
+  };
+}
+
+/** Build the email payload of the annual report for the server to send. */
+export function runAnnualReportSend(db, record, values = {}) {
+  const partnerIds = Array.isArray(values.mail_partner_ids)
+    ? values.mail_partner_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+    : [];
+  if (values.email && !partnerIds.length) throw new Error('Select at least one recipient');
+  for (const pid of partnerIds) {
+    const partner = read(db, 'res.partner', pid);
+    const email = String(partner?.email ?? '').trim();
+    if (!partner || !email) throw new Error('The customer has no email address');
+    if (!isValidEmailAddress(email)) throw new Error('Enter a valid email address');
+  }
+  const tplId = 'template_id' in values ? values.template_id : (defaultAnnualReportMailTemplate(db)?.id ?? null);
+  const template = tplId ? read(db, 'mail.template', tplId) : null;
+  const langCode = values.lang || (LANGUAGES.some(([code]) => code === currentUiLang) ? currentUiLang : 'en');
+  const rendered = template
+    ? renderAnnualReportMailTemplate(db, template, record, langCode)
+    : annualReportMailDefaults(db, record, langCode);
+  const subject = values.subject !== undefined ? String(values.subject ?? '') : rendered.subject;
+  const body = values.body !== undefined ? String(values.body ?? '') : rendered.body;
+  const attachments = Array.isArray(values.attachments) && values.attachments.length
+    ? values.attachments
+    : [annualReportPdfAttachment(record)];
+  return {
+    db,
+    emailPayloads: {
+      [record.id]: {
+        mail_partner_ids: partnerIds,
+        template_id: template?.id ?? null,
+        lang: langCode,
+        subject,
+        body,
+        attachments,
+      },
+    },
+  };
 }
 
 export const auditReportModels = {
@@ -361,6 +549,12 @@ export const auditReportModels = {
         {
           label: 'Print',
           run: (db, r) => ({ db, go: `#/print/audit.report/${r.id}` }),
+        },
+        {
+          label: 'Send',
+          email: 'document',
+          wizard: annualReportSendWizard,
+          run: runAnnualReportSend,
         },
         {
           label: 'Export CSV',
