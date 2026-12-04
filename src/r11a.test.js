@@ -48,8 +48,12 @@ test('report custom periods reach depreciation and archived analytic activity', 
         assert.match(text(host), /Disposed asset/);
         assert.match(text(host), /150\.00/);
         assert.doesNotMatch(text(host), /Future asset/);
+        // The disposal now falls inside the period: the asset keeps its row and the
+        // schedule shows the gross value it disposes of, closing the period at zero.
         await React.act(async () => props(to).onChange({ target: { value: '2026-02-01' } }));
-        assert.doesNotMatch(text(host), /Disposed asset/);
+        assert.match(text(host), /Disposed asset/);
+        assert.match(text(host), /200\.00/);
+        assert.doesNotMatch(text(host), /150\.00/);
       }
       if (report === 'analytic') {
         assert.match(text(host), /Archived project/);

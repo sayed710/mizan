@@ -1390,24 +1390,42 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
   );
 }
 
-// Per asset: depreciation posted in the period, accumulated to its end, and the resulting book value.
-function Depreciation({ db, period, companyId, groupBy = '', includeDraft = false, money: moneyProp }) {
+const DEPRECIATION_VALUE_KEYS = [
+  'assets_opening', 'assets_additions', 'assets_disposals', 'assets_closing',
+  'depreciation_opening', 'depreciation_additions', 'depreciation_disposals', 'depreciation_closing',
+  'book',
+];
+
+function formatDepreciationDuration(duration) {
+  if (!duration) return '';
+  if (duration.endsWith(' Years')) return `${duration.slice(0, -6)} ${t('Years')}`;
+  if (duration.endsWith(' Months')) return `${duration.slice(0, -7)} ${t('Months')}`;
+  return duration;
+}
+
+// Per asset: Odoo 20 schedule columns with Assets & Depreciation movement blocks and resulting book value.
+function Depreciation({ db, period, companyId, analyticAccountIds, groupBy = '', includeDraft = false, money: moneyProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, companyId);
-  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft });
-  const renderRow = ({ a, original, inPeriod, accumulated, book }) => (
-    <tr key={a.id} className="rep-detail">
-      <td><a href={`#/open/account.asset/${a.id}`}>{a.name}</a></td><td>{a.acquisition_date}</td>
-      {[original, inPeriod, accumulated, book].map((value, i) => <td key={i} className="num">{fmtMoney(value)}</td>)}
+  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft, analyticAccountIds });
+  const renderRow = (row, idx) => (
+    <tr key={`${row.analytic_account_id ?? 'all'}-${row.a.id}-${idx}`} className="rep-detail">
+      <td><a href={`#/open/account.asset/${row.a.id}`}>{row.a.name}</a></td>
+      <td>{row.a.acquisition_date ? formatDate(row.a.acquisition_date) : ''}</td>
+      <td>{row.first_depreciation ? formatDate(row.first_depreciation) : ''}</td>
+      <td>{row.method ? t(row.method) : ''}</td>
+      <td>{formatDepreciationDuration(row.duration)}</td>
+      {DEPRECIATION_VALUE_KEYS.map((key) => <td key={key} className="num">{fmtMoney(row[key])}</td>)}
     </tr>
   );
   const totalRow = (label, values) => (
     <tr className="rep-total strong">
-      <td>{label}</td><td />{['original', 'inPeriod', 'accumulated', 'book'].map((key) => <td key={key} className="num">{fmtMoney(values[key])}</td>)}
+      <td>{label}</td><td /><td /><td /><td />
+      {DEPRECIATION_VALUE_KEYS.map((key) => <td key={key} className="num">{fmtMoney(values[key])}</td>)}
     </tr>
   );
   return (
     <tbody>
-      {groupBy ? groups.map((group) => <Fragment key={group.id ?? 'none'}><tr className="rep-section"><td colSpan={6}>{group.name || t('Undefined')}</td></tr>{group.rows.map(renderRow)}{totalRow(t('Subtotal'), group.totals)}</Fragment>) : rows.map(renderRow)}
+      {groupBy ? groups.map((group) => <Fragment key={group.id ?? 'none'}><tr className="rep-section"><td colSpan={14}>{group.name === 'Undefined' || !group.name ? t('Undefined') : group.name}</td></tr>{group.rows.map(renderRow)}{totalRow(t('Subtotal'), group.totals)}</Fragment>) : rows.map(renderRow)}
       {totalRow(t('Total'), totals)}
     </tbody>
   );
@@ -1523,7 +1541,16 @@ export const REPORTS = {
   partnerPayable: { title: 'Partner Ledger (Payable)', Body: PartnerLedger, cols: ['Due Date', 'Matching', 'Label', 'Initial Balance', 'Debit', 'Credit', 'End Balance', 'Amount Currency'] },
   cashflow: { title: 'Cash Flow Statement', Body: CashFlow, cols: ['Balance'] },
   executive: { title: 'Executive Summary', Body: ExecutiveSummary, cols: ['Value'] },
-  depreciation: { title: 'Depreciation Schedule', Body: Depreciation, cols: ['Acquisition Date', 'Original Value', 'Depreciation', 'Cumulative Depreciation', 'Book Value'] },
+  depreciation: {
+    title: 'Depreciation Schedule',
+    Body: Depreciation,
+    cols: [
+      'Acquisition Date', 'First Depreciation', 'Method', 'Duration / Rate',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Book Value',
+    ],
+  },
   valuation: { title: 'Stock Valuation', Body: Valuation, cols: ['On Hand', 'Unit Cost', 'Total Value'] },
   audit: { title: 'Audit Trail', Body: AuditTrail, firstCol: 'Updated Data', cols: ['Author', 'Date'] },
   tax: { title: 'Tax Report', Body: Tax, cols: ['Base', 'Tax'] },
@@ -1864,7 +1891,7 @@ function ReportPage({ leaf, params }) {
               ]
             : cols;
   const reportFirstCol = isTaxBoxes ? 'Box' : firstCol;
-  const showAnalyticFilter = ['pnl', 'balance', 'cashflow', 'ledger', 'partnerReceivable', 'partnerPayable', 'trial', 'fiscal', 'executive', 'budget'].includes(leaf.report);
+  const showAnalyticFilter = ['pnl', 'balance', 'cashflow', 'ledger', 'partnerReceivable', 'partnerPayable', 'trial', 'fiscal', 'executive', 'budget', 'depreciation'].includes(leaf.report);
   const primaryCompanyId = selectedCompany === 'all' ? (companyDb.settings?.current_company_id ?? 1) : Number(selectedCompany);
   // Like the statement reports, the cash flow offers the groups not limited to specific reports.
   const horizontalGroups = leaf.report === 'cashflow' && !isIndirectCashFlow
@@ -2319,6 +2346,7 @@ function ReportPage({ leaf, params }) {
           <option value="model_id">{t('Depreciation Model')}</option>
           <option value="account_asset_id">{t('Asset Account')}</option>
           <option value="company_id">{t('Company')}</option>
+          <option value="analytic">{t('Analytic Account')}</option>
         </select>
       </label>}
       {(isDeferred || ['ledger', 'trial', 'partnerReceivable', 'partnerPayable', 'agedReceivable', 'agedPayable', 'fiscal', 'analytic', 'valuation'].includes(leaf.report) ? companies.length > 1 : ['journalAudit', 'inalterability', 'cashflow', 'executive', 'depreciation', 'tax', 'budget'].includes(leaf.report) ? availableCompanies.length > 1 : leaf.report === 'customerStatement' && companies.length > 1) && (
@@ -2631,31 +2659,58 @@ function ReportPage({ leaf, params }) {
                   </th>
                 </tr>
               )}
-              <tr>
-                <th>
-                  {isFollowUps && !isPrinting && (
-                    <>
-                      <input type="checkbox" aria-label={t('Select all')} checked={allFollowUpsSelected} onChange={toggleSelectAllFollowUps} />{' '}
-                    </>
-                  )}
-                  {t(reportFirstCol ?? '')}
-                </th>
-                {isTaxBoxes && detailComparison && <th>{t('Description')}</th>}
-                {(detailComparison
-                  ? periods.flatMap((p) => (leaf.report === 'tax' ? ['Base', 'Tax'] : ['Debit', 'Credit', 'Balance']).map((label) => `${p.label} - ${t(label)}`))
-                  : periods && PERIODIC_BODY_REPORTS.has(leaf.report)
-                    ? (isTaxBoxes ? ['Description', ...periods.flatMap((p) => ['Base', 'Tax'].map((c) => `${p.label} - ${t(c)}`))] : periods.flatMap((p) => reportCols.map((c) => `${p.label} - ${t(typeof c === 'object' && c ? c.label : c)}`)))
-                    : data
-                      ? [...data.headers, ...(data.variance ? ['Variance', '%'] : [])]
-                      : reportCols
-                ).map((c) => {
-                  const isRaw = typeof c === 'object' && c !== null && c.raw;
-                  const label = typeof c === 'object' && c !== null ? c.label : c;
-                  const text = isRaw ? label : (data ? label.split(' ').map((part) => t(part)).join(' ') : t(label));
-                  const nonNum = ['Description', 'Date', 'Entry', 'Ref', 'Label', 'Partner', 'Account'].includes(label);
-                  return <th key={label} className={nonNum ? undefined : 'num'}>{text}</th>;
-                })}
-              </tr>
+              {leaf.report === 'depreciation' ? (
+                <>
+                  <tr>
+                    <th colSpan={5} />
+                    <th colSpan={4} className="num">{t('Assets')}</th>
+                    <th colSpan={4} className="num">{t('Depreciation')}</th>
+                    <th />
+                  </tr>
+                  <tr>
+                    <th>{t(reportFirstCol ?? '')}</th>
+                    <th>{t('Acquisition Date')}</th>
+                    <th>{t('First Depreciation')}</th>
+                    <th>{t('Method')}</th>
+                    <th>{t('Duration / Rate')}</th>
+                    <th className="num">{t('Opening')}</th>
+                    <th className="num">{t('Additions')}</th>
+                    <th className="num">{t('Disposals')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
+                    <th className="num">{t('Opening')}</th>
+                    <th className="num">{t('Additions')}</th>
+                    <th className="num">{t('Disposals')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
+                    <th className="num">{t('Book Value')}</th>
+                  </tr>
+                </>
+              ) : (
+                <tr>
+                  <th>
+                    {isFollowUps && !isPrinting && (
+                      <>
+                        <input type="checkbox" aria-label={t('Select all')} checked={allFollowUpsSelected} onChange={toggleSelectAllFollowUps} />{' '}
+                      </>
+                    )}
+                    {t(reportFirstCol ?? '')}
+                  </th>
+                  {isTaxBoxes && detailComparison && <th>{t('Description')}</th>}
+                  {(detailComparison
+                    ? periods.flatMap((p) => (leaf.report === 'tax' ? ['Base', 'Tax'] : ['Debit', 'Credit', 'Balance']).map((label) => `${p.label} - ${t(label)}`))
+                    : periods && PERIODIC_BODY_REPORTS.has(leaf.report)
+                      ? (isTaxBoxes ? ['Description', ...periods.flatMap((p) => ['Base', 'Tax'].map((c) => `${p.label} - ${t(c)}`))] : periods.flatMap((p) => reportCols.map((c) => `${p.label} - ${t(typeof c === 'object' && c ? c.label : c)}`)))
+                      : data
+                        ? [...data.headers, ...(data.variance ? ['Variance', '%'] : [])]
+                        : reportCols
+                  ).map((c) => {
+                    const isRaw = typeof c === 'object' && c !== null && c.raw;
+                    const label = typeof c === 'object' && c !== null ? c.label : c;
+                    const text = isRaw ? label : (data ? label.split(' ').map((part) => t(part)).join(' ') : t(label));
+                    const nonNum = ['Description', 'Date', 'Entry', 'Ref', 'Label', 'Partner', 'Account'].includes(label);
+                    return <th key={label} className={nonNum ? undefined : 'num'}>{text}</th>;
+                  })}
+                </tr>
+              )}
             </thead>
             {detailComparison ? (
               <DetailComparison db={db} data={detailComparison} report={leaf.report} companyId={selectedCompany} variant={activeTaxVariant} taxIds={selectedTaxIds} money={fmtMoney} />

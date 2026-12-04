@@ -4527,6 +4527,10 @@ const ar = {
   'Cash and cash equivalents at end': 'النقدية وما في حكمها في نهاية الفترة',
   'Type a warning message…': 'اكتب رسالة تحذير…',
   'Subsequent edits were not saved.': 'لم يتم حفظ التعديلات اللاحقة.',
+  'First Depreciation': 'أول إهلاك',
+  'Duration / Rate': 'المدة / النسبة',
+  Additions: 'الإضافات',
+  Disposals: 'الاستبعادات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
