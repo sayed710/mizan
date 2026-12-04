@@ -13,7 +13,7 @@ const isSupportedCompatibleSubfield = (name, field, sub) => (
 );
 
 export function exportFields(model, listFields = null, compatible = false) {
-  const fields = models[model].fields;
+  const fields = { ...models[model].fields, ...Object.fromEntries(Object.entries(listFields ?? {}).filter(([key]) => !models[model].fields[key])) };
   return Object.entries(fields).flatMap(([name, baseField]) => {
     const field = listFields?.[name] ? { ...baseField, ...listFields[name] } : baseField;
     const entry = { path: name, label: field.label ?? name, field };
@@ -35,8 +35,14 @@ export function exportTable(db, model, records, paths, compatible, labels = {}, 
   const rows = records.map((record) => info.map(({ path, field }) => {
     if (path === '.id') return record.id;
     const [first, second] = path.split('/');
-    const parent = second ? read(db, models[model].fields[first].relation, record[first]) : record;
-    const raw = parent?.[second ?? first];
+    const firstField = listFields?.[first]
+      ? { ...models[model].fields[first], ...listFields[first] }
+      : models[model].fields[first];
+    const firstVal = firstField?.compute && (!models[model].fields[first] || !(first in record) || listFields?.[first]?.compute)
+      ? firstField.compute(record, db)
+      : record[first];
+    const parent = second ? read(db, firstField?.relation, firstVal) : record;
+    const raw = second ? parent?.[second] : firstVal;
     const value = parent && field.valueFallback && !raw?.length ? field.valueFallback(parent) : raw;
     if (!parent || (value == null && compatible)) return '';
     if (compatible) return Array.isArray(value) && field.type === 'many2many' ? value.join(',') : typeof value === 'object' ? JSON.stringify(value) : value;

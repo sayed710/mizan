@@ -47,7 +47,7 @@ function assertExpenseAnalytics(db, expenseId, fixture) {
   const debit = move.line_ids.find((line) => line.account_id === fixture.expenseAccountId && line.debit > 0);
   assert.deepEqual(debit.analytic_distribution, { [fixture.analyticId]: 100 });
   const analytics = search(db, 'account.analytic.line').filter((line) => line.move_id === move.id);
-  assert.deepEqual(analytics.map(({ account_id, amount, category }) => ({ account_id, amount, category })), [
+  assert.deepEqual(analytics.map(({ plan_accounts, amount, category }) => ({ account_id: Object.values(plan_accounts)[0], amount, category })), [
     { account_id: fixture.analyticId, amount: -100, category: 'journal_entry' },
   ]);
 }
@@ -98,7 +98,7 @@ test('POS checkout applies its product distribution model, validates mandatory p
   const saleMove = read(paid.db, 'account.move', order.accounting_entries[0].move_id);
   const revenue = saleMove.line_ids.find((line) => line.credit > 0 && read(paid.db, 'account.account', line.account_id).account_type === 'income');
   assert.deepEqual(revenue.analytic_distribution, { [analytic.id]: 100 });
-  const analyticLine = search(paid.db, 'account.analytic.line').find((line) => line.move_id === saleMove.id && line.account_id === analytic.id);
+  const analyticLine = search(paid.db, 'account.analytic.line').find((line) => line.move_id === saleMove.id && Object.values(line.plan_accounts ?? {}).includes(analytic.id));
   assert.equal(analyticLine.amount, revenue.credit - revenue.debit);
   assert.equal(analyticLine.category, 'journal_entry');
 });

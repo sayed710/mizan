@@ -9,18 +9,41 @@ import { PAGE_SIZE } from './paging.js';
 import { today } from '../models/common.js';
 import { RateNote } from './RateNote.jsx';
 
-function sortRecords(db, fields, records, sort) {
+const fieldValue = (db, field, f, r, cache = null) => {
+  if (!field?.compute) {
+    return field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
+  }
+  if (!cache || !r || typeof r !== 'object') return field.compute(r, db);
+  let perRecord = cache.get(r);
+  if (!perRecord) {
+    perRecord = new Map();
+    cache.set(r, perRecord);
+  }
+  if (perRecord.has(f)) return perRecord.get(f);
+  const val = field.compute(r, db);
+  perRecord.set(f, val);
+  return val;
+};
+
+function sortRecords(db, fields, records, sort, cache = new WeakMap()) {
   if (!sort) return records;
   const [f, dir] = sort;
   const field = fields[f];
-  const value = (r) => field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
-  const text = (r) => (field?.type === 'date' ? String(value(r) ?? '') : display(db, field, value(r), r));
-  return [...records].sort((a, b) => {
-    const x = value(a);
-    const y = value(b);
-    const c = typeof x === 'number' && typeof y === 'number' ? x - y : text(a).localeCompare(text(b));
-    return c * dir;
+  const items = records.map((r) => {
+    const val = fieldValue(db, field, f, r, cache);
+    let cachedText;
+    return {
+      r,
+      val,
+      text: () => (cachedText ??= field?.type === 'date' ? String(val ?? '') : display(db, field, val, r)),
+    };
   });
+  return items.sort((a, b) => {
+    const c = typeof a.val === 'number' && typeof b.val === 'number'
+      ? a.val - b.val
+      : a.text().localeCompare(b.text());
+    return c * dir;
+  }).map((item) => item.r);
 }
 
 /** Build sequence update map when moving `fromId` to the position of `toId` in `records`. */
@@ -39,7 +62,7 @@ export const colLabel = (fields, f, listLabels) => t(listLabels?.[f] ?? fields[f
 const resolveListFields = (fields, listFields, db = null) => {
   const base = listFields ? { ...fields } : fields;
   if (listFields) {
-    for (const [k, v] of Object.entries(listFields)) if (base[k]) base[k] = { ...base[k], ...v };
+    for (const [k, v] of Object.entries(listFields)) base[k] = { ...base[k], ...v };
   }
   if (!db) return base;
   const resolved = { ...base };
@@ -95,8 +118,9 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
   const [shown, setShown] = useState(() => ({}));
   const canDrag = Boolean(handleField) && !sort && !groupBy.length;
   const totalCols = cols.length + Number(selectable) + (optionalCols.length > 0 ? 1 : 0);
+  const fieldCache = new WeakMap();
   // Ungrouped lists render one page (sorted across all records first); grouped lists cap each open group.
-  const pageRecords = groupBy.length || !page ? null : sortRecords(db, fields, records, sort).slice(page.start, page.end);
+  const pageRecords = groupBy.length || !page ? null : sortRecords(db, fields, records, sort, fieldCache).slice(page.start, page.end);
   const visible = pageRecords ?? records;
   const allOn = selectable && visible.length > 0 && visible.every((r) => selected.has(r.id));
   const toggleRow = (id) => {
@@ -154,7 +178,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
         }
         const editable = def.editableList?.includes(f);
         const isTags = !editable && field.type === 'many2many' && field.widget === 'many2many_tags';
-        const cellVal = field.valueFallback && !(r[f]?.length) ? field.valueFallback(r) : r[f];
+        const cellVal = fieldValue(db, field, f, r, fieldCache);
         const hiddenByRule = Boolean(field.hideWhen?.(r, db));
         const text = editable || isTags ? null : display(db, field, cellVal, r);
         const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);
@@ -180,7 +204,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
   const groupRows = (recs, levels, path, depth) => {
     if (!levels.length) {
       const limit = shown[path] ?? PAGE_SIZE;
-      const rows = sortRecords(db, fields, recs, sort).slice(0, limit).map((r) => row(r, depth));
+      const rows = sortRecords(db, fields, recs, sort, fieldCache).slice(0, limit).map((r) => row(r, depth));
       if (recs.length <= limit) return rows;
       return [...rows,
         <tr key={`${path}/more`} className="more-row">

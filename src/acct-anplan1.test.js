@@ -94,7 +94,7 @@ test('analytic lines resolve and group by their root plan', () => {
   const l1 = create(db, 'account.analytic.line', { name: 'One', date: '2026-01-01', account_id: a.id, amount: 12 }); db = l1.db;
   const l2 = create(db, 'account.analytic.line', { name: 'Two', date: '2026-01-01', account_id: b.id, amount: 7 }); db = l2.db;
   const lines = [read(db, 'account.analytic.line', l1.id), read(db, 'account.analytic.line', l2.id)];
-  assert.deepEqual(lines.map((l) => [l.account_id, l.plan_id]), [[a.id, p1.id], [b.id, p2.id]]);
+  assert.deepEqual(lines.map((l) => [Object.values(l.plan_accounts)[0], l.plan_id]), [[a.id, p1.id], [b.id, p2.id]]);
   const groups = groupRecords(db, 'account.analytic.line', lines, 'plan_id');
   assert.equal(groups.find((g) => g.key === p1.id).records.reduce((sum, l) => sum + l.amount, 0), 12);
   assert.equal(groups.find((g) => g.key === p2.id).records.reduce((sum, l) => sum + l.amount, 0), 7);
@@ -164,19 +164,19 @@ test('eager plan_id computation avoids per-line array scans and updates without 
 
   const lines = search(instrumentedDb, 'account.analytic.line');
   assert.ok(lines.length >= 20);
-  assert.ok(lines.filter((l) => l.account_id === acc.id).every((l) => l.plan_id === p1.id));
+  assert.ok(lines.filter((l) => Object.values(l.plan_accounts ?? {}).includes(acc.id)).every((l) => l.plan_id === p1.id));
   assert.equal(accountFindCalls, 0, 'no per-line account.find scan');
   assert.equal(planFindCalls, 0, 'no per-line plan.find scan');
 
   // Re-parenting a plan or changing an account plan immediately invalidates caches on the new snapshot.
   const movedPlanDb = write(db, 'account.analytic.plan', child.id, { parent_id: p2.id });
   assert.equal(
-    search(movedPlanDb, 'account.analytic.line').find((l) => l.account_id === acc.id).plan_id,
+    search(movedPlanDb, 'account.analytic.line').find((l) => Object.values(l.plan_accounts ?? {}).includes(acc.id)).plan_id,
     p2.id,
   );
   const movedAccDb = write(db, 'account.analytic.account', acc.id, { plan_id: p2.id });
   assert.equal(
-    search(movedAccDb, 'account.analytic.line').find((l) => l.account_id === acc.id).plan_id,
+    search(movedAccDb, 'account.analytic.line').find((l) => Object.values(l.plan_accounts ?? {}).includes(acc.id)).plan_id,
     p2.id,
   );
 });
