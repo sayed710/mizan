@@ -4571,7 +4571,6 @@ const ar = {
   'Cycle': 'الدورة',
   'Regulatory Compliance': 'الامتثال التنظيمي',
   'Treasury and Financing': 'الخزينة والتمويل',
-  'Provisions': 'المخصصات',
   'Income and Expenses': 'الإيرادات والمصروفات',
   'Bank Statement Line': 'بند كشف الحساب البنكي',
   'Only administrators can modify return check templates': 'يمكن للمسؤولين فقط تعديل قوالب فحوصات الإقرارات',
