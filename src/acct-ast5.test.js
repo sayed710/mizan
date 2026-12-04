@@ -4,10 +4,11 @@ import { register } from 'node:module';
 import assert from 'node:assert/strict';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
-import { create, read } from './orm.js';
+import { create, read, search } from './orm.js';
 import { seed } from './seed.js';
 import { cents } from './money.js';
 import { today } from './models/common.js';
+import { postMove } from './models/accounting.js';
 import { confirmAsset, depreciationReport, disposeAsset, modifyAsset, postDepreciation } from './models/assets.js';
 import { accountId } from './models/ledger.js';
 import { assetAccounts } from './test-support/asset-accounts.js';
@@ -494,6 +495,136 @@ test('AST-5 depreciationReport gives each analytic account its full share when a
   assert.equal(filtered.rows.length, 1);
   assert.equal(filtered.totals.assets_closing, 1000, 'the analytic filter keeps the full share of the plan');
   assert.equal(filtered.totals.depreciation_closing, 200);
+});
+
+test('AST-5 depreciationReport keeps the undefined share of a negative depreciation adjustment', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const planId = db.records['account.analytic.plan'][0].id;
+  const analytic = create(db, 'account.analytic.account', { name: 'Half', company_id: 1, plan_id: planId });
+  const model = create(analytic.db, 'account.asset.model', {
+    name: 'Linear 2yr Half',
+    method: 'linear',
+    method_number: 2,
+    method_period: '12',
+    account_depreciation_id: accounts.account_depreciation_id,
+    account_depreciation_expense_id: accounts.account_depreciation_expense_id,
+    analytic_distribution: { [analytic.id]: 50 },
+  });
+  const assetAccount = create(model.db, 'account.account', {
+    name: 'Half Equipment',
+    code: '158100',
+    account_type: 'asset_fixed',
+    asset_model_id: model.id,
+    create_asset: 'validate',
+  });
+  const bill = create(assetAccount.db, 'account.move', {
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2026-01-01',
+    invoice_line_ids: [{ line_id: 'half_line_1', name: 'Half Equipment', qty: 1, price_unit: 1000, tax: 0, account_id: assetAccount.id }],
+  });
+  db = postMove(bill.db, bill.id);
+  let asset = search(db, 'account.asset').find((a) => a.bill_id === bill.id);
+  assert.ok(asset, 'the bill line created the asset');
+  assert.deepEqual(asset.analytic_distribution, { [analytic.id]: 50 }, 'the asset carries the model distribution');
+
+  db = postDepreciation(db, asset, '2026-12-31');
+
+  // The refund writes the asset below its posted depreciation: it posts a -10.00 adjustment.
+  const refund = create(db, 'account.move', {
+    move_type: 'in_refund',
+    partner_id: 2,
+    invoice_date: '2027-01-01',
+    reversed_entry_id: bill.id,
+    invoice_line_ids: [{ source_line_id: 'half_line_1', name: 'Refund Half Equipment', qty: 1, price_unit: 510, tax: 0, account_id: assetAccount.id }],
+  });
+  db = postMove(refund.db, refund.id);
+  asset = read(db, 'account.asset', asset.id);
+  const adjustment = (asset.depreciation_ids ?? []).find((line) => line.amount < 0);
+  assert.ok(adjustment, 'the refund posted a negative depreciation adjustment');
+  assert.equal(adjustment.amount, -10);
+
+  // The analytic ledger only knows the allocated half of the adjustment.
+  const ledger = db.records['account.analytic.line'].filter((line) => line.account_id === analytic.id);
+  const ledgerAdjustment = ledger.find((line) => line.amount > 0);
+  assert.ok(ledgerAdjustment, 'the ledger holds the adjustment on the account');
+  assert.equal(ledgerAdjustment.amount, 5, 'the account holds half of the adjustment');
+
+  const period = { from: '2027-01-01', to: '2027-12-31' };
+  const report = depreciationReport(db, period, 1);
+  const grouped = depreciationReport(db, period, 1, { groupBy: 'analytic' });
+  const accountGroup = grouped.groups.find((group) => group.id === analytic.id);
+  const undefinedGroup = grouped.groups.find((group) => group.id === null);
+  assert.ok(accountGroup && undefinedGroup, 'the report shows the account and the undefined bucket');
+  assert.equal(accountGroup.totals.inPeriod, -5, 'the account keeps its half of the adjustment');
+  assert.equal(undefinedGroup.totals.inPeriod, -5, 'the undefined bucket keeps the other half');
+  assert.equal(
+    cents(accountGroup.totals.inPeriod) + cents(undefinedGroup.totals.inPeriod),
+    cents(report.totals.inPeriod),
+    'the groups reconcile with the adjustment of the asset',
+  );
+});
+
+test('AST-5 depreciationReport leaves no undefined share when two plans allocate the asset fully', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const plans = db.records['account.analytic.plan'];
+  const projectsPlan = plans.find((plan) => plan.name === 'Projects');
+  const regionsPlan = plans.find((plan) => plan.name === 'Regions');
+  const alpha = create(db, 'account.analytic.account', { name: 'Alpha', company_id: 1, plan_id: projectsPlan.id });
+  const beta = create(alpha.db, 'account.analytic.account', { name: 'Beta', company_id: 1, plan_id: regionsPlan.id });
+  const model = create(beta.db, 'account.asset.model', {
+    name: 'Linear 2yr Shared',
+    method: 'linear',
+    method_number: 2,
+    method_period: '12',
+    account_depreciation_id: accounts.account_depreciation_id,
+    account_depreciation_expense_id: accounts.account_depreciation_expense_id,
+    analytic_distribution: { [alpha.id]: 100, [beta.id]: 100 },
+  });
+  const assetAccount = create(model.db, 'account.account', {
+    name: 'Shared Equipment',
+    code: '158200',
+    account_type: 'asset_fixed',
+    asset_model_id: model.id,
+    create_asset: 'validate',
+  });
+  const bill = create(assetAccount.db, 'account.move', {
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2026-01-01',
+    invoice_line_ids: [{ line_id: 'shared_line_1', name: 'Shared Equipment', qty: 1, price_unit: 1000, tax: 0, account_id: assetAccount.id }],
+  });
+  db = postMove(bill.db, bill.id);
+  let asset = search(db, 'account.asset').find((a) => a.bill_id === bill.id);
+  assert.ok(asset, 'the bill line created the asset');
+  db = postDepreciation(db, asset, '2026-12-31');
+
+  const refund = create(db, 'account.move', {
+    move_type: 'in_refund',
+    partner_id: 2,
+    invoice_date: '2027-01-01',
+    reversed_entry_id: bill.id,
+    invoice_line_ids: [{ source_line_id: 'shared_line_1', name: 'Refund Shared Equipment', qty: 1, price_unit: 510, tax: 0, account_id: assetAccount.id }],
+  });
+  db = postMove(refund.db, refund.id);
+  asset = read(db, 'account.asset', asset.id);
+  assert.ok(
+    (asset.depreciation_ids ?? []).some((line) => line.amount === -10),
+    'the refund posted a negative depreciation adjustment',
+  );
+
+  const grouped = depreciationReport(db, { from: '2027-01-01', to: '2027-12-31' }, 1, { groupBy: 'analytic' });
+  const alphaGroup = grouped.groups.find((group) => group.id === alpha.id);
+  const betaGroup = grouped.groups.find((group) => group.id === beta.id);
+  assert.equal(alphaGroup.totals.inPeriod, -10, 'the account of the first plan keeps the whole adjustment');
+  assert.equal(betaGroup.totals.inPeriod, -10, 'the account of the second plan keeps the whole adjustment');
+  assert.equal(
+    grouped.groups.find((group) => group.id === null),
+    undefined,
+    'an asset the plans allocate fully has no undefined bucket',
+  );
 });
 
 test('AST-5 depreciationReport splits a three-cent depreciation 50/30/20 like the posted analytic lines', () => {

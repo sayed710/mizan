@@ -997,9 +997,16 @@ const splitAmountByShares = (amount, shares) => {
     amounts[index] = parts[position];
     allocated += parts[position];
   });
-  const rest = amount - allocated;
+  // The undefined bucket keeps what the plans did not allocate. Every plan covers its own
+  // percentage of the amount, so the plans add up to more than the amount when the same
+  // amount is allocated in several plans at once: they allocate it fully then and the
+  // bucket stays empty. What is left keeps the sign of the amount, so a negative
+  // adjustment leaves a negative share behind instead of dropping it.
+  const covered = analytic.reduce((sum, { share }) => sum + share.pct, 0);
+  const left = amount - allocated;
+  const rest = covered >= 100 ? 0 : Math.sign(amount) * Math.abs(left);
   shares.forEach((share, index) => {
-    if (share.id == null) amounts[index] = rest > 0 ? rest : 0;
+    if (share.id == null) amounts[index] = rest;
   });
   return amounts;
 };
