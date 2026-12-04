@@ -2705,6 +2705,23 @@ MIGRATIONS.push({ version: 88, name: 'revaluation-defaults', up: (db) => {
 
 MIGRATIONS.push({ version: 89, name: 'invoice-send-mail-templates', up: ensureInvoiceMailTemplates });
 
+function migrateTaxUnitCountryReference(db) {
+  const units = db.records['account.tax.unit'];
+  if (!units) return db;
+  let changed = false;
+  const nextUnits = units.map((unit) => {
+    if (unit.country_id != null) return unit;
+    if (!unit.country) return unit;
+    const resolved = countryIdFor(db, unit.country);
+    if (resolved == null) return unit;
+    changed = true;
+    return { ...unit, country_id: resolved };
+  });
+  if (!changed) return db;
+  return { ...db, records: { ...db.records, 'account.tax.unit': nextUnits } };
+}
+MIGRATIONS.push({ version: 90, name: 'tax-unit-country-reference', up: migrateTaxUnitCountryReference });
+
 /** Backfill the root-plan account slot on historical analytic items. */
 export function migrateAnalyticLinePlanAccounts(db) {
   const projectId = projectPlanId({ ...db, settings: { ...db.settings, analytic_project_plan_id: null } });
