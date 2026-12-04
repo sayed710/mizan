@@ -5,9 +5,10 @@ import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js
 import { countryReferenceError } from './country.js';
 import { create, postNote, read, search, unlink, write } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, exchangeJournal, historicalOriginAccounts, invoiceCounterpartAccount, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceCounterpartAccount, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
-import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, recordLockDate, taxUnitMemberTypeValidation } from './finance.js';
+import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
+import { unreconcileLedgerItems } from './glReconcile.js';
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedStatementAmount, eligibleCounterpart } from './bank.js';
@@ -29,9 +30,28 @@ import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGua
 import { productProperty } from './productconfig-helpers.js';
 import { currentCompany, recipientBankCompanyError } from './company.js';
 import { openActivitiesText } from './mail.js';
+import {
+  batchSendAlerts,
+  batchSendSummary,
+  defaultInvoiceMailTemplate,
+  ensureInvoiceMailTemplates,
+  invoicePdfAttachment,
+  isSalesDocument,
+  moveTemplateContext,
+  renderInvoiceMailTemplate,
+  resolveMoveSelection,
+  runSendMoves,
+  sendMovesBatchWizard,
+  sendMoveSingleWizard,
+  sendMovesWizard,
+  singleSendAlerts,
+  templateAttachments,
+} from './invoiceSend.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
+import { validateVendorBillSourceFile } from './vendorBillMail.js';
+import { isAccountingManager } from './lockexception.js';
 import {
   computeJournalMethodLines,
   defaultJournalLinesForForm,
@@ -50,7 +70,52 @@ import {
   unlinkJournalMethodLines,
 } from './paymentmethod.js';
 
-export { invoiceTaxAmount, isLegacyCashBasisRelease, total, applyPaymentCredit, computeEntryTaxLines, refreshDraftEntryTaxes };
+export {
+  invoiceTaxAmount,
+  isLegacyCashBasisRelease,
+  total,
+  applyPaymentCredit,
+  computeEntryTaxLines,
+  refreshDraftEntryTaxes,
+  ensureInvoiceMailTemplates,
+  defaultInvoiceMailTemplate,
+  renderInvoiceMailTemplate,
+  moveTemplateContext,
+  invoicePdfAttachment,
+  templateAttachments,
+  singleSendAlerts,
+  batchSendAlerts,
+  batchSendSummary,
+  sendMoveSingleWizard,
+  sendMovesBatchWizard,
+  sendMovesWizard,
+  runSendMoves,
+};
+
+/** Document MIME types accepted by the AI bill digitizer (/api/integrations/digitize). */
+export const BILL_DIGITIZE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
+
+/** Expected journal type for an invoice/bill/refund move_type, or null for miscellaneous entries. */
+export function expectedMoveJournalType(moveType) {
+  if (['in_invoice', 'in_refund'].includes(moveType)) return 'purchase';
+  if (['out_invoice', 'out_refund'].includes(moveType)) return 'sale';
+  return null;
+}
+
+/** Validate that `move.journal_id` exists, matches `move.company_id` and `move.move_type`, and (when newly set or required) is active. */
+export function moveJournalError(db, move, before = null, { requireActive = false, companyMessage = 'Journal belongs to another company' } = {}) {
+  if (!move?.journal_id) return null;
+  const journal = read(db, 'account.journal', move.journal_id);
+  if (!journal) return 'Selected journal does not exist';
+  const companyId = move.company_id ?? 1;
+  if (journal.company_id && journal.company_id !== companyId) return companyMessage;
+  const expectedType = expectedMoveJournalType(move.move_type ?? 'out_invoice');
+  if (expectedType && journal.type !== expectedType) return `Journal must be of type ${expectedType}`;
+  if ((requireActive || !before || before.journal_id !== move.journal_id) && journal.active === false) {
+    return 'Select an active journal for this company and document type';
+  }
+  return null;
+}
 
 function invoiceCompanyDefaults(db, move, previous, context = {}) {
   const company = read(db, 'res.company', move.company_id);
@@ -179,7 +244,8 @@ function journalSequenceGuard(db, before, after) {
   }
   if (new Set(prefixes).size !== prefixes.length) return 'Invoice and refund sequence prefixes must be different';
   const configured = new Set(prefixes);
-  const duplicates = (db.records['account.journal'] ?? []).some((journal) => journal.id !== before?.id
+  const duplicates = (db.records['account.journal'] ?? []).some((journal) => journal.id !== after.id
+    && (!journal.company_id || !after.company_id || journal.company_id === after.company_id)
     && [journal.invoice_sequence_prefix, ...(journal.refund_sequence ? [journal.refund_sequence_prefix] : [])].some((prefix) => configured.has(prefix)));
   return duplicates ? 'Each journal sequence prefix must be unique' : null;
 }
@@ -410,11 +476,15 @@ export function paymentGuard(db, before, after, ctx) {
       if (downPaymentOvercommitted(order, moves)) return 'Down payment exceeds the remaining order amount';
     }
   }
-  if (leavesPosted && (Number(before.amount_paid) > 0)) return 'Paid invoices cannot be reset or cancelled; reverse the payment with a credit note instead';
-  if (leavesPosted && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
+  if (leavesPosted && !isInvoice(before) && (Number(before.amount_paid) > 0)) return 'Paid invoices cannot be reset or cancelled; reverse the payment with a credit note instead';
+  if (leavesPosted && isInvoice(before) && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
+    return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
+  }
+  if (leavesPosted && !isInvoice(before) && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
   // The books of a settlement entry are fixed once an invoice records it as a payment.
   if (before && ['fx_payment_move_id', 'fx_invoice_id'].some((k) => (before[k] ?? null) !== (after[k] ?? null))) return 'Exchange entry linkage cannot be changed';
   if (before?.state === 'posted' && settlingEntries(db).has(before.id)
+    && !(isInvoice(before) && leavesPosted && after.state === 'draft')
     && ['line_ids', 'journal_id', 'partner_id'].some((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null))
     && !bankStatementRewriteAllowed(db, before, after, ctx)) {
     return 'This entry settles an invoice payment and cannot be changed';
@@ -481,7 +551,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'id', 'name', 'ref', 'payment_reference', 'state', 'line_ids', 'payments', 'amount_paid', 'payment_date',
   'fx_payment_move_id', 'fx_invoice_id', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'debit_origin_id',
   'inalterable_hash', 'inalterable_hash_version', 'secure_sequence_number', 'auto_post_origin_id',
-  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date',
+  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options',
   'deferral_date', 'deferral_kind', 'deferred_entry_type', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
@@ -718,6 +788,16 @@ const digitizedPostingChanged = (before, after) => {
   const projection = (line) => Object.fromEntries(['product_id', 'name', 'qty', 'price_unit', 'discount', 'tax'].map((key) => [key, line[key] ?? null]));
   return JSON.stringify((before.invoice_line_ids ?? []).map(projection)) !== JSON.stringify((after.invoice_line_ids ?? []).map(projection));
 };
+const sameSourceDocument = (a, b) => {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (typeof a !== 'object' || typeof b !== 'object') return a === b;
+  return (a.name ?? null) === (b.name ?? null)
+    && (a.type ?? null) === (b.type ?? null)
+    && (a.size ?? null) === (b.size ?? null)
+    && (a.data ?? null) === (b.data ?? null)
+    && (a.blob ?? null) === (b.blob ?? null);
+};
 export const nextPostingOrder = (db) => 1 + (db.records['account.move'] ?? []).reduce((max, m) => {
   const o = Number(m.posting_order);
   return Number.isFinite(o) && o > max ? o : max;
@@ -773,7 +853,8 @@ export function postMove(db, id, { autoPost = false } = {}) {
         validateTaxCompany(db, taxIds, r.company_id ?? 1, r.fiscal_position_id);
       }
     }
-    if (journalRecord.company_id && journalRecord.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
+    const journalErr = moveJournalError(db, { ...r, journal_id: journal }, r);
+    if (journalErr) throw new Error(journalErr);
   if (!journalRecord.code?.trim()) throw new Error('Set a short code on the journal');
     const year = (r.invoice_date ?? r.date ?? today()).slice(0, 4);
     const name = enteredName ?? journalSequenceName(db, journalRecord, r.invoice_date ?? r.date ?? today(), nextName(db, 'account.move', `${journalRecord.code}/${year}/`), (candidate) => candidate.move_type === 'entry');
@@ -837,9 +918,8 @@ export function postMove(db, id, { autoPost = false } = {}) {
   if (!(r.invoice_line_ids ?? []).length) throw new Error("Even magicians can't post nothing!");
   if (!validInvoiceTotal(r, db)) throw new Error(invoiceTotalError(r, db));
   if (isRefund(r) && r.reversed_entry_id) creditCheck(db, r);
-  if (journalRecord.company_id && journalRecord.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-  const expectedType = isPurchase(r) ? 'purchase' : 'sale';
-  if (journalRecord.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+  const journalErr = moveJournalError(db, { ...r, journal_id: journal }, r);
+  if (journalErr) throw new Error(journalErr);
   if (r.sale_id) {
     const sale = read(db, 'sale.order', r.sale_id);
     if (sale && (sale.company_id ?? 1) !== (r.company_id ?? 1)) throw new Error('Invoice and sales order must belong to the same company');
@@ -1011,23 +1091,29 @@ export function applyCreditNote(db, noteId, invoiceId, date = null, amount = nul
   if (!(value > 0)) return db;
   const invoicePortion = settlementCompanyAmount(db, invoice, value);
   const notePortion = settlementCompanyAmount(db, note, value);
-  let next = appendDocumentSettlement(db, invoice.id, { amount: value, moveId: note.id, date: appDate, lineIndex }).db;
-  next = appendDocumentSettlement(next, note.id, { amount: value, moveId: invoice.id, date: appDate }).db;
   // Each document booked the amount at its own date's rate: the company-currency gap is an exchange difference.
   const sale = !isPurchase(invoice);
   const gap = roundCurrency(invoicePortion - notePortion, companyCurrencyRecord(db, invoice.company_id));
+  let next = db;
+  let fxMoveId = null;
   if (gap) {
-    const account = invoiceCounterpartAccount(db, invoice);
+    const account = invoiceCounterpartAccount(next, invoice);
     const forced = valueOnlyCurrencyFields(next, account, invoice.company_id, invoice.currency_id);
     const fxAmount = Math.abs(gap);
     // The receivable/payable balance left by the two rates is cleared against the exchange gain or loss.
     const clearsDebit = sale ? gap < 0 : gap > 0;
     const open = clearsDebit ? { account, debit: fxAmount, partner_id: invoice.partner_id, ...forced } : { account, credit: fxAmount, partner_id: invoice.partner_id, ...forced };
-    const fxLines = exchangeLines(db, invoice.company_id, clearsDebit ? fxAmount : -fxAmount);
+    const fxLines = exchangeLines(next, invoice.company_id, clearsDebit ? fxAmount : -fxAmount);
     const fxJournalId = exchangeJournal(next, invoice.company_id).id;
     const fx = postEntry(next, { journal_id: fxJournalId, journal: fxJournalId, company: invoice.company_id ?? 1, date: appDate, ref: `Exchange difference ${note.name}`, lines: [open, ...fxLines], archivedOriginIds: [invoice.id, note.id] });
+    fxMoveId = fx.id;
     next = { ...fx.db, records: { ...fx.db.records, 'account.move': fx.db.records['account.move'].map((entry) => entry.id === fx.id ? { ...entry, fx_payment_move_id: note.id, fx_invoice_id: invoice.id } : entry) } };
   }
+  const nextRowId = (doc) => (doc?.payments ?? []).reduce((max, r) => (typeof r.id === 'number' && r.id > max ? r.id : max), 0) + 1;
+  const invRowId = nextRowId(read(next, 'account.move', invoice.id));
+  const noteRowId = nextRowId(read(next, 'account.move', note.id));
+  next = appendDocumentSettlement(next, note.id, { amount: value, moveId: invoice.id, date: appDate, reciprocalRowId: invRowId }).db;
+  next = appendDocumentSettlement(next, invoice.id, { amount: value, moveId: note.id, date: appDate, lineIndex, paymentFxMoveId: fxMoveId, reciprocalRowId: noteRowId }).db;
   return postNote(next, 'account.move', invoice.id, `${money(value)} settled by credit note ${note.name}`);
 }
 
@@ -1317,6 +1403,7 @@ export function appendDocumentSettlement(db, docId, {
   paymentCompanyAmount = null,
   paymentMoveId = null,
   paymentFxMoveId = null,
+  reciprocalRowId = null,
   lineIndex = null,
   partialReconcileId = null,
   partnerBankId = null,
@@ -1369,6 +1456,7 @@ export function appendDocumentSettlement(db, docId, {
     ...(resolvedCompanyAmount !== undefined ? { company_amount: resolvedCompanyAmount } : {}),
     ...(resolvedPayCompanyAmount != null ? { payment_company_amount: resolvedPayCompanyAmount } : {}),
     ...(paymentFxMoveId != null ? { payment_fx_move_id: paymentFxMoveId } : {}),
+    ...(reciprocalRowId != null ? { reciprocal_row_id: reciprocalRowId } : {}),
     cash_basis_move_id: cashBasisMoveId,
     ...(Number.isInteger(lineIndex) ? { line_index: lineIndex } : {}),
     ...(partialReconcileId != null ? { partial_reconcile_id: partialReconcileId } : {}),
@@ -1381,7 +1469,7 @@ export function appendDocumentSettlement(db, docId, {
     ...(!freshDoc.partner_bank_id && partnerBankId ? { partner_bank_id: partnerBankId } : {}),
   });
   if (note) next = postNote(next, 'account.move', docId, note);
-  return { db: next, cashBasisMoveId };
+  return { db: next, cashBasisMoveId, rowId };
 }
 
 /** Settle a document with an explicitly chosen company-currency write-off. */
@@ -1598,11 +1686,8 @@ export function creditNote(db, r, options = {}) {
   }
   const journalIdVal = opts.journal_id ?? null;
   if (journalIdVal) {
-    const j = read(db, 'account.journal', journalIdVal);
-    if (!j) throw new Error('Selected journal does not exist');
-    if (j.company_id && j.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-    const expectedType = purchase ? 'purchase' : 'sale';
-    if (j.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+    const journalErr = moveJournalError(db, { move_type: purchase ? 'in_refund' : 'out_refund', company_id: r.company_id, journal_id: journalIdVal }, { journal_id: journalIdVal });
+    if (journalErr) throw new Error(journalErr);
   }
   ({ db, move: r } = storeInvoiceLineIds(db, r));
   const reason = String(opts.reason ?? '').trim();
@@ -1696,11 +1781,8 @@ export function debitNote(db, r, options = {}) {
   }
   const journalIdVal = opts.journal_id ?? null;
   if (journalIdVal) {
-    const j = read(db, 'account.journal', journalIdVal);
-    if (!j) throw new Error('Selected journal does not exist');
-    if (j.company_id && j.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-    const expectedType = isPurchase(r) ? 'purchase' : 'sale';
-    if (j.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+    const journalErr = moveJournalError(db, { move_type: r.move_type, company_id: r.company_id, journal_id: journalIdVal }, { journal_id: journalIdVal });
+    if (journalErr) throw new Error(journalErr);
   }
   const reason = String(opts.reason ?? '').trim();
   const ref = reason ? `Debit of ${r.name}, ${reason}` : `Debit of ${r.name}`;
@@ -2123,6 +2205,7 @@ const invoiceLineField = {
     tax_ids: { ...invoiceLineTaxIds, domain: invoiceLineTaxDomain, rateOnlyText: (line) => (!line.tax_id && Number.isFinite(Number(line.tax)) && Number(line.tax) !== 0 ? `${Number(line.tax)}%` : null) },
     tax: { ...invoiceLineTaxPct, hidden: true },
     ...invoiceLineExtraBase,
+    invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
     display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_note', 'Note']] },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
@@ -2852,15 +2935,321 @@ function quickEditWarning(db, r) {
 
 /** Whether a move can be reset back to draft under Mizan's settlement, hash, bank, and lock rules. */
 function canResetMove(r, db, ctx = null) {
-  if (!r || r.state === 'draft' || r.inalterable_hash || Number(r.amount_paid) > 0) return false;
-  if (db && settlingEntries(db).has(r.id)) return false;
-  if (r.move_type === 'entry' && db) {
-    if (bookedByBank(db, r.id)) return false;
+  if (!r || r.state === 'draft' || r.inalterable_hash) return false;
+  if (!isInvoice(r) && Number(r.amount_paid) > 0) return false;
+  if (db && !isInvoice(r) && settlingEntries(db).has(r.id)) return false;
+  if (r.move_type === 'entry' && db && bookedByBank(db, r.id)) return false;
+  if (db) {
     const lock = recordLockDate(db, r, ctx);
     if (lock && moveDate(r) <= lock) return false;
   }
   return true;
 }
+
+/** Collect all reconciled counterpart item selections on a posted invoice/bill/refund before resetting it to draft. */
+function invoiceSettlementSelections(db, move) {
+  const activePartials = (db.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const activePartialIds = new Set(activePartials.map((g) => g.id));
+  const nonGlRows = (move.payments ?? []).filter((p) => !p.reversed && !(p.partial_reconcile_id != null && activePartialIds.has(p.partial_reconcile_id)));
+  const byIndex = new Map();
+  const addSelection = (lineIndex) => {
+    const line = (move.line_ids ?? [])[lineIndex];
+    if (!line || byIndex.has(lineIndex)) return;
+    byIndex.set(lineIndex, { move_id: move.id, line_index: lineIndex, line_identity: journalItemIdentity(line) });
+  };
+  for (const g of activePartials) {
+    if (g.debit_move_id === move.id && Number.isInteger(g.debit_line_index)) addSelection(g.debit_line_index);
+    if (g.credit_move_id === move.id && Number.isInteger(g.credit_line_index)) addSelection(g.credit_line_index);
+  }
+  if (nonGlRows.length) {
+    const counterpartIndices = (move.line_ids ?? []).flatMap((line, index) => {
+      const accountType = read(db, 'account.account', line.account_id)?.account_type;
+      return ['asset_receivable', 'liability_payable'].includes(accountType) ? [index] : [];
+    });
+    if (counterpartIndices.length === 1) {
+      addSelection(counterpartIndices[0]);
+    } else if (counterpartIndices.length > 1) {
+      const { untargetedTouched } = installmentSettlementState(db, { ...move, payments: nonGlRows });
+      for (const index of counterpartIndices) {
+        if (nonGlRows.some((p) => !p.discount && p.line_index === index) || untargetedTouched.has(index)) {
+          addSelection(index);
+        }
+      }
+    }
+  }
+  return [...byIndex.values()];
+}
+
+/** Reset a posted or cancelled move to draft, unreconciling any settlements on invoices/bills/refunds first. */
+export function resetMove(db, moveOrId, { date = null } = {}) {
+  const id = typeof moveOrId === 'object' && moveOrId !== null ? moveOrId.id : moveOrId;
+  const r = read(db, 'account.move', id);
+  if (!r || r.state === 'draft') throw new Error('Only posted or cancelled entries can be reset to draft');
+  if (r.inalterable_hash) throw new Error('Secured entries cannot be reset to draft or cancelled');
+  const lock = recordLockDate(db, r);
+  if (lock && moveDate(r) <= lock) throw new Error(`The period up to ${lock} is locked`);
+
+  let nextDb = db;
+  if (isInvoice(r) && r.state === 'posted') {
+    const selections = invoiceSettlementSelections(nextDb, r);
+    if (selections.length) {
+      const activePartials = (nextDb.records['account.partial.reconcile'] ?? []).filter(
+        (g) => g && g.active !== false && !g.reversed && (g.debit_move_id === r.id || g.credit_move_id === r.id),
+      );
+      const unrecDate = date ?? [
+        today(),
+        moveDate(r),
+        ...(r.payments ?? []).filter((p) => !p.reversed).map((p) => p.date),
+        ...activePartials.map((g) => g.max_date ?? g.date),
+      ].filter(Boolean).sort().at(-1);
+      nextDb = unreconcileLedgerItems(nextDb, selections, { date: unrecDate });
+    }
+  }
+
+  const fresh = read(nextDb, 'account.move', r.id);
+  const draftReversals = (nextDb.records['account.move'] ?? []).filter(
+    (m) => m.state === 'draft' && m.auto_post && m.auto_post !== 'no' && (m.reversed_entry_id === fresh.id || m.id === fresh.reversal_move_id),
+  );
+  const cancelledDb = draftReversals.reduce((acc, m) => write(cancelMove(acc, m).db, 'account.move', m.id, { auto_post: 'no' }), nextDb);
+  const draftedDb = write(cancelledDb, 'account.move', fresh.id, {
+    state: 'draft',
+    is_move_sent: false,
+    ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
+    ...(isInvoice(fresh) ? { line_ids: [] } : {}),
+  });
+  return { db: removeAnalytic(draftedDb, fresh.id) };
+}
+
+function parseResequenceName(name) {
+  const value = String(name ?? '');
+  const format = parseSequenceNumberFormat(value);
+  const g = format.groups;
+  let seq = g.seq ?? '';
+  let suffix = g.suffix ?? '';
+  if (format.reset === 'never' && !seq) {
+    const match = value.match(/^(.*\D)?(\d+)(\D*)$/);
+    if (!match) return null;
+    const prefix = match[1] ?? '';
+    seq = match[2];
+    suffix = match[3] ?? '';
+    return { prefix, seq, suffix, padding: seq.length, start: Number(seq), format: { reset: 'never', groups: { prefix1: prefix, seq, suffix } } };
+  }
+  if (!seq) return null;
+  const prefix = value.slice(0, value.length - seq.length - suffix.length);
+  return { prefix, seq, suffix, padding: seq.length, start: Number(seq), format };
+}
+
+function periodKeyForDate(db, dateStr, resetMode, companyId) {
+  if (resetMode === 'never') return 'all';
+  if (!validDate(dateStr)) throw new Error('Enter a valid accounting date for every resequenced entry');
+  if (resetMode === 'month') return dateStr.slice(0, 7);
+  if (resetMode === 'year') return dateStr.slice(0, 4);
+  if (resetMode === 'year_range' || resetMode === 'year_range_month') {
+    const fy = fiscalYearDates(db, dateStr, companyId);
+    return resetMode === 'year_range' ? `${fy.from}:${fy.to}` : `${fy.from}:${fy.to}:${dateStr.slice(5, 7)}`;
+  }
+  throw new Error('Cannot derive sequence period for this format');
+}
+
+const formatSequenceYear = (yearNum, width) => String(yearNum).padStart(width, '0').slice(-width);
+
+function prefixForPeriod(db, format, dateStr, companyId) {
+  const { reset, groups: g } = format;
+  if (reset === 'never') return g.prefix1 ?? '';
+  if (!validDate(dateStr) || !g.year) throw new Error('Cannot derive sequence prefix for this period');
+  const calYear = Number(dateStr.slice(0, 4));
+  const month = dateStr.slice(5, 7);
+  if (reset === 'year') {
+    return `${g.prefix1 ?? ''}${formatSequenceYear(calYear, g.year.length)}${g.prefix2 ?? ''}`;
+  }
+  if (reset === 'month') {
+    return `${g.prefix1 ?? ''}${formatSequenceYear(calYear, g.year.length)}${g.prefix2 ?? ''}${month}${g.prefix3 ?? ''}`;
+  }
+  if ((reset === 'year_range' || reset === 'year_range_month') && g.year_end) {
+    const fy = fiscalYearDates(db, dateStr, companyId);
+    const fyStartYear = Number(fy.from.slice(0, 4));
+    const startYear = formatSequenceYear(fyStartYear, g.year.length);
+    const endYear = formatSequenceYear(fyStartYear + 1, g.year_end.length);
+    if (reset === 'year_range') {
+      return `${g.prefix1 ?? ''}${startYear}${g.prefix2 ?? ''}${endYear}${g.prefix3 ?? ''}`;
+    }
+    return `${g.prefix1 ?? ''}${startYear}${g.prefix2 ?? ''}${endYear}${g.prefix3 ?? ''}${month}${g.prefix4 ?? ''}`;
+  }
+  throw new Error('Cannot derive sequence prefix for this period');
+}
+
+/** Enforce manager access, hash immutability, audit trail, and lock dates for resequencing a posted move. */
+function resequenceMovePolicyError(db, move, ctx = null) {
+  if (!isAccountingManager(ctx)) return 'Only accounting managers can resequence journal entries';
+  if (move.inalterable_hash) return 'Secured entries cannot be resequenced';
+  const companyId = move.company_id ?? 1;
+  if (read(db, 'res.company', companyId)?.audit_trail) {
+    return 'Posted entries keep their number while the audit trail is active';
+  }
+  const lock = recordLockDate(db, move, ctx);
+  if (lock && moveDate(move) <= lock) return `The period up to ${lock} is locked`;
+  return null;
+}
+
+function validateResequenceMoves(db, ids, ctx = null) {
+  if (!isAccountingManager(ctx)) throw new Error('Only accounting managers can resequence journal entries');
+  const uniqueIds = [...new Set((ids ?? []).map(Number).filter(Boolean))];
+  if (!uniqueIds.length) throw new Error('Select at least one journal entry to resequence');
+  const selected = uniqueIds.map((id) => read(db, 'account.move', id)).filter(Boolean);
+  if (selected.length !== uniqueIds.length) throw new Error('Some selected entries were not found');
+  if (selected.some((m) => m.state !== 'posted')) throw new Error('Only posted entries can be resequenced');
+  if (new Set(selected.map((m) => `${m.company_id ?? 1}:${m.journal_id ?? ''}`)).size > 1) {
+    throw new Error('Only entries from the same journal can be resequenced together');
+  }
+  for (const m of selected) {
+    const err = resequenceMovePolicyError(db, m, ctx);
+    if (err) throw new Error(err);
+  }
+  return selected;
+}
+
+/** Validate per-move and cross-move resequence constraints (used by both `resequenceMoves` and `applyDiff`). */
+export function resequenceError(db, after, before, stored = null, ctx = null) {
+  if (before?.state !== 'posted' || after?.state !== 'posted' || before.name === after.name) return null;
+  if (!resequenceAllowed(before, after)) return 'Posted entries cannot be edited; reset them to draft first';
+  const policyErr = resequenceMovePolicyError(db, after, ctx);
+  if (policyErr) return policyErr;
+  const companyId = after.company_id ?? 1;
+  if ((db.records['account.move'] ?? []).some((m) => m.id !== after.id && m.state === 'posted' && (m.company_id ?? 1) === companyId && m.name === after.name)) {
+    return 'Sequence numbers must be unique per posted entry';
+  }
+  if (stored) {
+    const storedById = new Map((stored.records?.['account.move'] ?? []).map((m) => [m.id, m]));
+    const resequenced = (db.records['account.move'] ?? []).filter((m) => {
+      const old = storedById.get(m.id);
+      return old?.state === 'posted' && m.state === 'posted' && old.name !== m.name;
+    });
+    if (resequenced.length > 1 && new Set(resequenced.map((m) => `${m.company_id ?? 1}:${m.journal_id ?? ''}`)).size > 1) {
+      return 'Only entries from the same journal can be resequenced together';
+    }
+  }
+  return null;
+}
+
+/** Preview old -> new names for a resequence selection without writing records. */
+export function resequencePreview(db, ids, values = {}, ctx = null) {
+  const selected = validateResequenceMoves(db, ids, ctx);
+  const ordering = values.ordering ?? 'keep';
+  if (!['keep', 'date'].includes(ordering)) throw new Error('Choose a valid sequence ordering');
+  const sorted = [...selected].sort((a, b) => (ordering === 'date'
+    ? ((moveDate(a) ?? '').localeCompare(moveDate(b) ?? '') || (a.name ?? '').localeCompare(b.name ?? '') || a.id - b.id)
+    : ((a.name ?? '').localeCompare(b.name ?? '') || a.id - b.id)));
+  const firstName = values.first_name ?? sorted[0].name;
+  const parsed = parseResequenceName(firstName);
+  if (!parsed) throw new Error('Enter a valid starting sequence number');
+
+  const companyId = selected[0].company_id ?? 1;
+  const journalId = selected[0].journal_id ?? null;
+  const resetMode = parsed.format.reset;
+  const periodOffsets = new Map();
+  let periodIndex = 0;
+  const preview = sorted.map((m) => {
+    const date = moveDate(m);
+    const periodKey = periodKeyForDate(db, date, resetMode, companyId);
+    if (!periodOffsets.has(periodKey)) {
+      periodOffsets.set(periodKey, { index: periodIndex++, count: 0 });
+    }
+    const info = periodOffsets.get(periodKey);
+    const num = (info.index === 0 ? parsed.start : 1) + info.count;
+    info.count += 1;
+    const prefix = info.index === 0 ? parsed.prefix : prefixForPeriod(db, parsed.format, date, companyId);
+    if (info.index > 0 && prefix === parsed.prefix) {
+      throw new Error('Cannot derive sequence prefix for this period');
+    }
+    const newName = `${prefix}${String(num).padStart(parsed.padding, '0')}${parsed.suffix}`;
+    return { id: m.id, current_name: m.name, new_name: newName, date };
+  });
+
+  const selectedIds = new Set(selected.map((m) => m.id));
+  const assigned = new Set();
+  const existingPosted = new Set((db.records['account.move'] ?? [])
+    .filter((m) => m.state === 'posted' && (m.company_id ?? 1) === companyId && !selectedIds.has(m.id))
+    .map((m) => m.name));
+  const securedMoves = (db.records['account.move'] ?? [])
+    .filter((m) => m.state === 'posted' && (m.company_id ?? 1) === companyId && m.inalterable_hash && (m.journal_id ?? null) === journalId && !selectedIds.has(m.id));
+  for (const row of preview) {
+    if (assigned.has(row.new_name) || existingPosted.has(row.new_name)) {
+      throw new Error('Sequence numbers must be unique per posted entry');
+    }
+    assigned.add(row.new_name);
+    if (securedMoves.some((sm) => (sm.name ?? '').localeCompare(row.new_name) >= 0)) {
+      throw new Error(SECURED_ORDER_ERROR);
+    }
+  }
+  return preview;
+}
+
+/** Apply resequencing to selected posted entries from the same journal. */
+export function resequenceMoves(db, ids, values = {}, ctx = null) {
+  const preview = resequencePreview(db, ids, values, ctx);
+  let nextDb = db;
+  for (const row of preview) {
+    if (row.current_name === row.new_name) continue;
+    const move = read(nextDb, 'account.move', row.id);
+    const renamedLines = (move.line_ids ?? []).map((line) => (line?.name === row.current_name ? { ...line, name: row.new_name } : line));
+    nextDb = write(nextDb, 'account.move', move.id, { name: row.new_name, line_ids: renamedLines });
+    nextDb = postNote(nextDb, 'account.move', move.id, `Resequenced from ${row.current_name} to ${row.new_name}`);
+  }
+  return { db: nextDb };
+}
+
+/** Wizard specification for Resequence list action (Odoo `account.resequence.wizard` parity). */
+export function resequenceWizard(db, ids = [], ctx = null) {
+  const selected = validateResequenceMoves(db, ids, ctx);
+  const byName = [...selected].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '') || a.id - b.id);
+  const dates = selected.map((m) => moveDate(m)).filter(Boolean).sort();
+  const defaultFirstName = byName[0].name;
+  const initialPreview = resequencePreview(db, ids, { first_name: defaultFirstName, ordering: 'keep' }, ctx);
+  return {
+    title: 'Resequence',
+    fields: [
+      { name: 'first_date', type: 'date', label: 'First Date', readonly: true, default: dates[0] ?? null },
+      { name: 'end_date', type: 'date', label: 'End Date', readonly: true, default: dates.at(-1) ?? null },
+      { name: 'first_name', type: 'char', label: 'First New Sequence', required: true, default: defaultFirstName },
+      {
+        name: 'ordering',
+        type: 'selection',
+        label: 'Ordering',
+        required: true,
+        default: 'keep',
+        options: [
+          ['keep', 'Keep current order'],
+          ['date', 'Reorder by accounting date'],
+        ],
+      },
+      {
+        name: 'preview_moves',
+        type: 'one2many',
+        label: 'Preview Modifications',
+        readonly: true,
+        fields: {
+          current_name: { type: 'char', label: 'Current Number' },
+          new_name: { type: 'char', label: 'New Number' },
+          date: { type: 'date', label: 'Date' },
+        },
+        default: initialPreview,
+      },
+    ],
+    onchange: (vals, _key, currentDb) => {
+      if (!vals?.first_name) return { preview_moves: [] };
+      return { preview_moves: resequencePreview(currentDb ?? db, ids, vals, ctx) };
+    },
+  };
+}
+
+export const resequenceListAction = {
+  label: 'Resequence',
+  requiresSelection: true,
+  admin: true,
+  when: (_db, user) => isAccountingManager(user),
+  wizard: (db, ids, opts) => resequenceWizard(db, ids, opts?.user ?? null),
+  run: (db, ids, values = {}, opts) => resequenceMoves(db, ids, values, opts?.user ?? null),
+};
 
 /** Whether a posted manual entry is in an unhashed restricted journal and can be hash-locked. */
 function canLockEntry(r, db) {
@@ -2929,6 +3318,7 @@ export const journalEntriesView = {
       requiresSelection: true,
       run: (db, ids) => markAsReviewed(db, ids),
     },
+    resequenceListAction,
   ],
   filters: [
     [{ id: 'unposted', label: 'Unposted', fn: (r) => r.state === 'draft' }, { id: 'posted', label: 'Posted', fn: (r) => r.state === 'posted' }],
@@ -3024,86 +3414,6 @@ const invoiceSearchFilters = ({ purchases = false } = {}) => [
   ...(purchases ? [monthFilters('date', 'Accounting Date')] : []),
   monthFilters('invoice_date_due', 'Due Date'),
 ];
-
-const isSalesDocument = (r) => Boolean(r && ['out_invoice', 'out_refund', 'out_receipt'].includes(r.move_type));
-
-function resolveMoveSelection(db, moveOrIds) {
-  if (Array.isArray(moveOrIds)) {
-    if (!moveOrIds.length) throw new Error('Select at least one record first');
-    return moveOrIds.map((id) => {
-      const move = read(db, 'account.move', id);
-      if (!move) throw new Error('Journal entry not found');
-      return move;
-    });
-  }
-  const move = moveOrIds?.id ? (read(db, 'account.move', moveOrIds.id) ?? moveOrIds) : moveOrIds;
-  if (!move) throw new Error('Journal entry not found');
-  return [move];
-}
-
-function resolveSendMoves(db, moveOrIds) {
-  const moves = resolveMoveSelection(db, moveOrIds);
-  if (moves.some((m) => m.state !== 'posted')) {
-    throw new Error("You can't generate invoices that are not posted.");
-  }
-  if (moves.some((m) => !isSalesDocument(m))) {
-    throw new Error('You can only generate sales documents or purchase documents for self-billing.');
-  }
-  return moves;
-}
-
-function moveSendingMethod(db, move) {
-  const p = move?.partner_id ? read(db, 'res.partner', move.partner_id) : null;
-  if (!p) return null;
-  if (p.invoice_sending_method) return p.invoice_sending_method;
-  const commId = commercialPartnerId(db, p.id);
-  return commId && commId !== p.id ? (read(db, 'res.partner', commId)?.invoice_sending_method ?? null) : null;
-}
-
-function partitionSendMoves(db, moves) {
-  const emailTargets = [];
-  const manualTargets = [];
-  for (const m of moves) {
-    const method = moveSendingMethod(db, m);
-    if (method !== 'manual') emailTargets.push(m);
-    if (method !== 'email') manualTargets.push(m);
-  }
-  return { emailTargets, manualTargets };
-}
-
-function sendMovesWizard(db, moveOrIds) {
-  const moves = resolveSendMoves(db, moveOrIds);
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
-  const allEmailTargetsReady = emailTargets.length > 0 && emailTargets.every((m) => {
-    const p = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
-    return Boolean(p?.email?.trim?.());
-  });
-  const anyManual = manualTargets.some((m) => moveSendingMethod(db, m) === 'manual');
-  return {
-    title: 'Send',
-    fields: [
-      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady },
-      { name: 'download', type: 'boolean', label: 'Download', default: anyManual },
-    ],
-  };
-}
-
-function runSendMoves(db, moveOrIds, values = {}) {
-  const moves = resolveSendMoves(db, moveOrIds);
-  if (!values?.email && !values?.download) {
-    throw new Error('Select at least one channel: Email or Download');
-  }
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
-  const emailMoves = values.email ? emailTargets : [];
-  const downloadMovesList = values.download ? manualTargets : [];
-  const emailSet = new Set(emailMoves.map((m) => m.id));
-  const toMarkSent = values.live ? downloadMovesList.filter((m) => !emailSet.has(m.id)) : downloadMovesList;
-  return {
-    db: toMarkSent.reduce((acc, m) => write(acc, 'account.move', m.id, { is_move_sent: true }), db),
-    emailIds: emailMoves.map((m) => m.id),
-    ...(downloadMovesList.length ? { go: `#/print/account.move/${downloadMovesList.map((m) => m.id).join(',')}` } : {}),
-  };
-}
 
 function downloadMoves(db, moveOrIds) {
   const moves = resolveMoveSelection(db, moveOrIds);
@@ -3911,6 +4221,7 @@ export const accountingModels = {
         for (const [field, label] of [
           ['tax_cash_basis_journal_id', 'Cash Basis Journal'],
           ['currency_exchange_journal_id', 'Exchange Difference Journal'],
+          ['account_revaluation_journal_id', 'Revaluation Journal'],
         ]) {
           const blockedOwner = companies.find((c) => c[field] === before.id && (after.active === false || after.type !== 'general' || (after.company_id && after.company_id !== c.id)));
           if (blockedOwner) {
@@ -3965,6 +4276,17 @@ export const accountingModels = {
         if (after.type !== 'bank') return 'SEPA Pain Version is only valid for bank journals';
         if (!isValidSepaPainVersion(after.sepa_pain_version)) return 'Select a valid SEPA Pain Version';
       }
+      const alias = typeof after.vendor_bill_email_alias === 'string' ? after.vendor_bill_email_alias.trim() : '';
+      if (alias) {
+        if (after.type !== 'purchase') return 'Vendor bill email alias is only valid for purchase journals';
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias)) return 'Enter a valid email address for the vendor bill alias';
+        const duplicate = (db.records['account.journal'] ?? []).find(
+          (j) => j.id !== (before?.id ?? after.id) && j.active !== false &&
+            typeof j.vendor_bill_email_alias === 'string' &&
+            j.vendor_bill_email_alias.trim().toLowerCase() === alias.toLowerCase(),
+        );
+        if (duplicate) return 'This vendor bill email alias is already used by another active journal';
+      }
       return journalSequenceGuard(db, before, after) ?? secureHeadsGuard(db, before, after) ?? journalMethodLineGuard(db, before, after, vals);
     },
     protectDelete: (db, journal, staged) => ((journal.secure_chain_heads ?? []).length ? 'Journals with secure chains cannot be deleted' : null)
@@ -3978,6 +4300,8 @@ export const accountingModels = {
         options: [['sale', 'Sales'], ['purchase', 'Purchase'], ['cash', 'Cash'], ['bank', 'Bank'], ['credit', 'Credit Card'], ['general', 'Miscellaneous']],
         help: 'Select "Sales" for customer invoices journals; "Purchase" for vendor bills journals; "Cash", "Bank" or "Credit Card" for customer or vendor payments; "Miscellaneous" for everything else.',
       },
+      color: { type: 'integer', label: 'Color' },
+      show_on_dashboard: { type: 'boolean', label: 'Show on Dashboard' },
       active: { type: 'boolean', label: 'Active', optional: 'hide' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, optional: 'hide' },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', optional: 'hide', domain: (currency) => currency.active !== false },
@@ -4129,9 +4453,14 @@ export const accountingModels = {
         last_hash: { type: 'char', label: 'Hash' }, last_move_id: { type: 'many2one', relation: 'account.move', label: 'Last Entry' },
         last_move_name: { type: 'char', label: 'Last Entry Number' },
       } },
+      vendor_bill_email_alias: {
+        type: 'char',
+        label: 'Vendor Bills Email Alias',
+        help: 'Full routing address (e.g. bills@example.com) where vendor invoices sent to this address are associated with this purchase journal. Leave blank if not used.',
+      },
     },
     defaults: () => ({
-      type: 'general', active: true, sequence: 10,
+      type: 'general', active: true, sequence: 10, color: 0, show_on_dashboard: true,
       refund_sequence: false, payment_sequence: false, restrict_mode_hash_table: false,
       check_manual_sequencing: false, check_printing_layout: 'top',
     }),
@@ -4173,6 +4502,9 @@ export const accountingModels = {
         } else if (nextVals.sepa_pain_version === undefined) {
           nextVals.sepa_pain_version = null;
         }
+        if (nextVals.type !== 'purchase' && nextVals.vendor_bill_email_alias === undefined && before?.vendor_bill_email_alias) {
+          nextVals.vendor_bill_email_alias = null;
+        }
       }
       return { db, vals: nextVals };
     },
@@ -4198,6 +4530,7 @@ export const accountingModels = {
           ...(isLiquidityJournal(r) && !r.company_id ? { company_id: db ? currentCompany(db) : 1 } : {}),
           ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : {}),
           ...(r.type === 'bank' && !r.sepa_pain_version ? { sepa_pain_version: DEFAULT_SEPA_PAIN_VERSION } : r.type !== 'bank' && r.sepa_pain_version ? { sepa_pain_version: null } : {}),
+          ...(r.type !== 'purchase' && r.vendor_bill_email_alias ? { vendor_bill_email_alias: null } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_type ? { invoice_reference_type: 'invoice' } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_model ? { invoice_reference_model: 'odoo' } : {}),
           payment_sequence: isLiquidityJournal(r),
@@ -4288,6 +4621,7 @@ export const accountingModels = {
               ? ['invoice_reference_type']
               : ['invoice_reference_type', 'invoice_reference_model'],
           }] : []),
+          ...(j.type === 'purchase' ? [{ title: 'Email Routing', fields: ['vendor_bill_email_alias'] }] : []),
         ];
         return [
           { label: 'Journal Entries', groups: entryGroups },
@@ -4358,6 +4692,12 @@ export const accountingModels = {
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.digitized_document && !after.digitized_document) return 'Digitization provenance cannot be changed';
       if (before?.digitized_document && before.digitized_vendor_id && after.digitized_vendor_id !== before.digitized_vendor_id) return 'Digitization provenance cannot be changed';
+      if (!before && after.vendor_bill_source_file != null && after.vendor_bill_source_file !== '') {
+        if (after.move_type !== 'in_invoice') return 'Source document is only valid on vendor bills';
+        const sourceCheck = validateVendorBillSourceFile(after.vendor_bill_source_file);
+        if (!sourceCheck.ok) return sourceCheck.error;
+      }
+      if (before && !sameSourceDocument(before.vendor_bill_source_file, after.vendor_bill_source_file)) return 'Source document cannot be changed after creation';
       if (['in_invoice', 'in_refund'].includes(after.move_type)) {
         const previous = before?.invoice_line_ids ?? [];
         for (const [index, line] of (after.invoice_line_ids ?? []).entries()) {
@@ -4436,17 +4776,26 @@ export const accountingModels = {
       }
       const baseErr = archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
+      const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
+      if (journalErr) return journalErr;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
         ?? (after.state === 'posted' && badCurrencyAmountSign(after.line_ids, findCompanyCurrencyRecord(db, after.company_id)) ? CURRENCY_AMOUNT_SIGN_ERROR : null);
     },
     invariant: (db, after, before, stored, ctx) => {
-      const err = secureMoveInvariant(db, after, before, ctx?.secureOwnershipCache) ?? lockedSettlementInvariant(db, after, before, ctx) ?? moveInvariant(db, after, before, stored);
+      const err = secureMoveInvariant(db, after, before, ctx?.secureOwnershipCache)
+        ?? lockedSettlementInvariant(db, after, before, ctx)
+        ?? moveInvariant(db, after, before, stored)
+        ?? resequenceError(db, after, before, stored, ctx);
       if (err) return err;
       if (before?.state === 'posted' && after.state !== 'posted'
         && (db.records['account.asset'] ?? []).some((a) => a.source_move_id === after.id && a.state !== 'cancel')) {
         return "Handle the entry's draft assets before resetting it";
+      }
+      if (before?.state === 'posted' && after.state !== 'posted' && isInvoice(before)
+        && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
+        return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
       }
       return null;
     },
@@ -4646,7 +4995,10 @@ export const accountingModels = {
         relation: 'account.journal',
         label: 'Journal',
         tracking: true,
-        domain: (j, r, db) => (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (r?.move_type === 'entry' ? true : isPurchase(r) ? j.type === 'purchase' : j.type === 'sale'),
+        domain: (j, r, db) => {
+          const expectedType = expectedMoveJournalType(r?.move_type ?? 'out_invoice');
+          return (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (!expectedType || j.type === expectedType);
+        },
       },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', tracking: true },
       invoice_user_id: { type: 'many2one', relation: 'hr.employee', label: 'Salesperson' },
@@ -4678,7 +5030,7 @@ export const accountingModels = {
       invoice_line_ids: invoiceLineField,
       payments: {
         type: 'one2many', label: 'Payments', readonly: true,
-        fields: { id: { type: 'integer', label: 'ID', hidden: true }, date: { type: 'date', label: 'Paid on' }, amount: { type: 'monetary', label: 'Amount' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, company_amount: { type: 'monetary', label: 'Company Amount', currency: 'company' }, line_index: { type: 'integer', label: 'Closing Line Index', hidden: true }, payment_company_amount: { type: 'monetary', label: 'Payment Company Amount', currency: 'company' }, payment_fx_move_id: { type: 'many2one', relation: 'account.move', label: 'Exchange Entry' }, cash_basis_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry' }, discount: { type: 'boolean', label: 'Early Payment Discount' }, partial_reconcile_id: { type: 'many2one', relation: 'account.partial.reconcile', label: 'Partial Reconcile', hidden: true }, reversed: { type: 'boolean', label: 'Reversed' }, unapplied: { type: 'boolean', label: 'Unreconciled' }, reversal_move_id: { type: 'many2one', relation: 'account.move', label: 'Reversal Entry' }, reversal_date: { type: 'date', label: 'Reversal Date' } },
+        fields: { id: { type: 'integer', label: 'ID', hidden: true }, date: { type: 'date', label: 'Paid on' }, amount: { type: 'monetary', label: 'Amount' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, company_amount: { type: 'monetary', label: 'Company Amount', currency: 'company' }, line_index: { type: 'integer', label: 'Closing Line Index', hidden: true }, payment_company_amount: { type: 'monetary', label: 'Payment Company Amount', currency: 'company' }, payment_fx_move_id: { type: 'many2one', relation: 'account.move', label: 'Exchange Entry' }, reciprocal_row_id: { type: 'integer', label: 'Reciprocal Row ID', hidden: true }, cash_basis_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry' }, discount: { type: 'boolean', label: 'Early Payment Discount' }, partial_reconcile_id: { type: 'many2one', relation: 'account.partial.reconcile', label: 'Partial Reconcile', hidden: true }, reversed: { type: 'boolean', label: 'Reversed' }, unapplied: { type: 'boolean', label: 'Unreconciled' }, reversal_move_id: { type: 'many2one', relation: 'account.move', label: 'Reversal Entry' }, reversal_date: { type: 'date', label: 'Reversal Date' } },
         newLine: () => ({ date: today(), amount: 0, move_id: null }),
       },
       line_ids: lineItem,
@@ -4770,6 +5122,9 @@ export const accountingModels = {
       digitized_document: { type: 'boolean', label: 'Digitized Document', hidden: true },
       digitized_unedited: { type: 'boolean', label: 'Digitized Unedited', hidden: true },
       digitized_vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Digitized Vendor', hidden: true },
+      // Source document received via the purchase-journal email alias (one per draft).
+      // Written once at ingestion time; readonly thereafter so the original is preserved.
+      vendor_bill_source_file: { type: 'binary', label: 'Source Document', readonly: true, hidden: true, copy: false },
       posting_order: { type: 'integer', label: 'Posting Order', readonly: true, hidden: true, copy: false },
       should_be_paid: { type: 'selection', label: 'Should Be Paid', compute: (r, db) => shouldBePaid(db, r), options: [['yes', 'Yes'], ['no', 'No'], ['exception', 'Exception']] },
       payment_date: { type: 'date', label: 'Paid on', readonly: true },
@@ -4830,6 +5185,7 @@ export const accountingModels = {
       narration: { type: 'text', label: 'Terms and Conditions' },
     },
     defaults: () => ({ name: '/', move_type: 'out_invoice', state: 'draft', invoice_date: today(), auto_post: 'no', invoice_line_ids: [], line_ids: [], amount_paid: 0, is_move_sent: false }),
+    listActions: [resequenceListAction],
     // Gear-menu Print, like Odoo's report binding: prints in any state (drafts as Draft Invoice); the header Print stays posted-only.
     menuActions: [
       { label: 'Print', when: (r) => isInvoice(r), run: downloadMoves },
@@ -5238,19 +5594,7 @@ export const accountingModels = {
         {
           label: 'Reset to Draft',
           when: (r, db) => canResetMove(r, db),
-          run: (db, r) => {
-            const draftReversals = (db.records['account.move'] ?? []).filter(
-              (m) => m.state === 'draft' && m.auto_post && m.auto_post !== 'no' && (m.reversed_entry_id === r.id || m.id === r.reversal_move_id)
-            );
-            const cancelledDb = draftReversals.reduce((acc, m) => write(cancelMove(acc, m).db, 'account.move', m.id, { auto_post: 'no' }), db);
-            const nextDb = write(cancelledDb, 'account.move', r.id, {
-              state: 'draft',
-              is_move_sent: false,
-              ...(draftReversals.some((m) => m.id === r.reversal_move_id) ? { reversal_move_id: null } : {}),
-              ...(isInvoice(r) ? { line_ids: [] } : {})
-            });
-            return { db: removeAnalytic(nextDb, r.id) };
-          },
+          run: (db, r) => resetMove(db, r),
         },
         { label: 'Lock', when: canLockEntry, run: (db, r) => ({ db: secureEntries(db, { throughMoveId: r.id }) }) },
         { label: 'Mark as reviewed', when: (r) => Boolean(r?.to_check), run: (db, r) => ({ db: markAsReviewed(db, r.id) }) },
@@ -5300,6 +5644,7 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
+                  ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                 ],
               },
               {

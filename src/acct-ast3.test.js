@@ -654,11 +654,14 @@ test('Finding 12: Depreciation report puts Group By control outside the exportab
     const groupSelect = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Group By');
     assert.ok(groupSelect);
     const rowsBefore = tableToRows(table);
-    assert.equal(rowsBefore[1][0], 'Lathe');
+    assert.equal(rowsBefore[0].length, 14);
+    assert.equal(rowsBefore[1].length, 14);
+    assert.equal(rowsBefore[2][0], 'Lathe');
     await React.act(async () => props(groupSelect).onChange({ target: { value: 'asset_group_id' } }));
     const rowsGrouped = tableToRows(table);
     assert.ok(rowsGrouped.some((r) => r[0] === 'Machinery'));
     assert.ok(rowsGrouped.some((r) => r[0] === 'Subtotal'));
+    assert.ok(rowsGrouped.every((r) => r.length === 14));
   } finally {
     await React.act(async () => root.unmount());
   }

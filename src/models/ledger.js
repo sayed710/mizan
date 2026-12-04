@@ -969,6 +969,58 @@ export function paymentJournal(db, selectedJournalId = null, companyId = 1) {
   return { id: journal.id, code: journal.code, accountId: id, account_id: id, account: account.code };
 }
 
+/** Create a company account using `startCode` or the next free numeric code not taken by shared or company accounts. */
+export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, account_type = 'asset_current', reconcile = false }) {
+  const taken = new Set((db.records['account.account'] ?? []).filter((a) => !a.company_id || a.company_id === companyId).map((a) => a.code));
+  let code = Number(startCode);
+  while (taken.has(String(code))) code += 1;
+  return create(db, 'account.account', {
+    name,
+    code: String(code),
+    account_type,
+    company_id: companyId,
+    reconcile,
+  });
+}
+
+/**
+ * Whether the company's stored bank suspense account can still be used for `journal`: it must exist,
+ * be active, belong to the company (a shared account is allowed) and not be the journal's default account.
+ */
+export function usableSuspenseAccount(db, companyId, accountId, journal = null) {
+  if (accountId == null || accountId === false || accountId === '') return false;
+  const account = read(db, 'account.account', accountId);
+  if (!account) return false;
+  if (account.active === false) return false;
+  if (account.company_id && account.company_id !== companyId) return false;
+  if (journal && journal.default_account_id && account.id === journal.default_account_id) return false;
+  return true;
+}
+
+/**
+ * Whether booking through `journal` reads the company's suspense account: the journal is an active liquidity
+ * journal of the company without a suspense account of its own (ensureBankSuspense then resolves the company
+ * account and replaces it when it cannot be used on that journal).
+ */
+export function journalBooksCompanySuspense(companyId, journal) {
+  if (!journal || journal.active === false) return false;
+  if (!isLiquidityJournal(journal)) return false;
+  if (journal.company_id && journal.company_id !== companyId) return false;
+  return !journal.suspense_account_id;
+}
+
+/**
+ * Whether the stored suspense account became unusable for bank booking, so ensureBankSuspense replaces it:
+ * it is missing, archived, owned by another company, or the default account of an active liquidity journal that
+ * books through the company's suspense account. An archived journal, or one that books on a suspense account of
+ * its own, never triggers that repair.
+ */
+export function suspenseAccountNeedsRepair(db, companyId, accountId) {
+  if (!usableSuspenseAccount(db, companyId, accountId)) return true;
+  return (db.records['account.journal'] ?? []).some((journal) => journal.default_account_id === accountId
+    && journalBooksCompanySuspense(companyId, journal));
+}
+
 /** Resolve or create the bank suspense account for the company. */
 export function ensureBankSuspense(db, company, journalId) {
   const compId = company ?? 1;
@@ -988,22 +1040,16 @@ export function ensureBankSuspense(db, company, journalId) {
 
   const comp = read(db, 'res.company', compId);
   const compSuspenseId = comp?.account_journal_suspense_account_id;
-  const compAccount = compSuspenseId ? read(db, 'account.account', compSuspenseId) : null;
-  const hasValidCompAccount = compAccount && compAccount.active !== false && (!compAccount.company_id || compAccount.company_id === compId) && compAccount.id !== journal?.default_account_id;
 
-  if (hasValidCompAccount) {
-    return { db, id: compAccount.id };
+  if (usableSuspenseAccount(db, compId, compSuspenseId, journal)) {
+    return { db, id: compSuspenseId };
   }
 
   // Odoo always has a suspense account; create one with the first free code when none is configured.
-  const taken = new Set((db.records['account.account'] ?? []).filter((a) => !a.company_id || a.company_id === compId).map((a) => a.code));
-  let code = 101404;
-  while (taken.has(String(code))) code += 1;
-  const created = create(db, 'account.account', {
+  const created = createCompanyFreeCodeAccount(db, compId, {
+    startCode: 101404,
     name: 'Bank Suspense Account',
-    code: String(code),
     account_type: 'asset_current',
-    company_id: compId,
     reconcile: true,
   });
   const nextDb = write(created.db, 'res.company', compId, { account_journal_suspense_account_id: created.id });

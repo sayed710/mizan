@@ -16,6 +16,7 @@ import { backupSummary, checkBackup } from '../src/backup.js';
 import { auditEntries } from '../src/audit.js';
 import { backfillAuditOwnership } from './audit-ownership.js';
 import { scopeAuditRows } from '../src/companyView.js';
+import { partnerAuditMeta } from '../src/models/auditRules.js';
 import { installCustomFields } from '../src/models/studio.js';
 import { claimWriter, loadRepaired, openStorage } from './storage.js';
 import { runPosting } from './posting.js';
@@ -28,6 +29,8 @@ import { createVisitTracker, visitKey, publicAnswer, publicAsk, publicBlogPost, 
 import { smtpConfig } from './smtp.js';
 import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
+import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
+import { handleVendorBillMail } from './vendorBillMailRoute.js';
 import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement } from './mail.js';
 import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailtrack.js';
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
@@ -223,6 +226,8 @@ const storage = openStorage(sql, { beforeWrite: ownLease });
 ownLease();
 if (!sql.prepare('PRAGMA table_info(idempotency)').all().some((c) => c.name === 'response')) sql.exec('ALTER TABLE idempotency ADD COLUMN response TEXT');
 if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_id')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_id INTEGER');
+if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'audited')) sql.exec('ALTER TABLE audit_log ADD COLUMN audited INTEGER');
+if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_ids')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_ids TEXT');
 const blobs = openBlobs(sql, { beforeWrite: ownLease });
 let db = loadRepaired(storage, (loaded) => repairSeq(migrate(loaded)));
 backfillAuditOwnership(sql, db, ownLease);
@@ -233,7 +238,7 @@ backfillAuditOwnership(sql, db, ownLease);
 /** Persist and adopt a new database state; `full` rewrites everything (reset, first start). */
 let revision = 0;
 const startedAt = Date.now().toString(36);
-const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
+const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id, audited, company_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
 /**
  * Store `next` and log, with server time and who did it, every record it creates, changes or deletes. The log is
  * append-only: nothing in the app updates or deletes its rows. A full replace (restore, reset) is logged as one row.
@@ -252,8 +257,11 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
       const model = e.model === 'mail.message' ? e.changes.thread?.[0] : e.model;
       const record = source.records?.[model]?.find((r) => r.id === e.res_id);
       const recCompany = record ? (model === 'res.company' ? record.id : record.company_id) : null;
-      const companyId = e.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
-      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId);
+      const partnerAudit = e.model === 'res.partner' ? partnerAuditMeta(db, e.res_id, next) : null;
+      const companyId = e.company_id ?? partnerAudit?.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
+      const audited = partnerAudit?.audited ? 1 : null;
+      const companyIds = partnerAudit?.company_ids?.length ? JSON.stringify(partnerAudit.company_ids) : null;
+      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId, audited, companyIds);
     }
   });
   epoch = nextEpoch;
@@ -266,7 +274,7 @@ const withAudit = (actor, model, resId, action, changes, step) => {
   try {
     ownLease();
     const out = step();
-    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null);
+    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null, null, null);
     sql.exec('COMMIT');
     return out;
   } catch (e) {
@@ -372,8 +380,9 @@ function sessionUser(req) {
 function apiKeyUser(req) {
   const key = /^Bearer (mzn_[\w-]{20,})$/.exec(req.headers.authorization ?? '')?.[1];
   if (!key) return null;
-  const row = sql.prepare('SELECT u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(sha256(key));
-  return row ? userOf(row) : null;
+  const keyHash = sha256(key);
+  const row = sql.prepare('SELECT u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(keyHash);
+  return row ? { ...userOf(row), apiKeyHash: keyHash } : null;
 }
 
 // Secure cookies by default in production; MIZAN_SECURE_COOKIE=0 to serve plain HTTP (e.g. LAN), =1 to force.
@@ -428,9 +437,13 @@ const menuModelsFor = (u) => (u.isAdmin || !u.apps?.length ? null : menuModelsFo
 const readableFor = (u) => (u.isAdmin || !u.apps?.length ? null : modelsForApps(u.apps));
 /** Company ids a user may work in (null = all). */
 const companiesFor = (u) => (u.companies ? new Set(u.companies) : null);
-sql.function('audit_visible', (companyId, model, id, changes, grants) => {
+sql.function('audit_visible', (companyId, model, id, changes, grants, companyIds) => {
   if (grants === null) return 1;
-  const row = { company_id: companyId, model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id };
+  let parsedCompanyIds = null;
+  if (companyIds) {
+    try { parsedCompanyIds = JSON.parse(companyIds); } catch { /* ignore */ }
+  }
+  const row = { company_id: companyId, ...(Array.isArray(parsedCompanyIds) ? { company_ids: parsedCompanyIds } : {}), model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id };
   return scopeAuditRows({ ...db, settings: { ...db.settings, allowed_company_ids: JSON.parse(grants) } }, [row]).length;
 });
 /**
@@ -495,6 +508,7 @@ const CART_PRICINGS_PER_WINDOW = 120;
 const WHATSAPP_HOOKS_PER_WINDOW = 600;
 const PAYMENT_WEBHOOKS_PER_WINDOW = 600;
 const ACCOUNT_FAILURES_PER_WINDOW = 50;
+const VENDOR_BILL_MAIL_PER_WINDOW = 60;
 const hits = (k) => sql.prepare('SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND at > ?').get(k, Date.now() - WINDOW).n;
 const tooMany = (k) => hits(k) >= 10;
 const recordFailure = (k) => writeSql('INSERT INTO rate_events (key, at) VALUES (?, ?)', k, Date.now());
@@ -774,6 +788,56 @@ async function api(req, res, path) {
     if (tooMany(`key:${ip}`)) return send(res, 429, { error: 'Too many attempts, try again later' });
     const keyUser = apiKeyUser(req);
     if (!keyUser) { recordFailure(`key:${ip}`); return send(res, 401, { error: 'Invalid or missing API key' }); }
+    if (path === '/api/v1/vendor-bill-mail') {
+      if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      const mailLimitKey = `vbm:${keyUser.apiKeyHash}`;
+      if (hits(mailLimitKey) >= VENDOR_BILL_MAIL_PER_WINDOW) return send(res, 429, { error: 'Too many requests, try again later' });
+      recordFailure(mailLimitKey);
+      const preAllowed = allowedFor(keyUser);
+      if (readOnlyFor(keyUser)?.has('account.move') || (preAllowed && !preAllowed.has('account.move'))) return send(res, 403, { error: 'Forbidden' });
+      const idemKey = String(req.headers['idempotency-key'] ?? '');
+      if (!idemKey.trim()) return send(res, 400, { error: 'Idempotency-Key is required' });
+      if (idemKey.length > IDEMPOTENCY_KEY_MAX) return send(res, 400, { error: 'Idempotency-Key is too long' });
+      const observedEpoch = epoch;
+      const body = await readJson(req);
+      if (epoch !== observedEpoch) return send(res, 409, { error: RESTORED });
+      const freshUser = apiKeyUser(req);
+      if (!freshUser || freshUser.id !== keyUser.id) return send(res, 401, { error: 'Invalid or missing API key' });
+      const freshAllowed = allowedFor(freshUser);
+      if (readOnlyFor(freshUser)?.has('account.move') || (freshAllowed && !freshAllowed.has('account.move'))) return send(res, 403, { error: 'Forbidden' });
+      const out = handleVendorBillMail({
+        db,
+        normalized: normalizeVendorBillMailInput(body),
+        idempotencyKey: idemKey,
+        writeOpts: writeOptions(freshUser, freshAllowed),
+        companies: companiesFor(freshUser),
+        epoch: observedEpoch,
+        log,
+        lookupIdempotency: (key) => {
+          writeSql('DELETE FROM idempotency WHERE created < ?', Date.now() - IDEMPOTENCY_TTL_MS);
+          return sql.prepare('SELECT model, record_id, response FROM idempotency WHERE user_id = ? AND key = ?').get(freshUser.id, key);
+        },
+        commit: (next, getReceipt, commitEpoch) => {
+          sameEpoch(commitEpoch);
+          commitDb(next, {
+            actor: `api:${freshUser.login}`,
+            alongside: () => {
+              const receipt = getReceipt();
+              writeSql(
+                'INSERT INTO idempotency (user_id, key, model, record_id, created, response) VALUES (?, ?, ?, ?, ?, ?)',
+                freshUser.id,
+                receipt.key,
+                receipt.model,
+                receipt.recordId,
+                Date.now(),
+                receipt.response,
+              );
+            },
+          });
+        },
+      });
+      return send(res, out.status, out.body);
+    }
     const body = ['POST', 'PATCH'].includes(req.method) ? await readJson(req) : null;
     // A retried create with the same Idempotency-Key returns the record made the first time.
     const idemKey = req.method === 'POST' ? String(req.headers['idempotency-key'] ?? '') : '';
@@ -845,7 +909,17 @@ async function api(req, res, path) {
   }
   if ((path === '/api/mail/document' || path === '/api/mail/mailing' || path === '/api/mail/followup' || path === '/api/mail/statement') && req.method === 'POST') {
     if (!SMTP) return send(res, 400, { error: 'Email is not configured (MIZAN_SMTP_HOST / MIZAN_SMTP_FROM)' });
-    const body = await readJson(req);
+    if (Number(req.headers['content-length']) > MAX_BODY) {
+      req.resume();
+      return send(res, 413, { error: 'Request too large' });
+    }
+    let body;
+    try {
+      body = await readJson(req);
+    } catch (e) {
+      return send(res, e.message === 'Request too large' ? 413 : 400, { error: e.message });
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Invalid JSON' });
     const model = path.endsWith('mailing') ? 'mailing.mailing' : (path.endsWith('followup') || path.endsWith('statement')) ? 'res.partner' : String(body.model ?? '');
     if ((path.endsWith('followup') || path.endsWith('statement')) && allowedFor(user) && !allowedFor(user).has('account.move')) return send(res, 403, { error: 'No access to account.move' });
     const allowed = allowedFor(user);
@@ -861,10 +935,10 @@ async function api(req, res, path) {
           ? await sendCustomerStatement(SMTP, snapshot, body)
           : path.endsWith('followup')
           ? await sendFollowUp(SMTP, snapshot, user, { partnerId: body.partnerId, companyId: body.companyId, ...(body.joinInvoices !== undefined ? { joinInvoices: Boolean(body.joinInvoices) } : {}), ...(body.pendingLetter !== undefined ? { pendingLetter: Boolean(body.pendingLetter) } : {}) }, undefined, writeOptions(user, allowed))
-          : await sendDocument(SMTP, snapshot, user, body);
+          : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user) });
       delivered = Boolean(out.db);
-      if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
       if (!out.db) return send(res, out.status, out.body);
+      if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
       const stored = recordSent(db, snapshot, out.db, writeOptions(user, allowed), { document: body, reconcile: out.reconcile });
       commitDb(stored.db, { actor: user.login });
       return send(res, out.status, stored.notice ? { ...out.body, message: stored.notice } : out.body);
@@ -1035,17 +1109,25 @@ async function api(req, res, path) {
       conditions.push(`(${subConds.join(' OR ')})`);
       params.push(...subParams);
     }
-    conditions.push('audit_visible(company_id, model, res_id, changes, ?) = 1');
+    conditions.push('audit_visible(company_id, model, res_id, changes, ?, company_ids) = 1');
     params.push(selected === null ? null : JSON.stringify(selected));
 
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const sqlQuery = `SELECT id, at, actor, model, res_id, action, changes, company_id FROM audit_log ${whereClause} ORDER BY id DESC LIMIT ?`;
+    const sqlQuery = `SELECT id, at, actor, model, res_id, action, changes, company_id, audited, company_ids FROM audit_log ${whereClause} ORDER BY id DESC LIMIT ?`;
     params.push(limit);
     const rows = sql.prepare(sqlQuery).all(...params);
     return send(res, 200, rows.map((r) => {
       const parsed = JSON.parse(r.changes);
       const changes = filterCompanies ? scopeAuditChanges(r.model, parsed, filterCompanies) : parsed;
-      return { ...r, changes };
+      let company_ids;
+      if (r.company_ids) {
+        try { company_ids = JSON.parse(r.company_ids); } catch { /* ignore */ }
+      }
+      return {
+        id: r.id, at: r.at, actor: r.actor, model: r.model, res_id: r.res_id, action: r.action, changes, company_id: r.company_id,
+        ...(r.audited === 1 ? { audited: true } : {}),
+        ...(Array.isArray(company_ids) && company_ids.length ? { company_ids } : {}),
+      };
     }));
   }
   // Journal-posting actions (POS sales, payslips) run on the server with system rights; see posting.js.

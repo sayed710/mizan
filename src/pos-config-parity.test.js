@@ -786,12 +786,13 @@ test('automatically valued goods sold in a second company scope stock valuation 
   }
   const journals = {};
   for (const [code, type, acc] of [['POSS', 'sale', '400000'], ['CSH1', 'cash', '101501'], ['MISC', 'general', '110100']]) {
+    const existing = search(db, 'account.journal').find((j) => j.code === code && j.company_id === company.id);
+    if (existing) { journals[code] = existing.id; continue; }
     const created = create(db, 'account.journal', { name: `C2 ${code}`, code, type, company_id: company.id, default_account_id: accounts[acc], ...(type === 'cash' ? { suspense_account_id: accounts[acc] } : {}) });
     db = created.db;
     journals[code] = created.id;
   }
   db = write(db, 'res.company', company.id, { account_default_receivable_id: accounts['121000'] });
-  db = write(db, 'account.journal', journals.CSH1, { default_for_payments: true });
   const cfg = create(db, 'pos.config', { name: 'C2 POS', company_id: company.id, journal_id: journals.POSS }); db = cfg.db;
   const method = create(db, 'pos.payment.method', { name: 'C2 Cash', type: 'cash', company_id: company.id, config_ids: [cfg.id], journal_id: search(db, 'account.journal').find((j) => j.code === 'CSH1' && j.company_id === company.id).id }); db = method.db;
 
@@ -816,11 +817,13 @@ test('shared product POS valuation opens and consumes only the session company s
   let db = seed();
   const company = createCompany(db, { name: 'Independent stock company' }); db = company.db;
   for (const [code, type] of [['400000', 'income'], ['101501', 'asset_cash'], ['301000', 'equity']]) {
-    db = create(db, 'account.account', { code, name: `C2 ${code}`, account_type: type, company_id: company.id }).db;
+    if (!accountId(db, code, company.id)) db = create(db, 'account.account', { code, name: `C2 ${code}`, account_type: type, company_id: company.id }).db;
   }
   const c2account = (code) => (db.records['account.account'] ?? []).find((a) => a.code === code && a.company_id === company.id);
   let c2PosJournalId;
   for (const [code, type, acc] of [['POSS', 'sale', '400000'], ['CSH1', 'cash', '101501'], ['MISC', 'general', '110100']]) {
+    const existing = (db.records['account.journal'] ?? []).find((j) => j.code === code && j.company_id === company.id);
+    if (existing) { if (code === 'POSS') c2PosJournalId = existing.id; continue; }
     const journal = create(db, 'account.journal', { name: `C2 ${code}`, code, type, company_id: company.id, default_account_id: c2account(acc).id, ...(type === 'cash' ? { suspense_account_id: c2account(acc).id } : {}) });
     db = journal.db;
     if (code === 'POSS') c2PosJournalId = journal.id;

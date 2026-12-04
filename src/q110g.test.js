@@ -144,49 +144,67 @@ test('invoices and bills enforce existing, company-matched journal of appropriat
   const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank');
   assert.ok(bankJournal, 'Bank journal must exist');
 
-  // Customer invoice pointing to bank journal should be rejected on post
-  const invWithBank = create(db, 'account.move', {
+  // Customer invoice pointing to bank journal should be rejected on create and post
+  const invPayload = {
     move_type: 'out_invoice',
     partner_id: 1,
     company_id: 1,
     journal_id: bankJournal.id,
     invoice_date: '2026-11-01',
     invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }],
-  });
+  };
   assert.throws(
-    () => postMove(invWithBank.db, invWithBank.id),
+    () => create(db, 'account.move', invPayload),
+    /type/i,
+    'Creating invoice on bank journal must fail on journal type check'
+  );
+  const legacyInvWithBank = { ...db, seq: { ...db.seq, 'account.move': (db.seq['account.move'] ?? 0) + 1 }, records: { ...db.records, 'account.move': [...db.records['account.move'], { id: (db.seq['account.move'] ?? 0) + 1, name: '/', state: 'draft', ...invPayload }] } };
+  assert.throws(
+    () => postMove(legacyInvWithBank, legacyInvWithBank.seq['account.move']),
     /type/i,
     'Posting invoice to bank journal must fail on journal type check'
   );
 
-  // Customer invoice with nonexistent journal should be rejected
-  const invNonexistent = create(db, 'account.move', {
+  // Customer invoice with nonexistent journal should be rejected on create and post
+  const missingPayload = {
     move_type: 'out_invoice',
     partner_id: 1,
     company_id: 1,
     journal_id: 99999,
     invoice_date: '2026-11-01',
     invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }],
-  });
+  };
   assert.throws(
-    () => postMove(invNonexistent.db, invNonexistent.id),
+    () => create(db, 'account.move', missingPayload),
+    /exist/i,
+    'Creating invoice with nonexistent journal must fail'
+  );
+  const legacyInvMissing = { ...db, seq: { ...db.seq, 'account.move': (db.seq['account.move'] ?? 0) + 1 }, records: { ...db.records, 'account.move': [...db.records['account.move'], { id: (db.seq['account.move'] ?? 0) + 1, name: '/', state: 'draft', ...missingPayload }] } };
+  assert.throws(
+    () => postMove(legacyInvMissing, legacyInvMissing.seq['account.move']),
     /exist/i,
     'Posting invoice to nonexistent journal must fail'
   );
 
-  // Vendor bill pointing to sale journal should be rejected
+  // Vendor bill pointing to sale journal should be rejected on create and post
   const saleJournal = search(db, 'account.journal').find((j) => j.type === 'sale');
   assert.ok(saleJournal, 'Sale journal must exist');
-  const billWithSale = create(db, 'account.move', {
+  const billPayload = {
     move_type: 'in_invoice',
     partner_id: 1,
     company_id: 1,
     journal_id: saleJournal.id,
     invoice_date: '2026-11-01',
     invoice_line_ids: [{ name: 'Product', qty: 1, price_unit: 100, tax: 0 }],
-  });
+  };
   assert.throws(
-    () => postMove(billWithSale.db, billWithSale.id),
+    () => create(db, 'account.move', billPayload),
+    /type/i,
+    'Creating bill on sale journal must fail on journal type check'
+  );
+  const legacyBillWithSale = { ...db, seq: { ...db.seq, 'account.move': (db.seq['account.move'] ?? 0) + 1 }, records: { ...db.records, 'account.move': [...db.records['account.move'], { id: (db.seq['account.move'] ?? 0) + 1, name: '/', state: 'draft', ...billPayload }] } };
+  assert.throws(
+    () => postMove(legacyBillWithSale, legacyBillWithSale.seq['account.move']),
     /type/i,
     'Posting bill to sale journal must fail on journal type check'
   );

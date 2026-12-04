@@ -3,9 +3,42 @@
 import { models } from './registry.js';
 import { messageKind } from './models/auditRules.js';
 
+export const MAX_BINARY_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT = 20000;
 const MAX_ITEMS = 500;
 const MAX_FILE = 3 * 1024 * 1024; // data URL of a ≤ 2 MB file
+const utf8Encoder = new TextEncoder();
+
+/** Decoded byte length of a validated `{ blob }` or `{ data }` binary payload, or null when invalid. */
+export function binaryByteLength(value) {
+  if (!isPlain(value)) return null;
+  const declared = Number(value.size);
+  if (typeof value.blob === 'string' && /^[0-9a-f]{32}$/.test(value.blob)) {
+    return Number.isFinite(declared) && declared >= 0 ? declared : 0;
+  }
+  if (typeof value.data !== 'string' || !value.data.startsWith('data:') || value.data.length > MAX_FILE) return null;
+  const comma = value.data.indexOf(',');
+  if (comma < 0) return null;
+  const header = value.data.slice(0, comma);
+  const payload = value.data.slice(comma + 1);
+  let decodedLen;
+  if (/;base64$/i.test(header)) {
+    const clean = payload.replace(/\s+/g, '');
+    if (!clean) decodedLen = 0;
+    else {
+      const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+      decodedLen = Math.floor((clean.length * 3) / 4) - pad;
+    }
+  } else {
+    try {
+      decodedLen = utf8Encoder.encode(decodeURIComponent(payload)).length;
+    } catch {
+      return null;
+    }
+  }
+  if (decodedLen < 0) return null;
+  return Number.isFinite(declared) && declared > decodedLen ? declared : decodedLen;
+}
 /** True when `v` survives a JSON round trip unchanged: finite numbers, strings, booleans, null, arrays, plain objects. */
 function losslessJson(v, depth = 0) {
   if (depth > 20) return false;
@@ -57,15 +90,14 @@ export function cleanValue(field, value, where) {
     case 'tags':
       if (!Array.isArray(value) || value.length > 50 || !value.every((x) => typeof x === 'string')) fail(where);
       return value.map((x) => x.slice(0, 50));
-    case 'binary':
+    case 'binary': {
       // Inline upload (data URL) or a file the server already stored ({ blob: id }).
-      if (!isPlain(value)) fail(where);
+      const bytes = binaryByteLength(value);
+      if (bytes === null) fail(where);
+      if (bytes > MAX_BINARY_BYTES) throw new Error(`Invalid value for ${where}: file exceeds 2 MiB`);
       if (typeof value.blob === 'string' && /^[0-9a-f]{32}$/.test(value.blob)) return { name: String(value.name ?? 'file').slice(0, 200), type: String(value.type ?? '').slice(0, 100), size: Number(value.size) || 0, blob: value.blob };
-      if (typeof value.data !== 'string' || !value.data.startsWith('data:') || value.data.length > MAX_FILE) fail(where);
-      if (!/^data:[^,]*;base64,/i.test(value.data)) {
-        try { decodeURIComponent(value.data.slice(value.data.indexOf(',') + 1)); } catch { fail(where); }
-      }
       return { name: String(value.name ?? 'file').slice(0, 200), type: String(value.type ?? '').slice(0, 100), size: Number(value.size) || 0, data: value.data };
+    }
     case 'distribution': {
       // { [analytic account id]: percentage }
       const entries = isPlain(value) ? Object.entries(value) : null;
@@ -131,6 +163,16 @@ export const cleanMessage = (m) => {
     ...(DELIVERY_STATES.has(m.delivery_state) ? { delivery_state: m.delivery_state } : {}),
     ...(typeof m.delivery_channel === 'string' && m.delivery_channel ? { delivery_channel: m.delivery_channel.slice(0, 32) } : {}),
     ...(typeof m.delivery_error === 'string' && m.delivery_error ? { delivery_error: m.delivery_error.slice(0, 1000) } : {}),
+    ...(Array.isArray(m.attachments) && m.attachments.length ? {
+      attachments: m.attachments
+        .filter((a) => isPlain(a) && typeof a.name === 'string' && a.name.trim())
+        .slice(0, 50)
+        .map((a) => ({
+          name: a.name.trim().slice(0, 200),
+          ...(typeof a.type === 'string' && a.type ? { type: a.type.slice(0, 100) } : {}),
+          ...(Number.isFinite(Number(a.size)) && Number(a.size) >= 0 ? { size: Number(a.size) } : {}),
+        })),
+    } : {}),
   };
 };
 

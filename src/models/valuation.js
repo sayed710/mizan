@@ -1,14 +1,14 @@
 // Stock valuation and physical inventory over warehouse-wide product quantities.
 import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
-import { postEntry } from './ledger.js';
+import { balances, journalItems, postEntry } from './ledger.js';
 import { configuredAccount } from './configured-account.js';
 import { moveStock, salesModels } from './sales.js';
-import { allocateCents, round } from '../money.js';
-import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
+import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
+import { categoryPath, categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { rateAt } from './currency.js';
 import { convert, uomForLegacy } from './uom.js';
-import { stockAccount } from './stock-accounts.js';
+import { resolveStockAccount, stockAccount } from './stock-accounts.js';
 export { stockAccount } from './stock-accounts.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
@@ -346,9 +346,7 @@ function descendantIds(db, model, rootIds) {
   return ids;
 }
 
-/** Per-product layer totals at a date, including implicit legacy opening stock until first valued. */
-export function valuationReport(db, {
-  at = today(),
+function resolveValuationScope(db, {
   companyId,
   categoryId,
   productId,
@@ -391,6 +389,26 @@ export function valuationReport(db, {
       : (whLocs ?? explicitLocs);
     allowedLocIds = new Set([...rawLocs].filter((id) => read(db, 'stock.location', id)?.usage === 'internal'));
   }
+
+  return { comp, prodIds, allowedCatIds, whId, locId, allowedLocIds };
+}
+
+/** Per-product layer totals at a date, including implicit legacy opening stock until first valued. */
+export function valuationReport(db, {
+  at = today(),
+  companyId,
+  categoryId,
+  productId,
+  warehouseId,
+  locationId,
+} = {}) {
+  const { comp, prodIds, allowedCatIds, allowedLocIds } = resolveValuationScope(db, {
+    companyId,
+    categoryId,
+    productId,
+    warehouseId,
+    locationId,
+  });
 
   const products = search(db, 'product').filter((p) => {
     if (p.type !== 'goods') return false;
@@ -459,6 +477,366 @@ export function valuationReport(db, {
     }
   }
   return rows;
+}
+
+// The legacy unit lookup scans every unit record, so a caller can memoize it for the length of one report.
+const resolveProductUomKey = (db, p, legacyUomIds = new Map()) => {
+  if (p?.uom_id != null) return p.uom_id;
+  const code = p?.uom ?? 'unit';
+  if (!legacyUomIds.has(code)) legacyUomIds.set(code, uomForLegacy(db, code)?.id);
+  return legacyUomIds.get(code) ?? code;
+};
+const cleanQty = (qty) => (Math.abs(qty) <= 1e-8 ? 0 : Number(qty.toPrecision(12)));
+
+/**
+ * Group a `valuationReport` result by product category (full path), preserving value subtotals
+ * always and quantity subtotals only when all products in the group share a UoM and none are unavailable.
+ * A category whose members all lack a known value is unavailable (value null), not worth zero.
+ */
+export function valuationByCategory(report, db) {
+  if (!report || typeof report !== 'object') return [];
+  const groups = new Map();
+  // The category path walks the category tree and the legacy unit lookup scans every unit record;
+  // both are memoized for the length of this call so a long report does not rescan them per product.
+  const categoryLabels = new Map();
+  const legacyUomIds = new Map();
+  const categoryLabel = (cat) => {
+    if (!categoryLabels.has(cat.id)) categoryLabels.set(cat.id, categoryPath(db, cat.id) || cat.name || 'Undefined');
+    return categoryLabels.get(cat.id);
+  };
+  for (const [rawId, v] of Object.entries(report)) {
+    if (!v) continue;
+    if (v.qty !== null && Math.abs(v.qty) <= 1e-8 && Math.abs(Number(v.value) || 0) <= 1e-8) continue;
+    const id = Number(rawId);
+    const p = read(db, 'product', id);
+    const cat = p?.categ_id ? read(db, 'product.category', p.categ_id) : null;
+    const categId = cat ? cat.id : null;
+    const name = cat ? categoryLabel(cat) : 'Undefined';
+    const key = categId == null ? 'none' : String(categId);
+    if (!groups.has(key)) groups.set(key, { categ_id: categId, name, items: [] });
+    groups.get(key).items.push({
+      id,
+      product_id: id,
+      name: p?.name ?? '',
+      default_code: p?.default_code ?? '',
+      uom_key: resolveProductUomKey(db, p, legacyUomIds),
+      qty: v.qty,
+      value: v.value,
+      unitCost: v.unitCost,
+    });
+  }
+
+  return [...groups.values()]
+    .sort((a, b) => {
+      if (a.categ_id == null && b.categ_id != null) return 1;
+      if (a.categ_id != null && b.categ_id == null) return -1;
+      return a.name.localeCompare(b.name) || (a.categ_id ?? 0) - (b.categ_id ?? 0);
+    })
+    .map(({ categ_id, name, items }) => {
+      const sortedProducts = [...items]
+        .sort((a, b) => (b.value ?? 0) - (a.value ?? 0) || a.name.localeCompare(b.name) || a.id - b.id)
+        .map(({ uom_key: _uomKey, ...rest }) => rest);
+      const hasUnavailable = items.some((item) => item.qty === null);
+      const sharedUom = new Set(items.map((item) => item.uom_key)).size === 1;
+      const qty = hasUnavailable || !sharedUom
+        ? null
+        : cleanQty(items.reduce((s, item) => s + item.qty, 0));
+      // No known member value means the category total is unavailable, not zero; a mixed category
+      // keeps the subtotal of the members that do have a value.
+      const hasKnownValue = items.some((item) => item.value != null);
+      const value = hasKnownValue ? round(items.reduce((s, item) => s + (Number(item.value) || 0), 0)) : null;
+      return {
+        categ_id,
+        name,
+        value,
+        qty,
+        products: sortedProducts,
+      };
+    });
+}
+
+/**
+ * Return `stock.valuation.layer` records for `productId` filtered to `date <= at`,
+ * company scope, and optional warehouse/location filters, ordered chronologically.
+ * Layers without location metadata (opening stock) stay in the list: a filtered report values
+ * the selected quantity from the company-wide layer cost, so those layers are part of its basis.
+ */
+export function valuationProductLayers(db, productId, {
+  at = today(),
+  companyId,
+  warehouseId,
+  locationId,
+} = {}) {
+  const id = Number(productId);
+  if (!id) return [];
+  const { comp, whId, allowedLocIds } = resolveValuationScope(db, {
+    companyId,
+    warehouseId,
+    locationId,
+  });
+  // Same date predicate as valuationReport: a layer counts only once it is dated on or before the report date.
+  const dateFiltered = (db.records['stock.valuation.layer'] ?? [])
+    .filter((l) => l.product_id === id && (comp === 'all' || (l.company_id ?? 1) === comp) && l.date <= at)
+    .sort((a, b) => String(a.date ?? '').localeCompare(String(b.date ?? '')) || a.id - b.id);
+
+  if (!allowedLocIds) return dateFiltered;
+
+  const productQuants = (db.records['stock.quant'] ?? []).filter(
+    (q) => q.product_id === id && (comp === 'all' || (q.company_id ?? 1) === comp) && Math.abs(q.quantity || 0) > 1e-8,
+  );
+  const allStockInScope = productQuants.length > 0 && productQuants.every((q) => allowedLocIds.has(q.location_id));
+
+  return dateFiltered.filter((l) => {
+    if (l.location_id != null) return allowedLocIds.has(l.location_id);
+    if (l.warehouse_id != null) {
+      if (whId != null && l.warehouse_id !== whId) return false;
+      const whLocs = resolveValuationScope(db, { warehouseId: l.warehouse_id }).allowedLocIds;
+      return [...whLocs].some((loc) => allowedLocIds.has(loc));
+    }
+    if (l.picking_id != null) {
+      const pick = read(db, 'stock.picking', l.picking_id);
+      if (!pick) return allStockInScope;
+      const pickLoc = l.kind === 'out' ? pick.location_id : pick.location_dest_id;
+      if (pickLoc != null) return allowedLocIds.has(pickLoc);
+      if (pick.warehouse_id != null) {
+        if (whId != null && pick.warehouse_id !== whId) return false;
+        const whLocs = resolveValuationScope(db, { warehouseId: pick.warehouse_id }).allowedLocIds;
+        return [...whLocs].some((loc) => allowedLocIds.has(loc));
+      }
+    }
+    // A layer with no location, warehouse or picking metadata (opening stock) belongs to no single place:
+    // it is part of the company-wide layer cost valuationReport applies to the selected quantity, so it
+    // stays in the drill-down even when other stock sits outside the selected locations.
+    return true;
+  });
+}
+
+const NON_VALUATION_ROLES = ['input', 'output', 'cogs', 'price_difference', 'production'];
+const hasFilterValue = (val) => (Array.isArray(val) ? val.map(Number).filter(Boolean).length > 0 : val != null && val !== '');
+
+function resolveCompanyValuationConfig(db, comp) {
+  const company = read(db, 'res.company', comp);
+  const currentAccountIds = new Set();
+  const nonValuationIds = new Set();
+
+  const collectNonValuation = (record) => {
+    for (const role of NON_VALUATION_ROLES) {
+      const res = resolveStockAccount(db, record, role, comp);
+      if (res.account) nonValuationIds.add(res.account);
+    }
+  };
+  collectNonValuation(null);
+
+  const companyVal = resolveStockAccount(db, null, 'valuation', comp);
+  if (companyVal.account) currentAccountIds.add(companyVal.account);
+  const companyConfigBroken = Boolean(companyVal.error && company?.account_stock_valuation_id);
+
+  let configError = false;
+  for (const cat of search(db, 'product.category')) {
+    if (cat.company_id && cat.company_id !== comp) continue;
+    if (['manual_periodic', 'periodic'].includes(categoryProperty(db, cat.id, 'property_valuation', comp))) continue;
+    const target = { categ_id: cat.id };
+    collectNonValuation(target);
+    if (cat.property_stock_valuation_account_id != null && cat.property_stock_valuation_account_id !== '') {
+      const res = resolveStockAccount(db, target, 'valuation', comp);
+      if (res.error) configError = true;
+      else if (res.account) currentAccountIds.add(res.account);
+    }
+  }
+
+  for (const p of search(db, 'product')) {
+    if (p.type !== 'goods') continue;
+    if (p.company_id && p.company_id !== comp) continue;
+    if (isPeriodicValuation(db, p, comp)) continue;
+    collectNonValuation(p);
+    const res = resolveStockAccount(db, p, 'valuation', comp);
+    if (res.error) configError = true;
+    else if (res.account) currentAccountIds.add(res.account);
+  }
+
+  const hasRoleConflict = [...currentAccountIds].some((id) => nonValuationIds.has(id));
+  const invalid = companyConfigBroken || configError || hasRoleConflict || currentAccountIds.size === 0;
+  return { invalid, currentAccountIds, nonValuationIds, company };
+}
+
+function resolveLayerPostingAccount(db, layer, move, comp, company, nonValuationIds) {
+  const val = round(Number(layer.value) || 0);
+  const lines = move.line_ids ?? [];
+  const isValidAccount = (accId) => {
+    const acc = read(db, 'account.account', accId);
+    if (!acc) return false;
+    if (acc.company_id && acc.company_id !== comp) return false;
+    return !nonValuationIds.has(accId);
+  };
+
+  if (layer.opening) {
+    const candidates = [...new Set(
+      lines
+        .filter((line) => {
+          if (!line.account_id) return false;
+          if (company?.opening_equity_account_id && line.account_id === company.opening_equity_account_id) return false;
+          const acc = read(db, 'account.account', line.account_id);
+          if (!acc || ['equity', 'equity_unaffected'].includes(acc.account_type)) return false;
+          const net = round((Number(line.debit) || 0) - (Number(line.credit) || 0));
+          return val > 0 ? net > 0 : net < 0;
+        })
+        .map((line) => line.account_id),
+    )];
+    if (candidates.length === 1 && isValidAccount(candidates[0])) return { accountId: candidates[0], error: null };
+    return { accountId: null, error: 'unreconcilable_layer' };
+  }
+
+  const exactIds = [...new Set(
+    lines
+      .filter((line) => line.account_id && round((Number(line.debit) || 0) - (Number(line.credit) || 0)) === val)
+      .map((line) => line.account_id),
+  )];
+  if (exactIds.length === 1 && isValidAccount(exactIds[0])) return { accountId: exactIds[0], error: null };
+  if (exactIds.length > 1) {
+    const nonCounterpart = exactIds.filter((id) => id !== layer.counterpart && !nonValuationIds.has(id));
+    if (nonCounterpart.length === 1 && isValidAccount(nonCounterpart[0])) return { accountId: nonCounterpart[0], error: null };
+    const assetIds = nonCounterpart.filter((id) => read(db, 'account.account', id)?.account_type?.startsWith('asset_'));
+    if (assetIds.length === 1 && isValidAccount(assetIds[0])) return { accountId: assetIds[0], error: null };
+  }
+  return { accountId: null, error: 'unreconcilable_layer' };
+}
+
+/**
+ * Read-only accounting comparison for the Stock Valuation report: resolves company-scoped valuation
+ * accounts (including recorded posting accounts on historical linked layers), computes the dated posted
+ * ledger balance in company currency, and suppresses numerical Stock Variation when scopes diverge.
+ */
+export function valuationAccountingComparison(db, {
+  at = today(),
+  companyId,
+  categoryId,
+  productId,
+  warehouseId,
+  locationId,
+  report = null,
+} = {}) {
+  const comp = companyId === 'all'
+    ? 'all'
+    : (companyId != null && companyId !== '' ? Number(companyId) : companyOf(db));
+  const allowedCompanies = db.settings?.allowed_company_ids;
+  const companyAllowed = !Array.isArray(allowedCompanies) || allowedCompanies.includes(comp);
+  const companyRecord = comp !== 'all' && Number.isSafeInteger(comp) && comp > 0 && companyAllowed
+    ? read(db, 'res.company', comp)
+    : null;
+  if (!companyRecord) {
+    return {
+      companyId: null,
+      at,
+      canShowPosted: false,
+      comparable: false,
+      reason: 'multi_company',
+      hasSubsetFilter: false,
+      stockUnavailable: false,
+      hasPeriodicStock: false,
+      accountIds: [],
+      accounts: [],
+      postedBalance: null,
+      stockTotal: null,
+      variation: null,
+    };
+  }
+
+  const stockReport = report ?? valuationReport(db, { at, companyId: comp, categoryId, productId, warehouseId, locationId });
+  const stockUnavailable = Object.values(stockReport).some((v) => v.qty === null);
+  const currency = findCompanyCurrencyRecord(db, comp);
+  const stockTotal = stockUnavailable
+    ? null
+    : roundCurrency(Object.values(stockReport).reduce((sum, v) => sum + (Number(v.value) || 0), 0), currency);
+  const hasSubsetFilter = Boolean(
+    hasFilterValue(categoryId)
+    || hasFilterValue(productId)
+    || (warehouseId != null && warehouseId !== '')
+    || (locationId != null && locationId !== ''),
+  );
+  const hasPeriodicStock = Object.entries(stockReport).some(([id, v]) => {
+    if (v.qty !== null && Math.abs(v.qty) <= 1e-8 && Math.abs(Number(v.value) || 0) <= 1e-8) return false;
+    const prod = read(db, 'product', Number(id));
+    return Boolean(prod && isPeriodicValuation(db, prod, comp));
+  });
+
+  const config = resolveCompanyValuationConfig(db, comp);
+  const accountIdSet = new Set(config.currentAccountIds);
+  let hasUnreconcilableLayer = false;
+  let hasTimeBasisMismatch = false;
+
+  for (const layer of db.records['stock.valuation.layer'] ?? []) {
+    if ((layer.company_id ?? 1) !== comp || !layer.move_id) continue;
+    const layerInScope = !layer.date || layer.date <= at;
+    const move = read(db, 'account.move', layer.move_id);
+    const mDate = move ? (move.date ?? move.invoice_date) : null;
+    const moveInScope = Boolean(mDate && mDate <= at);
+    // Ignore wholly future linked layers (future layer with missing, future nonposted, or future posted move).
+    if (!layerInScope && (!move || (!moveInScope && (move.state !== 'posted' || Boolean(mDate))))) {
+      continue;
+    }
+    if (!move || move.state !== 'posted' || (move.company_id ?? 1) !== comp || !mDate) {
+      hasUnreconcilableLayer = true;
+      continue;
+    }
+    if (layerInScope !== moveInScope) hasTimeBasisMismatch = true;
+    if (moveInScope && Math.abs(round(Number(layer.value) || 0)) > 0) {
+      const resolved = resolveLayerPostingAccount(db, layer, move, comp, config.company, config.nonValuationIds);
+      if (resolved.error || !resolved.accountId) hasUnreconcilableLayer = true;
+      else accountIdSet.add(resolved.accountId);
+    }
+  }
+
+  const canShowPosted = !config.invalid && !hasUnreconcilableLayer && accountIdSet.size > 0;
+  let postedBalance = null;
+  if (canShowPosted) {
+    const scopedDb = (db.settings?.current_company_id ?? 1) === comp
+      ? db
+      : { ...db, settings: { ...db.settings, current_company_id: comp } };
+    const items = journalItems(scopedDb, { to: at, company_id: comp, reviewMode: 'posted' })
+      .filter((line) => accountIdSet.has(line.account_id));
+    const balanceMap = new Map(balances(scopedDb, items).map((b) => [b.account.id, b.balance]));
+    postedBalance = roundCurrency(
+      [...accountIdSet].reduce((sum, id) => sum + (balanceMap.get(id) ?? 0), 0),
+      currency,
+    );
+  }
+
+  let reason = null;
+  if (!canShowPosted) {
+    reason = hasUnreconcilableLayer ? 'unreconcilable_layer' : 'unconfigured_accounts';
+  } else if (hasSubsetFilter) {
+    reason = 'filtered_scope';
+  } else if (stockUnavailable) {
+    reason = 'historical_unavailable';
+  } else if (hasPeriodicStock) {
+    reason = 'periodic_stock';
+  } else if (hasTimeBasisMismatch) {
+    reason = 'time_basis_mismatch';
+  }
+
+  const comparable = canShowPosted && !reason;
+  const variation = comparable ? roundCurrency(stockTotal - postedBalance, currency) : null;
+  const accountIds = canShowPosted ? [...accountIdSet].sort((a, b) => a - b) : [];
+  const accounts = accountIds
+    .map((id) => read(db, 'account.account', id))
+    .filter(Boolean)
+    .sort((a, b) => String(a.code ?? '').localeCompare(String(b.code ?? '')) || a.id - b.id);
+
+  return {
+    companyId: comp,
+    at,
+    canShowPosted,
+    comparable,
+    reason,
+    hasSubsetFilter,
+    stockUnavailable,
+    hasPeriodicStock,
+    accountIds,
+    accounts,
+    postedBalance,
+    stockTotal,
+    variation,
+  };
 }
 
 /** Snapshot selected goods for a physical inventory, defaulting counted quantities to theoretical. */

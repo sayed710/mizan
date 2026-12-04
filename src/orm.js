@@ -5,6 +5,7 @@ import { models } from './registry.js';
 import { distributionError, analyticPlanField, projectPlanSettingError } from './analytic_distribution.js';
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
+import { partnerAuditMeta } from './models/auditRules.js';
 
 export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD', invoice_cash_rounding_enabled: false } });
 
@@ -352,6 +353,7 @@ export function formatTrackingChange(oldDb, model, fieldKey, oldVal, newVal, new
 function trackingMessages(db, model, before, after, vals) {
   const fields = models[model].fields;
   const audited = models[model].audited?.(db, before) || models[model].audited?.(db, after);
+  const partnerAudit = model === 'res.partner' ? partnerAuditMeta(db, before.id) : null;
   return Object.entries(vals)
     .filter(([k, v]) => {
       const field = fields[k];
@@ -373,6 +375,7 @@ function trackingMessages(db, model, before, after, vals) {
         old_value,
         new_value,
         ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
+        ...(partnerAudit ?? {}),
       });
     });
 }
@@ -521,7 +524,7 @@ export function unlink(db, model, ids) {
   const next = {
     ...db,
     records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) },
-    messages: retainAuditOnDelete ? [...baseMessages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id))),
+    messages: retainAuditOnDelete ? [...baseMessages, ...removed.map((r) => message(model, r.id, 'Record deleted', 'tracking', r))] : db.messages.filter((m) => !(m.model === model && drop.has(m.res_id) && m.audited !== true)),
   };
   const result = removed.reduce((acc, r) => models[model].onUnlink?.(acc, r) ?? acc, next);
   // Checked after onUnlink, so records it removes along with these don't block the delete.
@@ -537,7 +540,11 @@ const noteMeta = (meta) => {
 };
 
 /** A tracking (audit) message, as `write` posts for a changed tracked field. */
-export const postTracking = (db, model, id, body, by = author) => ({ ...db, messages: [...db.messages, { ...message(model, id, body, 'tracking', (db.records[model] ?? []).find((r) => r.id === id)), author: by }] });
+export const postTracking = (db, model, id, body, by = author) => {
+  const rec = (db.records[model] ?? []).find((r) => r.id === id);
+  const partnerAudit = model === 'res.partner' ? partnerAuditMeta(db, id) : null;
+  return { ...db, messages: [...db.messages, { ...message(model, id, body, 'tracking', rec, null, partnerAudit), author: by }] };
+};
 export const postNote = (db, model, id, body, source, meta = null) => ({ ...db, messages: [...db.messages, message(model, id, body, 'note', (db.records[model] ?? []).find((r) => r.id === id), source, noteMeta(meta))] });
 
 export const messagesOf = (db, model, id) =>

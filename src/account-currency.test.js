@@ -174,7 +174,7 @@ test('a bank journal account forced to USD: reconciling a USD statement line pro
   db = postPayment(madePay.db, read(madePay.db, 'account.payment', madePay.id));
   const pay = read(db, 'account.payment', madePay.id);
   const payMove = read(db, 'account.move', pay.move_id);
-  const payBankLine = payMove.line_ids.find((l) => l.account_id === bank.id);
+  const payBankLine = payMove.line_ids.find((l) => l.account_id === (pay.outstanding_account_id ?? bank.id));
   assert.equal(payBankLine.currency_id, usd.id);
   assert.equal(payBankLine.amount_currency, 100);
 

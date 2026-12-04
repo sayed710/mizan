@@ -19,13 +19,22 @@ const accountModel = financeModels['account.analytic.account'];
 const budgetModel = financeModels['account.budget'];
 const timesheetModel = moreModels['account.analytic.line'];
 const inPeriod = (r, from, to) => (!from || r.date >= from) && (!to || r.date <= to);
+export { normalizeDistribution } from '../analytic_distribution.js';
+import { normalizeDistribution, planOf, storedLineDistribution, distributionKeyAccounts, analyticRootPlanId, analyticLineAccountIds, analyticPlanField, projectPlanId, projectPlanSettingError } from '../analytic_distribution.js';
+
 const betterScore = (a, b) => {
   for (let i = 0; i < a.length; i += 1) {
     if (a[i] !== b[i]) return a[i] > b[i];
   }
   return false;
 };
-const allocatedShares = (db, distribution, base) => {
+
+/**
+ * The analytic allocation of a base amount: every share keeps the percentage of its own
+ * root plan and each plan reconciles its rounding difference on its largest share without
+ * harming co-allocated root plans.
+ */
+export const allocatedShares = (db, distribution, base) => {
   const entries = Object.entries(normalizeDistribution(distribution, db)).filter(([, n]) => n > 0);
   if (!entries.length) return [];
   const amounts = entries.map(([, percent]) => round(base * percent / 100));
@@ -93,8 +102,6 @@ const allocatedShares = (db, distribution, base) => {
   }
   return entries.map(([id], index) => [id, amounts[index]]);
 };
-export { normalizeDistribution } from '../analytic_distribution.js';
-import { normalizeDistribution, planOf, storedLineDistribution, distributionKeyAccounts, analyticRootPlanId, analyticLineAccountIds, analyticPlanField, projectPlanId, projectPlanSettingError } from '../analytic_distribution.js';
 export { findAnalyticDistribution } from './analytic-distribution-models.js';
 
 const canonicalDistribution = (distribution) => Object.entries(distribution ?? {})
