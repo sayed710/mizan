@@ -12,7 +12,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { createCompanyFreeCodeAccount, fiscalYearStart } from './ledger.js';
+import { createCompanyFreeCodeAccount, fiscalYearStart, suspenseAccountNeedsRepair } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
@@ -372,9 +372,16 @@ function companyAccountError(db, accountId, companyId, message, { type = null, t
   return !account || !activeOk || !companyOk || !typeOk || !reconcileOk ? message : null;
 }
 
-/** Whether a non-admin write fills a missing bank suspense account with a valid reconcilable asset_current account of that company. */
+/**
+ * Whether a non-admin write fills or repairs the company's bank suspense account with a valid company-owned,
+ * reconcilable asset_current account: an empty field is filled, and a stored account that became unusable for bank
+ * booking (missing, archived, another company's, or a journal's default account) is replaced the way
+ * ensureBankSuspense replaces it. Replacing an account that is still usable stays admin-only.
+ */
 function canFillSuspenseAccount(db, before, r) {
-  if (!before || !shared(before.account_journal_suspense_account_id) || !r.account_journal_suspense_account_id) return false;
+  if (!before || !r.account_journal_suspense_account_id) return false;
+  const previousId = before.account_journal_suspense_account_id;
+  if (!shared(previousId) && !suspenseAccountNeedsRepair(db, r.id, previousId)) return false;
   return !companyAccountError(db, r.account_journal_suspense_account_id, r.id, 'Invalid suspense account', {
     type: 'asset_current',
     reconcile: true,

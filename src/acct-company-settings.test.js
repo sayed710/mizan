@@ -8,7 +8,7 @@ const { create, emptyDb, read, search, updateSettings, write } = await import('.
 const { seed } = await import('./seed.js');
 const { ensureBankSuspense, postEntry } = await import('./models/ledger.js');
 const { postMove } = await import('./models/accounting.js');
-const { reconcileWith } = await import('./models/bank.js');
+const { bookBankMovement, reconcileWith } = await import('./models/bank.js');
 const { createCompany } = await import('./models/company.js');
 const { rateAt, toCompany } = await import('./models/currency.js');
 const { applyDiff, diffDb } = await import('./sync.js');
@@ -504,6 +504,52 @@ test('non-admin sync can fill a missing bank suspense account with a valid compa
       `Expected non-admin fill with invalid suspense account ${badId} to be rejected`,
     );
   }
+});
+
+test('non-admin sync accepts the automatic repair of an archived company suspense account during bank booking', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Archived Suspense Co' });
+  db = c2.db;
+  const companyId = c2.id;
+  const staleId = read(db, 'res.company', companyId).account_journal_suspense_account_id;
+
+  // The stored suspense account is archived, so booking through a journal without its own suspense account repairs it.
+  db = write(db, 'account.account', staleId, { active: false });
+  assert.equal(read(db, 'account.account', staleId).active, false);
+
+  const bankAcc = create(db, 'account.account', { code: '101461', name: 'Co2 Bank', account_type: 'asset_cash', company_id: companyId });
+  const bankJournal = create(bankAcc.db, 'account.journal', { name: 'Co2 Bank', code: 'B2', type: 'bank', company_id: companyId, default_account_id: bankAcc.id });
+  db = bankJournal.db;
+
+  const lineCreated = create(db, 'account.bank.statement.line', {
+    company_id: companyId,
+    journal_id: bankJournal.id,
+    date: '2026-06-02',
+    payment_ref: 'Deposit on an archived suspense account',
+    amount: 100,
+  });
+  const afterLine = applyDiff(db, diffDb(db, lineCreated.db), { isAdmin: false });
+
+  // Booking replaces the archived suspense account; the repair syncs as a non-admin.
+  const booked = bookBankMovement(afterLine, read(afterLine, 'account.bank.statement.line', lineCreated.id), companyId, { date: '2026-06-02', openAmount: 100 });
+  const repairedId = read(booked.db, 'res.company', companyId).account_journal_suspense_account_id;
+  assert.notEqual(repairedId, staleId, 'The archived suspense account was replaced');
+  const synced = applyDiff(afterLine, diffDb(afterLine, booked.db), { isAdmin: false });
+  assert.equal(read(synced, 'res.company', companyId).account_journal_suspense_account_id, repairedId);
+  const repaired = read(synced, 'account.account', repairedId);
+  assert.equal(repaired.company_id, companyId);
+  assert.equal(repaired.account_type, 'asset_current');
+  assert.equal(repaired.reconcile, true);
+  assert.notEqual(repaired.active, false);
+
+  // The repaired account is usable again, so replacing it stays admin-only.
+  const other = create(synced, 'account.account', { code: '101462', name: 'Alt Suspense', account_type: 'asset_current', reconcile: true, company_id: companyId });
+  const changed = write(other.db, 'res.company', companyId, { account_journal_suspense_account_id: other.id });
+  assert.throws(
+    () => applyDiff(other.db, diffDb(other.db, changed), { isAdmin: false }),
+    /Only administrators/,
+    'Expected a non-admin to keep replacing a usable suspense account admin-only',
+  );
 });
 
 test('bank reconciliation by a non-admin in a company created by createCompany succeeds end to end through sync', () => {

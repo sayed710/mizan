@@ -983,6 +983,31 @@ export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, a
   });
 }
 
+/**
+ * Whether the company's stored bank suspense account can still be used for `journal`: it must exist,
+ * be active, belong to the company (a shared account is allowed) and not be the journal's default account.
+ */
+export function usableSuspenseAccount(db, companyId, accountId, journal = null) {
+  if (accountId == null || accountId === false || accountId === '') return false;
+  const account = read(db, 'account.account', accountId);
+  if (!account) return false;
+  if (account.active === false) return false;
+  if (account.company_id && account.company_id !== companyId) return false;
+  if (journal && journal.default_account_id && account.id === journal.default_account_id) return false;
+  return true;
+}
+
+/**
+ * Whether the stored suspense account became unusable for bank booking, so ensureBankSuspense replaces it:
+ * it is missing, archived, owned by another company, or the default account of one of the company's liquidity journals.
+ */
+export function suspenseAccountNeedsRepair(db, companyId, accountId) {
+  if (!usableSuspenseAccount(db, companyId, accountId)) return true;
+  return (db.records['account.journal'] ?? []).some((journal) => journal.default_account_id === accountId
+    && (!journal.company_id || journal.company_id === companyId)
+    && isLiquidityJournal(journal));
+}
+
 /** Resolve or create the bank suspense account for the company. */
 export function ensureBankSuspense(db, company, journalId) {
   const compId = company ?? 1;
@@ -1002,11 +1027,9 @@ export function ensureBankSuspense(db, company, journalId) {
 
   const comp = read(db, 'res.company', compId);
   const compSuspenseId = comp?.account_journal_suspense_account_id;
-  const compAccount = compSuspenseId ? read(db, 'account.account', compSuspenseId) : null;
-  const hasValidCompAccount = compAccount && compAccount.active !== false && (!compAccount.company_id || compAccount.company_id === compId) && compAccount.id !== journal?.default_account_id;
 
-  if (hasValidCompAccount) {
-    return { db, id: compAccount.id };
+  if (usableSuspenseAccount(db, compId, compSuspenseId, journal)) {
+    return { db, id: compSuspenseId };
   }
 
   // Odoo always has a suspense account; create one with the first free code when none is configured.
