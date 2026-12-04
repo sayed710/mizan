@@ -151,3 +151,15 @@ test('every message built with values has an Arabic pattern', () => {
     .map(([text, file]) => `${JSON.stringify(text)}  (${file})`);
   assert.deepEqual(missing, []);
 });
+
+test('vendor bill mail MAX_FILES validation message matches its Arabic pattern', async () => {
+  const { normalizeVendorBillMailInput } = await import('../server/vendorBillMailAdapter.js');
+  const res = normalizeVendorBillMailInput({
+    alias: 'bills@example.com',
+    sender: 'vendor@example.com',
+    files: [],
+  });
+  assert.equal(res.ok, false);
+  assert.equal(translatePattern(res.error, noLookup), 'يجب أن يحتوي حقل الملفات على ما بين 1 و8 عنصر');
+  assert.equal(t(res.error), 'يجب أن يحتوي حقل الملفات على ما بين 1 و8 عنصر');
+});
