@@ -841,6 +841,10 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
   }
   if (isReadonly || (field.compute && !field.editable)) {
     if (field.type === 'html') return <SafeHtml html={value} />;
+    if (field.type === 'binary') {
+      const url = fileUrl(value);
+      return <span className="readonly">{url ? <a href={url} download={value?.name || undefined}>{value?.name ?? ''}</a> : (value?.name ?? '')}</span>;
+    }
     return <span className="readonly">{display(db, field, value, record)}</span>;
   }
   // aria-required rather than required: saving is validated by the app, not by native form validation.

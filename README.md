@@ -115,6 +115,8 @@ curl -H "Authorization: Bearer mzn_..." -H "Content-Type: application/json" -X P
 Send an `Idempotency-Key` header on POST to make retries safe: the same key returns the record created the first time (kept 24 hours).
 Writes go through the same validation as the web client.
 
+To ingest vendor bills from an external mail-to-JSON gateway, configure a purchase journal's `vendor_bill_email_alias` and `POST /api/v1/vendor-bill-mail` with `{ alias, sender, files: [{ name, type, base64 }] }` (PDF/XML only, up to 8 files and 2 MiB decoded per file; the entire JSON request body is capped at 5 MiB, so total decoded attachment size across all files in one request is at most ~3.75 MiB after base64 encoding overhead). Requests require accounting and company permissions plus a unique `Idempotency-Key` header (replays kept 24 hours); each attachment creates a draft `in_invoice` bill with its original file stored, without auto-posting.
+
 ## Architecture
 
 - `src/models/` — model registry (fields, filters, group-bys, view definitions, buttons) and app menus.
