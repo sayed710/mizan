@@ -1,4 +1,4 @@
-import { analyticRootPlanId, projectPlanId } from './analytic_distribution.js';
+import { analyticRootPlanId, isRootAnalyticPlan, projectPlanId } from './analytic_distribution.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
 import { ensureOnlinePaymentMethods, ensurePaymentMethods, migratePaymentMethods } from './models/paymentmethod.js';
@@ -2724,7 +2724,10 @@ MIGRATIONS.push({ version: 90, name: 'tax-unit-country-reference', up: migrateTa
 
 /** Backfill the root-plan account slot on historical analytic items. */
 export function migrateAnalyticLinePlanAccounts(db) {
-  const projectId = projectPlanId({ ...db, settings: { ...db.settings, analytic_project_plan_id: null } });
+  const configured = db.settings?.analytic_project_plan_id;
+  const projectId = isRootAnalyticPlan(db, configured)
+    ? configured
+    : projectPlanId({ ...db, settings: { ...db.settings, analytic_project_plan_id: null } });
   const accounts = new Map((db.records['account.analytic.account'] ?? []).map((account) => [account.id, account]));
   const lines = (db.records['account.analytic.line'] ?? []).map((line) => {
     const root = analyticRootPlanId(db, accounts.get(line.account_id));
@@ -2734,7 +2737,7 @@ export function migrateAnalyticLinePlanAccounts(db) {
   });
   const settings = projectId != null
     ? { ...db.settings, analytic_project_plan_id: projectId }
-    : Object.fromEntries(Object.entries(db.settings ?? {}).filter(([k, v]) => k !== 'analytic_project_plan_id' || v != null));
+    : Object.fromEntries(Object.entries(db.settings ?? {}).filter(([k]) => k !== 'analytic_project_plan_id'));
   return { ...db, settings, records: { ...db.records, 'account.analytic.line': lines } };
 }
 MIGRATIONS.push({ version: 91, name: 'analytic-line-plan-accounts', up: migrateAnalyticLinePlanAccounts });

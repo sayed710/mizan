@@ -6,7 +6,7 @@ import { apps, findLeaf, models } from './models/index.js';
 import { create, search, groupRecords, matches, read, updateSettings, write, unlink } from './orm.js';
 import { seed } from './seed.js';
 import { postMove } from './models/accounting.js';
-import { analyticBalance, analyticPlanFilters, budgetReport, activeRootPlans, findAnalyticDistribution } from './models/analyticplus.js';
+import { analyticBalance, analyticPlanFilters, allocatedShares, budgetReport, activeRootPlans, findAnalyticDistribution } from './models/analyticplus.js';
 import { analyticActuals } from './models/finance.js';
 import { analyticPlanField, normalizeDistribution, planTotals, remainingInPlan } from './analytic_distribution.js';
 import { migrate } from './migrations.js';
@@ -25,7 +25,7 @@ const allFind = (root, pred, out = []) => {
   return out;
 };
 
-async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=list')) {
+async function mountActionView(initialDb, leaf, base, params = new URLSearchParams('view=list')) {
   const prevStorage = globalThis.localStorage;
   const mem = new Map();
   globalThis.localStorage = {
@@ -58,14 +58,9 @@ async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=
   const host = globalThis.document.createElement('div');
   host.ownerDocument = globalThis.document;
   const root = createRoot(host);
-  const leaf = findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items');
   const render = async (nextParams = params) => {
     await React.act(async () => {
-      root.render(React.createElement(ActionView, {
-        leaf,
-        base: '#/accounting/analytic-items',
-        params: nextParams,
-      }));
+      root.render(React.createElement(ActionView, { leaf, base, params: nextParams }));
     });
   };
   await render();
@@ -80,6 +75,10 @@ async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=
       else globalThis.localStorage = prevStorage;
     },
   };
+}
+
+async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=list')) {
+  return mountActionView(initialDb, findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items'), '#/accounting/analytic-items', params);
 }
 
 const fixture = () => {
@@ -854,5 +853,139 @@ test('compute always wins over stale stored values in List cells, List sort, and
     }
   } finally {
     delete models['test.compute.wins'];
+  }
+});
+
+test('migration preserves an existing valid root analytic_project_plan_id and falls back only when absent or invalid', () => {
+  const { db, first, second } = fixture();
+  assert.notEqual(first.plan_id, second.plan_id);
+  const lineSelected = create(db, 'account.analytic.line', { name: 'Selected Plan Line', date: '2026-10-01', account_id: second.id, amount: 15 });
+  const lineFirst = create(lineSelected.db, 'account.analytic.line', { name: 'First Plan Line', date: '2026-10-02', account_id: first.id, amount: 25 });
+  const stripSlots = (records) => records.map((line) => {
+    const legacy = { ...line };
+    delete legacy.plan_accounts;
+    return legacy;
+  });
+
+  // Existing valid non-first root plan selection must be preserved.
+  const v90Configured = {
+    ...lineFirst.db,
+    schema_version: 90,
+    settings: { ...lineFirst.db.settings, analytic_project_plan_id: second.plan_id },
+    records: {
+      ...lineFirst.db.records,
+      'account.analytic.line': stripSlots(
+        lineFirst.db.records['account.analytic.line'].map((l) => (
+          l.id === lineSelected.id ? { ...l, account_id: second.id } : l.id === lineFirst.id ? { ...l, account_id: first.id } : l
+        )),
+      ),
+    },
+  };
+  const migratedConfigured = migrate(v90Configured);
+  assert.equal(migratedConfigured.settings.analytic_project_plan_id, second.plan_id);
+  const migratedSelectedLine = migratedConfigured.records['account.analytic.line'].find((l) => l.id === lineSelected.id);
+  const migratedFirstLine = migratedConfigured.records['account.analytic.line'].find((l) => l.id === lineFirst.id);
+  assert.equal(migratedSelectedLine.account_id, second.id);
+  assert.equal(migratedSelectedLine.plan_accounts[second.plan_id], second.id);
+  assert.equal(migratedFirstLine.account_id, null);
+  assert.equal(migratedFirstLine.plan_accounts[first.plan_id], first.id);
+
+  // Invalid setting (dangling ID or sub-plan) falls back to first root plan in sequence.
+  const subPlan = create(lineFirst.db, 'account.analytic.plan', { name: 'Child Plan', parent_id: second.plan_id });
+  for (const invalidPlanId of [999999, subPlan.id]) {
+    const v90Invalid = {
+      ...subPlan.db,
+      schema_version: 90,
+      settings: { ...subPlan.db.settings, analytic_project_plan_id: invalidPlanId },
+      records: { ...subPlan.db.records, 'account.analytic.line': stripSlots(subPlan.db.records['account.analytic.line']) },
+    };
+    const migratedInvalid = migrate(v90Invalid);
+    assert.equal(migratedInvalid.settings.analytic_project_plan_id, first.plan_id);
+  }
+});
+
+test('allocatedShares reconciles combined-key plan totals via two-step absorption on unshared items', () => {
+  let { db, first, second, expense, cash } = fixture();
+  const a2 = create(db, 'account.analytic.account', { name: 'Project Two', plan_id: first.plan_id });
+  const b2 = create(a2.db, 'account.analytic.account', { name: 'Region Two', plan_id: second.plan_id });
+  const b3 = create(b2.db, 'account.analytic.account', { name: 'Region Three', plan_id: second.plan_id });
+  db = b3.db;
+
+  const dist = { [`${first.id},${second.id}`]: 12.5, [`${a2.id},${b2.id}`]: 12.5, [b3.id]: 5 };
+  const shares = new Map(allocatedShares(db, dist, 0.10));
+  const planATotal = Number(((shares.get(`${first.id},${second.id}`) ?? 0) + (shares.get(`${a2.id},${b2.id}`) ?? 0)).toFixed(2));
+  const planBTotal = Number((planATotal + (shares.get(String(b3.id)) ?? 0)).toFixed(2));
+  assert.equal(planATotal, 0.03);
+  assert.equal(planBTotal, 0.03);
+
+  const move = create(db, 'account.move', {
+    move_type: 'entry',
+    date: '2026-10-20',
+    line_ids: [
+      { account_id: expense.id, debit: 0.10, analytic_distribution: dist },
+      { account_id: cash.id, credit: 0.10 },
+    ],
+  });
+  const posted = postMove(move.db, move.id);
+  const lines = search(posted, 'account.analytic.line').filter((l) => l.move_id === move.id);
+  const sumForPlan = (planId) => Number(lines.filter((l) => l.plan_accounts?.[planId]).reduce((s, l) => s + l.amount, 0).toFixed(2));
+  assert.equal(sumForPlan(first.plan_id), -0.03);
+  assert.equal(sumForPlan(second.plan_id), -0.03);
+});
+
+test('matches skips computes on empty terms and reuses merged extraFields per filter pass', async () => {
+  const db = seed();
+  const partner = search(db, 'res.partner')[0];
+  let m2oComputeCalls = 0;
+  let extraM2oComputeCalls = 0;
+  models['test.search.perf'] = {
+    label: 'Search Perf',
+    fields: {
+      name: { type: 'char', label: 'Name' },
+      partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', lazy: true, compute: () => { m2oComputeCalls += 1; return partner.id; } },
+    },
+    list: ['name'],
+  };
+  try {
+    const records = [
+      { id: 1, name: 'Alpha' },
+      { id: 2, name: 'Beta' },
+      { id: 3, name: 'Gamma' },
+    ];
+    let getterCalls = 0;
+    const extraFields = {};
+    Object.defineProperty(extraFields, 'virtual_partner', {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return { type: 'many2one', relation: 'res.partner', label: 'Virtual Partner', compute: () => { extraM2oComputeCalls += 1; return partner.id; } };
+      },
+    });
+
+    // Empty terms must return true without running computes or merging extraFields.
+    assert.deepEqual(records.filter((r) => matches(db, 'test.search.perf', r, [], null, extraFields)), records);
+    assert.equal(m2oComputeCalls, 0);
+    assert.equal(extraM2oComputeCalls, 0);
+    assert.equal(getterCalls, 0);
+
+    // Non-empty search pass builds the merged fields map once across all records.
+    const hits = records.filter((r) => matches(db, 'test.search.perf', r, ['Beta'], null, extraFields));
+    assert.deepEqual(hits.map((r) => r.id), [2]);
+    assert.equal(getterCalls, 1);
+
+    // ActionView render with empty search terms does not invoke non-list many2one computes.
+    m2oComputeCalls = 0;
+    const ctx = await mountActionView(
+      { ...db, records: { ...db.records, 'test.search.perf': records } },
+      { key: 'test-search-perf', model: 'test.search.perf', label: 'Search Perf' },
+      '#/test-search-perf',
+    );
+    try {
+      assert.equal(m2oComputeCalls, 0);
+    } finally {
+      await ctx.done();
+    }
+  } finally {
+    delete models['test.search.perf'];
   }
 });

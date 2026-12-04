@@ -668,12 +668,25 @@ export function isMultiCompany(db) {
   return (recs.length || (db?.settings?.companies?.length ?? 1)) > 1;
 }
 
+const mergedFieldsCache = new WeakMap();
+const hasOwnKeys = (obj) => {
+  for (const k in obj) if (Object.hasOwn(obj, k)) return true;
+  return false;
+};
+function resolveSearchFields(model, extraFields) {
+  const baseFields = models[model].fields;
+  if (!extraFields || !hasOwnKeys(extraFields)) return baseFields;
+  const cached = mergedFieldsCache.get(extraFields);
+  if (cached && cached.base === baseFields) return cached.fields;
+  const fields = { ...baseFields, ...Object.fromEntries(Object.entries(extraFields).map(([k, v]) => [k, { ...baseFields[k], ...v }])) };
+  mergedFieldsCache.set(extraFields, { base: baseFields, fields });
+  return fields;
+}
+
 /** Text search: every term must match some searchable field value on the record. */
 export function matches(db, model, rec, terms, searchFields = null, extraFields = null) {
-  const baseFields = models[model].fields;
-  const fields = extraFields
-    ? { ...baseFields, ...Object.fromEntries(Object.entries(extraFields).map(([k, v]) => [k, { ...baseFields[k], ...v }])) }
-    : baseFields;
+  if (!terms?.length) return true;
+  const fields = resolveSearchFields(model, extraFields);
   const keys = searchFields ?? models[model].searchFields ?? Object.keys(fields);
   const explicitSearch = Boolean(searchFields ?? models[model].searchFields);
   const multiCompany = isMultiCompany(db);

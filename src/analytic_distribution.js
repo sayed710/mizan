@@ -39,6 +39,11 @@ export function analyticPlanField(db, name) {
     compute: (line, data) => line.plan_accounts?.[id] ?? (analyticRootPlanId(data, (data.records['account.analytic.account'] ?? []).find((a) => a.id === line.account_id)) === id ? line.account_id : null) };
 }
 
+/** Whether `id` identifies an existing top-level analytic plan. */
+export function isRootAnalyticPlan(db, id) {
+  return Number.isSafeInteger(id) && id > 0 && (db?.records?.['account.analytic.plan'] ?? []).some((p) => p.id === id && !p.parent_id);
+}
+
 /** Stable project plan setting, with the pre-migration ordering as a legacy fallback. */
 export function projectPlanId(db) {
   if (db?.settings?.analytic_project_plan_id) return db.settings.analytic_project_plan_id;
@@ -47,7 +52,7 @@ export function projectPlanId(db) {
 }
 
 export function projectPlanSettingError(db, id) {
-  if (!Number.isSafeInteger(id) || id <= 0 || !(db.records['account.analytic.plan'] ?? []).some((p) => p.id === id && !p.parent_id)) return 'Select an existing root analytic plan for Projects';
+  if (!isRootAnalyticPlan(db, id)) return 'Select an existing root analytic plan for Projects';
   if (id !== projectPlanId(db) && (db.records['account.analytic.line'] ?? []).length) return 'Cannot change the Project analytic plan while analytic items exist';
   return null;
 }

@@ -68,11 +68,13 @@ export const allocatedShares = (db, distribution, base) => {
       const diff = residuals.get(group.key);
       if (!diff) continue;
       let best = null;
+      let fallback = null;
       for (const item of group.items) {
         const others = entryPlans[item.index].filter((k) => k !== group.key);
         let harmed = 0;
         let helped = 0;
         let minOtherAbs = Infinity;
+        const harmedKeys = [];
         for (const otherKey of others) {
           const otherDiff = residuals.get(otherKey);
           if (otherDiff && Math.sign(otherDiff) === Math.sign(diff)) {
@@ -80,20 +82,30 @@ export const allocatedShares = (db, distribution, base) => {
             minOtherAbs = Math.min(minOtherAbs, Math.abs(otherDiff));
           } else {
             harmed += 1;
+            harmedKeys.push(otherKey);
           }
         }
-        if (harmed > 0) continue;
-        const score = [helped, -others.length, item.percent, -item.index];
-        if (!best || betterScore(score, best.score)) {
-          best = {
-            item,
-            score,
-            delta: minOtherAbs < Infinity ? Math.sign(diff) * Math.min(Math.abs(diff), minOtherAbs) : diff,
-          };
+        if (harmed === 0) {
+          const score = [helped, -others.length, item.percent, -item.index];
+          if (!best || betterScore(score, best.score)) {
+            best = {
+              item,
+              score,
+              delta: minOtherAbs < Infinity ? Math.sign(diff) * Math.min(Math.abs(diff), minOtherAbs) : diff,
+            };
+          }
+        } else if (!best && harmedKeys.every((otherKey) =>
+          plans.get(otherKey).items.some((otherItem) => !entryPlans[otherItem.index].includes(group.key))
+        )) {
+          const score = [-harmed, helped, -others.length, item.percent, -item.index];
+          if (!fallback || betterScore(score, fallback.score)) {
+            fallback = { item, score, delta: diff };
+          }
         }
       }
-      if (best) {
-        amounts[best.item.index] = round(amounts[best.item.index] + best.delta);
+      const chosen = best ?? fallback;
+      if (chosen) {
+        amounts[chosen.item.index] = round(amounts[chosen.item.index] + chosen.delta);
         adjusted = true;
         break;
       }
