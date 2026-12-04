@@ -163,3 +163,16 @@ test('vendor bill mail MAX_FILES validation message matches its Arabic pattern',
   assert.equal(translatePattern(res.error, noLookup), 'يجب أن يحتوي حقل الملفات على ما بين 1 و8 عنصر');
   assert.equal(t(res.error), 'يجب أن يحتوي حقل الملفات على ما بين 1 و8 عنصر');
 });
+
+test('missing default purchase/sales journal upload message translates to Arabic', () => {
+  const billMsg = 'No vendor bill journal for this company; select a journal or configure a default purchase journal for company 1';
+  assert.equal(
+    t(billMsg),
+    'لا يوجد دفتر يومية (فاتورة مورد) لهذه الشركة؛ اختر دفتراً أو حدّد دفتر يومية افتراضياً (المشتريات) للشركة 1',
+  );
+  const invMsg = 'No customer invoice journal for this company; select a journal or configure a default sales journal for company 2';
+  assert.equal(
+    t(invMsg),
+    'لا يوجد دفتر يومية (فاتورة عميل) لهذه الشركة؛ اختر دفتراً أو حدّد دفتر يومية افتراضياً (المبيعات) للشركة 2',
+  );
+});

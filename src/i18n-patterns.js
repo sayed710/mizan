@@ -236,6 +236,7 @@ const patterns = {
   'Clear the {1} of company {2} before archiving this journal or changing its type or company': 'امسح {1*} للشركة {2} قبل أرشفة دفتر اليومية أو تغيير نوعه أو شركته',
   'files must contain between 1 and {1} items': 'يجب أن يحتوي حقل الملفات على ما بين 1 و{1} عنصر',
   'Resequenced from {1} to {2}': 'تمت إعادة تسلسل القيد من {1} إلى {2}',
+  'Invalid value for {1}: file exceeds 2 MiB': 'قيمة غير صالحة للحقل {1*}: يتجاوز الملف 2 ميجابايت',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
