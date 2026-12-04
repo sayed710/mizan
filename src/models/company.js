@@ -11,7 +11,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { fiscalYearStart } from './ledger.js';
+import { createCompanyFreeCodeAccount, fiscalYearStart } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
@@ -353,6 +353,16 @@ function companyAccountError(db, accountId, companyId, message, { type = null, t
   return !account || !activeOk || !companyOk || !typeOk || !reconcileOk ? message : null;
 }
 
+/** Whether a non-admin write fills a missing bank suspense account with a valid reconcilable asset_current account of that company. */
+function canFillSuspenseAccount(db, before, r) {
+  if (!before || !shared(before.account_journal_suspense_account_id) || !r.account_journal_suspense_account_id) return false;
+  return !companyAccountError(db, r.account_journal_suspense_account_id, r.id, 'Invalid suspense account', {
+    type: 'asset_current',
+    reconcile: true,
+    allowShared: false,
+  });
+}
+
 function companyGuard(db, before, r, ctx) {
   if (r.account_check_printing_layout != null && r.account_check_printing_layout !== '' && !['none', 'top', 'middle', 'bottom'].includes(r.account_check_printing_layout)) return 'Select a valid check layout';
   for (const field of LOCK_DATE_FIELDS) {
@@ -402,6 +412,7 @@ function companyGuard(db, before, r, ctx) {
   if (ctx && !ctx.isAdmin && CONTROL_FIELDS.some((field) => (
     JSON.stringify(before?.[field] ?? null) !== JSON.stringify(r[field] ?? null)
     && !(field === 'tax_lock_date' && returnLockChange(db, r.id, before?.tax_lock_date || null, r.tax_lock_date || null))
+    && !(field === 'account_journal_suspense_account_id' && canFillSuspenseAccount(db, before, r))
   ))) {
     return 'Only administrators can change lock dates or the audit trail or other company accounting settings';
   }
@@ -675,6 +686,16 @@ export function createCompany(db, vals) {
     accounts[field] = installed.get(key);
   }
   if (!values.opening_equity_account_id) accounts.opening_equity_account_id = accounts.current_year_earnings_account_id ?? values.current_year_earnings_account_id;
+  for (const [field, startCode, name] of [
+    ['outstanding_receipts_account_id', 101402, 'Outstanding Receipts'],
+    ['outstanding_payments_account_id', 101403, 'Outstanding Payments'],
+    ['account_journal_suspense_account_id', 101404, 'Bank Suspense Account'],
+  ]) {
+    if (values[field] !== undefined) continue;
+    const account = createCompanyFreeCodeAccount(next, res.id, { startCode, name, account_type: 'asset_current', reconcile: true });
+    next = account.db;
+    accounts[field] = account.id;
+  }
   if (!values.default_payroll_structure_id) {
     const payroll = {};
     for (const [role, code, name, account_type] of [['expense', '620000', 'Salaries & Wages', 'expense'], ['payable', '230000', 'Salaries Payable', 'liability_current'], ['insurance', '240000', 'Social Insurance Payable', 'liability_current'], ['tax', '250100', 'Payroll Tax Payable', 'liability_current']]) {

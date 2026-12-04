@@ -4,9 +4,11 @@ import { register } from 'node:module';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
-const { create, read, search, updateSettings, write } = await import('./orm.js');
+const { create, emptyDb, read, search, updateSettings, write } = await import('./orm.js');
 const { seed } = await import('./seed.js');
-const { postEntry } = await import('./models/ledger.js');
+const { ensureBankSuspense, postEntry } = await import('./models/ledger.js');
+const { postMove } = await import('./models/accounting.js');
+const { reconcileWith } = await import('./models/bank.js');
 const { createCompany } = await import('./models/company.js');
 const { rateAt, toCompany } = await import('./models/currency.js');
 const { applyDiff, diffDb } = await import('./sync.js');
@@ -401,5 +403,165 @@ test('companyGuard validates changed outstanding accounts via sync for active, c
     const syncedUnrelated = applyDiff(legacyDb, diffDb(legacyDb, unrelatedEdit), { isAdmin: true });
     assert.equal(read(syncedUnrelated, 'res.company', 1).phone, '+201000000000');
     assert.equal(read(syncedUnrelated, 'res.company', 1)[field], nonReconcilable);
+  }
+});
+
+test('createCompany provisions valid bank suspense and outstanding accounts using free-code logic', () => {
+  const seeded = seed();
+  const c2 = createCompany(seeded, { name: 'Bank Ready Co' });
+  const comp2 = read(c2.db, 'res.company', c2.id);
+
+  const expected = [
+    ['outstanding_receipts_account_id', '101405'],
+    ['outstanding_payments_account_id', '101406'],
+    ['account_journal_suspense_account_id', '101407'],
+  ];
+  for (const [field, expectedCode] of expected) {
+    assert.ok(comp2[field], `Expected ${field} to be set on newly created company`);
+    const acc = read(c2.db, 'account.account', comp2[field]);
+    assert.ok(acc, `Account for ${field} exists`);
+    assert.equal(acc.company_id, c2.id);
+    assert.equal(acc.account_type, 'asset_current');
+    assert.equal(acc.reconcile, true);
+    assert.notEqual(acc.active, false);
+    assert.equal(acc.code, expectedCode);
+  }
+
+  // On a clean database without shared 101402/101403/101404, free-code logic starts at 101402/101403/101404.
+  const curr = create(emptyDb(), 'res.currency', { name: 'USD', rounding: 0.01, rate_ids: [{ date: '0001-01-01', rate: 1, company_id: null }] });
+  const cleanCo = createCompany(curr.db, { name: 'Clean Co', currency_id: curr.id });
+  const cleanRec = read(cleanCo.db, 'res.company', cleanCo.id);
+  assert.equal(read(cleanCo.db, 'account.account', cleanRec.outstanding_receipts_account_id).code, '101402');
+  assert.equal(read(cleanCo.db, 'account.account', cleanRec.outstanding_payments_account_id).code, '101403');
+  assert.equal(read(cleanCo.db, 'account.account', cleanRec.account_journal_suspense_account_id).code, '101404');
+});
+
+test('non-admin sync can fill a missing bank suspense account with a valid company account, but cannot change an existing one or use an invalid account', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Missing Suspense Co', account_journal_suspense_account_id: null });
+  db = c2.db;
+  assert.equal(read(db, 'res.company', c2.id).account_journal_suspense_account_id, null);
+
+  // 1. ensureBankSuspense filling missing suspense account passes non-admin diffDb + applyDiff
+  const ensured = ensureBankSuspense(db, c2.id);
+  const syncedFill = applyDiff(db, diffDb(db, ensured.db), { isAdmin: false });
+  const filledComp = read(syncedFill, 'res.company', c2.id);
+  assert.equal(filledComp.account_journal_suspense_account_id, ensured.id);
+  const filledAcc = read(syncedFill, 'account.account', ensured.id);
+  assert.equal(filledAcc.company_id, c2.id);
+  assert.equal(filledAcc.account_type, 'asset_current');
+  assert.equal(filledAcc.reconcile, true);
+
+  // 2. Non-admin cannot change an already-set suspense account (even to another valid company account) or clear it
+  const anotherValid = create(syncedFill, 'account.account', {
+    code: '101499',
+    name: 'Alt Suspense',
+    account_type: 'asset_current',
+    reconcile: true,
+    company_id: c2.id,
+  });
+  const changedExisting = write(anotherValid.db, 'res.company', c2.id, { account_journal_suspense_account_id: anotherValid.id });
+  assert.throws(
+    () => applyDiff(anotherValid.db, diffDb(anotherValid.db, changedExisting), { isAdmin: false }),
+    /Only administrators/,
+  );
+  const clearedExisting = {
+    ...syncedFill,
+    records: {
+      ...syncedFill.records,
+      'res.company': syncedFill.records['res.company'].map((c) => (c.id === c2.id ? { ...c, account_journal_suspense_account_id: null } : c)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(syncedFill, diffDb(syncedFill, clearedExisting), { isAdmin: false }),
+    /Only administrators/,
+  );
+
+  // 3. Non-admin filling missing suspense with wrong-type, non-reconcilable, inactive, shared, or other-company account is rejected
+  const mkAcc = (code, vals) => {
+    const res = create(db, 'account.account', { code, name: `Bad ${code}`, ...vals });
+    db = res.db;
+    return res.id;
+  };
+  const wrongType = mkAcc('SUSP-EXP', { account_type: 'expense', reconcile: true, company_id: c2.id });
+  const nonReconcilable = mkAcc('SUSP-NOREC', { account_type: 'asset_current', reconcile: false, company_id: c2.id });
+  const inactive = mkAcc('SUSP-INACT', { account_type: 'asset_current', reconcile: true, active: false, company_id: c2.id });
+  const otherCompany = mkAcc('SUSP-C1', { account_type: 'asset_current', reconcile: true, company_id: 1 });
+  const sharedAcc = mkAcc('SUSP-SHR', { account_type: 'asset_current', reconcile: true, company_id: null });
+
+  for (const badId of [wrongType, nonReconcilable, inactive, otherCompany, sharedAcc]) {
+    const stagedBad = {
+      ...db,
+      records: {
+        ...db.records,
+        'res.company': db.records['res.company'].map((c) => (c.id === c2.id ? { ...c, account_journal_suspense_account_id: badId } : c)),
+      },
+    };
+    assert.throws(
+      () => applyDiff(db, diffDb(db, stagedBad), { isAdmin: false }),
+      /Only administrators/,
+      `Expected non-admin fill with invalid suspense account ${badId} to be rejected`,
+    );
+  }
+});
+
+test('bank reconciliation by a non-admin in a company created by createCompany succeeds end to end through sync', () => {
+  const setupCompanyForReconcile = (extraCompanyVals = {}) => {
+    let db = seed();
+    const c2 = createCompany(db, { name: 'Non-Admin Reconcile Co', ...extraCompanyVals });
+    db = c2.db;
+    const bankAcc = create(db, 'account.account', { code: '101410', name: 'Co2 Bank', account_type: 'asset_cash', company_id: c2.id });
+    const incomeAcc = create(bankAcc.db, 'account.account', { code: '400010', name: 'Co2 Sales', account_type: 'income', company_id: c2.id });
+    const saleJournal = create(incomeAcc.db, 'account.journal', { name: 'Co2 Sales', code: 'S2', type: 'sale', company_id: c2.id, default_account_id: incomeAcc.id, invoice_sequence_prefix: 'S2/', invoice_sequence_next_number: 1 });
+    const bankJournal = create(saleJournal.db, 'account.journal', { name: 'Co2 Bank', code: 'B2', type: 'bank', company_id: c2.id, default_account_id: bankAcc.id });
+    db = write(bankJournal.db, 'res.company', c2.id, { default_sale_journal_id: saleJournal.id });
+    const inv = create(db, 'account.move', {
+      company_id: c2.id,
+      journal_id: saleJournal.id,
+      move_type: 'out_invoice',
+      partner_id: 3,
+      invoice_date: '2026-06-01',
+      invoice_line_ids: [{ qty: 1, price_unit: 100, tax: 0, account_id: incomeAcc.id }],
+    });
+    db = postMove(inv.db, inv.id);
+    return { db, companyId: c2.id, bankJournalId: bankJournal.id, invoiceId: inv.id };
+  };
+
+  // Case A: default createCompany already has suspense account set
+  {
+    const { db: base, companyId, bankJournalId, invoiceId } = setupCompanyForReconcile();
+    const lineCreated = create(base, 'account.bank.statement.line', {
+      company_id: companyId,
+      journal_id: bankJournalId,
+      date: '2026-06-02',
+      payment_ref: 'Customer deposit',
+      amount: 100,
+    });
+    const afterLine = applyDiff(base, diffDb(base, lineCreated.db), { isAdmin: false });
+    const reconciled = reconcileWith(afterLine, read(afterLine, 'account.bank.statement.line', lineCreated.id), invoiceId);
+    const synced = applyDiff(afterLine, diffDb(afterLine, reconciled), { isAdmin: false });
+    assert.equal(read(synced, 'account.bank.statement.line', lineCreated.id).state, 'reconciled');
+    assert.equal(read(synced, 'account.bank.statement.line', lineCreated.id).open_amount, 0);
+    assert.equal(read(synced, 'account.move', invoiceId).amount_residual, 0);
+  }
+
+  // Case B: company starts without a suspense account; non-admin booking + reconciliation creates/fills it and syncs cleanly
+  {
+    const { db: base, companyId, bankJournalId, invoiceId } = setupCompanyForReconcile({ account_journal_suspense_account_id: null });
+    assert.equal(read(base, 'res.company', companyId).account_journal_suspense_account_id, null);
+    const lineCreated = create(base, 'account.bank.statement.line', {
+      company_id: companyId,
+      journal_id: bankJournalId,
+      date: '2026-06-02',
+      payment_ref: 'Customer deposit auto-suspense',
+      amount: 100,
+    });
+    const afterLine = applyDiff(base, diffDb(base, lineCreated.db), { isAdmin: false });
+    assert.ok(read(afterLine, 'res.company', companyId).account_journal_suspense_account_id);
+    const reconciled = reconcileWith(afterLine, read(afterLine, 'account.bank.statement.line', lineCreated.id), invoiceId);
+    const synced = applyDiff(afterLine, diffDb(afterLine, reconciled), { isAdmin: false });
+    assert.equal(read(synced, 'account.bank.statement.line', lineCreated.id).state, 'reconciled');
+    assert.equal(read(synced, 'account.bank.statement.line', lineCreated.id).open_amount, 0);
+    assert.equal(read(synced, 'account.move', invoiceId).amount_residual, 0);
   }
 });

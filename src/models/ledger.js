@@ -969,6 +969,20 @@ export function paymentJournal(db, selectedJournalId = null, companyId = 1) {
   return { id: journal.id, code: journal.code, accountId: id, account_id: id, account: account.code };
 }
 
+/** Create a company account using `startCode` or the next free numeric code not taken by shared or company accounts. */
+export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, account_type = 'asset_current', reconcile = false }) {
+  const taken = new Set((db.records['account.account'] ?? []).filter((a) => !a.company_id || a.company_id === companyId).map((a) => a.code));
+  let code = Number(startCode);
+  while (taken.has(String(code))) code += 1;
+  return create(db, 'account.account', {
+    name,
+    code: String(code),
+    account_type,
+    company_id: companyId,
+    reconcile,
+  });
+}
+
 /** Resolve or create the bank suspense account for the company. */
 export function ensureBankSuspense(db, company, journalId) {
   const compId = company ?? 1;
@@ -996,14 +1010,10 @@ export function ensureBankSuspense(db, company, journalId) {
   }
 
   // Odoo always has a suspense account; create one with the first free code when none is configured.
-  const taken = new Set((db.records['account.account'] ?? []).filter((a) => !a.company_id || a.company_id === compId).map((a) => a.code));
-  let code = 101404;
-  while (taken.has(String(code))) code += 1;
-  const created = create(db, 'account.account', {
+  const created = createCompanyFreeCodeAccount(db, compId, {
+    startCode: 101404,
     name: 'Bank Suspense Account',
-    code: String(code),
     account_type: 'asset_current',
-    company_id: compId,
     reconcile: true,
   });
   const nextDb = write(created.db, 'res.company', compId, { account_journal_suspense_account_id: created.id });
