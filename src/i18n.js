@@ -4528,7 +4528,6 @@ const ar = {
   'Subsequent edits were not saved.': 'لم يتم حفظ التعديلات اللاحقة.',
   'First Depreciation': 'أول إهلاك',
   'Duration / Rate': 'المدة / النسبة',
-  Opening: 'الرصيد الافتتاحي',
   Additions: 'الإضافات',
   Disposals: 'الاستبعادات',
 };
