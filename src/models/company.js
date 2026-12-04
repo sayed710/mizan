@@ -1,3 +1,4 @@
+import { installChartTemplate } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
@@ -27,6 +28,21 @@ const sharedScoped = new Set(['product', 'account.journal']);
 const companyField = { type: 'many2one', relation: 'res.company', label: 'Company' };
 const record = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
 const shared = (id) => id == null || id === false || id === '';
+
+/** Whether `journal` is a valid company journal of `type` (optionally requiring active). */
+export const isValidCompanyJournal = (journal, companyId, type = 'general', { requireActive = true } = {}) => Boolean(
+  journal
+  && (!requireActive || journal.active !== false)
+  && journal.type === type
+  && (shared(journal.company_id) || journal.company_id === companyId),
+);
+
+/** Whether `account` is a valid account for `companyId` (optionally requiring active). */
+export const isValidCompanyAccount = (account, companyId, { requireActive = true } = {}) => Boolean(
+  account
+  && (!requireActive || account.active !== false)
+  && (shared(account.company_id) || account.company_id === companyId),
+);
 
 /** Current company ID, defaulting to the main company before initialization. */
 export const currentCompany = (db) => db.settings?.current_company_id ?? 1;
@@ -287,6 +303,9 @@ const CONTROL_FIELDS = [
   'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id',
   'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id',
   'currency_exchange_journal_id', 'intercompany_journal_id', 'intercompany_rule',
+  'account_revaluation_journal_id',
+  'account_revaluation_expense_provision_account_id',
+  'account_revaluation_income_provision_account_id',
   'deferred_revenue_journal_id', 'deferred_expense_journal_id',
   'deferred_revenue_account_id', 'deferred_expense_account_id',
   'generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method',
@@ -459,15 +478,16 @@ function companyGuard(db, before, r, ctx) {
     ['default_purchase_journal_id', 'purchase', 'Default Purchase Journal'],
     ['default_general_journal_id', 'general', 'Default General Journal'],
     ['currency_exchange_journal_id', 'general', 'Exchange Difference Journal'],
+    ['account_revaluation_journal_id', 'general', 'Revaluation Journal'],
     ['deferred_revenue_journal_id', 'general', 'Deferred Revenue Journal'],
     ['deferred_expense_journal_id', 'general', 'Deferred Expense Journal'],
     ['tax_cash_basis_journal_id', 'general', 'Cash Basis Journal'],
   ]) {
     if (!r[field]) continue;
     const journal = record(db, 'account.journal', r[field]);
-    const requiresActive = field.startsWith('deferred_') || field === 'tax_cash_basis_journal_id' || field === 'currency_exchange_journal_id';
-    if (!journal || (requiresActive && journal.active === false) || journal.type !== type || (!shared(journal.company_id) && journal.company_id !== r.id)) {
-      return `${label} must be ${requiresActive ? 'an active ' : 'a '}${type} journal shared with or belonging to this company`;
+    const requireActive = field.startsWith('deferred_') || field === 'tax_cash_basis_journal_id' || field === 'currency_exchange_journal_id' || field === 'account_revaluation_journal_id';
+    if (!isValidCompanyJournal(journal, r.id, type, { requireActive })) {
+      return `${label} must be ${requireActive ? 'an active ' : 'a '}${type} journal shared with or belonging to this company`;
     }
   }
   for (const field of ['generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method']) {
@@ -523,7 +543,7 @@ function companyGuard(db, before, r, ctx) {
     const err = companyAccountError(db, r.down_payment_account_id, r.id, 'Select an active down payment account for this company');
     if (err) return err;
   }
-  for (const field of ['account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
     if (err) return err;
@@ -626,7 +646,7 @@ function onCompanyWrite(db, after, before, vals) {
 }
 
 /** Create a company and its shared contact, inheriting the parent's currency. */
-export function createCompany(db, vals) {
+export function createCompany(db, vals, legacyMain = false) {
   if (!vals.name?.trim()) throw new Error('Company name is required');
   let next = db;
   const parent = vals.parent_id && record(next, 'res.company', vals.parent_id);
@@ -650,6 +670,40 @@ export function createCompany(db, vals) {
   }
   const res = create(next, 'res.company', values);
   next = res.db;
+  if (!legacyMain) {
+    const chart = installChartTemplate(next, res.id);
+    next = chart.db;
+    const byCode = chart.installedByCode;
+    const ensureAccount = (code, vals) => {
+      const existing = (next.records['account.account'] ?? []).find((a) => a.code === code && a.company_id === res.id);
+      if (existing) return existing.id;
+      const created = create(next, 'account.account', { code, ...vals, company_id: res.id });
+      next = created.db;
+      return created.id;
+    };
+    const earningsId = ensureAccount('302000', { name: 'Retained Earnings', account_type: 'equity' });
+    const transferId = ensureAccount('101405', { name: 'Internal Transfers', account_type: 'asset_current', reconcile: true });
+    const existingPayroll = (next.records['hr.payroll.structure'] ?? []).find((s) => s.name === 'Employees' && s.company_id === res.id);
+    const payrollId = values.default_payroll_structure_id ?? (existingPayroll ? existingPayroll.id : (() => {
+      const salJournal = (next.records['account.journal'] ?? []).find((j) => j.company_id === res.id && j.code === 'SAL');
+      const created = create(next, 'hr.payroll.structure', { name: 'Employees', company_id: res.id, journal_id: salJournal.id, salary_expense_account_id: byCode['620000'], salary_payable_account_id: byCode['230000'], rules: defaultPayrollRules({ insurance: byCode['240000'], tax: byCode['250100'] }) });
+      next = created.db;
+      return created.id;
+    })());
+    const defaults = {
+      current_year_earnings_account_id: earningsId, transfer_account_id: transferId, currency_exchange_journal_id: chart.companyJournals.general,
+      account_default_receivable_id: byCode['121000'], account_default_payable_id: byCode['211000'],
+      opening_equity_account_id: byCode['301000'], deferred_revenue_account_id: byCode['212000'], deferred_expense_account_id: byCode['132000'], down_payment_account_id: byCode['212000'],
+      gain_account_id: byCode['450300'], loss_account_id: byCode['690300'], income_currency_exchange_account_id: byCode['450100'], expense_currency_exchange_account_id: byCode['690100'], income_early_payment_discount_account_id: byCode['450200'], expense_early_payment_discount_account_id: byCode['690200'], rental_deposit_account_id: byCode['230100'], rental_withheld_deposit_account_id: byCode['450000'], account_journal_suspense_account_id: byCode['101404'],
+      outstanding_receipts_account_id: byCode['101402'], outstanding_payments_account_id: byCode['101403'],
+      default_sale_journal_id: chart.companyJournals.sales, default_purchase_journal_id: chart.companyJournals.purchases, default_general_journal_id: chart.companyJournals.general, deferred_revenue_journal_id: chart.companyJournals.general, deferred_expense_journal_id: chart.companyJournals.general,
+      account_sale_tax_id: chart.vatSale, account_purchase_tax_id: chart.vatPurchase, default_payroll_structure_id: payrollId,
+      ...Object.fromEntries(Object.entries(STOCK_CHART_ROLES).map(([field, [code]]) => [field, byCode[code]])),
+    };
+    // A field the caller wrote is kept as written, including an explicit null that clears a default.
+    const missing = Object.fromEntries(Object.entries(defaults).filter(([field]) => values[field] === undefined));
+    return { ...res, db: ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, missing)), res.id) };
+  }
   const accounts = {};
   for (const [field, code, name, account_type] of [['current_year_earnings_account_id', '302000', 'Retained Earnings', 'equity'], ['account_default_receivable_id', '121000', 'Account Receivable', 'asset_receivable'], ['account_default_payable_id', '211000', 'Account Payable', 'liability_payable'], ['deferred_revenue_account_id', '212000', 'Deferred Revenue', 'liability_current'], ['deferred_expense_account_id', '132000', 'Prepaid Expenses', 'asset_current']]) {
     if (values[field]) continue;
@@ -696,6 +750,20 @@ export function createCompany(db, vals) {
     next = account.db;
     accounts[field] = account.id;
   }
+  const incomeExchangeId = accounts.income_currency_exchange_account_id ?? values.income_currency_exchange_account_id;
+  if (!values.account_revaluation_income_provision_account_id && incomeExchangeId) {
+    const account = record(next, 'account.account', incomeExchangeId);
+    if (isValidCompanyAccount(account, res.id)) accounts.account_revaluation_income_provision_account_id = account.id;
+  }
+  const expenseExchangeId = accounts.expense_currency_exchange_account_id ?? values.expense_currency_exchange_account_id;
+  if (!values.account_revaluation_expense_provision_account_id && expenseExchangeId) {
+    const account = record(next, 'account.account', expenseExchangeId);
+    if (isValidCompanyAccount(account, res.id)) accounts.account_revaluation_expense_provision_account_id = account.id;
+  }
+  if (!values.account_revaluation_journal_id && values.default_general_journal_id) {
+    const journal = record(next, 'account.journal', values.default_general_journal_id);
+    if (isValidCompanyJournal(journal, res.id, 'general')) accounts.account_revaluation_journal_id = journal.id;
+  }
   if (!values.default_payroll_structure_id) {
     const payroll = {};
     for (const [role, code, name, account_type] of [['expense', '620000', 'Salaries & Wages', 'expense'], ['payable', '230000', 'Salaries Payable', 'liability_current'], ['insurance', '240000', 'Social Insurance Payable', 'liability_current'], ['tax', '250100', 'Payroll Tax Payable', 'liability_current']]) {
@@ -723,7 +791,7 @@ export function ensureMainCompany(db, accounts = {}) {
   const currency = currencyId ? (db.records['res.currency'] ?? []).find((c) => c.id === currencyId) : null;
   if (!currency) throw new Error('Configure the base currency before initializing the company');
   const configured = updateSettings(db, { base_currency_id: currency.id });
-  const created = createCompany(configured, { name: 'Mizan Demo Co', currency_id: currency.id, ...accounts }).db;
+  const created = createCompany(configured, { name: 'Mizan Demo Co', currency_id: currency.id, ...accounts }, true).db;
   return ensureStatementReports(ensureReturnTypes(created), 1);
 }
 
@@ -811,6 +879,9 @@ export const companyModels = {
       default_purchase_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default Purchase Journal' },
       default_general_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default General Journal' },
       currency_exchange_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Exchange Difference Journal' },
+      account_revaluation_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Revaluation Journal' },
+      account_revaluation_expense_provision_account_id: { type: 'many2one', relation: 'account.account', label: 'Expense Provision Account' },
+      account_revaluation_income_provision_account_id: { type: 'many2one', relation: 'account.account', label: 'Income Provision Account' },
       default_payroll_structure_id: { type: 'many2one', relation: 'hr.payroll.structure', label: 'Default Payroll Structure' },
       current_year_earnings_account_id: { type: 'many2one', relation: 'account.account', label: 'Current Year Earnings Account' },
       opening_equity_account_id: { type: 'many2one', relation: 'account.account', label: 'Opening Balance Equity Account' },

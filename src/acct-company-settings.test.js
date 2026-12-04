@@ -227,7 +227,7 @@ test('the migration moves old global locks to company 1', () => {
   };
 
   const migrated = migrate(legacyDb);
-  assert.equal(migrated.schema_version, 86);
+  assert.equal(migrated.schema_version, 88);
 
   // Company 1 received the legacy global locks.
   const comp1 = read(migrated, 'res.company', 1);
@@ -406,15 +406,16 @@ test('companyGuard validates changed outstanding accounts via sync for active, c
   }
 });
 
-test('createCompany provisions valid bank suspense and outstanding accounts using free-code logic', () => {
+test('createCompany provisions valid bank suspense and outstanding accounts on the new company chart', () => {
   const seeded = seed();
   const c2 = createCompany(seeded, { name: 'Bank Ready Co' });
   const comp2 = read(c2.db, 'res.company', c2.id);
 
+  // The chart installed for the new company carries the outstanding and suspense accounts it controls.
   const expected = [
-    ['outstanding_receipts_account_id', '101405'],
-    ['outstanding_payments_account_id', '101406'],
-    ['account_journal_suspense_account_id', '101407'],
+    ['outstanding_receipts_account_id', '101402'],
+    ['outstanding_payments_account_id', '101403'],
+    ['account_journal_suspense_account_id', '101404'],
   ];
   for (const [field, expectedCode] of expected) {
     assert.ok(comp2[field], `Expected ${field} to be set on newly created company`);
@@ -427,7 +428,7 @@ test('createCompany provisions valid bank suspense and outstanding accounts usin
     assert.equal(acc.code, expectedCode);
   }
 
-  // On a clean database without shared 101402/101403/101404, free-code logic starts at 101402/101403/101404.
+  // A company created on an empty database gets the same chart accounts.
   const curr = create(emptyDb(), 'res.currency', { name: 'USD', rounding: 0.01, rate_ids: [{ date: '0001-01-01', rate: 1, company_id: null }] });
   const cleanCo = createCompany(curr.db, { name: 'Clean Co', currency_id: curr.id });
   const cleanRec = read(cleanCo.db, 'res.company', cleanCo.id);
