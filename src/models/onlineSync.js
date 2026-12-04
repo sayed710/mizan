@@ -75,6 +75,11 @@ function demoFetchTransactions(account, cursor, connection) {
   return page;
 }
 
+/** List registered online synchronization providers as `{ key, label }` descriptors. */
+export function onlineSyncProviders() {
+  return providerOptions.map(([key, label]) => ({ key, label }));
+}
+
 registerOnlineSyncProvider('demo', { fetchTransactions: demoFetchTransactions }, 'Demo / Sandbox');
 
 /** Return the active online bank account linked to `journalId`, if any. */

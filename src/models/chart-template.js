@@ -1,9 +1,52 @@
-import { create } from '../orm.js';
+import { create, read, write } from '../orm.js';
 import { CHART, JOURNALS, isLiquidityJournal } from './ledger.js';
 import { defaultCashFlowActivity } from './reports.js';
 import { ensurePaymentMethods } from './paymentmethod.js';
 import { countryIdFor } from './country.js';
 import { ensureIndirectCashFlowTags, indirectTagIdsByName } from './cashFlowIndirect.js';
+
+export const CHART_TEMPLATE_OPTIONS = [
+  ['eg', 'Egypt (Standard)'],
+  ['sa', 'Saudi Arabia (ZATCA)'],
+  ['generic_coa', 'Generic Chart of Accounts'],
+];
+
+const CHART_TEMPLATE_CONFIG = {
+  eg: {
+    countryCode: 'EG',
+    vatRate: 14,
+    vatSaleName: 'VAT 14%',
+    vatPurchaseName: 'VAT 14%',
+    taxReturnTemplate: 'eg_vat',
+    includeStamp: true,
+  },
+  sa: {
+    countryCode: 'SA',
+    vatRate: 15,
+    vatSaleName: 'VAT 15%',
+    vatPurchaseName: 'VAT 15%',
+    taxReturnTemplate: 'sa_vat',
+    invoiceQr: 'zatca',
+    includeStamp: false,
+  },
+  generic_coa: {
+    countryCode: null,
+    vatRate: 15,
+    vatSaleName: 'Sales Tax 15%',
+    vatPurchaseName: 'Purchase Tax 15%',
+    taxReturnTemplate: 'generic',
+    includeStamp: false,
+  },
+};
+
+export const isValidChartTemplate = (code) => Object.hasOwn(CHART_TEMPLATE_CONFIG, code);
+
+/** True when `companyId` already has at least one active posted journal entry. */
+export function hasPostedEntries(db, companyId) {
+  return Boolean((db?.records?.['account.move'] ?? []).some(
+    (m) => m.active !== false && m.state === 'posted' && (m.company_id ?? 1) === companyId,
+  ));
+}
 
 const INDIRECT_CHART_TAGS = {
   '680000': ['Adjustment - Depreciation and amortization'],
@@ -32,7 +75,9 @@ const INDIRECT_CHART_TAGS = {
  * fiscal positions, and payment terms) on `companyId`.
  * When `legacy` is true, reproduces the exact initial seed data for company 1.
  */
-export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true } = {}) {
+export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true, template = 'eg' } = {}) {
+  if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
+  const cfg = CHART_TEMPLATE_CONFIG[template];
   const scopedModels = new Set(['account.account', 'account.journal', 'account.tax', 'account.tax.group', 'account.fiscal.position', 'account.payment.term']);
   const add = (model, vals) => {
     const res = create(db, model, legacy ? vals : { ...vals, ...(scopedModels.has(model) ? { company_id: companyId } : {}) });
@@ -46,6 +91,7 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
   let demoBankJournal = null;
   let vatSale = null;
   let vatPurchase = null;
+  let domesticFpId = null;
 
   if (includeChart) {
     const ensureTag = (name, cash_flow_activity) => {
@@ -165,19 +211,40 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
         ...vals,
       });
     };
-    const ensureFp = (name, vals) => {
+    const ensureFp = (name, vals, { syncCountry = false } = {}) => {
       const existing = !legacy && (db.records['account.fiscal.position'] ?? []).find((fp) => fp.name === name && fp.company_id === companyId);
-      return existing ? existing.id : add('account.fiscal.position', { name, auto_apply: false, account_ids: [], ...vals });
+      if (existing) {
+        if (syncCountry && Object.hasOwn(vals, 'country_id') && (existing.country_id ?? null) !== (vals.country_id ?? null)) {
+          db = write(db, 'account.fiscal.position', existing.id, { country_id: vals.country_id ?? null });
+        }
+        return existing.id;
+      }
+      return add('account.fiscal.position', { name, auto_apply: false, account_ids: [], ...vals });
     };
-    ensureFp('Domestic', { country_id: countryIdFor(db, 'EG') });
+    const domesticCountryId = legacy ? countryIdFor(db, 'EG') : (cfg.countryCode ? countryIdFor(db, cfg.countryCode) : null);
+    domesticFpId = ensureFp('Domestic', { country_id: domesticCountryId }, { syncCountry: !legacy });
     const exportFp = ensureFp('Export', { note: 'Export of goods: zero-rated VAT.' });
-    vatSale = tax('VAT 14%', 'sale', 14, '251000');
-    vatPurchase = tax('VAT 14%', 'purchase', 14, '131000');
-    tax('0% Exports', 'sale', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatSale] });
-    tax('0% Imports', 'purchase', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatPurchase] });
-    tax('VAT 14% Included', 'sale', 14, '251000', { price_include: true });
-    tax('VAT 14% (Cash Basis)', 'sale', 14, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'] });
-    tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
+    if (legacy) {
+      vatSale = tax('VAT 14%', 'sale', 14, '251000');
+      vatPurchase = tax('VAT 14%', 'purchase', 14, '131000');
+      tax('0% Exports', 'sale', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatSale] });
+      tax('0% Imports', 'purchase', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatPurchase] });
+      tax('VAT 14% Included', 'sale', 14, '251000', { price_include: true });
+      tax('VAT 14% (Cash Basis)', 'sale', 14, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'] });
+      tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
+    } else {
+      vatSale = tax(cfg.vatSaleName, 'sale', cfg.vatRate, '251000');
+      vatPurchase = tax(cfg.vatPurchaseName, 'purchase', cfg.vatRate, '131000');
+      tax('0% Exports', 'sale', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatSale] });
+      tax('0% Imports', 'purchase', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatPurchase] });
+      if (template !== 'generic_coa') {
+        tax(`VAT ${cfg.vatRate}% Included`, 'sale', cfg.vatRate, '251000', { price_include: true });
+        tax(`VAT ${cfg.vatRate}% (Cash Basis)`, 'sale', cfg.vatRate, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'] });
+      }
+      if (cfg.includeStamp) {
+        tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
+      }
+    }
   }
 
   let t30 = null;
@@ -202,5 +269,39 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
     addTerm({ name: '90 days, on the 10th', sequence: 10, line_ids: [line(100, 90, 'percent', 'days_end_of_month_on_the', { days_next_month: 10 })] });
   }
 
-  return { db, installedAccountIds, installedByCode, companyJournals, demoBankJournal, vatSale, vatPurchase, t30 };
+  return {
+    db,
+    installedAccountIds,
+    installedByCode,
+    companyJournals,
+    demoBankJournal,
+    vatSale,
+    vatPurchase,
+    domesticFpId,
+    taxReturnTemplate: cfg.taxReturnTemplate,
+    invoiceQr: cfg.invoiceQr,
+    t30,
+  };
+}
+
+/**
+ * Install or switch the fiscal localization chart template on `companyId` while no posted entries exist.
+ */
+export function installCompanyChartTemplate(db, companyId, template) {
+  const company = read(db, 'res.company', companyId);
+  if (!company) throw new Error('Company not found');
+  if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
+  if (hasPostedEntries(db, companyId)) {
+    throw new Error('Cannot change the fiscal localization package after accounting entries have been posted.');
+  }
+  const chart = installChartTemplate(db, companyId, { template });
+  const nextDb = write(chart.db, 'res.company', companyId, {
+    chart_template: template,
+    account_sale_tax_id: chart.vatSale,
+    account_purchase_tax_id: chart.vatPurchase,
+    tax_return_template: chart.taxReturnTemplate,
+    ...(chart.domesticFpId ? { domestic_fiscal_position_id: chart.domesticFpId } : {}),
+    ...(chart.invoiceQr !== undefined ? { invoice_qr: chart.invoiceQr } : {}),
+  });
+  return { db: nextDb, chart };
 }

@@ -196,6 +196,10 @@ const num = (n, min = 0) => (Number.isFinite(Number(n)) && Number(n) >= min ? Nu
 export async function digitizeBill(db, { id, file }) {
   const bill = read(db, 'account.move', Number(id));
   if (!bill || bill.move_type !== 'in_invoice' || bill.state !== 'draft') throw new Error('Open a draft vendor bill to digitize a document');
+  const company = read(db, 'res.company', bill.company_id ?? 1);
+  if (company?.extract_in_invoice_digitalization_mode === 'no_send') {
+    throw new Error('Bill digitization is disabled for this company');
+  }
   const data = await readBillDocument(file);
   return fillDigitizedBill(db, bill, file, data);
 }
@@ -236,6 +240,10 @@ function fillDigitizedBill(db, bill, file, data) {
 
 /** Read first, then create and fill against the latest server snapshot in one commit. */
 export async function createDigitizedBill(store, { company_id, partner_id, file }) {
+  const initialDb = store.get();
+  if (read(initialDb, 'res.company', company_id ?? 1)?.extract_in_invoice_digitalization_mode === 'no_send') {
+    throw new Error('Bill digitization is disabled for this company');
+  }
   const validatePartner = (db) => {
     if (partner_id == null) return;
     const partner = Number.isSafeInteger(partner_id) && read(db, 'res.partner', partner_id);

@@ -1,15 +1,12 @@
 import { create, read, write } from '../orm.js';
 import { commercialPartnerId, total } from './common.js';
-import { documentCompany } from './company.js';
+import { currentCompany, documentCompany, INVOICE_PDF_REPORTS } from './company.js';
 import { renderTemplate } from './mailing.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../money.js';
 import { LANGUAGES, lang as currentUiLang } from '../i18n.js';
 
+export { INVOICE_PDF_REPORTS };
 const EMAIL_ADDRESS_RE = /^[^@\s<>,;"]{1,64}@[^@\s<>,;"]{1,190}$/;
-export const INVOICE_PDF_REPORTS = [
-  ['invoices', 'Invoices'],
-  ['invoices_without_payment', 'Invoices without Payment'],
-];
 
 export const INVOICE_SEND_TEMPLATE_SPECS = [
   {
@@ -146,9 +143,16 @@ export function partitionSendMoves(db, moves) {
 
 /** Find the default mail.template for an invoice or credit note. */
 export function defaultInvoiceMailTemplate(db, move) {
-  const templates = (db?.records?.['mail.template'] ?? []).filter((t) => !t.model || t.model === 'account.move');
+  const company = move?.company_id ? read(db, 'res.company', move.company_id) : null;
+  const templates = (db?.records?.['mail.template'] ?? []).filter(
+    (t) => (!t.model || t.model === 'account.move') && (!t.company_id || !company || t.company_id === company.id),
+  );
   if (!templates.length) return null;
   const isCreditNote = move?.move_type === 'out_refund';
+  if (!isCreditNote && company?.invoice_mail_template_id) {
+    const configured = templates.find((t) => t.id === company.invoice_mail_template_id);
+    if (configured) return configured;
+  }
   const targetCode = isCreditNote ? 'credit_note_sending' : 'invoice_sending';
   const targetName = isCreditNote ? 'Credit Note: Sending' : 'Invoice: Sending';
   return (
@@ -157,6 +161,16 @@ export function defaultInvoiceMailTemplate(db, move) {
     ?? templates.find((t) => t.model === 'account.move')
     ?? templates[0]
   );
+}
+
+function companySendDefaults(db, move) {
+  const companyId = move?.company_id ?? currentCompany(db);
+  const company = companyId ? read(db, 'res.company', companyId) : null;
+  return {
+    sendByEmail: company?.invoice_send_by_email !== false,
+    attachPdf: company?.invoice_send_attach_pdf !== false,
+    pdfReportId: company?.invoice_pdf_report_id || 'invoices',
+  };
 }
 
 /** Build the placeholder context object for rendering a mail.template against an account.move. */
@@ -323,13 +337,16 @@ export function sendMoveSingleWizard(db, move) {
     const p = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
     return isValidEmailAddress(p?.email);
   });
+  const { sendByEmail, attachPdf, pdfReportId } = companySendDefaults(db, move);
+  const partnerMethod = moveSendingMethod(db, move);
+  const defaultEmailChecked = allEmailTargetsReady && (partnerMethod ? partnerMethod === 'email' : sendByEmail);
   const anyManual = manualTargets.some((m) => moveSendingMethod(db, m) === 'manual');
   const defaultPartnerIds = move?.partner_id ? [move.partner_id] : [];
   const defaultTpl = defaultInvoiceMailTemplate(db, move);
   const defaultLang = defaultPartnerLang(db, move);
   const rendered = renderInvoiceMailTemplate(db, defaultTpl, move, defaultLang);
   const defaultAttachments = [
-    invoicePdfAttachment(move, 'invoices'),
+    ...(attachPdf ? [invoicePdfAttachment(move, pdfReportId)] : []),
     ...templateAttachments(defaultTpl),
   ];
 
@@ -345,7 +362,7 @@ export function sendMoveSingleWizard(db, move) {
         readonly: true,
         compute: (vals, currentDb) => singleSendAlerts(currentDb ?? db, move, vals),
       },
-      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady },
+      { name: 'email', type: 'boolean', label: 'Email', default: defaultEmailChecked },
       { name: 'download', type: 'boolean', label: 'Download', default: anyManual },
       {
         name: 'mail_partner_ids',
@@ -393,7 +410,7 @@ export function sendMoveSingleWizard(db, move) {
         type: 'selection',
         label: 'Invoice report',
         options: INVOICE_PDF_REPORTS,
-        default: 'invoices',
+        default: pdfReportId,
         invisible: (vals) => !vals?.email && !vals?.download,
       },
       {
@@ -444,6 +461,10 @@ export function sendMovesBatchWizard(db, moves) {
     const p = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
     return isValidEmailAddress(p?.email);
   });
+  const defaultEmailAllowed = emailTargets.some((m) => {
+    const pm = moveSendingMethod(db, m);
+    return pm ? pm === 'email' : companySendDefaults(db, m).sendByEmail;
+  });
   const anyManual = manualTargets.some((m) => moveSendingMethod(db, m) === 'manual');
   return {
     wizardModel: 'account.move.send.batch.wizard',
@@ -464,7 +485,7 @@ export function sendMovesBatchWizard(db, moves) {
         readonly: true,
         compute: (_vals, currentDb) => batchSendSummary(currentDb ?? db, moves),
       },
-      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady },
+      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady && defaultEmailAllowed },
       { name: 'download', type: 'boolean', label: 'Download', default: anyManual },
     ],
   };
@@ -500,16 +521,17 @@ export function runSendMoves(db, moveOrIds, values = {}) {
       if (!p || !email) throw new Error('The customer has no email address');
       if (!isValidEmailAddress(email)) throw new Error('Enter a valid email address');
     }
+    const { attachPdf, pdfReportId: defaultPdfReportId } = companySendDefaults(db, move);
     const tplId = 'template_id' in values ? values.template_id : (defaultInvoiceMailTemplate(db, move)?.id ?? null);
     const tpl = tplId ? read(db, 'mail.template', tplId) : null;
     const langCode = values.lang || defaultPartnerLang(db, move);
     const rendered = tpl ? renderInvoiceMailTemplate(db, tpl, move, langCode) : { subject: '', body: '' };
-    const pdfReportId = values.pdf_report_id || 'invoices';
+    const pdfReportId = values.pdf_report_id || defaultPdfReportId;
     const subject = values.subject !== undefined ? String(values.subject ?? '') : rendered.subject;
     const body = values.body !== undefined ? String(values.body ?? '') : rendered.body;
     const attachments = Array.isArray(values.attachments)
       ? values.attachments.map((att) => (att?.kind === 'invoice_pdf' ? { ...att, pdf_report_id: pdfReportId } : att))
-      : [invoicePdfAttachment(move, pdfReportId), ...templateAttachments(tpl)];
+      : [...(attachPdf ? [invoicePdfAttachment(move, pdfReportId)] : []), ...templateAttachments(tpl)];
     emailPayloads[move.id] = {
       mail_partner_ids: partnerIds,
       template_id: tpl?.id ?? null,
@@ -521,6 +543,7 @@ export function runSendMoves(db, moveOrIds, values = {}) {
     };
   } else {
     for (const move of emailMoves) {
+      const { attachPdf, pdfReportId } = companySendDefaults(db, move);
       const tpl = defaultInvoiceMailTemplate(db, move);
       const langCode = defaultPartnerLang(db, move);
       const rendered = tpl ? renderInvoiceMailTemplate(db, tpl, move, langCode) : { subject: '', body: '' };
@@ -530,8 +553,8 @@ export function runSendMoves(db, moveOrIds, values = {}) {
         lang: langCode,
         subject: rendered.subject,
         body: rendered.body,
-        pdf_report_id: 'invoices',
-        attachments: [invoicePdfAttachment(move, 'invoices'), ...templateAttachments(tpl)],
+        pdf_report_id: pdfReportId,
+        attachments: [...(attachPdf ? [invoicePdfAttachment(move, pdfReportId)] : []), ...templateAttachments(tpl)],
       };
     }
   }
