@@ -13,6 +13,53 @@ export const LOCK_DATE_FIELDS = ['lock_date', 'sale_lock_date', 'purchase_lock_d
  */
 export const messageKind = (kind) => (kind === 'note' ? 'note' : 'tracking');
 
+const auditedPartnerCache = new WeakMap();
+const EMPTY_ARRAY = [];
+
+/**
+ * Return the Set of partner IDs referenced by any move (header or line) of a company with `audit_trail === true`.
+ * Memoized with a WeakMap keyed on `db.records['account.move']` and `db.records['res.company']`.
+ * @param {any} db
+ * @returns {Set<any>}
+ */
+export function auditedPartnerIds(db) {
+  if (!db) return new Set();
+  const moves = Array.isArray(db.records?.['account.move']) ? db.records['account.move'] : EMPTY_ARRAY;
+  const companies = Array.isArray(db.records?.['res.company']) ? db.records['res.company'] : EMPTY_ARRAY;
+  let byCompany = auditedPartnerCache.get(moves);
+  if (!byCompany) {
+    byCompany = new WeakMap();
+    auditedPartnerCache.set(moves, byCompany);
+  }
+  const cached = byCompany.get(companies);
+  if (cached) return cached;
+
+  const auditedCompanies = new Set(
+    companies
+      .filter((c) => c?.audit_trail === true)
+      .map((c) => c.id),
+  );
+  const ids = new Set();
+  if (auditedCompanies.size) {
+    for (const m of moves) {
+      if (!m || !auditedCompanies.has(m.company_id ?? 1)) continue;
+      if (m.partner_id) ids.add(m.partner_id);
+      if (Array.isArray(m.line_ids)) {
+        for (const l of m.line_ids) {
+          if (l?.partner_id) ids.add(l.partner_id);
+        }
+      }
+      if (Array.isArray(m.invoice_line_ids)) {
+        for (const l of m.invoice_line_ids) {
+          if (l?.partner_id) ids.add(l.partner_id);
+        }
+      }
+    }
+  }
+  byCompany.set(companies, ids);
+  return ids;
+}
+
 /**
  * Whether `partnerId` is referenced by a move (header or line) of a company with `audit_trail === true`.
  * @param {any} db
@@ -21,18 +68,7 @@ export const messageKind = (kind) => (kind === 'note' ? 'note' : 'tracking');
  */
 export function isAuditedPartner(db, partnerId) {
   if (!db || !partnerId) return false;
-  const auditedCompanies = new Set(
-    (db.records?.['res.company'] ?? [])
-      .filter((c) => c?.audit_trail === true)
-      .map((c) => c.id),
-  );
-  if (!auditedCompanies.size) return false;
-  return (db.records?.['account.move'] ?? []).some((m) => {
-    if (!auditedCompanies.has(m?.company_id ?? 1)) return false;
-    if (m.partner_id === partnerId) return true;
-    return (m.line_ids ?? []).some((l) => l?.partner_id === partnerId)
-      || (m.invoice_line_ids ?? []).some((l) => l?.partner_id === partnerId);
-  });
+  return auditedPartnerIds(db).has(partnerId);
 }
 
 /** Whether a `res.company` tracking message modifies a tracked lock-date field (legacy entries without `field` stay covered). */

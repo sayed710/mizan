@@ -4,9 +4,9 @@ import { toCsv } from '../csv.js';
 import { scopeAuditRows } from '../companyView.js';
 import { auditSummary } from '../audit.js';
 import { models } from '../registry.js';
-import { AUDIT_MODELS, LOCK_DATE_FIELDS, isAuditedPartner, isAuditTrackingMessage } from './auditRules.js';
+import { AUDIT_MODELS, LOCK_DATE_FIELDS, auditedPartnerIds, isAuditedPartner, isAuditTrackingMessage } from './auditRules.js';
 
-export { AUDIT_MODELS, LOCK_DATE_FIELDS, isAuditedPartner, isAuditTrackingMessage };
+export { AUDIT_MODELS, LOCK_DATE_FIELDS, auditedPartnerIds, isAuditedPartner, isAuditTrackingMessage };
 
 /** True when `date` falls within the inclusive `[period.from, period.to]` bounds. */
 const inPeriod = (date, period) => (!period?.from || String(date ?? '').slice(0, 10) >= period.from)

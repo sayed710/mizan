@@ -1222,9 +1222,6 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   if (Array.isArray(d.removedMessages) && d.removedMessages.some((id) => protectedPartnerMsgIds.has(id))) {
     throw new Error('Tracking messages of audited partners cannot be edited or deleted');
   }
-  if (Array.isArray(d.messages) && d.messages.some((m) => m && protectedPartnerMsgIds.has(m.id))) {
-    throw new Error('Tracking messages of audited partners cannot be edited or deleted');
-  }
   const auditRecords = new Map();
   const kept = new Set(db.messages.filter((m) => {
     if (m.model === 'res.partner') return protectedPartnerMsgIds.has(m.id);

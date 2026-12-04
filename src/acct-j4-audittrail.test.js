@@ -9,6 +9,7 @@ import { accountId } from './models/ledger.js';
 import { createCompany } from './models/company.js';
 import { models } from './registry.js';
 import { AUDIT_MODELS, collectAuditTrailRows, auditTrailToCsv, isAuditedPartner } from './models/auditTrail.js';
+import { auditedPartnerIds } from './models/auditRules.js';
 import { find, setupDom } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -300,13 +301,32 @@ test('res.partner audit trail covers used and line-referenced partners when audi
   assert.equal(serverPartnerRows.length, 1);
   assert.equal(serverPartnerRows[0].res_id, headerPartner.id);
 
-  // 5. diffDb + applyDiff removing or editing a protected partner tracking message is rejected (even for admin).
+  // 5. diffDb + applyDiff removing a protected partner tracking message is rejected (even for admin),
+  // while a colliding incoming id in d.messages leaves the stored protected message unchanged and applies the rest of the diff.
   const protectedMsg = db.messages.find((m) => m.model === 'res.partner' && m.res_id === headerPartner.id && m.field === 'name');
   assert.ok(protectedMsg);
   const withoutProtected = { ...db, messages: db.messages.filter((m) => m.id !== protectedMsg.id) };
   assert.throws(() => applyDiff(db, diffDb(db, withoutProtected), { isAdmin: false }), /audited partners/i);
   assert.throws(() => applyDiff(db, diffDb(db, withoutProtected), { isAdmin: true }), /audited partners/i);
-  assert.throws(() => applyDiff(db, { messages: [{ ...protectedMsg, body: 'Tampered' }] }, { isAdmin: true }), /audited partners/i);
+
+  const otherPartnerNote = {
+    id: 'msg-collision-extra-note',
+    model: 'res.partner',
+    res_id: headerPartner.id,
+    kind: 'note',
+    body: 'Offline sync note alongside colliding id',
+    author: 'Admin',
+    date: '2026-03-03T10:00:00Z',
+  };
+  const updatedHeaderPartner = { ...read(db, 'res.partner', headerPartner.id), phone: '555-0199' };
+  const afterCollision = applyDiff(db, {
+    upserts: { 'res.partner': [updatedHeaderPartner] },
+    messages: [{ ...protectedMsg, body: 'Tampered' }, otherPartnerNote],
+  }, { isAdmin: true });
+  const storedAfterCollision = afterCollision.messages.find((m) => m.id === protectedMsg.id);
+  assert.deepEqual(storedAfterCollision, protectedMsg);
+  assert.equal(read(afterCollision, 'res.partner', headerPartner.id).phone, '555-0199');
+  assert.ok(afterCollision.messages.some((m) => m.id === otherPartnerNote.id && m.body === otherPartnerNote.body));
 
   // Ordinary notes on an audited partner and tracking messages on an unused partner remain removable.
   const withNote = postNote(db, 'res.partner', headerPartner.id, 'Regular partner note');
@@ -429,4 +449,110 @@ test('Audit Trail supports Restricted filter, Group By None/Date/Record, res.par
     globalThis.localStorage = prevStorage;
     t.mock.timers.reset();
   }
+});
+
+test('auditedPartnerIds memoizes Set per (account.move, res.company) arrays across applyDiff and collectAuditTrailRows at scale', () => {
+  const { db: base, cash, sales } = setup();
+  const auditedPartner = create(base, 'res.partner', { name: 'Scale Audited Partner' });
+  const linePartner = create(auditedPartner.db, 'res.partner', { name: 'Scale Line Partner' });
+  const unusedPartner = create(linePartner.db, 'res.partner', { name: 'Scale Unused Partner' });
+  let db = write(unusedPartner.db, 'res.company', 1, { audit_trail: true });
+
+  const existingMoves = db.records['account.move'] ?? [];
+  const nextMoveId = existingMoves.reduce((m, r) => Math.max(m, r.id ?? 0), 0) + 1;
+  const bulkMoves = Array.from({ length: 2000 }, (_, i) => ({
+    id: nextMoveId + i,
+    name: `MISC/2026/${String(i + 1).padStart(5, '0')}`,
+    move_type: 'entry',
+    state: 'draft',
+    company_id: 1,
+    partner_id: i === 0 ? auditedPartner.id : null,
+    date: '2026-04-01',
+    line_ids: [
+      { account_id: cash, partner_id: i === 1 ? linePartner.id : null, name: 'Debit', debit: 10, credit: 0 },
+      { account_id: sales, name: 'Credit', debit: 0, credit: 10 },
+    ],
+  }));
+  const bulkPartnerMessages = Array.from({ length: 500 }, (_, i) => ({
+    id: `scale-partner-msg-${i}`,
+    model: 'res.partner',
+    res_id: i % 2 === 0 ? auditedPartner.id : linePartner.id,
+    kind: 'tracking',
+    field: 'name',
+    old_value: `Old ${i}`,
+    new_value: `New ${i}`,
+    body: `Name: Old ${i} → New ${i}`,
+    author: 'Admin',
+    date: '2026-04-02T10:00:00Z',
+    company_id: 1,
+  }));
+
+  db = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': [...existingMoves, ...bulkMoves],
+    },
+    seq: { ...db.seq, 'account.move': nextMoveId + bulkMoves.length - 1 },
+    messages: [...db.messages, ...bulkPartnerMessages],
+  };
+
+  const memoSet = auditedPartnerIds(db);
+  assert.ok(memoSet instanceof Set);
+  assert.equal(memoSet.has(auditedPartner.id), true);
+  assert.equal(memoSet.has(linePartner.id), true);
+  assert.equal(memoSet.has(unusedPartner.id), false);
+  assert.equal(auditedPartnerIds(db), memoSet);
+  assert.equal(auditedPartnerIds({ ...db, messages: [] }), memoSet);
+
+  const rows = collectAuditTrailRows(db, db, null, null, { model: 'res.partner', restricted: true });
+  assert.equal(rows.filter((r) => String(r.id).startsWith('scale-partner-msg-')).length, 500);
+  assert.equal(auditedPartnerIds(db), memoSet);
+
+  const note = {
+    id: 'scale-partner-note-new',
+    model: 'res.partner',
+    res_id: auditedPartner.id,
+    kind: 'note',
+    body: 'Scale test note',
+    author: 'Admin',
+    date: '2026-04-03T10:00:00Z',
+  };
+  const synced = applyDiff(db, { messages: [note] }, { isAdmin: true });
+  assert.ok(synced.messages.some((m) => m.id === note.id));
+  assert.equal(auditedPartnerIds(db), memoSet);
+  assert.equal(auditedPartnerIds(synced), memoSet);
+
+  // Mutating/replacing either account.move or res.company produces a fresh memoized Set.
+  const movedDb = create(db, 'account.move', {
+    move_type: 'entry',
+    company_id: 1,
+    partner_id: unusedPartner.id,
+    date: '2026-04-04',
+    line_ids: [],
+  }).db;
+  const movedSet = auditedPartnerIds(movedDb);
+  assert.notEqual(movedSet, memoSet);
+  assert.equal(movedSet.has(unusedPartner.id), true);
+  assert.equal(auditedPartnerIds(movedDb), movedSet);
+
+  const branch = createCompany(db, { name: 'Second Audited Co' });
+  const movedBranchDb = create(branch.db, 'account.move', {
+    move_type: 'entry',
+    company_id: branch.id,
+    partner_id: unusedPartner.id,
+    date: '2026-04-04',
+    line_ids: [],
+  }).db;
+  const branchOffSet = auditedPartnerIds(movedBranchDb);
+  assert.notEqual(branchOffSet, memoSet);
+  assert.equal(branchOffSet.has(unusedPartner.id), false);
+  assert.equal(auditedPartnerIds(movedBranchDb), branchOffSet);
+
+  const enabledBranchDb = write(movedBranchDb, 'res.company', branch.id, { audit_trail: true });
+  assert.equal(enabledBranchDb.records['account.move'], movedBranchDb.records['account.move']);
+  const branchOnSet = auditedPartnerIds(enabledBranchDb);
+  assert.notEqual(branchOnSet, branchOffSet);
+  assert.equal(branchOnSet.has(unusedPartner.id), true);
+  assert.equal(auditedPartnerIds(enabledBranchDb), branchOnSet);
 });
