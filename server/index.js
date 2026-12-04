@@ -16,6 +16,7 @@ import { backupSummary, checkBackup } from '../src/backup.js';
 import { auditEntries } from '../src/audit.js';
 import { backfillAuditOwnership } from './audit-ownership.js';
 import { scopeAuditRows } from '../src/companyView.js';
+import { partnerAuditMeta } from '../src/models/auditRules.js';
 import { installCustomFields } from '../src/models/studio.js';
 import { claimWriter, loadRepaired, openStorage } from './storage.js';
 import { runPosting } from './posting.js';
@@ -225,6 +226,8 @@ const storage = openStorage(sql, { beforeWrite: ownLease });
 ownLease();
 if (!sql.prepare('PRAGMA table_info(idempotency)').all().some((c) => c.name === 'response')) sql.exec('ALTER TABLE idempotency ADD COLUMN response TEXT');
 if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_id')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_id INTEGER');
+if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'audited')) sql.exec('ALTER TABLE audit_log ADD COLUMN audited INTEGER');
+if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_ids')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_ids TEXT');
 const blobs = openBlobs(sql, { beforeWrite: ownLease });
 let db = loadRepaired(storage, (loaded) => repairSeq(migrate(loaded)));
 backfillAuditOwnership(sql, db, ownLease);
@@ -235,7 +238,7 @@ backfillAuditOwnership(sql, db, ownLease);
 /** Persist and adopt a new database state; `full` rewrites everything (reset, first start). */
 let revision = 0;
 const startedAt = Date.now().toString(36);
-const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
+const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id, audited, company_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
 /**
  * Store `next` and log, with server time and who did it, every record it creates, changes or deletes. The log is
  * append-only: nothing in the app updates or deletes its rows. A full replace (restore, reset) is logged as one row.
@@ -254,8 +257,11 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
       const model = e.model === 'mail.message' ? e.changes.thread?.[0] : e.model;
       const record = source.records?.[model]?.find((r) => r.id === e.res_id);
       const recCompany = record ? (model === 'res.company' ? record.id : record.company_id) : null;
-      const companyId = e.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
-      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId);
+      const partnerAudit = e.model === 'res.partner' ? partnerAuditMeta(db, e.res_id, next) : null;
+      const companyId = e.company_id ?? partnerAudit?.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
+      const audited = partnerAudit?.audited ? 1 : null;
+      const companyIds = partnerAudit?.company_ids?.length ? JSON.stringify(partnerAudit.company_ids) : null;
+      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId, audited, companyIds);
     }
   });
   epoch = nextEpoch;
@@ -268,7 +274,7 @@ const withAudit = (actor, model, resId, action, changes, step) => {
   try {
     ownLease();
     const out = step();
-    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null);
+    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null, null, null);
     sql.exec('COMMIT');
     return out;
   } catch (e) {
@@ -431,9 +437,13 @@ const menuModelsFor = (u) => (u.isAdmin || !u.apps?.length ? null : menuModelsFo
 const readableFor = (u) => (u.isAdmin || !u.apps?.length ? null : modelsForApps(u.apps));
 /** Company ids a user may work in (null = all). */
 const companiesFor = (u) => (u.companies ? new Set(u.companies) : null);
-sql.function('audit_visible', (companyId, model, id, changes, grants) => {
+sql.function('audit_visible', (companyId, model, id, changes, grants, companyIds) => {
   if (grants === null) return 1;
-  const row = { company_id: companyId, model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id };
+  let parsedCompanyIds = null;
+  if (companyIds) {
+    try { parsedCompanyIds = JSON.parse(companyIds); } catch { /* ignore */ }
+  }
+  const row = { company_id: companyId, ...(Array.isArray(parsedCompanyIds) ? { company_ids: parsedCompanyIds } : {}), model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id };
   return scopeAuditRows({ ...db, settings: { ...db.settings, allowed_company_ids: JSON.parse(grants) } }, [row]).length;
 });
 /**
@@ -1099,17 +1109,25 @@ async function api(req, res, path) {
       conditions.push(`(${subConds.join(' OR ')})`);
       params.push(...subParams);
     }
-    conditions.push('audit_visible(company_id, model, res_id, changes, ?) = 1');
+    conditions.push('audit_visible(company_id, model, res_id, changes, ?, company_ids) = 1');
     params.push(selected === null ? null : JSON.stringify(selected));
 
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const sqlQuery = `SELECT id, at, actor, model, res_id, action, changes, company_id FROM audit_log ${whereClause} ORDER BY id DESC LIMIT ?`;
+    const sqlQuery = `SELECT id, at, actor, model, res_id, action, changes, company_id, audited, company_ids FROM audit_log ${whereClause} ORDER BY id DESC LIMIT ?`;
     params.push(limit);
     const rows = sql.prepare(sqlQuery).all(...params);
     return send(res, 200, rows.map((r) => {
       const parsed = JSON.parse(r.changes);
       const changes = filterCompanies ? scopeAuditChanges(r.model, parsed, filterCompanies) : parsed;
-      return { ...r, changes };
+      let company_ids;
+      if (r.company_ids) {
+        try { company_ids = JSON.parse(r.company_ids); } catch { /* ignore */ }
+      }
+      return {
+        id: r.id, at: r.at, actor: r.actor, model: r.model, res_id: r.res_id, action: r.action, changes, company_id: r.company_id,
+        ...(r.audited === 1 ? { audited: true } : {}),
+        ...(Array.isArray(company_ids) && company_ids.length ? { company_ids } : {}),
+      };
     }));
   }
   // Journal-posting actions (POS sales, payslips) run on the server with system rights; see posting.js.

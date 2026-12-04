@@ -2039,6 +2039,7 @@ const ar = {
   'Restrictive Audit Trail': 'سجل التدقيق المقيد', 'The audit trail cannot be disabled once enabled. Continue?': 'لا يمكن تعطيل سجل التدقيق بعد تفعيله. متابعة؟',
   'Three-Way Matching': 'المطابقة الثلاثية', 'Should Be Paid': 'توصية الدفع', Exception: 'استثناء', 'Approve for Payment': 'الموافقة على الدفع', 'Reset Payment Review': 'إعادة مراجعة الدفع',
   'Audit Trail': 'سجل التدقيق', 'Only administrators can read the audit trail': 'سجل التدقيق متاح للمسؤولين فقط', 'Could not load audit trail': 'تعذر تحميل سجل التدقيق', Change: 'التغيير', 'Payment reminder': 'تذكير بالدفع',
+  Restricted: 'مقيّد', 'Updated Data': 'البيانات المحدّثة', 'Tracking messages of audited partners cannot be edited or deleted': 'لا يمكن تعديل أو حذف رسائل التتبع الخاصة بالشركاء الخاضعين للتدقيق',
   'Payment Terms': 'شروط الدفع', 'Early Discount': 'خصم السداد المبكر', 'Discount Days': 'أيام الخصم', 'Due Terms': 'شروط الاستحقاق',
   'Next Action Date': 'تاريخ الإجراء التالي', 'Oldest Overdue Date': 'أقدم تاريخ استحقاق',
   'Discount Tax Computation': 'حساب ضريبة الخصم', 'Discount before tax': 'الخصم قبل الضريبة', 'Discount including tax': 'الخصم شامل الضريبة',
