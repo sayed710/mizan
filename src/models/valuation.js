@@ -5,7 +5,7 @@ import { balances, journalItems, postEntry } from './ledger.js';
 import { configuredAccount } from './configured-account.js';
 import { moveStock, salesModels } from './sales.js';
 import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
-import { categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
+import { categoryPath, categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { rateAt } from './currency.js';
 import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
@@ -346,9 +346,7 @@ function descendantIds(db, model, rootIds) {
   return ids;
 }
 
-/** Per-product layer totals at a date, including implicit legacy opening stock until first valued. */
-export function valuationReport(db, {
-  at = today(),
+function resolveValuationScope(db, {
   companyId,
   categoryId,
   productId,
@@ -391,6 +389,26 @@ export function valuationReport(db, {
       : (whLocs ?? explicitLocs);
     allowedLocIds = new Set([...rawLocs].filter((id) => read(db, 'stock.location', id)?.usage === 'internal'));
   }
+
+  return { comp, prodIds, allowedCatIds, whId, locId, allowedLocIds };
+}
+
+/** Per-product layer totals at a date, including implicit legacy opening stock until first valued. */
+export function valuationReport(db, {
+  at = today(),
+  companyId,
+  categoryId,
+  productId,
+  warehouseId,
+  locationId,
+} = {}) {
+  const { comp, prodIds, allowedCatIds, allowedLocIds } = resolveValuationScope(db, {
+    companyId,
+    categoryId,
+    productId,
+    warehouseId,
+    locationId,
+  });
 
   const products = search(db, 'product').filter((p) => {
     if (p.type !== 'goods') return false;
@@ -459,6 +477,138 @@ export function valuationReport(db, {
     }
   }
   return rows;
+}
+
+// The legacy unit lookup scans every unit record, so a caller can memoize it for the length of one report.
+const resolveProductUomKey = (db, p, legacyUomIds = new Map()) => {
+  if (p?.uom_id != null) return p.uom_id;
+  const code = p?.uom ?? 'unit';
+  if (!legacyUomIds.has(code)) legacyUomIds.set(code, uomForLegacy(db, code)?.id);
+  return legacyUomIds.get(code) ?? code;
+};
+const cleanQty = (qty) => (Math.abs(qty) <= 1e-8 ? 0 : Number(qty.toPrecision(12)));
+
+/**
+ * Group a `valuationReport` result by product category (full path), preserving value subtotals
+ * always and quantity subtotals only when all products in the group share a UoM and none are unavailable.
+ * A category whose members all lack a known value is unavailable (value null), not worth zero.
+ */
+export function valuationByCategory(report, db) {
+  if (!report || typeof report !== 'object') return [];
+  const groups = new Map();
+  // The category path walks the category tree and the legacy unit lookup scans every unit record;
+  // both are memoized for the length of this call so a long report does not rescan them per product.
+  const categoryLabels = new Map();
+  const legacyUomIds = new Map();
+  const categoryLabel = (cat) => {
+    if (!categoryLabels.has(cat.id)) categoryLabels.set(cat.id, categoryPath(db, cat.id) || cat.name || 'Undefined');
+    return categoryLabels.get(cat.id);
+  };
+  for (const [rawId, v] of Object.entries(report)) {
+    if (!v) continue;
+    if (v.qty !== null && Math.abs(v.qty) <= 1e-8 && Math.abs(Number(v.value) || 0) <= 1e-8) continue;
+    const id = Number(rawId);
+    const p = read(db, 'product', id);
+    const cat = p?.categ_id ? read(db, 'product.category', p.categ_id) : null;
+    const categId = cat ? cat.id : null;
+    const name = cat ? categoryLabel(cat) : 'Undefined';
+    const key = categId == null ? 'none' : String(categId);
+    if (!groups.has(key)) groups.set(key, { categ_id: categId, name, items: [] });
+    groups.get(key).items.push({
+      id,
+      product_id: id,
+      name: p?.name ?? '',
+      default_code: p?.default_code ?? '',
+      uom_key: resolveProductUomKey(db, p, legacyUomIds),
+      qty: v.qty,
+      value: v.value,
+      unitCost: v.unitCost,
+    });
+  }
+
+  return [...groups.values()]
+    .sort((a, b) => {
+      if (a.categ_id == null && b.categ_id != null) return 1;
+      if (a.categ_id != null && b.categ_id == null) return -1;
+      return a.name.localeCompare(b.name) || (a.categ_id ?? 0) - (b.categ_id ?? 0);
+    })
+    .map(({ categ_id, name, items }) => {
+      const sortedProducts = [...items]
+        .sort((a, b) => (b.value ?? 0) - (a.value ?? 0) || a.name.localeCompare(b.name) || a.id - b.id)
+        .map(({ uom_key: _uomKey, ...rest }) => rest);
+      const hasUnavailable = items.some((item) => item.qty === null);
+      const sharedUom = new Set(items.map((item) => item.uom_key)).size === 1;
+      const qty = hasUnavailable || !sharedUom
+        ? null
+        : cleanQty(items.reduce((s, item) => s + item.qty, 0));
+      // No known member value means the category total is unavailable, not zero; a mixed category
+      // keeps the subtotal of the members that do have a value.
+      const hasKnownValue = items.some((item) => item.value != null);
+      const value = hasKnownValue ? round(items.reduce((s, item) => s + (Number(item.value) || 0), 0)) : null;
+      return {
+        categ_id,
+        name,
+        value,
+        qty,
+        products: sortedProducts,
+      };
+    });
+}
+
+/**
+ * Return `stock.valuation.layer` records for `productId` filtered to `date <= at`,
+ * company scope, and optional warehouse/location filters, ordered chronologically.
+ * Layers without location metadata (opening stock) stay in the list: a filtered report values
+ * the selected quantity from the company-wide layer cost, so those layers are part of its basis.
+ */
+export function valuationProductLayers(db, productId, {
+  at = today(),
+  companyId,
+  warehouseId,
+  locationId,
+} = {}) {
+  const id = Number(productId);
+  if (!id) return [];
+  const { comp, whId, allowedLocIds } = resolveValuationScope(db, {
+    companyId,
+    warehouseId,
+    locationId,
+  });
+  // Same date predicate as valuationReport: a layer counts only once it is dated on or before the report date.
+  const dateFiltered = (db.records['stock.valuation.layer'] ?? [])
+    .filter((l) => l.product_id === id && (comp === 'all' || (l.company_id ?? 1) === comp) && l.date <= at)
+    .sort((a, b) => String(a.date ?? '').localeCompare(String(b.date ?? '')) || a.id - b.id);
+
+  if (!allowedLocIds) return dateFiltered;
+
+  const productQuants = (db.records['stock.quant'] ?? []).filter(
+    (q) => q.product_id === id && (comp === 'all' || (q.company_id ?? 1) === comp) && Math.abs(q.quantity || 0) > 1e-8,
+  );
+  const allStockInScope = productQuants.length > 0 && productQuants.every((q) => allowedLocIds.has(q.location_id));
+
+  return dateFiltered.filter((l) => {
+    if (l.location_id != null) return allowedLocIds.has(l.location_id);
+    if (l.warehouse_id != null) {
+      if (whId != null && l.warehouse_id !== whId) return false;
+      const whLocs = resolveValuationScope(db, { warehouseId: l.warehouse_id }).allowedLocIds;
+      return [...whLocs].some((loc) => allowedLocIds.has(loc));
+    }
+    if (l.picking_id != null) {
+      const pick = read(db, 'stock.picking', l.picking_id);
+      if (!pick) return allStockInScope;
+      const pickLoc = l.kind === 'out' ? pick.location_id : pick.location_dest_id;
+      if (pickLoc != null) return allowedLocIds.has(pickLoc);
+      if (pick.warehouse_id != null) {
+        if (whId != null && pick.warehouse_id !== whId) return false;
+        const whLocs = resolveValuationScope(db, { warehouseId: pick.warehouse_id }).allowedLocIds;
+        return [...whLocs].some((loc) => allowedLocIds.has(loc));
+      }
+    }
+    // A layer with no location, warehouse or picking metadata (opening stock) belongs to no single place:
+    // it is part of the company-wide layer cost valuationReport applies to the selected quantity, so it
+    // stays in the drill-down even when other stock sits outside the selected locations.
+    return true;
+  });
 }
 
 const NON_VALUATION_ROLES = ['input', 'output', 'cogs', 'price_difference', 'production'];
