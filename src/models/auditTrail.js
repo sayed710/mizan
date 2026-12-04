@@ -71,7 +71,14 @@ export function collectAuditTrailRows(db, sourceDb, period, serverLog = null, fi
   const isRestrictedRow = (model, resId, raw) => {
     if (!auditedCompanies.size) return false;
     if (model === 'res.company') return auditedCompanies.has(resId);
-    if (model === 'res.partner') return isAuditedPartner(auditedDb, resId);
+    if (model === 'res.partner') {
+      if (isAuditedPartner(auditedDb, resId)) return true;
+      if (raw?.audited !== true) return false;
+      if (Array.isArray(raw.company_ids) && raw.company_ids.length) {
+        return raw.company_ids.some((id) => auditedCompanies.has(id));
+      }
+      return !raw.company_id || auditedCompanies.has(raw.company_id);
+    }
     const rec = read(auditedDb, model, resId);
     const cid = rec?.company_id ?? raw?.company_id ?? 1;
     return auditedCompanies.has(cid);
@@ -127,7 +134,7 @@ export function collectAuditTrailRows(db, sourceDb, period, serverLog = null, fi
     if (!Array.isArray(serverLog)) return [];
     const scoped = scopeAuditRows(sourceDb, serverLog).filter(
       (e) => AUDIT_MODELS.includes(e.model)
-        && (e.model !== 'res.partner' || isAuditedPartner(auditedDb, e.res_id))
+        && (e.model !== 'res.partner' || e.audited === true || isAuditedPartner(auditedDb, e.res_id))
         && (!filters.restricted || isRestrictedRow(e.model, e.res_id, e))
         && inPeriod(e.at, period),
     );
@@ -217,11 +224,16 @@ export function collectAuditTrailRows(db, sourceDb, period, serverLog = null, fi
   );
 }
 
-/** Build RFC 4180 CSV text for ALL matching Audit Trail rows. */
+/** Build RFC 4180 CSV text for ALL matching Audit Trail rows, preserving group labels and counts when grouped. */
 export function auditTrailToCsv(rows) {
+  const list = rows ?? [];
+  const grouped = list.some((r) => r?.groupKey != null);
   return toCsv([
-    ['Record', 'Model', 'Field', 'Old Value', 'New Value', 'Summary', 'Author', 'Date'],
-    ...(rows ?? []).map((r) => [
+    grouped
+      ? ['Group', 'Group Count', 'Record', 'Model', 'Field', 'Old Value', 'New Value', 'Summary', 'Author', 'Date']
+      : ['Record', 'Model', 'Field', 'Old Value', 'New Value', 'Summary', 'Author', 'Date'],
+    ...list.map((r) => [
+      ...(grouped ? [r.groupLabel ?? '', r.groupCount ?? ''] : []),
       r.recordName ?? `#${r.res_id}`,
       r.model ?? '',
       r.field ?? '',

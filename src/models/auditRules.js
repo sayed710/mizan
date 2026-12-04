@@ -17,13 +17,13 @@ const auditedPartnerCache = new WeakMap();
 const EMPTY_ARRAY = [];
 
 /**
- * Return the Set of partner IDs referenced by any move (header or line) of a company with `audit_trail === true`.
+ * Return `{ ids, companiesByPartner }` for partners referenced by any move (header or line) of a company with `audit_trail === true`.
  * Memoized with a WeakMap keyed on `db.records['account.move']` and `db.records['res.company']`.
  * @param {any} db
- * @returns {Set<any>}
+ * @returns {{ ids: Set<any>, companiesByPartner: Map<any, Set<number>> }}
  */
-export function auditedPartnerIds(db) {
-  if (!db) return new Set();
+function auditedPartnerIndex(db) {
+  if (!db) return { ids: new Set(), companiesByPartner: new Map() };
   const moves = Array.isArray(db.records?.['account.move']) ? db.records['account.move'] : EMPTY_ARRAY;
   const companies = Array.isArray(db.records?.['res.company']) ? db.records['res.company'] : EMPTY_ARRAY;
   let byCompany = auditedPartnerCache.get(moves);
@@ -40,24 +40,70 @@ export function auditedPartnerIds(db) {
       .map((c) => c.id),
   );
   const ids = new Set();
+  const companiesByPartner = new Map();
+  const trackPartner = (partnerId, companyId) => {
+    if (!partnerId) return;
+    ids.add(partnerId);
+    let set = companiesByPartner.get(partnerId);
+    if (!set) {
+      set = new Set();
+      companiesByPartner.set(partnerId, set);
+    }
+    set.add(companyId);
+  };
   if (auditedCompanies.size) {
     for (const m of moves) {
-      if (!m || !auditedCompanies.has(m.company_id ?? 1)) continue;
-      if (m.partner_id) ids.add(m.partner_id);
+      const companyId = m?.company_id ?? 1;
+      if (!m || !auditedCompanies.has(companyId)) continue;
+      if (m.partner_id) trackPartner(m.partner_id, companyId);
       if (Array.isArray(m.line_ids)) {
         for (const l of m.line_ids) {
-          if (l?.partner_id) ids.add(l.partner_id);
+          if (l?.partner_id) trackPartner(l.partner_id, companyId);
         }
       }
       if (Array.isArray(m.invoice_line_ids)) {
         for (const l of m.invoice_line_ids) {
-          if (l?.partner_id) ids.add(l.partner_id);
+          if (l?.partner_id) trackPartner(l.partner_id, companyId);
         }
       }
     }
   }
-  byCompany.set(companies, ids);
-  return ids;
+  const entry = { ids, companiesByPartner };
+  byCompany.set(companies, entry);
+  return entry;
+}
+
+/**
+ * Return the Set of partner IDs referenced by any move (header or line) of a company with `audit_trail === true`.
+ * Memoized with a WeakMap keyed on `db.records['account.move']` and `db.records['res.company']`.
+ * @param {any} db
+ * @returns {Set<any>}
+ */
+export function auditedPartnerIds(db) {
+  return auditedPartnerIndex(db).ids;
+}
+
+/**
+ * Durable audit metadata (`audited: true` + `company_id` or `company_ids`) for `partnerId` when
+ * referenced by an audited company's move in `db` (or `afterDb`), or `null` otherwise.
+ * @param {any} db
+ * @param {any} partnerId
+ * @param {any} [afterDb]
+ * @returns {{ audited: true, company_id?: number, company_ids?: number[] } | null}
+ */
+export function partnerAuditMeta(db, partnerId, afterDb = null) {
+  if (!partnerId) return null;
+  const companies = new Set();
+  for (const source of [db, afterDb]) {
+    if (!source) continue;
+    const own = auditedPartnerIndex(source).companiesByPartner.get(partnerId);
+    if (own) for (const cid of own) companies.add(cid);
+  }
+  if (!companies.size) return null;
+  const sorted = [...companies].sort((a, b) => a - b);
+  return sorted.length === 1
+    ? { audited: true, company_id: sorted[0] }
+    : { audited: true, company_ids: sorted };
 }
 
 /**
@@ -84,7 +130,7 @@ const isProtectedCompanyTracking = (msg) =>
 export function isAuditTrackingMessage(msg, db = null) {
   if (!msg || !AUDIT_MODELS.includes(msg.model) || messageKind(msg.kind) !== 'tracking') return false;
   if (msg.model === 'res.company') return isProtectedCompanyTracking(msg);
-  if (msg.model === 'res.partner') return isAuditedPartner(db, msg.res_id);
+  if (msg.model === 'res.partner') return msg.audited === true || isAuditedPartner(db, msg.res_id);
   return true;
 }
 
@@ -99,6 +145,6 @@ export function isAuditTrackingMessage(msg, db = null) {
 export function isProtectedAuditMessage(msg, db = null) {
   if (!msg || !AUDIT_MODELS.includes(msg.model)) return false;
   if (msg.model === 'res.company') return isProtectedCompanyTracking(msg);
-  if (msg.model === 'res.partner') return messageKind(msg.kind) === 'tracking' && isAuditedPartner(db, msg.res_id);
+  if (msg.model === 'res.partner') return messageKind(msg.kind) === 'tracking' && (msg.audited === true || isAuditedPartner(db, msg.res_id));
   return true;
 }

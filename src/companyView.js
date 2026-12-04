@@ -54,6 +54,7 @@ export const scopeAuditRows = (db, rows) => {
   const allowed = new Set(db.settings?.allowed_company_ids ?? [currentCompany(db)]);
   return rows.filter((row) => {
     if (Number.isInteger(row.company_id) && row.company_id > 0) return allowed.has(row.company_id);
+    if (Array.isArray(row.company_ids) && row.company_ids.length) return row.company_ids.some((id) => allowed.has(id));
     const record = (db.records[row.model] ?? []).find((r) => r.id === row.res_id);
     return record ? visibleTo(allowed, row.model, record, db) : (SHARED_MODELS.has(row.model) && !(row.model === 'res.partner' && (db.records['res.company'] ?? []).some((c) => c.partner_id === row.res_id && !allowed.has(c.id))));
   }).map((row) => (row.changes && typeof row.changes === 'object' ? { ...row, changes: scopeAuditChanges(row.model, row.changes, allowed) } : row));

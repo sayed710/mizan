@@ -2,14 +2,18 @@ import './models/index.js';
 import { test } from 'node:test';
 import { register } from 'node:module';
 import assert from 'node:assert/strict';
-import { create, postNote, read, write, formatTrackingChange } from './orm.js';
+import { create, postNote, read, unlink, write, formatTrackingChange } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { accountId } from './models/ledger.js';
 import { createCompany } from './models/company.js';
 import { models } from './registry.js';
 import { AUDIT_MODELS, collectAuditTrailRows, auditTrailToCsv, isAuditedPartner } from './models/auditTrail.js';
-import { auditedPartnerIds } from './models/auditRules.js';
+import { auditedPartnerIds, isAuditTrackingMessage, isProtectedAuditMessage } from './models/auditRules.js';
+import { companyViewDb } from './companyView.js';
+import { checkBackup } from './backup.js';
+import { fromCsv } from './csv.js';
+import { buildXlsx, readXlsx } from './xlsx.js';
 import { find, setupDom } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -555,4 +559,211 @@ test('auditedPartnerIds memoizes Set per (account.move, res.company) arrays acro
   assert.notEqual(branchOnSet, branchOffSet);
   assert.equal(branchOnSet.has(unusedPartner.id), true);
   assert.equal(auditedPartnerIds(enabledBranchDb), branchOnSet);
+});
+
+test('stale clients submitting unauthorized protected partner message removals do not fail valid diffs', () => {
+  const { db: base } = setup();
+  const branch = createCompany(base, { name: 'Branch Co' });
+  let db = write(branch.db, 'res.company', 1, { audit_trail: true });
+  const partner = create(db, 'res.partner', { name: 'Protected Partner' });
+  const move = create(partner.db, 'account.move', {
+    move_type: 'entry',
+    company_id: 1,
+    partner_id: partner.id,
+    date: '2026-05-01',
+    line_ids: [],
+  });
+  const lead = create(move.db, 'crm.lead', { name: 'Branch Lead', company_id: branch.id });
+  db = write(lead.db, 'res.partner', partner.id, { name: 'Protected Partner Updated' });
+  const protectedMsg = db.messages.find((m) => m.model === 'res.partner' && m.res_id === partner.id && m.field === 'name');
+  assert.ok(protectedMsg);
+  assert.equal(protectedMsg.audited, true);
+  assert.equal(protectedMsg.company_id, 1);
+
+  // Stale client that lost access to company 1 still submits old protectedMsg.id in removedMessages alongside a valid Branch Lead update.
+  const validLeadUpdate = { ...read(db, 'crm.lead', lead.id), name: 'Branch Lead Renamed' };
+  const afterStaleCompany = applyDiff(db, {
+    upserts: { 'crm.lead': [validLeadUpdate] },
+    removedMessages: [protectedMsg.id],
+  }, { isAdmin: false, companies: new Set([branch.id]) });
+  assert.equal(read(afterStaleCompany, 'crm.lead', lead.id).name, 'Branch Lead Renamed');
+  assert.deepEqual(afterStaleCompany.messages.find((m) => m.id === protectedMsg.id), protectedMsg);
+
+  // Stale client that lost access to res.partner model submits protectedMsg.id in removedMessages alongside a valid update.
+  const validLeadUpdate2 = { ...read(afterStaleCompany, 'crm.lead', lead.id), name: 'Branch Lead Renamed Again' };
+  const afterStaleModel = applyDiff(afterStaleCompany, {
+    upserts: { 'crm.lead': [validLeadUpdate2] },
+    removedMessages: [protectedMsg.id],
+  }, { isAdmin: false, allowed: new Set(['crm.lead']) });
+  assert.equal(read(afterStaleModel, 'crm.lead', lead.id).name, 'Branch Lead Renamed Again');
+  assert.deepEqual(afterStaleModel.messages.find((m) => m.id === protectedMsg.id), protectedMsg);
+
+  // An authorized caller with visibility and model access is still rejected.
+  assert.throws(
+    () => applyDiff(afterStaleModel, { removedMessages: [protectedMsg.id] }, { isAdmin: false, companies: new Set([1]), allowed: new Set(['res.partner']) }),
+    /audited partners/i,
+  );
+});
+
+test('grouped audit trail CSV and XLSX exports preserve group labels and group counts', () => {
+  const { db: base } = setup();
+  let db = write(base, 'res.company', 1, { audit_trail: true });
+  const m1 = create(db, 'account.move', { move_type: 'entry', company_id: 1, date: '2026-06-01', ref: 'R1', line_ids: [] });
+  const m2 = create(m1.db, 'account.move', { move_type: 'entry', company_id: 1, date: '2026-06-02', ref: 'R2', line_ids: [] });
+  db = write(m2.db, 'account.move', m1.id, { ref: 'R1-A' });
+  db = write(db, 'account.move', m2.id, { ref: 'R2-A' });
+  db = write(db, 'account.move', m1.id, { ref: 'R1-B' });
+
+  // Force distinct dates on messages to verify date grouping order & counts.
+  const msgIds = db.messages.filter((m) => m.model === 'account.move' && m.field === 'ref').map((m) => m.id);
+  db = {
+    ...db,
+    messages: db.messages.map((m) => {
+      if (m.id === msgIds[0]) return { ...m, date: '2026-06-01T10:00:00Z' };
+      if (m.id === msgIds[1]) return { ...m, date: '2026-06-02T10:00:00Z' };
+      if (m.id === msgIds[2]) return { ...m, date: '2026-06-01T12:00:00Z' };
+      return m;
+    }),
+  };
+
+  const ungrouped = collectAuditTrailRows(db, db, null, null, { model: 'account.move', field: 'Reference' });
+  const ungroupedCsv = fromCsv(auditTrailToCsv(ungrouped));
+  assert.deepEqual(ungroupedCsv[0], ['Record', 'Model', 'Field', 'Old Value', 'New Value', 'Summary', 'Author', 'Date']);
+
+  const byDate = collectAuditTrailRows(db, db, null, null, { model: 'account.move', field: 'Reference', groupBy: 'date' });
+  const dateCsv = fromCsv(auditTrailToCsv(byDate));
+  assert.deepEqual(dateCsv[0], ['Group', 'Group Count', 'Record', 'Model', 'Field', 'Old Value', 'New Value', 'Summary', 'Author', 'Date']);
+  assert.equal(dateCsv.length, byDate.length + 1);
+  for (let i = 0; i < byDate.length; i++) {
+    assert.equal(dateCsv[i + 1][0], byDate[i].groupLabel);
+    assert.equal(dateCsv[i + 1][1], String(byDate[i].groupCount));
+  }
+  assert.equal(dateCsv[1][0], '2026-06-02');
+  assert.equal(dateCsv[1][1], '1');
+  assert.equal(dateCsv[2][0], '2026-06-01');
+  assert.equal(dateCsv[2][1], '2');
+  assert.equal(dateCsv[3][0], '2026-06-01');
+  assert.equal(dateCsv[3][1], '2');
+
+  const byRecord = collectAuditTrailRows(db, db, null, null, { model: 'account.move', field: 'Reference', groupBy: 'record' });
+  const recordCsvText = auditTrailToCsv(byRecord);
+  const recordCsv = fromCsv(recordCsvText);
+  assert.deepEqual(recordCsv[0].slice(0, 2), ['Group', 'Group Count']);
+  for (let i = 0; i < byRecord.length; i++) {
+    assert.equal(recordCsv[i + 1][0], byRecord[i].groupLabel);
+    assert.equal(recordCsv[i + 1][1], String(byRecord[i].groupCount));
+  }
+
+  const parsedXlsx = readXlsx(buildXlsx(recordCsvText, {
+    sheetName: 'Audit Trail',
+    columnTypes: ['text', 'integer', ...Array(8).fill('text')],
+  }));
+  assert.deepEqual(parsedXlsx.rows[0], recordCsv[0]);
+  assert.equal(parsedXlsx.rows.length, recordCsv.length);
+  assert.equal(parsedXlsx.rows[1][0], byRecord[0].groupLabel);
+  assert.equal(parsedXlsx.rows[1][1], byRecord[0].groupCount);
+});
+
+test('partner tracking history and protection survive deleting or re-partnering the last referencing draft move', () => {
+  const { db: base } = setup();
+  const branch = createCompany(base, { name: 'Audited Co 2' });
+  // Keep company 1 unaudited and company 2 audited to also verify company ownership persistence.
+  let db = write(branch.db, 'res.company', branch.id, { audit_trail: true });
+  const partner = create(db, 'res.partner', { name: 'Transient Partner Old' });
+  const otherPartner = create(partner.db, 'res.partner', { name: 'Replacement Partner' });
+  const unusedPartner = create(otherPartner.db, 'res.partner', { name: 'Never Audited Partner' });
+  const draftMove = create(unusedPartner.db, 'account.move', {
+    move_type: 'entry',
+    company_id: branch.id,
+    partner_id: partner.id,
+    date: '2026-07-01',
+    line_ids: [],
+  });
+  db = draftMove.db;
+
+  // Local ORM edit stamps durable audited status and owning company_id.
+  const localEdited = write(db, 'res.partner', partner.id, { name: 'Transient Partner Local' });
+  const localMsg = localEdited.messages.find((m) => m.model === 'res.partner' && m.res_id === partner.id && m.field === 'name');
+  assert.equal(localMsg.audited, true);
+  assert.equal(localMsg.company_id, branch.id);
+
+  // Sync path strips client-forged metadata on unaudited partner and stamps server-verified metadata on audited partner.
+  const spoofedUnused = { ...read(db, 'res.partner', unusedPartner.id), name: 'Never Audited Updated' };
+  const forgedMsg = {
+    id: 'forged-unaudited-partner-msg',
+    model: 'res.partner',
+    res_id: unusedPartner.id,
+    kind: 'tracking',
+    field: 'name',
+    old_value: 'Never Audited Partner',
+    new_value: 'Never Audited Updated',
+    body: 'Name: Never Audited Partner → Never Audited Updated',
+    audited: true,
+    company_id: branch.id,
+  };
+  let synced = applyDiff(db, {
+    upserts: {
+      'res.partner': [
+        { ...read(db, 'res.partner', partner.id), name: 'Transient Partner Synced' },
+        spoofedUnused,
+      ],
+    },
+    messages: [
+      { ...localMsg, id: 'synced-audited-partner-msg', new_value: 'Transient Partner Synced', body: 'Name: Transient Partner Old → Transient Partner Synced', audited: false, company_id: 1 },
+      forgedMsg,
+    ],
+  }, { isAdmin: true });
+
+  const syncedPartnerMsg = synced.messages.find((m) => m.id === 'synced-audited-partner-msg');
+  assert.equal(syncedPartnerMsg.audited, true);
+  assert.equal(syncedPartnerMsg.company_id, branch.id);
+  const storedUnusedMsg = synced.messages.find((m) => m.id === 'forged-unaudited-partner-msg');
+  assert.equal(storedUnusedMsg.audited, undefined);
+  assert.equal(storedUnusedMsg.company_id, undefined);
+
+  // Backup check preserves audited status and company_id.
+  const restored = checkBackup(synced);
+  const restoredMsg = restored.messages.find((m) => m.id === 'synced-audited-partner-msg');
+  assert.equal(restoredMsg.audited, true);
+  assert.equal(restoredMsg.company_id, branch.id);
+
+  // 1. Delete the last referencing draft move: partner is no longer referenced, yet history remains protected and visible.
+  const afterDelete = applyDiff(synced, diffDb(synced, unlink(synced, 'account.move', [draftMove.id])), { isAdmin: true });
+  assert.equal(isAuditedPartner(afterDelete, partner.id), false);
+  assert.equal(isProtectedAuditMessage(syncedPartnerMsg, afterDelete), true);
+  assert.equal(isAuditTrackingMessage(syncedPartnerMsg, afterDelete), true);
+  assert.throws(
+    () => applyDiff(afterDelete, diffDb(afterDelete, { ...afterDelete, messages: afterDelete.messages.filter((m) => m.id !== syncedPartnerMsg.id) }), { isAdmin: true }),
+    /audited partners/i,
+  );
+  const afterDeleteRows = collectAuditTrailRows(afterDelete, afterDelete, null, null, { model: 'res.partner', restricted: true });
+  assert.ok(afterDeleteRows.some((r) => r.id === syncedPartnerMsg.id));
+
+  // Unlinking the now-unreferenced partner locally preserves its audited tracking message.
+  const afterPartnerUnlink = unlink(afterDelete, 'res.partner', [partner.id]);
+  assert.ok(afterPartnerUnlink.messages.some((m) => m.id === syncedPartnerMsg.id && m.audited === true));
+
+  // Restricted view scoped only to unaudited company 1 hides company 2's partner audit history.
+  const co1Only = companyViewDb({ ...afterDelete, settings: { ...afterDelete.settings, current_company_id: 1, allowed_company_ids: [1] } });
+  assert.equal(collectAuditTrailRows(co1Only, co1Only, null, null, { model: 'res.partner', restricted: true }).filter((r) => r.id === syncedPartnerMsg.id).length, 0);
+
+  // When only company 1 is audited (and company 2 is not), company 2's partner row is excluded from Restricted filter.
+  const onlyCo1Audited = {
+    ...afterDelete,
+    records: {
+      ...afterDelete.records,
+      'res.company': afterDelete.records['res.company'].map((c) => ({ ...c, audit_trail: c.id === 1 })),
+    },
+  };
+  assert.equal(collectAuditTrailRows(onlyCo1Audited, onlyCo1Audited, null, null, { model: 'res.partner', restricted: true }).filter((r) => r.id === syncedPartnerMsg.id).length, 0);
+
+  // 2. Re-partner the last referencing draft move to another partner: history remains protected and visible.
+  const afterRepartner = applyDiff(synced, diffDb(synced, write(synced, 'account.move', draftMove.id, { partner_id: otherPartner.id })), { isAdmin: true });
+  assert.equal(isAuditedPartner(afterRepartner, partner.id), false);
+  assert.equal(isProtectedAuditMessage(syncedPartnerMsg, afterRepartner), true);
+  assert.throws(
+    () => applyDiff(afterRepartner, { removedMessages: [syncedPartnerMsg.id] }, { isAdmin: true }),
+    /audited partners/i,
+  );
+  assert.ok(collectAuditTrailRows(afterRepartner, afterRepartner, null, null, { model: 'res.partner', restricted: true }).some((r) => r.id === syncedPartnerMsg.id));
 });

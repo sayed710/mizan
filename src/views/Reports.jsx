@@ -2112,7 +2112,11 @@ function ReportPage({ leaf, params }) {
       return;
     }
     if (isAudit) {
-      downloadXlsx('audit.xlsx', auditTrailToCsv(auditAllRows), { sheetName: 'Audit Trail', columnTypes: Array(8).fill('text') });
+      const groupedAudit = auditAllRows.some((r) => r?.groupKey != null);
+      downloadXlsx('audit.xlsx', auditTrailToCsv(auditAllRows), {
+        sheetName: 'Audit Trail',
+        columnTypes: groupedAudit ? ['text', 'integer', ...Array(8).fill('text')] : Array(8).fill('text'),
+      });
       return;
     }
     if (isFollowUps) {
