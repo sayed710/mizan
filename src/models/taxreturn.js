@@ -623,6 +623,34 @@ function returnGuard(db, before, after) {
   return null;
 }
 
+export const CHECK_TEMPLATE_CYCLES = [
+  ['regulatory_compliance', 'Regulatory Compliance'],
+  ['treasury_and_financing', 'Treasury and Financing'],
+  ['equity', 'Equity'],
+  ['fixed_assets', 'Fixed Assets'],
+  ['inventory', 'Inventory'],
+  ['receivables', 'Receivables'],
+  ['payables', 'Payables'],
+  ['taxes', 'Taxes'],
+  ['provisions', 'Provisions'],
+  ['income_expenses', 'Income and Expenses'],
+  ['other', 'Other'],
+];
+
+export const CHECK_TEMPLATE_TYPES = [
+  ['automate', 'Automated'],
+  ['check', 'Manual'],
+];
+
+export const CHECK_TEMPLATE_MODELS = [
+  ['account.move', 'Journal Entry'],
+  ['account.move.line', 'Journal Item'],
+  ['account.bank.statement.line', 'Bank Statement Line'],
+  ['account.payment', 'Payment'],
+  ['account.account', 'Account'],
+  ['res.company', 'Company'],
+];
+
 export const taxReturnModels = {
   'account.return.type': {
     label: 'Return Types',
@@ -688,6 +716,66 @@ export const taxReturnModels = {
         { label: 'Generate Returns', primary: true, run: (db, r) => generateReturns(db, r.id) },
       ],
       chatter: true,
+    },
+  },
+
+  'account.return.check.template': {
+    label: 'Check Templates',
+    guard: (db, _before, after, ctx) => {
+      if (ctx && ctx.isAdmin === false) return 'Only administrators can modify return check templates';
+      if (!String(after?.name ?? '').trim()) return 'Check template title is required';
+      const companyId = after.company_id ?? 1;
+      if (!read(db, 'res.company', companyId)) return 'Select an existing company';
+      if (after.return_type) {
+        const returnType = read(db, 'account.return.type', after.return_type);
+        if (!returnType) return 'Select an existing return type';
+        if (returnType.company_id && returnType.company_id !== companyId) {
+          return 'Return type must belong to the check template company';
+        }
+      }
+      if (after.type && !CHECK_TEMPLATE_TYPES.some(([value]) => value === after.type)) {
+        return 'Select a valid check type';
+      }
+      if (after.cycle && !CHECK_TEMPLATE_CYCLES.some(([value]) => value === after.cycle)) {
+        return 'Select a valid audit cycle';
+      }
+      if (after.model && !CHECK_TEMPLATE_MODELS.some(([value]) => value === after.model)) {
+        return 'Select a valid check model';
+      }
+      return null;
+    },
+    protectDelete: (_db, _r, _staged, ctx) => (
+      ctx && ctx.isAdmin === false ? 'Only administrators can delete return check templates' : null
+    ),
+    fields: {
+      name: { type: 'char', label: 'Title', required: true },
+      code: { type: 'char', label: 'Code' },
+      return_type: {
+        type: 'many2one',
+        relation: 'account.return.type',
+        label: 'Tax Return/Audit',
+        domain: (type, r) => !type.company_id || type.company_id === (r?.company_id ?? 1),
+      },
+      cycle: { type: 'selection', label: 'Cycle', options: CHECK_TEMPLATE_CYCLES },
+      type: { type: 'selection', label: 'Type', options: CHECK_TEMPLATE_TYPES },
+      model: { type: 'selection', label: 'Model', options: CHECK_TEMPLATE_MODELS },
+      domain: { type: 'char', label: 'Domain' },
+      description: { type: 'text', label: 'Description' },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+    },
+    defaults: () => ({ type: 'check', cycle: 'regulatory_compliance' }),
+    searchFields: ['name', 'code', 'description'],
+    groupBys: ['return_type', 'cycle', 'type'],
+    list: ['name', 'return_type', 'cycle'],
+    form: {
+      title: 'name',
+      groups: [
+        ['code', 'return_type', 'cycle', 'type'],
+        ['model', 'domain', 'company_id'],
+      ],
+      tabs: [
+        { label: 'Description', fields: ['description'] },
+      ],
     },
   },
 

@@ -4566,6 +4566,22 @@ const ar = {
   'Duration / Rate': 'المدة / النسبة',
   Additions: 'الإضافات',
   Disposals: 'الاستبعادات',
+  'Check Templates': 'قوالب الفحوصات',
+  'Tax Return/Audit': 'الإقرار الضريبي / التدقيق',
+  'Cycle': 'الدورة',
+  'Regulatory Compliance': 'الامتثال التنظيمي',
+  'Treasury and Financing': 'الخزينة والتمويل',
+  'Provisions': 'المخصصات',
+  'Income and Expenses': 'الإيرادات والمصروفات',
+  'Bank Statement Line': 'بند كشف الحساب البنكي',
+  'Only administrators can modify return check templates': 'يمكن للمسؤولين فقط تعديل قوالب فحوصات الإقرارات',
+  'Only administrators can delete return check templates': 'يمكن للمسؤولين فقط حذف قوالب فحوصات الإقرارات',
+  'Check template title is required': 'عنوان قالب الفحص مطلوب',
+  'Select an existing return type': 'اختر نوع إقرار موجوداً',
+  'Return type must belong to the check template company': 'يجب أن ينتمي نوع الإقرار إلى شركة قالب الفحص',
+  'Select a valid check type': 'اختر نوع فحص صالحاً',
+  'Select a valid audit cycle': 'اختر دورة تدقيق صالحة',
+  'Select a valid check model': 'اختر نموذج فحص صالحاً',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
