@@ -25,11 +25,22 @@ test('company 1 accounting seed retains the original records byte for byte', () 
     assert.equal(journal.color, 0);
     assert.equal(journal.show_on_dashboard, true);
   }
+  const company = read(db, 'res.company', 1);
+  assert.equal(company.account_revaluation_journal_id, journalId(db, 'MISC'));
+  assert.equal(company.account_revaluation_income_provision_account_id, accountId(db, '450100'));
+  assert.equal(company.account_revaluation_expense_provision_account_id, accountId(db, '690100'));
   const actual = Object.fromEntries(keys.map((key) => [
     key,
     key === 'account.journal'
       ? db.records[key].map(({ color: _c, show_on_dashboard: _s, ...journal }) => journal)
-      : db.records[key],
+      : key === 'res.company'
+        ? db.records[key].map(({
+          account_revaluation_journal_id: _rj,
+          account_revaluation_income_provision_account_id: _ri,
+          account_revaluation_expense_provision_account_id: _re,
+          ...co
+        }) => co)
+        : db.records[key],
   ]));
   assert.equal(JSON.stringify(actual), expected);
 });
@@ -162,7 +173,7 @@ test('migration 87 backfills color and show_on_dashboard on existing journals', 
     },
   };
   const migrated = migrate(legacy, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 87);
+  assert.equal(migrated.schema_version, 88);
   for (const j of migrated.records['account.journal']) {
     assert.equal(j.color, 0);
     assert.equal(j.show_on_dashboard, true);
