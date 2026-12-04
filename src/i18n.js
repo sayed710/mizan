@@ -4266,6 +4266,7 @@ const ar = {
   'Parent Group': 'المجموعة الأم',
   Budget: 'الموازنة',
   'All Budgets': 'كل الموازنات',
+  'Drill Amount': 'مبلغ التفصيل',
   'Include draft budgets': 'تضمين الموازنات المسودة',
   'A group cannot be its own ancestor': 'لا يمكن أن تكون المجموعة سلفاً لنفسها',
   'Parent group must belong to the same company': 'يجب أن تتبع المجموعة الأم الشركة نفسها',

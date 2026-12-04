@@ -72,7 +72,7 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
           <tbody>
             {rows.map((r) => (
               <tr key={String(r.key)}>
-                <th scope="row">{t(r.label)}</th>
+                <th scope="row">{onDrill ? <button type="button" className="tax-drill-toggle" onClick={() => onDrill(r.records)}>{t(r.label)}</button> : t(r.label)}</th>
                 {cols.map((c) => <td key={String(c.key)} className="num">{cellNode(inCol(r.records, c))}</td>)}
                 <td className="num"><b>{cellNode(r.records)}</b></td>
               </tr>

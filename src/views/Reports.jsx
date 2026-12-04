@@ -1049,8 +1049,14 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
   );
 }
 
-function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasUnassigned: hasUnassignedProp }) {
+function Analytic({ db, period, companyId = 'all', money: moneyProp, rootPlans: rootPlansProp, hasUnassigned: hasUnassignedProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, period?.company_id);
+  // Analytic drill-down: the journal items carrying the analytic allocation of the clicked amount.
+  const drillHref = (analyticAccountId, moveId = null) => reportJournalItemsHref({
+    period: { ...period, analyticAccountIds: [analyticAccountId] },
+    companyId,
+    ...(moveId ? { moveId } : {}),
+  });
   const actual = analyticActuals(db, period);
   const lines = analyticActualLines(db, period);
   const rootPlans = rootPlansProp ?? rootAnalyticPlans(db);
@@ -1084,17 +1090,17 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
                 <>
                   {rootPlans.map((rp) => (
                     <td key={rp.id} className="num">
-                      {isAssigned && rootId === rp.id ? fmtMoney(actual.get(a.id) ?? 0) : ''}
+                      {isAssigned && rootId === rp.id ? <a href={drillHref(a.id)}>{fmtMoney(actual.get(a.id) ?? 0)}</a> : ''}
                     </td>
                   ))}
                   {hasUnassigned && (
                     <td key="unassigned" className="num">
-                      {!isAssigned ? fmtMoney(actual.get(a.id) ?? 0) : ''}
+                      {!isAssigned ? <a href={drillHref(a.id)}>{fmtMoney(actual.get(a.id) ?? 0)}</a> : ''}
                     </td>
                   )}
                 </>
               ) : (
-                <td className="num">{fmtMoney(actual.get(a.id) ?? 0)}</td>
+                <td className="num"><a href={drillHref(a.id)}>{fmtMoney(actual.get(a.id) ?? 0)}</a></td>
               )}
             </tr>
             {accountLines.map((line) => (
@@ -1114,17 +1120,17 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
                   <>
                     {rootPlans.map((rp) => (
                       <td key={rp.id} className="num">
-                        {isAssigned && rootId === rp.id ? fmtMoney(analyticReportAmount(db, line)) : ''}
+                        {isAssigned && rootId === rp.id ? <a href={drillHref(a.id, line.move_id)}>{fmtMoney(analyticReportAmount(db, line))}</a> : ''}
                       </td>
                     ))}
                     {hasUnassigned && (
                       <td key="unassigned" className="num">
-                        {!isAssigned ? fmtMoney(analyticReportAmount(db, line)) : ''}
+                        {!isAssigned ? <a href={drillHref(a.id, line.move_id)}>{fmtMoney(analyticReportAmount(db, line))}</a> : ''}
                       </td>
                     )}
                   </>
                 ) : (
-                  <td className="num">{fmtMoney(analyticReportAmount(db, line))}</td>
+                  <td className="num"><a href={drillHref(a.id, line.move_id)}>{fmtMoney(analyticReportAmount(db, line))}</a></td>
                 )}
               </tr>
             ))}

@@ -2,7 +2,7 @@
 import { create, search } from '../orm.js';
 import { round } from '../money.js';
 import { assetMoveKinds } from './assets.js';
-import { analyticMoveItems, isIncomeOrExpenseAccount, isLiquidityAccount, isLiquidityJournal, journalItems, profitAndLoss, weighted } from './ledger.js';
+import { analyticMoveItems, filterByAnalytic, includeClosingItem, isIncomeOrExpenseAccount, isLiquidityAccount, isLiquidityJournal, journalItems, profitAndLoss, weighted } from './ledger.js';
 import { reportingBookedAmount } from './money.js';
 import { reportReviewMode } from './reports.js';
 import { taxRepartitionLines } from './taxes.js';
@@ -132,6 +132,9 @@ const LINE_DEFS = [
 
 export const INDIRECT_FOLDABLE_CODES = LINE_DEFS.filter((line) => line.hasChildren).map((line) => line.code);
 
+/** Every indirect cash flow line definition, including its parent relation. */
+export const INDIRECT_LINE_DEFS = LINE_DEFS;
+
 /**
  * Compute the Odoo 20 Indirect Cash Flow Statement for a period.
  *
@@ -148,7 +151,7 @@ export const INDIRECT_FOLDABLE_CODES = LINE_DEFS.filter((line) => line.hasChildr
  *   bank journals (excluding the journal's bank/default line) whose account is not a
  *   liquidity account, so `CF_CASH_VAR_CASH + CF_CASH_VAR_NON_CASH === CF_CASH_VAR`.
  */
-export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, weight } = {}) {
+export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, weight, includeSources = false } = {}) {
   const mode = reportReviewMode({ reviewMode, includeUnposted });
   const documentsDb = db.unfilteredDb ?? db;
 
@@ -199,11 +202,26 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
   const isPnlAnalyticOffset = (item) => Boolean(item.analytic_offset && isIncomeOrExpenseAccount(accountsById.get(item.account_id)));
   const classifiedPeriodItems = periodItems.filter((l) => !isPnlAnalyticOffset(l));
 
+  // Drill-down support: keep the journal items behind every report line with the amount each one contributes.
+  const contributions = includeSources ? new Map() : null;
+  const record = (code, item, amount) => {
+    if (!contributions || !code) return;
+    const list = contributions.get(code) ?? [];
+    list.push({ item, amount });
+    contributions.set(code, list);
+  };
   const itemBalance = (item) => reportingBookedAmount(db, item, (Number(item.debit) || 0) - (Number(item.credit) || 0));
-  const sumItems = (items, predicate, sign = 1) => round(
-    items.reduce((sum, item) => (predicate(item) ? sum + sign * itemBalance(item) : sum), 0),
-  );
-  const tagBalance = (refNum, sign = 1) => sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), refNum), sign);
+  const sumItems = (items, predicate, sign = 1, code = null) => {
+    let total = 0;
+    for (const item of items) {
+      if (!predicate(item)) continue;
+      const amount = sign * itemBalance(item);
+      total += amount;
+      record(code, item, amount);
+    }
+    return round(total);
+  };
+  const tagBalance = (refNum, sign = 1, code = null) => sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), refNum), sign, code);
 
   const isBankOrCashJournal = (item) => {
     const type = journalsById.get(item.journal_id)?.type;
@@ -218,7 +236,39 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
   };
   const isNonAssetDisposalOrDep = (item) => !disposalMoveIds.has(item.move_id) && !depreciationMoveIds.has(item.move_id);
 
-  const CF_OP_EBIT = round(profitAndLoss(db, { from, to, company_id, reviewMode: mode }, { includeClosing: false, analyticAccountIds, weight }).net);
+  const profitAndLossResult = profitAndLoss(db, { from, to, company_id, reviewMode: mode }, { includeClosing: false, analyticAccountIds, weight });
+  const CF_OP_EBIT = round(profitAndLossResult.net);
+  // Net profit is an account total: split each account's rounded contribution over its journal items.
+  if (contributions) {
+    const pnlItems = weighted(
+      filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode }), analyticAccountIds)
+        .filter((l) => includeClosingItem(l, false))
+        .filter((l) => isIncomeOrExpenseAccount(accountsById.get(l.account_id))),
+      weight,
+    );
+    const targets = new Map();
+    for (const [group, sign] of [['revenue', 1], ['otherIncome', 1], ['cost', -1], ['expense', -1], ['otherExpense', -1]]) {
+      for (const row of profitAndLossResult.detail[group] ?? []) targets.set(row.account.id, round(sign * row.balance));
+    }
+    const byAccount = new Map();
+    for (const item of pnlItems) {
+      if (!byAccount.has(item.account_id)) byAccount.set(item.account_id, []);
+      byAccount.get(item.account_id).push(item);
+    }
+    for (const [accountId, items] of byAccount) {
+      const target = targets.get(accountId) ?? 0;
+      const shares = items.map((item) => -itemBalance(item));
+      const rawTotal = shares.reduce((sum, share) => sum + share, 0);
+      let assigned = 0;
+      items.forEach((item, index) => {
+        const share = index === items.length - 1
+          ? round(target - assigned)
+          : (rawTotal ? round((shares[index] / rawTotal) * target) : 0);
+        assigned = round(assigned + share);
+        record('CF_OP_EBIT', item, share);
+      });
+    }
+  }
   const CF_OP_ADJ_DEP_AND_AMORT = sumItems(
     classifiedPeriodItems,
     (l) => {
@@ -226,15 +276,16 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
       return acc?.account_type === 'expense_depreciation' || hasTag(acc, 4);
     },
     1,
+    'CF_OP_ADJ_DEP_AND_AMORT',
   );
-  const CF_OP_ADJ_PROV = tagBalance(5, 1);
-  const CF_OP_ADJ_SALE_INT_ASS = tagBalance(6, 1);
-  const CF_OP_ADJ_SALE_PPE = tagBalance(7, 1);
-  const CF_OP_ADJ_SALE_ROU = tagBalance(8, 1);
-  const CF_OP_ADJ_SALE_FIN_INSTR = tagBalance(9, 1);
-  const CF_OP_ADJ_FOREX = tagBalance(10, 1);
-  const CF_OP_ADJ_NET_FIN_RESULT = tagBalance(11, 1);
-  const CF_OP_ADJ_ANALYTIC_OFFSET = sumItems(periodItems, isPnlAnalyticOffset, -1);
+  const CF_OP_ADJ_PROV = tagBalance(5, 1, 'CF_OP_ADJ_PROV');
+  const CF_OP_ADJ_SALE_INT_ASS = tagBalance(6, 1, 'CF_OP_ADJ_SALE_INT_ASS');
+  const CF_OP_ADJ_SALE_PPE = tagBalance(7, 1, 'CF_OP_ADJ_SALE_PPE');
+  const CF_OP_ADJ_SALE_ROU = tagBalance(8, 1, 'CF_OP_ADJ_SALE_ROU');
+  const CF_OP_ADJ_SALE_FIN_INSTR = tagBalance(9, 1, 'CF_OP_ADJ_SALE_FIN_INSTR');
+  const CF_OP_ADJ_FOREX = tagBalance(10, 1, 'CF_OP_ADJ_FOREX');
+  const CF_OP_ADJ_NET_FIN_RESULT = tagBalance(11, 1, 'CF_OP_ADJ_NET_FIN_RESULT');
+  const CF_OP_ADJ_ANALYTIC_OFFSET = sumItems(periodItems, isPnlAnalyticOffset, -1, 'CF_OP_ADJ_ANALYTIC_OFFSET');
   const CF_OP_ADJ = round(
     CF_OP_ADJ_DEP_AND_AMORT
     + CF_OP_ADJ_PROV
@@ -247,21 +298,22 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     + CF_OP_ADJ_ANALYTIC_OFFSET,
   );
 
-  const wcapOtherBalance = (refNum, taxAccountType) => sumItems(
+  const wcapOtherBalance = (refNum, taxAccountType, code) => sumItems(
     classifiedPeriodItems,
     (l) => {
       const acc = accountsById.get(l.account_id);
       return hasTag(acc, refNum) || (taxLinkedAccountIds.has(l.account_id) && acc?.account_type === taxAccountType);
     },
     -1,
+    code,
   );
 
-  const CF_OP_WCAP_TRA_REC = tagBalance(12, -1);
-  const CF_OP_WCAP_OTH_REC = wcapOtherBalance(13, 'asset_current');
-  const CF_OP_WCAP_TRA_PAY = tagBalance(14, -1);
-  const CF_OP_WCAP_OTH_PAY = wcapOtherBalance(15, 'liability_current');
-  const CF_OP_WCAP_INV = tagBalance(16, -1);
-  const CF_OP_WCAP_DEF_REV = tagBalance(17, -1);
+  const CF_OP_WCAP_TRA_REC = tagBalance(12, -1, 'CF_OP_WCAP_TRA_REC');
+  const CF_OP_WCAP_OTH_REC = wcapOtherBalance(13, 'asset_current', 'CF_OP_WCAP_OTH_REC');
+  const CF_OP_WCAP_TRA_PAY = tagBalance(14, -1, 'CF_OP_WCAP_TRA_PAY');
+  const CF_OP_WCAP_OTH_PAY = wcapOtherBalance(15, 'liability_current', 'CF_OP_WCAP_OTH_PAY');
+  const CF_OP_WCAP_INV = tagBalance(16, -1, 'CF_OP_WCAP_INV');
+  const CF_OP_WCAP_DEF_REV = tagBalance(17, -1, 'CF_OP_WCAP_DEF_REV');
   const CF_OP_WCAP = round(
     CF_OP_WCAP_TRA_REC
     + CF_OP_WCAP_OTH_REC
@@ -270,31 +322,33 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     + CF_OP_WCAP_INV
     + CF_OP_WCAP_DEF_REV,
   );
-  const CF_OP_INC_TAX = tagBalance(18, -1);
-  const CF_OP_INT = tagBalance(19, -1);
+  const CF_OP_INC_TAX = tagBalance(18, -1, 'CF_OP_INC_TAX');
+  const CF_OP_INT = tagBalance(19, -1, 'CF_OP_INT');
   const CF_OP = round(CF_OP_EBIT + CF_OP_ADJ + CF_OP_WCAP + CF_OP_INC_TAX + CF_OP_INT);
 
-  const CF_INV_INT_ASS_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 20) && saleMoveIds.has(l.move_id), 1);
-  const CF_INV_INT_ASS_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 21) && isNonAssetDisposalOrDep(l), -1);
+  const CF_INV_INT_ASS_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 20) && saleMoveIds.has(l.move_id), 1, 'CF_INV_INT_ASS_SALE');
+  const CF_INV_INT_ASS_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 21) && isNonAssetDisposalOrDep(l), -1, 'CF_INV_INT_ASS_PURCH');
   const CF_INV_INT_ASS = round(CF_INV_INT_ASS_SALE + CF_INV_INT_ASS_PURCH);
-  const CF_INV_PPE_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 22) && saleMoveIds.has(l.move_id), 1);
-  const CF_INV_PPE_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 23) && isNonAssetDisposalOrDep(l), -1);
+  const CF_INV_PPE_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 22) && saleMoveIds.has(l.move_id), 1, 'CF_INV_PPE_SALE');
+  const CF_INV_PPE_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 23) && isNonAssetDisposalOrDep(l), -1, 'CF_INV_PPE_PURCH');
   const CF_INV_PPE = round(CF_INV_PPE_SALE + CF_INV_PPE_PURCH);
-  const CF_INV_ROU = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 24) && saleMoveIds.has(l.move_id), 1);
-  const CF_INV_FIN_INSTR_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 25) && saleMoveIds.has(l.move_id), 1);
-  const CF_INV_FIN_INSTR_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 26) && isNonAssetDisposalOrDep(l), -1);
+  const CF_INV_ROU = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 24) && saleMoveIds.has(l.move_id), 1, 'CF_INV_ROU');
+  const CF_INV_FIN_INSTR_SALE = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 25) && saleMoveIds.has(l.move_id), 1, 'CF_INV_FIN_INSTR_SALE');
+  const CF_INV_FIN_INSTR_PURCH = sumItems(classifiedPeriodItems, (l) => hasTag(accountsById.get(l.account_id), 26) && isNonAssetDisposalOrDep(l), -1, 'CF_INV_FIN_INSTR_PURCH');
   const CF_INV_FIN_INSTR = round(CF_INV_FIN_INSTR_SALE + CF_INV_FIN_INSTR_PURCH);
   const CF_INV_RECEP_RECOV_CASH_ADV = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 27) && isBankOrCashJournal(l) && (Number(l.credit) || 0) > 0,
     -1,
+    'CF_INV_RECEP_RECOV_CASH_ADV',
   );
   const CF_INV_REPAY_RECOV_CASH_ADV = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 27) && isBankOrCashJournal(l) && (Number(l.debit) || 0) > 0,
     -1,
+    'CF_INV_REPAY_RECOV_CASH_ADV',
   );
-  const CF_INV_INT_PAID = tagBalance(28, -1);
+  const CF_INV_INT_PAID = tagBalance(28, -1, 'CF_INV_INT_PAID');
   const CF_INV = round(
     CF_INV_INT_ASS
     + CF_INV_PPE
@@ -309,11 +363,13 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 29) && isBankOrCashJournal(l) && (Number(l.credit) || 0) > 0,
     -1,
+    'CF_FIN_PROC_SHARE_ISS',
   );
   const CF_FIN_INT_DIV_PAID = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 30) && isBankOrCashJournal(l) && (Number(l.debit) || 0) > 0,
     -1,
+    'CF_FIN_INT_DIV_PAID',
   );
   const CF_FIN_PROC_BORR = sumItems(
     classifiedPeriodItems,
@@ -322,26 +378,31 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
       return (hasTag(acc, 31) || hasTag(acc, 32)) && (Number(l.credit) || 0) > 0;
     },
     -1,
+    'CF_FIN_PROC_BORR',
   );
   const CF_FIN_REPAY_BORR = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 32) && (Number(l.debit) || 0) > 0,
     -1,
+    'CF_FIN_REPAY_BORR',
   );
   const CF_FIN_LEASE_REPAY = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 33) && (Number(l.debit) || 0) > 0,
     -1,
+    'CF_FIN_LEASE_REPAY',
   );
   const CF_FIN_PROC_RECOV_ADV = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 34) && (Number(l.credit) || 0) > 0,
     -1,
+    'CF_FIN_PROC_RECOV_ADV',
   );
   const CF_FIN_REPAY_RECOV_ADV = sumItems(
     classifiedPeriodItems,
     (l) => hasTag(accountsById.get(l.account_id), 34) && (Number(l.debit) || 0) > 0,
     -1,
+    'CF_FIN_REPAY_RECOV_ADV',
   );
   const CF_FIN = round(
     CF_FIN_PROC_SHARE_ISS
@@ -353,17 +414,19 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     + CF_FIN_REPAY_RECOV_ADV,
   );
 
-  const CF_CASH_BOP = sumItems(bopItems, (l) => isLiquidityJournal(journalsById.get(l.journal_id)) && isNotBankLine(l), -1);
-  const CF_CASH_EOP = sumItems(eopItems, (l) => isLiquidityJournal(journalsById.get(l.journal_id)) && isNotBankLine(l), -1);
+  const CF_CASH_BOP = sumItems(bopItems, (l) => isLiquidityJournal(journalsById.get(l.journal_id)) && isNotBankLine(l), -1, 'CF_CASH_BOP');
+  const CF_CASH_EOP = sumItems(eopItems, (l) => isLiquidityJournal(journalsById.get(l.journal_id)) && isNotBankLine(l), -1, 'CF_CASH_EOP');
   const CF_CASH_VAR_CASH = sumItems(
     periodItems,
     (l) => journalsById.get(l.journal_id)?.type === 'bank' && isNotBankLine(l) && isLiquidityAccount(accountsById.get(l.account_id)),
     -1,
+    'CF_CASH_VAR_CASH',
   );
   const CF_CASH_VAR_NON_CASH = sumItems(
     periodItems,
     (l) => journalsById.get(l.journal_id)?.type === 'bank' && isNotBankLine(l) && !isLiquidityAccount(accountsById.get(l.account_id)),
     -1,
+    'CF_CASH_VAR_NON_CASH',
   );
   const CF_CASH_VAR = round(CF_CASH_VAR_CASH + CF_CASH_VAR_NON_CASH);
 
@@ -424,8 +487,31 @@ export function cashFlowIndirect(db, { from, to, company_id, analyticAccountIds,
     CF_CASH_EOP,
   };
 
+  // Drill-down: resolve the journal items behind every line, aggregating a parent line from its children.
+  const drills = new Map();
+  if (contributions) {
+    const resolved = new Map();
+    const resolve = (code) => {
+      if (resolved.has(code)) return resolved.get(code);
+      const own = contributions.get(code) ?? [];
+      const items = own.length
+        ? own
+        : LINE_DEFS.filter((def) => def.parentCode === code).flatMap((def) => resolve(def.code));
+      resolved.set(code, items);
+      return items;
+    };
+    for (const def of LINE_DEFS) {
+      const items = resolve(def.code);
+      const total = round(items.reduce((sum, entry) => sum + entry.amount, 0));
+      drills.set(def.code, { items, total, exact: Math.abs(total - byCode[def.code]) < 0.005 });
+    }
+  }
   const lines = LINE_DEFS
     .filter((def) => !def.onlyWhenNonZero || byCode[def.code] !== 0)
-    .map(({ onlyWhenNonZero: _onlyWhenNonZero, ...def }) => ({ ...def, amount: byCode[def.code] }));
-  return { lines, byCode };
+    .map(({ onlyWhenNonZero: _onlyWhenNonZero, ...def }) => ({
+      ...def,
+      amount: byCode[def.code],
+      ...(drills.size ? { drillable: Boolean(drills.get(def.code)?.exact && drills.get(def.code)?.items.length) } : {}),
+    }));
+  return { lines, byCode, ...(contributions ? { contributions, drills } : {}) };
 }

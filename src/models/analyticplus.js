@@ -420,6 +420,49 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
   });
 }
 
+/**
+ * Budget columns for the Profit and Loss report.
+ *
+ * Every budget line contributes its planned amount for the period to the account it targets: the line's
+ * own account, or the accounts whose code starts with its general account prefix (split evenly between
+ * them). The planned total always stays equal to the budget's planned amount for the period.
+ */
+export function profitAndLossBudgetColumns(db, { budgetIds = [], period = {}, company_id = null, analyticAccountIds = null, atDate = today() } = {}) {
+  const accounts = search(db, 'account.account', { includeArchived: true });
+  return budgetIds.map((budgetId) => {
+    const entries = budgetReport(db, budgetId, atDate, { period, company_id, analyticAccountIds });
+    const byAccount = new Map();
+    let unmatched = 0;
+    for (const entry of entries) {
+      const amount = Number(entry.planned) || 0;
+      if (!amount) continue;
+      if (entry.account_id) {
+        byAccount.set(entry.account_id, round((byAccount.get(entry.account_id) ?? 0) + amount));
+        continue;
+      }
+      if (entry.general_account) {
+        const matching = accounts.filter((account) => String(account.code ?? '').startsWith(entry.general_account));
+        if (matching.length) {
+          const share = round(amount / matching.length);
+          matching.forEach((account, index) => {
+            const part = index === matching.length - 1 ? round(amount - share * (matching.length - 1)) : share;
+            byAccount.set(account.id, round((byAccount.get(account.id) ?? 0) + part));
+          });
+          continue;
+        }
+      }
+      unmatched = round(unmatched + amount);
+    }
+    return {
+      id: budgetId,
+      name: read(db, 'account.budget', budgetId)?.name ?? '',
+      planned: round(entries.reduce((sum, entry) => sum + (Number(entry.planned) || 0), 0)),
+      byAccount,
+      unmatched,
+    };
+  });
+}
+
 /** Filter budget records for reporting (excluding cancelled, and drafts unless includeDraft is true). */
 export function filterReportBudgets(db, { companyId = null, from = null, to = null, budgetId = null, includeDraft = false } = {}) {
   const targetCompanyId = companyId && companyId !== 'all' ? Number(companyId) : null;

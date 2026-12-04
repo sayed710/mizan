@@ -13,6 +13,7 @@ import { MAX_PREVIOUS_PERIODS, periodsFor, selectedOptionIds } from './reportCom
 import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
+import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analyticplus.js';
 
 export function scaledReportAmount(value, unit = 'decimals') {
   if (value == null) return null;
@@ -20,6 +21,11 @@ export function scaledReportAmount(value, unit = 'decimals') {
   const precision = unit === 'decimals' ? 100 : 1;
   const scaled = Number(value) / divisor;
   return Math.sign(scaled) * Math.round((Math.abs(scaled) + Number.EPSILON) * precision) / precision;
+}
+
+/** Planned amount of a budget for the accounts of a report line. */
+export function budgetAmount(budget, accountRows = []) {
+  return accountRows.reduce((sum, row) => sum + (budget.byAccount.get(row.account.id) ?? 0), 0);
 }
 
 export function linePercentage(value, base) {
@@ -148,6 +154,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const [groupId, setGroupId] = useState('');
   const [openCodes, setOpenCodes] = useState(() => new Set());
   const [isPrinting, setIsPrinting] = useState(false);
+  const [budgetIds, setBudgetIds] = useState([]);
 
   const { companyDb, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId, { allowAll: true });
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
@@ -238,6 +245,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const analyticAccounts = search(companyDb, 'account.analytic.account').filter(
     (a) => !a.company_id || (statementKind ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
   );
+  // Odoo's Profit and Loss "Budgets" option: budget and achievement columns next to the report amounts.
+  const availableBudgets = statementKind === 'pnl'
+    ? filterReportBudgets(companyDb, { companyId: primaryCompanyId, includeDraft: false })
+    : [];
+  const activeBudgetIds = availableBudgets.filter((budget) => budgetIds.includes(budget.id)).map((budget) => budget.id);
   let data = null;
   let computeError = null;
   if (!periodError && !previousPeriodError && !groupSelectionError) {
@@ -273,6 +285,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     }
   }
   const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError;
+  const budgetColumns = activeBudgetIds.length && data
+    ? profitAndLossBudgetColumns(db, { budgetIds: activeBudgetIds, period, company_id: primaryCompanyId, analyticAccountIds })
+    : [];
 
   const expandableCodes = data ? data.rows.filter(isExpandableLine).flatMap((line) => {
     const keys = [reportLineKey(line)];
@@ -393,6 +408,19 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
+            {availableBudgets.length > 0 && (
+              <label className="inline-select">
+                {t('Budgets')}
+                <select
+                  aria-label={t('Budgets')}
+                  multiple
+                  value={activeBudgetIds}
+                  onChange={(e) => setBudgetIds(Array.from(e.target.selectedOptions).map((option) => Number(option.value)))}
+                >
+                  {availableBudgets.map((budget) => <option key={budget.id} value={budget.id}>{budget.name}</option>)}
+                </select>
+              </label>
+            )}
             {comparable && (report.filter_period_comparison !== false || report.filter_line_comparison) && (
               <label className="inline-select">
                 {t('Comparison')}
@@ -500,6 +528,12 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 {[...displayPeriodArray(data.headers, reversePeriods), ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
                   <th className="num" key={index}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
                 ))}
+                {budgetColumns.map((budget) => (
+                  <Fragment key={`budget-${budget.id}`}>
+                    <th className="num">{t('Budget')} {budget.name}</th>
+                    <th className="num">{t('%')}</th>
+                  </Fragment>
+                ))}
               </tr>
             </thead>
             <tbody>
@@ -520,6 +554,16 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                         {t(line.name)}
                       </td>
                       <RowCells values={displayPeriodArray(line.values, reversePeriods)} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
+                      {budgetColumns.map((budget) => {
+                        const amount = budgetAmount(budget, line.accountRows);
+                        const percentage = linePercentage(line.values[0], amount);
+                        return (
+                          <Fragment key={`budget-${budget.id}`}>
+                            <td className="num">{amount ? money(amount) : ''}</td>
+                            <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                          </Fragment>
+                        );
+                      })}
                     </tr>
                     {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
                       <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
@@ -541,12 +585,36 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                           )}
                         </td>
                         <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        {budgetColumns.map((budget) => {
+                          const amount = budget.byAccount.get(acc.account.id) ?? 0;
+                          const percentage = linePercentage(acc.values[0], amount);
+                          return (
+                            <Fragment key={`budget-${budget.id}`}>
+                              <td className="num">{amount ? money(amount) : ''}</td>
+                              <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                            </Fragment>
+                          );
+                        })}
                       </tr>
                     ))}
                   </Fragment>
                 );
               })}
             </tbody>
+            {budgetColumns.length > 0 && (
+              <tfoot>
+                <tr>
+                  <td>{t('Total')}</td>
+                  {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
+                  {budgetColumns.map((budget) => (
+                    <Fragment key={`budget-total-${budget.id}`}>
+                      <td className="num">{money(budget.planned)}</td>
+                      <td className="num" />
+                    </Fragment>
+                  ))}
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       )}
