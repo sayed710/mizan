@@ -998,14 +998,27 @@ export function usableSuspenseAccount(db, companyId, accountId, journal = null) 
 }
 
 /**
+ * Whether booking through `journal` reads the company's suspense account: the journal is an active liquidity
+ * journal of the company without a suspense account of its own (ensureBankSuspense then resolves the company
+ * account and replaces it when it cannot be used on that journal).
+ */
+export function journalBooksCompanySuspense(companyId, journal) {
+  if (!journal || journal.active === false) return false;
+  if (!isLiquidityJournal(journal)) return false;
+  if (journal.company_id && journal.company_id !== companyId) return false;
+  return !journal.suspense_account_id;
+}
+
+/**
  * Whether the stored suspense account became unusable for bank booking, so ensureBankSuspense replaces it:
- * it is missing, archived, owned by another company, or the default account of one of the company's liquidity journals.
+ * it is missing, archived, owned by another company, or the default account of an active liquidity journal that
+ * books through the company's suspense account. An archived journal, or one that books on a suspense account of
+ * its own, never triggers that repair.
  */
 export function suspenseAccountNeedsRepair(db, companyId, accountId) {
   if (!usableSuspenseAccount(db, companyId, accountId)) return true;
   return (db.records['account.journal'] ?? []).some((journal) => journal.default_account_id === accountId
-    && (!journal.company_id || journal.company_id === companyId)
-    && isLiquidityJournal(journal));
+    && journalBooksCompanySuspense(companyId, journal));
 }
 
 /** Resolve or create the bank suspense account for the company. */

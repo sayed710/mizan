@@ -552,6 +552,71 @@ test('non-admin sync accepts the automatic repair of an archived company suspens
   );
 });
 
+test('non-admin sync cannot replace a usable company suspense account because an archived journal books on it', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Archived Journal Suspense Co' });
+  db = c2.db;
+  const companyId = c2.id;
+  const storedId = read(db, 'res.company', companyId).account_journal_suspense_account_id;
+
+  // The journal that books on the stored suspense account is archived, so it can never trigger a repair of it.
+  const journal = create(db, 'account.journal', { name: 'Co2 Bank', code: 'BJ2', type: 'bank', company_id: companyId, default_account_id: storedId });
+  db = write(journal.db, 'account.journal', journal.id, { active: false });
+  assert.equal(read(db, 'account.journal', journal.id).active, false);
+
+  // The stored account stays usable, so replacing it stays admin-only.
+  const base = db;
+  const replacement = create(db, 'account.account', { code: '101463', name: 'Alt Suspense', account_type: 'asset_current', reconcile: true, company_id: companyId });
+  const changed = write(replacement.db, 'res.company', companyId, { account_journal_suspense_account_id: replacement.id });
+  assert.throws(
+    () => applyDiff(base, diffDb(base, changed), { isAdmin: false }),
+    /Only administrators/,
+    'Expected an archived journal to keep a usable suspense account admin-only',
+  );
+});
+
+test('non-admin sync cannot replace a usable company suspense account because a journal books its own suspense account', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Journal Suspense Co' });
+  db = c2.db;
+  const companyId = c2.id;
+  const storedId = read(db, 'res.company', companyId).account_journal_suspense_account_id;
+
+  // The journal books its suspense entries on its own account, so it never falls back to the company suspense account.
+  const own = create(db, 'account.account', { code: '101464', name: 'Journal Suspense', account_type: 'asset_current', reconcile: true, company_id: companyId });
+  db = own.db;
+  const journal = create(db, 'account.journal', { name: 'Co2 Bank', code: 'BJ3', type: 'bank', company_id: companyId, default_account_id: storedId, suspense_account_id: own.id });
+  db = journal.db;
+
+  // The stored account stays usable, so replacing it stays admin-only.
+  const base = db;
+  const replacement = create(db, 'account.account', { code: '101465', name: 'Alt Suspense', account_type: 'asset_current', reconcile: true, company_id: companyId });
+  const changed = write(replacement.db, 'res.company', companyId, { account_journal_suspense_account_id: replacement.id });
+  assert.throws(
+    () => applyDiff(base, diffDb(base, changed), { isAdmin: false }),
+    /Only administrators/,
+    'Expected a journal with its own suspense account to keep the company suspense account admin-only',
+  );
+});
+
+test('non-admin sync still replaces a company suspense account an active journal without its own suspense account books on', () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Active Journal Suspense Co' });
+  db = c2.db;
+  const companyId = c2.id;
+  const storedId = read(db, 'res.company', companyId).account_journal_suspense_account_id;
+
+  // The journal is active and has no suspense account of its own, so booking on it falls back to the company account.
+  const journal = create(db, 'account.journal', { name: 'Co2 Bank', code: 'BJ4', type: 'bank', company_id: companyId, default_account_id: storedId });
+  db = journal.db;
+
+  const base = db;
+  const replacement = create(db, 'account.account', { code: '101466', name: 'Alt Suspense', account_type: 'asset_current', reconcile: true, company_id: companyId });
+  const changed = write(replacement.db, 'res.company', companyId, { account_journal_suspense_account_id: replacement.id });
+  const synced = applyDiff(base, diffDb(base, changed), { isAdmin: false });
+  assert.equal(read(synced, 'res.company', companyId).account_journal_suspense_account_id, replacement.id);
+});
+
 test('bank reconciliation by a non-admin in a company created by createCompany succeeds end to end through sync', () => {
   const setupCompanyForReconcile = (extraCompanyVals = {}) => {
     let db = seed();

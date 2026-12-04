@@ -12,7 +12,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { createCompanyFreeCodeAccount, fiscalYearStart, suspenseAccountNeedsRepair } from './ledger.js';
+import { createCompanyFreeCodeAccount, fiscalYearStart, journalBooksCompanySuspense, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
@@ -375,18 +375,24 @@ function companyAccountError(db, accountId, companyId, message, { type = null, t
 /**
  * Whether a non-admin write fills or repairs the company's bank suspense account with a valid company-owned,
  * reconcilable asset_current account: an empty field is filled, and a stored account that became unusable for bank
- * booking (missing, archived, another company's, or a journal's default account) is replaced the way
- * ensureBankSuspense replaces it. Replacing an account that is still usable stays admin-only.
+ * booking (missing, archived, another company's, or the default account of an active journal that books through the
+ * company suspense account) is replaced the way ensureBankSuspense replaces it. Replacing an account that is still
+ * usable stays admin-only, and the replacement must stay usable for the journals that book through the company
+ * suspense account.
  */
 function canFillSuspenseAccount(db, before, r) {
   if (!before || !r.account_journal_suspense_account_id) return false;
   const previousId = before.account_journal_suspense_account_id;
   if (!shared(previousId) && !suspenseAccountNeedsRepair(db, r.id, previousId)) return false;
-  return !companyAccountError(db, r.account_journal_suspense_account_id, r.id, 'Invalid suspense account', {
+  if (companyAccountError(db, r.account_journal_suspense_account_id, r.id, 'Invalid suspense account', {
     type: 'asset_current',
     reconcile: true,
     allowShared: false,
-  });
+  })) return false;
+  // The replacement must stay usable for every journal that books through the company's suspense account.
+  return (db.records['account.journal'] ?? [])
+    .filter((journal) => journalBooksCompanySuspense(r.id, journal))
+    .every((journal) => usableSuspenseAccount(db, r.id, r.account_journal_suspense_account_id, journal));
 }
 
 function companyGuard(db, before, r, ctx) {
