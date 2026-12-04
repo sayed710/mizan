@@ -6,6 +6,7 @@ import { appOpen } from '../access.js';
 import { LANGUAGES } from '../i18n.js';
 import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
+import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
@@ -766,6 +767,7 @@ export const crmModels = {
 
   'res.partner': {
     label: 'Contacts',
+    audited: (db, p) => isAuditedPartner(db, p?.id),
     fields: {
       name: { type: 'char', label: 'Name', required: (r) => !r?.parent_id || (r?.type ?? 'contact') === 'contact' },
       complete_name: { type: 'char', label: 'Complete Name', readonly: true, avatar: true, compute: (r, db) => partnerCompleteName(db, r) },
