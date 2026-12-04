@@ -19,25 +19,21 @@ const accountModel = financeModels['account.analytic.account'];
 const budgetModel = financeModels['account.budget'];
 const timesheetModel = moreModels['account.analytic.line'];
 const inPeriod = (r, from, to) => (!from || r.date >= from) && (!to || r.date <= to);
-const allocatedShares = (db, distribution, base) => {
+export { normalizeDistribution } from '../analytic_distribution.js';
+import { allocateAnalyticShares, normalizeDistribution, planOf, storedLineDistribution } from '../analytic_distribution.js';
+
+/**
+ * The analytic allocation of a base amount: every share keeps the percentage of its own
+ * plan and each plan reconciles its rounding difference on its largest share.
+ */
+export const allocatedShares = (db, distribution, base) => {
   const entries = Object.entries(normalizeDistribution(distribution, db)).filter(([, n]) => n > 0);
-  const amounts = entries.map(([, percent]) => round(base * percent / 100));
-  const plans = new Map();
-  entries.forEach(([id, percent], index) => {
-    const plan = planOf(read(db, 'account.analytic.account', Number(id)));
-    const group = plans.get(plan) ?? [];
-    group.push({ index, percent });
-    plans.set(plan, group);
-  });
-  for (const group of plans.values()) {
-    const largest = group.reduce((a, b) => b.percent > a.percent ? b : a);
-    const expected = round(base * group.reduce((sum, item) => sum + item.percent, 0) / 100);
-    amounts[largest.index] = round(amounts[largest.index] + expected - group.reduce((sum, item) => sum + amounts[item.index], 0));
-  }
+  const amounts = allocateAnalyticShares(base, entries.map(([id, percent]) => ({
+    pct: percent,
+    plan: planOf(read(db, 'account.analytic.account', Number(id))),
+  })));
   return entries.map(([id], index) => [id, amounts[index]]);
 };
-export { normalizeDistribution } from '../analytic_distribution.js';
-import { normalizeDistribution, planOf, storedLineDistribution } from '../analytic_distribution.js';
 export { findAnalyticDistribution } from './analytic-distribution-models.js';
 
 const canonicalDistribution = (distribution) => Object.entries(distribution ?? {})
