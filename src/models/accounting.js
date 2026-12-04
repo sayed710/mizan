@@ -30,6 +30,23 @@ import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGua
 import { productProperty } from './productconfig-helpers.js';
 import { currentCompany, recipientBankCompanyError } from './company.js';
 import { openActivitiesText } from './mail.js';
+import {
+  batchSendAlerts,
+  batchSendSummary,
+  defaultInvoiceMailTemplate,
+  ensureInvoiceMailTemplates,
+  invoicePdfAttachment,
+  isSalesDocument,
+  moveTemplateContext,
+  renderInvoiceMailTemplate,
+  resolveMoveSelection,
+  runSendMoves,
+  sendMovesBatchWizard,
+  sendMoveSingleWizard,
+  sendMovesWizard,
+  singleSendAlerts,
+  templateAttachments,
+} from './invoiceSend.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
@@ -53,7 +70,52 @@ import {
   unlinkJournalMethodLines,
 } from './paymentmethod.js';
 
-export { invoiceTaxAmount, isLegacyCashBasisRelease, total, applyPaymentCredit, computeEntryTaxLines, refreshDraftEntryTaxes };
+export {
+  invoiceTaxAmount,
+  isLegacyCashBasisRelease,
+  total,
+  applyPaymentCredit,
+  computeEntryTaxLines,
+  refreshDraftEntryTaxes,
+  ensureInvoiceMailTemplates,
+  defaultInvoiceMailTemplate,
+  renderInvoiceMailTemplate,
+  moveTemplateContext,
+  invoicePdfAttachment,
+  templateAttachments,
+  singleSendAlerts,
+  batchSendAlerts,
+  batchSendSummary,
+  sendMoveSingleWizard,
+  sendMovesBatchWizard,
+  sendMovesWizard,
+  runSendMoves,
+};
+
+/** Document MIME types accepted by the AI bill digitizer (/api/integrations/digitize). */
+export const BILL_DIGITIZE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
+
+/** Expected journal type for an invoice/bill/refund move_type, or null for miscellaneous entries. */
+export function expectedMoveJournalType(moveType) {
+  if (['in_invoice', 'in_refund'].includes(moveType)) return 'purchase';
+  if (['out_invoice', 'out_refund'].includes(moveType)) return 'sale';
+  return null;
+}
+
+/** Validate that `move.journal_id` exists, matches `move.company_id` and `move.move_type`, and (when newly set or required) is active. */
+export function moveJournalError(db, move, before = null, { requireActive = false, companyMessage = 'Journal belongs to another company' } = {}) {
+  if (!move?.journal_id) return null;
+  const journal = read(db, 'account.journal', move.journal_id);
+  if (!journal) return 'Selected journal does not exist';
+  const companyId = move.company_id ?? 1;
+  if (journal.company_id && journal.company_id !== companyId) return companyMessage;
+  const expectedType = expectedMoveJournalType(move.move_type ?? 'out_invoice');
+  if (expectedType && journal.type !== expectedType) return `Journal must be of type ${expectedType}`;
+  if ((requireActive || !before || before.journal_id !== move.journal_id) && journal.active === false) {
+    return 'Select an active journal for this company and document type';
+  }
+  return null;
+}
 
 function invoiceCompanyDefaults(db, move, previous, context = {}) {
   const company = read(db, 'res.company', move.company_id);
@@ -791,7 +853,8 @@ export function postMove(db, id, { autoPost = false } = {}) {
         validateTaxCompany(db, taxIds, r.company_id ?? 1, r.fiscal_position_id);
       }
     }
-    if (journalRecord.company_id && journalRecord.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
+    const journalErr = moveJournalError(db, { ...r, journal_id: journal }, r);
+    if (journalErr) throw new Error(journalErr);
   if (!journalRecord.code?.trim()) throw new Error('Set a short code on the journal');
     const year = (r.invoice_date ?? r.date ?? today()).slice(0, 4);
     const name = enteredName ?? journalSequenceName(db, journalRecord, r.invoice_date ?? r.date ?? today(), nextName(db, 'account.move', `${journalRecord.code}/${year}/`), (candidate) => candidate.move_type === 'entry');
@@ -855,9 +918,8 @@ export function postMove(db, id, { autoPost = false } = {}) {
   if (!(r.invoice_line_ids ?? []).length) throw new Error("Even magicians can't post nothing!");
   if (!validInvoiceTotal(r, db)) throw new Error(invoiceTotalError(r, db));
   if (isRefund(r) && r.reversed_entry_id) creditCheck(db, r);
-  if (journalRecord.company_id && journalRecord.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-  const expectedType = isPurchase(r) ? 'purchase' : 'sale';
-  if (journalRecord.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+  const journalErr = moveJournalError(db, { ...r, journal_id: journal }, r);
+  if (journalErr) throw new Error(journalErr);
   if (r.sale_id) {
     const sale = read(db, 'sale.order', r.sale_id);
     if (sale && (sale.company_id ?? 1) !== (r.company_id ?? 1)) throw new Error('Invoice and sales order must belong to the same company');
@@ -1624,11 +1686,8 @@ export function creditNote(db, r, options = {}) {
   }
   const journalIdVal = opts.journal_id ?? null;
   if (journalIdVal) {
-    const j = read(db, 'account.journal', journalIdVal);
-    if (!j) throw new Error('Selected journal does not exist');
-    if (j.company_id && j.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-    const expectedType = purchase ? 'purchase' : 'sale';
-    if (j.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+    const journalErr = moveJournalError(db, { move_type: purchase ? 'in_refund' : 'out_refund', company_id: r.company_id, journal_id: journalIdVal }, { journal_id: journalIdVal });
+    if (journalErr) throw new Error(journalErr);
   }
   ({ db, move: r } = storeInvoiceLineIds(db, r));
   const reason = String(opts.reason ?? '').trim();
@@ -1722,11 +1781,8 @@ export function debitNote(db, r, options = {}) {
   }
   const journalIdVal = opts.journal_id ?? null;
   if (journalIdVal) {
-    const j = read(db, 'account.journal', journalIdVal);
-    if (!j) throw new Error('Selected journal does not exist');
-    if (j.company_id && j.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
-    const expectedType = isPurchase(r) ? 'purchase' : 'sale';
-    if (j.type !== expectedType) throw new Error(`Journal must be of type ${expectedType}`);
+    const journalErr = moveJournalError(db, { move_type: r.move_type, company_id: r.company_id, journal_id: journalIdVal }, { journal_id: journalIdVal });
+    if (journalErr) throw new Error(journalErr);
   }
   const reason = String(opts.reason ?? '').trim();
   const ref = reason ? `Debit of ${r.name}, ${reason}` : `Debit of ${r.name}`;
@@ -2149,6 +2205,7 @@ const invoiceLineField = {
     tax_ids: { ...invoiceLineTaxIds, domain: invoiceLineTaxDomain, rateOnlyText: (line) => (!line.tax_id && Number.isFinite(Number(line.tax)) && Number(line.tax) !== 0 ? `${Number(line.tax)}%` : null) },
     tax: { ...invoiceLineTaxPct, hidden: true },
     ...invoiceLineExtraBase,
+    invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
     display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_note', 'Note']] },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
@@ -3357,86 +3414,6 @@ const invoiceSearchFilters = ({ purchases = false } = {}) => [
   ...(purchases ? [monthFilters('date', 'Accounting Date')] : []),
   monthFilters('invoice_date_due', 'Due Date'),
 ];
-
-const isSalesDocument = (r) => Boolean(r && ['out_invoice', 'out_refund', 'out_receipt'].includes(r.move_type));
-
-function resolveMoveSelection(db, moveOrIds) {
-  if (Array.isArray(moveOrIds)) {
-    if (!moveOrIds.length) throw new Error('Select at least one record first');
-    return moveOrIds.map((id) => {
-      const move = read(db, 'account.move', id);
-      if (!move) throw new Error('Journal entry not found');
-      return move;
-    });
-  }
-  const move = moveOrIds?.id ? (read(db, 'account.move', moveOrIds.id) ?? moveOrIds) : moveOrIds;
-  if (!move) throw new Error('Journal entry not found');
-  return [move];
-}
-
-function resolveSendMoves(db, moveOrIds) {
-  const moves = resolveMoveSelection(db, moveOrIds);
-  if (moves.some((m) => m.state !== 'posted')) {
-    throw new Error("You can't generate invoices that are not posted.");
-  }
-  if (moves.some((m) => !isSalesDocument(m))) {
-    throw new Error('You can only generate sales documents or purchase documents for self-billing.');
-  }
-  return moves;
-}
-
-function moveSendingMethod(db, move) {
-  const p = move?.partner_id ? read(db, 'res.partner', move.partner_id) : null;
-  if (!p) return null;
-  if (p.invoice_sending_method) return p.invoice_sending_method;
-  const commId = commercialPartnerId(db, p.id);
-  return commId && commId !== p.id ? (read(db, 'res.partner', commId)?.invoice_sending_method ?? null) : null;
-}
-
-function partitionSendMoves(db, moves) {
-  const emailTargets = [];
-  const manualTargets = [];
-  for (const m of moves) {
-    const method = moveSendingMethod(db, m);
-    if (method !== 'manual') emailTargets.push(m);
-    if (method !== 'email') manualTargets.push(m);
-  }
-  return { emailTargets, manualTargets };
-}
-
-function sendMovesWizard(db, moveOrIds) {
-  const moves = resolveSendMoves(db, moveOrIds);
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
-  const allEmailTargetsReady = emailTargets.length > 0 && emailTargets.every((m) => {
-    const p = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
-    return Boolean(p?.email?.trim?.());
-  });
-  const anyManual = manualTargets.some((m) => moveSendingMethod(db, m) === 'manual');
-  return {
-    title: 'Send',
-    fields: [
-      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady },
-      { name: 'download', type: 'boolean', label: 'Download', default: anyManual },
-    ],
-  };
-}
-
-function runSendMoves(db, moveOrIds, values = {}) {
-  const moves = resolveSendMoves(db, moveOrIds);
-  if (!values?.email && !values?.download) {
-    throw new Error('Select at least one channel: Email or Download');
-  }
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
-  const emailMoves = values.email ? emailTargets : [];
-  const downloadMovesList = values.download ? manualTargets : [];
-  const emailSet = new Set(emailMoves.map((m) => m.id));
-  const toMarkSent = values.live ? downloadMovesList.filter((m) => !emailSet.has(m.id)) : downloadMovesList;
-  return {
-    db: toMarkSent.reduce((acc, m) => write(acc, 'account.move', m.id, { is_move_sent: true }), db),
-    emailIds: emailMoves.map((m) => m.id),
-    ...(downloadMovesList.length ? { go: `#/print/account.move/${downloadMovesList.map((m) => m.id).join(',')}` } : {}),
-  };
-}
 
 function downloadMoves(db, moveOrIds) {
   const moves = resolveMoveSelection(db, moveOrIds);
@@ -4799,6 +4776,8 @@ export const accountingModels = {
       }
       const baseErr = archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
+      const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
+      if (journalErr) return journalErr;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
@@ -5016,7 +4995,10 @@ export const accountingModels = {
         relation: 'account.journal',
         label: 'Journal',
         tracking: true,
-        domain: (j, r, db) => (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (r?.move_type === 'entry' ? true : isPurchase(r) ? j.type === 'purchase' : j.type === 'sale'),
+        domain: (j, r, db) => {
+          const expectedType = expectedMoveJournalType(r?.move_type ?? 'out_invoice');
+          return (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (!expectedType || j.type === expectedType);
+        },
       },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', tracking: true },
       invoice_user_id: { type: 'many2one', relation: 'hr.employee', label: 'Salesperson' },

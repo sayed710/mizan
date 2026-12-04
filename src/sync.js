@@ -15,7 +15,7 @@ import { isIncomeOrExpenseAccount, isReconcilableAccount } from './models/ledger
 import { checkMandatoryPlans } from './models/analyticplus.js';
 import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js';
 import { isRevaluationMovePair } from './models/closing.js';
-import { isProtectedAuditMessage } from './models/auditRules.js';
+import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
 import { bankStatementRewriteAllowed } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
@@ -1219,9 +1219,16 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const seq = { ...db.seq, ...stagedSeq };
   for (const model of new Set([...Object.keys(d.upserts ?? {}), 'account.payment.method.line', 'account.bank.statement.line'])) seq[model] = Math.max(seq[model] ?? 0, maxId(records[model]));
   const known = new Set(db.messages.map((m) => m.id));
+  const afterDb = { ...db, records };
+  const protectedPartnerMsgIds = new Set(
+    db.messages
+      .filter((m) => m.model === 'res.partner' && (isProtectedAuditMessage(m, db) || isProtectedAuditMessage(m, afterDb)))
+      .map((m) => m.id),
+  );
   const auditRecords = new Map();
   const kept = new Set(db.messages.filter((m) => {
-    if (isProtectedAuditMessage(m) && (m.model !== 'account.move' || !isAdmin)) return true;
+    if (m.model === 'res.partner') return protectedPartnerMsgIds.has(m.id);
+    if (isProtectedAuditMessage(m, db) && (m.model !== 'account.move' || !isAdmin)) return true;
     if (!models[m.model]?.audited) return false;
     if (!auditRecords.has(m.model)) auditRecords.set(m.model, byId(db.records[m.model]));
     const record = auditRecords.get(m.model).get(m.res_id);
@@ -1239,11 +1246,21 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     return old && (d.deletes?.[m.model] ?? []).includes(m.res_id) && !companyError(m.model, old);
   };
   const hiddenMessages = new Set(db.messages.filter((m) => !onVisibleRecord(m) && !removedVisibleRecord(m)).map((m) => m.id));
-  if (companies) for (const m of db.messages) if (m.company_id && !companies.has(m.company_id)) hiddenMessages.add(m.id);
+  if (companies) {
+    for (const m of db.messages) {
+      if ((m.company_id && !companies.has(m.company_id))
+        || (Array.isArray(m.company_ids) && m.company_ids.length && !m.company_ids.some((id) => companies.has(id)))) {
+        hiddenMessages.add(m.id);
+      }
+    }
+  }
   const modelOf = new Map(db.messages.map((m) => [m.id, m.model]));
-  const afterDb = { ...db, records };
-  const removed = new Set((Array.isArray(d.removedMessages) ? d.removedMessages : [])
-    .filter((id) => !kept.has(id) && !hiddenMessages.has(id) && (!allowed || allowed.has(modelOf.get(id)))));
+  const removedCandidates = (Array.isArray(d.removedMessages) ? d.removedMessages : [])
+    .filter((id) => !hiddenMessages.has(id) && (!allowed || allowed.has(modelOf.get(id))));
+  if (removedCandidates.some((id) => protectedPartnerMsgIds.has(id))) {
+    throw new Error('Tracking messages of audited partners cannot be edited or deleted');
+  }
+  const removed = new Set(removedCandidates.filter((id) => !kept.has(id)));
   const incoming = (Array.isArray(d.messages) ? d.messages : [])
     .map(cleanMessage)
     .filter((m) => m && !known.has(m.id) && (!allowed || allowed.has(m.model)) && (onVisibleRecord(m) || removedVisibleRecord(m)))
@@ -1257,7 +1274,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       const wasUpserted = Boolean((d.upserts?.[m.model] ?? []).some((u) => u.id === m.res_id));
       const verified = stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted);
       if (!verified) return null;
-      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : m.model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
+      const partnerAudit = m.model === 'res.partner' && messageKind(verified.kind) === 'tracking' && !source
+        ? partnerAuditMeta(db, m.res_id, afterDb)
+        : null;
+      return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : partnerAudit ? partnerAudit : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : m.model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
     })
     .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.

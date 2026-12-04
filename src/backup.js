@@ -47,9 +47,21 @@ const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 function checkMessage(m) {
   const cleaned = cleanMessage(m);
   if (!cleaned) return null;
-  if (m.company_id === undefined || m.company_id === null) return cleaned;
-  if (!Number.isSafeInteger(m.company_id) || m.company_id < 1) throw new Error('Invalid message company_id in the backup');
-  return { ...cleaned, company_id: m.company_id };
+  const out = { ...cleaned };
+  if (m.company_id !== undefined && m.company_id !== null) {
+    if (!Number.isSafeInteger(m.company_id) || m.company_id < 1) throw new Error('Invalid message company_id in the backup');
+    out.company_id = m.company_id;
+  }
+  if (m.company_ids !== undefined && m.company_ids !== null) {
+    if (!Array.isArray(m.company_ids) || m.company_ids.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+      throw new Error('Invalid message company_ids in the backup');
+    }
+    if (m.company_ids.length) out.company_ids = [...new Set(m.company_ids)];
+  }
+  if (m.audited === true && out.model === 'res.partner' && out.kind === 'tracking') {
+    out.audited = true;
+  }
+  return out;
 }
 
 /**
