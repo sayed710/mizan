@@ -11,6 +11,8 @@ import { models } from '../src/models/index.js';
 import { createCompany } from '../src/models/company.js';
 import { createCompanyWithDefaultInvoiceJournals } from '../src/test-support/accounting-company.js';
 import { companyViewDb } from '../src/companyView.js';
+import { collectAuditTrailRows } from '../src/models/auditTrail.js';
+import { isAuditedPartner } from '../src/models/auditRules.js';
 import { logManualFollowUp, runFollowUps } from '../src/models/finance.js';
 import { seed } from '../src/seed.js';
 import { openStorage } from './storage.js';
@@ -881,6 +883,66 @@ test('GET /api/audit filters by user, model, record, field, date range and rejec
     const p2 = await admin('GET', `/api/audit?user=admin&limit=2&before=${p1.body.at(-1).id}`);
     assert.equal(p2.status, 200);
     assert.ok(p2.body.every((r) => r.id < p1.body.at(-1).id && r.actor.toLowerCase() === 'admin'));
+  } finally {
+    await stop();
+  }
+});
+
+test('server audit log retains durable audited partner status after last referencing draft move is deleted', async () => {
+  const { url, stop } = await startServer();
+  try {
+    const admin = client(url);
+    assert.equal((await admin('POST', '/api/login', { login: 'admin', password: PASSWORD })).status, 200);
+    let db = (await admin('GET', '/api/db')).body;
+    const step1 = write(db, 'res.company', 1, { audit_trail: true });
+    const auditedPartner = create(step1, 'res.partner', { name: 'Server Audited Partner' });
+    const unauditedPartner = create(auditedPartner.db, 'res.partner', { name: 'Server Unaudited Partner' });
+    const draftMove = create(unauditedPartner.db, 'account.move', {
+      move_type: 'entry',
+      company_id: 1,
+      partner_id: auditedPartner.id,
+      date: '2026-07-10',
+      line_ids: [],
+    });
+    const saved1 = await admin('POST', '/api/diff', diffDb(db, draftMove.db));
+    assert.equal(saved1.status, 200);
+    db = saved1.body;
+
+    // Edit both partners while only auditedPartner has a move in audited company 1.
+    let edited = write(db, 'res.partner', auditedPartner.id, { name: 'Server Audited Partner Renamed' });
+    edited = write(edited, 'res.partner', unauditedPartner.id, { name: 'Server Unaudited Partner Renamed' });
+    const saved2 = await admin('POST', '/api/diff', diffDb(db, edited));
+    assert.equal(saved2.status, 200);
+    db = saved2.body;
+
+    // Delete the last referencing draft move.
+    const deleted = unlink(db, 'account.move', [draftMove.id]);
+    const saved3 = await admin('POST', '/api/diff', diffDb(db, deleted));
+    assert.equal(saved3.status, 200);
+    db = saved3.body;
+    assert.equal(isAuditedPartner(db, auditedPartner.id), false);
+
+    // Server audit log keeps audited: true for auditedPartner's edit, and does not mark unauditedPartner.
+    const partnerAudit = await admin('GET', '/api/audit?model=res.partner&limit=100');
+    assert.equal(partnerAudit.status, 200);
+    const auditedEntry = partnerAudit.body.find((r) => r.res_id === auditedPartner.id && r.action === 'write');
+    const unauditedEntry = partnerAudit.body.find((r) => r.res_id === unauditedPartner.id && r.action === 'write');
+    assert.ok(auditedEntry);
+    assert.equal(auditedEntry.audited, true);
+    assert.equal(auditedEntry.company_id, 1);
+    assert.ok(unauditedEntry);
+    assert.equal(unauditedEntry.audited, undefined);
+
+    const rows = collectAuditTrailRows(db, db, null, partnerAudit.body, { model: 'res.partner', restricted: true });
+    assert.ok(rows.some((r) => r.res_id === auditedPartner.id && r.newValue === 'Server Audited Partner Renamed'));
+    assert.ok(!rows.some((r) => r.res_id === unauditedPartner.id && r.action !== 'create'));
+
+    // Removing the partner's tracking message via POST /api/diff is still rejected after move deletion.
+    const msg = db.messages.find((m) => m.model === 'res.partner' && m.res_id === auditedPartner.id && m.field === 'name');
+    assert.ok(msg);
+    const delAttempt = await admin('POST', '/api/diff', { removedMessages: [msg.id] });
+    assert.equal(delAttempt.status, 400);
+    assert.match(delAttempt.body.error, /audited partners/i);
   } finally {
     await stop();
   }

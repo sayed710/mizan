@@ -1,5 +1,8 @@
 // Sign, Documents, Planning, Rental (Appointments live in appointments.js).
 import { create, read, write } from '../orm.js';
+import { models } from '../registry.js';
+import { MAX_BINARY_BYTES, binaryByteLength } from '../validate.js';
+import { visibleTo } from './company.js';
 import { addDays, pad, subtotal, today } from './common.js';
 import { moveStock } from './sales.js';
 import { bestPrice, rentalHours } from './rentalpricing.js';
@@ -198,6 +201,34 @@ export const extraModels = {
 
   'documents.document': {
     label: 'Documents',
+    guardLast: true,
+    guard: (db, _before, after, ctx) => {
+      if (after.file != null && after.file !== '') {
+        if (typeof after.file === 'object') {
+          const bytes = binaryByteLength(after.file);
+          if (bytes === null || bytes > MAX_BINARY_BYTES) return 'File is larger than 2 MB';
+        } else if (typeof after.file === 'string' && after.file.startsWith('data:')) {
+          const bytes = binaryByteLength({ data: after.file });
+          if (bytes === null || bytes > MAX_BINARY_BYTES) return 'File is larger than 2 MB';
+        }
+      }
+      const hasModel = after.res_model != null && after.res_model !== '';
+      const hasId = after.res_id != null && after.res_id !== '';
+      if (hasModel !== hasId) return 'Linked model and record ID must both be set';
+      if (!hasModel) return null;
+      if (typeof after.res_model !== 'string' || !Object.hasOwn(models, after.res_model) || !Number.isSafeInteger(after.res_id) || after.res_id < 1) {
+        return 'Linked record does not exist';
+      }
+      const target = (db.records?.[after.res_model] ?? []).find((r) => r.id === after.res_id);
+      if (!target) return 'Linked record does not exist';
+      if (ctx?.companies && !visibleTo(ctx.companies, after.res_model, target, db)) {
+        return `No access to this company's ${after.res_model} records`;
+      }
+      if (target.company_id != null && (after.company_id ?? 1) !== target.company_id) {
+        return 'Linked record belongs to another company';
+      }
+      return null;
+    },
     fields: {
       name: { type: 'char', label: 'Name', required: true },
       folder: { type: 'selection', label: 'Workspace', options: [['finance', 'Finance'], ['hr', 'HR'], ['marketing', 'Marketing'], ['legal', 'Legal'], ['inbox', 'Inbox']] },

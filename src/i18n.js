@@ -2039,6 +2039,7 @@ const ar = {
   'Restrictive Audit Trail': 'سجل التدقيق المقيد', 'The audit trail cannot be disabled once enabled. Continue?': 'لا يمكن تعطيل سجل التدقيق بعد تفعيله. متابعة؟',
   'Three-Way Matching': 'المطابقة الثلاثية', 'Should Be Paid': 'توصية الدفع', Exception: 'استثناء', 'Approve for Payment': 'الموافقة على الدفع', 'Reset Payment Review': 'إعادة مراجعة الدفع',
   'Audit Trail': 'سجل التدقيق', 'Only administrators can read the audit trail': 'سجل التدقيق متاح للمسؤولين فقط', 'Could not load audit trail': 'تعذر تحميل سجل التدقيق', Change: 'التغيير', 'Payment reminder': 'تذكير بالدفع',
+  Restricted: 'مقيّد', 'Updated Data': 'البيانات المحدّثة', 'Tracking messages of audited partners cannot be edited or deleted': 'لا يمكن تعديل أو حذف رسائل التتبع الخاصة بالشركاء الخاضعين للتدقيق',
   'Payment Terms': 'شروط الدفع', 'Early Discount': 'خصم السداد المبكر', 'Discount Days': 'أيام الخصم', 'Due Terms': 'شروط الاستحقاق',
   'Next Action Date': 'تاريخ الإجراء التالي', 'Oldest Overdue Date': 'أقدم تاريخ استحقاق',
   'Discount Tax Computation': 'حساب ضريبة الخصم', 'Discount before tax': 'الخصم قبل الضريبة', 'Discount including tax': 'الخصم شامل الضريبة',
@@ -4314,7 +4315,14 @@ const ar = {
   More: 'المزيد',
   'Set Account': 'تحديد الحساب',
   Batches: 'الدفعات المجمعة',
+  'Upload': 'رفع',
+  'Could not read file': 'تعذرت قراءة الملف',
+  'Select an active journal for this company and document type': 'اختر دفتر يومية نشطاً لهذه الشركة ونوع المستند',
+  'Invalid document type': 'نوع المستند غير صالح',
   'Upload bills': 'رفع الفواتير',
+  'Linked record does not exist': 'السجل المرتبط غير موجود',
+  'Linked model and record ID must both be set': 'يجب تحديد النموذج المرتبط ومعرّف السجل معاً',
+  'Linked record belongs to another company': 'السجل المرتبط يتبع شركة أخرى',
   'Manage Models': 'إدارة النماذج',
   'Auto-Reconcile': 'تسوية تلقائية',
   'Not Matched': 'غير مطابق',
@@ -4435,6 +4443,28 @@ const ar = {
   'Loan Date From': 'تاريخ القرض من',
   'Loan Date To': 'تاريخ القرض إلى',
   'Loan Date From cannot be after Loan Date To': 'لا يمكن أن يكون تاريخ بداية الفترة بعد تاريخ نهايتها.',
+  'Mail Template': 'قالب البريد',
+  'Invoice report': 'تقرير الفاتورة',
+  'Invoices without Payment': 'فواتير بدون دفع',
+  'Add recipient…': 'إضافة مستلم…',
+  'Add attachment': 'إضافة مرفق',
+  'Invoice PDF': 'PDF الفاتورة',
+  'Template attachment': 'مرفق القالب',
+  'Select at least one recipient': 'اختر مستلماً واحداً على الأقل',
+  'No recipient selected.': 'لم يتم تحديد أي مستلم.',
+  'Sending Summary': 'ملخص الإرسال',
+  '{n} invoice(s)': '{n} فاتورة',
+  'No invoices selected.': 'لم يتم تحديد أي فواتير.',
+  'Arabic Subject': 'الموضوع بالعربية',
+  'Arabic Body': 'النص بالعربية',
+  'File Name': 'اسم الملف',
+  'Each template attachment requires a file': 'يتطلب كل مرفق في القالب ملفاً',
+  'Attachments exceed the 3 MB limit': 'تتجاوز المرفقات الحد الأقصى البالغ 3 ميغابايت',
+  'Invalid attachment': 'مرفق غير صالح',
+  'Invalid invoice report': 'تقرير فاتورة غير صالح',
+  'Invalid mail template': 'قالب بريد غير صالح',
+  'Only one generated invoice PDF attachment is allowed': 'يُسمح بمرفق PDF واحد فقط مُنشأ للفاتورة',
+  'The invoice PDF cannot render some characters. Attach a PDF or remove the generated attachment.': 'يتعذر عرض بعض الأحرف في ملف PDF للفاتورة. أرفق ملف PDF أو أزل المرفق المُنشأ تلقائيًا.',
   Resequence: 'إعادة التسلسل',
   'First Date': 'أول تاريخ',
   'First New Sequence': 'أول رقم تسلسلي جديد',
@@ -4529,15 +4559,24 @@ const ar = {
   'Cash and cash equivalents at end': 'النقدية وما في حكمها في نهاية الفترة',
   'Type a warning message…': 'اكتب رسالة تحذير…',
   'Subsequent edits were not saved.': 'لم يتم حفظ التعديلات اللاحقة.',
+  'First Depreciation': 'أول إهلاك',
+  'Duration / Rate': 'المدة / النسبة',
+  Additions: 'الإضافات',
+  Disposals: 'الاستبعادات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
 const ownArabic = (label) => (Object.hasOwn(ar, label) ? ar[label] : undefined);
 
-/** Translate an English UI string; `{name}` placeholders are filled from `vars`. */
-export function t(s, vars) {
+/** Translate an English UI string for an explicit language code (`en` or `ar`). */
+export function translate(s, langCode = lang, vars) {
   if (s == null) return '';
-  const arabic = lang === 'ar' && typeof s === 'string' ? ownArabic(s) ?? translatePattern(s, ownArabic) : null;
+  const arabic = langCode === 'ar' && typeof s === 'string' ? ownArabic(s) ?? translatePattern(s, ownArabic) : null;
   const out = arabic ?? s;
   return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '') : out;
+}
+
+/** Translate an English UI string; `{name}` placeholders are filled from `vars`. */
+export function t(s, vars) {
+  return translate(s, lang, vars);
 }

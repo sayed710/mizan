@@ -10,7 +10,7 @@ import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown } from '../models/company.js';
-import { invoiceTaxLegalNotes, taxInvoiceLabel } from '../models/taxes.js';
+import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../models/terms.js';
 import { SafeHtml } from '../HtmlEditor.jsx';
@@ -278,17 +278,13 @@ function DepositSlip({ db, batch }) {
 
 function printCell(db, model, k, f, l, rec) {
   if (model === 'account.move' && (k === 'tax_id' || k === 'tax_ids')) {
-    if (Array.isArray(l.tax_ids) && l.tax_ids.length > 1 && Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
-      return l.tax_breakdown.map((t) => taxInvoiceLabel(t)).join(', ');
-    }
-    if (l.tax_invoice_label) return l.tax_invoice_label;
-    if (l.tax_name) return l.tax_name;
+    return lineTaxDisplay(db, l);
   }
   const value = f.valueFallback && !(l[k]?.length) ? f.valueFallback(l) : l[k];
   return display(db, f, value, { ...l, company_id: l.company_id ?? rec.company_id, currency_id: l.currency_id ?? rec.currency_id });
 }
 
-function DocumentPaper({ db, model, def, layout, rec, proforma = false }) {
+function DocumentPaper({ db, model, def, layout, rec, proforma = false, report = null }) {
   const company = documentCompany(db, rec);
   const qrSettings = invoiceQrSettingsForCompany(db, company);
   const isProformaInvoice = model === 'account.move' && isProformaMove(rec, proforma);
@@ -378,7 +374,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false }) {
           );
         })()}
       </dl>
-      {model === 'account.move' && <PaymentQr db={db} company={company} settings={qrSettings} move={rec} />}
+      {model === 'account.move' && !['without_payment', 'invoices_without_payment'].includes(report) && <PaymentQr db={db} company={company} settings={qrSettings} move={rec} />}
       {model === 'account.move' && (() => {
         const term = rec.invoice_payment_term_id && read(db, 'account.payment.term', rec.invoice_payment_term_id);
         const note = invoiceTermNote(db, rec) && <p className="paper-note">{invoiceTermNote(db, rec)}</p>;
@@ -614,7 +610,7 @@ export function PrintDoc({ model, id, proforma = false, report = null, preview =
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
       {docs.map((doc) => (
-        <DocumentPaper key={doc.id} db={db} model={model} def={def} layout={layout} rec={doc} proforma={proforma} />
+        <DocumentPaper key={doc.id} db={db} model={model} def={def} layout={layout} rec={doc} proforma={proforma} report={report} />
       ))}
     </main>
   );

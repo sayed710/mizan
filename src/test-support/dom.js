@@ -1,6 +1,7 @@
 export function setupDom() {
   const listeners = new Map();
   const makeEl = (tag = 'div') => {
+    const attrs = new Map();
     const node = {
       nodeType: 1,
       tagName: tag.toUpperCase(),
@@ -36,8 +37,16 @@ export function setupDom() {
         if (child.tagName === 'OPTION') node.options.push(child);
         return child;
       },
-      setAttribute: (name, value) => { if (name === 'class') node.className = String(value); },
-      removeAttribute: () => {},
+      setAttribute: (name, value) => {
+        const lower = String(name).toLowerCase();
+        const str = String(value);
+        attrs.set(lower, str);
+        if (lower === 'class') node.className = str;
+        if (lower === 'colspan') node.colSpan = Number(str);
+        if (lower === 'rowspan') node.rowSpan = Number(str);
+      },
+      getAttribute: (name) => attrs.get(String(name).toLowerCase()) ?? null,
+      removeAttribute: (name) => { attrs.delete(String(name).toLowerCase()); },
       focus: () => {},
       querySelector: () => null,
       querySelectorAll: () => [],
