@@ -138,7 +138,8 @@ test('Qodo 2: automatic analytic allocations are persisted on business entries a
   // postAnalytic must have created an analytic line for this move
   const analyticLines = search(db, 'account.analytic.line').filter((l) => l.move_id === entry.id);
   assert.equal(analyticLines.length, 1, 'Analytic line should be created from model distribution');
-  assert.equal(analyticLines[0].account_id, analyticAcc.id);
+  assert.equal(analyticLines[0].account_id, null);
+  assert.equal(analyticLines[0].plan_accounts[plan.id], analyticAcc.id);
   assert.equal(analyticLines[0].amount, -250);
 
   // 2. Business expense with product-specific distribution model
@@ -177,7 +178,8 @@ test('Qodo 2: automatic analytic allocations are persisted on business entries a
 
   const sheetAnalyticLines = search(db, 'account.analytic.line').filter((l) => l.move_id === expenseMove.id);
   assert.equal(sheetAnalyticLines.length, 1, 'Analytic line should be created for expense sheet');
-  assert.equal(sheetAnalyticLines[0].account_id, productAnalytic.id);
+  assert.equal(sheetAnalyticLines[0].account_id, null);
+  assert.deepEqual(Object.values(sheetAnalyticLines[0].plan_accounts), [productAnalytic.id]);
 
   // 3. Business expense with explicit allocation preserves explicit allocation over model
   const explicitExpenseAcc = create(db, 'account.analytic.account', {
@@ -313,7 +315,7 @@ test('Qodo 9: checkout retains explicit analytic distribution and reflects it in
 
   const analyticLines = search(db, 'account.analytic.line').filter((l) => l.move_id === posEntry.id);
   assert.equal(analyticLines.length, 1);
-  assert.equal(analyticLines[0].account_id, explicitAnalytic.id, 'Analytic line must be for explicit account, not model');
+  assert.deepEqual(Object.values(analyticLines[0].plan_accounts), [explicitAnalytic.id], 'Analytic line must be for explicit account, not model');
 
   // 2. Retry fingerprint test: same request_key with changed analytic_distribution must be rejected
   const otherAnalytic = create(db, 'account.analytic.account', {

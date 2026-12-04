@@ -7,6 +7,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 import { create, read, search } from './orm.js';
 import { seed } from './seed.js';
 import { cents } from './money.js';
+import { analyticLineAccountIds } from './analytic_distribution.js';
 import { today } from './models/common.js';
 import { postMove } from './models/accounting.js';
 import { confirmAsset, depreciationReport, disposeAsset, modifyAsset, postDepreciation } from './models/assets.js';
@@ -471,7 +472,10 @@ test('AST-5 depreciationReport gives each analytic account its full share when a
 
   // The analytic ledger holds the full share of each plan.
   const analyticLines = db.records['account.analytic.line']
-    .filter((line) => line.account_id === alpha.id || line.account_id === beta.id);
+    .filter((line) => {
+      const ids = analyticLineAccountIds(line);
+      return ids.includes(alpha.id) || ids.includes(beta.id);
+    });
   assert.equal(analyticLines.length, 2);
   for (const line of analyticLines) {
     assert.equal(Math.abs(line.amount), 200, 'the posted analytic line holds the full share of its plan');

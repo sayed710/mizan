@@ -2,7 +2,7 @@
 // Pure ORM over a plain db object: { records: {model: [rec]}, seq: {model: n}, messages: [] }.
 // Every function returns a new db; nothing is mutated.
 import { models } from './registry.js';
-import { distributionError } from './analytic_distribution.js';
+import { distributionError, analyticPlanField, projectPlanSettingError } from './analytic_distribution.js';
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
@@ -488,6 +488,10 @@ export const postNotes = (db, notes) => (notes.length
  */
 export function referenceTo(db, model, ids) {
   const drop = new Set(ids);
+  if (model === 'account.analytic.account') {
+    const line = (db.records['account.analytic.line'] ?? []).find((item) => Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id)));
+    if (line) return `${models['account.analytic.line'].label} ${line.name ?? `#${line.id}`}`;
+  }
   for (const [source, def] of Object.entries(models)) {
     for (const [key, f] of Object.entries(def.fields)) {
       const direct = f.type === 'many2one' && f.relation === model && !f.compute;
@@ -547,6 +551,19 @@ export const messagesOf = (db, model, id) =>
   db.messages.filter((m) => m.model === model && m.res_id === id).sort((a, b) => b.date.localeCompare(a.date));
 
 export const updateSettings = (db, vals) => {
+  let cleanVals = vals;
+  if (Object.hasOwn(vals, 'analytic_project_plan_id')) {
+    if (vals.analytic_project_plan_id == null) {
+      if (db.settings?.analytic_project_plan_id != null) {
+        const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
+        if (error) throw new Error(error);
+      }
+      cleanVals = Object.fromEntries(Object.entries(vals).filter(([k]) => k !== 'analytic_project_plan_id'));
+    } else if (vals.analytic_project_plan_id !== db.settings?.analytic_project_plan_id) {
+      const error = projectPlanSettingError(db, vals.analytic_project_plan_id);
+      if (error) throw new Error(error);
+    }
+  }
   const companyAccountingSettings = [
     'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'tax_lock_dates', 'hard_lock_date',
     'audit_trail', 'three_way_matching', 'invoice_qr', 'company_vat', 'vat', 'company_iban',
@@ -555,7 +572,7 @@ export const updateSettings = (db, vals) => {
   if (companyAccountingSettings.some((key) => Object.hasOwn(vals, key))) {
     throw new Error('Accounting lock dates must be set on the company; other accounting settings must also be set on the company');
   }
-  return { ...db, settings: { ...db.settings, ...vals } };
+  return { ...db, settings: { ...db.settings, ...cleanVals } };
 };
 
 const groupKey = (field, v) => {
@@ -589,7 +606,7 @@ export function groupLabel(db, field, key) {
  * @returns {{key: any, label: string, records: object[]}[]}
  */
 export function groupRecords(db, model, records, name, context = {}) {
-  const field = models[model].fields[name];
+  const field = models[model].fields[name] ?? (model === 'account.analytic.line' && analyticPlanField(db, name));
   const isStageRel = field.type === 'many2one' && ['crm.stage', 'project.task.type'].includes(field.relation);
   let stageList = isStageRel
     ? (db?.records?.[field.relation] ?? []).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)
@@ -651,27 +668,51 @@ export function isMultiCompany(db) {
   return (recs.length || (db?.settings?.companies?.length ?? 1)) > 1;
 }
 
+const mergedFieldsCache = new WeakMap();
+const hasOwnKeys = (obj) => {
+  for (const k in obj) if (Object.hasOwn(obj, k)) return true;
+  return false;
+};
+function resolveSearchFields(model, extraFields) {
+  const baseFields = models[model].fields;
+  if (!extraFields || !hasOwnKeys(extraFields)) return baseFields;
+  const cached = mergedFieldsCache.get(extraFields);
+  if (cached && cached.base === baseFields) return cached.fields;
+  const fields = { ...baseFields, ...Object.fromEntries(Object.entries(extraFields).map(([k, v]) => [k, { ...baseFields[k], ...v }])) };
+  mergedFieldsCache.set(extraFields, { base: baseFields, fields });
+  return fields;
+}
+
 /** Text search: every term must match some searchable field value on the record. */
-export function matches(db, model, rec, terms, searchFields = null) {
-  const fields = models[model].fields;
+export function matches(db, model, rec, terms, searchFields = null, extraFields = null) {
+  if (!terms?.length) return true;
+  const fields = resolveSearchFields(model, extraFields);
   const keys = searchFields ?? models[model].searchFields ?? Object.keys(fields);
   const explicitSearch = Boolean(searchFields ?? models[model].searchFields);
   const multiCompany = isMultiCompany(db);
+  const relationText = (relation, ids, numeric = false) => ids
+    .filter((id) => id != null)
+    .map((id) => (db ? read(db, relation, numeric ? Number(id) : id) : null))
+    .filter(Boolean)
+    .map((target) => `${target.name ?? ''} ${target.display_name ?? ''}`.trim())
+    .filter(Boolean)
+    .join(' ');
   const haystack = keys
     .map((k) => {
       const f = fields[k];
       if (!f || (f.multiCompanyOnly && !multiCompany)) return '';
+      if (model === 'account.analytic.line' && k === 'plan_accounts') {
+        return relationText('account.analytic.account', Object.values(rec.plan_accounts ?? {}), true);
+      }
       if (f.type === 'many2one') {
-        const target = db && rec[k] != null ? read(db, f.relation, rec[k]) : null;
-        return `${target?.name ?? ''} ${target?.display_name ?? ''}`.trim();
+        const val = db && f.compute ? f.compute(rec, db) : rec[k];
+        const ids = model === 'account.analytic.line' && k === 'account_id'
+          ? [...new Set([val, ...Object.values(rec.plan_accounts ?? {})].filter((id) => id != null))]
+          : [val];
+        return relationText(f.relation, ids);
       }
       if (f.type === 'many2many') {
-        return (Array.isArray(rec[k]) ? rec[k] : [])
-          .map((id) => (db ? read(db, f.relation, Number(id)) : null))
-          .filter(Boolean)
-          .map((target) => `${target.name ?? ''} ${target.display_name ?? ''}`.trim())
-          .filter(Boolean)
-          .join(' ');
+        return relationText(f.relation, Array.isArray(rec[k]) ? rec[k] : [], true);
       }
       if (f.type === 'tags') return (rec[k] ?? []).join(' ');
       if (explicitSearch && (f.type === 'date' || f.type === 'datetime')) return String(rec[k] ?? '');

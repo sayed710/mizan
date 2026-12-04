@@ -1,3 +1,4 @@
+import { analyticLineAccountIds } from '../analytic_distribution.js';
 // Credit limits, lock date, audit trail, tax report, aged balances, follow-ups, analytic accounting and budgets.
 import { indexGlMatchings, lineKey } from './glMatchIndex.js';
 import { installments } from './terms.js';
@@ -4171,9 +4172,9 @@ export function isFollowUpSmsDiff(diff, db) {
 /** Analytic entries included in an actuals calculation. */
 export function analyticActualLines(db, period = {}) {
   return search(db, 'account.analytic.line').filter((line) => {
-    if (!line.account_id || (period.from && line.date < period.from) || (period.to && line.date > period.to)) return false;
+    if (!analyticLineAccountIds(line).length || (period.from && line.date < period.from) || (period.to && line.date > period.to)) return false;
     if (period.company_id != null && (line.company_id ?? 1) !== period.company_id) return false;
-    if (period.account_id != null && line.account_id !== period.account_id) return false;
+    if (period.account_id != null && !analyticLineAccountIds(line).includes(period.account_id)) return false;
     if (period.general_account && !(read(db, 'account.account', line.general_account)?.code ?? '').startsWith(period.general_account)) return false;
     const move = line.move_id && read(db, 'account.move', line.move_id);
     return (!line.move_id && !period.posted_only) || ((move?.state === 'posted' || (period.reviewMode === 'all' && move?.state === 'draft')) && (move.company_id ?? 1) === (line.company_id ?? 1));
@@ -4190,7 +4191,10 @@ export const analyticReportAmount = (db, line) => {
 export function analyticActuals(db, period = {}) {
   const totals = new Map();
   for (const line of analyticActualLines(db, period)) {
-    totals.set(line.account_id, round((totals.get(line.account_id) ?? 0) + analyticReportAmount(db, line)));
+    for (const id of analyticLineAccountIds(line)) {
+      if (period.account_id != null && id !== period.account_id) continue;
+      totals.set(id, round((totals.get(id) ?? 0) + analyticReportAmount(db, line)));
+    }
   }
   return totals;
 }
