@@ -15,15 +15,16 @@ import { addressLines, currentCompany, documentCompany } from '../models/company
 import { checkInalterability } from '../models/hash_chain.js';
 import { journalAudit, journalAuditTotals } from '../models/journal_audit.js';
 import { journalAuditExportRows } from '../models/journal_audit_export.js';
-import { commit, companiesOf, getDb, isServer, listAuditAll, serverAction, useDb } from '../store.js';
+import { commit, companiesOf, getDb, getUser, isServer, listAuditAll, serverAction, useDb } from '../store.js';
+import { appOpen } from '../access.js';
 import { AUDIT_MODELS, auditTrailToCsv, collectAuditTrailRows } from '../models/auditTrail.js';
 import { PAGE_SIZE, pageWindow } from './paging.js';
-import { valuationReport } from '../models/valuation.js';
+import { valuationAccountingComparison, valuationByCategory, valuationProductLayers, valuationReport } from '../models/valuation.js';
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, t } from '../i18n.js';
-import { money, PagerButtons } from '../ui.jsx';
-import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency } from '../money.js';
+import { formatDate, money, PagerButtons } from '../ui.jsx';
+import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
 import { downloadCsv, downloadXml, tableToRows } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
@@ -1155,8 +1156,34 @@ function AuditRows({ db, rows }) {
   );
 }
 
+const VALUATION_COMPARISON_REASONS = {
+  multi_company: 'Select a single company to view accounting comparison',
+  unconfigured_accounts: 'Stock valuation accounts are not configured or ambiguous',
+  unreconcilable_layer: 'Historical valuation posting could not be reconciled',
+  filtered_scope: 'Filtered stock cannot be compared with whole-book balance',
+  historical_unavailable: 'Historical stock valuation is unavailable',
+  periodic_stock: 'Periodic valuation stock has no comparable booked balance',
+  time_basis_mismatch: 'Stock layer and journal entry dates cannot be reconciled',
+};
+
+// Opening-stock layers carry the sentinel date 0001-01-01; it reads as "Opening" instead of a date.
+const OPENING_LAYER_DATE = '0001-01-01';
+const layerDateLabel = (date) => {
+  if (!date) return '—';
+  if (date === OPENING_LAYER_DATE) return t('Opening');
+  return formatDate(date);
+};
+
 /** Stock value per product from its valuation layers (revaluations and landed costs included), largest first. */
-function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, money: fmtMoney = money }) {
+function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, groupBy = '', money: moneyProp }) {
+  const [openProducts, setOpenProducts] = useState(() => new Set());
+  const toggleProduct = (id) => setOpenProducts((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
+  const fmtMoney = moneyProp ?? reportMoney(db, companyId);
   const report = valuationReport(db, {
     at: period.to || today(),
     companyId,
@@ -1165,42 +1192,230 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
     warehouseId,
     locationId,
   });
+  const at = period.to || today();
   const unavailable = Object.values(report).some((v) => v.qty === null);
-  const rows = Object.entries(report).filter(([, v]) => v.qty === null || Math.abs(v.qty) > 1e-8)
+  const rows = Object.entries(report).filter(([, v]) => v.qty === null || Math.abs(v.qty) > 1e-8 || Math.abs(Number(v.value) || 0) > 1e-8)
     .map(([id, v]) => ({ p: { ...read(db, 'product', Number(id)), qty_available: v.qty, cost: v.unitCost }, value: v.value })).sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
-  return (
-    <tbody>
-      {rows.map(({ p, value }) => (
-        <tr key={p.id} className="rep-detail">
-          <td><a href={`#/open/product/${p.id}`}>{p.default_code ? `[${p.default_code}] ` : ''}{p.name}</a></td>
+  const groups = groupBy === 'categ_id' ? valuationByCategory(report, db) : null;
+  const comparison = valuationAccountingComparison(db, {
+    at,
+    companyId,
+    categoryId,
+    productId,
+    warehouseId,
+    locationId,
+    report,
+  });
+  const drillHref = comparison.canShowPosted
+    ? reportJournalItemsHref({
+        accountIds: comparison.accountIds,
+        companyId: comparison.companyId,
+        period: { to: at, reviewMode: 'posted' },
+        column: 'end',
+      })
+    : null;
+  const accountLabels = comparison.accounts.map((a) => (a.code ? `${a.code} ${a.name}` : a.name)).join(', ');
+  const comparisonNote = comparison.reason ? VALUATION_COMPARISON_REASONS[comparison.reason] : null;
+  const currency = companyId && companyId !== 'all' ? findCompanyCurrencyRecord(db, Number(companyId)) : null;
+  const rawStockTotal = rows.reduce((s, r) => s + (Number(r.value) || 0), 0);
+  const fallbackStockTotal = unavailable ? null : (currency ? roundCurrency(rawStockTotal, currency) : round(rawStockTotal));
+  const stockTotal = comparison.stockTotal ?? fallbackStockTotal;
+  const allowedCompanies = db.settings?.allowed_company_ids ?? [currentCompany(db)];
+  const canLinkEndingStock = Boolean(
+    comparison.companyId === 1
+    && currentCompany(db) === 1
+    && allowedCompanies.length === 1
+    && allowedCompanies[0] === 1
+    && at === today()
+    && !unavailable
+    && !comparison.hasSubsetFilter
+    && appOpen(db, getUser(), 'inventory'),
+  );
+  const renderProductRow = ({ p, value }) => {
+    const zeroQty = p.qty_available != null && Math.abs(p.qty_available) <= 1e-8;
+    const isOpen = openProducts.has(p.id);
+    const productLayers = isOpen
+      ? valuationProductLayers(db, p.id, { at, companyId, warehouseId, locationId })
+      : [];
+    const rawLayerTotal = productLayers.reduce((s, l) => s + (Number(l.value) || 0), 0);
+    const layerTotal = currency ? roundCurrency(rawLayerTotal, currency) : round(rawLayerTotal);
+    const rowValue = value == null ? null : (currency ? roundCurrency(value, currency) : round(value));
+    // A warehouse or location filter values the selected quantity at the company-wide layer cost, so the
+    // layers listed below do not add up to the row value: show the row value and say how it is built.
+    const scopedToPlaces = Boolean(warehouseId || locationId);
+    const layersMatchRow = rowValue != null && Math.abs(layerTotal - rowValue) <= 0.005;
+    const showRowValue = scopedToPlaces && productLayers.length > 0 && rowValue != null && !layersMatchRow;
+    return (
+      <Fragment key={p.id}>
+        <tr className="rep-detail">
+          <td>
+            <button
+              type="button"
+              className={`tax-drill-toggle no-export caret fold-caret${isOpen ? ' open' : ''}`}
+              aria-label={t('Valuation Layers')}
+              aria-expanded={isOpen}
+              onClick={() => toggleProduct(p.id)}
+              style={{ textDecoration: 'none', marginInlineEnd: 4 }}
+            />
+            <a href={`#/open/product/${p.id}`}>{p.default_code ? `[${p.default_code}] ` : ''}{p.name}</a>
+          </td>
           <td className="num">{p.qty_available ?? t('Historical valuation unavailable')}</td>
-          <td className="num">{p.cost == null ? '-' : fmtMoney(p.cost)}</td>
+          <td className="num">{zeroQty ? '' : (p.cost == null ? '-' : fmtMoney(p.cost))}</td>
           <td className="num">{value == null ? '-' : fmtMoney(value)}</td>
         </tr>
-      ))}
-      <tr className="rep-total strong"><td>{t('Total')}</td><td /><td /><td className="num">{unavailable ? t('Historical valuation unavailable') : fmtMoney(rows.reduce((s, r) => s + r.value, 0))}</td></tr>
+        {isOpen && (
+          <tr className="tax-drill no-export">
+            <td colSpan={4}>
+              <table className="list report" aria-label={t('Valuation Layers')}>
+                <thead>
+                  <tr>
+                    <th>{t('Date')}</th>
+                    <th>{t('Reference')}</th>
+                    <th className="num">{t('Quantity')}</th>
+                    <th className="num">{t('Value')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {productLayers.length === 0 ? (
+                    <tr><td colSpan={4} className="muted">{t('No records found.')}</td></tr>
+                  ) : productLayers.map((l) => (
+                    <tr key={l.id}>
+                      <td>{layerDateLabel(l.date)}</td>
+                      <td>{l.reference || l.description || '—'}</td>
+                      <td className="num">{l.quantity}</td>
+                      <td className="num">{fmtMoney(l.value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                {productLayers.length > 0 && (
+                  <tfoot>
+                    <tr className="rep-total">
+                      <td colSpan={3}>{t('Total')}</td>
+                      <td className="num">{fmtMoney(layerTotal)}</td>
+                    </tr>
+                    {showRowValue && (
+                      <tr className="rep-total">
+                        <td colSpan={3}>{t('Product value')}</td>
+                        <td className="num">{fmtMoney(rowValue)}</td>
+                      </tr>
+                    )}
+                  </tfoot>
+                )}
+              </table>
+              {showRowValue && (
+                <p className="muted" style={{ margin: '4px 0 0' }}>
+                  {t('Product value = selected quantity valued at the company-wide average layer cost')}
+                </p>
+              )}
+            </td>
+          </tr>
+        )}
+      </Fragment>
+    );
+  };
+  return (
+    <tbody>
+      {groups
+        ? groups.map((group) => {
+            const hasUnavailable = group.products.some((item) => item.qty === null);
+            const groupValue = group.value == null ? null : (currency ? roundCurrency(group.value, currency) : group.value);
+            return (
+              <Fragment key={group.categ_id ?? 'none'}>
+                <tr className="rep-section">
+                  <td colSpan={4}>{group.categ_id == null ? t('Undefined') : group.name}</td>
+                </tr>
+                {group.products.map((item) => renderProductRow({
+                  p: {
+                    ...read(db, 'product', item.product_id),
+                    id: item.product_id,
+                    name: item.name,
+                    default_code: item.default_code,
+                    qty_available: item.qty,
+                    cost: item.unitCost,
+                  },
+                  value: item.value,
+                }))}
+                <tr className="rep-total">
+                  <td>{t('Subtotal')}</td>
+                  <td className="num">{hasUnavailable ? t('Historical valuation unavailable') : (group.qty ?? '')}</td>
+                  <td />
+                  <td className="num">{groupValue == null ? '-' : fmtMoney(groupValue)}</td>
+                </tr>
+              </Fragment>
+            );
+          })
+        : rows.map(renderProductRow)}
+      <tr className="rep-total strong"><td>{t('Total')}</td><td /><td /><td className="num">{unavailable ? t('Historical valuation unavailable') : fmtMoney(stockTotal)}</td></tr>
+      <tr className="rep-section"><td>{t('Accounting Comparison')}</td><td /><td /><td /></tr>
+      <tr className="rep-detail">
+        <td>
+          {t('Initial Balance')}
+          {accountLabels ? <span className="muted"> ({accountLabels})</span> : null}
+        </td>
+        <td />
+        <td />
+        <td className="num">
+          {comparison.canShowPosted ? <a href={drillHref}>{fmtMoney(comparison.postedBalance)}</a> : t('Unavailable')}
+        </td>
+      </tr>
+      <tr className="rep-detail">
+        <td>
+          {canLinkEndingStock ? <a href="#/inventory/stock">{t('Ending Stock')}</a> : t('Ending Stock')}
+          {comparison.hasSubsetFilter ? <span className="muted"> ({t('Filtered')})</span> : null}
+        </td>
+        <td />
+        <td />
+        <td className="num">{unavailable ? t('Historical valuation unavailable') : fmtMoney(stockTotal)}</td>
+      </tr>
+      <tr className="rep-total">
+        <td>
+          {t('Stock Variation')}
+          {comparisonNote ? <span className="muted"> — {t(comparisonNote)}</span> : null}
+        </td>
+        <td />
+        <td />
+        <td className="num">{comparison.comparable ? fmtMoney(comparison.variation) : t('Not comparable')}</td>
+      </tr>
     </tbody>
   );
 }
 
-// Per asset: depreciation posted in the period, accumulated to its end, and the resulting book value.
-function Depreciation({ db, period, companyId, groupBy = '', includeDraft = false, money: moneyProp }) {
+const DEPRECIATION_VALUE_KEYS = [
+  'assets_opening', 'assets_additions', 'assets_disposals', 'assets_closing',
+  'depreciation_opening', 'depreciation_additions', 'depreciation_disposals', 'depreciation_closing',
+  'book',
+];
+
+function formatDepreciationDuration(duration) {
+  if (!duration) return '';
+  if (duration.endsWith(' Years')) return `${duration.slice(0, -6)} ${t('Years')}`;
+  if (duration.endsWith(' Months')) return `${duration.slice(0, -7)} ${t('Months')}`;
+  return duration;
+}
+
+// Per asset: Odoo 20 schedule columns with Assets & Depreciation movement blocks and resulting book value.
+function Depreciation({ db, period, companyId, analyticAccountIds, groupBy = '', includeDraft = false, money: moneyProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, companyId);
-  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft });
-  const renderRow = ({ a, original, inPeriod, accumulated, book }) => (
-    <tr key={a.id} className="rep-detail">
-      <td><a href={`#/open/account.asset/${a.id}`}>{a.name}</a></td><td>{a.acquisition_date}</td>
-      {[original, inPeriod, accumulated, book].map((value, i) => <td key={i} className="num">{fmtMoney(value)}</td>)}
+  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft, analyticAccountIds });
+  const renderRow = (row, idx) => (
+    <tr key={`${row.analytic_account_id ?? 'all'}-${row.a.id}-${idx}`} className="rep-detail">
+      <td><a href={`#/open/account.asset/${row.a.id}`}>{row.a.name}</a></td>
+      <td>{row.a.acquisition_date ? formatDate(row.a.acquisition_date) : ''}</td>
+      <td>{row.first_depreciation ? formatDate(row.first_depreciation) : ''}</td>
+      <td>{row.method ? t(row.method) : ''}</td>
+      <td>{formatDepreciationDuration(row.duration)}</td>
+      {DEPRECIATION_VALUE_KEYS.map((key) => <td key={key} className="num">{fmtMoney(row[key])}</td>)}
     </tr>
   );
   const totalRow = (label, values) => (
     <tr className="rep-total strong">
-      <td>{label}</td><td />{['original', 'inPeriod', 'accumulated', 'book'].map((key) => <td key={key} className="num">{fmtMoney(values[key])}</td>)}
+      <td>{label}</td><td /><td /><td /><td />
+      {DEPRECIATION_VALUE_KEYS.map((key) => <td key={key} className="num">{fmtMoney(values[key])}</td>)}
     </tr>
   );
   return (
     <tbody>
-      {groupBy ? groups.map((group) => <Fragment key={group.id ?? 'none'}><tr className="rep-section"><td colSpan={6}>{group.name || t('Undefined')}</td></tr>{group.rows.map(renderRow)}{totalRow(t('Subtotal'), group.totals)}</Fragment>) : rows.map(renderRow)}
+      {groupBy ? groups.map((group) => <Fragment key={group.id ?? 'none'}><tr className="rep-section"><td colSpan={14}>{group.name === 'Undefined' || !group.name ? t('Undefined') : group.name}</td></tr>{group.rows.map(renderRow)}{totalRow(t('Subtotal'), group.totals)}</Fragment>) : rows.map(renderRow)}
       {totalRow(t('Total'), totals)}
     </tbody>
   );
@@ -1314,7 +1529,16 @@ export const REPORTS = {
   partnerPayable: { title: 'Partner Ledger (Payable)', Body: PartnerLedger, cols: ['Due Date', 'Matching', 'Label', 'Initial Balance', 'Debit', 'Credit', 'End Balance', 'Amount Currency'] },
   cashflow: { title: 'Cash Flow Statement', Body: CashFlow, cols: ['Balance'] },
   executive: { title: 'Executive Summary', Body: ExecutiveSummary, cols: ['Value'] },
-  depreciation: { title: 'Depreciation Schedule', Body: Depreciation, cols: ['Acquisition Date', 'Original Value', 'Depreciation', 'Cumulative Depreciation', 'Book Value'] },
+  depreciation: {
+    title: 'Depreciation Schedule',
+    Body: Depreciation,
+    cols: [
+      'Acquisition Date', 'First Depreciation', 'Method', 'Duration / Rate',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Opening', 'Additions', 'Disposals', 'Closing Balance',
+      'Book Value',
+    ],
+  },
   valuation: { title: 'Stock Valuation', Body: Valuation, cols: ['On Hand', 'Unit Cost', 'Total Value'] },
   audit: { title: 'Audit Trail', Body: AuditTrail, cols: ['Author', 'Date'] },
   tax: { title: 'Tax Report', Body: Tax, cols: ['Base', 'Tax'] },
@@ -1380,6 +1604,7 @@ function ReportPage({ leaf, params }) {
   const [valuationProductId, setValuationProductId] = useState('');
   const [valuationWarehouseId, setValuationWarehouseId] = useState('');
   const [valuationLocationId, setValuationLocationId] = useState('');
+  const [valuationGroupBy, setValuationGroupBy] = useState('');
   const [valuationCompany, setValuationCompany] = useState(selectedCompany);
   if (valuationCompany !== selectedCompany) {
     setValuationCompany(selectedCompany);
@@ -1654,7 +1879,7 @@ function ReportPage({ leaf, params }) {
               ]
             : cols;
   const reportFirstCol = isTaxBoxes ? 'Box' : firstCol;
-  const showAnalyticFilter = ['pnl', 'balance', 'cashflow', 'ledger', 'partnerReceivable', 'partnerPayable', 'trial', 'fiscal', 'executive', 'budget'].includes(leaf.report);
+  const showAnalyticFilter = ['pnl', 'balance', 'cashflow', 'ledger', 'partnerReceivable', 'partnerPayable', 'trial', 'fiscal', 'executive', 'budget', 'depreciation'].includes(leaf.report);
   const primaryCompanyId = selectedCompany === 'all' ? (companyDb.settings?.current_company_id ?? 1) : Number(selectedCompany);
   // Like the statement reports, the cash flow offers the groups not limited to specific reports.
   const horizontalGroups = leaf.report === 'cashflow' && !isIndirectCashFlow
@@ -2081,6 +2306,7 @@ function ReportPage({ leaf, params }) {
           <option value="model_id">{t('Depreciation Model')}</option>
           <option value="account_asset_id">{t('Asset Account')}</option>
           <option value="company_id">{t('Company')}</option>
+          <option value="analytic">{t('Analytic Account')}</option>
         </select>
       </label>}
       {(isDeferred || ['ledger', 'trial', 'partnerReceivable', 'partnerPayable', 'agedReceivable', 'agedPayable', 'fiscal', 'analytic', 'valuation'].includes(leaf.report) ? companies.length > 1 : ['journalAudit', 'inalterability', 'cashflow', 'executive', 'depreciation', 'tax', 'budget'].includes(leaf.report) ? availableCompanies.length > 1 : leaf.report === 'customerStatement' && companies.length > 1) && (
@@ -2149,6 +2375,13 @@ function ReportPage({ leaf, params }) {
                   {l.name}
                 </option>
               ))}
+            </select>
+          </label>
+          <label className="inline-select">
+            {t('Group By')}
+            <select aria-label={t('Group By')} value={valuationGroupBy} onChange={(e) => setValuationGroupBy(e.target.value)}>
+              <option value="">{t('None')}</option>
+              <option value="categ_id">{t('Product Category')}</option>
             </select>
           </label>
         </>
@@ -2310,6 +2543,7 @@ function ReportPage({ leaf, params }) {
           {followupError && <span role="alert">{t(followupError)}</span>}
         </>
       )}
+      {isDeferred && <a className="btn sm" href={`#/accounting/${deferredKind === 'revenue' ? 'deferred-revenues' : 'deferred-expenses'}`}>{t('Deferrals')}</a>}
       {isDeferred && <button type="button" className="btn sm" disabled={Boolean(periodError) || !deferredGrouped || Boolean(activeGenerateWizard?.pending)} title={!deferredGrouped ? t('Grouped deferral generation requires a company configured for grouped posting') : undefined} onClick={openGenerateWizard}>{t('Generate Entries')}</button>}
       {generationError && <span role="alert">{t(generationError)}</span>}
       {isAudit && (
@@ -2385,31 +2619,58 @@ function ReportPage({ leaf, params }) {
                   </th>
                 </tr>
               )}
-              <tr>
-                <th>
-                  {isFollowUps && !isPrinting && (
-                    <>
-                      <input type="checkbox" aria-label={t('Select all')} checked={allFollowUpsSelected} onChange={toggleSelectAllFollowUps} />{' '}
-                    </>
-                  )}
-                  {t(reportFirstCol ?? '')}
-                </th>
-                {isTaxBoxes && detailComparison && <th>{t('Description')}</th>}
-                {(detailComparison
-                  ? periods.flatMap((p) => (leaf.report === 'tax' ? ['Base', 'Tax'] : ['Debit', 'Credit', 'Balance']).map((label) => `${p.label} - ${t(label)}`))
-                  : periods && PERIODIC_BODY_REPORTS.has(leaf.report)
-                    ? (isTaxBoxes ? ['Description', ...periods.flatMap((p) => ['Base', 'Tax'].map((c) => `${p.label} - ${t(c)}`))] : periods.flatMap((p) => reportCols.map((c) => `${p.label} - ${t(typeof c === 'object' && c ? c.label : c)}`)))
-                    : data
-                      ? [...data.headers, ...(data.variance ? ['Variance', '%'] : [])]
-                      : reportCols
-                ).map((c) => {
-                  const isRaw = typeof c === 'object' && c !== null && c.raw;
-                  const label = typeof c === 'object' && c !== null ? c.label : c;
-                  const text = isRaw ? label : (data ? label.split(' ').map((part) => t(part)).join(' ') : t(label));
-                  const nonNum = ['Description', 'Date', 'Entry', 'Ref', 'Label', 'Partner', 'Account'].includes(label);
-                  return <th key={label} className={nonNum ? undefined : 'num'}>{text}</th>;
-                })}
-              </tr>
+              {leaf.report === 'depreciation' ? (
+                <>
+                  <tr>
+                    <th colSpan={5} />
+                    <th colSpan={4} className="num">{t('Assets')}</th>
+                    <th colSpan={4} className="num">{t('Depreciation')}</th>
+                    <th />
+                  </tr>
+                  <tr>
+                    <th>{t(reportFirstCol ?? '')}</th>
+                    <th>{t('Acquisition Date')}</th>
+                    <th>{t('First Depreciation')}</th>
+                    <th>{t('Method')}</th>
+                    <th>{t('Duration / Rate')}</th>
+                    <th className="num">{t('Opening')}</th>
+                    <th className="num">{t('Additions')}</th>
+                    <th className="num">{t('Disposals')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
+                    <th className="num">{t('Opening')}</th>
+                    <th className="num">{t('Additions')}</th>
+                    <th className="num">{t('Disposals')}</th>
+                    <th className="num">{t('Closing Balance')}</th>
+                    <th className="num">{t('Book Value')}</th>
+                  </tr>
+                </>
+              ) : (
+                <tr>
+                  <th>
+                    {isFollowUps && !isPrinting && (
+                      <>
+                        <input type="checkbox" aria-label={t('Select all')} checked={allFollowUpsSelected} onChange={toggleSelectAllFollowUps} />{' '}
+                      </>
+                    )}
+                    {t(reportFirstCol ?? '')}
+                  </th>
+                  {isTaxBoxes && detailComparison && <th>{t('Description')}</th>}
+                  {(detailComparison
+                    ? periods.flatMap((p) => (leaf.report === 'tax' ? ['Base', 'Tax'] : ['Debit', 'Credit', 'Balance']).map((label) => `${p.label} - ${t(label)}`))
+                    : periods && PERIODIC_BODY_REPORTS.has(leaf.report)
+                      ? (isTaxBoxes ? ['Description', ...periods.flatMap((p) => ['Base', 'Tax'].map((c) => `${p.label} - ${t(c)}`))] : periods.flatMap((p) => reportCols.map((c) => `${p.label} - ${t(typeof c === 'object' && c ? c.label : c)}`)))
+                      : data
+                        ? [...data.headers, ...(data.variance ? ['Variance', '%'] : [])]
+                        : reportCols
+                  ).map((c) => {
+                    const isRaw = typeof c === 'object' && c !== null && c.raw;
+                    const label = typeof c === 'object' && c !== null ? c.label : c;
+                    const text = isRaw ? label : (data ? label.split(' ').map((part) => t(part)).join(' ') : t(label));
+                    const nonNum = ['Description', 'Date', 'Entry', 'Ref', 'Label', 'Partner', 'Account'].includes(label);
+                    return <th key={label} className={nonNum ? undefined : 'num'}>{text}</th>;
+                  })}
+                </tr>
+              )}
             </thead>
             {detailComparison ? (
               <DetailComparison db={db} data={detailComparison} report={leaf.report} companyId={selectedCompany} variant={activeTaxVariant} taxIds={selectedTaxIds} money={fmtMoney} />
@@ -2446,7 +2707,7 @@ function ReportPage({ leaf, params }) {
                 sort={auditSort}
                 includePayments={auditPayments}
                 kind={deferredKind}
-                groupBy={isTrial ? trialGroupBy : isBudget ? budgetGroupBy : depreciationGroupBy}
+                groupBy={isTrial ? trialGroupBy : isBudget ? budgetGroupBy : isValuation ? valuationGroupBy : depreciationGroupBy}
                 budgetId={isBudget ? activeBudgetId : undefined}
                 journalId={leaf.report === 'inalterability' ? activeInalterabilityJournalId : undefined}
                 agedData={agedData}

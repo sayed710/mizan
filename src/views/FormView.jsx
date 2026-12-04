@@ -99,7 +99,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
     if (!isGroupFieldVisible(def, item, { db, current, stored, isNew, multiCompany })) return null;
     const field = def.fields[item];
     const itemReadonly = lockFor(def, readonly, item, current, db);
-    if (titled && ['one2many', 'text', 'html'].includes(field.type)) {
+    if (titled && ['one2many', 'text', 'html'].includes(field.type) && !field.showLabel) {
       const isReadonly = itemReadonly || fieldReadonly(field, current, db, fieldCtx);
       return <FieldInput key={item} db={db} model={model} fieldName={item} field={field} value={current[item]} onChange={set(item)} id={`f-${item}`} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={current} label={t(field.label)} isNew={isNew} stored={stored} />;
     }
@@ -399,6 +399,11 @@ function Chatter({ db, model, id, name }) {
             <div>
               <div className="msg-meta"><b>{m.author}</b> <time dateTime={m.date}>{new Date(m.date).toLocaleString(dateLocale)}</time></div>
               <div className="msg-body">{m.body}</div>
+              {Array.isArray(m.attachments) && m.attachments.length > 0 && (
+                <div className="msg-attachments">
+                  {m.attachments.map((att, idx) => <span key={`${att.name}-${idx}`} className="tag">{att.name}</span>)}
+                </div>
+              )}
             </div>
           </li>
         ))}
@@ -643,7 +648,8 @@ export function FormView({ leaf, id, base, params }) {
       if (shouldEmail && (!res?.emailIds || res.emailIds.includes(savedId))) {
         if (live) {
           try {
-            const out = await serverAction(endpoint, { model, id: savedId });
+            const emailPayload = res?.emailPayloads?.[savedId];
+            const out = await serverAction(endpoint, { model, id: savedId, ...(emailPayload ? { send: emailPayload } : {}) });
             if (out?.ok === false) throw new Error(out.error ?? t('Could not save changes'));
             setWizard(null);
             setError(null);
@@ -851,7 +857,7 @@ export function FormView({ leaf, id, base, params }) {
                         );
                       }
                       const resolvedPlaceholder = placeholder ?? (def.fields[f].placeholder ? t(def.fields[f].placeholder) : undefined);
-                      return (['one2many', 'text', 'html'].includes(def.fields[f].type)
+                      return (['one2many', 'text', 'html'].includes(def.fields[f].type) && !def.fields[f].showLabel
                         ? (
                           <FieldInput key={f} db={db} model={model} fieldName={f} field={def.fields[f]} value={current[f]} onChange={set(f)} id={`f-${f}`} record={current} label={t(def.fields[f].label)}
                             placeholder={resolvedPlaceholder} readonly={tabFieldReadonly(tabReadonly, def.fields[f], current, db, { isNew, stored })} isNew={isNew} stored={stored} />

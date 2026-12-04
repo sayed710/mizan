@@ -3,7 +3,7 @@
 // write account.move themselves can still complete sales and payslips.
 import { read } from '../src/orm.js';
 import { models } from '../src/models/index.js';
-import { closeSession, payCart } from '../src/models/pos.js';
+import { closeSession, payCart, posReceiptLines } from '../src/models/pos.js';
 
 const need = (allowed, model) => { if (allowed && !allowed.has(model)) throw new Error(`No access to ${model}`); };
 
@@ -35,7 +35,11 @@ export function runPosting(db, allowed, path, body = {}) {
       request_key: body.request_key ?? null,
       refund_of: body.refund_of ? Number(body.refund_of) : null,
     });
-    return { db: out.db, body: { id: out.id, name: out.name, total: out.total } };
+    const order = read(out.db, 'pos.order', out.id);
+    return {
+      db: out.db,
+      body: { id: out.id, name: out.name, total: out.total, receipt_lines: posReceiptLines(out.db, order) },
+    };
   }
   if (path === '/api/pos/refund') {
     need(allowed, 'pos.order');

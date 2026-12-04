@@ -1,3 +1,5 @@
+import { round } from './money.js';
+
 export function analyticAccountKey(id) {
   if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) throw new Error('Select a valid analytic account');
   return Number(id);
@@ -39,6 +41,29 @@ export function storedLineDistribution(line) {
 export function planOf(account) {
   if (!account?.plan_id) throw new Error('Analytic Plan is required');
   return `plan:${account.plan_id}`;
+}
+
+/**
+ * Allocate a base amount across analytic shares, grouping them by plan the way analytic
+ * posting does: every share is rounded on its own, and each plan then reconciles the
+ * difference between its rounded shares and its expected total on its largest share. The
+ * percentages of two plans therefore stay independent instead of competing for 100%.
+ */
+export function allocateAnalyticShares(base, shares) {
+  const amounts = shares.map((share) => round(base * share.pct / 100));
+  const plans = new Map();
+  shares.forEach((share, index) => {
+    const group = plans.get(share.plan) ?? [];
+    group.push({ index, pct: share.pct });
+    plans.set(share.plan, group);
+  });
+  for (const group of plans.values()) {
+    const largest = group.reduce((a, b) => (b.pct > a.pct ? b : a));
+    const expected = round(base * group.reduce((sum, item) => sum + item.pct, 0) / 100);
+    const total = group.reduce((sum, item) => sum + amounts[item.index], 0);
+    amounts[largest.index] = round(amounts[largest.index] + expected - total);
+  }
+  return amounts;
 }
 
 /** Convert a distribution object { [accountId]: percent } to ordered editor rows. */

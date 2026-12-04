@@ -118,7 +118,7 @@ test('depreciation report UI exposes Group By Asset Group, Depreciation Model, A
     const groupSelect = find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Group By');
     assert.ok(groupSelect, 'Group By select exists on Depreciation report');
     const optionValues = findAll(groupSelect, (n) => n.tagName === 'OPTION').map((o) => props(o)?.value);
-    assert.deepEqual(optionValues, ['', 'asset_group_id', 'model_id', 'account_asset_id', 'company_id']);
+    assert.deepEqual(optionValues, ['', 'asset_group_id', 'model_id', 'account_asset_id', 'company_id', 'analytic']);
 
     for (const [value, expectedGroupName] of [
       ['model_id', 'Server Model'],

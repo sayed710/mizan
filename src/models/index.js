@@ -382,9 +382,9 @@ const allApps = [
           { key: 'inventory-valuation', label: 'Inventory Valuation', type: 'report', report: 'valuation' },
         ] },
                 { label: 'Regularization Entries', children: [
-          { key: 'deferred-revenues', label: 'Deferred Revenues', model: 'account.deferral', domain: (r) => r.kind === 'revenue', defaults: { kind: 'revenue' } },
-          { key: 'deferred-expenses', label: 'Deferred Expenses', model: 'account.deferral', domain: (r) => r.kind === 'expense', defaults: { kind: 'expense' } },
-          { key: 'deferrals', label: 'Deferrals', model: 'account.deferral' },
+          { key: 'unrealized-currencies', label: 'Unrealized Currencies', type: 'report', report: 'unrealizedCurrencies' },
+          { key: 'deferred-revenue-report', label: 'Deferred Revenues', type: 'report', report: 'deferredRevenue' },
+          { key: 'deferred-expense-report', label: 'Deferred Expenses', type: 'report', report: 'deferredExpense' },
         ] },
                 { label: 'Sales', children: [
           { key: 'invoices-to-be-issued', label: 'Invoices To Be Issued', type: 'report', report: 'invoicesToBeIssued' },
@@ -414,10 +414,7 @@ const allApps = [
           { key: 'fiscal-report', label: 'Fiscal Report', type: 'report', report: 'fiscal' },
         ] },
                 { label: 'Management', children: [
-          { key: 'deferred-revenue-report', label: 'Deferred Revenue', type: 'report', report: 'deferredRevenue' },
-          { key: 'deferred-expense-report', label: 'Deferred Expense', type: 'report', report: 'deferredExpense' },
           { key: 'invoice-analysis', label: 'Invoice Analysis', model: 'account.invoice.report', view: 'pivot' },
-          { key: 'unrealized-currencies', label: 'Unrealized Currencies', type: 'report', report: 'unrealizedCurrencies' },
           { key: 'loans-analysis', label: 'Loans Analysis', type: 'report', report: 'loansAnalysis' },
           { key: 'cashflow-analysis', label: 'Cashflow Analysis', type: 'report', report: 'cashflowAnalysis' },
           { key: 'analytic-report', label: 'Analytic Report', type: 'report', report: 'analytic' },
@@ -426,6 +423,9 @@ const allApps = [
         ] },
       ] },
       { label: 'Configuration', children: [
+        { key: 'deferred-revenues', label: 'Deferred Revenues', model: 'account.deferral', domain: (r) => r.kind === 'revenue', defaults: { kind: 'revenue' }, hidden: true },
+        { key: 'deferred-expenses', label: 'Deferred Expenses', model: 'account.deferral', domain: (r) => r.kind === 'expense', defaults: { kind: 'expense' }, hidden: true },
+        { key: 'deferrals', label: 'Deferrals', model: 'account.deferral', hidden: true },
         { key: 'settings', label: 'Settings', type: 'settings' },
                 { label: 'Invoicing', children: [
           { key: 'payment-terms', label: 'Payment Terms', model: 'account.payment.term' },
@@ -506,7 +506,7 @@ const allApps = [
       { key: 'batches', label: 'Batch Transfers', model: 'stock.picking.batch' },
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
-      { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer' },
+      { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
       { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },

@@ -1,8 +1,9 @@
+import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { useEffect, useState } from 'react';
-import { models, viewsOf } from '../models/index.js';
+import { models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
 import { PagerButtons, readOptionalCols, SimulatedNote } from '../ui.jsx';
-import { commit, getDb, getUser, serverAction, useDb } from '../store.js';
+import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
 import { appOpen } from '../access.js';
 import { FollowUpBatchResultModal, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
@@ -48,6 +49,7 @@ export function parseRel(db, model, raw) {
 
 export function ActionView({ leaf, base, params }) {
   const db = useDb();
+  const uploadType = base === '#/accounting/bills' ? 'in_invoice' : base === '#/accounting/invoices' ? 'out_invoice' : null;
   const model = leaf.model;
   const def = models[model];
   const views = viewsOf(model);
@@ -76,6 +78,25 @@ export function ActionView({ leaf, base, params }) {
   });
   const activePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db, search.filters) : [];
   const filters = activePlanFilters.length ? [...(baseFilters ?? []), activePlanFilters] : baseFilters;
+  const relField = uploadType ? search.rel?.field : null;
+  const journalRel = relField === 'journal_id' ? search.rel : null;
+  const companyRel = relField === 'company_id' ? search.rel : null;
+  const ambiguousJournalRel = Boolean(journalRel?.ids?.length > 1);
+  const ambiguousCompanyRel = Boolean(companyRel?.ids?.length > 1);
+  const uploadJournalId = journalRel ? (ambiguousJournalRel ? journalRel.ids : journalRel.id) : null;
+  const uploadJournal = !ambiguousJournalRel && Number.isSafeInteger(uploadJournalId) && uploadJournalId > 0
+    ? read(db, 'account.journal', uploadJournalId)
+    : null;
+  const uploadCompanyId = companyRel
+    ? (ambiguousCompanyRel ? companyRel.ids : companyRel.id)
+    : journalRel
+      ? (uploadJournal?.company_id ?? currentCompany(db))
+      : currentCompany(db);
+  const moveUpload = useMoveUpload({
+    moveType: uploadType,
+    companyId: uploadCompanyId,
+    ...(journalRel ? { journalId: uploadJournalId } : {}),
+  });
   const [selected, setSelected] = useState(() => new Set());
   const [selectedImportJournalId, setSelectedImportJournalId] = useState('');
   const [wizard, setWizard] = useState(null);
@@ -84,13 +105,22 @@ export function ActionView({ leaf, base, params }) {
   const [isPrinting, setIsPrinting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const companyScope = db.settings?.allowed_company_ids?.join(',') ?? db.settings?.current_company_id ?? 1;
-  useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
+
+  // Pivot drill-down: only for account.invoice.report
+  const [drillState, setDrillState] = useState(null); // null = closed; { ids: Set, db }
+  const drillIds = drillState && drillState.db === db ? drillState.ids : null;
+  const [drillOffset, setDrillOffset] = useState(0);
 
   // Back to the first page whenever the search, grouping or view changes.
   const pageKey = JSON.stringify([search, view]);
   const [page, setPage] = useState({ key: pageKey, offset: 0 });
   const offset = page.key === pageKey ? page.offset : 0;
   const goTo = (to) => setPage({ key: pageKey, offset: to });
+
+  // Clear main selection and error only when company scope changes.
+  useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
+  // Reset drill panel on company scope or search/view changes.
+  useEffect(() => { setDrillState(null); }, [companyScope, pageKey]);
 
   const relQ = search.rel ? `&rel=${search.rel.field}:${search.rel.ids ? search.rel.ids.join(',') : search.rel.id}` : '';
   const needsArchived = Boolean(leaf.includeArchived ?? def.includeArchived)
@@ -101,11 +131,26 @@ export function ActionView({ leaf, base, params }) {
   const records = def.sort ? [...filtered].sort(def.sort) : filtered;
   // The "how to start" help belongs to a truly empty list, not to a search or filter that matched nothing.
   const narrowed = search.terms.length > 0 || search.filters.length > 0 || search.archived;
+
+  // Drill-down: filter current scoped records by drillIds set
+  const drillRecords = drillIds ? records.filter((r) => drillIds.has(r.id)) : [];
+  const drillWin = pageWindow(drillRecords.length, drillOffset);
+  const goToDrill = (to) => setDrillOffset(to);
+  const handleDrill = model === 'account.invoice.report'
+    ? (recs) => {
+        setDrillState({ ids: new Set(recs.map((r) => r.id)), db });
+        setDrillOffset(0);
+      }
+    : undefined;
   const open = (id) => {
     const target = def.openHash?.(records.find((r) => r.id === id));
     location.hash = target ?? `${base}/${id}?view=${view}${relQ}`;
   };
-  const newHref = def.readonly ? null : `${base}/new?view=${view}${relQ}`;
+  const user = getUser();
+  const canCreate = !def.readonly && (!isServer() || !user || user.isAdmin || !user.apps?.length
+    || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
+  const newHref = canCreate ? `${base}/new?view=${view}${relQ}` : null;
+  const canUpload = Boolean(uploadType && view === 'list' && newHref && !ambiguousJournalRel);
   const defaults = { ...leaf.defaults, ...(search.rel && models[model].fields[search.rel.field] ? { [search.rel.field]: search.rel.id } : {}) };
   const statementImport = model === 'account.bank.statement.line' && !!def.importFile;
   const importJournals = statementImport && !defaults.journal_id
@@ -136,9 +181,8 @@ export function ActionView({ leaf, base, params }) {
       <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={win.prev == null} nextDisabled={win.next == null} onPrev={() => goTo(win.prev)} onNext={() => goTo(win.next)} />
     </span>
   );
-  const user = getUser();
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
-    .filter((a) => (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
+    .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
   const applyActionResult = (res) => {
     if (res?.go) {
       if (res.db) commit(res.db);
@@ -161,7 +205,7 @@ export function ActionView({ leaf, base, params }) {
         getDb(),
         wizard.ids,
         hasEmail && live ? { ...values, live: true } : values,
-        { defaults: leaf?.defaults ?? {} },
+        { defaults: leaf?.defaults ?? {}, user },
       );
       const nextDb = res?.db ?? (res && !('db' in res) && !('go' in res) && !('message' in res) && !('results' in res) ? res : null);
       if (nextDb) {
@@ -181,7 +225,8 @@ export function ActionView({ leaf, base, params }) {
           for (const id of emailIds) {
             const recName = read(getDb(), model, id)?.name || `#${id}`;
             try {
-              const out = await serverAction(endpoint, { model, id });
+              const emailPayload = res?.emailPayloads?.[id];
+              const out = await serverAction(endpoint, { model, id, ...(emailPayload ? { send: emailPayload } : {}) });
               if (out?.ok === false) throw new Error(out.error ?? 'Could not save changes');
             } catch (e) {
               const classified = classifySendError(e);
@@ -252,7 +297,7 @@ export function ActionView({ leaf, base, params }) {
             );
           }
           if (action.wizard) {
-            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {} }) : action.wizard;
+            const spec = typeof action.wizard === 'function' ? action.wizard(getDb(), ids, { defaults: leaf?.defaults ?? {}, user }) : action.wizard;
             if (spec) {
               setWizard({ action, ids, allIds: ids, spec, error: null, hasRecordingError: false, recordingError: null });
               return;
@@ -278,7 +323,7 @@ export function ActionView({ leaf, base, params }) {
             if (duration == null) return;
             options = duration;
           }
-          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {} });
+          const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {}, user });
           if (res && typeof res.then === 'function') {
             return res.then(applyActionResult, (e) => alert(t(e.message)));
           }
@@ -333,15 +378,42 @@ export function ActionView({ leaf, base, params }) {
     );
   }
   return (
-    <main className="action">
+    <main className="action" onDragOver={(e) => { if (canUpload && e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={(e) => { if (canUpload && e.dataTransfer.files.length) { e.preventDefault(); moveUpload.upload(e.dataTransfer.files); } }}>
       <ControlPanel model={model} title={leaf.label} newHref={newHref} base={`${base}?${relQ.slice(1)}`.replace(/\?$/, '')}
-        view={view} search={search} setSearch={setSearch} extra={extra} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
+        view={view} search={search} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}
       {view === 'list' && <List key={leaf.key || model} db={db} model={model} records={records} open={open} selected={selected} setSelected={setSelected} groupBy={groupBy} page={win} list={listCols} optionalList={optionalList} listFields={listFields} listDecoration={listDecoration} optionalStorageKey={leaf.key ? `mizan-list-cols:${leaf.key}` : null} listLabels={listLabels} emptyHelp={narrowed ? null : leaf.emptyHelp ?? def.emptyHelp} />}
       {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} />}
-      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} />}
+      {view === 'pivot' && <Pivot key={groupBy.join()} db={db} model={model} records={records} groupBy={groupBy} onDrill={handleDrill} onAxisChange={model === 'account.invoice.report' ? () => setDrillState(null) : undefined} />}
+      {view === 'pivot' && drillIds && (
+        <section aria-label={t('Invoice Lines')}>
+          <div className="view-toolbar">
+            <strong>{t('Invoice Lines')}</strong>
+            <span className="pager" role="group" aria-label={t('Pager')}>
+              <span aria-live="polite">{drillWin.label} / {drillWin.total}</span>
+              <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={drillWin.prev == null} nextDisabled={drillWin.next == null} onPrev={() => goToDrill(drillWin.prev)} onNext={() => goToDrill(drillWin.next)} />
+            </span>
+            <button type="button" className="btn sm" onClick={() => setDrillState(null)}>{t('Close')}</button>
+          </div>
+          <List
+            key="invoice-report-drill"
+            db={db}
+            model={model}
+            records={drillRecords}
+            open={open}
+            selectable={false}
+            groupBy={[]}
+            page={drillWin}
+            list={listCols}
+            optionalList={optionalList}
+            listFields={listFields}
+            listDecoration={listDecoration}
+            listLabels={listLabels}
+          />
+        </section>
+      )}
       {view === 'calendar' && <CalendarView db={db} model={model} records={records} open={open} newHref={newHref} />}
       {view === 'gantt' && <Gantt db={db} model={model} records={records} open={open} />}
       {exporting && <ExportDialog db={db} model={model} records={selected.size ? records.filter((r) => selected.has(r.id)) : records}

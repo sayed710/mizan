@@ -370,15 +370,18 @@ function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
       const newInvoices = upserts[model].filter((move) => move?.move_type !== 'entry' && move?.state === 'posted'
         && storedById.get(move.id)?.state !== 'posted');
       for (const move of newInvoices) {
-        if (all.some((other) => other.id !== move.id && other.move_type !== 'entry' && other.state === 'posted' && other.name === move.name)) {
+        if (all.some((other) => other.id !== move.id && other.move_type !== 'entry' && other.state === 'posted'
+          && (other.company_id ?? 1) === (move.company_id ?? 1) && other.name === move.name)) {
           throw new ConflictError('This invoice number is already assigned; reload and post again to use the journal sequence');
         }
       }
     }
     const list = model === 'account.move' ? all.filter((record) => record.move_type === 'entry') : all;
     const was = new Map((stored[model] ?? []).map((r) => [r.id, r.name]));
-    // Only numbers this change set hands out can move; a record keeps the number it already had.
-    const genericUpserts = model === 'account.move' ? upserts[model].filter((record) => record.move_type === 'entry') : upserts[model];
+    // Only numbers this change set hands out can move; a record keeps the number it already had (unless explicitly resequenced).
+    const genericUpserts = model === 'account.move'
+      ? upserts[model].filter((record) => record.move_type === 'entry' && !(storedById.get(record.id)?.state === 'posted' && record.state === 'posted'))
+      : upserts[model];
     const incoming = new Set(genericUpserts.map((r) => r?.id).filter((id) => was.get(id) !== list.find((x) => x.id === id)?.name));
     const owner = new Map();
     // Records keeping their number claim it first.
@@ -814,8 +817,32 @@ function verifiedAutomaticEntryOrigins(seen, original, rec, changed) {
 function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted) {
   if (!m.field) return m;
   const { field, old_value: oldValue, new_value: newValue, ...rest } = m;
-  if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return rest;
   const fieldDef = models[m.model]?.fields?.[field];
+  if (fieldDef?.shouldTrack) {
+    if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return null;
+    if (JSON.stringify(storedRec[field]) === JSON.stringify(finalRec[field])) return null;
+    const eligible = Boolean(
+      fieldDef.shouldTrack(db, storedRec, finalRec, storedRec[field], finalRec[field])
+      || fieldDef.shouldTrack(afterDb, storedRec, finalRec, storedRec[field], finalRec[field]),
+    );
+    if (!eligible) return null;
+    const formatted = formatTrackingChange(db, m.model, field, storedRec[field], finalRec[field], afterDb);
+    if (!formatted) {
+      return null;
+    }
+    const { company_id: _clientCompanyId, ...cleanM } = m;
+    const ownedCompanyId = Number.isInteger(finalRec.company_id) && finalRec.company_id > 0 && storedRec.company_id === finalRec.company_id
+      ? finalRec.company_id
+      : null;
+    return {
+      ...cleanM,
+      ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
+      old_value: formatted.old_value.slice(0, 1000),
+      new_value: formatted.new_value.slice(0, 1000),
+      body: formatted.body.slice(0, 10000),
+    };
+  }
+  if (m.kind !== 'tracking' || !wasUpserted || !storedRec || !finalRec) return rest;
   const audited = Boolean(models[m.model]?.audited?.(db, storedRec) || models[m.model]?.audited?.(afterDb, finalRec));
   if (!fieldDef || !(fieldDef.tracking || audited)) return rest;
   if (JSON.stringify(storedRec[field]) === JSON.stringify(finalRec[field])) return rest;
@@ -873,9 +900,12 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (!current.has(raw.id) && raw.id > newIdLimit) throw new Error(`Invalid ${model} record`);
       const prior = current.get(raw.id);
       // Issued legal numbers belong to the server, even when an old client explicitly resubmits its provisional one.
+      // Explicit resequencing of already-posted account moves (with matching base name) is validated in invariant.
       const issued = SEQUENCED.includes(model) && sequencedName(model, prior?.name);
       const provisional = sequencedName(model, raw.name);
-      const submitted = issued && provisional?.[1] === issued[1] && raw.name !== prior.name ? {
+      const isExplicitResequence = model === 'account.move' && prior?.state === 'posted' && raw.state === 'posted'
+        && d.bases?.[model]?.[raw.id]?.name === prior.name && raw.name !== prior.name;
+      const submitted = issued && !isExplicitResequence && provisional?.[1] === issued[1] && raw.name !== prior.name ? {
         ...raw, name: prior.name,
         ...(Array.isArray(raw.line_ids) ? { line_ids: raw.line_ids.map((l) => l?.name === raw.name ? { ...l, name: prior.name } : l) } : {}),
       } : raw;
@@ -1226,8 +1256,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (m.source_model && (!source || m.model !== 'res.partner' || source.partner_id !== m.res_id || companyError(m.source_model, storedRecord(m.source_model, m.source_id), source))) throw new Error('Invalid message source');
       const wasUpserted = Boolean((d.upserts?.[m.model] ?? []).some((u) => u.id === m.res_id));
       const verified = stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasUpserted);
+      if (!verified) return null;
       return { ...verified, ...(source ? { company_id: source.company_id ?? 1 } : record && !SHARED_MODELS.has(m.model) ? { company_id: record.company_id || 1 } : m.model === 'account.account' && Number.isInteger(record?.company_id) && record.company_id > 0 ? { company_id: record.company_id } : {}), author: author ?? m.author, date: author ? new Date().toISOString() : m.date };
-    });
+    })
+    .filter(Boolean);
   // Company details, installed apps and Studio fields are admin-only; selections and favorites are not.
   const s = d.settings && typeof d.settings === 'object' ? d.settings : null;
   const company = s && ('current_company_id' in s || 'allowed_company_ids' in s)
@@ -1252,6 +1284,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         : db.settings.companies,
       uninstalled: Array.isArray(s.uninstalled) ? s.uninstalled.filter((x) => typeof x === 'string').slice(0, 200) : db.settings.uninstalled,
       customFields: Array.isArray(s.customFields) ? s.customFields.map(cleanCustomField).filter(Boolean).slice(0, 500) : db.settings.customFields,
+      ...(typeof s.group_warning_sale === 'boolean' ? { group_warning_sale: s.group_warning_sale } : {}),
       ...(typeof s.invoice_cash_rounding_enabled === 'boolean' ? { invoice_cash_rounding_enabled: s.invoice_cash_rounding_enabled } : {}),
     } : {}),
   };

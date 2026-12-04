@@ -392,6 +392,18 @@ function invoiceFrom(db, order, moveType, originField, options = {}) {
   return { db: syncInvoicedQty(next, read(next, 'account.move', id)), go: `#/accounting/${moveType === 'out_invoice' ? 'invoices' : 'bills'}/${id}` };
 }
 
+export function invoiceSelectedSalesOrders(db, ids) {
+  const uniqueIds = [...new Set(ids ?? [])];
+  if (!uniqueIds.length) throw new Error('Select a confirmed sales order');
+  let next = db;
+  for (const id of uniqueIds) {
+    const order = read(next, 'sale.order', id);
+    if (!order || !['sale', 'done'].includes(order.state)) throw new Error('Select a confirmed sales order');
+    next = invoiceFrom(next, order, 'out_invoice', 'sale_id').db;
+  }
+  return next;
+}
+
 const orderLines = (label, priceField = 'list_price') => {
   const base = productLines(label, priceField);
   return { ...base, onchange: (line, key, db, record) => {
@@ -531,6 +543,48 @@ export function defaultProductTaxes(db, vals) {
     supplier_taxes_id,
     supplier_tax_id: supplier_taxes_id[0] ?? null,
   };
+}
+
+export function saleCustomerWarnings(db, order) {
+  if (db?.settings?.group_warning_sale !== true) return [];
+  const companyId = order?.company_id ?? db.settings?.current_company_id ?? 1;
+  const companies = db?.records?.['res.company'] || [];
+  const inCompanyScope = (rec) => {
+    if (!rec) return false;
+    return rec.company_id == null || rec.company_id === false || rec.company_id === '' || rec.company_id === companyId;
+  };
+  const isEligibleContact = (c) => {
+    if (!inCompanyScope(c)) return false;
+    return !companies.some((co) => co.id !== companyId && co.partner_id === c.id);
+  };
+  const partner = order?.partner_id ? read(db, 'res.partner', order.partner_id) : null;
+  const parent = isEligibleContact(partner) && partner.parent_id ? read(db, 'res.partner', partner.parent_id) : null;
+  const candidates = isEligibleContact(partner) ? (isEligibleContact(parent) ? [partner, parent] : [partner]) : [];
+  const seen = new Set();
+  const warnings = [];
+  for (const p of candidates) {
+    const msg = typeof p.sale_warn_msg === 'string' ? p.sale_warn_msg.trim() : '';
+    if (!msg) continue;
+    const text = p.name ? `${p.name} - ${msg}` : msg;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    warnings.push({ key: `sale_warn_${p.id}`, level: 'warning', message: text });
+  }
+  const lines = order?.invoice_line_ids ?? order?.order_line ?? [];
+  for (const line of lines) {
+    if (!line || isSectionOrNote(line) || !line.product_id) continue;
+    const product = read(db, 'product', line.product_id);
+    if (!inCompanyScope(product)) continue;
+    const source = product.variant_of ? read(db, 'product', product.variant_of) : product;
+    if (!inCompanyScope(source)) continue;
+    const msg = typeof source.sale_line_warn_msg === 'string' ? source.sale_line_warn_msg.trim() : '';
+    if (!msg) continue;
+    const text = product.name ? `${product.name} - ${msg}` : msg;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    warnings.push({ key: `sale_product_warn_${product.id}`, level: 'warning', message: text });
+  }
+  return warnings;
 }
 
 export const salesModels = {
@@ -712,6 +766,7 @@ export const salesModels = {
       available_in_pos: { type: 'boolean', label: 'Available in POS' },
       can_be_expensed: { type: 'boolean', label: 'Can be Expensed' },
       invoice_policy: { type: 'selection', label: 'Invoicing Policy', options: [['order', 'Ordered quantities'], ['delivery', 'Delivered quantities']] },
+      sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', placeholder: 'Type a warning message…', showLabel: true, hideWhen: (r, db) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
       sale_tax: { type: 'float', label: 'Sales Tax %', hidden: true },
       purchase_tax: { type: 'float', label: 'Purchase Tax %', hidden: true },
       tax_id: { type: 'many2one', relation: 'account.tax', label: 'Sales Taxes', hidden: true },
@@ -838,7 +893,7 @@ export const salesModels = {
       smart: [{ label: 'Variants', model: 'product', field: 'variant_of', target: 'inventory/products' },
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },
@@ -1026,6 +1081,7 @@ export const salesModels = {
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables.
       warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
+      warnings: (r, db) => saleCustomerWarnings(db, r),
       groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
