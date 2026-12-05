@@ -125,7 +125,15 @@ test('refund reverses original rounding account even if rounding method changed,
     () => payOrder(inactiveAccDb, { lines: saleOrder.lines, method: cash.id, refund_of: saleOrder.id }),
     /Original POS rounding account belongs to another company or is inactive/
   );
-  const foreignAccDb = write(sale.db, 'account.account', profitAcc1, { company_id: 2 });
+  const co2 = create(sale.db, 'res.company', { name: 'Other Co' });
+  const foreignAcc = create(co2.db, 'account.account', { name: 'Foreign Profit', code: '450099', account_type: 'income_other', company_id: co2.id });
+  const foreignAccDb = {
+    ...foreignAcc.db,
+    records: {
+      ...foreignAcc.db.records,
+      'pos.order': foreignAcc.db.records['pos.order'].map((o) => o.id === saleOrder.id ? { ...o, rounding_account_id: foreignAcc.id } : o),
+    },
+  };
   assert.throws(
     () => payOrder(foreignAccDb, { lines: saleOrder.lines, method: cash.id, refund_of: saleOrder.id }),
     /Original POS rounding account belongs to another company or is inactive/

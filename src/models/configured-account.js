@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { read } from '../orm.js';
 
 /** Whether the global invoice cash rounding feature is enabled. Absent/legacy keys default to true so existing UI is preserved. */
@@ -7,7 +8,7 @@ export const invoiceCashRoundingEnabled = (db) => db?.settings?.invoice_cash_rou
 export function configuredAccount(db, id, company, role, owner, { allowArchived = false, rejectDeprecated = false } = {}) {
   const account = Number.isInteger(id) && read(db, 'account.account', id);
   if (!account || (!allowArchived && account.active === false) || (rejectDeprecated && account.deprecated)) throw new Error(`Configure the ${role} account on ${owner}`);
-  if (account.company_id && account.company_id !== (company ?? 1)) throw new Error(`The ${role} account on ${owner} belongs to another company`);
+  if (!accountInCompany(account, company ?? 1)) throw new Error(`The ${role} account on ${owner} belongs to another company`);
   return account.id;
 }
 

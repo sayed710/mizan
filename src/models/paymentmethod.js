@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { create, read, search, unlink, write } from '../orm.js';
 import { commercialPartnerId } from './common.js';
 import { defaultPaymentJournalId, isReconcilableAccount } from './ledger.js';
@@ -135,7 +136,7 @@ export function paymentAccountError(db, accountId, companyId) {
   if (!accountId) return null;
   const account = read(db, 'account.account', accountId);
   if (!account || account.active === false) return 'Select an active outstanding account';
-  if (account.company_id && account.company_id !== companyId) return 'Outstanding account must belong to the journal company';
+  if (!accountInCompany(account, companyId)) return 'Outstanding account must belong to the journal company';
   if (!isReconcilableAccount(account)) return 'Outstanding account must be reconcilable';
   return null;
 }
@@ -144,7 +145,7 @@ export function paymentAccountError(db, accountId, companyId) {
 export function methodLineAccountDomain(account, line, db) {
   const journal = line?.journal_id && db ? read(db, 'account.journal', line.journal_id) : null;
   const companyId = journal?.company_id ?? line?.company_id ?? 1;
-  return account.active !== false && isReconcilableAccount(account) && (!account.company_id || account.company_id === companyId);
+  return account.active !== false && isReconcilableAccount(account) && accountInCompany(account, companyId);
 }
 
 /** Block deletion of any payment method line referenced by a posted payment (stored or staged). */

@@ -238,7 +238,8 @@ test('company down payment account is snapshotted on advances and deductions wit
 test('company down payment account rejects missing and other-company accounts', () => {
   let db = seed();
   assert.throws(() => write(db, 'res.company', 1, { down_payment_account_id: 999999 }), /down payment account/i);
-  const foreign = create(db, 'account.account', { code: '220999', name: 'Other company deposits', account_type: 'liability_current', company_id: 2 });
+  const c2 = create(db, 'res.company', { name: 'Other company' });
+  const foreign = create(c2.db, 'account.account', { code: '220999', name: 'Other company deposits', account_type: 'liability_current', company_id: c2.id });
   db = foreign.db;
   assert.throws(() => write(db, 'res.company', 1, { down_payment_account_id: foreign.id }), /down payment account/i);
 });

@@ -1,4 +1,5 @@
 // Reconciliation models: rules that match bank statement lines and either match invoices or book a write-off.
+import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { currentCompany } from './company.js';
@@ -280,7 +281,7 @@ export function counterpartTaxLines(db, {
       if (row.account_id) {
         const account = read(db, 'account.account', row.account_id);
         if (!account || account.active === false) throw new Error('Tax account does not exist or is inactive');
-        if (account.company_id && account.company_id !== compId) throw new Error('Tax account belongs to another company');
+        if (!accountInCompany(account, compId)) throw new Error('Tax account belongs to another company');
       }
     }
   }
@@ -398,7 +399,7 @@ function writeOff(db, rule, line) {
     const account = read(db, 'account.account', counterpart.account_id);
     if (!counterpart.account_id) throw new Error(`Configure the counterpart account on reconciliation model ${rule.name}`);
     if (!account || account.active === false) throw new Error(`Unknown account in reconciliation model ${rule.name}`);
-    if (account.company_id && account.company_id !== company) throw new Error('Reconciliation account belongs to another company');
+    if (!accountInCompany(account, company)) throw new Error('Reconciliation account belongs to another company');
   }
   const partner_id = line.partner_id ?? null;
   const companyValue = line.open_amount ?? statementCompanyAmount(db, line);
@@ -707,7 +708,7 @@ function guardReconcileModel(db, before, rule) {
     }
     if (line.account_id) {
       const account = read(db, 'account.account', line.account_id);
-      if (!account || account.active === false || (account.company_id && account.company_id !== rule.company_id)) {
+      if (!account || account.active === false || !accountInCompany(account, rule.company_id)) {
         return 'Reconciliation accounts must be active and belong to the model company';
       }
     }
@@ -818,7 +819,7 @@ export const reconcileModels = {
         fields: {
           sequence: { type: 'integer', label: 'Sequence', widget: 'handle' },
           partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', domain: (p, r) => p.active !== false && (!r?.company_id || !p.company_id || p.company_id === r.company_id) },
-          account_id: { type: 'many2one', relation: 'account.account', label: 'Account', domain: (a, r) => a.active !== false && (!r?.company_id || !a.company_id || a.company_id === r.company_id) },
+          account_id: { type: 'many2one', relation: 'account.account', label: 'Account', domain: (a, r) => a.active !== false && (!r?.company_id || accountInCompany(a, r.company_id)) },
           amount_type: {
             type: 'selection',
             label: 'Amount Type',

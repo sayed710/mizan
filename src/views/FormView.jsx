@@ -55,6 +55,8 @@ function withComputed(model, vals, db) {
   return out;
 }
 
+const isFieldAdminLocked = (field) => Boolean(field?.adminOnly && isServer() && !getUser()?.isAdmin);
+
 function Field({ db, model, name, label: labelOverride, value, onChange, readonly, record, isNew = false, stored = null }) {
   const field = models[model].fields[name];
   const id = `f-${name}`;
@@ -62,7 +64,7 @@ function Field({ db, model, name, label: labelOverride, value, onChange, readonl
   const required = fieldRequired(field, record, db, isNew);
   const text = <>{label}{required && <span className="req" aria-hidden="true">*</span>}</>;
   const fieldCtx = { isNew, stored };
-  const isReadonly = readonly || fieldReadonly(field, record, db, fieldCtx);
+  const isReadonly = readonly || fieldReadonly(field, record, db, fieldCtx) || isFieldAdminLocked(field);
   const resolvedValue = field.valueFallback && !(value?.length) ? field.valueFallback(record) : value;
   return (
     <div className="field">
@@ -100,7 +102,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
     const field = def.fields[item];
     const itemReadonly = lockFor(def, readonly, item, current, db);
     if (titled && ['one2many', 'text', 'html'].includes(field.type) && !field.showLabel) {
-      const isReadonly = itemReadonly || fieldReadonly(field, current, db, fieldCtx);
+      const isReadonly = itemReadonly || fieldReadonly(field, current, db, fieldCtx) || isFieldAdminLocked(field);
       return <FieldInput key={item} db={db} model={model} fieldName={item} field={field} value={current[item]} onChange={set(item)} id={`f-${item}`} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={current} label={t(field.label)} isNew={isNew} stored={stored} />;
     }
     return <Field key={item} db={db} model={model} name={item} value={current[item]} onChange={set(item)} readonly={itemReadonly} record={current} isNew={isNew} stored={stored} />;
@@ -108,7 +110,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
   if (item && Array.isArray(item.fields)) {
     const visibleFields = item.fields.filter((f) => isGroupFieldVisible(def, f, { db, current, stored, isNew, multiCompany }));
     if (!visibleFields.length) return null;
-    const isRowReadonly = visibleFields.every((f) => lockFor(def, readonly, f, current, db) || fieldReadonly(def.fields[f], current, db, fieldCtx));
+    const isRowReadonly = visibleFields.every((f) => lockFor(def, readonly, f, current, db) || fieldReadonly(def.fields[f], current, db, fieldCtx) || isFieldAdminLocked(def.fields[f]));
     const isOrJoin = item.join === 'or';
     let fieldsToRender = visibleFields;
     if (isRowReadonly && isOrJoin) {
@@ -116,7 +118,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
       fieldsToRender = populated.length ? populated : [visibleFields[0]];
     }
     const first = def.fields[fieldsToRender[0]];
-    const firstReadonly = lockFor(def, readonly, fieldsToRender[0], current, db) || fieldReadonly(first, current, db, fieldCtx);
+    const firstReadonly = lockFor(def, readonly, fieldsToRender[0], current, db) || fieldReadonly(first, current, db, fieldCtx) || isFieldAdminLocked(first);
     const labelText = t(item.label ?? first.label);
     return (
       <div key={item.key ?? visibleFields[0]} className="field">
@@ -124,7 +126,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
         <div className={`field-value field-pair${item.inline ? ' field-inline' : ''}`}>
           {fieldsToRender.map((f, idx) => {
             const fd = def.fields[f];
-            const isRo = lockFor(def, readonly, f, current, db) || fieldReadonly(fd, current, db, fieldCtx);
+            const isRo = lockFor(def, readonly, f, current, db) || fieldReadonly(fd, current, db, fieldCtx) || isFieldAdminLocked(fd);
             const sep = (isRowReadonly && isOrJoin) ? null : (idx > 0 ? (item.joins ? item.joins[idx - 1] : item.join) : null);
             return (
               <Fragment key={f}>
@@ -807,7 +809,7 @@ export function FormView({ leaf, id, base, params }) {
               {Array.isArray(def.form.titleFields)
                 ? <div className="field-pair">{def.form.titleFields.map((f) => {
                     const fd = def.fields[f];
-                    return <FieldInput key={f} db={db} model={model} fieldName={f} field={fd} value={current[f]} onChange={set(f)} id={`f-${f}`} readonly={locked || fieldReadonly(fd, current, db, { isNew, stored })} record={current} label={t(fd.label)} placeholder={t(fd.placeholder ?? fd.label)} isNew={isNew} stored={stored} />;
+                    return <FieldInput key={f} db={db} model={model} fieldName={f} field={fd} value={current[f]} onChange={set(f)} id={`f-${f}`} readonly={locked || fieldReadonly(fd, current, db, { isNew, stored }) || isFieldAdminLocked(fd)} record={current} label={t(fd.label)} placeholder={t(fd.placeholder ?? fd.label)} isNew={isNew} stored={stored} />;
                   })}</div>
                 : titleField.readonly || titleField.compute
                   ? <h2>{isNew ? t('Draft') : displayTitle}</h2>

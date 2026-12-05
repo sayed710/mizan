@@ -1,9 +1,19 @@
 // @ts-check
 // Opening balances helper (FX-13): create/update the company's draft opening move.
-import { create, read, write } from '../orm.js';
+import { accountCompanyIds } from './account-company.js';
+import { create, getActiveCompany, read, write } from '../orm.js';
 import { fiscalYearStart } from './ledger.js';
 import { today } from './common.js';
 import { companyCurrencyRecord, roundCurrency } from '../money.js';
+
+/** Resolve the company whose opening move holds `account`'s opening balance. */
+export function openingCompanyId(db, account) {
+  const ids = accountCompanyIds(account);
+  if (ids.length === 1) return ids[0];
+  const activeCo = db?.settings?.current_company_id ?? getActiveCompany() ?? 1;
+  if (ids.length === 0 || ids.includes(activeCo)) return activeCo;
+  return ids[0];
+}
 
 /** Resolve the opening move for a company (or null). */
 function openingMove(db, companyId) {
@@ -27,7 +37,8 @@ function openingMove(db, companyId) {
 export function setOpeningBalance(db, accountId, { debit = 0, credit = 0, companyId = null } = {}) {
   const account = read(db, 'account.account', accountId);
   if (!account) throw new Error('Account not found');
-  const cId = companyId ?? account.company_id ?? 1;
+  // The selected company holds the balance when assigned; otherwise fall back to the account's primary company.
+  const cId = companyId ?? openingCompanyId(db, account);
   const company = read(db, 'res.company', cId);
   if (!company) throw new Error('Company not found');
 
@@ -117,9 +128,14 @@ export function setOpeningBalance(db, accountId, { debit = 0, credit = 0, compan
   return next;
 }
 
-/** The account's opening debit and credit, read from its company's opening move. */
-export function openingAmounts(db, account) {
-  const move = openingMove(db, account.company_id ?? 1);
+/** The account's opening debit and credit, read from its selected or primary company's opening move. */
+export function openingAmounts(db, account, companyId = null) {
+  const companies = db?.records?.['res.company'] ?? [];
+  if (!companyId && !companies.some((c) => c.account_opening_move_id)) {
+    return { debit: 0, credit: 0 };
+  }
+  const cId = companyId ?? openingCompanyId(db, account);
+  const move = openingMove(db, cId);
   return (move?.line_ids ?? []).filter((l) => l.account_id === account.id).reduce((sum, l) => ({
     debit: sum.debit + (Number(l.debit) || 0),
     credit: sum.credit + (Number(l.credit) || 0),

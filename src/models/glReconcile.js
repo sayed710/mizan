@@ -1,4 +1,5 @@
 // General-ledger reconciliation: account.partial.reconcile model, FIFO matching, write-off, and non-reversing unreconcile.
+import { accountInCompany } from './account-company.js';
 import { create, read, write } from '../orm.js';
 import { companyCurrencyRecord, documentCurrency, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { sameCommercialPartner, today, validDate } from './common.js';
@@ -730,7 +731,7 @@ function validateWriteoffOptions(db, writeoff, { companyId, accountId, net, ownC
   if (!writeoff.accountId) throw new Error('Select a write-off account');
   const woAccount = read(db, 'account.account', Number(writeoff.accountId));
   if (!woAccount || woAccount.active === false || woAccount.deprecated
-    || (woAccount.company_id && woAccount.company_id !== companyId)
+    || !accountInCompany(woAccount, companyId)
     || woAccount.id === accountId
     || ['asset_receivable', 'liability_payable', 'off_balance'].includes(woAccount.account_type)) {
     throw new Error('Select an active write-off counterpart account belonging to this company');

@@ -1,4 +1,5 @@
 // Automatic journal entries from Journal Items: post draft entries, Move to Account (change_account), and Change Period (change_period).
+import { accountInCompany } from './account-company.js';
 import { postNote, read, search, write } from '../orm.js';
 import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from '../money.js';
 import { today, validDate } from './common.js';
@@ -116,7 +117,7 @@ function resolveCompanyTargetAccount(db, accountId, companyId, errorMessage, { d
   const id = Number(accountId);
   const acc = Number.isInteger(id) && id > 0 ? read(db, 'account.account', id) : null;
   if (!acc || acc.active === false || acc.deprecated || disallowTypes.includes(acc.account_type)
-    || (acc.company_id && acc.company_id !== companyId)) {
+    || !accountInCompany(acc, companyId)) {
     throw new Error(errorMessage);
   }
   return acc;

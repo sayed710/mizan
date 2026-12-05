@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
@@ -225,7 +226,7 @@ function downPaymentLines(db, order, method, input) {
   const company = read(db, 'res.company', order.company_id ?? 1);
   const configured = company?.down_payment_account_id;
   const accountRecord = configured ? read(db, 'account.account', configured) : null;
-  if (!accountRecord || accountRecord.active === false || (accountRecord.company_id && accountRecord.company_id !== (order.company_id ?? 1))) throw new Error(`Configure the down payment account on company ${company?.name ?? order.company_id ?? 1}`);
+  if (!accountRecord || accountRecord.active === false || !accountInCompany(accountRecord, order.company_id ?? 1)) throw new Error(`Configure the down payment account on company ${company?.name ?? order.company_id ?? 1}`);
   // The invoice copies the order's fiscal position, so the configured account is mapped once here and posts as stored.
   const account = mapLineAccount(db, order, accountRecord.id);
   const lines = order.order_line.filter((l) => Number(l.qty) > 0).map(({ qty_invoiced, qty_delivered, sale_line_key, purchase_method, product_id, uom_id, ...line }) => ({
@@ -485,7 +486,7 @@ const EXCLUDED_PRODUCT_ACCOUNT_TYPES = new Set([
 const productAccountDomain = (account, product) => (
   account.active !== false
   && !EXCLUDED_PRODUCT_ACCOUNT_TYPES.has(account.account_type)
-  && (!account.company_id || !product?.company_id || account.company_id === product.company_id)
+  && (!product?.company_id || accountInCompany(account, product.company_id))
 );
 const productTaxDomain = (use) => (tax, product) => (
   tax.active !== false

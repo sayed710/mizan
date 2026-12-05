@@ -23,7 +23,7 @@ import { companyCurrencyRecord, findCompanyCurrencyRecord, roundCurrency } from 
 import { downloadXlsx } from '../xlsx.js';
 import { downloadCsv } from '../csv.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
-import { currentCompany, documentCompany } from '../models/company.js';
+import { accountInCompany, currentCompany, documentCompany } from '../models/company.js';
 import { markAsReviewed } from '../models/accounting.js';
 import { automaticEntryDefaults, canChangePeriod, canMoveToAccount, canPostJournalItems, changePeriod, moveToAccount, postJournalItems } from '../models/automaticEntry.js';
 
@@ -395,8 +395,9 @@ export function JournalItems({ leaf = {} } = {}) {
   // Same company scope as accountBalance: the account's company, else the reconciled move's, else current one.
   const filterAccount = accountFilter ? read(db, 'account.account', accountFilter) : null;
   const filterMove = reconciledOf ? read(db, 'account.move', reconciledOf) : null;
+  const activeAccountCompany = scopedCompanyParam ?? db.settings?.current_company_id ?? 1;
   const reportCompany = filterAccount
-    ? (filterAccount.company_id ?? scopedCompanyParam ?? db.settings?.current_company_id ?? 1)
+    ? (accountInCompany(filterAccount, activeAccountCompany) ? activeAccountCompany : (filterAccount.company_id ?? activeAccountCompany))
     : filterMove
       ? (filterMove.company_id ?? scopedCompanyParam ?? db.settings?.current_company_id ?? 1)
       : (scopedCompanyParam ?? null);
@@ -777,7 +778,7 @@ export function JournalItems({ leaf = {} } = {}) {
         {action === 'Change Period' && <label>{t('Percentage')} <input required type="number" step="any" min="0.01" max="100" value={percentage} onChange={(e) => setPercentage(e.target.value)} /></label>}
         {(action === 'Reconcile' || action === 'Write Off') && <label>{t('Amount in Invoice Currency')} <input required={action === 'Write Off'} type="number" step="any" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder={t('Available balance')} /></label>}
         {['Move to Account', 'Change Period'].includes(action) && <>
-          <label>{t(action === 'Move to Account' ? 'Destination Account' : 'Accrual Account')} <select required value={accountId} onChange={(e) => setAccountId(e.target.value)}><option value="">{t('Select an account')}</option>{(db.records['account.account'] ?? []).filter((a) => a.active !== false && !a.deprecated && (!a.company_id || a.company_id === wizardCompanyId) && (action === 'Move to Account' || !['asset_receivable', 'liability_payable', 'off_balance'].includes(a.account_type))).map((a) => <option key={a.id} value={a.id}>{a.code ? `${a.code} ${a.name}` : a.name}</option>)}</select></label>
+          <label>{t(action === 'Move to Account' ? 'Destination Account' : 'Accrual Account')} <select required value={accountId} onChange={(e) => setAccountId(e.target.value)}><option value="">{t('Select an account')}</option>{(db.records['account.account'] ?? []).filter((a) => a.active !== false && !a.deprecated && accountInCompany(a, wizardCompanyId) && (action === 'Move to Account' || !['asset_receivable', 'liability_payable', 'off_balance'].includes(a.account_type))).map((a) => <option key={a.id} value={a.id}>{a.code ? `${a.code} ${a.name}` : a.name}</option>)}</select></label>
           <label>{t('Journal')} <select required value={journalId} onChange={(e) => setJournalId(e.target.value)}><option value="">{t('Select a journal')}</option>{(db.records['account.journal'] ?? []).filter((j) => j.active !== false && j.type === 'general' && (j.company_id ?? 1) === wizardCompanyId).map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
         </>}
         {(action === 'Write Off' || action === 'Reconcile with write-off') && <>

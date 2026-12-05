@@ -1,4 +1,5 @@
 // Timesheet validation, timers and service delivery, preserving invoice analytics.
+import { accountInCompany } from './account-company.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, today } from './common.js';
 import { currentActor } from './authority.js';
@@ -41,7 +42,7 @@ export function timesheetGuard(db, before, after, ctx) {
     && (before.amount !== after.amount || before.general_account !== after.general_account || before.move_id !== after.move_id || before.category !== after.category)) return 'Generated analytic amounts and accounts are read-only';
   if (after.general_account) {
     const account = read(db, 'account.account', after.general_account);
-    if (!account || (account.company_id && account.company_id !== (after.company_id ?? 1))) return 'Select a general account belonging to the line company';
+    if (!account || !accountInCompany(account, after.company_id ?? 1)) return 'Select a general account belonging to the line company';
   }
   if (!isTimesheet(after)) return null;
   if (!Number.isFinite(Number(after.unit_amount)) || Number(after.unit_amount) < 0) return 'Hours must be a non-negative number';

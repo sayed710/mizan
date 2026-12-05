@@ -1,4 +1,5 @@
 // Bank reconciliation: statement lines matched to open invoices/bills, or booked directly to an account.
+import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { monthFilters, shiftMonth, today } from './common.js';
 import { bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
@@ -21,7 +22,7 @@ const suppliedBankMoveError = 'A bank entry cannot be supplied when creating a t
 
 const inboundTypes = ['out_invoice', 'in_refund'];
 const outboundTypes = ['in_invoice', 'out_refund'];
-export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && (!account.company_id || account.company_id === company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
+export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && accountInCompany(account, company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
 
 /** Why this line cannot settle this invoice/bill. */
 export function matchError(db, line, move) {
@@ -1287,7 +1288,7 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       const writeoff = read(db, 'account.move', allocation.writeoff_move_id);
       const account = read(db, 'account.account', after.writeoff_account_id);
       const items = (writeoff?.line_ids ?? []).filter((l) => l.account_id === after.writeoff_account_id && l.name === after.writeoff_label && l.partner_id === invoice?.partner_id);
-      if (after.writeoff_move_id !== allocation.writeoff_move_id || !(invoice?.payments ?? []).some((p) => p.move_id === allocation.writeoff_move_id && !p.reversed) || !account || (account.company_id && account.company_id !== company) || writeoff?.journal_id !== bankEntry.journal_id || items.length !== 1 || round(incoming ? items[0].debit : items[0].credit) !== statementCompanyAmount(db, after, Number(after.writeoff_amount))) return 'The matched document must link to its write-off entry';
+      if (after.writeoff_move_id !== allocation.writeoff_move_id || !(invoice?.payments ?? []).some((p) => p.move_id === allocation.writeoff_move_id && !p.reversed) || !account || !accountInCompany(account, company) || writeoff?.journal_id !== bankEntry.journal_id || items.length !== 1 || round(incoming ? items[0].debit : items[0].credit) !== statementCompanyAmount(db, after, Number(after.writeoff_amount))) return 'The matched document must link to its write-off entry';
     }
     if (allocation.payment_move_id !== after.bank_move_id) {
       const items = (entry?.line_ids ?? []).filter((l) => l.account_id === suspense);
@@ -1554,7 +1555,7 @@ function lineGuard(db, before, after, ctx = null) {
     if (journal?.company_id && journal.company_id !== company) return 'The matched entry journal belongs to another company';
     if ((move.line_ids ?? []).some((l) => {
       const account = read(db, 'account.account', l.account_id);
-      return account?.company_id && account.company_id !== company;
+      return account && !accountInCompany(account, company);
     })) return 'A matched entry account belongs to another company';
     if ((db.records['account.payment'] ?? []).some((p) => p.move_id === id && (p.company_id ?? 1) !== company)) return 'The linked payment belongs to another company';
   }

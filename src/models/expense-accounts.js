@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { read } from '../orm.js';
 import { round } from '../money.js';
 import { productProperty } from './productconfig-helpers.js';
@@ -21,7 +22,7 @@ export function expenseDebits(db, report, expenses, postingJournal = null) {
   return expenses.flatMap((line) => {
     const product = read(db, 'product', line.product_id);
     const account = read(db, 'account.account', productProperty(db, product, 'property_account_expense_id') ?? journal.default_account_id);
-    if (!account || account.active === false || (account.company_id && account.company_id !== company)) throw new Error('Configure the expense account on the product, category or expense journal');
+    if (!account || account.active === false || !accountInCompany(account, company)) throw new Error('Configure the expense account on the product, category or expense journal');
     const tax = Number(line.tax) && line.tax_id ? read(db, 'account.tax', line.tax_id) : null;
     if (Number(line.tax) && !tax) throw new Error(`Configure the expense tax on ${line.name || 'the expense'}`);
     if (tax && (tax.type_tax_use !== 'purchase' || tax.amount_type !== 'percent' || Number(tax.amount) !== Number(line.tax) || (tax.company_id && tax.company_id !== company))) throw new Error('Configure the expense tax and its account');
@@ -47,7 +48,7 @@ export function expenseDebits(db, report, expenses, postingJournal = null) {
     }
     const taxLines = splits.map(({ row, amount, base: taxBase }) => {
       const taxAccount = read(db, 'account.account', row.account_id ?? account.id);
-      if (!taxAccount || taxAccount.active === false || (taxAccount.company_id && taxAccount.company_id !== company)) throw new Error('Configure the expense tax and its account');
+      if (!taxAccount || taxAccount.active === false || !accountInCompany(taxAccount, company)) throw new Error('Configure the expense tax and its account');
       return { account: taxAccount.id, debit: Math.max(amount, 0), credit: Math.max(-amount, 0), tax_id: tax.id, tax_name: tax.name, tax_side: 'purchase', tax_base: taxBase, tax_tag_ids: row.tag_ids ?? [], use_in_tax_closing: row.use_in_tax_closing !== false };
     });
     const baseTags = taxRepartitionLine(tax, 'invoice', 'base')?.tag_ids ?? [];

@@ -52,7 +52,7 @@ test('the hard lock date can only move forward through sync', () => {
 });
 
 test('account.account audit ownership on local/server create, delete, shared, and company view', () => {
-  const base = seed();
+  const base = create(seed(), 'res.company', { name: 'Company 2' }).db;
   // Locally owned account (company_id: 2)
   const { db: withOwned, id: ownedId } = create(base, 'account.account', { code: '9920', name: 'Local Co2', account_type: 'asset_cash', company_id: 2 });
   assert.equal(messagesOf(withOwned, 'account.account', ownedId)[0].company_id, 2);

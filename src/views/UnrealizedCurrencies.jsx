@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { read } from '../orm.js';
 import { companyCurrencyRecord } from '../money.js';
 import { today } from '../models/common.js';
-import { currentCompany, documentCompany } from '../models/company.js';
+import { accountInCompany, currentCompany, documentCompany } from '../models/company.js';
 import { rateAt } from '../models/currency.js';
 import { foreignBalanceReport, revalueForeignBalances } from '../models/closing.js';
 import { commit, getDb, useDb } from '../store.js';
@@ -118,7 +118,7 @@ export function UnrealizedCurrencies() {
         {wizardCompany && <p className="muted"><strong>{t('Company')}:</strong> {wizardCompany.name}</p>}
         <label>{t('Date')} <input type="date" value={wizard.date} onChange={(e) => setWizard({ ...wizard, date: e.target.value })} /></label>
         {[['journalId', 'Revaluation Journal', 'account.journal'], ['expenseAccountId', 'Expense Provision Account', 'account.account'], ['incomeAccountId', 'Income Provision Account', 'account.account']].map(([field, label, model]) => <label key={field}>{t(label)} <select value={wizard[field]} onChange={(e) => setWizard({ ...wizard, [field]: Number(e.target.value) || '' })}>
-          <option value="">{t('None')}</option>{(db.records[model] ?? []).filter((r) => r.active !== false && (!r.company_id || r.company_id === wizard.companyId) && (model !== 'account.journal' || r.type === 'general')).map((r) => <option key={r.id} value={r.id}>{r.code ? `${r.code} ${r.name}` : r.name}</option>)}
+          <option value="">{t('None')}</option>{(db.records[model] ?? []).filter((r) => r.active !== false && (model === 'account.account' ? accountInCompany(r, wizard.companyId) : (!r.company_id || r.company_id === wizard.companyId)) && (model !== 'account.journal' || r.type === 'general')).map((r) => <option key={r.id} value={r.id}>{r.code ? `${r.code} ${r.name}` : r.name}</option>)}
         </select></label>)}
         <h3>{t('Preview')}</h3>{previewError && <p role="alert">{t(previewError)}</p>}
         {!previewError && !preview.length && <p className="muted">{t('No adjustment lines to post.')}</p>}

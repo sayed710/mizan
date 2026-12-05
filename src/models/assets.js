@@ -1,4 +1,5 @@
 // Fixed assets: depreciation boards and their posting.
+import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write } from '../orm.js';
 import { addDays, subtotal, today, validDate } from './common.js';
 import { journalId, journalItemIdentity, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
@@ -167,10 +168,10 @@ function hasAssetReversal(db, moveId) {
     && JSON.stringify((reversals[0].line_ids ?? []).map((line) => signature(line)).sort()) === JSON.stringify(expected);
 }
 const isActiveCompanyAccount = (account, company = 1) => Boolean(
-  account && account.active !== false && !account.deprecated && (!account.company_id || account.company_id === company),
+  account && account.active !== false && !account.deprecated && accountInCompany(account, company),
 );
 const isValidFixedAssetAccount = (account, company = 1) => Boolean(
-  account && account.active !== false && (!account.company_id || account.company_id === company) && account.account_type === 'asset_fixed',
+  account && account.active !== false && accountInCompany(account, company) && account.account_type === 'asset_fixed',
 );
 
 function requireAssetAccount(db, asset, field, label) {
@@ -179,7 +180,7 @@ function requireAssetAccount(db, asset, field, label) {
   if (!id) throw new Error(`Configure the ${label} account on asset ${asset.name}`);
   const acc = read(db, 'account.account', id);
   if (!acc || acc.active === false) throw new Error(`Configure the ${label} account on asset ${asset.name}`);
-  if (acc.company_id && acc.company_id !== company) throw new Error(`${label} account ${acc.code || acc.name} belongs to another company`);
+  if (!accountInCompany(acc, company)) throw new Error(`${label} account ${acc.code || acc.name} belongs to another company`);
   return acc;
 }
 
@@ -231,7 +232,7 @@ export function assetAccountGuard(db, _before, asset) {
   for (const field of ['account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id']) {
     if (!asset[field]) continue;
     const account = read(db, 'account.account', asset[field]);
-    if (!account || account.active === false || (account.company_id && account.company_id !== (asset.company_id ?? 1))) return 'Asset accounts must be active and belong to the asset company';
+    if (!account || account.active === false || !accountInCompany(account, asset.company_id ?? 1)) return 'Asset accounts must be active and belong to the asset company';
   }
   return null;
 }
@@ -1449,7 +1450,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   const companyRecord = read(db, 'res.company', company);
   const disposalAccount = loss > 0 ? (lossAccountId ?? companyRecord?.loss_account_id) : loss < 0 ? (gainAccountId ?? companyRecord?.gain_account_id) : null;
   const disposalRecord = disposalAccount && read(db, 'account.account', disposalAccount);
-  if (loss && (!disposalRecord || disposalRecord.active === false || (disposalRecord.company_id && disposalRecord.company_id !== company))) throw new Error(`Configure the disposal ${loss > 0 ? 'loss' : 'gain'} account on company ${companyRecord?.name ?? company}`);
+  if (loss && (!disposalRecord || disposalRecord.active === false || !accountInCompany(disposalRecord, company))) throw new Error(`Configure the disposal ${loss > 0 ? 'loss' : 'gain'} account on company ${companyRecord?.name ?? company}`);
   const journal = asset.journal_id ?? journalId(depreciated, 'MISC', company) ?? 'MISC';
   const assetAcc = asset.account_asset_id;
   const depAcc = asset.account_depreciation_id;

@@ -1,4 +1,5 @@
 // Fiscal closing and reversing exchange adjustments (comparative reports live in views/reportCompare.js).
+import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { addDays, shiftMonth, today, validDate } from './common.js';
 import { balances, balanceSheet, isLiquidityAccount, journalItems, postEntry, profitAndLoss, reversalLine, valueOnlyCurrencyFields } from './ledger.js';
@@ -20,7 +21,7 @@ const sameLines = (a, b) => a.length === b.length && a.every((l, i) => l.account
 function closingLines(db, year, earningsAccountId) {
   const companyView = { ...db, settings: { ...db.settings, current_company_id: year.company_id } };
   const rows = balances(companyView, journalItems(db, { from: year.date_from, to: year.date_to, company_id: year.company_id }))
-    .filter((r) => (!r.account.company_id || r.account.company_id === year.company_id) && pnlTypes.includes(r.account.account_type) && r.balance);
+    .filter((r) => accountInCompany(r.account, year.company_id) && pnlTypes.includes(r.account.account_type) && r.balance);
   const lines = rows.map((r) => ({ account_id: r.account.id, ...side(-r.balance) }));
   lines.push({ account_id: earningsAccountId, ...side(round(rows.reduce((s, r) => s + r.balance, 0))) });
   if (lines.length === 1) lines.push({ account_id: earningsAccountId, debit: 0, credit: 0 });
@@ -345,7 +346,7 @@ export function revalueForeignBalances(db, date, { companyScoped = false, compan
       const selected = (id !== null && id !== undefined && id !== '') ? id : fallback;
       if (selected === null || selected === undefined || selected === '') return exchangeAccount(db, company, sign);
       const account = read(db, 'account.account', selected);
-      if (!account || account.active === false || (account.company_id && account.company_id !== company)) throw new Error('Select an active provision account for this company');
+      if (!account || account.active === false || !accountInCompany(account, company)) throw new Error('Select an active provision account for this company');
       return selected;
     };
     let gain = 0;
@@ -353,7 +354,7 @@ export function revalueForeignBalances(db, date, { companyScoped = false, compan
     const companyRound = (n) => roundCurrency(n, companyCurrencyRecord(db, company));
     const lines = rows.filter((r) => r.company_id === company).map((r) => {
       const account = read(db, 'account.account', r.account_id);
-      if (!account || (account.company_id && account.company_id !== company)) throw new Error('A foreign balance account does not belong to its company');
+      if (!account || !accountInCompany(account, company)) throw new Error('A foreign balance account does not belong to its company');
       const amount = companyRound(r.signedBalance ? r.difference : r.difference * (account.account_type === 'liability_payable' ? -1 : 1));
       if (amount > 0) gain = companyRound(gain + amount);
       else loss = companyRound(loss - amount);

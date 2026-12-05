@@ -125,7 +125,8 @@ test('tax repartition guards reject invalid rows on write and sync', () => {
   const before = read(tax.db, 'account.tax', tax.id);
   const badRows = before.invoice_repartition_line_ids.filter((row) => row.repartition_type !== 'base');
   assert.throws(() => write(tax.db, 'account.tax', tax.id, { invoice_repartition_line_ids: badRows }), /base/i);
-  const foreign = create(tax.db, 'account.account', { name: 'Other company', code: 'FOREIGN-REP', account_type: 'liability_current', company_id: 2 });
+  const c2 = create(tax.db, 'res.company', { name: 'Other company' });
+  const foreign = create(c2.db, 'account.account', { name: 'Other company', code: 'FOREIGN-REP', account_type: 'liability_current', company_id: c2.id });
   const foreignRows = before.refund_repartition_line_ids.map((row) => row.repartition_type === 'tax' ? { ...row, account_id: foreign.id } : row);
   assert.throws(() => write(foreign.db, 'account.tax', tax.id, { refund_repartition_line_ids: foreignRows }), /company/i);
   for (const change of [{ invoice_repartition_line_ids: badRows }, { refund_repartition_line_ids: foreignRows }]) {

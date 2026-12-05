@@ -1,3 +1,4 @@
+import { accountCompanyIds, accountCoversCompanies, accountInCompany, accountsOverlapCompanies } from './account-company.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
@@ -28,7 +29,7 @@ import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './part
 import { exchangeAccount } from './exchange-account.js';
 import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
 import { productProperty } from './productconfig-helpers.js';
-import { currentCompany, recipientBankCompanyError } from './company.js';
+import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
 import { openActivitiesText } from './mail.js';
 import {
   batchSendAlerts,
@@ -48,7 +49,7 @@ import {
   templateAttachments,
 } from './invoiceSend.js';
 import { onlineAccountForJournal } from './onlineSync.js';
-import { openingAmounts, setOpeningBalance } from './opening.js';
+import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
@@ -155,13 +156,21 @@ function accountTypeGuard(db, before, after) {
   return null;
 }
 
+export { accountCompanyIds, accountInCompany };
+
+function sameCompanyList(a, b) {
+  return a.length === b.length && a.every((id, idx) => id === b[idx]);
+}
+
 function accountCodeGuard(db, before, after) {
   if (after.code && /[^A-Za-z0-9.-]/.test(after.code)) {
     return `The account code can only contain alphanumeric characters, dots, and dashes. (account code: ${after.code})`;
   }
-  const codeOrCompanyChanged = !before || before.code !== after.code || (before.company_id ?? null) !== (after.company_id ?? null);
+  const beforeIds = accountCompanyIds(before);
+  const afterIds = accountCompanyIds(after);
+  const codeOrCompanyChanged = !before || before.code !== after.code || !sameCompanyList(beforeIds, afterIds);
   if (codeOrCompanyChanged && (db.records['account.account'] ?? []).some((account) => account.id !== after.id
-    && account.code === after.code && (account.company_id ?? null) === (after.company_id ?? null))) {
+    && account.code === after.code && accountsOverlapCompanies(account, after))) {
     return `Account code ${after.code} is already used for this company`;
   }
   return null;
@@ -643,7 +652,7 @@ export function intercompanyBill(db, move) {
   const journal = read(db, 'account.journal', buyer.intercompany_journal_id);
   if (!journal || journal.type !== 'purchase' || journal.company_id !== buyer.id) throw new Error(`Configure the inter-company purchase journal for ${buyer.name}`);
   const payable = read(db, 'account.account', buyer.account_default_payable_id);
-  if (!payable || payable.company_id !== buyer.id || payable.account_type !== 'liability_payable') throw new Error(`Configure the default payable account for ${buyer.name}`);
+  if (!payable || !accountInCompany(payable, buyer.id, { allowShared: false }) || payable.account_type !== 'liability_payable') throw new Error(`Configure the default payable account for ${buyer.name}`);
   const fpId = fiscalPositionFor(db, seller.partner_id, buyer.id);
   const invoice_line_ids = (move.invoice_line_ids ?? []).map((line) => {
     if (isSectionOrNote(line)) return line;
@@ -651,12 +660,12 @@ export function intercompanyBill(db, move) {
     if (!product) throw new Error(`Configure a product for line "${line.name || 'unnamed'}"`);
     // Product accounts are shared across companies, so one that belongs to another company falls through to the buyer's category.
     const ownAccount = read(db, 'account.account', product.property_account_expense_id);
-    const source = ownAccount?.company_id && ownAccount.company_id !== buyer.id ? { ...product, property_account_expense_id: null } : product;
+    const source = ownAccount && !accountInCompany(ownAccount, buyer.id) ? { ...product, property_account_expense_id: null } : product;
     const rawAccount = read(db, 'account.account', productProperty(db, source, 'property_account_expense_id', buyer.id));
-    if (!rawAccount || (rawAccount.company_id && rawAccount.company_id !== buyer.id)) throw new Error(`Configure an expense account for ${product.name}`);
+    if (!rawAccount || !accountInCompany(rawAccount, buyer.id)) throw new Error(`Configure an expense account for ${product.name}`);
     const mappedAccountId = mapLineAccount(db, { fiscal_position_id: fpId }, rawAccount.id);
     const account = read(db, 'account.account', mappedAccountId);
-    if (!account || (account.company_id && account.company_id !== buyer.id)) {
+    if (!account || !accountInCompany(account, buyer.id)) {
       throw new Error(`Configure an expense account for ${product.name}`);
     }
     const sourceUntaxed = !line.tax_id && !line.tax_ids?.length && !(Number(line.tax) || 0);
@@ -772,7 +781,7 @@ export function postedInvoiceLines(db, move, name = move.name) {
   let line_ids = [...invoiceLines(db, { ...updatedR, name }), ...priceDifferenceLines(db, { ...updatedR, name })];
   if (line_ids.some((line) => {
     const account = read(db, 'account.account', line.account_id);
-    return account?.company_id && account.company_id !== (move.company_id ?? 1);
+    return account && !accountInCompany(account, move.company_id ?? 1);
   })) throw new Error('Journal account belongs to another company');
   line_ids = line_ids.map((line) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', line.account_id)?.account_type)
     ? { ...line, name } : line);
@@ -861,7 +870,7 @@ export function postMove(db, id, { autoPost = false } = {}) {
     if (postedBeforeSecuredChain(db, { ...r, state: 'posted', name, journal_id: journal }, r)) throw new Error(SECURED_ORDER_ERROR);
     if ((r.line_ids ?? []).some((line) => {
       const account = read(db, 'account.account', line.account_id);
-      return account?.company_id && account.company_id !== (r.company_id ?? 1);
+      return account && !accountInCompany(account, r.company_id ?? 1);
     })) throw new Error('Journal account belongs to another company');
     if (badLineSign(r.line_ids) && !validStornoMove(db, r)) throw new Error('Debits and credits cannot be negative');
     const companyCurrency = companyCurrencyRecord(db, r.company_id);
@@ -1482,7 +1491,7 @@ export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { acc
   if (!Number.isFinite(Number(companyAmount)) || !(companyAmount > 0) || toCompany(db, invoice.currency_id, amount, date, invoice.company_id) !== companyRound(companyAmount)) throw new Error('Invalid write-off amount in company currency');
   const account = read(db, 'account.account', writeoffAccount);
   if (!eligibleCounterpart(account, invoice.company_id ?? 1)) {
-    if (!account || (account.company_id && account.company_id !== (invoice.company_id ?? 1))) throw new Error('Write-off account belongs to another company or does not exist');
+    if (!account || !accountInCompany(account, invoice.company_id ?? 1)) throw new Error('Write-off account belongs to another company or does not exist');
     if (account.active === false) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
     throw new Error('Select a valid counterpart account for this company');
   }
@@ -2190,7 +2199,13 @@ const invoiceLineField = {
     source_line_id: { type: 'char', label: 'Source Document', readonly: true, hidden: true },
     product_id: { ...invoiceLineProduct, domain: invoiceLineProductDomain },
     name: { type: 'char', label: 'Label' },
-    account_id: { type: 'many2one', relation: 'account.account', label: 'Account', optional: 'hide' },
+    account_id: {
+      type: 'many2one',
+      relation: 'account.account',
+      label: 'Account',
+      optional: 'hide',
+      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+    },
     analytic_account_id: { ...invoiceLineAnalytic, hidden: true },
     analytic_distribution: { ...invoiceLineAnalyticDist, label: 'Analytic', hidden: false, optional: 'hide' },
     deferred_start_date: { type: 'date', label: 'Deferred Start Date', optional: 'hide' },
@@ -2607,7 +2622,12 @@ const lineItem = {
   type: 'one2many',
   label: 'Journal Items',
   fields: {
-    account_id: { type: 'many2one', relation: 'account.account', label: 'Account' },
+    account_id: {
+      type: 'many2one',
+      relation: 'account.account',
+      label: 'Account',
+      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+    },
     partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner' },
     name: { type: 'char', label: 'Label' },
     debit: { type: 'monetary', label: 'Debit', currency: 'company' },
@@ -3945,6 +3965,50 @@ export function recomputeAccountGroups(db) {
   } };
 }
 
+/**
+ * Keep `company_ids` (authoritative many2many) and `company_id` (first company for backward compatibility) in sync.
+ * When a legacy caller updates only `company_id` on an existing record without changing `company_ids`, adopt `[company_id]`.
+ *
+ * On create, `company_ids` wins whenever it agrees with an explicitly supplied `company_id`. A `company_id` that
+ * contradicts `company_ids` means the caller copied a record and retargeted it (the legacy single-company API),
+ * so the explicit `company_id` wins there. Legacy callers that only pass `company_id` keep their exact behaviour.
+ */
+function normalizeAccountCompanies(vals, before = null, { omitEmptyCompanyId = false } = {}) {
+  const hasIds = vals && 'company_ids' in vals && vals.company_ids != null;
+  const hasId = vals && 'company_id' in vals;
+  const beforeIds = accountCompanyIds(before);
+  const beforeSingle = before?.company_id ?? null;
+
+  const explicitId = hasId && vals.company_id != null && vals.company_id !== false ? vals.company_id : null;
+
+  let ids;
+  if (!before) {
+    const rawIds = hasIds ? accountCompanyIds({ company_ids: vals.company_ids }) : [];
+    if (rawIds.length > 0) ids = explicitId != null && !rawIds.includes(explicitId) ? [explicitId] : rawIds;
+    else if (explicitId != null) ids = [explicitId];
+    else ids = [];
+  } else if (hasIds) {
+    const submittedIds = accountCompanyIds({ company_ids: vals.company_ids });
+    if (sameCompanyList(submittedIds, beforeIds) && hasId && (vals.company_id ?? null) !== beforeSingle) {
+      ids = vals.company_id != null && vals.company_id !== false ? [vals.company_id] : [];
+    } else {
+      ids = submittedIds;
+    }
+  } else if (hasId) {
+    ids = vals.company_id != null && vals.company_id !== false ? [vals.company_id] : [];
+  } else {
+    return vals;
+  }
+
+  const primary = ids[0] ?? null;
+  if (primary != null) return { ...vals, company_ids: ids, company_id: primary };
+  if (omitEmptyCompanyId) {
+    const { company_id: _omit, ...rest } = vals;
+    return { ...rest, company_ids: [] };
+  }
+  return { ...vals, company_ids: [], company_id: null };
+}
+
 export const accountingModels = {
   'account.account': {
     label: 'Chart of Accounts',
@@ -3956,6 +4020,14 @@ export const accountingModels = {
       name: { type: 'char', label: 'Account Name', required: true, tracking: true },
       display_name: { type: 'char', label: 'Display Name', compute: (r) => [r.code, r.name].filter(Boolean).join(' ') },
       account_type: { type: 'selection', label: 'Type', options: ACCOUNT_TYPES, tracking: true },
+      company_ids: {
+        type: 'many2many',
+        relation: 'res.company',
+        label: 'Companies',
+        multiCompanyOnly: true,
+        adminOnly: true,
+        tracking: true,
+      },
       include_initial_balance: { type: 'boolean', label: 'Bring Accounts Balance Forward', readonly: true, compute: includeInitialBalance },
       non_trade: { type: 'boolean', label: 'Non Trade', hideWhen: (r) => !canBeNonTrade(r) },
       note: { type: 'text', label: 'Internal Notes' },
@@ -3966,7 +4038,7 @@ export const accountingModels = {
         tracking: true,
         hideWhen: (_r, db) => !hasMultiCurrency(db),
       },
-      tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Default Taxes', tracking: true, domain: (r, acc) => !r.company_id || !acc?.company_id || r.company_id === acc.company_id },
+      tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Default Taxes', tracking: true, domain: (r, acc) => !r.company_id || !acc || accountInCompany(acc, r.company_id) },
       fiscal_category_id: { type: 'many2one', relation: 'account.fiscal.category', label: 'Fiscal Category', tracking: true },
       group_id: { type: 'many2one', relation: 'account.group', label: 'Account Group', readonly: true },
       tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', domain: (r) => r.applicability === 'accounts' },
@@ -3983,14 +4055,14 @@ export const accountingModels = {
         relation: 'account.account',
         label: 'Deferred Account',
         help: 'Account automatically used for deferred entries on this account.',
-        domain: (candidate, acc) => candidate.active !== false && candidate.id !== acc?.id && (!acc?.company_id || !candidate.company_id || candidate.company_id === acc.company_id),
+        domain: (candidate, acc) => candidate.active !== false && candidate.id !== acc?.id && (!acc || accountCoversCompanies(candidate, acc)),
         hideWhen: (r) => !isIncomeOrExpenseAccount(r),
       },
       asset_model_id: {
         type: 'many2one',
         relation: 'account.asset.model',
         label: 'Depreciation Model',
-        domain: (m, acc) => !m.company_id || m.company_id === (acc?.company_id ?? 1),
+        domain: (m, acc) => !m.company_id || (accountCompanyIds(acc).length ? accountInCompany(acc, m.company_id, { allowShared: false }) : m.company_id === 1),
       },
       create_asset: {
         type: 'selection',
@@ -4013,8 +4085,27 @@ export const accountingModels = {
         compute: (r, db) => openingAmounts(db, r).credit,
       },
     },
-    defaults: () => ({ account_type: 'expense', active: true, tax_ids: [] }),
+    defaults: () => ({ account_type: 'expense', active: true, tax_ids: [], company_ids: [] }),
+    prepareCreate: (db, vals) => ({ db, vals: normalizeAccountCompanies(vals, null, { omitEmptyCompanyId: true }) }),
+    finalizeWrite: (_db, vals, before) => {
+      const fullRecord = !before || ('id' in vals && vals.id === before.id);
+      return normalizeAccountCompanies(vals, before, { omitEmptyCompanyId: fullRecord });
+    },
     guard: (db, before, after, ctx) => {
+      const beforeIds = accountCompanyIds(before);
+      const afterIds = accountCompanyIds(after);
+      const companiesChanged = before && (!sameCompanyList(beforeIds, afterIds) || (before.company_id ?? null) !== (after.company_id ?? null));
+      if (ctx?.isAdmin === false && (companiesChanged || (!before && afterIds.length > 1))) {
+        return 'Only administrators can change account companies';
+      }
+      if (ctx?.companies) {
+        const touched = before
+          ? [...beforeIds.filter((id) => !afterIds.includes(id)), ...afterIds.filter((id) => !beforeIds.includes(id))]
+          : afterIds;
+        if (touched.some((id) => !ctx.companies.has(id))) {
+          return "No access to this company's account.account records";
+        }
+      }
       if (after.non_trade && !canBeNonTrade(after)) return 'Non Trade requires a receivable or payable account';
       const useError = accountTypeGuard(db, before, after);
       if (useError) return useError;
@@ -4024,17 +4115,19 @@ export const accountingModels = {
       for (const taxId of after.tax_ids ?? []) {
         const tax = read(db, 'account.tax', taxId);
         if (!tax) return 'Select an existing default tax';
-        if (tax.company_id && after.company_id && tax.company_id !== after.company_id) return 'Tax belongs to another company';
+        if (tax.company_id && !accountInCompany(after, tax.company_id)) return 'Tax belongs to another company';
       }
       if (after.fiscal_category_id) {
         const category = read(db, 'account.fiscal.category', after.fiscal_category_id);
         if (!category) return 'Select an existing fiscal category';
-        if (after.company_id && category.company_id !== after.company_id) return 'Fiscal category must belong to the account company';
+        if (afterIds.length && category.company_id && !accountInCompany(after, category.company_id)) return 'Fiscal category must belong to the account company';
       }
       if (after.asset_model_id) {
         const model = read(db, 'account.asset.model', after.asset_model_id);
         if (!model) return 'Select an existing asset model';
-        if (model.company_id && model.company_id !== (after.company_id ?? 1)) return 'Asset model must belong to the account company';
+        if (model.company_id && !(afterIds.length ? accountInCompany(after, model.company_id, { allowShared: false }) : model.company_id === 1)) {
+          return 'Asset model must belong to the account company';
+        }
       }
       if (after.create_asset === 'validate') {
         const model = after.asset_model_id ? read(db, 'account.asset.model', after.asset_model_id) : null;
@@ -4044,7 +4137,7 @@ export const accountingModels = {
         const defAcc = read(db, 'account.account', after.deferred_account_id);
         if (!defAcc || defAcc.active === false) return 'Select an active deferred account';
         if (after.id && defAcc.id === after.id) return 'An account cannot defer to itself';
-        if (after.company_id && defAcc.company_id && defAcc.company_id !== after.company_id) return 'Deferred account must belong to the account company';
+        if (!accountCoversCompanies(defAcc, after)) return 'Deferred account must belong to the account company';
       }
       if (after.currency_id) {
         const currency = read(db, 'res.currency', after.currency_id);
@@ -4071,19 +4164,98 @@ export const accountingModels = {
           return 'Another journal uses this default account with a different currency';
         }
       }
-      if (before && (before.company_id ?? null) !== (after.company_id ?? null)) {
+      if (before && companiesChanged) {
         const openingMoveIds = new Set((db.records['res.company'] ?? []).map((c) => c.account_opening_move_id).filter(Boolean));
         const isReferencedInOpeningMove = (db.records['account.move'] ?? []).some(
-          (m) => openingMoveIds.has(m.id) && (m.line_ids ?? []).some((l) => l.account_id === before.id),
+          (m) => openingMoveIds.has(m.id)
+            && (m.line_ids ?? []).some((l) => l.account_id === before.id)
+            && !accountInCompany(after, m.company_id ?? 1),
         );
         if (isReferencedInOpeningMove) {
           return 'An account referenced by an opening entry cannot be moved to another company';
         }
+        if (afterIds.length > 0) {
+          const hasMovesOutsideAfter = [...(db.records['account.move'] ?? []), ...(ctx?.finalRecords?.['account.move'] ?? [])].some(
+            (m) => (m.line_ids ?? []).some((l) => l.account_id === before.id && !accountInCompany(after, l.company_id ?? m.company_id ?? 1)),
+          );
+          if (hasMovesOutsideAfter) {
+            return "You can't unlink this company from this account since there are some journal items linked to it.";
+          }
+        }
+        const journalFields = [
+          'default_account_id',
+          'suspense_account_id',
+          'non_deductible_account_id',
+          'profit_account_id',
+          'loss_account_id',
+          'outstanding_receipts_account_id',
+          'outstanding_payments_account_id',
+        ];
+        const hasJournalRef = (db.records['account.journal'] ?? []).some((j) => {
+          const jCompany = j.company_id ?? 1;
+          return journalFields.some((field) => j[field] === before.id)
+            && accountInCompany(before, jCompany)
+            && !accountInCompany(after, jCompany);
+        }) || (db.records['account.payment.method.line'] ?? []).some((line) => {
+          if (line.payment_account_id !== before.id) return false;
+          const j = line.journal_id ? read(db, 'account.journal', line.journal_id) : null;
+          const lineCompany = j?.company_id ?? line.company_id ?? 1;
+          return accountInCompany(before, lineCompany) && !accountInCompany(after, lineCompany);
+        });
+        if (hasJournalRef) {
+          return "You can't unlink this company from this account because a journal still references it.";
+        }
+        const companyAccountFields = Object.entries(companyModels['res.company']?.fields ?? {})
+          .filter(([, f]) => f.type === 'many2one' && f.relation === 'account.account')
+          .map(([field]) => field);
+        const hasCompanyRef = (db.records['res.company'] ?? []).some((c) => companyAccountFields.some((field) => {
+          if (c[field] !== before.id) return false;
+          const allowShared = !['account_default_receivable_id', 'account_default_payable_id'].includes(field);
+          return (accountInCompany(before, c.id, { allowShared }) || accountInCompany(before, c.id))
+            && !accountInCompany(after, c.id, { allowShared });
+        }));
+        if (hasCompanyRef) {
+          return "You can't unlink this company from this account because company settings still reference it.";
+        }
+        const hasDeferredRef = (db.records['account.account'] ?? []).some(
+          (a) => a.id !== before.id
+            && a.deferred_account_id === before.id
+            && accountCoversCompanies(before, a)
+            && !accountCoversCompanies(after, a),
+        );
+        if (hasDeferredRef) {
+          return "You can't unlink this company from this account because another account's deferred account references it.";
+        }
+      }
+      const addedIds = before ? afterIds.filter((id) => !beforeIds.includes(id)) : afterIds;
+      const addedSingle = after.company_id != null && after.company_id !== false
+        && after.company_id !== before?.company_id && !beforeIds.includes(after.company_id)
+        ? [after.company_id]
+        : [];
+      const hasCompanies = (db.records['res.company'] ?? []).length > 0;
+      if ([...addedIds, ...addedSingle].some((id) => (hasCompanies || id !== 1) && !read(db, 'res.company', id))) {
+        return 'Select an existing company';
       }
       return null;
     },
     onCreate: recomputeAccountGroup,
-    onWrite: recomputeAccountGroup,
+    onWrite: (db, account, before) => {
+      const nextDb = recomputeAccountGroup(db, account, before);
+      if ('company_id' in account && account.company_id == null) {
+        return {
+          ...nextDb,
+          records: {
+            ...nextDb.records,
+            'account.account': (nextDb.records['account.account'] ?? []).map((a) => {
+              if (a.id !== account.id || !('company_id' in a) || a.company_id != null) return a;
+              const { company_id: _omit, ...rest } = a;
+              return rest;
+            }),
+          },
+        };
+      }
+      return nextDb;
+    },
     protectDelete: accountDeleteGuard,
     sort: (a, b) => String(a.code ?? '').localeCompare(String(b.code ?? '')),
     groupBys: ['account_type', 'group_id'],
@@ -4096,10 +4268,11 @@ export const accountingModels = {
       const hasOpeningDebit = vals && 'opening_debit' in vals;
       const hasOpeningCredit = vals && 'opening_credit' in vals;
       if (!hasOpeningDebit && !hasOpeningCredit) return null;
-      const current = openingAmounts(db, before);
+      const companyId = openingCompanyId(db, before);
+      const current = openingAmounts(db, before, companyId);
       const d = hasOpeningDebit ? (Number(vals.opening_debit) || 0) : current.debit;
       const c = hasOpeningCredit ? (Number(vals.opening_credit) || 0) : current.credit;
-      const nextDb = setOpeningBalance(db, before.id, { debit: d, credit: c, companyId: before.company_id ?? null });
+      const nextDb = setOpeningBalance(db, before.id, { debit: d, credit: c, companyId });
       // The amounts live on the opening entry; the account only computes them.
       const { opening_debit: _debit, opening_credit: _credit, ...rest } = vals;
       return { db: nextDb, vals: rest };
@@ -4113,7 +4286,7 @@ export const accountingModels = {
         {
           label: 'Accounting',
           groups: [
-            ['account_type', 'group_id', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'reconcile', 'non_trade', 'active'],
+            ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'reconcile', 'non_trade', 'active'],
             ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id'],
             ['description', 'note'],
           ],
@@ -4169,12 +4342,12 @@ export const accountingModels = {
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', required: true },
       account_ids: {
         type: 'one2many', label: 'Accounts', readonly: true,
-        compute: (r, db) => (db.records['account.account'] ?? []).filter((a) => a.fiscal_category_id === r.id && (!a.company_id || a.company_id === r.company_id)),
+        compute: (r, db) => (db.records['account.account'] ?? []).filter((a) => a.fiscal_category_id === r.id && accountInCompany(a, r.company_id)),
         fields: { code: { type: 'char', label: 'Code' }, name: { type: 'char', label: 'Account Name' } },
       },
     },
     defaults: () => ({ active: true }),
-    guard: (db, before, after) => before && before.company_id !== after.company_id && (db.records['account.account'] ?? []).some((a) => a.fiscal_category_id === after.id && a.company_id && a.company_id !== after.company_id) ? 'Fiscal category must belong to the account company' : null,
+    guard: (db, before, after) => before && before.company_id !== after.company_id && (db.records['account.account'] ?? []).some((a) => a.fiscal_category_id === after.id && !accountInCompany(a, after.company_id)) ? 'Fiscal category must belong to the account company' : null,
     list: ['name', 'code', 'company_id'],
     form: { title: 'name', groups: [['name', 'code'], ['company_id', 'active']], tabs: [{ label: 'Accounts', fields: ['account_ids'], readonly: true }] },
   },
@@ -4252,7 +4425,7 @@ export const accountingModels = {
           return `${label} is only valid for ${allowedTypes.join('/')} journals`;
         }
         const account = read(db, 'account.account', after[field]);
-        if (!account || account.active === false || (account.company_id && account.company_id !== companyId)) {
+        if (!account || account.active === false || !accountInCompany(account, companyId)) {
           return `Select an active ${label.toLowerCase()} belonging to this journal company`;
         }
         return null;
@@ -5945,7 +6118,7 @@ Object.assign(accountingModels, {
     guard: (db, before, after, ctx) => {
       if (!after.company_id) return 'Company is required';
       if (before && before.company_id !== after.company_id && after.company_id
-        && (db.records['account.account'] ?? []).some((a) => a.asset_model_id === after.id && (a.company_id ?? 1) !== after.company_id)) {
+        && (db.records['account.account'] ?? []).some((a) => a.asset_model_id === after.id && !(accountCompanyIds(a).length ? accountInCompany(a, after.company_id, { allowShared: false }) : after.company_id === 1))) {
         return 'Asset model must belong to the account company';
       }
       if (before && before.company_id !== after.company_id && after.company_id

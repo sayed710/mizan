@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { read } from '../orm.js';
 
 /** Resolve a company's configured exchange account. */
@@ -8,7 +9,7 @@ export function exchangeAccount(db, companyId, difference) {
   if (!configured) throw new Error(`Configure the exchange ${difference > 0 ? 'gain' : 'loss'} account on company ${company?.name ?? companyId ?? 1}`);
   if (configured) {
     const account = read(db, 'account.account', configured);
-    if (!account || account.active === false || (account.company_id && account.company_id !== (companyId ?? 1))) throw new Error(`Configure the exchange ${difference > 0 ? 'gain' : 'loss'} account on company ${company?.name ?? companyId ?? 1}`);
+    if (!account || account.active === false || !accountInCompany(account, companyId ?? 1)) throw new Error(`Configure the exchange ${difference > 0 ? 'gain' : 'loss'} account on company ${company?.name ?? companyId ?? 1}`);
   }
   return configured;
 }
