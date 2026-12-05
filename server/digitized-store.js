@@ -7,6 +7,11 @@ export function applyDigitizedBill(current, base, next, id, opts) {
   const filled = next.records['account.move']?.find((m) => m.id === id);
   if (!filled || (before ? (!now || before.state !== 'draft' || now.state !== 'draft' ||
       JSON.stringify(before) !== JSON.stringify(now)) : !!now)) throw new Error('The bill changed while digitizing; reload and try again');
+  const companyId = filled.company_id ?? now?.company_id ?? before?.company_id ?? 1;
+  const company = current.records['res.company']?.find((c) => c.id === companyId);
+  if (company?.extract_in_invoice_digitalization_mode === 'no_send') {
+    throw new Error('Bill digitization is disabled for this company');
+  }
   const fields = ['digitized_document', 'digitized_vendor_id', 'digitized_unedited'];
   const safe = { ...filled };
   for (const key of fields) {

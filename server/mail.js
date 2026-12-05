@@ -11,8 +11,10 @@ import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partne
 import { defaultInvoiceMailTemplate, isValidEmailAddress, renderInvoiceMailTemplate } from '../src/models/invoiceSend.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
 import { generateInvoicePdf } from './invoicePdf.js';
+import { buildReportTable } from './reportTables.js';
+import { renderReportPdf } from './reportPdf.js';
 
-const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent' }, 'account.move': {} };
+const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent' }, 'account.move': {}, 'audit.report': {} };
 
 const docCurrency = (db, rec) => {
   const company = read(db, 'res.company', rec.company_id ?? 1);
@@ -313,6 +315,121 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     const noteBody = `Sent by email to ${recipients.join(', ')}${subject ? ` — ${subject}` : ''}${attNote}`;
     let next = write(db, model, rec.id, { is_move_sent: true });
     next = postNote(next, model, rec.id, noteBody, null, attMeta.length ? { attachments: attMeta } : null);
+    let validated;
+    try {
+      validated = applyDiff(db, diffDb(db, next), effectiveWriteOpts);
+    } catch (err) {
+      return preSmtpTransitionError(err);
+    }
+
+    await sendMail(cfg, {
+      to: recipients,
+      subject,
+      text,
+      html,
+      ...(smtpAttachments.length ? { attachments: smtpAttachments } : {}),
+    });
+    return { status: 200, body: { ok: true }, db: validated };
+  }
+
+  if (model === 'audit.report' && send && typeof send === 'object') {
+    const partnerIds = Array.isArray(send.mail_partner_ids)
+      ? send.mail_partner_ids.map(Number).filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+      : [];
+    if (!partnerIds.length) return { status: 400, body: { error: 'Select at least one recipient' } };
+    const recipients = [];
+    for (const pid of partnerIds) {
+      const partner = read(db, 'res.partner', pid);
+      const address = String(partner?.email ?? '').trim();
+      if (!partner || !visibleTo(effectiveCompanies, 'res.partner', partner, db) || !address) {
+        return { status: 400, body: { error: 'The customer has no email address' } };
+      }
+      if (!isValidEmailAddress(address)) return { status: 400, body: { error: 'Enter a valid email address' } };
+      if (!recipients.includes(address)) recipients.push(address);
+    }
+    // The template must be one the sender may read, of this document's kind and company, like the invoice branch asks.
+    const canReadTemplates = !effectiveReadable || effectiveReadable.has('mail.template');
+    let template = null;
+    if (send.template_id != null && send.template_id !== '') {
+      if (!canReadTemplates) return { status: 403, body: { error: 'No access to mail.template' } };
+      const candidate = read(db, 'mail.template', Number(send.template_id));
+      if (
+        !candidate
+        || !visibleTo(effectiveCompanies, 'mail.template', candidate, db)
+        || (candidate.model && candidate.model !== 'audit.report')
+        || (candidate.company_id && (rec.company_id ?? company.id) && Number(candidate.company_id) !== Number(rec.company_id ?? company.id))
+      ) {
+        return { status: 400, body: { error: 'Invalid mail template' } };
+      }
+      template = candidate;
+    }
+    const langCode = send.lang === 'ar' ? 'ar' : 'en';
+    const subject = typeof send.subject === 'string' && send.subject.trim()
+      ? send.subject
+      : `${company.name} - ${rec.title ?? ''}`;
+    const text = typeof send.body === 'string' ? send.body : '';
+    const html = `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#111"><p style="white-space:pre-line">${escapeHtml(text)}</p></body></html>`;
+
+    const rawAttachments = Array.isArray(send.attachments) ? send.attachments : [];
+    const smtpAttachments = [];
+    let decodedAttachmentBytes = 0;
+    for (const att of rawAttachments) {
+      if (att?.kind === 'annual_report_pdf') {
+        let pdfBytes;
+        try {
+          const table = buildReportTable(db, {
+            report: 'annualReport',
+            annualReportId: rec.id,
+            companyId: rec.company_id ?? 1,
+            lang: langCode,
+          });
+          pdfBytes = await renderReportPdf({
+            title: table.title,
+            subtitle: table.subtitle,
+            filters: table.filters,
+            columns: table.columns,
+            rows: table.rows,
+            company: table.company,
+            lang: langCode,
+          });
+        } catch (err) {
+          return { status: 400, body: { error: err.message } };
+        }
+        decodedAttachmentBytes += pdfBytes.length;
+        if (decodedAttachmentBytes > MAX_SEND_ATTACHMENTS_BYTES) {
+          return { status: 400, body: { error: 'Attachments exceed the 3 MB limit' } };
+        }
+        const rawBase = String(att.name || rec.title || 'annual-report').replace(/\.html?$/i, '');
+        const filename = safeAttachmentFilename(rawBase.toLowerCase().endsWith('.pdf') ? rawBase : `${rawBase}.pdf`);
+        smtpAttachments.push({ filename, contentType: 'application/pdf', content: pdfBytes });
+      } else {
+        let decoded;
+        try {
+          decoded = decodeDataUrlAttachment(att, template, blobs);
+        } catch (err) {
+          return { status: err.status ?? 400, body: { error: err.message || 'Invalid attachment' } };
+        }
+        if (!decoded) {
+          return { status: 400, body: { error: 'Invalid attachment' } };
+        }
+        decodedAttachmentBytes += Buffer.isBuffer(decoded.content)
+          ? decoded.content.length
+          : Buffer.byteLength(String(decoded.content ?? ''), 'utf8');
+        if (decodedAttachmentBytes > MAX_SEND_ATTACHMENTS_BYTES) {
+          return { status: 400, body: { error: 'Attachments exceed the 3 MB limit' } };
+        }
+        smtpAttachments.push(decoded);
+      }
+    }
+
+    const attMeta = smtpAttachments.map((a) => ({
+      name: a.filename,
+      type: a.contentType,
+      size: Buffer.isBuffer(a.content) ? a.content.length : Buffer.byteLength(String(a.content ?? ''), 'utf8'),
+    }));
+    const attNote = attMeta.length ? `\nAttachments: ${attMeta.map((a) => a.name).join(', ')}` : '';
+    const noteBody = `Sent by email to ${recipients.join(', ')}${subject ? ` — ${subject}` : ''}${attNote}`;
+    const next = postNote(db, model, rec.id, noteBody, null, attMeta.length ? { attachments: attMeta } : null);
     let validated;
     try {
       validated = applyDiff(db, diffDb(db, next), effectiveWriteOpts);

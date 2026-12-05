@@ -2742,6 +2742,27 @@ export function migrateAnalyticLinePlanAccounts(db) {
   return { ...db, settings, records: { ...db.records, 'account.analytic.line': lines } };
 }
 MIGRATIONS.push({ version: 91, name: 'analytic-line-plan-accounts', up: migrateAnalyticLinePlanAccounts });
+function migrateAccountingSettingsDefaults(db) {
+  const companies = db.records['res.company'];
+  if (!companies?.length) return db;
+  let changed = false;
+  const nextCompanies = companies.map((c) => {
+    const patch = {
+      ...(c.chart_template === undefined ? { chart_template: 'eg' } : {}),
+      ...(c.invoice_send_by_email === undefined ? { invoice_send_by_email: true } : {}),
+      ...(c.invoice_send_attach_pdf === undefined ? { invoice_send_attach_pdf: true } : {}),
+      ...(c.invoice_pdf_report_id === undefined ? { invoice_pdf_report_id: 'invoices' } : {}),
+      ...(c.invoice_mail_template_id === undefined ? { invoice_mail_template_id: null } : {}),
+      ...(c.extract_in_invoice_digitalization_mode === undefined ? { extract_in_invoice_digitalization_mode: 'auto_send' } : {}),
+    };
+    if (!Object.keys(patch).length) return c;
+    changed = true;
+    return { ...c, ...patch };
+  });
+  return changed ? { ...db, records: { ...db.records, 'res.company': nextCompanies } } : db;
+}
+MIGRATIONS.push({ version: 92, name: 'accounting-settings-defaults', up: migrateAccountingSettingsDefaults });
+
 export function migrateAccountCompanyIds(db) {
   const accounts = db.records['account.account'];
   if (!accounts) return db;

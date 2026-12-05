@@ -75,12 +75,29 @@ function demoFetchTransactions(account, cursor, connection) {
   return page;
 }
 
+/** List registered online synchronization providers as `{ key, label }` descriptors. */
+export function onlineSyncProviders() {
+  return providerOptions.map(([key, label]) => ({ key, label }));
+}
+
 registerOnlineSyncProvider('demo', { fetchTransactions: demoFetchTransactions }, 'Demo / Sandbox');
 
 /** Return the active online bank account linked to `journalId`, if any. */
 export function onlineAccountForJournal(db, journalId) {
   if (!db || !journalId) return null;
   return (db.records?.[ACCOUNT_MODEL] ?? []).find((a) => a.active !== false && a.journal_id === journalId) ?? null;
+}
+
+/** Return the sync-eligible online account and active link for `journal`, or null when synchronization cannot run. */
+export function syncableOnlineAccountForJournal(db, journal) {
+  if (!db || !journal || journal.active === false || !isOnlineFeedJournal(journal)) return null;
+  const account = onlineAccountForJournal(db, journal.id);
+  if (!account) return null;
+  const link = account.link_id ? read(db, LINK_MODEL, account.link_id) : null;
+  if (!link || link.active === false || link.state === 'disconnected' || !hasOnlineSyncProvider(link.provider)) return null;
+  const companyId = journalCompany(journal);
+  if ((account.company_id ?? link.company_id ?? 1) !== companyId || (link.company_id ?? 1) !== companyId) return null;
+  return { account, link };
 }
 
 /** Return the cumulative statement running balance across all active statement lines of `journalId`. */

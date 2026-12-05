@@ -5583,7 +5583,7 @@ export const accountingModels = {
         { label: 'Approve for Payment', when: (r) => r.move_type === 'in_invoice' && r.state === 'posted' && r.should_be_paid === 'exception', run: (db, r) => ({ db: write(db, 'account.move', r.id, { force_post: true }) }) },
         { label: 'Reset Payment Review', when: (r) => r.move_type === 'in_invoice' && r.state === 'posted' && r.force_post, run: (db, r) => ({ db: write(db, 'account.move', r.id, { force_post: false }) }) },
         // Server-only: Claude reads an uploaded bill (image/PDF) into this draft.
-        { label: 'Digitize Document', upload: 'image/*,application/pdf', server: '/api/integrations/digitize', requires: 'ai', when: (r) => r.state === 'draft' && r.move_type === 'in_invoice' },
+        { label: 'Digitize Document', upload: 'image/*,application/pdf', server: '/api/integrations/digitize', requires: 'ai', when: (r, db) => r.state === 'draft' && r.move_type === 'in_invoice' && (db ? read(db, 'res.company', r.company_id ?? 1)?.extract_in_invoice_digitalization_mode : null) !== 'no_send' },
         {
           label: 'Register Payment', primary: true, when: (r) => r.state === 'posted' && isInvoice(r) && paymentState(r) !== 'paid',
           wizard: (db, r) => {
