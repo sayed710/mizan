@@ -2763,7 +2763,7 @@ export function migrateAccountCompanyIds(db) {
   if (!changed) return db;
   return { ...db, records: { ...db.records, 'account.account': nextAccounts } };
 }
-MIGRATIONS.push({ version: 95, name: 'account-company-ids', up: migrateAccountCompanyIds });
+MIGRATIONS.push({ version: 93, name: 'account-company-ids', up: migrateAccountCompanyIds });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

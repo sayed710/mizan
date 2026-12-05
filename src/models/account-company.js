@@ -44,6 +44,19 @@ export function accountsShareCompany(a, b) {
 }
 
 /**
+ * Whether `target` is usable in every company where `source` is usable.
+ * A legacy-shared `target` covers every company; a legacy-shared `source` requires a legacy-shared `target`.
+ */
+export function accountCoversCompanies(target, source) {
+  if (!target || !source) return false;
+  const targetIds = accountCompanyIds(target);
+  if (targetIds.length === 0) return true;
+  const sourceIds = accountCompanyIds(source);
+  if (sourceIds.length === 0) return false;
+  return sourceIds.every((id) => targetIds.includes(id));
+}
+
+/**
  * Whether two accounts govern an overlapping company scope for code uniqueness:
  * true when both are legacy-shared (`[]`) or when their explicit `company_ids` intersect.
  */

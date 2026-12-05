@@ -1,4 +1,4 @@
-import { accountCompanyIds, accountInCompany, accountsOverlapCompanies, accountsShareCompany } from './account-company.js';
+import { accountCompanyIds, accountCoversCompanies, accountInCompany, accountsOverlapCompanies } from './account-company.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
@@ -29,7 +29,7 @@ import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './part
 import { exchangeAccount } from './exchange-account.js';
 import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
 import { productProperty } from './productconfig-helpers.js';
-import { currentCompany, recipientBankCompanyError } from './company.js';
+import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
 import { openActivitiesText } from './mail.js';
 import {
   batchSendAlerts,
@@ -49,7 +49,7 @@ import {
   templateAttachments,
 } from './invoiceSend.js';
 import { onlineAccountForJournal } from './onlineSync.js';
-import { openingAmounts, setOpeningBalance } from './opening.js';
+import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
@@ -4055,7 +4055,7 @@ export const accountingModels = {
         relation: 'account.account',
         label: 'Deferred Account',
         help: 'Account automatically used for deferred entries on this account.',
-        domain: (candidate, acc) => candidate.active !== false && candidate.id !== acc?.id && (!acc || accountsShareCompany(candidate, acc)),
+        domain: (candidate, acc) => candidate.active !== false && candidate.id !== acc?.id && (!acc || accountCoversCompanies(candidate, acc)),
         hideWhen: (r) => !isIncomeOrExpenseAccount(r),
       },
       asset_model_id: {
@@ -4137,7 +4137,7 @@ export const accountingModels = {
         const defAcc = read(db, 'account.account', after.deferred_account_id);
         if (!defAcc || defAcc.active === false) return 'Select an active deferred account';
         if (after.id && defAcc.id === after.id) return 'An account cannot defer to itself';
-        if (!accountsShareCompany(after, defAcc)) return 'Deferred account must belong to the account company';
+        if (!accountCoversCompanies(defAcc, after)) return 'Deferred account must belong to the account company';
       }
       if (after.currency_id) {
         const currency = read(db, 'res.currency', after.currency_id);
@@ -4165,7 +4165,6 @@ export const accountingModels = {
         }
       }
       if (before && companiesChanged) {
-        const removedIds = beforeIds.filter((id) => !afterIds.includes(id));
         const openingMoveIds = new Set((db.records['res.company'] ?? []).map((c) => c.account_opening_move_id).filter(Boolean));
         const isReferencedInOpeningMove = (db.records['account.move'] ?? []).some(
           (m) => openingMoveIds.has(m.id)
@@ -4175,14 +4174,67 @@ export const accountingModels = {
         if (isReferencedInOpeningMove) {
           return 'An account referenced by an opening entry cannot be moved to another company';
         }
-        if (removedIds.length > 0) {
-          const hasMovesInRemoved = [...(db.records['account.move'] ?? []), ...(ctx?.finalRecords?.['account.move'] ?? [])].some(
-            (m) => (m.line_ids ?? []).some((l) => l.account_id === before.id && removedIds.includes(l.company_id ?? m.company_id ?? 1)),
+        if (afterIds.length > 0) {
+          const hasMovesOutsideAfter = [...(db.records['account.move'] ?? []), ...(ctx?.finalRecords?.['account.move'] ?? [])].some(
+            (m) => (m.line_ids ?? []).some((l) => l.account_id === before.id && !accountInCompany(after, l.company_id ?? m.company_id ?? 1)),
           );
-          if (hasMovesInRemoved) {
+          if (hasMovesOutsideAfter) {
             return "You can't unlink this company from this account since there are some journal items linked to it.";
           }
         }
+        const journalFields = [
+          'default_account_id',
+          'suspense_account_id',
+          'non_deductible_account_id',
+          'profit_account_id',
+          'loss_account_id',
+          'outstanding_receipts_account_id',
+          'outstanding_payments_account_id',
+        ];
+        const hasJournalRef = (db.records['account.journal'] ?? []).some((j) => {
+          const jCompany = j.company_id ?? 1;
+          return journalFields.some((field) => j[field] === before.id)
+            && accountInCompany(before, jCompany)
+            && !accountInCompany(after, jCompany);
+        }) || (db.records['account.payment.method.line'] ?? []).some((line) => {
+          if (line.payment_account_id !== before.id) return false;
+          const j = line.journal_id ? read(db, 'account.journal', line.journal_id) : null;
+          const lineCompany = j?.company_id ?? line.company_id ?? 1;
+          return accountInCompany(before, lineCompany) && !accountInCompany(after, lineCompany);
+        });
+        if (hasJournalRef) {
+          return "You can't unlink this company from this account because a journal still references it.";
+        }
+        const companyAccountFields = Object.entries(companyModels['res.company']?.fields ?? {})
+          .filter(([, f]) => f.type === 'many2one' && f.relation === 'account.account')
+          .map(([field]) => field);
+        const hasCompanyRef = (db.records['res.company'] ?? []).some((c) => companyAccountFields.some((field) => {
+          if (c[field] !== before.id) return false;
+          const allowShared = !['account_default_receivable_id', 'account_default_payable_id'].includes(field);
+          return (accountInCompany(before, c.id, { allowShared }) || accountInCompany(before, c.id))
+            && !accountInCompany(after, c.id, { allowShared });
+        }));
+        if (hasCompanyRef) {
+          return "You can't unlink this company from this account because company settings still reference it.";
+        }
+        const hasDeferredRef = (db.records['account.account'] ?? []).some(
+          (a) => a.id !== before.id
+            && a.deferred_account_id === before.id
+            && accountCoversCompanies(before, a)
+            && !accountCoversCompanies(after, a),
+        );
+        if (hasDeferredRef) {
+          return "You can't unlink this company from this account because another account's deferred account references it.";
+        }
+      }
+      const addedIds = before ? afterIds.filter((id) => !beforeIds.includes(id)) : afterIds;
+      const addedSingle = after.company_id != null && after.company_id !== false
+        && after.company_id !== before?.company_id && !beforeIds.includes(after.company_id)
+        ? [after.company_id]
+        : [];
+      const hasCompanies = (db.records['res.company'] ?? []).length > 0;
+      if ([...addedIds, ...addedSingle].some((id) => (hasCompanies || id !== 1) && !read(db, 'res.company', id))) {
+        return 'Select an existing company';
       }
       return null;
     },
@@ -4216,11 +4268,10 @@ export const accountingModels = {
       const hasOpeningDebit = vals && 'opening_debit' in vals;
       const hasOpeningCredit = vals && 'opening_credit' in vals;
       if (!hasOpeningDebit && !hasOpeningCredit) return null;
-      const current = openingAmounts(db, before);
+      const companyId = openingCompanyId(db, before);
+      const current = openingAmounts(db, before, companyId);
       const d = hasOpeningDebit ? (Number(vals.opening_debit) || 0) : current.debit;
       const c = hasOpeningCredit ? (Number(vals.opening_credit) || 0) : current.credit;
-      // The opening balance lives in the account's own company, so reading and writing it agree.
-      const companyId = accountCompanyIds(before)[0] ?? null;
       const nextDb = setOpeningBalance(db, before.id, { debit: d, credit: c, companyId });
       // The amounts live on the opening entry; the account only computes them.
       const { opening_debit: _debit, opening_credit: _credit, ...rest } = vals;

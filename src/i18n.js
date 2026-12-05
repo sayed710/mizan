@@ -4568,6 +4568,9 @@ const ar = {
   Disposals: 'الاستبعادات',
   'Only administrators can change account companies': 'يمكن للمسؤولين فقط تغيير شركات الحساب',
   "You can't unlink this company from this account since there are some journal items linked to it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لوجود قيود يومية مرتبطة بها.',
+  "You can't unlink this company from this account because a journal still references it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن دفتر يومية لا يزال يشير إليه.',
+  "You can't unlink this company from this account because company settings still reference it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن إعدادات الشركة لا تزال تشير إليه.',
+  "You can't unlink this company from this account because another account's deferred account references it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن الحساب المؤجل لحساب آخر لا يزال يشير إليه.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

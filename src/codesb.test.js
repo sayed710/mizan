@@ -47,7 +47,8 @@ test('stock receipt uses company defaults and rejects missing or foreign configu
   assert.ok(read(posted, 'account.move', layer.move_id).line_ids.some((line) => line.account_id === account.id && line.credit === 10));
   const missing = write(db, 'res.company', 1, { account_stock_input_id: null });
   assert.throws(() => receive(missing, product.id, 1, 10, { date: '2026-10-01' }), /Configure the stock input account on category .* or company/);
-  const foreign = create(db, 'account.account', { code: '998104', name: 'Foreign input', account_type: 'asset_current', company_id: 2 });
+  const foreignCo = create(db, 'res.company', { name: 'Foreign Co' }); db = foreignCo.db;
+  const foreign = create(db, 'account.account', { code: '998104', name: 'Foreign input', account_type: 'asset_current', company_id: foreignCo.id });
   const invalid = write(foreign.db, 'res.company', 1, { account_stock_input_id: foreign.id });
   assert.throws(() => receive(invalid, product.id, 1, 10, { date: '2026-10-01' }), /belongs to another company/);
 });
@@ -79,9 +80,9 @@ test('receipt inherits an input account from the parent category', () => {
 
 test('stock account migration matches company chart accounts by code and type only', () => {
   let db = seed();
-  const valuation = create(db, 'account.account', { code: '110100', name: 'Branch stock', account_type: 'asset_current', company_id: 2 }); db = valuation.db;
-  const wrong = create(db, 'account.account', { code: '110200', name: 'Wrong type', account_type: 'expense', company_id: 2 }); db = wrong.db;
   const company = create(db, 'res.company', { name: 'Legacy branch' }); db = company.db;
+  const valuation = create(db, 'account.account', { code: '110100', name: 'Branch stock', account_type: 'asset_current', company_id: company.id }); db = valuation.db;
+  const wrong = create(db, 'account.account', { code: '110200', name: 'Wrong type', account_type: 'expense', company_id: company.id }); db = wrong.db;
   const migrated = migrate({ ...db, schema_version: 28 });
   assert.equal(read(migrated, 'res.company', company.id).account_stock_valuation_id, valuation.id);
   assert.equal(read(migrated, 'res.company', company.id).account_stock_input_id, undefined);

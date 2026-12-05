@@ -42,8 +42,9 @@ const itemsBefore = (db, from, company_id, analyticAccountIds, reviewMode = 'pos
 
 /** Accounts without include_initial_balance restart at their company's fiscal-year start; earlier results open on its earnings account (Odoo's undistributed profits), so the opening column stays balanced. */
 export function trialOpeningItems(db, items, from) {
+  const accounts = new Map((db.records['account.account'] ?? []).map((a) => [a.id, a]));
   return items.map((line) => {
-    if (includeInitialBalance(read(db, 'account.account', line.account_id)) || line.date >= fiscalYearStart(db, from, line.company_id)) return line;
+    if (includeInitialBalance(accounts.get(line.account_id)) || line.date >= fiscalYearStart(db, from, line.company_id)) return line;
     const earnings = configuredEarningsAccount(db, line.company_id);
     return earnings ? { ...line, account_id: earnings.id } : line;
   });
