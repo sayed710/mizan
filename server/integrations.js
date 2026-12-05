@@ -254,6 +254,9 @@ export async function createDigitizedBill(store, { company_id, partner_id, file 
   validatePartner(store.get());
   const data = await readBillDocument(file);
   const db = store.get();
+  if (read(db, 'res.company', company_id ?? 1)?.extract_in_invoice_digitalization_mode === 'no_send') {
+    throw new Error('Bill digitization is disabled for this company');
+  }
   validatePartner(db);
   const created = create(db, 'account.move', { move_type: 'in_invoice', company_id, ...(partner_id != null ? { partner_id } : {}) });
   const filled = fillDigitizedBill(created.db, read(created.db, 'account.move', created.id), file, data);

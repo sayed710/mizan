@@ -41,6 +41,46 @@ const CHART_TEMPLATE_CONFIG = {
 
 export const isValidChartTemplate = (code) => Object.hasOwn(CHART_TEMPLATE_CONFIG, code);
 
+function templateTaxSpecs(template) {
+  const cfg = CHART_TEMPLATE_CONFIG[template];
+  if (!cfg) return [];
+  const specs = [
+    { name: cfg.vatSaleName, type_tax_use: 'sale' },
+    { name: cfg.vatPurchaseName, type_tax_use: 'purchase' },
+    { name: '0% Exports', type_tax_use: 'sale' },
+    { name: '0% Imports', type_tax_use: 'purchase' },
+  ];
+  if (template !== 'generic_coa') {
+    specs.push(
+      { name: `VAT ${cfg.vatRate}% Included`, type_tax_use: 'sale' },
+      { name: `VAT ${cfg.vatRate}% (Cash Basis)`, type_tax_use: 'sale' },
+    );
+  }
+  if (cfg.includeStamp) {
+    specs.push({ name: 'Stamp Duty', type_tax_use: 'sale' });
+  }
+  return specs;
+}
+
+/** Verify a company chart_template transition matches an installed package configuration. */
+export function chartTemplateInvariantError(db, rec, before) {
+  if (!before || (before.chart_template ?? null) === (rec.chart_template ?? null)) return null;
+  const cfg = CHART_TEMPLATE_CONFIG[rec.chart_template];
+  if (!cfg) return 'Select a valid fiscal localization package';
+  if (rec.tax_return_template !== cfg.taxReturnTemplate) {
+    return 'Changing the fiscal localization package must install the package tax return template';
+  }
+  const saleTax = rec.account_sale_tax_id ? read(db, 'account.tax', rec.account_sale_tax_id) : null;
+  if (!saleTax || saleTax.active === false || saleTax.type_tax_use !== 'sale' || saleTax.name !== cfg.vatSaleName) {
+    return 'Changing the fiscal localization package must install the package sales tax';
+  }
+  const purchaseTax = rec.account_purchase_tax_id ? read(db, 'account.tax', rec.account_purchase_tax_id) : null;
+  if (!purchaseTax || purchaseTax.active === false || purchaseTax.type_tax_use !== 'purchase' || purchaseTax.name !== cfg.vatPurchaseName) {
+    return 'Changing the fiscal localization package must install the package purchase tax';
+  }
+  return null;
+}
+
 /** True when `companyId` already has at least one active posted journal entry. */
 export function hasPostedEntries(db, companyId) {
   return Boolean((db?.records?.['account.move'] ?? []).some(
@@ -75,7 +115,7 @@ const INDIRECT_CHART_TAGS = {
  * fiscal positions, and payment terms) on `companyId`.
  * When `legacy` is true, reproduces the exact initial seed data for company 1.
  */
-export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true, template = 'eg' } = {}) {
+export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true, template = 'eg', previousTemplate = undefined } = {}) {
   if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
   const cfg = CHART_TEMPLATE_CONFIG[template];
   const scopedModels = new Set(['account.account', 'account.journal', 'account.tax', 'account.tax.group', 'account.fiscal.position', 'account.payment.term']);
@@ -188,11 +228,44 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
     };
     const vatGroupId = ensureGroup('VAT', 10);
     const stampGroupId = ensureGroup('Stamp', 20);
+    const installedTaxIds = new Set();
+    const otherVatSpecs = Object.entries(CHART_TEMPLATE_CONFIG)
+      .filter(([key]) => key !== template)
+      .flatMap(([, c]) => [
+        { name: c.vatSaleName, type_tax_use: 'sale' },
+        { name: c.vatPurchaseName, type_tax_use: 'purchase' },
+      ]);
+    const otherPackageVatIds = !legacy
+      ? new Set(
+          (db.records['account.tax'] ?? [])
+            .filter((t) => t.company_id === companyId && otherVatSpecs.some((s) => s.name === t.name && s.type_tax_use === t.type_tax_use))
+            .map((t) => t.id),
+        )
+      : new Set();
     const tax = (name, type_tax_use, amount, account, vals = {}) => {
       const existing = !legacy && (db.records['account.tax'] ?? []).find((t) => t.name === name && t.type_tax_use === type_tax_use && t.company_id === companyId);
-      if (existing) return existing.id;
+      if (existing) {
+        installedTaxIds.add(existing.id);
+        const patch = {};
+        if (existing.active === false) patch.active = true;
+        if (Object.hasOwn(vals, 'original_tax_ids')) {
+          const kept = (existing.original_tax_ids ?? []).filter((id) => !otherPackageVatIds.has(id));
+          const nextOrig = [...new Set([...kept, ...vals.original_tax_ids])];
+          if (JSON.stringify(existing.original_tax_ids ?? []) !== JSON.stringify(nextOrig)) {
+            patch.original_tax_ids = nextOrig;
+          }
+        }
+        if (Object.hasOwn(vals, 'fiscal_position_ids')) {
+          const nextFps = [...new Set([...(existing.fiscal_position_ids ?? []), ...vals.fiscal_position_ids])];
+          if (JSON.stringify(existing.fiscal_position_ids ?? []) !== JSON.stringify(nextFps)) {
+            patch.fiscal_position_ids = nextFps;
+          }
+        }
+        if (Object.keys(patch).length) db = write(db, 'account.tax', existing.id, patch);
+        return existing.id;
+      }
       const accId = account ? installedByCode[account] : null;
-      return add('account.tax', {
+      const id = add('account.tax', {
         name,
         type_tax_use,
         amount,
@@ -210,6 +283,8 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
         ],
         ...vals,
       });
+      installedTaxIds.add(id);
+      return id;
     };
     const ensureFp = (name, vals, { syncCountry = false } = {}) => {
       const existing = !legacy && (db.records['account.fiscal.position'] ?? []).find((fp) => fp.name === name && fp.company_id === companyId);
@@ -243,6 +318,18 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       }
       if (cfg.includeStamp) {
         tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
+      }
+      const prevCode = previousTemplate !== undefined
+        ? previousTemplate
+        : (read(db, 'res.company', companyId)?.chart_template ?? null);
+      const candidateSpecs = prevCode && isValidChartTemplate(prevCode)
+        ? templateTaxSpecs(prevCode)
+        : Object.keys(CHART_TEMPLATE_CONFIG).filter((k) => k !== template).flatMap(templateTaxSpecs);
+      for (const t of db.records['account.tax'] ?? []) {
+        if (t.company_id !== companyId || t.active === false || installedTaxIds.has(t.id)) continue;
+        if (candidateSpecs.some((s) => s.name === t.name && s.type_tax_use === t.type_tax_use)) {
+          db = write(db, 'account.tax', t.id, { active: false });
+        }
       }
     }
   }
@@ -287,21 +374,26 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
 /**
  * Install or switch the fiscal localization chart template on `companyId` while no posted entries exist.
  */
-export function installCompanyChartTemplate(db, companyId, template) {
+export function installCompanyChartTemplate(db, companyId, template, { previousTemplate = undefined, overrides = {} } = {}) {
   const company = read(db, 'res.company', companyId);
   if (!company) throw new Error('Company not found');
   if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
   if (hasPostedEntries(db, companyId)) {
     throw new Error('Cannot change the fiscal localization package after accounting entries have been posted.');
   }
-  const chart = installChartTemplate(db, companyId, { template });
+  const prevTpl = previousTemplate !== undefined ? previousTemplate : (company.chart_template ?? null);
+  const chart = installChartTemplate(db, companyId, { template, previousTemplate: prevTpl });
+  const qrPatch = chart.invoiceQr !== undefined
+    ? { invoice_qr: chart.invoiceQr }
+    : (company.invoice_qr === 'zatca' ? { invoice_qr: null } : {});
   const nextDb = write(chart.db, 'res.company', companyId, {
     chart_template: template,
     account_sale_tax_id: chart.vatSale,
     account_purchase_tax_id: chart.vatPurchase,
     tax_return_template: chart.taxReturnTemplate,
     ...(chart.domesticFpId ? { domestic_fiscal_position_id: chart.domesticFpId } : {}),
-    ...(chart.invoiceQr !== undefined ? { invoice_qr: chart.invoiceQr } : {}),
+    ...qrPatch,
+    ...overrides,
   });
   return { db: nextDb, chart };
 }

@@ -5,7 +5,7 @@ import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
 import { BILL_DIGITIZATION_MODES, INVOICE_PDF_REPORTS, createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
 import { CHART_TEMPLATE_OPTIONS, hasPostedEntries, installCompanyChartTemplate, isValidChartTemplate } from '../models/chart-template.js';
-import { onlineSyncProviders } from '../models/onlineSync.js';
+import { onlineSyncProviders, syncableOnlineAccountForJournal } from '../models/onlineSync.js';
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
@@ -337,10 +337,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   const providers = onlineSyncProviders();
   const providerNames = providers.map((p) => t(p.label)).join(', ') || t('Demo / Sandbox');
   const companyLinks = (db.records['account.online.link'] ?? [])
-    .filter((l) => l.active !== false && (!l.company_id || !company || l.company_id === company.id));
+    .filter((l) => l.active !== false && (!company || (l.company_id ?? 1) === company.id));
   const connectedLinks = companyLinks.filter((l) => l.state === 'connected').length;
   const syncedJournals = (db.records['account.journal'] ?? [])
-    .filter((j) => j.active !== false && ['bank', 'credit'].includes(j.type) && j.bank_statements_source === 'online_sync' && (!j.company_id || !company || j.company_id === company.id))
+    .filter((j) => (!company || (j.company_id ?? 1) === company.id) && Boolean(syncableOnlineAccountForJournal(db, j)))
     .length;
   const bankFeedStatus = companyLinks.length > 0
     ? t('{provider} — {connected}/{total} connection(s) connected, {journals} journal(s) synced', { provider: providerNames, connected: connectedLinks, total: companyLinks.length, journals: syncedJournals })

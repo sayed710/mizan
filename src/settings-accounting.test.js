@@ -733,7 +733,7 @@ test('Vendor Bills Digitization mode controls automatic upload digitization and 
   }
 });
 
-test('Non-admin sync cannot change new accounting control fields and migration 93 backfills defaults idempotently', async () => {
+test('Non-admin sync cannot change new accounting control fields and migration 92 backfills defaults idempotently', async () => {
   const { diffDb, applyDiff } = await import('./sync.js');
   const { migrate, SCHEMA_VERSION } = await import('./migrations.js');
 
@@ -762,7 +762,7 @@ test('Non-admin sync cannot change new accounting control fields and migration 9
     assert.equal(read(applied, 'res.company', c2.id)[field], val, `Admin sync applies ${field}`);
   }
 
-  const pre93 = {
+  const pre92 = {
     ...base,
     schema_version: 90,
     records: {
@@ -781,9 +781,9 @@ test('Non-admin sync cannot change new accounting control fields and migration 9
       }),
     },
   };
-  const upgraded = migrate(pre93);
+  const upgraded = migrate(pre92);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 93);
+  assert.equal(SCHEMA_VERSION, 92);
   const co1 = read(upgraded, 'res.company', 1);
   assert.equal(co1.chart_template, 'eg');
   assert.equal(co1.invoice_send_by_email, true);

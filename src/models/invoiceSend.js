@@ -130,12 +130,13 @@ export function moveSendingMethod(db, move) {
   return commId && commId !== p.id ? (read(db, 'res.partner', commId)?.invoice_sending_method ?? null) : null;
 }
 
-export function partitionSendMoves(db, moves) {
+export function partitionSendMoves(db, moves, { respectCompanyDefault = false } = {}) {
   const emailTargets = [];
   const manualTargets = [];
   for (const m of moves) {
     const method = moveSendingMethod(db, m);
-    if (method !== 'manual') emailTargets.push(m);
+    const effective = method || (companySendDefaults(db, m).sendByEmail ? 'email' : 'manual');
+    if (respectCompanyDefault ? effective !== 'manual' : method !== 'manual') emailTargets.push(m);
     if (method !== 'email') manualTargets.push(m);
   }
   return { emailTargets, manualTargets };
@@ -171,6 +172,12 @@ function companySendDefaults(db, move) {
     attachPdf: company?.invoice_send_attach_pdf !== false,
     pdfReportId: company?.invoice_pdf_report_id || 'invoices',
   };
+}
+
+function effectiveSendMethod(db, move) {
+  const pm = moveSendingMethod(db, move);
+  if (pm) return pm;
+  return companySendDefaults(db, move).sendByEmail ? 'email' : 'manual';
 }
 
 /** Build the placeholder context object for rendering a mail.template against an account.move. */
@@ -271,7 +278,7 @@ export function batchSendSummary(db, moves) {
   let email = 0;
   let download = 0;
   for (const m of moves) {
-    const method = moveSendingMethod(db, m) || 'email';
+    const method = effectiveSendMethod(db, m);
     if (method === 'manual') download++;
     else email++;
   }
@@ -293,7 +300,7 @@ export function batchSendAlerts(db, moves) {
   const invalidNames = [];
   let invalidCount = 0;
   for (const m of moves) {
-    const method = moveSendingMethod(db, m) || 'email';
+    const method = effectiveSendMethod(db, m);
     if (method === 'manual') continue;
     const partner = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
     const email = String(partner?.email ?? '').trim();
@@ -456,16 +463,12 @@ export function sendMoveSingleWizard(db, move) {
 
 /** Build the batch Send wizard spec (account.move.send.batch.wizard). */
 export function sendMovesBatchWizard(db, moves) {
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
+  const { emailTargets, manualTargets } = partitionSendMoves(db, moves, { respectCompanyDefault: true });
   const allEmailTargetsReady = emailTargets.length > 0 && emailTargets.every((m) => {
     const p = m.partner_id ? read(db, 'res.partner', m.partner_id) : null;
     return isValidEmailAddress(p?.email);
   });
-  const defaultEmailAllowed = emailTargets.some((m) => {
-    const pm = moveSendingMethod(db, m);
-    return pm ? pm === 'email' : companySendDefaults(db, m).sendByEmail;
-  });
-  const anyManual = manualTargets.some((m) => moveSendingMethod(db, m) === 'manual');
+  const anyManual = manualTargets.some((m) => effectiveSendMethod(db, m) === 'manual');
   return {
     wizardModel: 'account.move.send.batch.wizard',
     title: 'Send',
@@ -485,7 +488,7 @@ export function sendMovesBatchWizard(db, moves) {
         readonly: true,
         compute: (_vals, currentDb) => batchSendSummary(currentDb ?? db, moves),
       },
-      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady && defaultEmailAllowed },
+      { name: 'email', type: 'boolean', label: 'Email', default: allEmailTargetsReady },
       { name: 'download', type: 'boolean', label: 'Download', default: anyManual },
     ],
   };
@@ -504,7 +507,7 @@ export function runSendMoves(db, moveOrIds, values = {}) {
   if (!values?.email && !values?.download) {
     throw new Error('Select at least one channel: Email or Download');
   }
-  const { emailTargets, manualTargets } = partitionSendMoves(db, moves);
+  const { emailTargets, manualTargets } = partitionSendMoves(db, moves, { respectCompanyDefault: moves.length > 1 });
   const emailMoves = values.email ? emailTargets : [];
   const downloadMovesList = values.download ? manualTargets : [];
   const emailPayloads = {};

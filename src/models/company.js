@@ -1,4 +1,4 @@
-import { CHART_TEMPLATE_OPTIONS, hasPostedEntries, installChartTemplate, isValidChartTemplate } from './chart-template.js';
+import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
@@ -686,9 +686,29 @@ function legacyDeferredFieldPatch(after, vals = {}) {
   return patch;
 }
 
-/** Sync legacy shared deferred fields and tax return types after writing `res.company`. */
+/** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
-  let next = vals && (vals.tax_periodicity !== undefined || vals.tax_start_date !== undefined) ? ensureReturnTypes(db) : db;
+  let next = db;
+  if (
+    before
+    && vals
+    && Object.hasOwn(vals, 'chart_template')
+    && (before.chart_template ?? null) !== (after.chart_template ?? null)
+    && chartTemplateInvariantError(next, after, before) !== null
+  ) {
+    const overrides = {};
+    for (const field of ['account_sale_tax_id', 'account_purchase_tax_id', 'tax_return_template', 'domestic_fiscal_position_id', 'invoice_qr']) {
+      if (Object.hasOwn(vals, field)) overrides[field] = after[field];
+    }
+    next = installCompanyChartTemplate(next, after.id, after.chart_template, {
+      previousTemplate: before.chart_template ?? null,
+      overrides,
+    }).db;
+    after = read(next, 'res.company', after.id);
+  }
+  if (vals && (vals.tax_periodicity !== undefined || vals.tax_start_date !== undefined)) {
+    next = ensureReturnTypes(next);
+  }
   if (vals) {
     const patch = legacyDeferredFieldPatch(after, vals);
     if (Object.keys(patch).length) next = write(next, 'res.company', after.id, patch);
@@ -1070,6 +1090,7 @@ export const companyModels = {
     }),
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
+    invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
     onWrite: onCompanyWrite,
     onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],

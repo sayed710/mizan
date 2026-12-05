@@ -2761,7 +2761,7 @@ function migrateAccountingSettingsDefaults(db) {
   });
   return changed ? { ...db, records: { ...db.records, 'res.company': nextCompanies } } : db;
 }
-MIGRATIONS.push({ version: 93, name: 'accounting-settings-defaults', up: migrateAccountingSettingsDefaults });
+MIGRATIONS.push({ version: 92, name: 'accounting-settings-defaults', up: migrateAccountingSettingsDefaults });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

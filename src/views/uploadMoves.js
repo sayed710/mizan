@@ -142,8 +142,9 @@ export async function uploadMoves(files, options, { getDb, commit, ai, digitize,
         createdIds.push(id);
         chunkItems.push({ id, file: chunk[i] });
       }
+      const latestDb = getDb();
       const { companyId: targetCompanyId } = resolveUploadTarget(freshDb, options);
-      const digitizeMode = read(freshDb, 'res.company', targetCompanyId)?.extract_in_invoice_digitalization_mode ?? 'auto_send';
+      const digitizeMode = read(latestDb, 'res.company', targetCompanyId)?.extract_in_invoice_digitalization_mode ?? 'auto_send';
       if (ai && options.moveType === 'in_invoice' && digitizeMode === 'auto_send') {
         for (const { id, file } of chunkItems) {
           if (!BILL_DIGITIZE_MIME_TYPES.has(file.type)) continue;
