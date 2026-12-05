@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { create } from '../orm.js';
 import { CHART, JOURNALS, isLiquidityJournal } from './ledger.js';
 import { defaultCashFlowActivity } from './reports.js';
@@ -65,7 +66,7 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
     // The demo chart tags loans payable as financing explicitly; every other account follows its type.
     const chartActivity = { '260000': 'financing' };
     CHART.forEach(([code, name, account_type, key]) => {
-      const existing = !legacy && (db.records['account.account'] ?? []).find((a) => a.code === code && a.company_id === companyId);
+      const existing = !legacy && (db.records['account.account'] ?? []).find((a) => a.code === code && accountInCompany(a, companyId, { allowShared: false }));
       const indirectIds = (INDIRECT_CHART_TAGS[code] ?? []).flatMap((tagName) => indirectTagsByName.get(tagName) ?? []);
       const id = existing ? existing.id : add('account.account', {
         code, name, account_type,

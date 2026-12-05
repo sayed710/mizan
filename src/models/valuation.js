@@ -1,4 +1,5 @@
 // Stock valuation and physical inventory over warehouse-wide product quantities.
+import { accountInCompany } from './account-company.js';
 import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
 import { balances, journalItems, postEntry } from './ledger.js';
@@ -665,7 +666,7 @@ function resolveLayerPostingAccount(db, layer, move, comp, company, nonValuation
   const isValidAccount = (accId) => {
     const acc = read(db, 'account.account', accId);
     if (!acc) return false;
-    if (acc.company_id && acc.company_id !== comp) return false;
+    if (!accountInCompany(acc, comp)) return false;
     return !nonValuationIds.has(accId);
   };
 

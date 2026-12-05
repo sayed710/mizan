@@ -1,3 +1,4 @@
+import { accountCompanyIds, accountInCompany } from './account-company.js';
 import { read } from '../orm.js';
 import { productProperty } from './productconfig-helpers.js';
 
@@ -25,13 +26,14 @@ export function resolveStockAccount(db, p, role, companyId = 1) {
   const company = read(db, 'res.company', companyId);
   const candidateId = property ? productProperty(db, p, property, companyId) : null;
   const candidateAcc = candidateId ? read(db, 'account.account', candidateId) : null;
-  const id = (candidateAcc && (candidateAcc.company_id ?? 1) === companyId ? candidateId : null) || company?.[field];
+  const candidateOk = candidateAcc && (accountCompanyIds(candidateAcc).length ? accountInCompany(candidateAcc, companyId, { allowShared: false }) : companyId === 1);
+  const id = (candidateOk ? candidateId : null) || company?.[field];
   const category = read(db, 'product.category', p?.categ_id);
   const message = `Configure the ${label} account on category ${category?.name ?? '(none)'} or company ${company?.name ?? companyId}`;
   if (!id) return { account: null, error: message };
   const account = read(db, 'account.account', id);
   if (!account || account.active === false) return { account: null, error: `${message}: configured account is missing or archived` };
-  if (account.company_id && account.company_id !== companyId) return { account: null, error: `${message}: account belongs to another company` };
+  if (!accountInCompany(account, companyId)) return { account: null, error: `${message}: account belongs to another company` };
   return { account: account.id, error: null };
 }
 

@@ -1,5 +1,6 @@
 // @ts-check
 // Opening balances helper (FX-13): create/update the company's draft opening move.
+import { accountCompanyIds } from './account-company.js';
 import { create, read, write } from '../orm.js';
 import { fiscalYearStart } from './ledger.js';
 import { today } from './common.js';
@@ -27,7 +28,9 @@ function openingMove(db, companyId) {
 export function setOpeningBalance(db, accountId, { debit = 0, credit = 0, companyId = null } = {}) {
   const account = read(db, 'account.account', accountId);
   if (!account) throw new Error('Account not found');
-  const cId = companyId ?? account.company_id ?? 1;
+  // The account's own company decides which opening move holds its balance: the primary company for a
+  // company-owned account, company 1 for a legacy shared one. It must match what openingAmounts reads back.
+  const cId = companyId ?? accountCompanyIds(account)[0] ?? 1;
   const company = read(db, 'res.company', cId);
   if (!company) throw new Error('Company not found');
 
@@ -119,7 +122,8 @@ export function setOpeningBalance(db, accountId, { debit = 0, credit = 0, compan
 
 /** The account's opening debit and credit, read from its company's opening move. */
 export function openingAmounts(db, account) {
-  const move = openingMove(db, account.company_id ?? 1);
+  const cId = accountCompanyIds(account)[0] ?? 1;
+  const move = openingMove(db, cId);
   return (move?.line_ids ?? []).filter((l) => l.account_id === account.id).reduce((sum, l) => ({
     debit: sum.debit + (Number(l.debit) || 0),
     credit: sum.credit + (Number(l.credit) || 0),

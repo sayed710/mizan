@@ -1,4 +1,5 @@
 // Customer and vendor payments: posted with their own bank entry and applied to the partner's open invoices.
+import { accountInCompany } from './account-company.js';
 import { create, getActiveCompany, postNote, read, search, unlink, write } from '../orm.js';
 import { monthFilters, nextName, promptedAmount, sameCommercialPartner, today, validDate } from './common.js';
 import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, journalItemIdentity, journalId, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
@@ -20,7 +21,6 @@ import { openActivitiesText } from './mail.js';
 import { hasMultiCurrency } from './money.js';
 
 const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
-const shared = (id) => id == null || id === false || id === '';
 
 // Which open documents a payment settles, by direction and partner side.
 const amountMismatch = (a, b) => round(Number(a) - b) !== 0;
@@ -299,7 +299,7 @@ export function postPayment(db, p) {
       throw new Error('Internal transfer account is not set for this company');
     }
     const transferAccount = read(db, 'account.account', company.transfer_account_id);
-    if (!transferAccount || transferAccount.active === false || (!shared(transferAccount.company_id) && transferAccount.company_id !== companyId) || transferAccount.account_type !== 'asset_current' || !transferAccount.reconcile) {
+    if (!transferAccount || transferAccount.active === false || !accountInCompany(transferAccount, companyId) || transferAccount.account_type !== 'asset_current' || !transferAccount.reconcile) {
       throw new Error('Internal transfer account must be an active, reconcilable current-asset account of the company');
     }
     const companyCurrency = companyCurrencyRecord(db, companyId);

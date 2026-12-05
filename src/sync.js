@@ -222,7 +222,12 @@ function danglingLink(records, upserts, stored) {
         const value = raw?.[key];
         if (f.compute || value == null || value === '' || JSON.stringify(value) === JSON.stringify(old?.[key])) continue;
         if (f.type === 'many2one' && !exists(f.relation, value)) return `${f.label}: ${models[f.relation].label} #${value} does not exist`;
-        if (f.type === 'many2many' && Array.isArray(value)) for (const id of value) if (!(old?.[key] ?? []).includes(id) && !exists(f.relation, id)) return `${f.label}: ${models[f.relation].label} #${id} does not exist`;
+        if (f.type === 'many2many' && Array.isArray(value)) for (const id of value) {
+          // account.account keeps a legacy `company_id` that was never a validated reference; its `company_ids`
+          // mirror must not be rejected as a dangling link, or existing single-company accounts stop syncing.
+          if (model === 'account.account' && id === raw?.company_id) continue;
+          if (!(old?.[key] ?? []).includes(id) && !exists(f.relation, id)) return `${f.label}: ${models[f.relation].label} #${id} does not exist`;
+        }
         if (f.type !== 'one2many' || !Array.isArray(value) || !f.fields) continue;
         // Lines have no ids: a link is unchanged only if some stored line holds the same value in the same field.
         const known = new Set((old?.[key] ?? []).flatMap((l) => Object.entries(l ?? {}).map(([k, v]) => `${k}:${v}`)));

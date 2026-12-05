@@ -1,4 +1,5 @@
 // Credit limits, lock date, audit trail, tax report, aged balances, follow-ups, analytic accounting and budgets.
+import { accountInCompany } from './account-company.js';
 import { indexGlMatchings, lineKey } from './glMatchIndex.js';
 import { installments } from './terms.js';
 import { normalizePhone, queueSms } from './sms.js';
@@ -1479,7 +1480,7 @@ function resolveCompanyTaxAccount(db, type, field, label, companyId) {
     throw new Error(`Missing ${label.toLowerCase()} configuration: Tax return type "${type?.name ?? ''}" needs ${label} configured (${field})`);
   }
   const account = read(db, 'account.account', configuredId);
-  if (!account || (account.company_id && account.company_id !== companyId)) {
+  if (!account || !accountInCompany(account, companyId)) {
     throw new Error(`Tax return type "${type.name}" has an invalid ${label} for company ${companyId} (${field})`);
   }
   return account;
@@ -1508,7 +1509,7 @@ function resolveTaxGroupAccount(db, group, field, fallbackAccount, companyId) {
   const rules = TAX_GROUP_ACCOUNT_ERRORS[field];
   const account = read(db, 'account.account', accountId);
   if (!account) throw new Error(rules.missing);
-  if (account.company_id && account.company_id !== companyId) throw new Error(rules.company);
+  if (!accountInCompany(account, companyId)) throw new Error(rules.company);
   if (!account.account_type || !account.account_type.startsWith(rules.prefix)) throw new Error(rules.type);
   if (account.active === false) throw new Error(rules.archived);
   return account;

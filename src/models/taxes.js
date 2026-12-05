@@ -1,4 +1,5 @@
 // Taxes (percent/fixed, price-included, cash basis) and fiscal positions that remap taxes and accounts per partner.
+import { accountInCompany } from './account-company.js';
 import { getActiveCompany, nextSequence, read, search } from '../orm.js';
 import { allocateCents, roundCurrency } from '../money.js';
 
@@ -862,7 +863,7 @@ export const taxModels = {
       for (const [field, label, typePrefix] of checks) {
         if (!after[field]) continue;
         const acc = read(db, 'account.account', after[field]);
-        if (!acc || (acc.company_id && acc.company_id !== companyId)) {
+        if (!acc || !accountInCompany(acc, companyId)) {
           return `${label} account must belong to the tax group company`;
         }
         if (!acc.account_type || !acc.account_type.startsWith(typePrefix)) {
@@ -880,13 +881,13 @@ export const taxModels = {
         type: 'many2one',
         relation: 'account.account',
         label: 'Tax Payable Account',
-        domain: (a, g) => (!a.company_id || a.company_id === (g?.company_id ?? 1)) && (a.account_type?.startsWith('liability_') ?? false),
+        domain: (a, g) => accountInCompany(a, g?.company_id ?? 1) && (a.account_type?.startsWith('liability_') ?? false),
       },
       tax_receivable_account_id: {
         type: 'many2one',
         relation: 'account.account',
         label: 'Tax Receivable Account',
-        domain: (a, g) => (!a.company_id || a.company_id === (g?.company_id ?? 1)) && (a.account_type?.startsWith('asset_') ?? false),
+        domain: (a, g) => accountInCompany(a, g?.company_id ?? 1) && (a.account_type?.startsWith('asset_') ?? false),
       },
       preceding_subtotal: {
         type: 'char',
@@ -945,7 +946,7 @@ export const taxModels = {
       for (const row of [...(after.invoice_repartition_line_ids ?? []), ...(after.refund_repartition_line_ids ?? [])]) {
         if (row.account_id) {
           const account = read(db, 'account.account', row.account_id);
-          if (!account || (account.company_id && account.company_id !== (after.company_id ?? 1))) return 'Tax repartition account must belong to the tax company';
+          if (!account || !accountInCompany(account, after.company_id ?? 1)) return 'Tax repartition account must belong to the tax company';
         }
       }
       const allTags = [
@@ -1212,7 +1213,7 @@ export const taxModels = {
       for (const row of after.account_ids ?? []) {
         if (!row.account_dest_id) continue;
         const account = read(db, 'account.account', row.account_dest_id);
-        if (!account || (account.company_id && account.company_id !== fpCompany)) return 'Fiscal position destination account must belong to the fiscal position company';
+        if (!account || !accountInCompany(account, fpCompany)) return 'Fiscal position destination account must belong to the fiscal position company';
       }
       return null;
     },

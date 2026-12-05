@@ -4561,6 +4561,8 @@ const ar = {
   'Duration / Rate': 'المدة / النسبة',
   Additions: 'الإضافات',
   Disposals: 'الاستبعادات',
+  'Only administrators can change account companies': 'يمكن للمسؤولين فقط تغيير شركات الحساب',
+  "You can't unlink this company from this account since there are some journal items linked to it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لوجود قيود يومية مرتبطة بها.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { create, read, search, write } from '../orm.js';
 import { paymentJournal, postEntry } from './ledger.js';
 import { extraModels } from './extra.js';
@@ -17,7 +18,7 @@ const rentalOf = (db, id) => {
 function rentalAccount(db, companyId, field, role) {
   const company = read(db, 'res.company', companyId);
   const account = read(db, 'account.account', company?.[field]);
-  if (!account || account.active === false || (account.company_id && account.company_id !== companyId)) throw new Error(`Configure the ${role} account on company ${company?.name ?? companyId}`);
+  if (!account || account.active === false || !accountInCompany(account, companyId)) throw new Error(`Configure the ${role} account on company ${company?.name ?? companyId}`);
   return account.id;
 }
 

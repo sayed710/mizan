@@ -1,3 +1,4 @@
+import { accountCompanyIds } from './models/account-company.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
 import { ensureOnlinePaymentMethods, ensurePaymentMethods, migratePaymentMethods } from './models/paymentmethod.js';
@@ -2720,6 +2721,29 @@ function migrateTaxUnitCountryReference(db) {
   return { ...db, records: { ...db.records, 'account.tax.unit': nextUnits } };
 }
 MIGRATIONS.push({ version: 90, name: 'tax-unit-country-reference', up: migrateTaxUnitCountryReference });
+
+export function migrateAccountCompanyIds(db) {
+  const accounts = db.records['account.account'];
+  if (!accounts) return db;
+  let changed = false;
+  const nextAccounts = accounts.map((a) => {
+    const ids = accountCompanyIds(a);
+    const primary = ids[0] ?? null;
+    const sameIds = Array.isArray(a.company_ids)
+      && a.company_ids.length === ids.length
+      && a.company_ids.every((id, i) => id === ids[i]);
+    const companyIdMatches = primary != null ? a.company_id === primary : !('company_id' in a) || a.company_id == null;
+    const hasStaleCompanyId = primary == null && 'company_id' in a;
+    if (sameIds && companyIdMatches && !hasStaleCompanyId) return a;
+    changed = true;
+    if (primary != null) return { ...a, company_ids: ids, company_id: primary };
+    const { company_id: _omit, ...rest } = a;
+    return { ...rest, company_ids: [] };
+  });
+  if (!changed) return db;
+  return { ...db, records: { ...db.records, 'account.account': nextAccounts } };
+}
+MIGRATIONS.push({ version: 95, name: 'account-company-ids', up: migrateAccountCompanyIds });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

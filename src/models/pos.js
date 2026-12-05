@@ -1,4 +1,5 @@
 // Point of Sale sessions (opening/closing cash control), paying and refunding orders.
+import { accountInCompany } from './account-company.js';
 import { create, read, search, write } from '../orm.js';
 import { amounts, companyRoundingMethod, nextName, today } from './common.js';
 import { deliver, isPeriodicValuation, moveValued, reverseReceipt } from './valuation.js';
@@ -432,7 +433,7 @@ function orderRoundingAccount(db, { original = null, config = null, roundingDiff
   if (Number(roundingDiff || 0) === 0) return null;
   if (original?.rounding_account_id) {
     const acc = read(db, 'account.account', original.rounding_account_id);
-    if (!acc || acc.active === false || (acc.company_id && acc.company_id !== (companyId ?? 1))) {
+    if (!acc || acc.active === false || !accountInCompany(acc, companyId ?? 1)) {
       throw new Error('Original POS rounding account belongs to another company or is inactive');
     }
     return acc.id;
@@ -445,7 +446,7 @@ function orderRoundingAccount(db, { original = null, config = null, roundingDiff
       const roundingLine = (move?.line_ids ?? []).find((l) => l.name === 'Cash Rounding');
       if (roundingLine?.account_id) {
         const acc = read(db, 'account.account', roundingLine.account_id);
-        if (!acc || acc.active === false || (acc.company_id && acc.company_id !== (companyId ?? 1))) {
+        if (!acc || acc.active === false || !accountInCompany(acc, companyId ?? 1)) {
           throw new Error('Original POS rounding account belongs to another company or is inactive');
         }
         return acc.id;
@@ -486,7 +487,7 @@ function validateCheckoutAccounting(db, { original, total, expectedTotal, sessio
         const journal = paymentJournal(db, m.journal_id, session.company_id ?? 1);
         const account = m.outstanding_account_id ?? journal.accountId;
         const configured = read(db, 'account.account', account);
-        if (!configured || (configured.company_id && configured.company_id !== (session.company_id ?? 1))) throw new Error('Payment account must belong to the POS company');
+        if (!configured || !accountInCompany(configured, session.company_id ?? 1)) throw new Error('Payment account must belong to the POS company');
       }
     }
   }
@@ -643,7 +644,7 @@ function tenderAccounts(db, p, companyId, counterpart) {
   const outstandingId = recorded ? recorded.outstanding_account_id : m.outstanding_account_id;
   const outstanding = outstandingId ?? paymentJournal(db, journal.id, companyId).accountId;
   const outstandingAccount = read(db, 'account.account', outstanding);
-  if (!outstandingAccount || outstandingAccount.active === false || (outstandingAccount.company_id && outstandingAccount.company_id !== companyId)) {
+  if (!outstandingAccount || outstandingAccount.active === false || !accountInCompany(outstandingAccount, companyId)) {
     throw new Error('The tender outstanding account must be active and belong to this company');
   }
   return { method: m, journal, outstanding, receivable };
@@ -895,7 +896,7 @@ export function closeSession(db, session, countedCash) {
     paymentJournal(db, cashJournal.id, session.company_id ?? 1);
     const field = difference > 0 ? 'profit_account_id' : 'loss_account_id';
     differenceAccount = read(db, 'account.account', cashJournal[field]);
-    if (!differenceAccount || differenceAccount.active === false || (differenceAccount.company_id && differenceAccount.company_id !== (session.company_id ?? 1))) throw new Error(`Configure the ${difference > 0 ? 'profit' : 'loss'} account on cash journal ${cashJournal.name}`);
+    if (!differenceAccount || differenceAccount.active === false || !accountInCompany(differenceAccount, session.company_id ?? 1)) throw new Error(`Configure the ${difference > 0 ? 'profit' : 'loss'} account on cash journal ${cashJournal.name}`);
   }
   const booked = difference ? postEntry(db, {
     journal: cashJournal.id, company: session.company_id, ref: `${session.name} cash difference`,

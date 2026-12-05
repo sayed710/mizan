@@ -1,3 +1,4 @@
+import { accountInCompany } from './account-company.js';
 import { evaluateStoredReport, matchesReportAccount } from './reportEngine.js';
 import { reportRecordModels } from './reportRecords.js';
 import { read } from '../orm.js';
@@ -161,7 +162,8 @@ function groupError(db, before, group) {
     }
     if (idsFor(rule).some((id) => {
       const record = read(db, cfg.model, id);
-      return !id || !record || (record.company_id && record.company_id !== (group.company_id ?? 1));
+      const companyId = group.company_id ?? 1;
+      return !id || !record || (cfg.model === 'account.account' ? !accountInCompany(record, companyId) : (record.company_id && record.company_id !== companyId));
     })) return 'Rule IDs must identify records available to the group company';
   }
   // Archived records may keep the references they already had, but cannot gain new ones.

@@ -1,4 +1,5 @@
 // Loans: borrowings repaid by monthly instalments (annuity or fixed principal), posted as they fall due.
+import { accountInCompany } from './account-company.js';
 import { read, write } from '../orm.js';
 import { promptedAmount, today } from './common.js';
 import { postEntry } from './ledger.js';
@@ -139,7 +140,8 @@ function postingConfig(db, loan) {
   ]) {
     const record = loan[field] && read(db, model, loan[field]);
     if (!record) throw new Error(`Configure the loan ${label}`);
-    if (record.company_id && record.company_id !== company) throw new Error(`Loan ${label} belongs to another company`);
+    const inCompany = model === 'account.account' ? accountInCompany(record, company) : (!record.company_id || record.company_id === company);
+    if (!inCompany) throw new Error(`Loan ${label} belongs to another company`);
   }
   if (modern(loan) && loan.long_term_account_id === loan.short_term_account_id) throw new Error('Loan liability accounts must be different');
 }

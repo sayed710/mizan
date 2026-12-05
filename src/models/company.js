@@ -1,3 +1,4 @@
+import { accountCompanyIds, accountInCompany } from './account-company.js';
 import { installChartTemplate } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
@@ -37,11 +38,13 @@ export const isValidCompanyJournal = (journal, companyId, type = 'general', { re
   && (shared(journal.company_id) || journal.company_id === companyId),
 );
 
+export { accountCompanyIds, accountInCompany };
+
 /** Whether `account` is a valid account for `companyId` (optionally requiring active). */
 export const isValidCompanyAccount = (account, companyId, { requireActive = true } = {}) => Boolean(
   account
   && (!requireActive || account.active !== false)
-  && (shared(account.company_id) || account.company_id === companyId),
+  && accountInCompany(account, companyId),
 );
 
 /** Current company ID, defaulting to the main company before initialization. */
@@ -120,6 +123,11 @@ export function visibleTo(companies, model, r, db = null) {
   if (GROUP_WIDE.has(model)) return false;
   if (CONFIG_MODELS.has(model)) return !COMPANY_CONFIG.has(model) || shared(r?.company_id) || companies.has(r?.company_id);
   if (model === 'res.partner' && db && r && (db.records['res.company'] ?? []).some((c) => c.partner_id === r.id && !companies.has(c.id))) return false;
+  if (model === 'account.account') {
+    const ids = accountCompanyIds(r);
+    if (ids.length === 0) return SHARED_MODELS.has(model) || companies.has(1);
+    return ids.some((id) => companies.has(id));
+  }
   if (shared(r?.company_id)) return SHARED_MODELS.has(model) || companies.has(1);
   return companies.has(r.company_id);
 }
@@ -250,6 +258,9 @@ export function restrictRecords(db, companies) {
 /** Keep shared records and records belonging to an allowed company. */
 export function companyFilter(db, records, model = null) {
   const allowed = db.settings?.allowed_company_ids ?? [currentCompany(db)];
+  if (model === 'account.account') {
+    return records.filter((r) => allowed.some((cid) => accountInCompany(r, cid)));
+  }
   if (CONFIG_MODELS.has(model)) return COMPANY_CONFIG.has(model) ? records.filter((r) => shared(r.company_id) || allowed.includes(r.company_id)) : records;
   return records.filter((r) => shared(r.company_id) || allowed.includes(r.company_id));
 }
@@ -365,7 +376,7 @@ function hardLockValidationError(db, companyId, hardLockDate, fiscalLockDate) {
 /** Canonical account reference check for res.company fields (active, company scope, type, reconcilability). */
 function companyAccountError(db, accountId, companyId, message, { type = null, types = null, reconcile = false, allowShared = true, checkActive = true } = {}) {
   const account = record(db, 'account.account', accountId);
-  const companyOk = account && (allowShared ? (shared(account.company_id) || account.company_id === companyId) : account.company_id === companyId);
+  const companyOk = account && accountInCompany(account, companyId, { allowShared });
   const typeOk = account && (!type || account.account_type === type) && (!types || types.includes(account.account_type));
   const activeOk = account && (!checkActive || account.active !== false);
   const reconcileOk = account && (!reconcile || Boolean(account.reconcile));
@@ -688,7 +699,7 @@ export function createCompany(db, vals, legacyMain = false) {
     next = chart.db;
     const byCode = chart.installedByCode;
     const ensureAccount = (code, vals) => {
-      const existing = (next.records['account.account'] ?? []).find((a) => a.code === code && a.company_id === res.id);
+      const existing = (next.records['account.account'] ?? []).find((a) => a.code === code && accountInCompany(a, res.id, { allowShared: false }));
       if (existing) return existing.id;
       const created = create(next, 'account.account', { code, ...vals, company_id: res.id });
       next = created.db;

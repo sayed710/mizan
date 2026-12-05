@@ -3,7 +3,7 @@ import { updateSettings, write } from '../orm.js';
 import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
-import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
+import { accountInCompany, createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
@@ -241,7 +241,7 @@ export function validateCompanySettingWrite(db, company, vals) {
   for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
-    if (!account || account.active === false || (account.company_id && account.company_id !== company.id)) {
+    if (!account || account.active === false || !accountInCompany(account, company.id)) {
       return 'Select an active account belonging to this company';
     }
   }
@@ -297,7 +297,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
   const generalJournals = (db.records['account.journal'] ?? [])
     .filter((j) => j.active !== false && j.type === 'general' && (!j.company_id || !company || j.company_id === company.id));
   const companyAccounts = (db.records['account.account'] ?? [])
-    .filter((a) => a.active !== false && (!a.company_id || !company || a.company_id === company.id));
+    .filter((a) => a.active !== false && (!company || accountInCompany(a, company.id)));
   const deferredBlocks = [
     {
       block: 'deferred_revenues',
@@ -725,7 +725,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
                 // is shared/owned by the company (no foreign-company name exposure).
                 const ghostAccount = company && currentId && !inCandidates
                   ? (db.records['account.account'] ?? []).find(
-                      (a) => a.id === currentId && (!a.company_id || a.company_id === company.id)
+                      (a) => a.id === currentId && accountInCompany(a, company.id)
                     )
                   : null;
                 const selectedValue = ghostAccount

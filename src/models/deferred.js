@@ -1,4 +1,5 @@
 // Deferred revenue/expense: an invoiced amount recognised month by month over a period.
+import { accountInCompany } from './account-company.js';
 import { create, read, write } from '../orm.js';
 import { addDays, amounts, companyRoundingMethod, today } from './common.js';
 import { invoiceLineAccount, postEntry, reversalLine } from './ledger.js';
@@ -189,7 +190,7 @@ function scheduleAccounts(db, schedule) {
     ?? read(db, 'res.company', company)?.[schedule.kind === 'expense' ? 'deferred_expense_account_id' : 'deferred_revenue_account_id'];
   for (const [id, label] of [[deferred, `deferred ${schedule.kind} account on the company`], [recognition, 'recognition account on the source line']]) {
     const account = read(db, 'account.account', id);
-    if (!account || account.active === false || (account.company_id && account.company_id !== company)) throw new Error(`Configure the ${label}`);
+    if (!account || account.active === false || !accountInCompany(account, company)) throw new Error(`Configure the ${label}`);
   }
   return { deferred, recognition };
 }

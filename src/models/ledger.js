@@ -1,4 +1,5 @@
 // Double-entry core: chart of accounts, journals, and helpers that turn business documents into balanced entries.
+import { accountCompanyIds, accountInCompany } from './account-company.js';
 import { roundingAccount } from './configured-account.js';
 import { journalSequenceName } from './journal-sequence.js';
 import { create, read, search, write } from '../orm.js';
@@ -16,6 +17,7 @@ import { normalizeDistribution } from '../analytic_distribution.js';
 import { findAnalyticDistribution } from './analytic-distribution-models.js';
 import { buildMatchingNumbers, entryMatchedAmounts, indexGlMatchings, lineKey } from './glMatchIndex.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './sepa.js';
+export { accountInCompany };
 export { STOCK_CHART_ROLES } from './stock-accounts.js';
 
 /** Whether `account` belongs to the income or expense account type family. */
@@ -105,12 +107,15 @@ const uniqueByCode = (records, model, code, predicate = () => true) => {
 
 const idByCode = (db, model, code, company) => {
   const records = db.records[model] ?? [];
+  const isAccount = model === 'account.account';
+  const matchesCompany = (record, cid) => (isAccount ? accountInCompany(record, cid, { allowShared: false }) : record.company_id === cid);
+  const isUnscoped = (record) => (isAccount ? accountCompanyIds(record).length === 0 : !record.company_id);
   if (company) {
-    const match = uniqueByCode(records, model, code, (record) => record.company_id === company);
+    const match = uniqueByCode(records, model, code, (record) => matchesCompany(record, company));
     if (match) return match.id;
-    return uniqueByCode(records, model, code, (record) => !record.company_id)?.id ?? null;
+    return uniqueByCode(records, model, code, isUnscoped)?.id ?? null;
   }
-  return (uniqueByCode(records, model, code, (record) => !record.company_id)
+  return (uniqueByCode(records, model, code, isUnscoped)
     ?? uniqueByCode(records, model, code))?.id ?? null;
 };
 
@@ -124,7 +129,7 @@ export function assertCompanyAccount(db, id, companyId, accountType, label) {
   if (!account) throw new Error(`${label} does not exist`);
   if (account.active === false) throw new Error(`${label} is archived`);
   if (account.account_type !== accountType) throw new Error(`${label} must be a ${accountType.replaceAll('_', ' ')} account`);
-  if (account.company_id && account.company_id !== (companyId ?? 1)) throw new Error(`${label} must be shared with or belong to this company`);
+  if (!accountInCompany(account, companyId ?? 1)) throw new Error(`${label} must be shared with or belong to this company`);
   return account.id;
 }
 
@@ -133,7 +138,7 @@ export function resolveCompanyAccount(db, accountId, companyId) {
   const acc = read(db, 'account.account', accountId);
   if (!acc) return null;
   const comp = companyId ?? 1;
-  if (!acc.company_id || acc.company_id === comp) return acc.id;
+  if (accountInCompany(acc, comp)) return acc.id;
   return null;
 }
 
@@ -275,7 +280,7 @@ export function partnerAccount(db, partnerId, companyId, kind) {
   const type = kind === 'receivable' ? 'asset_receivable' : 'liability_payable';
   const valid = (id) => {
     const account = read(db, 'account.account', id);
-    return account?.company_id === company?.id && account?.account_type === type && account?.active !== false;
+    return accountInCompany(account, company?.id, { allowShared: false }) && account?.account_type === type && account?.active !== false;
   };
   const property = read(db, 'res.partner', partnerId)?.[`property_account_${kind}_id`];
   const id = valid(property) ? property : company?.[`account_default_${kind}_id`];
@@ -375,7 +380,7 @@ export function invoiceLineOriginalAccount(db, move, line, journal) {
   const rawAccountId = productSource?.accountId ?? source.accountId;
   const mapped = alreadyMapped ? source.accountId : mapLineAccount(db, move, rawAccountId);
   const mappedAccount = read(db, 'account.account', mapped);
-  const selectedForeignAccount = mappedAccount?.company_id && mappedAccount.company_id !== (move.company_id ?? 1);
+  const selectedForeignAccount = mappedAccount && !accountInCompany(mappedAccount, move.company_id ?? 1);
   const resolved = selectedForeignAccount && source.type !== 'journal default' ? null : resolveCompanyAccount(db, mapped, move.company_id);
   if (!resolved) {
     if (source.configured) return { account: null, error: `Configured ${source.type} account does not exist for the invoice company` };
@@ -402,7 +407,7 @@ export function invoiceLineAccountResult(db, move, line, journal = resolveDocume
   const account = deferred ? (originalAccount?.deferred_account_id || company?.[sale ? 'deferred_revenue_account_id' : 'deferred_expense_account_id']) : original;
   if (deferred && !account) return { account: null, original, deferred, error: `Configure the deferred ${sale ? 'revenue' : 'expense'} account on the company` };
   const selected = read(db, 'account.account', account);
-  if (deferred && (!selected || (selected.company_id && selected.company_id !== (move.company_id ?? 1)))) {
+  if (deferred && (!selected || !accountInCompany(selected, move.company_id ?? 1))) {
     return { account: null, original, deferred, error: 'Deferred account must belong to the document company' };
   }
   return { account, original, deferred, error: null };
@@ -656,7 +661,7 @@ export function invoiceLines(db, move) {
   const partnerProp = read(db, 'res.partner', move.partner_id)?.[`property_account_${kind}_id`];
   const validActive = (id) => {
     const account = read(db, 'account.account', id);
-    return account?.company_id === company?.id && account?.account_type === type && account?.active !== false;
+    return accountInCompany(account, company?.id, { allowShared: false }) && account?.account_type === type && account?.active !== false;
   };
   const counterpart = move.reversed_entry_id && originCounterpart
     ? originCounterpart
@@ -884,7 +889,7 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
       // Chart-code lines are an import/fixture convenience only: runtime models pass account ids (see codesd.test.js).
       accId = accountId(db, l.account, company);
       if (!accId && company && (db.records['account.account'] ?? []).some((account) => account.code === l.account
-        && account.company_id && account.company_id !== company)) {
+        && !accountInCompany(account, company))) {
         throw new Error(`Account ${l.account} belongs to another company`);
       }
     }
@@ -892,7 +897,7 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     const acc = read(db, 'account.account', accId);
     if (!acc) throw new Error(`Account not found: ${accId}`);
     if (acc.active === false && !allowedArchived.has(acc.id)) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
-    if (acc.company_id && company && acc.company_id !== company) throw new Error(`Account ${acc.code || acc.name} belongs to another company`);
+    if (company && !accountInCompany(acc, company)) throw new Error(`Account ${acc.code || acc.name} belongs to another company`);
 
     // Keep both columns non-negative: a negative debit is a credit and vice versa.
     const ownCurrency = companyCurrencyRecord(db, company);
@@ -971,7 +976,7 @@ export function paymentJournal(db, selectedJournalId = null, companyId = 1) {
 
 /** Create a company account using `startCode` or the next free numeric code not taken by shared or company accounts. */
 export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, account_type = 'asset_current', reconcile = false }) {
-  const taken = new Set((db.records['account.account'] ?? []).filter((a) => !a.company_id || a.company_id === companyId).map((a) => a.code));
+  const taken = new Set((db.records['account.account'] ?? []).filter((a) => accountInCompany(a, companyId)).map((a) => a.code));
   let code = Number(startCode);
   while (taken.has(String(code))) code += 1;
   return create(db, 'account.account', {
@@ -992,7 +997,7 @@ export function usableSuspenseAccount(db, companyId, accountId, journal = null) 
   const account = read(db, 'account.account', accountId);
   if (!account) return false;
   if (account.active === false) return false;
-  if (account.company_id && account.company_id !== companyId) return false;
+  if (!accountInCompany(account, companyId)) return false;
   if (journal && journal.default_account_id && account.id === journal.default_account_id) return false;
   return true;
 }
@@ -1032,7 +1037,7 @@ export function ensureBankSuspense(db, company, journalId) {
 
   if (journal?.suspense_account_id && journal.suspense_account_id !== journal.default_account_id) {
     const account = read(db, 'account.account', journal.suspense_account_id);
-    if (!account || account.active === false || (account.company_id && account.company_id !== compId)) {
+    if (!account || account.active === false || !accountInCompany(account, compId)) {
       throw new Error('The suspense account must be active and belong to the statement company');
     }
     return { db, id: account.id };
@@ -1063,7 +1068,7 @@ export function outstandingAccount(db, journal, company, inbound, methodLine = n
   const id = line?.payment_account_id || journal?.[field] || read(db, 'res.company', company)?.[field];
   if (!id) return null;
   const account = read(db, 'account.account', id);
-  if (!account || (account.company_id && account.company_id !== company)) throw new Error('Outstanding account must belong to the payment company');
+  if (!account || !accountInCompany(account, company)) throw new Error('Outstanding account must belong to the payment company');
   return id;
 }
 
@@ -1787,7 +1792,8 @@ export function balances(db, items) {
 /** Posted balance of `account` in its company currency (or the active company when shared). */
 export function accountBalance(db, account) {
   if (!db || !account?.id) return 0;
-  const companyId = account.company_id ?? db.settings?.current_company_id ?? 1;
+  const activeCo = db.settings?.current_company_id ?? 1;
+  const companyId = accountInCompany(account, activeCo) ? activeCo : (account.company_id ?? activeCo);
   const scoped = (db.settings?.current_company_id ?? 1) === companyId ? db : { ...db, settings: { ...db.settings, current_company_id: companyId } };
   return balances(scoped, journalItems(scoped, { company_id: companyId })).find((b) => b.account.id === account.id)?.balance ?? 0;
 }
