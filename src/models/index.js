@@ -927,6 +927,16 @@ export function writableModelsForApps(appIds) {
 }
 
 /**
+ * Whether `user` may write records of `model` as far as the model's own guard is concerned: a model marked
+ * `adminOnly` (its guard refuses every user but an administrator) is the administrator's alone on the server.
+ * Which apps a user may open decides the rest of the rights (see writableModelsForApps).
+ */
+export function canWriteModel(user, model, { server = false } = {}) {
+  if (!models[model]?.adminOnly) return true;
+  return !server || user?.isAdmin === true;
+}
+
+/**
  * Models a user restricted to `appIds` may write for a specific diff: extends writable models
  * with narrowly scoped models (such as validated follow-up SMS campaigns/traces for accounting users).
  */

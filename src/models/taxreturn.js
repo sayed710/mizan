@@ -721,6 +721,10 @@ export const taxReturnModels = {
 
   'account.return.check.template': {
     label: 'Check Templates',
+    // Only administrators may change these templates: the guard below refuses every other user, so the UI
+    // offers the same rights (everyone may read them, only administrators may create, edit or delete them).
+    adminOnly: true,
+    adminOnlyMessage: 'Only administrators can modify return check templates',
     guard: (db, _before, after, ctx) => {
       if (ctx && ctx.isAdmin === false) return 'Only administrators can modify return check templates';
       if (!String(after?.name ?? '').trim()) return 'Check template title is required';
