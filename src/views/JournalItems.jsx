@@ -1,3 +1,4 @@
+import { analyticLineAccountIds } from '../analytic_distribution.js';
 import { anyAnalyticAccountingEnabled } from '../models/analytic-setting.js';
 import { Fragment, useRef, useState } from 'react';
 import { canCreateAssetFromJournalItem, createAssetsFromJournalItems } from '../models/assets.js';
@@ -406,6 +407,7 @@ export function JournalItems({ leaf = {} } = {}) {
   const reportDb = reportJournalIds.length ? { ...db, unfilteredDb: db, records: { ...db.records, 'account.move': (db.records['account.move'] ?? []).filter((move) => reportJournalIds.includes(move.journal_id)) } } : db;
   const reportMode = hashParams.get('reviewMode') === 'all' ? 'all' : 'posted';
   const analyticAccountIds = (hashParams.get('analytics') ?? '').split(',').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+  const sumCurrency = companyCurrencyRecord(db, db.settings?.current_company_id);
   // Cash flow drill-downs: the direct method drills the cash legs of the source moves, the indirect
   // method drills the journal items behind a report line; both carry the amount each item contributes.
   const directDrill = (cashFlowAccount || cashFlowSection)
@@ -415,39 +417,41 @@ export function JournalItems({ leaf = {} } = {}) {
     ? cashFlowIndirectDrill(reportDb, { from, to, company_id: filterCompany, analyticAccountIds, reviewMode: reportMode, code: cashFlowLine })
     : null;
   // A drill without source items keeps its filter active: the list stays empty instead of showing
-  // every journal item of the period. Identical journal lines keep their own share, in order.
+  // every journal item of the period. Repeated contributions to the same underlying journal item
+  // (e.g. depreciation in both net profit and adjustments) aggregate without collapsing distinct lines.
+  const drillKeyOf = (line) => (
+    line.line_index != null
+      ? JSON.stringify([line.move_id, line.line_index, Boolean(line.analytic_offset)])
+      : keyOf(line)
+  );
   const drillItems = directDrill ? directDrill.items : (indirectDrill ? indirectDrill.items : null);
   const drillShares = drillItems ? new Map() : null;
   for (const item of drillItems ?? []) {
-    const key = keyOf(item);
-    const shares = drillShares.get(key) ?? [];
-    shares.push(Number(item.drill_amount) || 0);
-    drillShares.set(key, shares);
+    const key = drillKeyOf(item);
+    drillShares.set(key, (drillShares.get(key) ?? 0) + (Number(item.drill_amount) || 0));
   }
   const hasDrill = Boolean(drillShares);
-  const drillUsed = new Map();
-  // The next share of a journal line, so two identical lines keep their own amount.
-  const nextDrillShare = (key) => {
-    const shares = drillShares?.get(key) ?? [];
-    const used = drillUsed.get(key) ?? 0;
-    drillUsed.set(key, used + 1);
-    return shares[used] ?? 0;
-  };
+  const drillShareFor = (line) => roundCurrency(drillShares?.get(drillKeyOf(line)) ?? 0, sumCurrency) || 0;
   // An analytic drill can point at one analytic line: only its own journal line is shown.
   const analyticLineId = Number(hashParams.get('analyticLine')) || null;
   const analyticLine = analyticLineId ? read(db, 'account.analytic.line', analyticLineId) : null;
   const lineCarriesAnalytic = (line, analyticAccountId) => {
     const distribution = line.analytic_distribution;
     return distribution && typeof distribution === 'object'
-      ? Object.keys(distribution).some((id) => Number(id) === Number(analyticAccountId))
+      ? Object.entries(distribution).some(([key, pct]) => (Number(pct) || 0) > 0 && key.split(',').some((id) => Number(id) === Number(analyticAccountId)))
       : Number(line.analytic_account_id) === Number(analyticAccountId);
   };
+  const targetAnalyticIds = analyticAccountIds.length
+    ? analyticAccountIds
+    : (analyticLine ? analyticLineAccountIds(analyticLine) : []);
   const matchesAnalyticLine = (line) => {
     if (!analyticLineId) return true;
     if (!analyticLine) return false;
+    const lineAnalyticIds = analyticLineAccountIds(analyticLine);
+    if (analyticAccountIds.length && !analyticAccountIds.some((id) => lineAnalyticIds.includes(id))) return false;
     if (analyticLine.move_id && line.move_id !== analyticLine.move_id) return false;
     if (analyticLine.general_account != null && line.account_id !== analyticLine.general_account) return false;
-    return lineCarriesAnalytic(line, analyticLine.account_id);
+    return targetAnalyticIds.some((id) => lineCarriesAnalytic(line, id));
   };
   const agingInterval = Number(hashParams.get('agingInterval')) || 30;
   const agingBasedOn = hashParams.get('agingBasedOn') ?? 'base_on_maturity_date';
@@ -483,12 +487,12 @@ export function JournalItems({ leaf = {} } = {}) {
       })
     : null;
   const filteredPreTax = preTaxItems
-    .filter((line) => matchingGroup || ((!activeAccountIds.length || activeAccountIds.includes(line.account_id)) && (!hasPartnerFilter || (line.partner_id ?? null) === partnerFilter) && (!hasDrill || drillShares.has(keyOf(line))) && matchesAnalyticLine(line) && matchesAgedItem(line) && (!taxDrillLines || taxDrillLines.has(line)) && (!reportAccountType || (reportAccountType === 'both' ? ['asset_receivable', 'liability_payable'] : [reportAccountType === 'payable' ? 'liability_payable' : 'asset_receivable']).includes(read(db, 'account.account', line.account_id)?.account_type)) && (hashParams.get('unreconciled') !== '1' || Math.abs(line.amount_residual ?? 0) > 1e-9) && (!journalFilter || line.journal_id === journalFilter) && (!reportJournalIds.length || reportJournalIds.includes(line.journal_id)) && (!moveFilter || (line.move_id === moveFilter && !['line_section', 'line_subsection', 'line_note'].includes(line.display_type))) && (!reconciledOf || (matchesReconciliation && matchesReconciliation(line)))));
+    .filter((line) => matchingGroup || ((!activeAccountIds.length || activeAccountIds.includes(line.account_id)) && (!hasPartnerFilter || (line.partner_id ?? null) === partnerFilter) && (!hasDrill || drillShares.has(drillKeyOf(line))) && matchesAnalyticLine(line) && matchesAgedItem(line) && (!taxDrillLines || taxDrillLines.has(line)) && (!reportAccountType || (reportAccountType === 'both' ? ['asset_receivable', 'liability_payable'] : [reportAccountType === 'payable' ? 'liability_payable' : 'asset_receivable']).includes(read(db, 'account.account', line.account_id)?.account_type)) && (hashParams.get('unreconciled') !== '1' || Math.abs(line.amount_residual ?? 0) > 1e-9) && (!journalFilter || line.journal_id === journalFilter) && (!reportJournalIds.length || reportJournalIds.includes(line.journal_id)) && (!moveFilter || (line.move_id === moveFilter && !['line_section', 'line_subsection', 'line_note'].includes(line.display_type))) && (!reconciledOf || (matchesReconciliation && matchesReconciliation(line)))));
   const narrowedPreTax = (() => {
     if (matchingGroup || !analyticLine || !analyticLine.move_id || filteredPreTax.length <= 1) return filteredPreTax;
     const siblingAnalytic = (db.records['account.analytic.line'] ?? [])
       .filter((al) => al.move_id === analyticLine.move_id
-        && Number(al.account_id) === Number(analyticLine.account_id)
+        && targetAnalyticIds.some((id) => analyticLineAccountIds(al).includes(id))
         && (analyticLine.general_account == null || al.general_account === analyticLine.general_account))
       .sort((a, b) => a.id - b.id);
     const targetIdx = siblingAnalytic.findIndex((al) => al.id === analyticLine.id);
@@ -526,7 +530,7 @@ export function JournalItems({ leaf = {} } = {}) {
         to_check: move?.to_check === true,
         status: stateField.options.find(([value]) => value === line.move_state)?.[1] ?? '',
         balance: (Number(line.debit) || 0) - (Number(line.credit) || 0),
-        ...(hasDrill ? { drill_amount: nextDrillShare(keyOf(line)) } : {}),
+        ...(hasDrill ? { drill_amount: drillShareFor(line) } : {}),
         can_create_asset: canCreateAssetFromJournalItem(db, line, move),
       };
     });
@@ -570,7 +574,6 @@ export function JournalItems({ leaf = {} } = {}) {
   const drillCols = hasDrill ? [{ key: 'drill_amount', label: 'Drill Amount', numeric: true }] : [];
   const visibleCols = [...availableCols.filter((c) => !c.optional || isVisible(c.key, c.optional !== 'hide')), ...drillCols];
   const optionalCols = availableCols.filter((c) => c.optional);
-  const sumCurrency = companyCurrencyRecord(db, db.settings?.current_company_id);
   // Lines of a company whose currency has no rate to the reporting currency are left out of the totals and counted.
   const unratedLines = rows.filter((l) => reportingBookedOrNull(db, l, 1) == null).length;
   const sumField = (lines, field) => roundCurrency(lines.reduce((acc, l) => acc + (reportingBookedOrNull(db, l, Number(l[field]) || 0) ?? 0), 0), sumCurrency);

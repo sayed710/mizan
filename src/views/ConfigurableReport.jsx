@@ -14,7 +14,8 @@ import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analyticplus.js';
-import { STANDARD_PNL_LINES } from '../models/statementReports.js';
+import { accountCodePredicate, domainAccountPredicate, matchesReportAccount } from '../models/reportEngine.js';
+import { round } from '../money.js';
 
 export function scaledReportAmount(value, unit = 'decimals') {
   if (value == null) return null;
@@ -29,13 +30,50 @@ export function budgetAmount(budget, accountRows = []) {
   return accountRows.reduce((sum, row) => sum + (budget.byAccount.get(row.account.id) ?? 0), 0);
 }
 
-const pnlSpecByCode = new Map(STANDARD_PNL_LINES.map((line) => [line.code, line]));
+/** Resolve the saved balance expression for a displayed report line, if any. */
+function savedBalanceExpression(db, line) {
+  if (line?.expression) return line.expression;
+  if (!db || line?.id == null) return null;
+  return (db.records?.['account.report.expression'] ?? []).find((expr) => expr.report_line_id === line.id && expr.label === 'balance') ?? null;
+}
 
-/** The account type a Profit and Loss leaf line selects, when it selects one. */
-export function lineAccountType(line) {
-  const spec = pnlSpecByCode.get(line?.inline_code ?? line?.code);
-  const formula = String(spec?.formula ?? '');
+/** The account type a Profit and Loss leaf line selects, when it selects a single type. */
+export function lineAccountType(line, db = null) {
+  const expr = savedBalanceExpression(db, line);
+  if (expr?.engine === 'domain') {
+    try {
+      const domain = JSON.parse(expr.formula);
+      if (Array.isArray(domain) && domain.length === 1 && domain[0]?.[0] === 'account_type' && domain[0]?.[1] === '=') {
+        return domain[0][2] ?? null;
+      }
+    } catch { return null; }
+    return null;
+  }
+  const formula = String(line?.formula ?? '').trim();
   return /^type:[a-z_]+$/.test(formula) ? formula.slice(5) : null;
+}
+
+/** Resolve an account-level factor function from a displayed line's saved formula, or null for aggregation/other lines. */
+export function lineAccountFactor(db, line) {
+  const expr = savedBalanceExpression(db, line);
+  if (expr) {
+    if (expr.engine === 'domain') {
+      try {
+        const predicate = domainAccountPredicate(db, expr.formula);
+        return predicate ? (account) => (predicate(account) ? 1 : 0) : null;
+      } catch { return null; }
+    }
+    if (expr.engine === 'account_codes') {
+      try {
+        return accountCodePredicate(expr.formula);
+      } catch { return null; }
+    }
+    return null;
+  }
+  const formula = String(line?.formula ?? '').trim();
+  if (!/^(?:-?\d|tag:|-?type:)/i.test(formula)) return null;
+  const selectors = formula.split(',').map((part) => part.trim()).filter(Boolean);
+  return selectors.length ? (account) => (matchesReportAccount(db, account, selectors) ? 1 : 0) : null;
 }
 
 /** The signed terms of a report line formula, e.g. "OPINC - COR". */
@@ -325,12 +363,16 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   for (const line of data?.rows ?? []) {
     for (const code of [line.code, line.inline_code].filter(Boolean)) if (!rowsByCode.has(code)) rowsByCode.set(code, line);
   }
-  /** The accounts a report line covers in a budget: its own account type, or the accounts of its terms. */
+  /** The accounts a report line covers in a budget: its own saved selector, or the accounts of its terms. */
   const budgetAccountIds = (budget, line, seen = new Set()) => {
     if (!budget || !line) return [];
-    const accountType = lineAccountType(line);
-    if (accountType) {
-      return [...budget.byAccount.keys()].filter((id) => read(db, 'account.account', id)?.account_type === accountType);
+    const factor = lineAccountFactor(db, line);
+    if (factor) {
+      const balancesByAccount = new Map((line.accountRows ?? []).map((row) => [row.account.id, row.values?.at(-1) ?? 0]));
+      return [...budget.byAccount.keys()].filter((id) => {
+        const account = read(db, 'account.account', id);
+        return account && factor(account, balancesByAccount.get(id) ?? 0) !== 0;
+      });
     }
     const terms = formulaTerms(line.formula);
     if (!terms.length) return [];
@@ -346,18 +388,23 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   /** The planned amount of a budget for a report line, its formula terms keeping their signs. */
   const budgetAmountForLine = (budget, line, seen = new Set()) => {
     if (!budget || !line) return 0;
-    const accountType = lineAccountType(line);
-    if (accountType) {
-      return budgetAccountIds(budget, line).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
+    const factor = lineAccountFactor(db, line);
+    if (factor) {
+      const balancesByAccount = new Map((line.accountRows ?? []).map((row) => [row.account.id, row.values?.at(-1) ?? 0]));
+      return round([...budget.byAccount.entries()].reduce((sum, [id, amount]) => {
+        const account = read(db, 'account.account', id);
+        const weight = account ? factor(account, balancesByAccount.get(id) ?? 0) : 0;
+        return sum + weight * amount;
+      }, 0));
     }
     const terms = formulaTerms(line.formula);
     if (!terms.length) return budgetAmount(budget, line.accountRows ?? []);
-    return (line.sign ?? 1) * terms.reduce((sum, term) => {
+    return round((line.sign ?? 1) * terms.reduce((sum, term) => {
       if (seen.has(term.code)) return sum;
       const next = new Set(seen);
       next.add(term.code);
       return sum + term.sign * budgetAmountForLine(budget, rowsByCode.get(term.code), next);
-    }, 0);
+    }, 0));
   };
   /** A planned account without postings still belongs to its report line. */
   const withBudgetAccounts = (line) => {

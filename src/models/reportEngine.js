@@ -202,7 +202,19 @@ export function matchesReportAccount(db, account, selectors) {
   return selectors.some((selector) => !selector.startsWith('-') && matches(selector)) && !selectors.some((selector) => selector.startsWith('-') && matches(selector.slice(1)));
 }
 
-function domainPredicate(db, formula) {
+const DEFAULT_ACCOUNT_DOMAIN_FIELDS = new Set(['account_id', 'account_type', 'account_selector', 'company_id']);
+
+/** Return an account predicate for a domain that restricts accounts, or null when it depends on move-line fields. */
+export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS) {
+  const domain = JSON.parse(formula);
+  if (!Array.isArray(domain) || !domain.length || !domain.every((term) => Array.isArray(term) && term.length === 3 && allowedFields.has(term[0]))) {
+    return null;
+  }
+  const predicate = domainPredicate(db, formula);
+  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: account.company_id ?? 1 }));
+}
+
+export function domainPredicate(db, formula) {
   const domain = JSON.parse(formula);
   if (!Array.isArray(domain)) throw new Error('Report domain must be a list');
   const allowed = new Set(['account_id', 'account_type', 'account_selector', 'date', 'journal_id', 'partner_id', 'company_id', 'debit', 'credit']);
@@ -219,7 +231,7 @@ function domainPredicate(db, formula) {
   });
 }
 
-function accountCodePredicate(formula) {
+export function accountCodePredicate(formula) {
   const parts = String(formula).split(/\s*([+-])\s*/);
   if (!parts.length || !parts.every((part, i) => i % 2 ? /^[+-]$/.test(part) : /^\d+[A-Za-z0-9_.]*(?:\(\d+(?:,\d+)*\))?[CD]?$/.test(part))) throw new Error('Invalid account code formula');
   return (account, balance) => {

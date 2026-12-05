@@ -588,3 +588,198 @@ test('QODO-15 Direct cash flow drill reports exact: false instead of dumping unm
   assert.equal(exactDrill.exact, true, '1-cent rounding remainder without unmatched moves must be absorbed cleanly');
   assert.equal(exactDrill.total, exactDrill.reportTotal);
 });
+
+test('QODO-16 Edited and custom P&L lines resolve budgets from saved formula selectors', async () => {
+  let db = seed();
+  const { findStatementReport } = await import('./models/statementReports.js');
+  const { reportPeriodRange } = await import('./views/reportNavigation.js');
+  const period = reportPeriodRange(db, 'year', { companyId: 1 });
+  const otherInc = create(db, 'account.account', { code: '450001', name: 'Other Planned Sales', account_type: 'income_other', company_id: 1 });
+  db = otherInc.db;
+  const customOps = create(db, 'account.account', { code: '610001', name: 'Custom Planned Ops', account_type: 'expense', company_id: 1 });
+  db = customOps.db;
+  const excludedOps = create(db, 'account.account', { code: '615001', name: 'Excluded Ops', account_type: 'expense', company_id: 1 });
+  db = excludedOps.db;
+
+  const budget = create(db, 'account.budget', {
+    name: 'Edited P&L Budget', company_id: 1, state: 'confirmed',
+    date_from: period.from, date_to: period.to,
+    lines: [
+      { planned: 3000, account_id: otherInc.id },
+      { planned: 900, account_id: customOps.id },
+      { planned: 400, account_id: excludedOps.id },
+    ],
+  });
+  db = budget.db;
+
+  // Edit seeded OPINC expression to select income_other instead of income.
+  const pnl = findStatementReport(db, 'pnl', 1);
+  const opincLine = search(db, 'account.report.line').find((l) => l.report_id === pnl.id && l.code === 'OPINC');
+  const opincExpr = search(db, 'account.report.expression').find((e) => e.report_line_id === opincLine.id && e.label === 'balance');
+  db = write(db, 'account.report.expression', opincExpr.id, {
+    engine: 'domain',
+    formula: JSON.stringify([['account_type', '=', 'income_other']]),
+  });
+
+  // Add custom foldable selector lines using account_selector and account_codes engines.
+  const customSelectorLine = create(db, 'account.report.line', {
+    report_id: pnl.id, company_id: 1, name: 'Custom Ops Selector', code: 'CUSTOM_OPS',
+    sequence: 120, foldable: true,
+  });
+  db = customSelectorLine.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: customSelectorLine.id, company_id: 1, label: 'balance',
+    engine: 'domain', formula: JSON.stringify([['account_selector', '=', '610,-615']]),
+    subformula: 'sum', date_scope: 'strict_range',
+  }).db;
+
+  const customCodeLine = create(db, 'account.report.line', {
+    report_id: pnl.id, company_id: 1, name: 'Custom Code Selector', code: 'CUSTOM_CODE',
+    sequence: 130, foldable: true,
+  });
+  db = customCodeLine.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: customCodeLine.id, company_id: 1, label: 'balance',
+    engine: 'account_codes', formula: '610',
+    subformula: 'sum', date_scope: 'strict_range',
+  }).db;
+
+  const { React, root, host, find, props, all, store } = await mount();
+  await store.commit(db);
+  try {
+    const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+    await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { statementKind: 'pnl', title: 'Profit and Loss' })));
+    const select = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
+    await React.act(async () => props(select).onChange({ target: { selectedOptions: [{ value: String(budget.id) }] } }));
+
+    const rows = all(host, (node) => node.tagName === 'TR');
+    const salesRow = rows.find((r) => r.textContent.includes('Sales'));
+    assert.ok(salesRow.textContent.replace(/[^0-9.]/g, '').includes('3000'), 'edited Sales line uses saved income_other formula for budget');
+    const grossRow = rows.find((r) => r.textContent.includes('Gross Profit'));
+    assert.ok(grossRow.textContent.replace(/[^0-9.]/g, '').includes('3000'), 'Gross Profit formula aggregates edited Sales budget');
+    const customOpsRow = rows.find((r) => r.textContent.includes('Custom Ops Selector'));
+    assert.ok(customOpsRow.textContent.replace(/[^0-9.]/g, '').includes('900'), 'custom selector line includes 610 and excludes 615');
+    const customCodeRow = rows.find((r) => r.textContent.includes('Custom Code Selector'));
+    assert.ok(customCodeRow.textContent.replace(/[^0-9.]/g, '').includes('900'), 'custom account_codes line resolves 610 budget');
+
+    await React.act(async () => props(salesRow).onClick());
+    await React.act(async () => props(customOpsRow).onClick());
+    const unfoldedRows = all(host, (node) => node.tagName === 'TR');
+    const otherSalesAccRow = unfoldedRows.find((r) => r.textContent.includes('450001 Other Planned Sales'));
+    assert.ok(otherSalesAccRow && otherSalesAccRow.textContent.replace(/[^0-9.]/g, '').includes('3000'), 'unfolded edited Sales line includes zero-posting income_other planned account');
+    const customOpsAccRow = unfoldedRows.find((r) => r.textContent.includes('610001 Custom Planned Ops'));
+    assert.ok(customOpsAccRow && customOpsAccRow.textContent.replace(/[^0-9.]/g, '').includes('900'), 'unfolded custom selector line includes zero-posting 610 planned account');
+    assert.ok(!unfoldedRows.some((r) => r.textContent.includes('615001 Excluded Ops')), 'excluded 615 account is not added to custom selector line');
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('QODO-17 Multi-plan analytic detail drill works for non-project plans and combined distribution keys', async () => {
+  let db = seed();
+  const projectPlan = search(db, 'account.analytic.plan')[0];
+  const deptPlan = create(db, 'account.analytic.plan', { name: 'Departments', sequence: 20 });
+  db = deptPlan.db;
+  const projAcc = create(db, 'account.analytic.account', { name: 'Proj Alpha', plan_id: projectPlan.id });
+  db = projAcc.db;
+  const deptAcc = create(db, 'account.analytic.account', { name: 'Dept Engineering', plan_id: deptPlan.id });
+  db = deptAcc.db;
+  const exp = search(db, 'account.account').find((a) => a.account_type === 'expense');
+  const bank = search(db, 'account.account').find((a) => a.code === '101401');
+
+  const move = create(db, 'account.move', {
+    move_type: 'entry', date: '2026-04-12', invoice_date: '2026-04-12', company_id: 1,
+    line_ids: [
+      { account_id: exp.id, name: 'Combined Plan Line', debit: 80, analytic_distribution: { [`${projAcc.id},${deptAcc.id}`]: 100 } },
+      { account_id: exp.id, name: 'Dept Only Line', debit: 50, analytic_distribution: { [deptAcc.id]: 100 } },
+      { account_id: bank.id, credit: 130 },
+    ],
+  });
+  db = postMove(move.db, move.id);
+
+  const period = { from: '2026-04-01', to: '2026-04-30' };
+  const { React, root, host, find, props, all, store } = await mount();
+  await store.commit(db);
+  try {
+    const { REPORTS } = await import('./views/Reports.jsx');
+    const { JournalItems } = await import('./views/JournalItems.jsx');
+    await React.act(async () => root.render(React.createElement('table', null, React.createElement(REPORTS.analytic.Body, { db, period, companyId: 1 }))));
+
+    const detailRows = all(host, (node) => node.tagName === 'TR' && node.className === 'rep-detail')
+      .filter((row) => {
+        const link = find(row, (node) => node.tagName === 'A' && String(props(node)?.href ?? '').includes(`analytics=${deptAcc.id}`));
+        return Boolean(link);
+      });
+    assert.equal(detailRows.length, 2, 'Dept Engineering shows both analytic detail rows');
+
+    const hrefs = detailRows.map((row) => props(find(row, (node) => node.tagName === 'A' && String(props(node)?.href ?? '').includes(`move=${move.id}`))).href);
+    assert.equal(hrefs.length, 2);
+
+    // Drill 1: combined distribution key ("proj,dept")
+    globalThis.location = { hash: hrefs[0] };
+    await React.act(async () => root.render(React.createElement(JournalItems, { key: hrefs[0] })));
+    const rows1 = find(host, (node) => node.tagName === 'TBODY').childNodes.filter((n) => n.tagName === 'TR');
+    assert.equal(rows1.length, 1, 'combined-key detail drill in non-project plan shows its journal item');
+    assert.ok(rows1[0].textContent.includes('80'), 'combined-key detail drill shows 80 line');
+
+    // Drill 2: non-project plan only (analyticLine.account_id is null)
+    globalThis.location = { hash: hrefs[1] };
+    await React.act(async () => root.render(React.createElement(JournalItems, { key: hrefs[1] })));
+    const rows2 = find(host, (node) => node.tagName === 'TBODY').childNodes.filter((n) => n.tagName === 'TR');
+    assert.equal(rows2.length, 1, 'non-project plan detail drill shows its journal item even when account_id is null');
+    assert.ok(rows2[0].textContent.includes('50'), 'non-project plan detail drill shows 50 line');
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('QODO-18 Indirect cash flow operating drill aggregates repeated item contributions without collapsing identical-key items', async () => {
+  let db = seed();
+  const { cashFlowIndirect } = await import('./models/cashFlowIndirect.js');
+  const bank = search(db, 'account.account').find((a) => a.code === '101401');
+  const income = search(db, 'account.account').find((a) => a.code === '400000');
+  const depExp = create(db, 'account.account', { code: '681000', name: 'Depreciation Expense', account_type: 'expense_depreciation', company_id: 1 });
+  db = depExp.db;
+  const accumDep = create(db, 'account.account', { code: '281000', name: 'Accumulated Depreciation', account_type: 'asset_fixed', company_id: 1 });
+  db = accumDep.db;
+
+  const period = { from: '2026-07-01', to: '2026-07-31' };
+  const cashSale = create(db, 'account.move', {
+    move_type: 'entry', date: '2026-07-10', invoice_date: '2026-07-10', company_id: 1,
+    line_ids: [{ account_id: bank.id, debit: 250 }, { account_id: income.id, credit: 250 }],
+  });
+  db = postMove(cashSale.db, cashSale.id);
+
+  const depMove = create(db, 'account.move', {
+    move_type: 'entry', date: '2026-07-15', invoice_date: '2026-07-15', company_id: 1,
+    line_ids: [
+      { account_id: depExp.id, debit: 100 },
+      { account_id: depExp.id, debit: 25, name: 'Duplicate dep line' },
+      { account_id: depExp.id, debit: 25, name: 'Duplicate dep line' },
+      { account_id: accumDep.id, credit: 150 },
+    ],
+  });
+  db = postMove(depMove.db, depMove.id);
+
+  const indirect = cashFlowIndirect(db, { ...period, company_id: 1, includeSources: true });
+  assert.equal(indirect.byCode.CF_OP, 250, 'operating cash flow is 250 (100 profit + 150 depreciation)');
+
+  const { React, root, host, find, all, store } = await mount();
+  await store.commit(db);
+  try {
+    const { JournalItems } = await import('./views/JournalItems.jsx');
+    const href = reportJournalItemsHref({ period, companyId: 1, cashFlowLine: 'CF_OP' });
+    globalThis.location = { hash: href };
+    await React.act(async () => root.render(React.createElement(JournalItems, { key: href })));
+
+    const body = find(host, (node) => node.tagName === 'TBODY');
+    const rows = body.childNodes.filter((node) => node.tagName === 'TR');
+    assert.equal(rows.length, 4, 'displays income item + 3 distinct depreciation items without collapsing identical-key lines');
+    const depRows = rows.filter((r) => r.textContent.includes('Depreciation Expense'));
+    assert.equal(depRows.length, 3, 'both identical 25 depreciation lines and the 100 depreciation line remain separate rows');
+    for (const depRow of depRows) {
+      const drillCell = depRow.childNodes[depRow.childNodes.length - 2];
+      assert.equal(Number(drillCell.textContent.replace(/[^0-9.-]/g, '')), 0, 'each depreciation item aggregates profit (-x) and add-back (+x) to 0');
+    }
+    const footer = find(host, (node) => node.tagName === 'TFOOT');
+    const numCells = all(footer, (node) => node.tagName === 'TD' && node.className === 'num');
+    const drillTotalText = numCells[numCells.length - 1].textContent;
+    assert.ok(Math.abs(Number(drillTotalText.replace(/[^0-9.-]/g, '')) - 250) < 0.01, `displayed drill total must equal CF_OP 250, got ${drillTotalText}`);
+  } finally { await React.act(async () => root.unmount()); }
+});
