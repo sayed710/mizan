@@ -1,4 +1,5 @@
 import { analyticLineAccountIds } from '../analytic_distribution.js';
+import { analyticLineMoveLineIndex } from '../models/analyticplus.js';
 import { anyAnalyticAccountingEnabled } from '../models/analytic-setting.js';
 import { Fragment, useRef, useState } from 'react';
 import { canCreateAssetFromJournalItem, createAssetsFromJournalItems } from '../models/assets.js';
@@ -489,15 +490,10 @@ export function JournalItems({ leaf = {} } = {}) {
   const filteredPreTax = preTaxItems
     .filter((line) => matchingGroup || ((!activeAccountIds.length || activeAccountIds.includes(line.account_id)) && (!hasPartnerFilter || (line.partner_id ?? null) === partnerFilter) && (!hasDrill || drillShares.has(drillKeyOf(line))) && matchesAnalyticLine(line) && matchesAgedItem(line) && (!taxDrillLines || taxDrillLines.has(line)) && (!reportAccountType || (reportAccountType === 'both' ? ['asset_receivable', 'liability_payable'] : [reportAccountType === 'payable' ? 'liability_payable' : 'asset_receivable']).includes(read(db, 'account.account', line.account_id)?.account_type)) && (hashParams.get('unreconciled') !== '1' || Math.abs(line.amount_residual ?? 0) > 1e-9) && (!journalFilter || line.journal_id === journalFilter) && (!reportJournalIds.length || reportJournalIds.includes(line.journal_id)) && (!moveFilter || (line.move_id === moveFilter && !['line_section', 'line_subsection', 'line_note'].includes(line.display_type))) && (!reconciledOf || (matchesReconciliation && matchesReconciliation(line)))));
   const narrowedPreTax = (() => {
-    if (matchingGroup || !analyticLine || !analyticLine.move_id || filteredPreTax.length <= 1) return filteredPreTax;
-    const siblingAnalytic = (db.records['account.analytic.line'] ?? [])
-      .filter((al) => al.move_id === analyticLine.move_id
-        && targetAnalyticIds.some((id) => analyticLineAccountIds(al).includes(id))
-        && (analyticLine.general_account == null || al.general_account === analyticLine.general_account))
-      .sort((a, b) => a.id - b.id);
-    const targetIdx = siblingAnalytic.findIndex((al) => al.id === analyticLine.id);
-    return targetIdx >= 0 && siblingAnalytic.length === filteredPreTax.length
-      ? [filteredPreTax[targetIdx]]
+    if (matchingGroup || !analyticLine || !analyticLine.move_id) return filteredPreTax;
+    const targetLineIndex = analyticLineMoveLineIndex(db, analyticLine);
+    return targetLineIndex != null
+      ? filteredPreTax.filter((line) => line.line_index === targetLineIndex)
       : filteredPreTax;
   })();
   const enriched = narrowedPreTax

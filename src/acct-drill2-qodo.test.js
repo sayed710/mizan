@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import './models/index.js';
 import { register } from 'node:module';
 import { seed } from './seed.js';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, unlink, write } from './orm.js';
 import { cashFlow } from './models/reports.js';
 import { cashFlowDirectDrill } from './models/reportDrills.js';
 import { profitAndLossBudgetColumns } from './models/analyticplus.js';
@@ -781,5 +781,210 @@ test('QODO-18 Indirect cash flow operating drill aggregates repeated item contri
     const numCells = all(footer, (node) => node.tagName === 'TD' && node.className === 'num');
     const drillTotalText = numCells[numCells.length - 1].textContent;
     assert.ok(Math.abs(Number(drillTotalText.replace(/[^0-9.-]/g, '')) - 250) < 0.01, `displayed drill total must equal CF_OP 250, got ${drillTotalText}`);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('QODO-19 Credit-balance sales account with C selector and -sum resolves its budget and preserves signed factors', async () => {
+  let db = seed();
+  const { findStatementReport } = await import('./models/statementReports.js');
+  const sales = create(db, 'account.account', { code: '400999', name: 'Credit Selector Sales', account_type: 'income', company_id: 1 });
+  db = sales.db;
+  const contraSales = create(db, 'account.account', { code: '401999', name: 'Contra Selector Sales', account_type: 'income', company_id: 1 });
+  db = contraSales.db;
+  const bank = search(db, 'account.account').find((a) => a.code === '101401');
+
+  const period = { from: '2019-01-01', to: '2019-12-31' };
+  const move = create(db, 'account.move', {
+    move_type: 'entry', date: '2019-06-15', invoice_date: '2019-06-15', company_id: 1,
+    line_ids: [
+      { account_id: sales.id, credit: 1500 },
+      { account_id: contraSales.id, credit: 300 },
+      { account_id: bank.id, debit: 1800 },
+    ],
+  });
+  db = postMove(move.db, move.id);
+
+  const budget = create(db, 'account.budget', {
+    name: 'Credit Selector Budget', company_id: 1, state: 'confirmed',
+    date_from: period.from, date_to: period.to,
+    lines: [
+      { planned: 2000, account_id: sales.id },
+      { planned: 500, account_id: contraSales.id },
+    ],
+  });
+  db = budget.db;
+
+  const pnl = findStatementReport(db, 'pnl', 1);
+  const opincLine = search(db, 'account.report.line').find((l) => l.report_id === pnl.id && l.code === 'OPINC');
+  const opincExpr = search(db, 'account.report.expression').find((e) => e.report_line_id === opincLine.id && e.label === 'balance');
+  db = write(db, 'account.report.expression', opincExpr.id, {
+    engine: 'account_codes',
+    formula: '400999C',
+    subformula: '-sum',
+  });
+
+  const netSalesLine = create(db, 'account.report.line', {
+    report_id: pnl.id, company_id: 1, name: 'Net Credit Selector Sales', code: 'NET_C_SALES',
+    sequence: 120, foldable: true,
+  });
+  db = netSalesLine.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: netSalesLine.id, company_id: 1, label: 'balance',
+    engine: 'account_codes', formula: '400999C - 401999C',
+    subformula: '-sum', date_scope: 'strict_range',
+  }).db;
+
+  const { React, root, host, find, props, all, store } = await mount();
+  await store.commit(db);
+  try {
+    const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+    await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { statementKind: 'pnl', title: 'Profit and Loss' })));
+    const periodSelect = all(host, (node) => node.tagName === 'SELECT')
+      .find((node) => all(node, (child) => child.tagName === 'OPTION').some((option) => props(option)?.value === 'custom'));
+    await React.act(async () => props(periodSelect).onChange({ target: { value: 'custom' } }));
+    const fromInput = find(host, (node) => node.tagName === 'INPUT' && props(node)?.['aria-label'] === 'From');
+    await React.act(async () => props(fromInput).onChange({ target: { value: period.from } }));
+    const toInput = all(host, (node) => node.tagName === 'INPUT').find((node) => node.parentNode?.textContent?.trim() === 'To');
+    await React.act(async () => props(toInput).onChange({ target: { value: period.to } }));
+    const select = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
+    await React.act(async () => props(select).onChange({ target: { selectedOptions: [{ value: String(budget.id) }] } }));
+
+    const rows = all(host, (node) => node.tagName === 'TR');
+    const salesRow = rows.find((r) => r.textContent.includes('Sales') && !r.textContent.includes('Net Credit'));
+    assert.ok(salesRow.textContent.replace(/[^0-9.]/g, '').includes('2000'), '400999C with -sum includes credit-balance sales budget 2000');
+    assert.ok(salesRow.textContent.includes('75%'), 'Sales row shows 75% achievement (1500 / 2000)');
+
+    const netSalesRow = rows.find((r) => r.textContent.includes('Net Credit Selector Sales'));
+    assert.ok(netSalesRow.textContent.replace(/[^0-9.]/g, '').includes('1500'), '400999C - 401999C preserves signed factor (2000 - 500 = 1500)');
+    assert.ok(netSalesRow.textContent.includes('80%'), 'Net Credit Selector Sales shows 80% achievement (1200 / 1500)');
+
+    await React.act(async () => props(netSalesRow).onClick());
+    const unfolded = all(host, (node) => node.tagName === 'TR');
+    assert.ok(unfolded.some((r) => r.textContent.includes('400999 Credit Selector Sales')), 'budgetAccountIds includes credit-balance 400999 account');
+    assert.ok(unfolded.some((r) => r.textContent.includes('401999 Contra Selector Sales')), 'budgetAccountIds includes negative-factor credit-balance 401999 account');
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('QODO-20 Saved empty-domain P&L line with no inline formula allocates eligible planned accounts', async () => {
+  let db = seed();
+  const { findStatementReport } = await import('./models/statementReports.js');
+  const { reportPeriodRange } = await import('./views/reportNavigation.js');
+  const period = reportPeriodRange(db, 'year', { companyId: 1 });
+  const unusedExp = create(db, 'account.account', { code: '699801', name: 'Empty Domain Planned Expense', account_type: 'expense', company_id: 1 });
+  db = unusedExp.db;
+  const stockAsset = search(db, 'account.account').find((a) => a.code === '110100');
+
+  const budget = create(db, 'account.budget', {
+    name: 'Empty Domain Budget', company_id: 1, state: 'confirmed',
+    date_from: period.from, date_to: period.to,
+    lines: [
+      { planned: 850, account_id: unusedExp.id },
+      { planned: 999, account_id: stockAsset.id },
+    ],
+  });
+  db = budget.db;
+
+  const pnl = findStatementReport(db, 'pnl', 1);
+  const emptyDomainLine = create(db, 'account.report.line', {
+    report_id: pnl.id, company_id: 1, name: 'Empty Domain Line', code: 'EMPTY_DOM',
+    sequence: 125, foldable: true,
+  });
+  db = emptyDomainLine.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: emptyDomainLine.id, company_id: 1, label: 'balance',
+    engine: 'domain', formula: '[]', subformula: 'sum', date_scope: 'strict_range',
+  }).db;
+
+  const { React, root, host, find, props, all, store } = await mount();
+  await store.commit(db);
+  try {
+    const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+    await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { statementKind: 'pnl', title: 'Profit and Loss' })));
+    const select = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
+    await React.act(async () => props(select).onChange({ target: { selectedOptions: [{ value: String(budget.id) }] } }));
+
+    const row = all(host, (node) => node.tagName === 'TR').find((r) => r.textContent.includes('Empty Domain Line'));
+    assert.ok(row.textContent.replace(/[^0-9.]/g, '').includes('850'), 'empty-domain line allocates eligible planned amount 850');
+    assert.ok(!row.textContent.replace(/[^0-9.]/g, '').includes('999'), 'non-P&L account 999 is not allocated to P&L line');
+
+    await React.act(async () => props(row).onClick());
+    const accRow = all(host, (node) => node.tagName === 'TR').find((r) => r.textContent.includes('699801 Empty Domain Planned Expense'));
+    assert.ok(accRow && accRow.textContent.replace(/[^0-9.]/g, '').includes('850'), 'unfolded empty-domain line shows planned zero-posting account 850');
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('QODO-21 Analytic detail links open the exact journal item even when allocations are recreated in reverse order', async () => {
+  const { diffDb, applyDiff } = await import('./sync.js');
+  let db = seed();
+  const plan = search(db, 'account.analytic.plan')[0];
+  const analytic = create(db, 'account.analytic.account', { name: 'Reversed Order Project', plan_id: plan.id });
+  db = analytic.db;
+  const exp = search(db, 'account.account').find((a) => a.account_type === 'expense');
+  const bank = search(db, 'account.account').find((a) => a.code === '101401');
+
+  const beforePost = db;
+  const draft = create(db, 'account.move', {
+    move_type: 'entry', date: '2026-04-06', invoice_date: '2026-04-06', company_id: 1,
+    line_ids: [
+      { account_id: exp.id, name: 'First Same Account Line', debit: 40, analytic_distribution: { [analytic.id]: 100 } },
+      { account_id: exp.id, name: 'Second Same Account Line', debit: 60, analytic_distribution: { [analytic.id]: 100 } },
+      { account_id: bank.id, credit: 100 },
+    ],
+  });
+  db = postMove(draft.db, draft.id);
+
+  // Sync round-trip verifies guards accept persisted journal-line association without client intent bypasses.
+  const synced = applyDiff(beforePost, diffDb(beforePost, db), { isAdmin: true });
+  const generated = search(synced, 'account.analytic.line').filter((l) => l.move_id === draft.id);
+  assert.equal(generated.length, 2);
+  assert.throws(
+    () => applyDiff(synced, { upserts: { 'account.analytic.line': [{ ...generated[0], move_line_index: 2 }] }, deletes: {} }, { isAdmin: true }),
+    /Invalid journal item index/,
+    'guard rejects move_line_index pointing to a different account line',
+  );
+
+  const recreateReversed = (sourceDb, stripIndex = false) => {
+    const existing = search(sourceDb, 'account.analytic.line').filter((l) => l.move_id === draft.id).sort((a, b) => a.id - b.id);
+    const reversed = existing.slice().reverse().map((l) => {
+      const { id: _id, ...vals } = l;
+      if (stripIndex) delete vals.move_line_index;
+      return vals;
+    });
+    let next = unlink(sourceDb, 'account.analytic.line', existing.map((l) => l.id));
+    for (const vals of reversed) next = create(next, 'account.analytic.line', vals).db;
+    return next;
+  };
+
+  const period = { from: '2026-04-01', to: '2026-04-30' };
+  const { React, root, host, find, props, all, store } = await mount();
+  try {
+    const { REPORTS } = await import('./views/Reports.jsx');
+    const { JournalItems } = await import('./views/JournalItems.jsx');
+
+    for (const stripIndex of [false, true]) {
+      const testDb = recreateReversed(synced, stripIndex);
+      await store.commit(testDb);
+      await React.act(async () => root.render(React.createElement('table', null, React.createElement(REPORTS.analytic.Body, { db: testDb, period, companyId: 1 }))));
+      const detailRows = all(host, (node) => node.tagName === 'TR' && node.className === 'rep-detail')
+        .filter((row) => find(row, (node) => node.tagName === 'A' && String(props(node)?.href ?? '').includes(`move=${draft.id}`)));
+      assert.equal(detailRows.length, 2);
+
+      const firstRow = detailRows.find((r) => r.textContent.includes('First Same Account Line'));
+      const secondRow = detailRows.find((r) => r.textContent.includes('Second Same Account Line'));
+      const hrefFirst = props(find(firstRow, (node) => node.tagName === 'A' && String(props(node)?.href ?? '').includes(`move=${draft.id}`))).href;
+      const hrefSecond = props(find(secondRow, (node) => node.tagName === 'A' && String(props(node)?.href ?? '').includes(`move=${draft.id}`))).href;
+
+      globalThis.location = { hash: hrefFirst };
+      await React.act(async () => root.render(React.createElement(JournalItems, { key: `${stripIndex}:1:${hrefFirst}` })));
+      const rows1 = find(host, (node) => node.tagName === 'TBODY').childNodes.filter((n) => n.tagName === 'TR');
+      assert.equal(rows1.length, 1, `first analytic detail (stripIndex=${stripIndex}) opens exactly one row`);
+      assert.ok(rows1[0].textContent.includes('First Same Account Line') && rows1[0].textContent.includes('40'), `first analytic detail (stripIndex=${stripIndex}) must open 40 line`);
+
+      globalThis.location = { hash: hrefSecond };
+      await React.act(async () => root.render(React.createElement(JournalItems, { key: `${stripIndex}:2:${hrefSecond}` })));
+      const rows2 = find(host, (node) => node.tagName === 'TBODY').childNodes.filter((n) => n.tagName === 'TR');
+      assert.equal(rows2.length, 1, `second analytic detail (stripIndex=${stripIndex}) opens exactly one row`);
+      assert.ok(rows2[0].textContent.includes('Second Same Account Line') && rows2[0].textContent.includes('60'), `second analytic detail (stripIndex=${stripIndex}) must open 60 line`);
+    }
   } finally { await React.act(async () => root.unmount()); }
 });

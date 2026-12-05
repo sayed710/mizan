@@ -295,6 +295,21 @@ export function analyticLinePlanAccountsError(db, line) {
   return null;
 }
 
+/** Validate an analytic line's persisted source journal-item index against its move. */
+export function analyticLineMoveIndexError(db, line) {
+  if (line.move_line_index == null) return null;
+  if (!Number.isSafeInteger(line.move_line_index) || line.move_line_index < 0) return 'Invalid journal item index';
+  if (!line.move_id) return 'Journal item index requires a journal entry';
+  const move = read(db, 'account.move', line.move_id);
+  if (move && Array.isArray(move.line_ids) && move.line_ids.length) {
+    if (line.move_line_index >= move.line_ids.length) return 'Invalid journal item index';
+    if (line.general_account != null && move.line_ids[line.move_line_index]?.account_id !== line.general_account) {
+      return 'Invalid journal item index';
+    }
+  }
+  return null;
+}
+
 /** Store every account under its root; retain the primary account for legacy consumers. */
 export function analyticLineAccounts(db, key) {
   const ids = distributionKeyAccounts(key);
@@ -310,12 +325,12 @@ export function analyticLineAccounts(db, key) {
 /** Build untaxed analytic allocations for a customer invoice or vendor bill. */
 export function analyticLinesForMove(db, move, { historical = false } = {}) {
   const category = analyticMoveCategory(move);
-  if (move.move_type === 'entry') return (move.line_ids ?? []).flatMap((line) => {
+  if (move.move_type === 'entry') return (move.line_ids ?? []).flatMap((line, lineIndex) => {
     const base = (Number(line.credit) || 0) - (Number(line.debit) || 0);
     return allocatedShares(db, distributionOfLine(line), base).map(([id, amount]) => ({
     name: line.name || move.name || '/', date: move.date || move.invoice_date || today(), ...analyticLineAccounts(db, id),
     amount,
-    general_account: line.account_id ?? null, move_id: move.id,
+    general_account: line.account_id ?? null, move_id: move.id, move_line_index: lineIndex,
     partner_id: line.partner_id ?? move.partner_id ?? null, category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
     }));
   });
@@ -325,8 +340,15 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
   const refund = ['out_refund', 'in_refund'].includes(move.move_type);
   const journalLines = move.line_ids?.length ? move.line_ids : invoiceLines(db, move);
   const allocations = new Map();
-  for (const journalLine of journalLines) {
-    for (const source of journalLine.invoice_sources ?? []) allocations.set(source.index, { amount: source.amount, account: journalLine.account_id, deferred: Boolean(source.original_account_id) });
+  for (const [journalIndex, journalLine] of journalLines.entries()) {
+    for (const source of journalLine.invoice_sources ?? []) {
+      allocations.set(source.index, {
+        amount: source.amount,
+        account: journalLine.account_id,
+        deferred: Boolean(source.original_account_id),
+        lineIndex: journalIndex,
+      });
+    }
   }
   return (move.invoice_line_ids ?? []).flatMap((line, index) => {
     if (isSectionOrNote(line)) return [];
@@ -340,11 +362,55 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
         name: line.name || product?.name || move.name || '/', date: move.date ?? move.invoice_date ?? today(),
         ...analyticLineAccounts(db, id), amount: round(amount * (purchase !== refund ? -1 : 1)),
         general_account: account ?? null,
-        move_id: move.id, partner_id: move.partner_id ?? null, product_id: line.product_id ?? null,
+        move_id: move.id, move_line_index: allocation?.lineIndex ?? null,
+        partner_id: move.partner_id ?? null, product_id: line.product_id ?? null,
         category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
       };
     });
   });
+}
+
+/** Resolve the source journal line index for an analytic line, using persisted index or matching the move's expected allocations. */
+export function analyticLineMoveLineIndex(db, analyticLine) {
+  if (!analyticLine?.move_id) return null;
+  if (Number.isInteger(analyticLine.move_line_index) && analyticLine.move_line_index >= 0) {
+    return analyticLine.move_line_index;
+  }
+  const move = read(db, 'account.move', analyticLine.move_id);
+  if (!move) return null;
+  let expected;
+  try {
+    expected = analyticLinesForMove(db, move, { historical: true });
+  } catch {
+    return null;
+  }
+  const lineAccounts = analyticLineAccountIds(analyticLine).slice().sort((a, b) => a - b);
+  const sameAccounts = (candidate) => {
+    const candidateAccounts = analyticLineAccountIds(candidate).slice().sort((a, b) => a - b);
+    return candidateAccounts.length === lineAccounts.length
+      && candidateAccounts.every((id, index) => id === lineAccounts[index]);
+  };
+  let matches = expected.filter((candidate) => (
+    candidate.move_line_index != null
+    && sameAccounts(candidate)
+    && (analyticLine.general_account == null || candidate.general_account === analyticLine.general_account)
+    && (analyticLine.amount == null || round(candidate.amount) === round(analyticLine.amount))
+    && (!analyticLine.category || !candidate.category || candidate.category === analyticLine.category)
+  ));
+  if (matches.length > 1 && analyticLine.name) {
+    const byName = matches.filter((candidate) => candidate.name === analyticLine.name);
+    if (byName.length) matches = byName;
+  }
+  if (matches.length > 1 && analyticLine.product_id != null) {
+    const byProduct = matches.filter((candidate) => candidate.product_id === analyticLine.product_id);
+    if (byProduct.length) matches = byProduct;
+  }
+  if (matches.length > 1 && analyticLine.partner_id != null) {
+    const byPartner = matches.filter((candidate) => candidate.partner_id === analyticLine.partner_id);
+    if (byPartner.length) matches = byPartner;
+  }
+  const indices = [...new Set(matches.map((candidate) => candidate.move_line_index))];
+  return indices.length === 1 ? indices[0] : null;
 }
 
 /** Create a posted move's analytic lines once. */
@@ -1181,7 +1247,7 @@ export const analyticPlusModels = {
   },
   'account.analytic.line': {
     ...timesheetModel,
-    guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after),
+    guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after) || analyticLineMoveIndexError(db, after),
     prepareCreate: (db, vals) => {
       if (!vals.account_id || Object.hasOwn(vals, 'plan_accounts')) return { db, vals };
       const account = read(db, 'account.analytic.account', vals.account_id);
@@ -1207,6 +1273,7 @@ export const analyticPlusModels = {
       general_account: { type: 'many2one', relation: 'account.account', label: 'General Account', readonly: (r) => !!r.move_id },
       legacy_general_account: { type: 'char', label: 'General Account Code', readonly: true, hideWhen: (r) => !r.legacy_general_account },
       move_id: { type: 'many2one', relation: 'account.move', label: 'Invoice / Bill' },
+      move_line_index: { type: 'integer', label: 'Journal Item Index', hidden: true },
       ref: { type: 'char', label: 'Reference' },
       product_uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },

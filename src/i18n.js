@@ -2995,6 +2995,7 @@ const ar = {
   'With residual': 'ذات متبقٍ',
   'Tax Grid': 'الشبكة الضريبية',
   'Journal Item': 'بند قيد',
+  'Journal Item Index': 'فهرس بند القيد',
   Domestic: 'محلي',
   'Domestic Fiscal Position': 'الوضع المالي المحلي',
   // Payment Terms parity (Odoo 20)

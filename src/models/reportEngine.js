@@ -204,10 +204,10 @@ export function matchesReportAccount(db, account, selectors) {
 
 const DEFAULT_ACCOUNT_DOMAIN_FIELDS = new Set(['account_id', 'account_type', 'account_selector', 'company_id']);
 
-/** Return an account predicate for a domain that restricts accounts, or null when it depends on move-line fields. */
+/** Return an account predicate for a domain that restricts accounts (or matches all accounts for []), or null when it depends on move-line fields. */
 export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS) {
   const domain = JSON.parse(formula);
-  if (!Array.isArray(domain) || !domain.length || !domain.every((term) => Array.isArray(term) && term.length === 3 && allowedFields.has(term[0]))) {
+  if (!Array.isArray(domain) || !domain.every((term) => Array.isArray(term) && term.length === 3 && allowedFields.has(term[0]))) {
     return null;
   }
   const predicate = domainPredicate(db, formula);
@@ -243,6 +243,28 @@ export function accountCodePredicate(formula) {
     }
     return matched;
   };
+}
+
+/** Resolve scoped journal items for one company and expression date scope. */
+function scopedExpressionItems(db, report, period, companyId, { dateScope = 'strict_range', reviewMode = 'posted', analyticAccountIds = null } = {}) {
+  const range = expressionPeriod(db, dateScope, period, companyId);
+  const items = journalItems(db, { ...range, company_id: companyId, reviewMode, includeClosing: !report.exclude_closing });
+  if (!analyticAccountIds?.length) return items;
+  return report.date_scope === 'cumulative'
+    ? analyticMoveItems(items, analyticAccountIds, db)
+    : filterByAnalytic(items, analyticAccountIds);
+}
+
+/** Compute raw ledger balances (debit minus credit) per account ID for a report period and date scope. */
+export function periodAccountBalances(db, report, period, { companyIds, analyticAccountIds, reviewMode = 'posted', dateScope = 'strict_range' } = {}) {
+  const result = new Map();
+  for (const companyId of companyIds ?? [report.company_id ?? 1]) {
+    const items = scopedExpressionItems(db, report, period, companyId, { dateScope, reviewMode, analyticAccountIds });
+    for (const row of balances(db, items)) {
+      result.set(row.account.id, round((result.get(row.account.id) ?? 0) + row.balance));
+    }
+  }
+  return result;
 }
 
 /** Evaluate stored expressions using the canonical journal-item and balance helpers. */
@@ -327,11 +349,11 @@ export function evaluateStoredReport(db, report, period, options = {}) {
         const cacheKey = `${expr.id}:${companyId}`;
         let cached = options.itemCache?.get(cacheKey);
         if (!cached) {
-          const range = expressionPeriod(db, expr.date_scope, period, companyId);
-          let items = journalItems(db, { ...range, company_id: companyId, reviewMode: options.reviewMode ?? 'posted', includeClosing: !report.exclude_closing });
-          if (options.analyticAccountIds?.length) items = report.date_scope === 'cumulative'
-            ? analyticMoveItems(items, options.analyticAccountIds, db)
-            : filterByAnalytic(items, options.analyticAccountIds);
+          let items = scopedExpressionItems(db, report, period, companyId, {
+            dateScope: expr.date_scope,
+            reviewMode: options.reviewMode ?? 'posted',
+            analyticAccountIds: options.analyticAccountIds,
+          });
           if (options.weight) items = weighted(items, options.weight);
           if (expr.engine === 'domain') items = items.filter(domainPredicate(db, expr.formula));
           const rows = balances(db, items);

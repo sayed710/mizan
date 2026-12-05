@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import { read, search } from '../orm.js';
-import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportLineKey, targetCompanyIds } from '../models/configurableReports.js';
+import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportLineKey, reportReviewMode, targetCompanyIds } from '../models/configurableReports.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
 import { useDb } from '../store.js';
@@ -14,7 +14,7 @@ import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analyticplus.js';
-import { accountCodePredicate, domainAccountPredicate, matchesReportAccount } from '../models/reportEngine.js';
+import { accountCodePredicate, domainAccountPredicate, matchesReportAccount, periodAccountBalances } from '../models/reportEngine.js';
 import { round } from '../money.js';
 
 export function scaledReportAmount(value, unit = 'decimals') {
@@ -363,17 +363,41 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   for (const line of data?.rows ?? []) {
     for (const code of [line.code, line.inline_code].filter(Boolean)) if (!rowsByCode.has(code)) rowsByCode.set(code, line);
   }
+  const budgetCompanyIds = targetCompanyIds(db, report, group, { companyIds });
+  const budgetReviewMode = reportReviewMode(period, { includeUnposted });
+  const rawBalancesCache = new Map();
+  const rawBalancesForLine = (line) => {
+    const expr = savedBalanceExpression(db, line);
+    if (expr?.engine !== 'account_codes') return null;
+    const dateScope = expr.date_scope ?? (report.date_scope === 'cumulative' ? 'from_beginning' : 'strict_range');
+    if (!rawBalancesCache.has(dateScope)) {
+      rawBalancesCache.set(dateScope, periodAccountBalances(db, report, period, {
+        companyIds: budgetCompanyIds,
+        analyticAccountIds,
+        reviewMode: budgetReviewMode,
+        dateScope,
+      }));
+    }
+    return rawBalancesCache.get(dateScope);
+  };
+  /** Account weights for a leaf report line over a budget's planned accounts, using raw balances for C/D selectors. */
+  const lineBudgetEntries = (budget, line) => {
+    const factor = lineAccountFactor(db, line);
+    if (!factor) return null;
+    const rawBalances = rawBalancesForLine(line);
+    const entries = [];
+    for (const [id, amount] of budget.byAccount.entries()) {
+      const account = read(db, 'account.account', id);
+      const weight = account ? factor(account, rawBalances?.get(id) ?? 0) : 0;
+      if (weight !== 0) entries.push([id, weight, amount]);
+    }
+    return entries;
+  };
   /** The accounts a report line covers in a budget: its own saved selector, or the accounts of its terms. */
   const budgetAccountIds = (budget, line, seen = new Set()) => {
     if (!budget || !line) return [];
-    const factor = lineAccountFactor(db, line);
-    if (factor) {
-      const balancesByAccount = new Map((line.accountRows ?? []).map((row) => [row.account.id, row.values?.at(-1) ?? 0]));
-      return [...budget.byAccount.keys()].filter((id) => {
-        const account = read(db, 'account.account', id);
-        return account && factor(account, balancesByAccount.get(id) ?? 0) !== 0;
-      });
-    }
+    const entries = lineBudgetEntries(budget, line);
+    if (entries) return entries.map(([id]) => id);
     const terms = formulaTerms(line.formula);
     if (!terms.length) return [];
     const ids = new Set();
@@ -388,15 +412,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   /** The planned amount of a budget for a report line, its formula terms keeping their signs. */
   const budgetAmountForLine = (budget, line, seen = new Set()) => {
     if (!budget || !line) return 0;
-    const factor = lineAccountFactor(db, line);
-    if (factor) {
-      const balancesByAccount = new Map((line.accountRows ?? []).map((row) => [row.account.id, row.values?.at(-1) ?? 0]));
-      return round([...budget.byAccount.entries()].reduce((sum, [id, amount]) => {
-        const account = read(db, 'account.account', id);
-        const weight = account ? factor(account, balancesByAccount.get(id) ?? 0) : 0;
-        return sum + weight * amount;
-      }, 0));
-    }
+    const entries = lineBudgetEntries(budget, line);
+    if (entries) return round(entries.reduce((sum, [, weight, amount]) => sum + weight * amount, 0));
     const terms = formulaTerms(line.formula);
     if (!terms.length) return budgetAmount(budget, line.accountRows ?? []);
     return round((line.sign ?? 1) * terms.reduce((sum, term) => {
