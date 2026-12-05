@@ -374,7 +374,7 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
 /**
  * Install or switch the fiscal localization chart template on `companyId` while no posted entries exist.
  */
-export function installCompanyChartTemplate(db, companyId, template, { previousTemplate = undefined, overrides = {} } = {}) {
+export function installCompanyChartTemplate(db, companyId, template, { previousTemplate = undefined } = {}) {
   const company = read(db, 'res.company', companyId);
   if (!company) throw new Error('Company not found');
   if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
@@ -393,7 +393,6 @@ export function installCompanyChartTemplate(db, companyId, template, { previousT
     tax_return_template: chart.taxReturnTemplate,
     ...(chart.domesticFpId ? { domestic_fiscal_position_id: chart.domesticFpId } : {}),
     ...qrPatch,
-    ...overrides,
   });
   return { db: nextDb, chart };
 }

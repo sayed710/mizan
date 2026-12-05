@@ -696,13 +696,8 @@ function onCompanyWrite(db, after, before, vals) {
     && (before.chart_template ?? null) !== (after.chart_template ?? null)
     && chartTemplateInvariantError(next, after, before) !== null
   ) {
-    const overrides = {};
-    for (const field of ['account_sale_tax_id', 'account_purchase_tax_id', 'tax_return_template', 'domestic_fiscal_position_id', 'invoice_qr']) {
-      if (Object.hasOwn(vals, field)) overrides[field] = after[field];
-    }
     next = installCompanyChartTemplate(next, after.id, after.chart_template, {
       previousTemplate: before.chart_template ?? null,
-      overrides,
     }).db;
     after = read(next, 'res.company', after.id);
   }

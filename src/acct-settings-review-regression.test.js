@@ -6,6 +6,7 @@ import { create, read, search, write } from './orm.js';
 import { createCompany } from './models/company.js';
 import { installCompanyChartTemplate } from './models/chart-template.js';
 import { mapTax } from './models/taxes.js';
+import { taxReturnBoxes } from './models/taxExport.js';
 import { postMove } from './models/accounting.js';
 import { batchSendSummary, runSendMoves, sendMovesWizard } from './models/invoiceSend.js';
 import { seed } from './seed.js';
@@ -440,4 +441,92 @@ test('Finding 8: migration versions are strictly consecutive with no skipped ver
     assert.equal(m.version, i + 1, `migration ${m.name} should have consecutive version ${i + 1}`);
   });
   assert.equal(SCHEMA_VERSION, 92);
+});
+
+test('Qodo: combined chart_template and tax_return_template update uses the installed localization values', () => {
+  const { db, companyId } = companyWithChart('Combined Switch Co', 'eg');
+  const before = read(db, 'res.company', companyId);
+  const domesticFp = search(db, 'account.fiscal.position').find((fp) => fp.name === 'Domestic' && fp.company_id === companyId);
+  const exportFp = search(db, 'account.fiscal.position').find((fp) => fp.name === 'Export' && fp.company_id === companyId);
+
+  // Combined ORM write carrying conflicting package-owned fields must install the SA package values.
+  const written = write(db, 'res.company', companyId, {
+    chart_template: 'sa',
+    tax_return_template: 'eg_vat',
+    account_sale_tax_id: before.account_sale_tax_id,
+    account_purchase_tax_id: before.account_purchase_tax_id,
+    domestic_fiscal_position_id: exportFp.id,
+    invoice_qr: 'epc',
+  });
+  const afterWrite = read(written, 'res.company', companyId);
+  assert.equal(afterWrite.chart_template, 'sa');
+  assert.equal(afterWrite.tax_return_template, 'sa_vat');
+  assert.equal(afterWrite.invoice_qr, 'zatca');
+  assert.equal(afterWrite.domestic_fiscal_position_id, domesticFp.id);
+  assert.equal(read(written, 'account.tax', afterWrite.account_sale_tax_id).amount, 15);
+  assert.equal(read(written, 'account.tax', afterWrite.account_purchase_tax_id).amount, 15);
+  assert.equal(taxReturnBoxes(written, { from: '2026-01-01', to: '2026-12-31', company_id: companyId }).template, 'sa_vat');
+
+  // Sync round-trip verifies the guard/invariant on the resulting diff without ctx flags.
+  const synced = applyDiff(db, diffDb(db, written), { isAdmin: true });
+  assert.equal(read(synced, 'res.company', companyId).tax_return_template, 'sa_vat');
+
+  // Combined API PATCH with conflicting tax_return_template and package-owned fields installs SA values.
+  const apiRes = handleApi({
+    db,
+    method: 'PATCH',
+    path: `/api/v1/res.company/${companyId}`,
+    query: new URLSearchParams(),
+    body: {
+      chart_template: 'sa',
+      tax_return_template: 'eg_vat',
+      account_sale_tax_id: before.account_sale_tax_id,
+      account_purchase_tax_id: before.account_purchase_tax_id,
+      domestic_fiscal_position_id: exportFp.id,
+      invoice_qr: 'epc',
+    },
+    user: { name: 'Admin', isAdmin: true },
+  });
+  assert.equal(apiRes.status, 200, JSON.stringify(apiRes.body));
+  const apiCo = read(apiRes.db, 'res.company', companyId);
+  assert.equal(apiCo.chart_template, 'sa');
+  assert.equal(apiCo.tax_return_template, 'sa_vat');
+  assert.equal(apiCo.invoice_qr, 'zatca');
+  assert.equal(apiCo.domestic_fiscal_position_id, domesticFp.id);
+  assert.equal(read(apiRes.db, 'account.tax', apiCo.account_sale_tax_id).amount, 15);
+  assert.equal(read(apiRes.db, 'account.tax', apiCo.account_purchase_tax_id).amount, 15);
+  assert.equal(taxReturnBoxes(apiRes.db, { from: '2026-01-01', to: '2026-12-31', company_id: companyId }).template, 'sa_vat');
+
+  // Switching back to EG while supplying conflicting SA values installs EG values and clears ZATCA QR.
+  const backRes = handleApi({
+    db: apiRes.db,
+    method: 'PATCH',
+    path: `/api/v1/res.company/${companyId}`,
+    query: new URLSearchParams(),
+    body: {
+      chart_template: 'eg',
+      tax_return_template: 'sa_vat',
+      invoice_qr: 'zatca',
+    },
+    user: { name: 'Admin', isAdmin: true },
+  });
+  assert.equal(backRes.status, 200, JSON.stringify(backRes.body));
+  const backCo = read(backRes.db, 'res.company', companyId);
+  assert.equal(backCo.chart_template, 'eg');
+  assert.equal(backCo.tax_return_template, 'eg_vat');
+  assert.equal(backCo.invoice_qr, null);
+  assert.equal(taxReturnBoxes(backRes.db, { from: '2026-01-01', to: '2026-12-31', company_id: companyId }).template, 'eg_vat');
+
+  // Raw diff tampering remains rejected by chartTemplateInvariantError.
+  const tampered = {
+    ...db,
+    records: {
+      ...db.records,
+      'res.company': db.records['res.company'].map((c) => (c.id === companyId ? { ...c, chart_template: 'sa', tax_return_template: 'eg_vat' } : c)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, tampered), { isAdmin: true }),
+    /tax return template/i,
+  );
 });
