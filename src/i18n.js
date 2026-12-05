@@ -87,6 +87,15 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'PDF': 'ملف PDF',
+  'The PDF export needs the server': 'تصدير PDF يحتاج إلى الخادم',
+  'Could not generate the PDF': 'تعذر إنشاء ملف PDF',
+  'Annual Report PDF': 'ملف PDF التقرير السنوي',
+  'Posted entries only': 'القيود المرحلة فقط',
+  'Cash at Beginning': 'النقدية في بداية الفترة',
+  'Cash at End': 'النقدية في نهاية الفترة',
+  'Cash Flow': 'التدفق النقدي',
+  'Unknown report': 'تقرير غير معروف',
   'Show on Dashboard': 'إظهار في لوحة المعلومات',
   'Demo setup needs exactly one default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً واحداً بالضبط',
   'Demo setup needs a default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً',
@@ -150,6 +159,7 @@ const ar = {
   'Report Sections': 'أقسام التقرير', 'Section Type': 'نوع القسم', 'Financial Report': 'التقرير المالي',
   'Invalid report sections': 'أقسام التقرير غير صالحة', 'Invalid report section type': 'نوع قسم التقرير غير صالح',
   'Select an active report for this company': 'اختر تقريراً نشطاً لهذه الشركة',
+  'Select an active report': 'اختر تقريراً نشطاً',
   'Enter an existing record ID for update': 'أدخل معرّف سجل موجود للتحديث',
   'Export Data': 'تصدير البيانات',
   Fields: 'الحقول',
@@ -249,6 +259,7 @@ const ar = {
   'The AI returned no text.': 'لم يُرجع الذكاء الاصطناعي أي نص.',
   'Open a draft vendor bill to digitize a document': 'افتح فاتورة مورد مسودة لرقمنة مستند',
   'No access to that company': 'لا توجد صلاحية للوصول إلى هذه الشركة',
+  'The report belongs to another company': 'التقرير يتبع شركة أخرى',
   'Select an active partner belonging to the bill company': 'اختر شريكاً نشطاً يتبع شركة الفاتورة',
   'Upload a PDF or an image (JPEG, PNG, GIF, WebP)': 'ارفع ملف PDF أو صورة (JPEG أو PNG أو GIF أو WebP)',
   'The document is too large (3 MB maximum)': 'المستند أكبر من المسموح (الحد الأقصى 3 ميجابايت)',
