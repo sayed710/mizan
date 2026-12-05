@@ -23,7 +23,8 @@ import { PAGE_SIZE, pageWindow } from './paging.js';
 import { valuationAccountingComparison, valuationByCategory, valuationProductLayers, valuationReport } from '../models/valuation.js';
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
-import { dateLocale, t } from '../i18n.js';
+import { dateLocale, lang as uiLang, t } from '../i18n.js';
+import { downloadReportPdf } from '../reportPdf.js';
 import { formatDate, money, PagerButtons } from '../ui.jsx';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
 import { downloadCsv, downloadXml, tableToRows } from '../csv.js';
@@ -1598,6 +1599,20 @@ export function Reports({ leaf, id, params }) {
 
 const LEDGER_REPORTS = ['pnl', 'balance', 'ledger', 'trial', 'journalAudit', 'cashflow', 'executive', 'partnerReceivable', 'partnerPayable', 'agedReceivable', 'agedPayable', 'tax', 'fiscal', 'depreciation'];
 
+/** Reports the server can export as PDF: the report kind it builds and the file name the download uses. */
+export const PDF_REPORTS = {
+  pnl: { kind: 'pnl', file: 'profit-and-loss.pdf' },
+  balance: { kind: 'balance', file: 'balance-sheet.pdf' },
+  ledger: { kind: 'ledger', file: 'general-ledger.pdf' },
+  trial: { kind: 'trial', file: 'trial-balance.pdf' },
+  partnerReceivable: { kind: 'partnerLedger', file: 'partner-ledger.pdf' },
+  partnerPayable: { kind: 'partnerLedger', file: 'partner-ledger-payable.pdf' },
+  agedReceivable: { kind: 'agedReceivable', file: 'aged-receivable.pdf' },
+  agedPayable: { kind: 'agedPayable', file: 'aged-payable.pdf' },
+  tax: { kind: 'tax', file: 'tax-report.pdf' },
+  cashflow: { kind: 'cashflow', file: 'cash-flow.pdf' },
+};
+
 function ReportPage({ leaf, params }) {
   const sourceDb = useDb();
   const isDeferred = ['deferredRevenue', 'deferredExpense'].includes(leaf.report);
@@ -1960,6 +1975,8 @@ function ReportPage({ leaf, params }) {
   const [followupPostpone, setFollowupPostpone] = useState(null);
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followupError, setFollowupError] = useState('');
+  const [pdfError, setPdfError] = useState('');
+  const [pdfBusy, setPdfBusy] = useState(false);
   const followupAllowed = useMemo(() => {
     if (!isFollowUps) return [];
     const settingsAllowed = sourceDb.settings?.allowed_company_ids ?? [currentCompany(sourceDb)];
@@ -2173,6 +2190,40 @@ function ReportPage({ leaf, params }) {
     downloadXlsx(`${name}.xlsx`, tableRef.current, { sheetName });
   };
   const activeCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
+  // The PDF covers the companies the screen aggregates: every allowed company for the "All companies" selection.
+  const pdfCompanyIds = selectedCompany === 'all' ? companies.map((company) => company.id) : null;
+  const pdfReport = PDF_REPORTS[leaf.report] ?? null;
+  // The server builds the same rows the screen shows, from the same model functions and filters.
+  const downloadPdf = async () => {
+    if (!pdfReport || periodError) return;
+    setPdfBusy(true);
+    setPdfError('');
+    try {
+      await downloadReportPdf({
+        report: pdfReport.kind,
+        from: period.from,
+        to: period.to,
+        company_id: pdfCompanyIds ? null : activeCompanyId,
+        company_ids: pdfCompanyIds,
+        analyticAccountIds,
+        includeUnposted,
+        reviewMode: includeUnposted ? 'all' : undefined,
+        partnerIds: partnerFilterIds,
+        unreconciledOnly,
+        partnerKind: accountType,
+        agingInterval,
+        agingBasis,
+        journalIds: targetJournalIds,
+        ledgerCompanyId: ledger?.company_id ?? null,
+        groupByPartner,
+        lang: uiLang,
+      }, pdfReport.file);
+    } catch (error) {
+      setPdfError(error?.message ?? t('Could not generate the PDF'));
+    } finally {
+      setPdfBusy(false);
+    }
+  };
   const sendKey = JSON.stringify([statementIds, activeCompanyId, period.from, period.to, includeUnposted]);
   const sentPartners = sentState.key === sendKey ? sentState.ids : [];
   const printCompany = isPrinting ? documentCompany(companyDb, { company_id: activeCompanyId }) : null;
@@ -2619,6 +2670,8 @@ function ReportPage({ leaf, params }) {
       }}>{t('Send')}</button>}
       {sentPartners.length > 0 && <span aria-live="polite">{t('Sent')}: {sentPartners.length} / {statementIds.length}</span>}
       {sendError && <span role="alert">{t(sendError)}</span>}
+      {pdfReport && <button type="button" className="btn sm" disabled={Boolean(periodError) || pdfBusy} onClick={downloadPdf}>{t('PDF')}</button>}
+      {pdfError && <span role="alert">{t(pdfError)}</span>}
       <button type="button" className="btn sm" disabled={Boolean(periodError)} onClick={() => setIsPrinting(true)}>{t('Print')}</button>
       <button type="button" className="btn sm" disabled={Boolean(periodError)} onClick={exportCsv}>{t('Download CSV')}</button>
       <button type="button" className="btn sm" disabled={Boolean(periodError)} onClick={exportXlsx}>{t('Export XLSX')}</button>

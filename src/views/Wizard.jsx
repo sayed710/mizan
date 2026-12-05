@@ -93,6 +93,7 @@ function AttachmentsField({ id, value, onChange, disabled }) {
           <span key={att.id ?? `${att.name}-${idx}`} className="tag wizard-attachment">
             <span>{att.name}</span>
             {att.kind === 'invoice_pdf' && <span className="muted">({t('Invoice PDF')})</span>}
+            {att.kind === 'annual_report_pdf' && <span className="muted">({t('Annual Report PDF')})</span>}
             {att.kind === 'template' && <span className="muted">({t('Template attachment')})</span>}
             {!disabled && (
               <button

@@ -3,7 +3,9 @@ import { updateSettings, write } from '../orm.js';
 import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
-import { createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
+import { BILL_DIGITIZATION_MODES, INVOICE_PDF_REPORTS, createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
+import { CHART_TEMPLATE_OPTIONS, hasPostedEntries, installCompanyChartTemplate, isValidChartTemplate } from '../models/chart-template.js';
+import { onlineSyncProviders, syncableOnlineAccountForJournal } from '../models/onlineSync.js';
 import { models } from '../models/index.js';
 import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
@@ -206,6 +208,32 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Validate company accounting setting values before passing them to ORM write. */
 export function validateCompanySettingWrite(db, company, vals) {
+  if (vals.chart_template !== undefined) {
+    if (!vals.chart_template || !isValidChartTemplate(vals.chart_template)) {
+      return 'Select a valid fiscal localization package';
+    }
+    if ((company.chart_template ?? null) !== vals.chart_template && hasPostedEntries(db, company.id)) {
+      return 'Cannot change the fiscal localization package after accounting entries have been posted.';
+    }
+  }
+  if (vals.invoice_send_by_email !== undefined && typeof vals.invoice_send_by_email !== 'boolean') {
+    return 'Default Send by Email setting must be a boolean';
+  }
+  if (vals.invoice_send_attach_pdf !== undefined && typeof vals.invoice_send_attach_pdf !== 'boolean') {
+    return 'Attach Invoice PDF setting must be a boolean';
+  }
+  if (vals.invoice_pdf_report_id !== undefined && vals.invoice_pdf_report_id !== null && !['invoices', 'invoices_without_payment'].includes(vals.invoice_pdf_report_id)) {
+    return 'Select a valid default invoice report';
+  }
+  if (vals.invoice_mail_template_id !== undefined && vals.invoice_mail_template_id !== null) {
+    const tpl = (db.records['mail.template'] ?? []).find((x) => x.id === vals.invoice_mail_template_id);
+    if (!tpl || (tpl.model && tpl.model !== 'account.move') || (tpl.company_id && tpl.company_id !== company.id)) {
+      return 'Select a valid invoice mail template belonging to this company';
+    }
+  }
+  if (vals.extract_in_invoice_digitalization_mode !== undefined && !['no_send', 'manual_send', 'auto_send'].includes(vals.extract_in_invoice_digitalization_mode)) {
+    return 'Select a valid bill digitization mode';
+  }
   for (const [field, use, label] of [['account_sale_tax_id', 'sale', 'Default Sales Tax'], ['account_purchase_tax_id', 'purchase', 'Default Purchase Tax']]) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const tax = (db.records['account.tax'] ?? []).find((x) => x.id === vals[field]);
@@ -245,6 +273,13 @@ export function validateCompanySettingWrite(db, company, vals) {
       return 'Select an active account belonging to this company';
     }
   }
+  for (const [field, label] of [['outstanding_receipts_account_id', 'Outstanding Receipts'], ['outstanding_payments_account_id', 'Outstanding Payments']]) {
+    if (vals[field] === undefined || vals[field] === null) continue;
+    const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
+    if (!account || account.active === false || account.account_type !== 'asset_current' || account.reconcile !== true || (account.company_id && account.company_id !== company.id)) {
+      return `${label} must be an active, reconcilable current-asset account shared with or belonging to this company`;
+    }
+  }
   for (const field of ['generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method']) {
     if (vals[field] !== undefined && vals[field] !== null && !['on_validation', 'manual'].includes(vals[field])) {
       return 'Select a valid deferred entry generation method';
@@ -278,22 +313,38 @@ export function validateCompanySettingWrite(db, company, vals) {
 }
 
 /** Odoo-ordered Accounting settings blocks editing active res.company fields via the ORM write path. */
-function AccountingSection({ db, company, readOnly, onWriteCompany }) {
+function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallChartTemplate }) {
   const [rateError, setRateError] = useState(null);
   const fields = models['res.company']?.fields ?? {};
   const hasField = (name) => Boolean(fields[name]);
   const taxesByUse = (use) => (db.records['account.tax'] ?? [])
     .filter((tax) => tax.active !== false && tax.type_tax_use === use && (!tax.company_id || !company || tax.company_id === company.id));
+  const showFiscalLocalization = hasField('chart_template');
+  const postedEntriesExist = company ? hasPostedEntries(db, company.id) : false;
+  const chartOptions = fields.chart_template?.options ?? CHART_TEMPLATE_OPTIONS;
   const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
   const cashBasis = cashBasisEnabled(db, company);
   const showCurrencies = hasField('currency_id') || !company;
   const showCustomerPayments = hasField('invoice_qr') || hasField('company_iban');
-  const showVendorBills = hasField('three_way_matching') || hasField('autopost_bills');
+  const showVendorBills = hasField('three_way_matching') || hasField('autopost_bills') || hasField('extract_in_invoice_digitalization_mode');
   const showFiscalPeriods = ['lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date', 'audit_trail'].some(hasField);
   const priceIncludeOptions = fields.account_price_include?.options ?? [['tax_included', 'Tax Included'], ['tax_excluded', 'Tax Excluded']];
   const roundingOptions = fields.tax_calculation_rounding_method?.options ?? [['round_per_line', 'Round per Line'], ['round_globally', 'Round Globally']];
   const periodicityOptions = fields.tax_periodicity?.options ?? [['monthly', 'Monthly'], ['trimester', 'Trimester'], ['semester', 'Semester'], ['year', 'Year']];
   const quickEditOptions = fields.quick_edit_mode?.options ?? [['out_invoices', 'Customer Invoices'], ['in_invoices', 'Vendor Bills'], ['out_and_in_invoices', 'Customer Invoices and Vendor Bills']];
+  const invoiceMailTemplates = (db.records['mail.template'] ?? [])
+    .filter((tpl) => tpl.active !== false && (!tpl.model || tpl.model === 'account.move') && (!tpl.company_id || !company || tpl.company_id === company.id));
+  const providers = onlineSyncProviders();
+  const providerNames = providers.map((p) => t(p.label)).join(', ') || t('Demo / Sandbox');
+  const companyLinks = (db.records['account.online.link'] ?? [])
+    .filter((l) => l.active !== false && (!company || (l.company_id ?? 1) === company.id));
+  const connectedLinks = companyLinks.filter((l) => l.state === 'connected').length;
+  const syncedJournals = (db.records['account.journal'] ?? [])
+    .filter((j) => (!company || (j.company_id ?? 1) === company.id) && Boolean(syncableOnlineAccountForJournal(db, j)))
+    .length;
+  const bankFeedStatus = companyLinks.length > 0
+    ? t('{provider} — {connected}/{total} connection(s) connected, {journals} journal(s) synced', { provider: providerNames, connected: connectedLinks, total: companyLinks.length, journals: syncedJournals })
+    : t('{provider} — Ready (demo provider, no connections yet)', { provider: providerNames });
   const generalJournals = (db.records['account.journal'] ?? [])
     .filter((j) => j.active !== false && j.type === 'general' && (!j.company_id || !company || j.company_id === company.id));
   const companyAccounts = (db.records['account.account'] ?? [])
@@ -339,6 +390,30 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
       <div className="settings-block">
         <label><input type="checkbox" checked={Boolean(company?.group_analytic_accounting)} disabled={readOnly || !company} onChange={(e) => onWriteCompany({ group_analytic_accounting: e.target.checked })} /> {t('Analytic Accounting')}</label>
       </div>
+
+      {showFiscalLocalization && (
+        <div className="settings-block" data-block="fiscal_localization">
+          <h3>{t('Fiscal Localization')}</h3>
+          <SettingRow id="chart_template" label="Localization Package" description="Taxes, fiscal positions, chart of accounts & legal statements for your country">
+            <select
+              id="chart_template"
+              disabled={readOnly || !company || postedEntriesExist}
+              value={company?.chart_template ?? ''}
+              onChange={(e) => {
+                if (e.target.value) onInstallChartTemplate?.(e.target.value);
+              }}
+            >
+              {!company?.chart_template && <option value="">{t('Select a package')}</option>}
+              {chartOptions.map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
+            </select>
+            {postedEntriesExist && (
+              <p className="muted">
+                {t('The fiscal localization package cannot be changed because accounting entries have already been posted for this company.')}
+              </p>
+            )}
+          </SettingRow>
+        </div>
+      )}
 
       {showTaxes && (
         <div className="settings-block" data-block="taxes">
@@ -543,6 +618,39 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
             onChange={(e) => commit(updateSettings(getDb(), { invoice_cash_rounding_enabled: e.target.checked }))} />
           {invoiceCashRoundingEnabled(db) && (appOpen(db, getUser(), 'accounting') ? <a href="#/accounting/cash-roundings">{t('Rounding Methods')}</a> : <span>{t('Rounding Methods')}</span>)}
         </SettingRow>
+        {hasField('invoice_send_by_email') && (
+          <SettingRow id="invoice_send_by_email" label="Default Send by Email" description="Preselect Email when opening the invoice Send wizard for customers without an explicit sending preference.">
+            <input id="invoice_send_by_email" type="checkbox" checked={company?.invoice_send_by_email !== false} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ invoice_send_by_email: e.target.checked })} />
+          </SettingRow>
+        )}
+        {hasField('invoice_send_attach_pdf') && (
+          <SettingRow id="invoice_send_attach_pdf" label="Attach Invoice PDF" description="Include the generated invoice PDF attachment by default when sending customer invoices by email.">
+            <input id="invoice_send_attach_pdf" type="checkbox" checked={company?.invoice_send_attach_pdf !== false} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ invoice_send_attach_pdf: e.target.checked })} />
+          </SettingRow>
+        )}
+        {hasField('invoice_pdf_report_id') && company?.invoice_send_attach_pdf !== false && (
+          <SettingRow id="invoice_pdf_report_id" label="Default Invoice Report" description="Default PDF layout attached when sending customer invoices.">
+            <select id="invoice_pdf_report_id" disabled={readOnly || !company} value={company?.invoice_pdf_report_id ?? 'invoices'}
+              onChange={(e) => onWriteCompany({ invoice_pdf_report_id: e.target.value })}>
+              {(fields.invoice_pdf_report_id?.options ?? INVOICE_PDF_REPORTS).map(([val, label]) => (
+                <option key={val} value={val}>{t(label)}</option>
+              ))}
+            </select>
+          </SettingRow>
+        )}
+        {hasField('invoice_mail_template_id') && (
+          <SettingRow id="invoice_mail_template_id" label="Invoice Mail Template" description="Default email template used when sending customer invoices.">
+            <select id="invoice_mail_template_id" disabled={readOnly || !company} value={company?.invoice_mail_template_id ?? ''}
+              onChange={(e) => onWriteCompany({ invoice_mail_template_id: e.target.value ? Number(e.target.value) : null })}>
+              <option value="">{t('Default (Invoice: Sending)')}</option>
+              {invoiceMailTemplates.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
+              ))}
+            </select>
+          </SettingRow>
+        )}
           {hasField('account_check_printing_layout') && (
             <SettingRow id="account_check_printing_layout" label="Check Layout" description="Select the layout used when printing checks.">
               <select
@@ -631,6 +739,16 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
       {showVendorBills && (
         <div className="settings-block" data-block="vendor_bills">
           <h3>{t('Vendor Bills')}</h3>
+          {hasField('extract_in_invoice_digitalization_mode') && (
+            <SettingRow id="extract_in_invoice_digitalization_mode" label="Bill Digitization" description="Choose whether uploaded vendor bills are digitized automatically, on demand, or not at all.">
+              <select id="extract_in_invoice_digitalization_mode" disabled={readOnly || !company} value={company?.extract_in_invoice_digitalization_mode ?? 'auto_send'}
+                onChange={(e) => onWriteCompany({ extract_in_invoice_digitalization_mode: e.target.value })}>
+                {(fields.extract_in_invoice_digitalization_mode?.options ?? BILL_DIGITIZATION_MODES).map(([val, label]) => (
+                  <option key={val} value={val}>{t(label)}</option>
+                ))}
+              </select>
+            </SettingRow>
+          )}
           {hasField('autopost_bills') && (
             <SettingRow id="autopost_bills" label="Auto-post bills" description="Automatically post eligible digitized vendor bills.">
               <input id="autopost_bills" type="checkbox" checked={!!company?.autopost_bills} disabled={readOnly || !company}
@@ -686,6 +804,18 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
               label: fields['account_journal_suspense_account_id']?.label ?? 'Bank Suspense Account',
               description: 'Default suspense account for journals without their own. Set a suspense account on a journal to override it.',
               candidateFn: (a) => ['asset_current', 'liability_current'].includes(a.account_type),
+            },
+            {
+              field: 'outstanding_receipts_account_id',
+              label: fields['outstanding_receipts_account_id']?.label ?? 'Outstanding Receipts',
+              description: 'Default account for incoming payments before bank reconciliation.',
+              candidateFn: (a) => a.account_type === 'asset_current' && a.reconcile === true,
+            },
+            {
+              field: 'outstanding_payments_account_id',
+              label: fields['outstanding_payments_account_id']?.label ?? 'Outstanding Payments',
+              description: 'Default account for outgoing payments before bank reconciliation.',
+              candidateFn: (a) => a.account_type === 'asset_current' && a.reconcile === true,
             },
             {
               field: 'transfer_account_id',
@@ -760,6 +890,35 @@ function AccountingSection({ db, company, readOnly, onWriteCompany }) {
           </div>
         );
       })()}
+
+      {/** Bank & Cash block */}
+      <div className="settings-block" data-block="bank_cash">
+        <h3>{t('Bank & Cash')}</h3>
+        <SettingRow
+          id="bank_feeds"
+          label="Bank Feeds"
+          description="Synchronize bank statements using the demo bank sync provider or configure feeds per bank journal."
+        >
+          <span id="bank_feeds" className="readonly">{bankFeedStatus}</span>
+          <p className="muted setting-links">
+            {appOpen(db, getUser(), 'accounting')
+              ? (
+                <>
+                  <a href="#/accounting/journals?view=list&filter=liquidity">{t('Bank Journals')}</a>
+                  {' · '}
+                  <a href="#/accounting/online-sync">{t('Online Synchronization')}</a>
+                </>
+              )
+              : (
+                <>
+                  <span>{t('Bank Journals')}</span>
+                  {' · '}
+                  <span>{t('Online Synchronization')}</span>
+                </>
+              )}
+          </p>
+        </SettingRow>
+      </div>
 
       {showFiscalPeriods && (
         <div className="settings-block" data-block="fiscal_periods">
@@ -940,7 +1099,7 @@ export function Settings() {
   };
   const canReplaceData = !isServer() || getUser()?.isAdmin;
   const writeStateRef = useRef({ seq: 0, failedGen: null, minSeq: 0 });
-  const writeCompany = (vals) => {
+  const commitCompanyChange = (vals, produceNextDb) => {
     if (!company) return;
     const currentDb = getDb();
     const validationError = validateCompanySettingWrite(currentDb, company, vals);
@@ -952,7 +1111,7 @@ export function Settings() {
         writeStateRef.current.failedGen = null;
       }
       setError(null);
-      commit(write(currentDb, 'res.company', company.id, vals), { quiet: true })?.then?.((r) => {
+      commit(produceNextDb(currentDb), { quiet: true })?.then?.((r) => {
         if (!r || r.ok || seq < writeStateRef.current.minSeq) return;
         writeStateRef.current.failedGen = r.generation ?? null;
         const reason = r.cause ?? r.error;
@@ -963,6 +1122,11 @@ export function Settings() {
       setError(t(e.message));
     }
   };
+  const writeCompany = (vals) => commitCompanyChange(vals, (currentDb) => write(currentDb, 'res.company', company.id, vals));
+  const installChart = (template) => commitCompanyChange(
+    { chart_template: template },
+    (currentDb) => installCompanyChartTemplate(currentDb, company.id, template).db,
+  );
 
   return (
     <main className="action settings">
@@ -1008,7 +1172,7 @@ export function Settings() {
             </select>
           </div>
         </div>
-        <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
+        <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} />
         <h3>{t('Data')}</h3>
         <p className="muted">{t('Records stored')}: {total}</p>
         <div className="row">

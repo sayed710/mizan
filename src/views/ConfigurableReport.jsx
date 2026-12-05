@@ -4,7 +4,8 @@ import { accountJournalItemsHref, compareConfigurableReport, findStatementReport
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
 import { useDb } from '../store.js';
-import { t } from '../i18n.js';
+import { lang as uiLang, t } from '../i18n.js';
+import { downloadReportPdf } from '../reportPdf.js';
 import { money } from '../ui.jsx';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -215,6 +216,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const [openCodes, setOpenCodes] = useState(() => new Set());
   const [isPrinting, setIsPrinting] = useState(false);
   const [budgetIds, setBudgetIds] = useState([]);
+  const [pdfError, setPdfError] = useState('');
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   const { companyDb, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId, { allowAll: true });
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
@@ -313,14 +316,20 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const activeBudgetIds = availableBudgets.filter((budget) => budgetIds.includes(budget.id)).map((budget) => budget.id);
   let data = null;
   let computeError = null;
+  // The comparison periods the screen shows; the PDF export sends the same ones.
+  const comparisonPeriod = period.from ? period : { ...period, from: period.to };
+  let periods = [{ ...period, label: '' }];
+  if (hasDateComparison && canComputePeriods) {
+    try {
+      periods = activePeriodKey !== 'custom'
+        ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId, count: parsedPreviousPeriods })
+        : periodsFor(activePeriodKey, comparison, comparisonPeriod, { count: parsedPreviousPeriods });
+    } catch {
+      periods = [{ ...period, label: '' }];
+    }
+  }
   if (!periodError && !previousPeriodError && !groupSelectionError) {
     try {
-      const comparisonPeriod = period.from ? period : { ...period, from: period.to };
-      const periods = hasDateComparison && canComputePeriods
-        ? (activePeriodKey !== 'custom'
-          ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId, count: parsedPreviousPeriods })
-          : periodsFor(activePeriodKey, comparison, comparisonPeriod, { count: parsedPreviousPeriods }))
-        : [{ ...period, label: '' }];
       data = compareConfigurableReport(
         db,
         report,
@@ -478,6 +487,40 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       configurableReportExportRows(data, openCodes, roundingUnit),
       { sheetName, columnTypes },
     );
+  };
+
+  // The server builds the same rows the screen shows, from the same model functions and filters.
+  const pdfKind = statementKind ?? (['pnl', 'balance'].includes(report.kind) ? report.kind : null);
+  // The "All companies" selection aggregates the same companies the screen shows.
+  const pdfCompanyIds = statementKind && selectedCompany === 'all' ? companyIds : null;
+  const downloadPdf = async () => {
+    if (!pdfKind || !data) return;
+    setPdfBusy(true);
+    setPdfError('');
+    try {
+      await downloadReportPdf({
+        report: pdfKind,
+        // The definition shown on screen, so the PDF shows that report and not another one of the same kind.
+        reportId: report.id,
+        from: period.from,
+        to: period.to,
+        company_id: statementKind ? (pdfCompanyIds ? null : primaryCompanyId) : reportCompany,
+        company_ids: pdfCompanyIds,
+        analyticAccountIds,
+        includeUnposted,
+        reviewMode: includeUnposted ? 'all' : undefined,
+        periods: hasDateComparison ? periods : null,
+        journalIds: targetJournalIds,
+        hideZeroLines,
+        includeZeroRows: Boolean(statementKind),
+        groupId: group?.id ?? null,
+        lang: uiLang,
+      }, `${pdfKind === 'balance' ? 'balance-sheet' : 'profit-and-loss'}.pdf`);
+    } catch (error) {
+      setPdfError(error?.message ?? t('Could not generate the PDF'));
+    } finally {
+      setPdfBusy(false);
+    }
   };
 
   const printCompany = isPrinting ? documentCompany(companyDb, { company_id: statementKind ? primaryCompanyId : reportCompany }) : null;
@@ -657,6 +700,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
         </label>}
         <span className="spacer" />
         {report.filter_unfold_all !== false && <ReportFoldAll keys={expandableCodes} open={openCodes} onToggle={() => setOpenCodes((prev) => toggleAllReportFolds(prev, expandableCodes))} />}
+        {pdfKind && <button type="button" className="btn sm" disabled={!data || pdfBusy} onClick={downloadPdf}>{t('PDF')}</button>}
+        {pdfError && <span role="alert">{t(pdfError)}</span>}
         <button type="button" className="btn sm" disabled={!data} onClick={() => setIsPrinting(true)}>{t('Print')}</button>
         <button type="button" className="btn sm" disabled={!data} onClick={exportCsv}>{t('Download CSV')}</button>
         <button type="button" className="btn sm" disabled={!data} onClick={exportXlsx}>{t('Export XLSX')}</button>

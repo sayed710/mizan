@@ -60,11 +60,11 @@ test('Accounting Settings renders Odoo block order with descriptions, currency l
     const blocks = collect(accountingSection, (n) => props(n)?.['data-block']);
     assert.deepEqual(
       blocks.map((b) => props(b)['data-block']),
-      ['taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'default_accounts', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
+      ['fiscal_localization', 'taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'default_accounts', 'bank_cash', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
     );
     assert.deepEqual(
       blocks.map((b) => find(b, (n) => n.tagName === 'H3')?.textContent),
-      ['Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Default Accounts', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
+      ['Fiscal Localization', 'Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Default Accounts', 'Bank & Cash', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
     );
 
     const rows = collect(accountingSection, (n) => props(n)?.['data-setting']);
@@ -231,30 +231,37 @@ test('Cash Basis toggle defaults off, reveals journal when enabled, and hides it
 
 test('Settings omits skipped Odoo features and omits any setting whose res.company field is missing', async () => {
   const companyFields = models['res.company'].fields;
+  const savedChart = companyFields.chart_template;
   const savedVat = companyFields.vat;
   const savedThreeWay = companyFields.three_way_matching;
   const savedAutopost = companyFields.autopost_bills;
+  const savedDigitize = companyFields.extract_in_invoice_digitalization_mode;
+  delete companyFields.chart_template;
   delete companyFields.vat;
   delete companyFields.three_way_matching;
   delete companyFields.autopost_bills;
+  delete companyFields.extract_in_invoice_digitalization_mode;
   const ctx = await renderSettings();
   try {
     const labels = collect(ctx.host, (n) => ['LABEL', 'H2', 'H3'].includes(n.tagName)).map((n) => n.textContent);
     for (const omitted of [
-      'Fiscal Localization', 'Verify VAT Numbers',
+      'Verify VAT Numbers',
       'Snail Mail', 'Sale Credit Limit', 'Units & Packagings',
       'Invoice Online Payment', 'Batch Payments', 'Vendor Payments',
-      'Digitization', 'Accounting Firms Mode',
+      'Accounting Firms Mode',
     ]) {
       assert.equal(labels.includes(omitted), false, `Skipped Odoo setting "${omitted}" is not rendered`);
     }
+    assert.equal(ctx.control('chart_template'), null, 'Setting with missing chart_template field is not rendered');
     assert.equal(ctx.control('company_vat'), null, 'Setting with missing vat field is not rendered');
     assert.equal(ctx.control('three_way_matching'), null, 'Setting with missing three_way_matching field is not rendered');
     assert.equal(find(ctx.host, (n) => props(n)?.['data-block'] === 'vendor_bills'), null, 'Block with no available fields is not rendered');
   } finally {
+    companyFields.chart_template = savedChart;
     companyFields.vat = savedVat;
     companyFields.three_way_matching = savedThreeWay;
     companyFields.autopost_bills = savedAutopost;
+    companyFields.extract_in_invoice_digitalization_mode = savedDigitize;
     await ctx.cleanup();
   }
 });
@@ -285,6 +292,21 @@ test('Settings Accounting labels and descriptions have Arabic translations in i1
     'Lock tax-impacting entries up to the submitted tax return period.',
     'Permanent closing date that cannot be moved back or removed once set.',
     'Prevent altering posted entries, logs and sequences once permanently enabled.',
+    'Fiscal Localization', 'Localization Package', 'Egypt (Standard)', 'Saudi Arabia (ZATCA)', 'Generic Chart of Accounts',
+    'Taxes, fiscal positions, chart of accounts & legal statements for your country',
+    'The fiscal localization package cannot be changed because accounting entries have already been posted for this company.',
+    'Bank & Cash', 'Bank Feeds', 'Bank Journals', 'Online Synchronization', 'Demo / Sandbox',
+    'Synchronize bank statements using the demo bank sync provider or configure feeds per bank journal.',
+    'Outstanding Receipts', 'Outstanding Payments',
+    'Default account for incoming payments before bank reconciliation.',
+    'Default account for outgoing payments before bank reconciliation.',
+    'Default Send by Email', 'Attach Invoice PDF', 'Default Invoice Report', 'Invoice Mail Template', 'Default (Invoice: Sending)',
+    'Preselect Email when opening the invoice Send wizard for customers without an explicit sending preference.',
+    'Include the generated invoice PDF attachment by default when sending customer invoices by email.',
+    'Default PDF layout attached when sending customer invoices.',
+    'Default email template used when sending customer invoices.',
+    'Bill Digitization', 'Do not digitize', 'Digitize on demand only', 'Digitize automatically',
+    'Choose whether uploaded vendor bills are digitized automatically, on demand, or not at all.',
   ]) {
     assert.ok(i18nSrc.includes(key), `i18n includes translation for "${key}"`);
   }
@@ -364,14 +386,17 @@ test('Default Accounts options are scoped to the active company, eligible defaul
 
 test('Vendor Bills block remains visible when only auto-post is available', async () => {
   const fields = models['res.company'].fields;
-  const saved = fields.three_way_matching;
+  const savedThreeWay = fields.three_way_matching;
+  const savedDigitize = fields.extract_in_invoice_digitalization_mode;
   delete fields.three_way_matching;
+  delete fields.extract_in_invoice_digitalization_mode;
   const ctx = await renderSettings();
   try {
     assert.ok(find(ctx.host, (n) => props(n)?.['data-block'] === 'vendor_bills'));
     assert.ok(ctx.control('autopost_bills'));
   } finally {
-    fields.three_way_matching = saved;
+    fields.three_way_matching = savedThreeWay;
+    fields.extract_in_invoice_digitalization_mode = savedDigitize;
     await ctx.cleanup();
   }
 });
@@ -465,4 +490,306 @@ test('Accounting rounding menu hides while disabled even with analytic accountin
 
   const posLeaves = leafKeys(posMenus);
   assert.ok(posLeaves.includes('cash-roundings'), 'POS cash-rounding leaf exists regardless');
+});
+
+test('Fiscal Localization shows current package, allows switching before posted entries, and locks with explanation once posted entries exist', async () => {
+  const { postMove } = await import('./models/accounting.js');
+  const { installCompanyChartTemplate } = await import('./models/chart-template.js');
+  const { diffDb, applyDiff } = await import('./sync.js');
+
+  // 1. Company 1 in seed() has posted entries -> chart_template is read-only with Odoo explanation.
+  const ctxPosted = await renderSettings();
+  try {
+    const block = find(ctxPosted.host, (n) => props(n)?.['data-block'] === 'fiscal_localization');
+    assert.ok(block, 'Fiscal Localization block renders');
+    const select = ctxPosted.control('chart_template');
+    assert.ok(select, 'chart_template select renders');
+    assert.equal(props(select).value, 'eg');
+    assert.equal(props(select).disabled, true, 'chart_template is disabled once posted entries exist');
+    assert.ok(
+      block.textContent.includes('The fiscal localization package cannot be changed because accounting entries have already been posted for this company.'),
+      'Odoo explanation is shown when posted entries exist',
+    );
+    assert.throws(
+      () => installCompanyChartTemplate(ctxPosted.getDb(), 1, 'sa'),
+      /Cannot change the fiscal localization package after accounting entries have been posted/,
+    );
+    assert.throws(
+      () => write(ctxPosted.getDb(), 'res.company', 1, { chart_template: 'sa' }),
+      /Cannot change the fiscal localization package after accounting entries have been posted/,
+    );
+    const tampered = {
+      ...ctxPosted.getDb(),
+      records: {
+        ...ctxPosted.getDb().records,
+        'res.company': ctxPosted.getDb().records['res.company'].map((c) => (c.id === 1 ? { ...c, chart_template: 'sa' } : c)),
+      },
+    };
+    assert.throws(
+      () => applyDiff(ctxPosted.getDb(), diffDb(ctxPosted.getDb(), tampered), { isAdmin: true }),
+      /Cannot change the fiscal localization package after accounting entries have been posted/,
+    );
+  } finally {
+    await ctxPosted.cleanup();
+  }
+
+  // 2. Fresh company without posted entries allows switching localization package, then locks after posting.
+  let secondCompanyId;
+  const ctxFresh = await renderSettings((base) => {
+    const second = createCompany(base, { name: 'Fresh Localization Co' });
+    secondCompanyId = second.id;
+    return { ...second.db, settings: { ...second.db.settings, current_company_id: secondCompanyId } };
+  });
+  try {
+    const select = ctxFresh.control('chart_template');
+    assert.equal(props(select).value, 'eg');
+    assert.equal(props(select).disabled, false, 'chart_template is editable while no posted entries exist');
+
+    await ctxFresh.React.act(async () => props(select).onChange({ target: { value: 'sa' } }));
+    const dbAfterSwitch = ctxFresh.getDb();
+    const updatedCo = read(dbAfterSwitch, 'res.company', secondCompanyId);
+    assert.equal(updatedCo.chart_template, 'sa');
+    assert.equal(updatedCo.tax_return_template, 'sa_vat');
+    assert.equal(updatedCo.invoice_qr, 'zatca');
+    assert.equal(read(dbAfterSwitch, 'account.tax', updatedCo.account_sale_tax_id)?.amount, 15);
+    assert.equal(read(dbAfterSwitch, 'account.tax', updatedCo.account_purchase_tax_id)?.amount, 15);
+
+    // Post an invoice for the second company, then verify chart_template locks.
+    const inv = create(dbAfterSwitch, 'account.move', {
+      company_id: secondCompanyId,
+      move_type: 'out_invoice',
+      partner_id: 3,
+      invoice_line_ids: [{ name: 'Consulting', qty: 1, price_unit: 100, tax_id: updatedCo.account_sale_tax_id, tax: 15 }],
+    });
+    const postedDb = postMove(inv.db, inv.id);
+    await ctxFresh.React.act(async () => ctxFresh.commit(postedDb));
+
+    assert.equal(props(ctxFresh.control('chart_template')).disabled, true);
+    assert.throws(
+      () => write(ctxFresh.getDb(), 'res.company', secondCompanyId, { chart_template: 'generic_coa' }),
+      /Cannot change the fiscal localization package after accounting entries have been posted/,
+    );
+  } finally {
+    await ctxFresh.cleanup();
+  }
+});
+
+test('Bank & Cash block shows demo bank sync provider status and links, and Default Accounts edits outstanding accounts', async () => {
+  const ctx = await renderSettings((base) => {
+    const link = create(base, 'account.online.link', {
+      name: 'Demo Bank Feed',
+      provider: 'demo',
+      state: 'connected',
+      company_id: 1,
+    });
+    return link.db;
+  });
+  try {
+    const bankBlock = find(ctx.host, (n) => props(n)?.['data-block'] === 'bank_cash');
+    assert.ok(bankBlock, 'Bank & Cash block renders');
+    const statusEl = ctx.control('bank_feeds');
+    assert.ok(statusEl, 'bank_feeds status renders');
+    assert.match(statusEl.textContent, /Demo \/ Sandbox/);
+    assert.match(statusEl.textContent, /1\/1 connection/);
+
+    const journalsLink = find(bankBlock, (n) => n.tagName === 'A' && props(n)?.href === '#/accounting/journals?view=list&filter=liquidity');
+    const syncLink = find(bankBlock, (n) => n.tagName === 'A' && props(n)?.href === '#/accounting/online-sync');
+    assert.ok(journalsLink, 'Link to bank journals renders');
+    assert.ok(syncLink, 'Link to online synchronization renders');
+
+    const receiptsSelect = ctx.control('outstanding_receipts_account_id');
+    const paymentsSelect = ctx.control('outstanding_payments_account_id');
+    assert.ok(receiptsSelect, 'Outstanding Receipts select renders in Default Accounts');
+    assert.ok(paymentsSelect, 'Outstanding Payments select renders in Default Accounts');
+    const receiptsAcct = search(ctx.getDb(), 'account.account').find((a) => a.code === '101402' && a.reconcile === true);
+    const paymentsAcct = search(ctx.getDb(), 'account.account').find((a) => a.code === '101403' && a.reconcile === true);
+    assert.ok(receiptsAcct && paymentsAcct);
+    await ctx.React.act(async () => props(receiptsSelect).onChange({ target: { value: String(receiptsAcct.id) } }));
+    await ctx.React.act(async () => props(paymentsSelect).onChange({ target: { value: String(paymentsAcct.id) } }));
+    assert.equal(read(ctx.getDb(), 'res.company', 1).outstanding_receipts_account_id, receiptsAcct.id);
+    assert.equal(read(ctx.getDb(), 'res.company', 1).outstanding_payments_account_id, paymentsAcct.id);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('Customer Invoices Send & Print settings control Send wizard defaults', async () => {
+  const { postMove } = await import('./models/accounting.js');
+  const { runSendMoves, sendMovesWizard } = await import('./models/invoiceSend.js');
+
+  const ctx = await renderSettings((base) => {
+    let db = create(base, 'mail.template', {
+      name: 'Custom Invoice Template',
+      model: 'account.move',
+      subject: 'Custom {{ object.name }}',
+      body: 'Custom body for {{ object.partner_id.name }}',
+      attachments: [],
+    }).db;
+    const partner = create(db, 'res.partner', { name: 'Send Default Customer', email: 'send-default@example.com' });
+    db = partner.db;
+    const inv = create(db, 'account.move', {
+      company_id: 1,
+      move_type: 'out_invoice',
+      partner_id: partner.id,
+      invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 200, tax: 0 }],
+    });
+    return postMove(inv.db, inv.id);
+  });
+  try {
+    const emailCb = ctx.control('invoice_send_by_email');
+    const attachPdfCb = ctx.control('invoice_send_attach_pdf');
+    const reportSel = ctx.control('invoice_pdf_report_id');
+    const tplSel = ctx.control('invoice_mail_template_id');
+    assert.ok(emailCb && attachPdfCb && reportSel && tplSel);
+
+    const customTpl = search(ctx.getDb(), 'mail.template').find((tpl) => tpl.name === 'Custom Invoice Template');
+    const move = search(ctx.getDb(), 'account.move').filter((m) => m.move_type === 'out_invoice' && m.state === 'posted').at(-1);
+
+    // Toggle default send by email OFF -> Send wizard preselects email=false.
+    await ctx.React.act(async () => props(emailCb).onChange({ target: { checked: false } }));
+    assert.equal(read(ctx.getDb(), 'res.company', 1).invoice_send_by_email, false);
+    let spec = sendMovesWizard(ctx.getDb(), move);
+    assert.equal(spec.fields.find((f) => f.name === 'email').default, false);
+
+    // Turn back ON, change report to invoices_without_payment, and choose custom template.
+    await ctx.React.act(async () => props(ctx.control('invoice_send_by_email')).onChange({ target: { checked: true } }));
+    await ctx.React.act(async () => props(ctx.control('invoice_pdf_report_id')).onChange({ target: { value: 'invoices_without_payment' } }));
+    await ctx.React.act(async () => props(ctx.control('invoice_mail_template_id')).onChange({ target: { value: String(customTpl.id) } }));
+
+    spec = sendMovesWizard(ctx.getDb(), move);
+    assert.equal(spec.fields.find((f) => f.name === 'email').default, true);
+    assert.equal(spec.fields.find((f) => f.name === 'template_id').default, customTpl.id);
+    assert.match(spec.fields.find((f) => f.name === 'subject').default, /^Custom /);
+    assert.equal(spec.fields.find((f) => f.name === 'pdf_report_id').default, 'invoices_without_payment');
+    assert.equal(spec.fields.find((f) => f.name === 'attachments').default[0].pdf_report_id, 'invoices_without_payment');
+
+    // Toggle Attach Invoice PDF OFF -> hides pdf_report_id in Settings and omits invoice_pdf attachment in wizard & runSendMoves.
+    await ctx.React.act(async () => props(ctx.control('invoice_send_attach_pdf')).onChange({ target: { checked: false } }));
+    assert.equal(ctx.control('invoice_pdf_report_id'), null);
+    spec = sendMovesWizard(ctx.getDb(), move);
+    assert.equal(spec.fields.find((f) => f.name === 'attachments').default.some((a) => a.kind === 'invoice_pdf'), false);
+    const out = runSendMoves(ctx.getDb(), [move.id], { email: true, download: false });
+    assert.equal(out.emailPayloads[move.id].attachments.some((a) => a.kind === 'invoice_pdf'), false);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('Vendor Bills Digitization mode controls automatic upload digitization and on-demand button/server digitization', async () => {
+  const { uploadMoves } = await import('./views/uploadMoves.js');
+  const { assignIds, diffDb, applyDiff } = await import('./sync.js');
+  const { digitizeBill } = await import('../server/integrations.js');
+
+  const pdfFile = { name: 'bill.pdf', type: 'application/pdf', size: 2, data: 'data:application/pdf;base64,AQI=' };
+  const ctx = await renderSettings();
+  try {
+    const modeSelect = ctx.control('extract_in_invoice_digitalization_mode');
+    assert.ok(modeSelect, 'Digitization mode select renders in Vendor Bills');
+    assert.equal(props(modeSelect).value, 'auto_send');
+
+    const runUpload = async (dbStart) => {
+      let db = dbStart;
+      let digitizedCount = 0;
+      const res = await uploadMoves([pdfFile], { moveType: 'in_invoice', companyId: 1 }, {
+        getDb: () => db,
+        commit: async (next) => {
+          const assigned = assignIds(db, diffDb(db, next));
+          db = applyDiff(db, assigned.diff, { isAdmin: true });
+          return { ok: true, remapped: assigned.remapped };
+        },
+        ai: true,
+        digitize: async () => {
+          digitizedCount += 1;
+          return { ok: true };
+        },
+      });
+      return { res, db, digitizedCount };
+    };
+
+    // 1. auto_send -> digitizes on upload.
+    const autoOut = await runUpload(ctx.getDb());
+    assert.equal(autoOut.digitizedCount, 1);
+
+    // 2. manual_send -> does NOT digitize on upload, but keeps Digitize Document button available.
+    await ctx.React.act(async () => props(ctx.control('extract_in_invoice_digitalization_mode')).onChange({ target: { value: 'manual_send' } }));
+    const manualOut = await runUpload(ctx.getDb());
+    assert.equal(manualOut.digitizedCount, 0);
+    const digitizeBtn = models['account.move'].form.buttons.find((b) => b.label === 'Digitize Document');
+    const draftBill = read(manualOut.db, 'account.move', manualOut.res.ids[0]);
+    assert.equal(Boolean(digitizeBtn.when(draftBill, manualOut.db)), true);
+
+    // 3. no_send -> does NOT digitize on upload, hides Digitize Document button, and server refuses digitization.
+    await ctx.React.act(async () => props(ctx.control('extract_in_invoice_digitalization_mode')).onChange({ target: { value: 'no_send' } }));
+    const offOut = await runUpload(ctx.getDb());
+    assert.equal(offOut.digitizedCount, 0);
+    const offBill = read(offOut.db, 'account.move', offOut.res.ids[0]);
+    assert.equal(Boolean(digitizeBtn.when(offBill, offOut.db)), false);
+    await assert.rejects(
+      () => digitizeBill(offOut.db, { id: offBill.id, file: { name: 'bill.pdf', type: 'application/pdf', data: 'AQI=' } }),
+      /Bill digitization is disabled/,
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('Non-admin sync cannot change new accounting control fields and migration 92 backfills defaults idempotently', async () => {
+  const { diffDb, applyDiff } = await import('./sync.js');
+  const { migrate, SCHEMA_VERSION } = await import('./migrations.js');
+
+  const base = seed();
+  const c2 = createCompany(base, { name: 'Guard Check Co' });
+  const db = c2.db;
+
+  const customTpl = create(db, 'mail.template', { name: 'Admin Template', model: 'account.move', subject: 'Hi', body: 'Body', attachments: [] });
+  const dbWithTpl = customTpl.db;
+
+  for (const [field, val] of [
+    ['chart_template', 'sa'],
+    ['invoice_send_by_email', false],
+    ['invoice_send_attach_pdf', false],
+    ['invoice_pdf_report_id', 'invoices_without_payment'],
+    ['invoice_mail_template_id', customTpl.id],
+    ['extract_in_invoice_digitalization_mode', 'manual_send'],
+  ]) {
+    const changed = write(dbWithTpl, 'res.company', c2.id, { [field]: val });
+    assert.throws(
+      () => applyDiff(dbWithTpl, diffDb(dbWithTpl, changed), { isAdmin: false }),
+      /Only administrators/i,
+      `Non-admin sync must reject ${field}`,
+    );
+    const applied = applyDiff(dbWithTpl, diffDb(dbWithTpl, changed), { isAdmin: true });
+    assert.equal(read(applied, 'res.company', c2.id)[field], val, `Admin sync applies ${field}`);
+  }
+
+  const pre92 = {
+    ...base,
+    schema_version: 90,
+    records: {
+      ...base.records,
+      'res.company': base.records['res.company'].map((c) => {
+        const {
+          chart_template: _ct,
+          invoice_send_by_email: _sbe,
+          invoice_send_attach_pdf: _sap,
+          invoice_pdf_report_id: _pr,
+          invoice_mail_template_id: _mt,
+          extract_in_invoice_digitalization_mode: _dm,
+          ...rest
+        } = c;
+        return rest;
+      }),
+    },
+  };
+  const upgraded = migrate(pre92);
+  assert.equal(upgraded.schema_version, SCHEMA_VERSION);
+  assert.equal(SCHEMA_VERSION, 92);
+  const co1 = read(upgraded, 'res.company', 1);
+  assert.equal(co1.chart_template, 'eg');
+  assert.equal(co1.invoice_send_by_email, true);
+  assert.equal(co1.invoice_send_attach_pdf, true);
+  assert.equal(co1.invoice_pdf_report_id, 'invoices');
+  assert.equal(co1.invoice_mail_template_id, null);
+  assert.equal(co1.extract_in_invoice_digitalization_mode, 'auto_send');
+  assert.equal(migrate(upgraded), upgraded);
 });

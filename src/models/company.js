@@ -1,4 +1,4 @@
-import { installChartTemplate } from './chart-template.js';
+import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
@@ -325,6 +325,20 @@ const CONTROL_FIELDS = [
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
   'use_invoice_terms', 'invoice_terms', 'incoterm_id',
+  'chart_template',
+  'invoice_send_by_email', 'invoice_send_attach_pdf', 'invoice_pdf_report_id', 'invoice_mail_template_id',
+  'extract_in_invoice_digitalization_mode',
+];
+
+export const INVOICE_PDF_REPORTS = [
+  ['invoices', 'Invoices'],
+  ['invoices_without_payment', 'Invoices without Payment'],
+];
+
+export const BILL_DIGITIZATION_MODES = [
+  ['no_send', 'Do not digitize'],
+  ['manual_send', 'Digitize on demand only'],
+  ['auto_send', 'Digitize automatically'],
 ];
 
 /**
@@ -447,6 +461,33 @@ function companyGuard(db, before, r, ctx) {
     && !(field === 'account_journal_suspense_account_id' && canFillSuspenseAccount(db, before, r))
   ))) {
     return 'Only administrators can change lock dates or the audit trail or other company accounting settings';
+  }
+  if (r.chart_template != null && r.chart_template !== '' && !isValidChartTemplate(r.chart_template)) {
+    return 'Select a valid fiscal localization package';
+  }
+  if (before?.chart_template && (r.chart_template === null || r.chart_template === '')) {
+    return 'Fiscal Localization package cannot be cleared once installed';
+  }
+  if (before && r.chart_template !== undefined && (before.chart_template ?? null) !== (r.chart_template ?? null) && hasPostedEntries(db, r.id)) {
+    return 'Cannot change the fiscal localization package after accounting entries have been posted.';
+  }
+  if (r.invoice_send_by_email != null && typeof r.invoice_send_by_email !== 'boolean') {
+    return 'Default Send by Email setting must be a boolean';
+  }
+  if (r.invoice_send_attach_pdf != null && typeof r.invoice_send_attach_pdf !== 'boolean') {
+    return 'Attach Invoice PDF setting must be a boolean';
+  }
+  if (r.invoice_pdf_report_id != null && r.invoice_pdf_report_id !== '' && !['invoices', 'invoices_without_payment'].includes(r.invoice_pdf_report_id)) {
+    return 'Select a valid default invoice report';
+  }
+  if (r.invoice_mail_template_id) {
+    const tpl = record(db, 'mail.template', r.invoice_mail_template_id);
+    if (!tpl || (tpl.model && tpl.model !== 'account.move') || (!shared(tpl.company_id) && tpl.company_id !== r.id)) {
+      return 'Select a valid invoice mail template belonging to this company';
+    }
+  }
+  if (r.extract_in_invoice_digitalization_mode != null && r.extract_in_invoice_digitalization_mode !== '' && !['no_send', 'manual_send', 'auto_send'].includes(r.extract_in_invoice_digitalization_mode)) {
+    return 'Select a valid bill digitization mode';
   }
   const changedHardLock = (before?.hard_lock_date || null) !== (r.hard_lock_date || null) ? r.hard_lock_date : null;
   const changedGlobalLock = (before?.lock_date || null) !== (r.lock_date || null) ? r.lock_date : null;
@@ -645,9 +686,24 @@ function legacyDeferredFieldPatch(after, vals = {}) {
   return patch;
 }
 
-/** Sync legacy shared deferred fields and tax return types after writing `res.company`. */
+/** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
-  let next = vals && (vals.tax_periodicity !== undefined || vals.tax_start_date !== undefined) ? ensureReturnTypes(db) : db;
+  let next = db;
+  if (
+    before
+    && vals
+    && Object.hasOwn(vals, 'chart_template')
+    && (before.chart_template ?? null) !== (after.chart_template ?? null)
+    && chartTemplateInvariantError(next, after, before) !== null
+  ) {
+    next = installCompanyChartTemplate(next, after.id, after.chart_template, {
+      previousTemplate: before.chart_template ?? null,
+    }).db;
+    after = read(next, 'res.company', after.id);
+  }
+  if (vals && (vals.tax_periodicity !== undefined || vals.tax_start_date !== undefined)) {
+    next = ensureReturnTypes(next);
+  }
   if (vals) {
     const patch = legacyDeferredFieldPatch(after, vals);
     if (Object.keys(patch).length) next = write(next, 'res.company', after.id, patch);
@@ -684,7 +740,8 @@ export function createCompany(db, vals, legacyMain = false) {
   const res = create(next, 'res.company', values);
   next = res.db;
   if (!legacyMain) {
-    const chart = installChartTemplate(next, res.id);
+    const chartTemplate = vals.chart_template ?? 'eg';
+    const chart = installChartTemplate(next, res.id, { template: chartTemplate });
     next = chart.db;
     const byCode = chart.installedByCode;
     const ensureAccount = (code, vals) => {
@@ -711,6 +768,11 @@ export function createCompany(db, vals, legacyMain = false) {
       outstanding_receipts_account_id: byCode['101402'], outstanding_payments_account_id: byCode['101403'],
       default_sale_journal_id: chart.companyJournals.sales, default_purchase_journal_id: chart.companyJournals.purchases, default_general_journal_id: chart.companyJournals.general, deferred_revenue_journal_id: chart.companyJournals.general, deferred_expense_journal_id: chart.companyJournals.general,
       account_sale_tax_id: chart.vatSale, account_purchase_tax_id: chart.vatPurchase, default_payroll_structure_id: payrollId,
+      chart_template: chartTemplate,
+      ...(vals.chart_template ? {
+        tax_return_template: chart.taxReturnTemplate,
+        ...(chart.invoiceQr !== undefined ? { invoice_qr: chart.invoiceQr } : {}),
+      } : {}),
       ...Object.fromEntries(Object.entries(STOCK_CHART_ROLES).map(([field, [code]]) => [field, byCode[code]])),
     };
     // A field the caller wrote is kept as written, including an explicit null that clears a default.
@@ -879,6 +941,7 @@ export const companyModels = {
     label: 'Companies',
     fields: {
       name: { type: 'char', label: 'Company Name', required: true },
+      chart_template: { type: 'selection', label: 'Fiscal Localization', options: CHART_TEMPLATE_OPTIONS },
       group_analytic_accounting: { type: 'boolean', label: 'Analytic Accounting' },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Company Contact' },
       account_default_receivable_id: { type: 'many2one', relation: 'account.account', label: 'Default Receivable Account' },
@@ -906,6 +969,10 @@ export const companyModels = {
       company_iban: { type: 'char', label: 'Company IBAN for Payment QR' },
       use_invoice_terms: { type: 'boolean', label: 'Default Terms & Conditions' },
       invoice_terms: { type: 'text', label: 'Terms and Conditions' },
+      invoice_send_by_email: { type: 'boolean', label: 'Default Send by Email' },
+      invoice_send_attach_pdf: { type: 'boolean', label: 'Attach Invoice PDF' },
+      invoice_pdf_report_id: { type: 'selection', label: 'Default Invoice Report', options: INVOICE_PDF_REPORTS },
+      invoice_mail_template_id: { type: 'many2one', relation: 'mail.template', label: 'Invoice Mail Template' },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Default Incoterm', domain: (r) => r.active !== false },
       invoice_qr: { type: 'selection', label: 'Invoice Payment QR', options: [['zatca', 'ZATCA'], ['epc', 'EPC / SEPA']] },
       quick_edit_mode: {
@@ -973,6 +1040,7 @@ export const companyModels = {
       account_storno: { type: 'boolean', label: 'Storno accounting', default: false },
       three_way_matching: { type: 'boolean', label: 'Three-Way Matching' },
       autopost_bills: { type: 'boolean', label: 'Auto-post bills', default: false },
+      extract_in_invoice_digitalization_mode: { type: 'selection', label: 'Bill Digitization', options: BILL_DIGITIZATION_MODES },
       audit_trail: { type: 'boolean', label: 'Restrictive Audit Trail' },
       account_use_credit_limit: { type: 'boolean', label: 'Sales Credit Limit' },
       account_default_credit_limit: { type: 'monetary', label: 'Default Credit Limit' },
@@ -992,6 +1060,7 @@ export const companyModels = {
     },
     defaults: () => ({
       active: true,
+      chart_template: 'eg',
       group_analytic_accounting: false,
       fiscalyear_last_day: 31,
       fiscalyear_last_month: 12,
@@ -1001,6 +1070,11 @@ export const companyModels = {
       intercompany_rule: 'none',
       account_price_include: 'tax_excluded',
       tax_periodicity: 'monthly',
+      invoice_send_by_email: true,
+      invoice_send_attach_pdf: true,
+      invoice_pdf_report_id: 'invoices',
+      invoice_mail_template_id: null,
+      extract_in_invoice_digitalization_mode: 'auto_send',
       deferred_amount_computation_method: 'days',
       generate_deferred_revenue_entries_method: 'on_validation',
       generate_deferred_expense_entries_method: 'on_validation',
@@ -1011,6 +1085,7 @@ export const companyModels = {
     }),
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
+    invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
     onWrite: onCompanyWrite,
     onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],
