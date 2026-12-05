@@ -92,9 +92,9 @@ function statementRows(data, currency, targetColumns = null) {
 function generalLedgerRows(report, currency) {
   const columns = [
     { label: 'Account' },
-    { label: 'Date', width: 44 },
-    { label: 'Entry', width: 54 },
-    { label: 'Label', width: 70 },
+    { label: 'Date', width: 44, text: true },
+    { label: 'Entry', width: 54, text: true },
+    { label: 'Label', width: 70, text: true },
     { label: 'Initial Balance', width: 58 },
     { label: 'Debit', width: 58 },
     { label: 'Credit', width: 58 },
@@ -168,10 +168,10 @@ function trialBalanceRows(report, currency) {
 function partnerLedgerRows(entries, currency) {
   const columns = [
     { label: 'Partner' },
-    { label: 'Date', width: 44 },
-    { label: 'Entry', width: 54 },
-    { label: 'Reference', width: 50 },
-    { label: 'Label', width: 58 },
+    { label: 'Date', width: 44, text: true },
+    { label: 'Entry', width: 54, text: true },
+    { label: 'Reference', width: 50, text: true },
+    { label: 'Label', width: 58, text: true },
     { label: 'Initial Balance', width: 54 },
     { label: 'Debit', width: 54 },
     { label: 'Credit', width: 54 },

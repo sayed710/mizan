@@ -20,7 +20,7 @@ import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
 import { annualReportSendWizard, runAnnualReportSend } from '../src/models/auditreport.js';
 import { buildReportTable, REPORT_PDF_KINDS } from './reportTables.js';
 import { renderReportPdf, reportColumnLayout, reportColumnSlots, reportMaxValueColumns } from './reportPdf.js';
-import { CONTENT_W, MARGIN_X, PAGE_W } from './pdfKit.js';
+import { CONTENT_W, MARGIN_X, PAGE_W, createPdfBuilder } from './pdfKit.js';
 import { sendDocument } from './mail.js';
 import { startServer as spawnTestServer } from './test-server.js';
 
@@ -71,10 +71,21 @@ function decodePdfString(value) {
   return buffer.toString('latin1');
 }
 
-/** The text the PDF shows: every drawn span carries its characters as the marked-content actual text. */
-function pdfText(buffer) {
+/** Decode one /ActualText literal or hex token from a PDF content stream. */
+function decodeActualText(value) {
+  if (value.startsWith('(')) return decodePdfString(value.slice(1, -1));
+  const hex = value.slice(1, -1).replace(/\s+/g, '');
+  const bytes = Buffer.from(hex, 'hex');
+  return bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff
+    ? bytes.subarray(2).swap16().toString('utf16le')
+    : bytes.toString('latin1');
+}
+
+/** Positioned spans the PDF draws: each /Span carries its ActualText, page, x/y baseline and font size. */
+function pdfSpans(buffer) {
   const raw = buffer.toString('latin1');
-  const parts = [];
+  const spans = [];
+  let pageIndex = 0;
   for (const m of raw.matchAll(/(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g)) {
     const body = m[2];
     if (!body.includes('stream\n') || !body.includes('\nendstream')) continue;
@@ -92,19 +103,39 @@ function pdfText(buffer) {
     }
     const text = data.toString('latin1');
     if (!text.includes('/ActualText')) continue;
-    for (const am of text.matchAll(/\/ActualText\s*(\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>)/g)) {
-      const value = am[1];
-      if (value.startsWith('(')) parts.push(decodePdfString(value.slice(1, -1)));
-      else {
-        const hex = value.slice(1, -1).replace(/\s+/g, '');
-        const bytes = Buffer.from(hex, 'hex');
-        parts.push(bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff
-          ? bytes.subarray(2).swap16().toString('utf16le')
-          : bytes.toString('latin1'));
-      }
+    pageIndex += 1;
+    for (const sm of text.matchAll(/\/Span\s*<<[\s\S]*?\/ActualText\s*(\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>)[\s\S]*?>>\s*BDC([\s\S]*?)EMC/g)) {
+      const actual = decodeActualText(sm[1]);
+      const ops = sm[2];
+      const tm = /1\s+0\s+0\s+1\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+Tm/.exec(ops);
+      const tf = /\/F\d+\s+([-+]?\d*\.?\d+)\s+Tf/.exec(ops);
+      spans.push({
+        page: pageIndex,
+        text: actual,
+        x: tm ? Number(tm[1]) : 0,
+        y: tm ? Number(tm[2]) : 0,
+        size: tf ? Number(tf[1]) : 9,
+      });
     }
   }
-  return parts;
+  return spans;
+}
+
+/** The text the PDF shows: every drawn span carries its characters as the marked-content actual text. */
+const pdfText = (buffer) => pdfSpans(buffer).map((span) => span.text);
+
+/** Measure the rendered width of `text` at `size` using the shared PDF font metrics. */
+function measureSpanWidth(pdf, text, size) {
+  if (typeof pdf.measureText === 'function') return pdf.measureText(text, size, false);
+  let lo = 0;
+  let hi = Math.max(10, text.length * size * 1.5);
+  while (hi - lo > 0.25) {
+    const mid = (lo + hi) / 2;
+    const lines = pdf.wrapText(text, mid, size, false);
+    if (lines.length === 1 && lines[0] === text) hi = mid;
+    else lo = mid;
+  }
+  return hi;
 }
 
 /** The number of pages the PDF holds. */
@@ -672,5 +703,126 @@ test('the report pages send the filters of the screen to the PDF', () => {
   const configurablePayload = pdfPayload(configurable);
   for (const key of ['reportId: report.id', 'hideZeroLines', 'includeZeroRows', 'groupId', 'company_ids: pdfCompanyIds', 'journalIds: targetJournalIds']) {
     assert.ok(configurablePayload.includes(key), 'the statement page sends ' + key);
+  }
+});
+
+test('grouped statements with more than 12 value columns render every column and repeat the label column', async () => {
+  let db = seed();
+  const currency = findCompanyCurrencyRecord(db, 1);
+  const partners = [];
+  const amounts = [];
+  for (let i = 1; i <= 14; i += 1) {
+    const partner = create(db, 'res.partner', { name: `Group Partner ${String(i).padStart(2, '0')}` });
+    db = partner.db;
+    partners.push(partner.id);
+    const price = 1000 + i * 111;
+    amounts.push(formatCurrency(price, currency));
+    const inv = create(db, 'account.move', {
+      move_type: 'out_invoice',
+      partner_id: partner.id,
+      invoice_date: '2024-06-01',
+      invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: price }],
+    });
+    db = postMove(inv.db, inv.id);
+  }
+  const group = create(db, 'account.report.horizontal.group', {
+    name: 'Fourteen Partners',
+    company_id: 1,
+    rule_ids: [{ field: 'partner', partner_ids: partners }],
+  });
+  db = group.db;
+
+  const table = buildReportTable(db, { report: 'pnl', companyId: 1, from: FROM, to: TO, groupId: group.id });
+  assert.ok(table.columns.length > 13, `expected > 12 value columns, got ${table.columns.length - 1}`);
+
+  for (const lang of ['en', 'ar']) {
+    const pdf = await renderReportPdf({
+      title: table.title,
+      subtitle: table.subtitle,
+      filters: table.filters,
+      columns: table.columns,
+      rows: table.rows,
+      company: table.company,
+      lang,
+    });
+    const text = pdfText(pdf);
+    const pages = pdfPages(pdf);
+    assert.ok(pages > 1, `${lang}: wide grouped table splits across pages`);
+    for (let i = 0; i < 14; i += 1) {
+      assert.ok(text.includes(amounts[i]), `${lang}: value column ${i + 1} amount ${amounts[i]} is rendered`);
+    }
+    const labelHeader = lang === 'ar' ? 'الحساب' : 'Account';
+    assert.equal(text.filter((part) => part === labelHeader).length, pages, `${lang}: label column header repeats on every section page`);
+  }
+});
+
+test('large positive and negative currency amounts in grouped statements do not overlap adjacent columns', async () => {
+  let db = seed();
+  const currency = findCompanyCurrencyRecord(db, 1);
+  const values = [
+    1000000, -1000000, 2500000.5, -1234567.89,
+    3100000, -987654.32, 4200000, -2100000,
+    5300000, -3200000, 6400000, -4300000,
+  ];
+  const partners = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const partner = create(db, 'res.partner', { name: `Big Partner ${i + 1}` });
+    db = partner.db;
+    partners.push(partner.id);
+    const amount = values[i];
+    const inv = create(db, 'account.move', {
+      move_type: amount >= 0 ? 'out_invoice' : 'out_refund',
+      partner_id: partner.id,
+      invoice_date: '2024-06-01',
+      invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: Math.abs(amount) }],
+    });
+    db = postMove(inv.db, inv.id);
+  }
+  const group = create(db, 'account.report.horizontal.group', {
+    name: 'Twelve Big Partners',
+    company_id: 1,
+    rule_ids: [{ field: 'partner', partner_ids: partners }],
+  });
+  db = group.db;
+
+  const table = buildReportTable(db, { report: 'pnl', companyId: 1, from: FROM, to: TO, groupId: group.id });
+  const formatted = values.map((v) => formatCurrency(v, currency));
+  const measurer = createPdfBuilder('', false, (s) => s);
+
+  for (const lang of ['en', 'ar']) {
+    const pdf = await renderReportPdf({
+      title: table.title,
+      subtitle: table.subtitle,
+      filters: table.filters,
+      columns: table.columns,
+      rows: table.rows,
+      company: table.company,
+      lang,
+    });
+    const spans = pdfSpans(pdf);
+    const text = spans.map((s) => s.text);
+    for (const expected of formatted) {
+      assert.ok(text.includes(expected), `${lang}: large amount ${expected} is rendered in full`);
+    }
+    // Group spans by (page, y) and verify no two spans on the same baseline overlap horizontally.
+    const byLine = new Map();
+    for (const span of spans) {
+      const key = `${span.page}:${span.y.toFixed(2)}`;
+      if (!byLine.has(key)) byLine.set(key, []);
+      byLine.get(key).push(span);
+    }
+    for (const [key, lineSpans] of byLine) {
+      if (lineSpans.length < 2) continue;
+      const sorted = [...lineSpans].sort((a, b) => a.x - b.x);
+      for (let i = 1; i < sorted.length; i += 1) {
+        const prev = sorted[i - 1];
+        const curr = sorted[i];
+        const prevW = measureSpanWidth(measurer, prev.text, prev.size);
+        assert.ok(
+          prev.x + prevW <= curr.x + 0.5,
+          `${lang} line ${key}: "${prev.text}" (x=${prev.x.toFixed(1)}, w=${prevW.toFixed(1)}) overlaps "${curr.text}" (x=${curr.x.toFixed(1)})`,
+        );
+      }
+    }
   }
 });

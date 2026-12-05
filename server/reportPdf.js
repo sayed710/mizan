@@ -15,24 +15,102 @@ const HEADER_H = 20;
 const MIN_LABEL_W = 90;
 const AMOUNT_W = 62;
 const MIN_AMOUNT_W = 34;
+const CELL_PAD_X = 8;
+
+/** Fit one contiguous slice of value columns into `room` without shrinking any column below its floor. */
+function fitColumnSlice(wanted, mins, room) {
+  const desired = wanted.map((w, i) => Math.max(w, mins[i]));
+  const desiredTotal = desired.reduce((sum, w) => sum + w, 0);
+  if (desiredTotal <= room) return desired;
+  const minTotal = mins.reduce((sum, w) => sum + w, 0);
+  const slackAvailable = Math.max(0, room - minTotal);
+  const slackDesired = desiredTotal - minTotal;
+  if (slackDesired <= 0) return mins.map((m) => Math.min(room, m));
+  return desired.map((w, i) => mins[i] + Math.floor(((w - mins[i]) * slackAvailable) / slackDesired));
+}
+
+/** Build drawing coordinates and alignments for one section's columns. */
+function buildColumnSlots(columns, labelW, widths, isRtl) {
+  return columns.map((col, index) => {
+    if (index === 0) {
+      return isRtl
+        ? { x: PAGE_W - MARGIN_X - 4, align: 'right', width: labelW }
+        : { x: MARGIN_X + 4, align: 'left', width: labelW };
+    }
+    const width = widths[index - 1] ?? AMOUNT_W;
+    if (!isRtl) {
+      const offset = widths.slice(0, index - 1).reduce((sum, value) => sum + value, 0);
+      const left = MARGIN_X + labelW + offset;
+      return { x: left + width - 4, align: 'right', width };
+    }
+    const offset = widths.slice(index).reduce((sum, value) => sum + value, 0);
+    const left = MARGIN_X + offset;
+    return { x: left + 4, align: 'left', width };
+  });
+}
+
+/**
+ * Split a table's columns into page-wide sections so every value column is rendered
+ * with at least its minimum width and the label column repeated on each section.
+ * @param {{label: string, width?: number, minWidth?: number}[]} columns
+ * @param {{isRtl?: boolean, minWidths?: number[]}} options
+ * @returns {{indices: number[], columns: object[], labelW: number, widths: number[], slots: {x: number, align: string, width: number}[]}[]}
+ */
+export function reportColumnSections(columns, { isRtl = false, minWidths = [] } = {}) {
+  const allCols = columns ?? [];
+  const labelCol = allCols[0] ?? { label: '' };
+  const valueCols = allCols.slice(1);
+  const room = CONTENT_W - MIN_LABEL_W;
+  if (!valueCols.length) {
+    const labelW = CONTENT_W;
+    return [{
+      indices: [],
+      columns: [labelCol],
+      labelW,
+      widths: [],
+      slots: buildColumnSlots([labelCol], labelW, [], isRtl),
+    }];
+  }
+  const wanted = valueCols.map((col) => col.width ?? AMOUNT_W);
+  const mins = valueCols.map((col, idx) => Math.min(room, Math.max(MIN_AMOUNT_W, col.minWidth ?? minWidths[idx] ?? MIN_AMOUNT_W)));
+  const sections = [];
+  let cursor = 0;
+  while (cursor < valueCols.length) {
+    let end = cursor + 1;
+    let minSum = mins[cursor];
+    while (end < valueCols.length && minSum + mins[end] <= room) {
+      minSum += mins[end];
+      end += 1;
+    }
+    const indices = [];
+    for (let i = cursor; i < end; i += 1) indices.push(i + 1);
+    const widths = fitColumnSlice(wanted.slice(cursor, end), mins.slice(cursor, end), room);
+    const used = widths.reduce((sum, w) => sum + w, 0);
+    const labelW = Math.max(MIN_LABEL_W, CONTENT_W - used);
+    const sectionCols = [labelCol, ...valueCols.slice(cursor, end)];
+    const slots = buildColumnSlots(sectionCols, labelW, widths, isRtl);
+    sections.push({ indices, columns: sectionCols, labelW, widths, slots });
+    cursor = end;
+  }
+  return sections;
+}
 
 /**
  * The column widths of one table: the label column keeps what the amount columns leave,
- * and amount columns too many for the page are narrowed, then dropped, so nothing runs off it.
- * @param {{label: string, width?: number}[]} columns
- * @returns {{label: number, widths: number[], dropped: number}} the label width, the amount widths and how many columns were dropped
+ * and amount columns too many or too wide for one page are split across sections rather than dropped.
+ * @param {{label: string, width?: number, minWidth?: number}[]} columns
+ * @param {{minWidths?: number[]}} options
+ * @returns {{label: number, widths: number[], dropped: number, sections: {label: number, widths: number[], indices: number[]}[]}}
  */
-export function reportColumnLayout(columns) {
-  const wanted = (columns ?? []).slice(1).map((col) => col.width ?? AMOUNT_W);
-  const total = wanted.reduce((sum, width) => sum + width, 0);
-  const room = CONTENT_W - MIN_LABEL_W;
-  if (total <= room) {
-    return { label: Math.max(MIN_LABEL_W, CONTENT_W - total), widths: wanted, dropped: 0 };
-  }
-  let widths = wanted.map((width) => Math.max(MIN_AMOUNT_W, Math.floor((width * room) / total)));
-  while (widths.length > 1 && widths.reduce((sum, width) => sum + width, 0) > room) widths = widths.slice(0, -1);
-  const kept = widths.reduce((sum, width) => sum + width, 0);
-  return { label: Math.max(MIN_LABEL_W, CONTENT_W - kept), widths, dropped: wanted.length - widths.length };
+export function reportColumnLayout(columns, options = {}) {
+  const sections = reportColumnSections(columns, options);
+  const first = sections[0];
+  return {
+    label: first.labelW,
+    widths: first.widths,
+    dropped: 0,
+    sections: sections.map((s) => ({ label: s.labelW, widths: s.widths, indices: s.indices })),
+  };
 }
 
 /**
@@ -45,38 +123,46 @@ export function reportMaxValueColumns(width = MIN_AMOUNT_W * 2) {
 }
 
 /**
- * The drawing slot of every column: where its text starts and how it is aligned.
- * The amount columns follow each other, so a column never overlaps the one before it,
- * whatever their widths are. RTL mirrors the order: the first amount column is the rightmost one.
- * @param {{label: string, width?: number}[]} columns
- * @param {{isRtl?: boolean}} options
- * @returns {{slots: {x: number, align: string, width: number}[], labelW: number, widths: number[], kept: object[]}}
+ * The drawing slot of every column in the first section, plus all paginated column sections.
+ * RTL mirrors the order: the first amount column is the rightmost one.
+ * @param {{label: string, width?: number, minWidth?: number}[]} columns
+ * @param {{isRtl?: boolean, minWidths?: number[]}} options
+ * @returns {{slots: {x: number, align: string, width: number}[], labelW: number, widths: number[], kept: object[], sections: object[]}}
  */
-export function reportColumnSlots(columns, { isRtl = false } = {}) {
-  const layout = reportColumnLayout(columns);
-  const labelW = layout.label;
-  const widths = layout.widths;
-  const kept = (columns ?? []).slice(0, Math.max(1, (columns?.length ?? 1) - layout.dropped));
-  const slots = kept.map((col, index) => {
-    if (index === 0) {
-      return isRtl
-        ? { x: PAGE_W - MARGIN_X - 4, align: 'right', width: labelW }
-        : { x: MARGIN_X + 4, align: 'left', width: labelW };
+export function reportColumnSlots(columns, { isRtl = false, minWidths = [] } = {}) {
+  const sections = reportColumnSections(columns, { isRtl, minWidths });
+  const first = sections[0];
+  return {
+    slots: first.slots,
+    labelW: first.labelW,
+    widths: first.widths,
+    kept: first.columns,
+    sections,
+  };
+}
+
+/** Measure minimum widths for value columns so formatted amounts fit without overflowing neighboring columns. */
+function measureValueColumnWidths(columns, rows, tr, pdf) {
+  return (columns ?? []).slice(1).map((col, offset) => {
+    if (col.minWidth != null) return col.minWidth;
+    let maxW = MIN_AMOUNT_W;
+    if (!col.text) {
+      const colIndex = offset + 1;
+      const headerCap = Math.min(AMOUNT_W, col.width ?? AMOUNT_W);
+      const headerText = tr(col.label ?? '');
+      for (const word of String(headerText).split(/\s+/).filter(Boolean)) {
+        maxW = Math.max(maxW, Math.min(headerCap, Math.ceil(pdf.measureText(word, 8.5, true)) + CELL_PAD_X));
+      }
+      for (const row of rows ?? []) {
+        const value = row?.cells?.[colIndex];
+        if (value == null || value === '') continue;
+        const kind = row.kind ?? 'detail';
+        const bold = kind === 'section' || kind === 'total';
+        maxW = Math.max(maxW, Math.ceil(pdf.measureText(String(value), 9, bold)) + CELL_PAD_X);
+      }
     }
-    // The widths of the amount columns, in the order of the columns.
-    const width = widths[index - 1] ?? AMOUNT_W;
-    if (!isRtl) {
-      // Every amount column starts after the columns before it, whatever their widths are.
-      const offset = widths.slice(0, index - 1).reduce((sum, value) => sum + value, 0);
-      const left = MARGIN_X + labelW + offset;
-      return { x: left + width - 4, align: 'right', width };
-    }
-    // RTL mirrors the order: the first amount column is the rightmost one, so it starts after the ones that follow it.
-    const offset = widths.slice(index).reduce((sum, value) => sum + value, 0);
-    const left = MARGIN_X + offset;
-    return { x: left + 4, align: 'left', width };
+    return maxW;
   });
-  return { slots, labelW, widths, kept };
 }
 
 /**
@@ -98,11 +184,6 @@ export async function renderReportPdf(spec) {
   } = spec ?? {};
   const isRtl = lang === 'ar';
   const tr = (label, vars) => translate(label, lang, vars);
-  const { slots, labelW, kept: keptColumns } = reportColumnSlots(columns, { isRtl });
-  // A table with more columns than the page holds keeps its first columns only, so no value runs off the sheet.
-  const keptRows = keptColumns.length < columns.length
-    ? (rows ?? []).map((row) => ({ ...row, cells: (row.cells ?? []).slice(0, keptColumns.length) }))
-    : (rows ?? []);
 
   const pdf = createPdfBuilder(
     footerLeft ?? `${company?.name ?? ''} · ${tr('Generated by Mizan')}`,
@@ -111,6 +192,8 @@ export async function renderReportPdf(spec) {
     // A report must still print when a name carries a character the font set lacks.
     { unsupportedFallback: '?' },
   );
+  const minWidths = measureValueColumnWidths(columns, rows, tr, pdf);
+  const sections = reportColumnSections(columns, { isRtl, minWidths });
 
   // ---- Header: company identity, report title, period and filters ----
   const textAlign = isRtl ? 'right' : 'left';
@@ -149,64 +232,95 @@ export async function renderReportPdf(spec) {
 
   // ---- Table ----
 
-  const drawTableHeader = () => {
-    // A long column label wraps instead of running into the next column.
-    const cells = keptColumns.map((col, index) => ({
-      slot: slots[index],
-      lines: pdf.wrapText(tr(col.label ?? ''), Math.max(24, slots[index].width - 8), 8.5, true).slice(0, 2),
-    }));
-    const bandH = Math.max(HEADER_H - 2, Math.max(...cells.map((cell) => cell.lines.length)) * 9 + 8);
-    pdf.ensureSpace(bandH + ROW_H);
-    pdf.fillRect(MARGIN_X, pdf.y - 4, CONTENT_W, bandH, HEADER_BG);
-    for (const cell of cells) {
-      cell.lines.forEach((line, index) => {
-        pdf.drawText(cell.slot.x, pdf.y + 5 + index * 9, line, { size: 8.5, bold: true, color: DARK, align: cell.slot.align });
-      });
-    }
-    pdf.drawLine(MARGIN_X, pdf.y + bandH - 5, PAGE_W - MARGIN_X, pdf.y + bandH - 5, { width: 1, color: RULE });
-    pdf.y += bandH + 4;
-  };
+  for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
+    if (sectionIndex > 0) pdf.newPage();
+    const { slots, labelW, columns: sectionColumns, indices } = sections[sectionIndex];
 
-  drawTableHeader();
+    const drawTableHeader = () => {
+      // A long column label wraps instead of running into the next column.
+      const cells = sectionColumns.map((col, index) => ({
+        slot: slots[index],
+        lines: pdf.wrapText(tr(col.label ?? ''), Math.max(24, slots[index].width - CELL_PAD_X), 8.5, true).slice(0, 3),
+      }));
+      const bandH = Math.max(HEADER_H - 2, Math.max(...cells.map((cell) => cell.lines.length)) * 9 + 8);
+      pdf.ensureSpace(bandH + ROW_H);
+      pdf.fillRect(MARGIN_X, pdf.y - 4, CONTENT_W, bandH, HEADER_BG);
+      for (const cell of cells) {
+        cell.lines.forEach((line, index) => {
+          pdf.drawText(cell.slot.x, pdf.y + 5 + index * 9, line, { size: 8.5, bold: true, color: DARK, align: cell.slot.align });
+        });
+      }
+      pdf.drawLine(MARGIN_X, pdf.y + bandH - 5, PAGE_W - MARGIN_X, pdf.y + bandH - 5, { width: 1, color: RULE });
+      pdf.y += bandH + 4;
+    };
 
-  for (const row of keptRows) {
-    const kind = row.kind ?? 'detail';
-    const cells = row.cells ?? [];
-    const labelText = String(cells[0] ?? '');
-    const indent = row.indent ?? (kind === 'detail' ? 8 : 0);
-    const labelWidth = Math.max(20, labelW - indent - 6);
-    const labelLines = pdf.wrapText(labelText, labelWidth, 9, kind !== 'detail');
-    const labelSlot = slots[0];
-    const labelX = isRtl ? labelSlot.x - indent : labelSlot.x + indent;
-    // A long note is drawn line by line: a line that does not fit starts a new page with the table header.
-    for (let line = 0; line < Math.max(1, labelLines.length); line += 1) {
-      pdf.ensureSpace(ROW_H, drawTableHeader);
-      const rowY = pdf.y;
-      if (kind === 'section') pdf.fillRect(MARGIN_X, rowY - 3, CONTENT_W, ROW_H - 2, SECTION_BG);
-      if (kind === 'total' && line === 0) pdf.drawLine(MARGIN_X, rowY - 3, PAGE_W - MARGIN_X, rowY - 3, { width: 0.75, color: RULE });
-      pdf.drawText(labelX, rowY, labelLines[line] ?? '', {
-        size: 9,
-        bold: kind === 'section' || kind === 'total',
-        color: kind === 'section' || kind === 'total' ? DARK : (row.muted ? MUTED : DARK),
-        align: labelSlot.align,
+    drawTableHeader();
+
+    for (const row of rows ?? []) {
+      const kind = row.kind ?? 'detail';
+      const bold = kind === 'section' || kind === 'total';
+      const cells = row.cells ?? [];
+      const labelText = String(cells[0] ?? '');
+      const indent = row.indent ?? (kind === 'detail' ? 8 : 0);
+      const labelWidth = Math.max(20, labelW - indent - 6);
+      const labelLines = pdf.wrapText(labelText, labelWidth, 9, kind !== 'detail');
+      const labelSlot = slots[0];
+      const labelX = isRtl ? labelSlot.x - indent : labelSlot.x + indent;
+      const textWraps = sectionColumns.map((col, sIdx) => {
+        if (sIdx === 0 || !col.text) return null;
+        const value = cells[indices[sIdx - 1]];
+        if (value == null || value === '') return null;
+        const text = String(value);
+        const maxTextW = Math.max(16, slots[sIdx].width - CELL_PAD_X);
+        const measured = pdf.measureText(text, 9, bold);
+        if (measured <= maxTextW) return { lines: [text], size: 9 };
+        const fittedSize = (9 * maxTextW) / measured;
+        if (fittedSize >= 6) return { lines: [text], size: fittedSize };
+        return { lines: pdf.wrapText(text, maxTextW, 8, bold), size: 8 };
       });
-      if (line === 0) {
-        for (let index = 1; index < keptColumns.length; index += 1) {
-          const value = cells[index];
-          if (value == null || value === '') continue;
-          const slot = slots[index];
-          pdf.drawText(slot.x, rowY, String(value), {
+      const lineCount = Math.max(1, labelLines.length, ...textWraps.map((w) => w?.lines.length ?? 0));
+      // A long note is drawn line by line: a line that does not fit starts a new page with the table header.
+      for (let line = 0; line < lineCount; line += 1) {
+        pdf.ensureSpace(ROW_H, drawTableHeader);
+        const rowY = pdf.y;
+        if (kind === 'section') pdf.fillRect(MARGIN_X, rowY - 3, CONTENT_W, ROW_H - 2, SECTION_BG);
+        if (kind === 'total' && line === 0) pdf.drawLine(MARGIN_X, rowY - 3, PAGE_W - MARGIN_X, rowY - 3, { width: 0.75, color: RULE });
+        if (line < labelLines.length) {
+          pdf.drawText(labelX, rowY, labelLines[line] ?? '', {
             size: 9,
-            bold: kind === 'section' || kind === 'total',
+            bold,
+            color: bold ? DARK : (row.muted ? MUTED : DARK),
+            align: labelSlot.align,
+          });
+        }
+        for (let sIndex = 0; sIndex < indices.length; sIndex += 1) {
+          const wrapped = textWraps[sIndex + 1];
+          const slot = slots[sIndex + 1];
+          if (wrapped) {
+            if (line < wrapped.lines.length) {
+              pdf.drawText(slot.x, rowY, wrapped.lines[line], { size: wrapped.size, bold, color: DARK, align: slot.align });
+            }
+            continue;
+          }
+          if (line !== 0) continue;
+          const value = cells[indices[sIndex]];
+          if (value == null || value === '') continue;
+          const text = String(value);
+          const maxTextW = Math.max(16, slot.width - CELL_PAD_X);
+          const measured = pdf.measureText(text, 9, bold);
+          const size = measured > maxTextW && measured > 0 ? Math.max(2, (9 * maxTextW) / measured) : 9;
+          pdf.drawText(slot.x, rowY, text, {
+            size,
+            bold,
             color: DARK,
             align: slot.align,
           });
         }
+        pdf.y = rowY + ROW_H;
       }
-      pdf.y = rowY + ROW_H;
+      pdf.y += ROW_GAP;
+      if (kind === 'detail') pdf.drawLine(MARGIN_X, pdf.y - ROW_GAP + 1, PAGE_W - MARGIN_X, pdf.y - ROW_GAP + 1, { width: 0.4, color: [0.89, 0.91, 0.94] });
     }
-    pdf.y += ROW_GAP;
-    if (kind === 'detail') pdf.drawLine(MARGIN_X, pdf.y - ROW_GAP + 1, PAGE_W - MARGIN_X, pdf.y - ROW_GAP + 1, { width: 0.4, color: [0.89, 0.91, 0.94] });
   }
 
   return pdf.finish();

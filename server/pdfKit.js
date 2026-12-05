@@ -294,6 +294,7 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
     set y(v) { y = v; },
     newPage,
     ensureSpace,
+    measureText,
     wrapText,
     drawText,
     drawLine,
