@@ -455,6 +455,7 @@ const allApps = [
           { key: 'depreciation-models', label: 'Depreciation Models', model: 'account.asset.model' },
           { key: 'account-tags', label: 'Account Tags', model: 'account.account.tag' },
           { key: 'return-types', label: 'Return Types', model: 'account.return.type' },
+          { key: 'return-checks', label: 'Checks', model: 'account.return.check.template' },
           { key: 'budgets', label: 'Financial Budgets', model: 'account.budget' },
           { key: 'reconcile-models', label: 'Reconciliation Models', model: 'account.reconcile.model', listLabels: { match_journal_ids: 'Journals' } },
           { key: 'followup-levels', label: 'Invoice Reminders', model: 'account.followup.level' },
@@ -903,7 +904,7 @@ const PRIVATE_FIELDS = {
 
 /** Accounting configuration: every app may read it (products and documents point to it), only Accounting users change it. */
 export const ACCOUNTING_CONFIG = ['account.account', 'account.tax', 'account.journal', 'account.fiscal.position', 'account.fiscal.category', 'account.fiscal.year',
-  'account.incoterm', 'account.tax.unit', 'account.account.tag', 'account.asset.model', 'account.asset.group', 'account.payment.method', 'account.payment.method.line', 'payment.method', 'res.country.group'];
+  'account.incoterm', 'account.tax.unit', 'account.account.tag', 'account.asset.model', 'account.asset.group', 'account.payment.method', 'account.payment.method.line', 'account.return.check.template', 'payment.method', 'res.country.group'];
 
 /** Models a user restricted to `appIds` may read but not write (null when nothing is held back). */
 export const readOnlyForApps = (appIds) => (appIds.includes('accounting') ? null : new Set(ACCOUNTING_CONFIG));
@@ -923,6 +924,16 @@ export function writableModelsForApps(appIds) {
   if (base.has('account.online.link')) base.add('account.online.account');
   const owned = new Set(appIds.flatMap((id) => OWNED_PROTECTED[id] ?? []));
   return new Set([...modelsForApps(appIds)].filter((m) => base.has(m) || owned.has(m) || !PROTECTED.includes(m)));
+}
+
+/**
+ * Whether `user` may write records of `model` as far as the model's own guard is concerned: a model marked
+ * `adminOnly` (its guard refuses every user but an administrator) is the administrator's alone on the server.
+ * Which apps a user may open decides the rest of the rights (see writableModelsForApps).
+ */
+export function canWriteModel(user, model, { server = false } = {}) {
+  if (!models[model]?.adminOnly) return true;
+  return !server || user?.isAdmin === true;
 }
 
 /**

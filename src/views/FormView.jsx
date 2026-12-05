@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { models } from '../models/index.js';
+import { canWriteModel, models } from '../models/index.js';
 import { fieldReadonly, fieldRequired, tabFieldReadonly } from '../field-metadata.js';
 import { aggregate, create, isMultiCompany, messagesOf, postNote, read, search, unlink, write } from '../orm.js';
 import { ACTIVITY_TYPES, activityState, markDone } from '../models/mail.js';
@@ -325,7 +325,7 @@ function Activities({ db, model, id, name }) {
   );
 }
 
-function ActionsMenu({ model, rec, backHash, base, query, onAction, isNew, onError }) {
+function ActionsMenu({ model, rec, backHash, base, query, onAction, isNew, onError, canWrite = true }) {
   const [open, setOpen] = useState(false);
   const run = (fn) => {
     setOpen(false);
@@ -347,9 +347,9 @@ function ActionsMenu({ model, rec, backHash, base, query, onAction, isNew, onErr
             .map((a) => (
             <button key={a.label} type="button" role="menuitem" onClick={() => run(() => onAction(a))}>{t(a.label)}</button>
           ))}
-          {!isNew && <button type="button" role="menuitem" disabled={models[model].duplicate === false} onClick={() => run(duplicate)}>{t('Duplicate')}</button>}
-          {!isNew && <button type="button" role="menuitem" onClick={() => run(() => commit(write(getDb(), model, rec.id, { active: archived })))}>{t(archived ? 'Unarchive' : 'Archive')}</button>}
-          {!isNew && <button type="button" role="menuitem" className="danger" onClick={() => run(() => {
+          {!isNew && canWrite && <button type="button" role="menuitem" disabled={models[model].duplicate === false} onClick={() => run(duplicate)}>{t('Duplicate')}</button>}
+          {!isNew && canWrite && <button type="button" role="menuitem" onClick={() => run(() => commit(write(getDb(), model, rec.id, { active: archived })))}>{t(archived ? 'Unarchive' : 'Archive')}</button>}
+          {!isNew && canWrite && <button type="button" role="menuitem" className="danger" onClick={() => run(() => {
             if (!confirm(t('Delete {n} record(s)?', { n: 1 }))) return;
             commit(unlink(getDb(), model, [rec.id]));
             location.hash = backHash;
@@ -423,6 +423,8 @@ export function FormView({ leaf, id, base, params }) {
   const model = leaf.model;
   const def = leaf.form ? { ...models[model], form: { ...models[model].form, ...leaf.form } } : models[model];
   const isNew = id === 'new';
+  // A model only administrators may write (its guard refuses every other user) is read-only for them.
+  const canWrite = canWriteModel(getUser(), model, { server: isServer() }) && !def.readonly;
   const rec = isNew ? null : read(db, model, Number(id));
   const [restored] = useState(() => {
     const draft = isNew && refusedNew?.base === base ? refusedNew : null;
@@ -480,6 +482,10 @@ export function FormView({ leaf, id, base, params }) {
    * at once; if the server then refuses it, the typed values come back and its reason is shown on the form.
    */
   const save = (extra = {}) => {
+    if (!canWrite) {
+      fail(new Error(t(def.adminOnlyMessage ?? 'Only administrators can change these records')));
+      return null;
+    }
     try {
       const curRev = ++revRef.current;
       if (isNew) {
@@ -697,7 +703,7 @@ export function FormView({ leaf, id, base, params }) {
   const warnings = def.form.warnings?.(current, db) ?? [];
   const banner = def.form.banner?.(current, db) ?? null;
   const footer = [].concat(resolve(def.form.footer) ?? []);
-  const locked = !isNew && !!def.form.lockedWhen?.(current, db);
+  const locked = (!isNew && !!def.form.lockedWhen?.(current, db)) || !canWrite;
   // A readonly sequence title still holding the '/' placeholder reads as Draft in the breadcrumb and the heading alike.
   const displayTitle = (titleField?.readonly || titleField?.compute) && current[def.form.title] === '/' ? t('Draft') : current[def.form.title];
 
@@ -707,12 +713,12 @@ export function FormView({ leaf, id, base, params }) {
     <main className="form-page">
       <div className="control-panel">
         <div className="cp-left">
-          <button type="button" className="btn" onClick={() => leave(`${base}/new${query}`)}>{t('New')}</button>
+          {canWrite && <button type="button" className="btn" onClick={() => leave(`${base}/new${query}`)}>{t('New')}</button>}
           <nav className="breadcrumb" aria-label={t('Breadcrumb')}>
             <a href={backHash} onClick={(e) => { e.preventDefault(); leave(backHash); }}>{t(leaf.label)}</a>
             <span>{isNew ? t('New') : displayTitle}</span>
           </nav>
-          {(!isNew || visibleMenuActions.length > 0) && <ActionsMenu model={model} rec={isNew ? current : rec} backHash={backHash} base={base} query={query} onAction={runButton} isNew={isNew} onError={fail} />}
+          {(canWrite || visibleMenuActions.length > 0) && (!isNew || visibleMenuActions.length > 0) && <ActionsMenu model={model} rec={isNew ? current : rec} backHash={backHash} base={base} query={query} onAction={runButton} isNew={isNew} onError={fail} canWrite={canWrite} />}
           {!isNew && isServer() && (model === 'sale.order' || (model === 'account.move' && ['out_invoice', 'out_refund'].includes(current.move_type))) && <PortalLink key={`${model}:${rec.id}`} model={model} id={rec.id} />}
           {dirty && (
             <span className="dirty">
@@ -766,7 +772,7 @@ export function FormView({ leaf, id, base, params }) {
                       .map(([k, label]) => (
                         <li key={k}>
                           <button type="button" aria-current={current[statusKey] === k ? 'step' : undefined}
-                            disabled={!def.form.statusbarClickable}
+                            disabled={!def.form.statusbarClickable || !canWrite}
                             onClick={() => save({ [statusKey]: k })}>{t(label)}</button>
                         </li>
                       ))}
@@ -777,6 +783,7 @@ export function FormView({ leaf, id, base, params }) {
           )}
 
           {error && <div className="alert" role="alert">{error}</div>}
+          {!canWrite && def.adminOnly && <div className="alert" role="status">{t(def.adminOnlyMessage ?? 'Only administrators can change these records')}</div>}
           {warning && <div className="alert alert-warning" role="status">{warning}</div>}
           {warnings.map((w, i) => {
             const level = w.level ?? 'warning';
@@ -807,7 +814,7 @@ export function FormView({ leaf, id, base, params }) {
                 : titleField.readonly || titleField.compute
                   ? <h2>{isNew ? t('Draft') : displayTitle}</h2>
                   : <input id={`f-${def.form.title}`} aria-label={t(titleField.label)} placeholder={t(titleField.placeholder ?? titleField.label)} readOnly={locked}
-                      value={current[def.form.title] ?? ''} onChange={(e) => set(def.form.title)(e.target.value)} />}
+                      value={current[def.form.title] ?? ''} onChange={(e) => { if (!locked) set(def.form.title)(e.target.value); }} />}
             </div>}
             {renderGroups(groups, { db, model, def, current, set, readonly: locked, isNew, stored })}
             {def.form.outstandingCredits && !isNew && (
