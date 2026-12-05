@@ -1,7 +1,7 @@
 import { analyticPlanField } from '../analytic_distribution.js';
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { useEffect, useState } from 'react';
-import { models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
+import { canWriteModel, models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
 import { PagerButtons, readOptionalCols, SimulatedNote } from '../ui.jsx';
 import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
@@ -155,7 +155,9 @@ export function ActionView({ leaf, base, params }) {
     location.hash = target ?? `${base}/${id}?view=${view}${relQ}`;
   };
   const user = getUser();
-  const canCreate = !def.readonly && (!isServer() || !user || user.isAdmin || !user.apps?.length
+  // A model only administrators may write (its guard refuses every other user) offers them no write control.
+  const canWrite = canWriteModel(user, model, { server: isServer() }) && !def.readonly;
+  const canCreate = canWrite && (!isServer() || !user || user.isAdmin || !user.apps?.length
     || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
   const newHref = canCreate ? `${base}/new?view=${view}${relQ}` : null;
   const canUpload = Boolean(uploadType && view === 'list' && newHref && !ambiguousJournalRel);
@@ -170,6 +172,7 @@ export function ActionView({ leaf, base, params }) {
     : defaults;
 
   const deleteSelected = () => {
+    if (!canWrite) return;
     if (!confirm(t('Delete {n} record(s)?', { n: selected.size }))) return;
     try {
       commit(unlink(getDb(), model, [...selected]));
@@ -350,8 +353,8 @@ export function ActionView({ leaf, base, params }) {
           {importJournals.map((journal) => <option key={journal.id} value={journal.id}>{journal.name}</option>)}
         </select>
       </label>}
-      {!def.readonly && <label className="btn sm">⬆ {t('Import')}<input type="file" accept={importAccept(model)} hidden onChange={(e) => { if (e.target.files[0]) importCsv(e.target.files[0]); e.target.value = ''; }} /></label>}
-      {!def.readonly && selected.size > 0 && <button type="button" className="btn danger" onClick={deleteSelected}>{t('Delete')} ({selected.size})</button>}
+      {canWrite && <label className="btn sm">⬆ {t('Import')}<input type="file" accept={importAccept(model)} hidden onChange={(e) => { if (e.target.files[0]) importCsv(e.target.files[0]); e.target.value = ''; }} /></label>}
+      {canWrite && selected.size > 0 && <button type="button" className="btn danger" onClick={deleteSelected}>{t('Delete')} ({selected.size})</button>}
       {pager}
     </>
   ) : pager;
