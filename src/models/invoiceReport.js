@@ -3,7 +3,7 @@ import { commercialPartnerId, companyRoundingMethod, monthFilters, today } from 
 import { companyCurrencyRecord, documentCurrency } from '../money.js';
 import { companyCurrency, conversionRate, toCompany } from './currency.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
-import { invoiceLineAccount } from './ledger.js';
+import { invoiceConversionDate, invoiceCurrencyRate, invoiceLineAccount } from './ledger.js';
 import { isInbound, isRefund, paymentState } from './accounting.js';
 
 const REPORT_TYPES = ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'];
@@ -39,6 +39,7 @@ export function invoiceReportLines(db) {
     const ownCurrId = ownCurr?.id ?? companyCurrency(db, companyId);
     const docCurr = documentCurrency(db, move);
     const date = move.invoice_date ?? move.date ?? today();
+    const convDate = invoiceConversionDate(move);
     const roundingMethod = companyRoundingMethod(db, companyId);
     const side = isRefund(move) ? 'refund' : 'invoice';
     const sign = isInbound(move) ? 1 : -1;
@@ -46,8 +47,15 @@ export function invoiceReportLines(db) {
     const commercialId = move.partner_id ? commercialPartnerId(db, move.partner_id) : null;
     const payState = paymentState(move, db);
     const booked = bookedLineMap(move);
-    const canConvert = !docCurr?.id || docCurr.id === ownCurrId || conversionRate(db, docCurr.id, ownCurrId, date, companyId) != null;
-    const toCompanyOrNull = (docAmount) => (canConvert ? toCompany(db, docCurr?.id ?? ownCurrId, docAmount, date, companyId) : null);
+    const hasExplicitRate = move.invoice_currency_rate != null && Number(move.invoice_currency_rate) > 0;
+    const canConvert = !docCurr?.id || docCurr.id === ownCurrId || hasExplicitRate || conversionRate(db, docCurr.id, ownCurrId, convDate, companyId) != null;
+    const toCompanyOrNull = (docAmount) => {
+      if (!canConvert) return null;
+      if (hasExplicitRate && docCurr?.id && docCurr.id !== ownCurrId) {
+        return toCompany(db, ownCurrId, (Number(docAmount) || 0) / invoiceCurrencyRate(db, move), convDate, companyId);
+      }
+      return toCompany(db, docCurr?.id ?? ownCurrId, docAmount, convDate, companyId);
+    };
 
     (move.invoice_line_ids ?? []).forEach((line, index) => {
       if (isSectionOrNote(line)) return;

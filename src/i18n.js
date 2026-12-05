@@ -4639,6 +4639,17 @@ const ar = {
   'Select a valid check type': 'اختر نوع فحص صالحاً',
   'Select a valid audit cycle': 'اختر دورة تدقيق صالحة',
   'Select a valid check model': 'اختر نموذج فحص صالحاً',
+  'Delivery Date': 'تاريخ التسليم',
+  'Taxable Supply Date': 'تاريخ التوريد الخاضع للضريبة',
+  'Currency Rate': 'سعر الصرف',
+  'Currency rate from company currency to document currency.': 'سعر الصرف من عملة الشركة إلى عملة المستند.',
+  'Delivery Date is only valid on customer invoices and credit notes': 'تاريخ التسليم صالح فقط لفواتير العملاء والإشعارات الدائنة',
+  'Enter a valid delivery date': 'أدخل تاريخ تسليم صالحاً',
+  'Taxable Supply Date is only valid on invoices and vendor bills': 'تاريخ التوريد الخاضع للضريبة صالح فقط للفواتير وفواتير الموردين',
+  'Enter a valid taxable supply date': 'أدخل تاريخ توريد خاضع للضريبة صالحاً',
+  'Currency rate must be strictly positive': 'يجب أن يكون سعر الصرف موجباً بشكل قطعي',
+  'Currency rate must be 1 for company-currency invoices': 'يجب أن يكون سعر الصرف 1 لفواتير عملة الشركة',
+  'Currency rate is only valid on invoices and vendor bills': 'سعر الصرف صالح فقط للفواتير وفواتير الموردين',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

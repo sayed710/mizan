@@ -2,12 +2,11 @@
 import { accountInCompany } from './account-company.js';
 import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
-import { balances, journalItems, postEntry } from './ledger.js';
+import { balances, invoiceCurrencyRate, journalItems, postEntry } from './ledger.js';
 import { configuredAccount } from './configured-account.js';
 import { moveStock, salesModels } from './sales.js';
 import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { categoryPath, categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
-import { rateAt } from './currency.js';
 import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
 export { stockAccount } from './stock-accounts.js';
@@ -167,7 +166,7 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
     let skip = priorReceivedQty;
     let left = qty;
     for (const bill of bills) {
-      const rate = rateAt(next, bill.currency_id, bill.invoice_date ?? today(), bill.company_id);
+      const rate = invoiceCurrencyRate(next, bill);
       for (const line of bill.invoice_line_ids ?? []) {
         if (line.product_id !== productId) continue;
         const lineQty = Number(line.qty) || 0;

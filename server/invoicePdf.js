@@ -100,12 +100,13 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
   const infoPairs = [
     [tr('Invoice Date'), move.invoice_date],
     [tr('Due Date'), move.invoice_date_due],
+    ['out_invoice', 'out_refund'].includes(move.move_type) ? [tr('Delivery Date'), move.delivery_date] : null,
     [tr('Reference'), move.ref],
     [tr('Source Document'), move.invoice_origin],
     [tr('Payment Reference'), move.payment_reference],
     [tr('Incoterm'), move.incoterm_id ? read(db, 'account.incoterm', move.incoterm_id)?.name : null],
     [tr('Incoterm Location'), move.incoterm_location],
-  ].filter(([, val]) => val);
+  ].filter((pair) => pair && pair[1]);
 
   if (infoPairs.length) {
     const colW = CONTENT_W / 2;

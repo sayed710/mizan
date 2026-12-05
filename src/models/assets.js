@@ -2,13 +2,12 @@
 import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write } from '../orm.js';
 import { addDays, subtotal, today, validDate } from './common.js';
-import { journalId, journalItemIdentity, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
+import { journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
 import { cents } from '../money.js';
 import { allocateAnalyticShares, planOf } from '../analytic_distribution.js';
 import { configuredAccount } from './configured-account.js';
 import { currentCompany } from './company.js';
-import { toCompany } from './currency.js';
 import { t } from '../i18n.js';
 import { assetDraftValues } from './accounting.js';
 
@@ -379,7 +378,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       const bill = read(db, 'account.move', asset.bill_id);
       const source = bill?.invoice_line_ids?.[asset.bill_line];
       const refundAmount = (refund?.invoice_line_ids ?? []).filter((line) => source?.line_id && line.source_line_id === source.line_id)
-        .reduce((sum, line) => sum + cents(toCompany(db, refund.currency_id, Math.abs(subtotal(line, db)), refund.invoice_date ?? refund.date, company)), 0);
+        .reduce((sum, line) => sum + cents(moveToCompany(db, { ...refund, company_id: company }, Math.abs(subtotal(line, db)))), 0);
       const fixedRefund = (refund?.line_ids ?? []).some((line) => line.account_id === asset.account_asset_id && cents(line.credit) >= origCents);
       const depDebit = (dispMove.line_ids ?? []).some((line) => line.account_id === asset.account_depreciation_id && cents(line.debit) === accumulated);
       const gainId = read(db, 'res.company', company)?.gain_account_id;
@@ -1794,7 +1793,7 @@ export function adjustAssetsForCreditNote(db, refundMove, originalBillMove = (re
     const billLine = billLines[asset.bill_line];
     if (billLine?.line_id == null) continue;
     const lines = (refundMove.invoice_line_ids ?? []).filter((l) => l.source_line_id != null && String(l.source_line_id) === String(billLine.line_id));
-    const amount = lines.reduce((sum, l) => sum + toCompany(nextDb, refundMove.currency_id, Math.abs(subtotal(l, nextDb)), refundMove.invoice_date ?? refundMove.date, refundMove.company_id ?? 1), 0);
+    const amount = lines.reduce((sum, l) => sum + moveToCompany(nextDb, refundMove, Math.abs(subtotal(l, nextDb))), 0);
     if (!(amount > 0)) continue;
     if (search(nextDb, 'account.asset').some((child) => child.origin_asset_id === asset.id && child.state !== 'cancel')) throw new Error('Cannot refund a transferred asset until its transfer is adjusted');
     if (amount < Number(asset.original_value)) nextDb = reduceRefundedAsset(nextDb, asset, refundMove, amount);

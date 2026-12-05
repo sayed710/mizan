@@ -3,7 +3,7 @@ import { read } from '../orm.js';
 import { today } from './common.js';
 import { companyCurrencyRecord, roundCurrency } from '../money.js';
 import { companyCurrency, conversionRate } from './currency.js';
-const docDate = (rec) => rec.invoice_date ?? rec.date_order ?? rec.date ?? today();
+const docDate = (rec) => rec.taxable_supply_date ?? rec.invoice_date ?? rec.date_order ?? rec.date ?? today();
 export const currencyCode = (db, rec) => (rec?.currency_id ? read(db, 'res.currency', rec.currency_id)?.name ?? null : null);
 
 /** True when more than one currency is active in the database. */
