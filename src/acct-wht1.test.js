@@ -4,8 +4,8 @@ import { register } from 'node:module';
 import { find, setupDom } from './test-support/dom.js';
 import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
-import { models } from './models/index.js';
-import { postMove } from './models/accounting.js';
+import { apps, findLeaf, models } from './models/index.js';
+import { applyCreditNote, postMove } from './models/accounting.js';
 import { accountId, journalId } from './models/ledger.js';
 import { lineTaxDisplay, taxSnapshot } from './models/taxes.js';
 import { postPayment, registerPayments, reversePayment, unreconcileInvoicePayment } from './models/pay.js';
@@ -741,6 +741,103 @@ test('Register Payment Wizard UI, credit note refund, fixed WH tax, and payment 
   assert.ok(whLinesTable, 'Withholding lines table renders in Register Payment Wizard');
   assert.ok(whLinesTable.textContent.includes('Add a line'), 'Withholding lines table offers Add a line');
   assert.ok(host.textContent.includes('900.00'), 'Net Amount 900.00 renders in Register Payment Wizard');
+  await React.act(async () => root.unmount());
+  setupDom();
+});
+
+test('account.move withholding fields are lazy, non-recursive across reconciled moves, and displayed on FormView', async () => {
+  let { db } = setupWhCompany();
+  const whSale = createWhTax(db, {
+    name: '10% Lazy WH',
+    type_tax_use: 'sale',
+    amount: -10,
+    accountCode: '131000',
+    baseTagName: '+WH Lazy Base',
+    taxTagName: '-WH Lazy Tax',
+  });
+  db = whSale.db;
+
+  const invCreate = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: 1,
+    invoice_date: '2035-10-01',
+    invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 1000, ...taxSnapshot(read(db, 'account.tax', whSale.id), db) }],
+  });
+  db = postMove(invCreate.db, invCreate.id);
+
+  // 1. Lazy fields are not computed on ordinary read() / search() and stay non-enumerable until accessed
+  const whFieldNames = [
+    'withholding_total_amount_currency',
+    'withholding_deducted_amount_currency',
+    'withholding_residual_amount_currency',
+    'withholding_net_residual_amount_currency',
+  ];
+  const originals = new Map();
+  const calls = Object.fromEntries(whFieldNames.map((k) => [k, 0]));
+  for (const name of whFieldNames) {
+    const field = models['account.move'].fields[name];
+    assert.equal(field.lazy, true, `${name} must be marked lazy: true`);
+    originals.set(name, field.compute);
+    field.compute = (...args) => { calls[name] += 1; return originals.get(name)(...args); };
+  }
+  try {
+    const invRead = read(db, 'account.move', invCreate.id);
+    search(db, 'account.move');
+    for (const name of whFieldNames) {
+      assert.equal(calls[name], 0, `${name} should not compute during ordinary read/search`);
+      assert.equal(Object.keys(invRead).includes(name), false, `${name} should be non-enumerable`);
+    }
+    assert.equal(invRead.withholding_total_amount_currency, 100);
+    assert.equal(invRead.withholding_deducted_amount_currency, 0);
+    assert.equal(invRead.withholding_residual_amount_currency, 100);
+    assert.equal(invRead.withholding_net_residual_amount_currency, 900);
+    for (const name of whFieldNames) {
+      assert.equal(calls[name], 1, `${name} should compute once on first access`);
+    }
+  } finally {
+    for (const [name, fn] of originals) models['account.move'].fields[name].compute = fn;
+  }
+
+  // 2. Reconciled invoice <-> credit note never recurses when reading moves or computing withholding fields
+  const creditCreate = create(db, 'account.move', {
+    move_type: 'out_refund',
+    company_id: 1,
+    partner_id: 1,
+    invoice_date: '2035-10-02',
+    invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 200 }],
+  });
+  db = postMove(creditCreate.db, creditCreate.id);
+  db = applyCreditNote(db, creditCreate.id, invCreate.id, '2035-10-03');
+  const reconciledInv = read(db, 'account.move', invCreate.id);
+  const reconciledCredit = read(db, 'account.move', creditCreate.id);
+  assert.equal(reconciledInv.withholding_deducted_amount_currency, 0);
+  assert.equal(reconciledCredit.withholding_deducted_amount_currency, 0);
+
+  // 3. FormView displays the lazy withholding totals in the invoice footer
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { FormView } = await import('./views/FormView.jsx');
+  await initStore();
+  await commit(db);
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const invoicesLeaf = findLeaf(apps.find((a) => a.id === 'accounting'), 'invoices');
+  await React.act(async () => {
+    root.render(React.createElement(FormView, {
+      leaf: invoicesLeaf,
+      id: String(invCreate.id),
+      base: '#/accounting/invoices',
+      params: new URLSearchParams('view=list'),
+    }));
+  });
+  assert.ok(host.textContent.includes('Withholding Total'), 'FormView footer shows Withholding Total');
+  assert.ok(host.textContent.includes('Withheld Amount'), 'FormView footer shows Withheld Amount');
+  assert.ok(host.textContent.includes('Remaining Withholding'), 'FormView footer shows Remaining Withholding');
+  assert.ok(host.textContent.includes('100.00'), 'FormView footer shows 100.00 withholding amount');
   await React.act(async () => root.unmount());
   setupDom();
 });

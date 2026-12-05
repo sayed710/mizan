@@ -86,7 +86,8 @@ export function moveWithholdingDeducted(r, db) {
   let total = 0;
   for (const row of r.payments ?? []) {
     if (row.reversed || row.unapplied || row.discount || !row.move_id) continue;
-    const pmove = read(db, 'account.move', row.move_id);
+    // Raw stored payment move: only line_ids, state, and date are needed, avoiding computed-field recursion across reconciled moves.
+    const pmove = (db.records?.['account.move'] ?? []).find((m) => m.id === row.move_id);
     if (!pmove || pmove.state !== 'posted') continue;
     const whLines = (pmove.line_ids ?? []).filter((l) => l.tax_id && read(db, 'account.tax', l.tax_id)?.is_withholding_tax);
     if (!whLines.length) continue;
