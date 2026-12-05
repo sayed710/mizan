@@ -61,7 +61,8 @@ test('BANK-20: reconciliation model counterpart lines have analytic_distribution
 
   const analyticLines = search(after, 'account.analytic.line').filter((l) => l.move_id === move.id);
   assert.equal(analyticLines.length, 1, 'Analytic line item posted');
-  assert.equal(analyticLines[0].account_id, analyticAcc.id);
+  assert.equal(analyticLines[0].account_id, null);
+  assert.equal(analyticLines[0].plan_accounts[plan.id], analyticAcc.id);
   assert.equal(analyticLines[0].amount, -60);
 
   // 4. Guard and diffDb + applyDiff: valid distribution passes, foreign company analytic account rejected

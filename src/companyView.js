@@ -1,3 +1,4 @@
+import { analyticLineAccountIds } from './analytic_distribution.js';
 import { SHARED_MODELS, read, search } from './orm.js';
 import { companyFilter, currentCompany, restrictRecords, scopeAuditChanges, visibleTo } from './models/company.js';
 import { resolveDocumentJournal } from './models/ledger.js';
@@ -25,6 +26,7 @@ export const actionRecords = (db, leaf, rel, archived = false) =>
         const jId = r.journal_id ?? (r.state === 'draft' && r.move_type !== 'entry' ? resolveDocumentJournal(db, r)?.id : null);
         return jId === rel.id;
       }
+      if (leaf.model === 'account.analytic.line' && rel.field === 'account_id') return analyticLineAccountIds(r).some((id) => (rel.ids ?? [rel.id]).includes(id));
       return rel.ids ? rel.ids.includes(r[rel.field]) : r[rel.field] === rel.id;
     });
 

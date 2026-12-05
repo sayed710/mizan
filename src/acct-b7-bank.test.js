@@ -819,7 +819,7 @@ test('full coverage rule applies analytic defaults and requires mandatory plans'
   const booked = applyRule(configured, read(configured, 'account.reconcile.model', rule.id), read(configured, LINE_MODEL, line.id));
   const moveId = read(booked, LINE_MODEL, line.id).bank_move_id;
   assert.deepEqual(read(booked, MOVE_MODEL, moveId).line_ids.find((item) => item.account_id === expense.id).analytic_distribution, { [analytic.id]: 100 });
-  assert.ok(search(booked, 'account.analytic.line').some((item) => item.move_id === moveId && item.account_id === analytic.id));
+  assert.ok(search(booked, 'account.analytic.line').some((item) => item.move_id === moveId && Object.values(item.plan_accounts ?? {}).includes(analytic.id)));
 });
 
 test('BANK-3 & BANK-6: multi-invoice reconcileWith rewrites suspense line on existing bank entry', () => {
@@ -938,7 +938,7 @@ test('manual bank booking applies analytic defaults and enforces mandatory plans
   const booked = bookToAccount(configured, read(configured, LINE_MODEL, line.id)).db;
   const moveId = read(booked, LINE_MODEL, line.id).bank_move_id;
   assert.deepEqual(read(booked, MOVE_MODEL, moveId).line_ids.find((item) => item.account_id === expense.id).analytic_distribution, { [analytic.id]: 100 });
-  assert.ok(search(booked, 'account.analytic.line').some((item) => item.move_id === moveId && item.account_id === analytic.id));
+  assert.ok(search(booked, 'account.analytic.line').some((item) => item.move_id === moveId && Object.values(item.plan_accounts ?? {}).includes(analytic.id)));
 });
 
 test('Changing journal or company suspense account is allowed while open lines exist and does not strand already booked statement lines', () => {

@@ -28,7 +28,7 @@ test('journal posting chooses the most matching criteria then sequence within th
   const button = models['account.move'].form.buttons.find((entry) => entry.label === 'Confirm');
   db = button.run(move.db, read(move.db, 'account.move', move.id)).db;
   assert.deepEqual(read(db, 'account.move', move.id).line_ids[0].analytic_distribution, { [second.id]: 100 });
-  assert.deepEqual(search(db, 'account.analytic.line').filter((line) => line.move_id === move.id).map((line) => [line.account_id, line.amount]), [[second.id, -10]]);
+  assert.deepEqual(search(db, 'account.analytic.line').filter((line) => line.move_id === move.id).map((line) => [line.plan_accounts[second.plan_id], line.amount]), [[second.id, -10]]);
 });
 
 test('posted journal entry allocates each plan with remainder on largest share', () => {
@@ -47,7 +47,7 @@ test('posted journal entry allocates each plan with remainder on largest share',
   ] });
   db = postMove(move.db, move.id);
   const lines = search(db, 'account.analytic.line').filter((line) => line.move_id === move.id);
-  assert.deepEqual(lines.map((line) => [line.account_id, line.amount]), [[a.id, -0.01], [b.id, 0], [c.id, -0.01]]);
+  assert.deepEqual(lines.map((line) => [line.plan_accounts[projectsPlan.id] ?? line.plan_accounts[plan.id], line.amount]), [[a.id, -0.01], [b.id, 0], [c.id, -0.01]]);
 });
 
 test('journal entry applies matching distribution rule without replacing manual allocation', () => {
