@@ -230,9 +230,18 @@ function sectionBody(db, r) {
   return { body: renderAnnualReportHtml(db, { start_date: r.start_date || `${year}-01-01`, end_date: r.end_date || `${year}-12-31`, company_id, section_ids: r.section_ids }) };
 }
 
+/** The mail templates the annual report may use: those of its kind and of its company. */
+export function annualReportMailTemplates(db, record = null) {
+  const company = record?.company_id ?? (record && db ? currentCompany(db) : null);
+  return (db?.records?.['mail.template'] ?? []).filter((tpl) => (
+    (!tpl.model || tpl.model === 'audit.report')
+    && (!company || !tpl.company_id || Number(tpl.company_id) === Number(company))
+  ));
+}
+
 /** The default email template for the annual report: one that applies to it, or the first usable one. */
-export function defaultAnnualReportMailTemplate(db) {
-  const templates = (db?.records?.['mail.template'] ?? []).filter((tpl) => !tpl.model || tpl.model === 'audit.report');
+export function defaultAnnualReportMailTemplate(db, record = null) {
+  const templates = annualReportMailTemplates(db, record);
   if (!templates.length) return null;
   return templates.find((tpl) => tpl.code === 'annual_report_sending')
     ?? templates.find((tpl) => tpl.model === 'audit.report')
@@ -304,7 +313,7 @@ export function annualReportPdfAttachment(record) {
 
 /** The Send wizard of the annual report: the recipients, the message and the report PDF. */
 export function annualReportSendWizard(db, record) {
-  const tpl = defaultAnnualReportMailTemplate(db);
+  const tpl = defaultAnnualReportMailTemplate(db, record);
   const langCode = LANGUAGES.some(([code]) => code === currentUiLang) ? currentUiLang : 'en';
   const defaults = tpl
     ? renderAnnualReportMailTemplate(db, tpl, record, langCode)
@@ -330,7 +339,8 @@ export function annualReportSendWizard(db, record) {
         relation: 'mail.template',
         label: 'Mail Template',
         default: tpl?.id ?? null,
-        domain: (template) => !template?.model || template.model === 'audit.report',
+        domain: (template) => (!template?.model || template.model === 'audit.report')
+          && (!template?.company_id || Number(template.company_id) === Number(record?.company_id ?? 1)),
         invisible: (vals) => !vals?.email,
       },
       { name: 'lang', type: 'selection', label: 'Language', options: LANGUAGES, default: langCode, invisible: (vals) => !vals?.email },
@@ -347,7 +357,11 @@ export function annualReportSendWizard(db, record) {
     onchange: (vals, key, currentDb) => {
       const activeDb = currentDb ?? db;
       if (key === 'template_id' || key === 'lang') {
-        const template = vals.template_id ? read(activeDb, 'mail.template', vals.template_id) : null;
+        const candidate = vals.template_id ? read(activeDb, 'mail.template', vals.template_id) : null;
+        // A template of another kind or company is not offered, so the defaults stay in place.
+        const template = candidate && annualReportMailTemplates(activeDb, record).some((tpl) => tpl.id === candidate.id)
+          ? candidate
+          : null;
         const nextLang = vals.lang || langCode;
         const rendered = template
           ? renderAnnualReportMailTemplate(activeDb, template, record, nextLang)
@@ -377,8 +391,9 @@ export function runAnnualReportSend(db, record, values = {}) {
     if (!partner || !email) throw new Error('The customer has no email address');
     if (!isValidEmailAddress(email)) throw new Error('Enter a valid email address');
   }
-  const tplId = 'template_id' in values ? values.template_id : (defaultAnnualReportMailTemplate(db)?.id ?? null);
-  const template = tplId ? read(db, 'mail.template', tplId) : null;
+  const tplId = 'template_id' in values ? values.template_id : (defaultAnnualReportMailTemplate(db, record)?.id ?? null);
+  const candidate = tplId ? read(db, 'mail.template', tplId) : null;
+  const template = candidate && annualReportMailTemplates(db, record).some((tpl) => tpl.id === candidate.id) ? candidate : null;
   const langCode = values.lang || (LANGUAGES.some(([code]) => code === currentUiLang) ? currentUiLang : 'en');
   const rendered = template
     ? renderAnnualReportMailTemplate(db, template, record, langCode)

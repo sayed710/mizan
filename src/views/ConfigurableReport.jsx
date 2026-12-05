@@ -316,6 +316,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
 
   // The server builds the same rows the screen shows, from the same model functions and filters.
   const pdfKind = statementKind ?? (['pnl', 'balance'].includes(report.kind) ? report.kind : null);
+  // The "All companies" selection aggregates the same companies the screen shows.
+  const pdfCompanyIds = statementKind && selectedCompany === 'all' ? companyIds : null;
   const downloadPdf = async () => {
     if (!pdfKind || !data) return;
     setPdfBusy(true);
@@ -323,14 +325,20 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     try {
       await downloadReportPdf({
         report: pdfKind,
+        // The definition shown on screen, so the PDF shows that report and not another one of the same kind.
+        reportId: report.id,
         from: period.from,
         to: period.to,
-        company_id: statementKind ? primaryCompanyId : reportCompany,
+        company_id: statementKind ? (pdfCompanyIds ? null : primaryCompanyId) : reportCompany,
+        company_ids: pdfCompanyIds,
         analyticAccountIds,
         includeUnposted,
         reviewMode: includeUnposted ? 'all' : undefined,
         periods: hasDateComparison ? periods : null,
         journalIds: targetJournalIds,
+        hideZeroLines,
+        includeZeroRows: Boolean(statementKind),
+        groupId: group?.id ?? null,
         lang: uiLang,
       }, `${pdfKind === 'balance' ? 'balance-sheet' : 'profit-and-loss'}.pdf`);
     } catch (error) {

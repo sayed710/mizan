@@ -51,21 +51,24 @@ function collectVisualChars(text, embed, order) {
     const idx = order[k];
     const cu = text.charCodeAt(idx);
     let ch = text[idx];
+    let end = idx;
     let level = embed.levels[idx];
     if (k + 1 < order.length) {
       const nextIdx = order[k + 1];
       if (isSurrogateHigh(cu) && isSurrogateLow(text.charCodeAt(nextIdx))) {
         ch = text[idx] + text[nextIdx];
+        end = nextIdx;
         k++;
       } else if (isSurrogateLow(cu) && isSurrogateHigh(text.charCodeAt(nextIdx))) {
         ch = text[nextIdx] + text[idx];
+        end = nextIdx;
         k++;
       }
     }
     if (ch.length === 1 && mirrored.has(idx)) ch = mirrored.get(idx);
     const cp = ch.codePointAt(0);
     if (BIDI_CONTROL_CPS.has(cp) || cp < 0x20) continue;
-    items.push({ ch, cp, rtl: (level % 2) === 1 });
+    items.push({ ch, cp, rtl: (level % 2) === 1, start: idx, end });
   }
   return items;
 }
@@ -127,18 +130,19 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
     for (const key of order) {
       if (ensureFont(key, false).raw.hasGlyphForCodePoint(cp)) return key;
     }
-    if (unsupportedFallback) return pickFontKey(unsupportedFallback.codePointAt(0), rtl);
+    // No installed font carries this character: the caller decides whether to show the fallback or fail.
     throw new Error(UNSUPPORTED_UNICODE_PDF_ERROR);
   };
 
   /** Split one logical line into visually left-to-right positioned segments with resolved fonts and widths. */
   const layoutVisualLine = (rawText, size, bold = false, baseDir = isRtl ? 'auto' : 'ltr') => {
     const text = normalizeText(rawText);
-    if (!text) return { segments: [], width: 0 };
+    if (!text) return { segments: [], width: 0, text: '' };
     const embed = bidi.getEmbeddingLevels(text, baseDir);
     const order = bidi.getReorderedIndices(text, embed);
     const items = collectVisualChars(text, embed, order);
     const grouped = [];
+    const substitutions = [];
     for (const item of items) {
       let ch = item.ch;
       let font;
@@ -149,6 +153,7 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
         // The font set cannot render this character: show the fallback instead of a missing glyph.
         ch = unsupportedFallback;
         font = pickFontKey(ch.codePointAt(0), item.rtl);
+        substitutions.push({ start: item.start, end: item.end, ch });
       }
       const isEasternDigit = (item.cp >= 0x0660 && item.cp <= 0x0669) || (item.cp >= 0x06f0 && item.cp <= 0x06f9);
       const mode = item.rtl && font === 'Ar' ? 'ar-rtl' : font === 'Ar' && isEasternDigit ? 'ar-digit' : 'ltr';
@@ -168,7 +173,19 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
       totalW += w;
       return { fontId: id, text: segText, features, width: w };
     });
-    return { segments, width: totalW };
+    // The text as printed: a character the fonts lack shows the fallback, so the marked content matches the page.
+    let printed = text;
+    if (substitutions.length) {
+      const sorted = [...substitutions].sort((a, b) => a.start - b.start);
+      let out = '';
+      let cursor = 0;
+      for (const sub of sorted) {
+        out += text.slice(cursor, sub.start) + sub.ch;
+        cursor = sub.end + 1;
+      }
+      printed = out + text.slice(cursor);
+    }
+    return { segments, width: totalW, text: printed };
   };
 
   const measureText = (text, size, bold = false, baseDir = isRtl ? 'auto' : 'ltr') =>
@@ -230,7 +247,7 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
     if (!layout.segments.length) return;
     let cursorX = align === 'right' ? x - layout.width : align === 'center' ? x - layout.width / 2 : x;
     doc.fillColor(toHexColor(color));
-    doc.markContent('Span', { actual: clean, lang: isRtl ? 'ar' : 'en' });
+    doc.markContent('Span', { actual: layout.text, lang: isRtl ? 'ar' : 'en' });
     for (const seg of layout.segments) {
       doc.font(seg.fontId).fontSize(size).text(seg.text, cursorX, baselineY, {
         baseline: 'alphabetic',

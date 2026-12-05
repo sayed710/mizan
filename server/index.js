@@ -958,9 +958,18 @@ async function api(req, res, path) {
     const report = String(body?.report ?? '');
     if (!REPORT_PDF_KINDS.includes(report)) return send(res, 400, { error: 'Unknown report' });
     const selection = selectionFor(user);
-    const requested = body?.company_id == null ? selection.current_company_id : Number(body.company_id);
+    // A PDF covers one company, or every company the screen aggregates for the "All companies" selection.
+    const scopeIds = Array.isArray(body?.company_ids)
+      ? body.company_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+      : null;
+    if (scopeIds && (!scopeIds.length || scopeIds.some((id) => !selection.allowed_company_ids.includes(id)))) {
+      return send(res, 403, { error: 'No access to that company' });
+    }
+    const requested = scopeIds
+      ? null
+      : (body?.company_id == null ? selection.current_company_id : Number(body.company_id));
     // The report may only cover a company the user may work in.
-    if (!Number.isSafeInteger(requested) || !selection.allowed_company_ids.includes(requested)) {
+    if (!scopeIds && (!Number.isSafeInteger(requested) || !selection.allowed_company_ids.includes(requested))) {
       return send(res, 403, { error: 'No access to that company' });
     }
     const allowed = allowedFor(user);
@@ -973,13 +982,22 @@ async function api(req, res, path) {
         return send(res, 403, { error: 'No access to that company' });
       }
     }
-    const scope = scopeFor(user);
+    let scope = scopeFor(user);
+    if (scopeIds) {
+      // The consolidated PDF covers the requested companies only, like the report on the screen.
+      scope = {
+        ...scope,
+        records: restrictRecords(scope, new Set(scopeIds)).records,
+        settings: { ...scope.settings, allowed_company_ids: scopeIds },
+      };
+    }
     try {
       const table = buildReportTable(scope, {
         report,
         from: body.from ? String(body.from) : '',
         to: body.to ? String(body.to) : '',
         companyId: requested,
+        companyIds: scopeIds,
         analyticAccountIds: Array.isArray(body.analyticAccountIds) ? body.analyticAccountIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : [],
         includeUnposted: Boolean(body.includeUnposted),
         reviewMode: body.reviewMode === 'all' ? 'all' : undefined,
@@ -989,6 +1007,12 @@ async function api(req, res, path) {
         agingInterval: Number(body.agingInterval) || 30,
         agingBasis: body.agingBasis === 'base_on_invoice_date' ? 'base_on_invoice_date' : 'base_on_maturity_date',
         annualReportId: body.annualReportId == null ? null : Number(body.annualReportId),
+        reportId: body.reportId == null || body.reportId === '' ? null : Number(body.reportId),
+        groupId: body.groupId == null || body.groupId === '' ? null : Number(body.groupId),
+        hideZeroLines: Boolean(body.hideZeroLines),
+        includeZeroRows: Boolean(body.includeZeroRows),
+        groupByPartner: Boolean(body.groupByPartner),
+        ledgerCompanyId: body.ledgerCompanyId == null ? null : Number(body.ledgerCompanyId),
         periods: Array.isArray(body.periods)
           ? body.periods
             .map((entry) => ({ from: String(entry?.from ?? ''), to: String(entry?.to ?? ''), label: String(entry?.label ?? '') }))

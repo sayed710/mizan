@@ -347,10 +347,18 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
       if (!isValidEmailAddress(address)) return { status: 400, body: { error: 'Enter a valid email address' } };
       if (!recipients.includes(address)) recipients.push(address);
     }
+    // The template must be one the sender may read, of this document's kind and company, like the invoice branch asks.
+    const canReadTemplates = !effectiveReadable || effectiveReadable.has('mail.template');
     let template = null;
     if (send.template_id != null && send.template_id !== '') {
+      if (!canReadTemplates) return { status: 403, body: { error: 'No access to mail.template' } };
       const candidate = read(db, 'mail.template', Number(send.template_id));
-      if (!candidate || (candidate.model && candidate.model !== 'audit.report')) {
+      if (
+        !candidate
+        || !visibleTo(effectiveCompanies, 'mail.template', candidate, db)
+        || (candidate.model && candidate.model !== 'audit.report')
+        || (candidate.company_id && (rec.company_id ?? company.id) && Number(candidate.company_id) !== Number(rec.company_id ?? company.id))
+      ) {
         return { status: 400, body: { error: 'Invalid mail template' } };
       }
       template = candidate;

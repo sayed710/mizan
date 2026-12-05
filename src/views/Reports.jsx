@@ -2178,6 +2178,8 @@ function ReportPage({ leaf, params }) {
     downloadXlsx(`${name}.xlsx`, tableRef.current, { sheetName });
   };
   const activeCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
+  // The PDF covers the companies the screen aggregates: every allowed company for the "All companies" selection.
+  const pdfCompanyIds = selectedCompany === 'all' ? companies.map((company) => company.id) : null;
   const pdfReport = PDF_REPORTS[leaf.report] ?? null;
   // The server builds the same rows the screen shows, from the same model functions and filters.
   const downloadPdf = async () => {
@@ -2189,15 +2191,19 @@ function ReportPage({ leaf, params }) {
         report: pdfReport.kind,
         from: period.from,
         to: period.to,
-        company_id: activeCompanyId,
+        company_id: pdfCompanyIds ? null : activeCompanyId,
+        company_ids: pdfCompanyIds,
         analyticAccountIds,
         includeUnposted,
         reviewMode: includeUnposted ? 'all' : undefined,
         partnerIds: partnerFilterIds,
         unreconciledOnly,
-        partnerKind: leaf.report === 'partnerPayable' ? 'payable' : accountType,
+        partnerKind: accountType,
         agingInterval,
         agingBasis,
+        journalIds: targetJournalIds,
+        ledgerCompanyId: ledger?.company_id ?? null,
+        groupByPartner,
         lang: uiLang,
       }, pdfReport.file);
     } catch (error) {

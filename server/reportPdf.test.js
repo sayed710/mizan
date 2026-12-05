@@ -3,22 +3,33 @@
 import '../src/models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { inflateSync } from 'node:zlib';
+import { postEntry } from '../src/models/ledger.js';
+import { accountingCompany } from '../src/test-support/accounting-company.js';
 import { diffDb } from '../src/sync.js';
 import { create, search } from '../src/orm.js';
 import { seed } from '../src/seed.js';
 import { postMove } from '../src/models/accounting.js';
-import { configurableReport } from '../src/models/configurableReports.js';
+import { compareConfigurableReport, configurableReport } from '../src/models/configurableReports.js';
 import { findStatementReport } from '../src/models/statementReports.js';
 import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
 import { annualReportSendWizard, runAnnualReportSend } from '../src/models/auditreport.js';
 import { buildReportTable, REPORT_PDF_KINDS } from './reportTables.js';
-import { renderReportPdf } from './reportPdf.js';
+import { renderReportPdf, reportColumnLayout, reportColumnSlots, reportMaxValueColumns } from './reportPdf.js';
+import { CONTENT_W, MARGIN_X, PAGE_W } from './pdfKit.js';
+import { sendDocument } from './mail.js';
 import { startServer as spawnTestServer } from './test-server.js';
+
+/** The payload a report page sends for its PDF export. */
+const pdfPayload = (source) => {
+  const start = source.indexOf('downloadReportPdf({');
+  assert.ok(start >= 0, 'the page sends a PDF payload');
+  return source.slice(start, start + 1400);
+};
 
 const PASSWORD = 'report-pdf-admin-pw';
 const FROM = '2020-01-01';
@@ -350,5 +361,316 @@ test('the annual report is emailed with its PDF attached', async () => {
   } finally {
     await started.stop();
     server.close();
+  }
+});
+
+// --- Qodo review findings: the report PDF export keeps the screen's filters, scope and layout ---
+
+test('an annual report template the sender may not read is refused and its stored file is not sent', async () => {
+  const { server, seen, cfg } = await fakeSmtp();
+  try {
+    const base = seed();
+    const partner = create(base, 'res.partner', { name: 'Auditor', email: 'auditor@example.com' });
+    const report = create(partner.db, 'audit.report', { title: 'Annual Report 2024', start_date: '2024-01-01', end_date: '2024-12-31' });
+    const blob = 'b'.repeat(32);
+    // A template of another company, with a file in the blob store.
+    const template = { id: 4242, name: 'Other Tpl', model: 'audit.report', subject: 'Subject', body: 'Body', company_id: 2, attachments: [{ id: 1, name: 'terms.txt', file: { blob, name: 'terms.txt', type: 'text/plain' } }] };
+    const db = { ...report.db, records: { ...report.db.records, 'mail.template': [...(report.db.records['mail.template'] ?? []), template] } };
+    const blobs = { get: (id) => (id === blob ? { type: 'text/plain', data: Buffer.from('SECRET TERMS') } : undefined) };
+    const send = {
+      model: 'audit.report',
+      id: report.id,
+      send: {
+        mail_partner_ids: [partner.id],
+        template_id: template.id,
+        subject: 'Annual Report',
+        body: 'Please find the annual report attached.',
+        attachments: [{ id: 'terms', kind: 'template', name: 'terms.txt', type: 'text/plain', blob }],
+      },
+    };
+    const writeOptions = { author: 'Clerk', isAdmin: false, companies: new Set([1]) };
+    // A sender who may not read the mail templates cannot use one.
+    const denied = await sendDocument(cfg, db, { name: 'Clerk', isAdmin: false }, send, { blobs, readable: new Set(['audit.report', 'res.partner']), writeOptions });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.error, 'No access to mail.template');
+    // A template of another company is refused as well, even when the sender can view that other company.
+    const foreign = await sendDocument(cfg, db, { name: 'Clerk', isAdmin: false }, send, { blobs, readable: new Set(['audit.report', 'res.partner', 'mail.template']), writeOptions });
+    assert.equal(foreign.status, 400);
+    assert.equal(foreign.body.error, 'Invalid mail template');
+    const crossCompany = await sendDocument(cfg, db, { name: 'Clerk', isAdmin: false }, send, { blobs, readable: new Set(['audit.report', 'res.partner', 'mail.template']), writeOptions: { author: 'Clerk', isAdmin: false, companies: new Set([1, 2]) } });
+    assert.equal(crossCompany.status, 400);
+    assert.equal(crossCompany.body.error, 'Invalid mail template');
+    const wizard = annualReportSendWizard(db, report.db.records['audit.report'].find((r) => r.id === report.id));
+    const tplField = wizard.fields.find((f) => f.name === 'template_id');
+    assert.equal(tplField.domain(template), false, 'the wizard excludes other-company templates');
+    const sentPayload = runAnnualReportSend(db, report.db.records['audit.report'].find((r) => r.id === report.id), { email: true, mail_partner_ids: [partner.id], template_id: template.id });
+    assert.equal(sentPayload.emailPayloads[report.id].template_id, null, 'runAnnualReportSend rejects other-company templates');
+    assert.ok(!seen.some((line) => line.includes('RCPT TO')), 'no mail leaves the server');
+    assert.ok(!seen.some((line) => line.includes('SECRET TERMS')), 'the stored file is never sent');
+  } finally {
+    server.close();
+  }
+});
+
+test('the configurable statement PDF exports the report of the screen, not another one of the same kind', () => {
+  const db = seed();
+  const custom = create(db, 'account.report', { name: 'Custom P&L', kind: 'pnl', line_ids: [] });
+  const shown = buildReportTable(custom.db, { report: 'pnl', reportId: custom.id, companyId: 1, from: FROM, to: TO });
+  assert.equal(shown.rows.length, 0, 'the PDF holds the lines of the report of the screen');
+  const standard = buildReportTable(custom.db, { report: 'pnl', companyId: 1, from: FROM, to: TO });
+  assert.ok(standard.rows.length > 0, 'without the report of the screen the standard statement is exported');
+  // A report of another company is refused.
+  assert.throws(() => buildReportTable(custom.db, { report: 'pnl', reportId: custom.id, companyId: 2, from: FROM, to: TO }), /another company/);
+});
+
+test('the amount columns of a table with unequal widths follow each other', async () => {
+  const columns = [{ label: 'Account' }, { label: 'Debit', width: 58 }, { label: 'Credit', width: 82 }, { label: 'Balance', width: 40 }];
+  const widths = [58, 82, 40];
+  const labelW = CONTENT_W - widths.reduce((sum, width) => sum + width, 0);
+  const ltr = reportColumnSlots(columns, { isRtl: false });
+  assert.equal(ltr.labelW, labelW);
+  assert.equal(ltr.slots[1].x, MARGIN_X + labelW + widths[0] - 4);
+  assert.equal(ltr.slots[2].x, MARGIN_X + labelW + widths[0] + widths[1] - 4);
+  assert.equal(ltr.slots[3].x, MARGIN_X + labelW + widths[0] + widths[1] + widths[2] - 4);
+  for (let index = 2; index < ltr.slots.length; index += 1) {
+    assert.ok(ltr.slots[index].x - ltr.slots[index - 1].x >= widths[index - 1] - 4, 'the amount columns do not overlap');
+  }
+  // RTL mirrors the order: the first amount column is the rightmost one.
+  const rtl = reportColumnSlots(columns, { isRtl: true });
+  assert.equal(rtl.slots[1].x, MARGIN_X + widths[1] + widths[2] + 4);
+  assert.equal(rtl.slots[2].x, MARGIN_X + widths[2] + 4);
+  assert.equal(rtl.slots[3].x, MARGIN_X + 4);
+  // An Arabic table with unequal widths still prints.
+  const db = seed();
+  const { pdf } = await pdfOf(db, 'ledger', { lang: 'ar' });
+  assert.ok(pdf.toString('latin1').startsWith('%PDF-1.4'));
+});
+
+test('the ledger rows put every amount under its own column', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const created = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+  db = postMove(created.db, created.id);
+  for (const kind of ['ledger', 'partnerLedger']) {
+    const table = buildReportTable(db, { report: kind, companyId: 1, from: FROM, to: TO, partnerKind: 'both' });
+    assert.ok(table.rows.length, kind);
+    assert.ok(table.rows.every((row) => row.cells.length <= table.columns.length), kind + ': no row has more cells than columns');
+    const labels = table.columns.map((column) => column.label);
+    const initial = labels.indexOf('Initial Balance');
+    const debit = labels.indexOf('Debit');
+    const credit = labels.indexOf('Credit');
+    const balance = labels.indexOf('Balance');
+    assert.ok(initial >= 0 && initial < debit && debit < credit && credit < balance, kind + ': the opening balance has its own column');
+    const section = table.rows.find((row) => row.kind === 'section');
+    assert.ok(section, kind);
+    assert.equal(section.cells.length, table.columns.length, kind + ': the section row fills every column');
+    assert.notEqual(section.cells[initial], '', kind + ': the opening balance is shown under its own column');
+    assert.notEqual(section.cells[balance], '', kind + ': the ending balance is shown under Balance');
+    const detail = table.rows.find((row) => row.kind === 'detail' && row.cells[1]);
+    assert.ok(detail, kind);
+    assert.equal(detail.cells[initial], '', kind + ': a detail line has no opening balance of its own');
+    assert.notEqual(detail.cells[debit] || detail.cells[credit], '', kind + ': detail debit/credit lands under Debit/Credit');
+  }
+});
+
+test('the report PDF only covers the selected journal', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const sale = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+  db = postMove(sale.db, sale.id);
+  const purchase = create(db, 'account.move', { move_type: 'in_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 50 }] });
+  db = postMove(purchase.db, purchase.id);
+  const sales = search(db, 'account.journal').find((journal) => journal.code === 'INV');
+  const all = buildReportTable(db, { report: 'trial', companyId: 1, from: FROM, to: TO });
+  const filtered = buildReportTable(db, { report: 'trial', companyId: 1, from: FROM, to: TO, journalIds: [sales.id] });
+  // The filtered PDF is the PDF of the database without the entries of the other journals.
+  const onlySales = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].filter((move) => move.journal_id === sales.id) } };
+  const expected = buildReportTable(onlySales, { report: 'trial', companyId: 1, from: FROM, to: TO });
+  assert.deepEqual(filtered.rows, expected.rows, 'the PDF holds the entries of the selected journal only');
+  assert.notDeepEqual(filtered.rows, all.rows);
+  const emptyJournal = buildReportTable(db, { report: 'trial', companyId: 1, from: FROM, to: TO, journalIds: [] });
+  assert.equal(emptyJournal.rows.length, 1, 'an empty journal filter leaves only the total row');
+});
+
+test('the annual report PDF puts every section amount under its own column', () => {
+  const db = seed();
+  const reports = search(db, 'account.report');
+  const pnl = reports.find((report) => report.kind === 'pnl');
+  const balance = reports.find((report) => report.kind === 'balance');
+  // Section 1 shows credit (balance, credit) and Section 2 shows debit (balance, debit), so debit shifts from source col 1 to shared col 2.
+  const mixed = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.report': db.records['account.report'].map((report) => (
+        report.id === pnl.id ? { ...report, show_credit: true } : report.id === balance.id ? { ...report, show_debit: true } : report
+      )),
+    },
+  };
+  const record = create(mixed, 'audit.report', { title: 'Annual 2024', start_date: '2024-01-01', end_date: '2024-12-31', company_id: 1, section_ids: [{ type: 'report', report_id: pnl.id, note: '', sequence: 10 }, { type: 'report', report_id: balance.id, note: '', sequence: 20 }] });
+  const table = buildReportTable(record.db, { report: 'annualReport', annualReportId: record.id, companyId: 1 });
+  assert.deepEqual(table.columns.map((column) => column.label), ['Account', 'Balance', 'Credit', 'Debit']);
+  const pnlIndex = table.rows.findIndex((row) => row.cells[0] === pnl.name);
+  const balanceIndex = table.rows.findIndex((row) => row.cells[0] === balance.name);
+  assert.ok(pnlIndex >= 0 && balanceIndex > pnlIndex, 'the sections keep their order');
+  const pnlRows = table.rows.slice(pnlIndex + 1, balanceIndex);
+  const balanceRows = table.rows.slice(balanceIndex + 1);
+  assert.ok(pnlRows.every((row) => row.cells.length === 4), 'the profit and loss rows fill every column');
+  assert.ok(balanceRows.every((row) => row.cells.length === 4), 'the balance sheet rows fill every column');
+  assert.ok(pnlRows.some((row) => row.cells[2] !== '') && pnlRows.every((row) => row.cells[3] === ''), 'P&L puts credit under Credit and leaves Debit empty');
+  assert.ok(balanceRows.some((row) => row.cells[3] !== '') && balanceRows.every((row) => row.cells[2] === ''), 'Balance Sheet puts debit under Debit and leaves Credit empty');
+});
+
+test('the report PDF covers the companies the screen aggregates', () => {
+  let db = seed();
+  const branch = accountingCompany(db);
+  db = branch.db;
+  const journal = db.records['account.journal'].find((entry) => entry.code === 'MISC' && entry.company_id === branch.id);
+  const expense = db.records['account.account'].find((account) => account.code === '600000' && account.company_id === branch.id);
+  const payable = db.records['account.account'].find((account) => account.code === '230100' && account.company_id === branch.id);
+  const posted = postEntry(db, { journal_id: journal.id, date: '2024-06-01', company: branch.id, lines: [{ account_id: expense.id, debit: 500 }, { account_id: payable.id, credit: 500 }] });
+  db = posted.db ?? posted;
+  const scoped = { ...db, settings: { ...db.settings, allowed_company_ids: [1, branch.id] } };
+  const both = buildReportTable(scoped, { report: 'trial', companyId: null, companyIds: [1, branch.id], from: FROM, to: TO });
+  const one = buildReportTable(scoped, { report: 'trial', companyId: 1, from: FROM, to: TO });
+  assert.ok(both.rows.length > one.rows.length, 'the PDF holds the rows of both companies');
+  assert.ok(both.rows.some((row) => String(row.cells[0]).includes(expense.name)), 'the branch account is in the PDF');
+  assert.ok(both.filters.some((filter) => filter.includes('Accounting branch')), 'the PDF names the companies it covers');
+  const pnlBoth = buildReportTable(scoped, { report: 'pnl', companyId: null, companyIds: [1, branch.id], from: FROM, to: TO });
+  const pnlOne = buildReportTable(scoped, { report: 'pnl', companyId: 1, from: FROM, to: TO });
+  const expRowBoth = pnlBoth.rows.find((row) => String(row.cells[0]).includes('Expenses'));
+  const expRowOne = pnlOne.rows.find((row) => String(row.cells[0]).includes('Expenses'));
+  assert.notEqual(expRowBoth?.cells[1], expRowOne?.cells[1], 'the configurable statement PDF aggregates all selected companies');
+});
+
+test('the PDF route refuses a company the user may not work in', async () => {
+  const { url, stop } = await startServer();
+  try {
+    const admin = client(url);
+    await admin('POST', '/api/login', { login: 'admin', password: PASSWORD });
+    const foreign = await admin('POST', '/api/report/pdf', { report: 'trial', from: FROM, to: TO, company_ids: [1, 999] });
+    assert.equal(foreign.status, 403);
+    assert.equal(foreign.body.error, 'No access to that company');
+  } finally {
+    await stop();
+  }
+});
+
+test('a character the fonts lack is printed as the fallback', async () => {
+  const pdf = await renderReportPdf({
+    title: 'Report',
+    columns: [{ label: 'Account' }, { label: 'Balance', width: 80 }],
+    rows: [{ kind: 'detail', cells: ['Badge \u{1F600}', '1.00'] }],
+  });
+  const text = pdfText(pdf);
+  assert.ok(text.some((part) => part.includes('?')), 'the unsupported character shows the fallback');
+  assert.ok(!text.some((part) => part.includes('\u{1F600}')), 'the unsupported character is not printed');
+});
+
+test('the aged report PDF only lists the selected partners', () => {
+  let db = seed();
+  const partners = search(db, 'res.partner').slice(0, 2);
+  for (const partner of partners) {
+    const created = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2023-01-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+    db = postMove(created.db, created.id);
+  }
+  const all = buildReportTable(db, { report: 'agedReceivable', companyId: 1, to: TO });
+  const one = buildReportTable(db, { report: 'agedReceivable', companyId: 1, to: TO, partnerIds: [partners[0].id] });
+  assert.ok(all.rows.length > one.rows.length, 'the PDF holds the chosen partner only');
+  assert.ok(!one.rows.some((row) => row.cells[0] === partners[1].name), 'the other partner is not listed');
+});
+
+test('the partner ledger PDF follows the selected account type', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const sale = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+  db = postMove(sale.db, sale.id);
+  const purchase = create(db, 'account.move', { move_type: 'in_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 50 }] });
+  db = postMove(purchase.db, purchase.id);
+  const receivable = buildReportTable(db, { report: 'partnerLedger', companyId: 1, from: FROM, to: TO, partnerKind: 'receivable' });
+  const both = buildReportTable(db, { report: 'partnerLedger', companyId: 1, from: FROM, to: TO, partnerKind: 'both' });
+  assert.ok(both.rows.length > receivable.rows.length, 'the PDF of the "Both" selection holds the payable entries as well');
+});
+
+test('the statement PDF keeps the rows the screen shows', () => {
+  const db = seed();
+  const shown = buildReportTable(db, { report: 'pnl', companyId: 1, from: FROM, to: TO });
+  const hidden = buildReportTable(db, { report: 'pnl', companyId: 1, from: FROM, to: TO, hideZeroLines: true });
+  assert.ok(hidden.rows.length < shown.rows.length, 'the lines at zero are hidden like on the screen');
+  // The rows of the PDF are the rows of the screen, with their account breakdown.
+  const statement = findStatementReport(db, 'pnl', 1);
+  const model = compareConfigurableReport(db, statement, [{ from: FROM, to: TO, label: '' }], { from: FROM, to: TO }, null, { companyId: 1, hideZeroLines: true });
+  const expected = model.rows.length + model.rows.reduce((sum, row) => sum + (row.accountRows?.length ?? 0), 0);
+  assert.equal(hidden.rows.length, expected, 'the PDF holds the rows of the screen');
+});
+
+test('the statement PDF keeps the selected horizontal group', () => {
+  const db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const group = create(db, 'account.report.horizontal.group', { name: 'By partner', company_id: 1, rule_ids: [{ field: 'partner', partner_ids: [partner.id] }] });
+  const plain = buildReportTable(group.db, { report: 'pnl', companyId: 1, from: FROM, to: TO });
+  const grouped = buildReportTable(group.db, { report: 'pnl', companyId: 1, from: FROM, to: TO, groupId: group.id });
+  assert.ok(grouped.columns.length > plain.columns.length, 'the PDF holds the columns of the horizontal group');
+  assert.ok(grouped.rows.some((row) => row.cells.length > (plain.rows[0]?.cells.length ?? 0)), 'the rows carry the values of the group');
+});
+
+test('a note longer than a page continues on the next page', async () => {
+  const db = seed();
+  const note = 'The note of the annual report. '.repeat(400);
+  const record = create(db, 'audit.report', { title: 'Annual 2024', start_date: '2024-01-01', end_date: '2024-12-31', company_id: 1, section_ids: [{ type: 'note', note, sequence: 10 }] });
+  const table = buildReportTable(record.db, { report: 'annualReport', annualReportId: record.id, companyId: 1 });
+  const pdf = await renderReportPdf({ title: table.title, subtitle: table.subtitle, filters: table.filters, columns: table.columns, rows: table.rows, company: table.company });
+  const pages = pdfPages(pdf);
+  assert.ok(pages > 1, 'the note spans several pages');
+  const text = pdfText(pdf);
+  assert.ok(text.some((part) => part.includes('The note of the annual report.')), 'the note is printed');
+  assert.equal(text.filter((part) => part === 'Account').length, pages, 'the table header repeats on every page of the long note');
+});
+
+test('the comparison columns stay on the page', async () => {
+  const columns = [{ label: 'Account' }, ...Array.from({ length: 12 }, () => ({ label: 'P1', width: 92 }))];
+  const layout = reportColumnLayout(columns);
+  const total = layout.label + layout.widths.reduce((sum, width) => sum + width, 0);
+  assert.ok(total <= CONTENT_W, 'the table fits the printable width');
+  for (const slot of reportColumnSlots(columns, { isRtl: false }).slots) {
+    assert.ok(slot.x >= 0 && slot.x <= PAGE_W - MARGIN_X + 4, 'no column runs off the page');
+  }
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const created = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 250 }] });
+  db = postMove(created.db, created.id);
+  const periods = Array.from({ length: 12 }, (unused, index) => ({ from: '2024-01-01', to: '2024-12-31', label: 'P' + index }));
+  const table = buildReportTable(db, { report: 'pnl', companyId: 1, from: '2024-01-01', to: '2024-12-31', periods });
+  assert.ok(table.columns.length <= reportMaxValueColumns() + 1, 'the PDF keeps the comparison columns that fit the page');
+  const currency = findCompanyCurrencyRecord(db, 1);
+  const formatted = formatCurrency(250, currency);
+  assert.ok(table.rows.some((row) => row.cells.slice(1).includes(formatted)), 'the comparison columns contain actual numeric values');
+  const pdf = await renderReportPdf({ title: table.title, subtitle: table.subtitle, filters: table.filters, columns: table.columns, rows: table.rows, company: table.company });
+  assert.ok(pdf.toString('latin1').startsWith('%PDF-1.4'));
+  assert.ok(pdfText(pdf).includes(formatted), 'the numeric comparison values are printed in the PDF');
+});
+
+test('the ledger PDF groups the lines by partner', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const created = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: '2024-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+  db = postMove(created.db, created.id);
+  const flat = buildReportTable(db, { report: 'ledger', companyId: 1, from: FROM, to: TO });
+  const grouped = buildReportTable(db, { report: 'ledger', companyId: 1, from: FROM, to: TO, groupByPartner: true });
+  assert.ok(grouped.rows.some((row) => row.cells[0] === partner.name), 'the partner has its own block in the PDF');
+  assert.ok(!flat.rows.some((row) => row.cells[0] === partner.name), 'the ledger without the grouping has no partner block');
+});
+
+test('the report pages send the filters of the screen to the PDF', () => {
+  const reports = readFileSync(new URL('../src/views/Reports.jsx', import.meta.url), 'utf8');
+  const configurable = readFileSync(new URL('../src/views/ConfigurableReport.jsx', import.meta.url), 'utf8');
+  const reportsPayload = pdfPayload(reports);
+  for (const key of ['journalIds: targetJournalIds', 'ledgerCompanyId', 'groupByPartner', 'company_ids: pdfCompanyIds', 'partnerKind: accountType']) {
+    assert.ok(reportsPayload.includes(key), 'the report page sends ' + key);
+  }
+  assert.ok(!reportsPayload.includes("partnerPayable' ? 'payable'"), 'the report page does not force the payable account type');
+  const configurablePayload = pdfPayload(configurable);
+  for (const key of ['reportId: report.id', 'hideZeroLines', 'includeZeroRows', 'groupId', 'company_ids: pdfCompanyIds', 'journalIds: targetJournalIds']) {
+    assert.ok(configurablePayload.includes(key), 'the statement page sends ' + key);
   }
 });
