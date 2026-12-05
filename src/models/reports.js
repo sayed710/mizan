@@ -397,6 +397,7 @@ export function cashFlow(db, { from, to, company_id, analyticAccountIds, include
   const totals = { operating: 0, investing: 0, financing: 0, unclassified: 0 };
   const attributed = new Map();
   const sourceMoves = new Map();
+  const sourceAmounts = new Map();
   const byMove = new Map();
   for (const l of weighted(analyticMoveItems(journalItems(db, { from, to, company_id: targetCompany, reviewMode: mode }), analyticAccountIds, documentsDb), weight)) byMove.set(l.move_id, [...(byMove.get(l.move_id) ?? []), l]);
   const documents = search(documentsDb, 'account.move').filter((m) => m.state === 'posted'
@@ -420,6 +421,10 @@ export function cashFlow(db, { from, to, company_id, analyticAccountIds, include
     if (includeSources && amount && source?.move_id) {
       if (!sourceMoves.has(key)) sourceMoves.set(key, new Set());
       sourceMoves.get(key).add(source.move_id);
+      // Keep the amount each source move contributes, so a drill-down can total exactly the clicked amount.
+      if (!sourceAmounts.has(key)) sourceAmounts.set(key, new Map());
+      const amounts = sourceAmounts.get(key);
+      amounts.set(source.move_id, (amounts.get(source.move_id) ?? 0) + amount);
     }
     const prev = attributed.get(key) ?? { section, account, amount: 0 };
     attributed.set(key, { ...prev, amount: prev.amount + amount });
@@ -518,7 +523,10 @@ export function cashFlow(db, { from, to, company_id, analyticAccountIds, include
       section,
       account,
       amount: round(amount),
-      ...(includeSources ? { sourceMoveIds: [...(sourceMoves.get(key) ?? [])] } : {}),
+      ...(includeSources ? {
+        sourceMoveIds: [...(sourceMoves.get(key) ?? [])],
+        sourceMoveAmounts: Object.fromEntries(sourceAmounts.get(key) ?? new Map()),
+      } : {}),
     }))
     .filter((l) => l.account && Math.abs(l.amount) > 1e-6)
     .sort((a, b) => ORDER.indexOf(a.section) - ORDER.indexOf(b.section) || a.account.code.localeCompare(b.account.code));

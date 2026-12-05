@@ -1756,9 +1756,10 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         try { reportMove = { ...m, line_ids: draftInvoiceLines(db, m) }; }
         catch { /* An incomplete draft has no calculable journal items yet. */ }
       }
-      return reconciledJournalItems(db, reportMove, { partialMatching: true }).map((l) => ({
+      return reconciledJournalItems(db, reportMove, { partialMatching: true }).map((l, line_index) => ({
         ...l,
         line_identity: journalItemIdentity(l),
+        line_index,
         move_id: m.id,
         move_name: m.display_name ?? m.name,
         date: m.date ?? m.invoice_date,

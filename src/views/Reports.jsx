@@ -1051,8 +1051,15 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
   );
 }
 
-function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasUnassigned: hasUnassignedProp }) {
+function Analytic({ db, period, companyId = 'all', money: moneyProp, rootPlans: rootPlansProp, hasUnassigned: hasUnassignedProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, period?.company_id);
+  // Analytic drill-down: the journal items carrying the analytic allocation of the clicked amount.
+  const drillHref = (analyticAccountId, moveId = null, analyticLineId = null) => reportJournalItemsHref({
+    period: { ...period, analyticAccountIds: [analyticAccountId] },
+    companyId,
+    ...(moveId ? { moveId } : {}),
+    ...(analyticLineId ? { analyticLine: analyticLineId } : {}),
+  });
   const actual = analyticActuals(db, period);
   const lines = analyticActualLines(db, period);
   const rootPlans = rootPlansProp ?? rootAnalyticPlans(db);
@@ -1078,6 +1085,10 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
         const rootId = a.plan_id ? (rootPlanByPlanId.get(a.plan_id) ?? null) : null;
         const isAssigned = rootId != null && rootPlanIds.has(rootId);
         const accountLines = lines.filter((line) => analyticLineAccountIds(line).includes(a.id));
+        // A line without a journal entry has no journal item to drill to: it keeps its own record.
+        const detailHref = (line) => (line.move_id ? drillHref(a.id, line.move_id, line.id) : `#/open/account.analytic.line/${line.id}`);
+        // A total mixing journal and move-free lines cannot be drilled to journal items only.
+        const totalHref = accountLines.some((line) => !line.move_id) ? null : drillHref(a.id);
         return (
           <Fragment key={a.id}>
             <tr className="rep-total">
@@ -1086,17 +1097,17 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
                 <>
                   {rootPlans.map((rp) => (
                     <td key={rp.id} className="num">
-                      {isAssigned && rootId === rp.id ? fmtMoney(actual.get(a.id) ?? 0) : ''}
+                      {isAssigned && rootId === rp.id ? (totalHref ? <a href={totalHref}>{fmtMoney(actual.get(a.id) ?? 0)}</a> : fmtMoney(actual.get(a.id) ?? 0)) : ''}
                     </td>
                   ))}
                   {hasUnassigned && (
                     <td key="unassigned" className="num">
-                      {!isAssigned ? fmtMoney(actual.get(a.id) ?? 0) : ''}
+                      {!isAssigned ? (totalHref ? <a href={totalHref}>{fmtMoney(actual.get(a.id) ?? 0)}</a> : fmtMoney(actual.get(a.id) ?? 0)) : ''}
                     </td>
                   )}
                 </>
               ) : (
-                <td className="num">{fmtMoney(actual.get(a.id) ?? 0)}</td>
+                <td className="num">{totalHref ? <a href={totalHref}>{fmtMoney(actual.get(a.id) ?? 0)}</a> : fmtMoney(actual.get(a.id) ?? 0)}</td>
               )}
             </tr>
             {accountLines.map((line) => (
@@ -1116,17 +1127,17 @@ function Analytic({ db, period, money: moneyProp, rootPlans: rootPlansProp, hasU
                   <>
                     {rootPlans.map((rp) => (
                       <td key={rp.id} className="num">
-                        {isAssigned && rootId === rp.id ? fmtMoney(analyticReportAmount(db, line)) : ''}
+                        {isAssigned && rootId === rp.id ? <a href={detailHref(line)}>{fmtMoney(analyticReportAmount(db, line))}</a> : ''}
                       </td>
                     ))}
                     {hasUnassigned && (
                       <td key="unassigned" className="num">
-                        {!isAssigned ? fmtMoney(analyticReportAmount(db, line)) : ''}
+                        {!isAssigned ? <a href={detailHref(line)}>{fmtMoney(analyticReportAmount(db, line))}</a> : ''}
                       </td>
                     )}
                   </>
                 ) : (
-                  <td className="num">{fmtMoney(analyticReportAmount(db, line))}</td>
+                  <td className="num"><a href={detailHref(line)}>{fmtMoney(analyticReportAmount(db, line))}</a></td>
                 )}
               </tr>
             ))}

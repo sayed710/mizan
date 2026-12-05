@@ -3,6 +3,7 @@ import { cashFlowIndirect, INDIRECT_FOLDABLE_CODES } from '../models/cashFlowInd
 import { t } from '../i18n.js';
 import { reportMoney } from './reportCompany.jsx';
 import { ReportFoldAll } from './FinancialReportPrint.jsx';
+import { reportJournalItemsHref } from './reportDrill.js';
 import { toggleAllReportFolds, toggleReportFold } from './reportFold.js';
 
 export function CashFlowIndirect({ db, period, companyId, analyticAccountIds, money: moneyProp }) {
@@ -12,7 +13,9 @@ export function CashFlowIndirect({ db, period, companyId, analyticAccountIds, mo
   const report = useMemo(
     () => cashFlowIndirect(
       db,
-      currentCo ? { ...period, company_id: currentCo, analyticAccountIds } : { ...period, analyticAccountIds },
+      currentCo
+        ? { ...period, company_id: currentCo, analyticAccountIds, includeSources: true }
+        : { ...period, analyticAccountIds, includeSources: true },
     ),
     [db, period, currentCo, analyticAccountIds],
   );
@@ -53,7 +56,7 @@ export function CashFlowIndirect({ db, period, companyId, analyticAccountIds, mo
                 </button>
               ) : t(line.name)}
             </td>
-            <td className="num">{fmtMoney(line.amount)}</td>
+            <td className="num">{line.drillable ? <a href={reportJournalItemsHref({ period: { ...period, analyticAccountIds }, companyId: currentCo, cashFlowLine: line.code })}>{fmtMoney(line.amount)}</a> : fmtMoney(line.amount)}</td>
           </tr>
         );
       })}
