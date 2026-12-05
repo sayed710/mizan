@@ -4,20 +4,20 @@ import { aggregate, groupRecords } from '../orm.js';
 import { t } from '../i18n.js';
 import { formatMeasure, MeasureSelect } from './Graph.jsx';
 
-function FieldSelect({ model, label, value, onChange, allowNone }) {
+function FieldSelect({ model, label, value, onChange, allowNone, groupBys, listFields }) {
   const def = models[model];
   return (
     <label className="inline-select">
       {t(label)}
       <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)}>
         {allowNone && <option value="">—</option>}
-        {(def.groupBys ?? []).map((g) => <option key={g} value={g}>{t(def.fields[g].label)}</option>)}
+        {(groupBys ?? def.groupBys ?? []).map((g) => <option key={g} value={g}>{t(listFields?.[g]?.label ?? def.fields[g]?.label ?? g)}</option>)}
       </select>
     </label>
   );
 }
 
-export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
+export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange, groupBys = null, listFields = null }) {
   const def = models[model].pivot ?? {};
   const [rowField, setRow] = useState(groupBy[0] ?? def.row ?? models[model].groupBys?.[0]);
   const [colField, setCol] = useState(groupBy[1] ?? def.col ?? null);
@@ -41,7 +41,7 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
   };
 
   const exportCsv = () => {
-    const head = [t(models[model].fields[rowField]?.label ?? ''), ...cols.map((c) => t(c.label)), t('Total')];
+    const head = [t(listFields?.[rowField]?.label ?? models[model].fields[rowField]?.label ?? ''), ...cols.map((c) => t(c.label)), t('Total')];
     const body = rows.map((r) => [t(r.label), ...cols.map((c) => aggregate(inCol(r.records, c), measure, model)), aggregate(r.records, measure, model)]);
     const csv = [head, ...body].map((line) => line.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const a = document.createElement('a');
@@ -55,8 +55,8 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange }) {
     <div className="pivot-view">
       <div className="view-toolbar">
         <MeasureSelect model={model} value={measure} onChange={setMeasure} />
-        <FieldSelect model={model} label="Rows" value={rowField} onChange={(v) => { setRow(v); onAxisChange?.(); }} />
-        <FieldSelect model={model} label="Columns" value={colField} onChange={(v) => { setCol(v); onAxisChange?.(); }} allowNone />
+        <FieldSelect groupBys={groupBys} listFields={listFields} model={model} label="Rows" value={rowField} onChange={(v) => { setRow(v); onAxisChange?.(); }} />
+        <FieldSelect groupBys={groupBys} listFields={listFields} model={model} label="Columns" value={colField} onChange={(v) => { setCol(v); onAxisChange?.(); }} allowNone />
         <span className="spacer" />
         <button type="button" className="btn sm" onClick={exportCsv}>⬇ {t('Export')}</button>
       </div>

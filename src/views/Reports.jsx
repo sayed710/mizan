@@ -1,3 +1,4 @@
+import { analyticLineAccountIds } from '../analytic_distribution.js';
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { read, search } from '../orm.js';
 import { models } from '../registry.js';
@@ -1082,7 +1083,7 @@ function Analytic({ db, period, companyId = 'all', money: moneyProp, rootPlans: 
       {displayedAccounts.map((a) => {
         const rootId = a.plan_id ? (rootPlanByPlanId.get(a.plan_id) ?? null) : null;
         const isAssigned = rootId != null && rootPlanIds.has(rootId);
-        const accountLines = lines.filter((line) => line.account_id === a.id);
+        const accountLines = lines.filter((line) => analyticLineAccountIds(line).includes(a.id));
         // A line without a journal entry has no journal item to drill to: it keeps its own record.
         const detailHref = (line) => (line.move_id ? drillHref(a.id, line.move_id, line.id) : `#/open/account.analytic.line/${line.id}`);
         // A total mixing journal and move-free lines cannot be drilled to journal items only.

@@ -138,7 +138,7 @@ function Pie({ data, fmt }) {
   );
 }
 
-export function Graph({ db, model, records, groupBy, onPickGroup, data: externalData, formatValue, compact = false }) {
+export function Graph({ db, model, records, groupBy, onPickGroup, data: externalData, formatValue, compact = false, listFields = null }) {
   const def = model ? (models[model].graph ?? {}) : {};
   const [kind, setKind] = useState('bar');
   const [measure, setMeasure] = useState(def.measure ?? '__count');
@@ -166,7 +166,7 @@ export function Graph({ db, model, records, groupBy, onPickGroup, data: external
         : <Cartesian data={data} kind={kind} fmt={fmt} onPick={by ? (d) => onPickGroup?.(by, d.key) : undefined} />}
       {showTable && (
         <table className="list data-table">
-          <thead><tr><th>{by ? t(models[model].fields[by].label) : ''}</th><th className="num">{t(measuresOf(model).find((m) => m[0] === measure)[1])}</th></tr></thead>
+          <thead><tr><th>{by ? t(listFields?.[by]?.label ?? models[model].fields[by]?.label ?? by) : ''}</th><th className="num">{t(measuresOf(model).find((m) => m[0] === measure)[1])}</th></tr></thead>
           <tbody>{data.map((d) => <tr key={d.label}><td>{d.label}</td><td className="num">{fmt(d.value)}</td></tr>)}</tbody>
         </table>
       )}

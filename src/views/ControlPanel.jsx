@@ -10,7 +10,7 @@ export const emptySearch = (model, rel = null) => ({ terms: [], filters: models[
 
 const filterLabel = (model, id, filters = null) => t((filters ?? models[model].filters ?? []).flat().find((f) => f.id === id)?.label ?? id);
 
-const groupByLabel = (def, g, listLabels, groupByLabels) => t(groupByLabels?.[g] ?? def.groupByLabels?.[g] ?? listLabels?.[g] ?? def.fields[g].label);
+const groupByLabel = (def, g, listLabels, groupByLabels) => t(groupByLabels?.[g] ?? def.groupByLabels?.[g] ?? listLabels?.[g] ?? def.fields[g]?.label ?? g);
 
 function Facets({ model, search, setSearch, filters = null, listLabels = null, groupByLabels = null }) {
   const def = models[model];
@@ -107,7 +107,14 @@ function SearchPanel({ model, search, setSearch, onClose, filters = null, groupB
         <ul>
           {favorites.map((f) => (
             <li key={f.name}>
-              <button type="button" onClick={() => { setSearch({ ...f.search, rel: search.rel }); onClose(); }}>{f.name}</button>
+              <button type="button" onClick={() => {
+                const allowed = groupBys ?? def.groupBys;
+                const nextGroupBy = Array.isArray(f.search?.groupBy)
+                  ? (allowed ? f.search.groupBy.filter((g) => allowed.includes(g)) : f.search.groupBy)
+                  : [];
+                setSearch({ ...f.search, groupBy: nextGroupBy, rel: search.rel });
+                onClose();
+              }}>{f.name}</button>
             </li>
           ))}
           <li><button type="button" className="link" onClick={saveFavorite}>{t('Save current search')}</button></li>

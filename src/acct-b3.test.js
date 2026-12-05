@@ -59,7 +59,8 @@ test('BANK-20: counterpart lines of reconciliation models declare analytic_distr
   // 4. Analytic line item is posted to account.analytic.line
   const analyticLines = search(after, 'account.analytic.line').filter((l) => l.move_id === move.id);
   assert.equal(analyticLines.length, 1, 'Analytic line posted');
-  assert.equal(analyticLines[0].account_id, analyticAcc.id);
+  assert.equal(analyticLines[0].account_id, null);
+  assert.equal(analyticLines[0].plan_accounts[plan.id], analyticAcc.id);
   assert.equal(analyticLines[0].amount, -75);
 
   // 5. diffDb + applyDiff accepts valid distribution and rejects invalid distribution
