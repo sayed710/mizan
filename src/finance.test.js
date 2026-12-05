@@ -460,8 +460,8 @@ test('shared bank journal cards resolve company-level outstanding accounts per p
 
   const bankAcc = create(db, 'account.account', { code: '101490', name: 'Shared Bank Acc', account_type: 'asset_cash', company_id: null });
   const suspenseAcc = create(bankAcc.db, 'account.account', { code: '101491', name: 'Shared Suspense', account_type: 'asset_current', company_id: null });
-  const outRec1 = create(suspenseAcc.db, 'account.account', { code: '101492', name: 'C1 Out Receipts', account_type: 'asset_current', company_id: 1 });
-  const outRec2 = create(outRec1.db, 'account.account', { code: '101493', name: 'C2 Out Receipts', account_type: 'asset_current', company_id: c2.id });
+  const outRec1 = create(suspenseAcc.db, 'account.account', { code: '101492', name: 'C1 Out Receipts', account_type: 'asset_current', reconcile: true, company_id: 1 });
+  const outRec2 = create(outRec1.db, 'account.account', { code: '101493', name: 'C2 Out Receipts', account_type: 'asset_current', reconcile: true, company_id: c2.id });
   const rec2 = create(outRec2.db, 'account.account', { code: '121099', name: 'C2 Receivable', account_type: 'asset_receivable', reconcile: true, company_id: c2.id });
   db = write(rec2.db, 'res.company', 1, { outstanding_receipts_account_id: outRec1.id });
   db = write(db, 'res.company', c2.id, { outstanding_receipts_account_id: outRec2.id, account_default_receivable_id: rec2.id });

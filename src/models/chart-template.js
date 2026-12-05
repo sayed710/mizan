@@ -70,7 +70,11 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       const id = existing ? existing.id : add('account.account', {
         code, name, account_type,
         ...(account_type === 'asset_fixed' ? { create_asset: 'draft' } : {}),
-        reconcile: ['asset_receivable', 'liability_payable'].includes(account_type),
+        // The outstanding receipts/payments accounts back the company control fields that must be reconcilable;
+        // a company created from the template also gets a reconcilable bank suspense account.
+        reconcile: ['asset_receivable', 'liability_payable'].includes(account_type)
+          || ['101402', '101403'].includes(code)
+          || (!legacy && code === '101404'),
         tag_ids: [cashFlowTags[chartActivity[code] ?? defaultCashFlowActivity(account_type)], ...indirectIds],
       });
       installedByCode[code] = id;

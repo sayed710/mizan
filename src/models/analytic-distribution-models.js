@@ -1,5 +1,5 @@
 import { read, search } from '../orm.js';
-import { planOf } from '../analytic_distribution.js';
+import { analyticRootPlanId, distributionKeyAccounts } from '../analytic_distribution.js';
 
 // A category reference is an id (legacy rules stored it as text); names are never matched.
 const toCategoryId = (val) => {
@@ -64,16 +64,19 @@ export function findAnalyticDistribution(db, { partner_id, partner_category_id, 
 
   if (matched[0].model.analytic_distribution && Object.keys(matched[0].model.analytic_distribution).length === 0) return {};
 
-  // Each matching model, best first, applies wholly when none of its plans is covered yet.
+  // Each matching model, best first, applies wholly when none of its root plans is covered yet.
   const result = {};
   const applied = new Set();
   for (const { model } of matched) {
     const distribution = model.analytic_distribution ?? {};
     const entries = Object.entries(distribution)
-      .map(([id, percent]) => [id, percent, read(db, 'account.analytic.account', Number(id))])
-      .filter(([, , account]) => Boolean(account));
+      .map(([id, percent]) => {
+        const accounts = distributionKeyAccounts(id).map((accountId) => read(db, 'account.analytic.account', accountId));
+        return accounts.every(Boolean) ? [id, percent, accounts] : null;
+      })
+      .filter(Boolean);
     if (!entries.length) continue;
-    const plans = new Set(entries.map(([, , account]) => planOf(account)));
+    const plans = new Set(entries.flatMap(([, , accounts]) => accounts.map((account) => `plan:${analyticRootPlanId(db, account)}`)));
     if ([...plans].some((plan) => applied.has(plan))) continue;
     for (const [id, percent] of entries) result[id] = percent;
     for (const plan of plans) applied.add(plan);
