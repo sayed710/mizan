@@ -266,7 +266,7 @@ export function validateCompanySettingWrite(db, company, vals) {
       return 'Select an active general journal belonging to this company';
     }
   }
-  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id']) {
+  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'withholding_tax_base_account_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
     if (!account || account.active === false || !accountInCompany(account, company.id)) {
@@ -322,7 +322,7 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   const showFiscalLocalization = hasField('chart_template');
   const postedEntriesExist = company ? hasPostedEntries(db, company.id) : false;
   const chartOptions = fields.chart_template?.options ?? CHART_TEMPLATE_OPTIONS;
-  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
+  const showTaxes = ['account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'withholding_tax_base_account_id', 'tax_periodicity', 'tax_start_date', 'vat'].some(hasField);
   const cashBasis = cashBasisEnabled(db, company);
   const showCurrencies = hasField('currency_id') || !company;
   const showCustomerPayments = hasField('invoice_qr') || hasField('company_iban');
@@ -457,6 +457,15 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
                 onChange={(e) => onWriteCompany({ tax_cash_basis_journal_id: e.target.value ? Number(e.target.value) : null })}>
                 <option value="">{t('None')}</option>
                 {generalJournals.map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}
+              </select>
+            </SettingRow>
+          )}
+          {hasField('withholding_tax_base_account_id') && (
+            <SettingRow id="withholding_tax_base_account_id" label="Withholding Tax Base" description="Account used for counterpart and base lines when recording withholding taxes on payment.">
+              <select id="withholding_tax_base_account_id" disabled={readOnly || !company} value={company?.withholding_tax_base_account_id ?? ''}
+                onChange={(e) => onWriteCompany({ withholding_tax_base_account_id: e.target.value ? Number(e.target.value) : null })}>
+                <option value="">{t('None')}</option>
+                {companyAccounts.filter((a) => !['asset_cash', 'liability_credit_card', 'off_balance'].includes(a.account_type)).map((a) => <option key={a.id} value={a.id}>{a.code ? `${a.code} ${a.name}` : a.name}</option>)}
               </select>
             </SettingRow>
           )}

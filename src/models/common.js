@@ -241,6 +241,7 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     tax_sequence: { type: 'integer', label: 'Tax Sequence', hidden: true },
     tax_breakdown: { type: 'json', label: 'Tax Breakdown', hidden: true },
     tax_cash_basis: { type: 'boolean', label: 'Cash Basis', hidden: true },
+    tax_is_withholding: { type: 'boolean', label: 'Withholding Tax', hidden: true },
     invoice_repartition_line_ids: { type: 'json', label: 'Distribution for Invoices', hidden: true, refs: REPARTITION_REFS },
     refund_repartition_line_ids: { type: 'json', label: 'Distribution for Refunds', hidden: true, refs: REPARTITION_REFS },
     tax_name: { type: 'char', label: 'Tax Name', hidden: true },

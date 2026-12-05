@@ -20,6 +20,7 @@ import { paymentCompanyAmount, settlementCompanyAmount, settlementCompanyAllocat
 import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
+import { withholdingPaymentError } from './withholding.js';
 
 export { applicationEffectiveDate };
 
@@ -1193,12 +1194,33 @@ export function paymentInvariant(db, after, before = null) {
   const expected = currencyId
     ? toCompany(db, currencyId, after.amount, after.date, invoice?.company_id ?? after.company_id)
     : companyRound(Number(after.amount));
-  let bank;
+  const whMode = after.withhold ?? 'payment';
+  const whLines = whMode !== 'payment' ? (after.withholding_line_ids ?? []) : [];
+  if (whMode === 'withhold' || (whMode !== 'payment' && whLines.length)) {
+    const whErr = withholdingPaymentError(db, after);
+    if (whErr) return whErr;
+  }
+  const whDocTotal = whLines.reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+  const netDocExpected = whMode === 'withhold' ? 0 : Math.max(0, (Number(after.amount) || 0) - whDocTotal);
+  const expectedLiquidity = whMode === 'withhold'
+    ? 0
+    : (currencyId
+      ? toCompany(db, currencyId, netDocExpected, after.date, invoice?.company_id ?? after.company_id)
+      : companyRound(netDocExpected));
+  const payJournalRec = after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+  let bank = null;
   try {
-    bank = after.outstanding_account_id ?? paymentJournal(db, after.journal_id, after.company_id ?? 1).accountId;
+    if (whMode === 'withhold' && payJournalRec?.type === 'general') {
+      bank = null;
+    } else {
+      bank = after.outstanding_account_id ?? paymentJournal(db, after.journal_id, after.company_id ?? 1).accountId;
+    }
   } catch (error) {
     return error.message;
   }
+  const bankNet = bank != null ? net(bank) : 0;
+  const liquidityDiff = Math.abs((inbound ? 1 : -1) * bankNet - expectedLiquidity);
+  const liquidityTol = companyStep * (whLines.length ? Math.max(2, whLines.length + 1) : 1) + 1e-9;
   const counterpart = (inbound ? -1 : 1) * net(account);
   const document = invoice && read(db, 'account.move', invoice.id);
   const prior = document && { ...document, payments: (document.payments ?? []).filter((p) => p.move_id !== after.move_id) };
@@ -1209,7 +1231,7 @@ export function paymentInvariant(db, after, before = null) {
     && (entry.line_ids ?? []).length === 2 && suspense && suspense !== bank
     && (entry.line_ids ?? []).some((line) => line.account_id === bank && (inbound ? 1 : -1) * (Number(line.debit || 0) - Number(line.credit || 0)) === expected)
     && (entry.line_ids ?? []).some((line) => line.account_id === suspense && (inbound ? -1 : 1) * (Number(line.debit || 0) - Number(line.credit || 0)) === expected);
-  if (!releasedLegacy && (counterpart < 0 || (!counterpart && (!prior || settlementCompanyAmount(db, prior, Number(after.amount)) !== 0)) || Math.abs((inbound ? 1 : -1) * net(bank) - expected) > companyStep + 1e-9
+  if (!releasedLegacy && (counterpart < 0 || (!counterpart && (!prior || settlementCompanyAmount(db, prior, Number(after.amount)) !== 0)) || liquidityDiff > liquidityTol
     || (!invoice && Math.abs((inbound ? -1 : 1) * net(account) - expected) > companyStep + 1e-9))) return 'The journal entry must book this payment amount and direction';
   }
   if ((db.records['account.payment'] ?? []).some((p) => p.id !== after.id && p.state === 'posted' && p.move_id === entry.id)) return 'The journal entry already records another payment';
@@ -1362,7 +1384,7 @@ export function taxAccounts(db, companyId) {
   const rows = companyTaxRepartitionRows(db, companyId);
   const of = (use) => new Set([
     ...returnTypes.map((t) => t[returnField[use]]),
-    ...rows.filter(({ tax }) => tax.type_tax_use === use).map(({ line }) => line.account_id),
+    ...rows.filter(({ tax }) => !tax.is_withholding_tax && tax.type_tax_use === use).map(({ line }) => line.account_id),
   ].filter(Boolean));
   return { sale: of('sale'), purchase: of('purchase') };
 }

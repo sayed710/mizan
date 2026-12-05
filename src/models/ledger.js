@@ -5,7 +5,7 @@ import { journalSequenceName } from './journal-sequence.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, addUtcDays, amounts, appliedCashRounding, companyRoundingMethod, daysInMonth, invoiceTaxAmount, nextName, shiftMonth, today, total as moveTotal, validDate } from './common.js';
 import { companyCurrency, conversionRate, rateAt, toCompany } from './currency.js';
-import { cashBasisTransitionAccount, computeLineTaxes, isSectionOrNote, mapAccount, taxBaseTags, taxGroups, taxLabel, taxRepartitionLines, taxRepartitionSplits } from './taxes.js';
+import { cashBasisTransitionAccount, computeLineTaxes, isSectionOrNote, mapAccount, resolveLineTaxes, taxBaseTags, taxGroups, taxLabel, taxRepartitionLines, taxRepartitionSplits } from './taxes.js';
 import { cashRound, companyCurrencyRecord, currencyUnits, documentCurrency, findCompanyCurrencyRecord, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { discountTaxComputation, earlyDiscount, installments, mixedDiscountFactor } from './terms.js';
@@ -423,13 +423,27 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
     if (error) throw new Error(error);
     const docCurrency = documentCurrency(db, move);
     const computed = computeLineTaxes(l, { currency: docCurrency, roundingMethod, side: ['out_refund', 'in_refund'].includes(move.move_type) ? 'refund' : 'invoice' });
-    const cashBasis = computed.taxes.length ? computed.taxes.some((t) => t.tax_cash_basis) : !!l.tax_cash_basis;
+    const lineTaxes = resolveLineTaxes(l);
+    const onlyWithholding = lineTaxes.length > 0 && lineTaxes.every((t) => t.tax_is_withholding);
+    const cashBasis = !onlyWithholding && (computed.taxes.length ? computed.taxes.some((t) => t.tax_cash_basis) : !!l.tax_cash_basis);
     const distribution = l.analytic_distribution ?? (l.analytic_account_id ? { [l.analytic_account_id]: 100 } : {});
     const distributionKey = JSON.stringify(Object.entries(distribution).sort(([a], [b]) => a.localeCompare(b)));
     const isRefund = ['out_refund', 'in_refund'].includes(move.move_type);
     const side = isRefund ? 'refund' : 'invoice';
 
     if (!computed.taxes.some((tax) => tax.amount) && !cashBasis) {
+      if (onlyWithholding) {
+        const zero = '';
+        const zeroTaxId = null;
+        const tags = [];
+        const key = JSON.stringify([account, zero, zeroTaxId, tags, false, distributionKey]);
+        const group = byAccount.get(key) ?? { account, zero, zeroTaxId, tags, cashBasis: false, distribution, amount: 0, base: 0, lines: [] };
+        group.amount += computed.untaxed;
+        group.base += computed.untaxed;
+        group.lines.push({ index, line_id: l.line_id, amount: computed.untaxed, ...(deferred ? { original_account_id: original } : {}) });
+        byAccount.set(key, group);
+        continue;
+      }
       const zeroTaxes = computed.taxes.length
         ? computed.taxes
         : [{ tax_id: l.tax_id ?? null, tax_name: l.tax_name || taxLabel(l), invoice_repartition_line_ids: l.invoice_repartition_line_ids, refund_repartition_line_ids: l.refund_repartition_line_ids }];
