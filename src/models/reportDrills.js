@@ -22,7 +22,8 @@ function splitAmount(amount, weights) {
  * Journal items behind a direct cash flow amount.
  *
  * The direct method attributes each cash movement to its counterpart accounts, so the drill lists the
- * cash legs of the source moves with the amount every move contributes to the clicked amount.
+ * cash legs of the source moves with the amount every move contributes to the clicked amount. A source
+ * move without a cash leg of its own stays unmatched: the drill reports it instead of hiding it.
  */
 export function cashFlowDirectDrill(db, { from, to, company_id, analyticAccountIds, reviewMode, accountId, section } = {}) {
   const report = cashFlow(db, { from, to, company_id, analyticAccountIds, reviewMode, includeSources: true });
@@ -34,10 +35,14 @@ export function cashFlowDirectDrill(db, { from, to, company_id, analyticAccountI
       moveAmounts.set(id, round((moveAmounts.get(id) ?? 0) + Number(amount)));
     }
   }
-  const cashItems = journalItems(db, { from, to, company_id, reviewMode })
+  // The cash legs are the ones of the attributed moves, without the report date range: an advance
+  // posted before the period can be applied inside it, and its cash leg still explains the amount.
+  const cashItems = journalItems(db, { company_id, reviewMode })
     .filter((item) => moveAmounts.has(item.move_id) && read(db, 'account.account', item.account_id)?.account_type === 'asset_cash');
   const legsByMove = new Map();
   for (const item of cashItems) {
+    // A cash line without movement explains no contribution of its move.
+    if (Math.abs((Number(item.debit) || 0) - (Number(item.credit) || 0)) <= 1e-9) continue;
     if (!legsByMove.has(item.move_id)) legsByMove.set(item.move_id, []);
     legsByMove.get(item.move_id).push(item);
   }
@@ -47,17 +52,22 @@ export function cashFlowDirectDrill(db, { from, to, company_id, analyticAccountI
     const shares = splitAmount(moveAmounts.get(moveId) ?? 0, weights);
     legs.forEach((leg, index) => items.push({ ...leg, drill_amount: shares[index] }));
   }
-  // The drill totals exactly the clicked amount, so the last item carries the rounding remainder.
   const reportTotal = round(lines.reduce((sum, line) => sum + line.amount, 0));
-  if (items.length) {
-    const before = round(items.slice(0, -1).reduce((sum, item) => sum + item.drill_amount, 0));
-    items[items.length - 1].drill_amount = round(reportTotal - before);
+  const computedTotal = round(items.reduce((sum, item) => sum + item.drill_amount, 0));
+  const unmatchedMoveIds = [...moveAmounts.keys()].filter((moveId) => !legsByMove.has(moveId));
+  // Only a rounding remainder of a cent or less is absorbed when every source move has a cash leg.
+  const difference = round(reportTotal - computedTotal);
+  if (unmatchedMoveIds.length === 0 && items.length && Math.abs(difference) > 0 && Math.abs(difference) <= 0.01) {
+    items[items.length - 1].drill_amount = round(items[items.length - 1].drill_amount + difference);
   }
+  const total = round(items.reduce((sum, item) => sum + item.drill_amount, 0));
   return {
     items,
     moveIds: [...moveAmounts.keys()],
-    total: round(items.reduce((sum, item) => sum + item.drill_amount, 0)),
+    total,
     reportTotal,
+    exact: Math.abs(round(reportTotal - total)) <= 0.01 && unmatchedMoveIds.length === 0,
+    unmatchedMoveIds,
   };
 }
 

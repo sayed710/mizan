@@ -88,6 +88,8 @@ export function translateDialogs(page = globalThis) {
 
 const ar = {
   'Show on Dashboard': 'إظهار في لوحة المعلومات',
+  'This drill does not cover the whole amount': 'لا يغطي هذا الاستخراج كامل المبلغ',
+  'Plans without a profit and loss account': 'خطط بدون حساب في الأرباح والخسائر',
   'Demo setup needs exactly one default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً واحداً بالضبط',
   'Demo setup needs a default payment journal': 'يتطلب الإعداد التجريبي دفتر يومية دفع افتراضياً',
   'Deleted Analytic Plan': 'خطة تحليلية محذوفة',

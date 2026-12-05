@@ -13,8 +13,9 @@ export function CashFlowIndirect({ db, period, companyId, analyticAccountIds, mo
   const report = useMemo(
     () => cashFlowIndirect(
       db,
-      currentCo ? { ...period, company_id: currentCo, analyticAccountIds } : { ...period, analyticAccountIds },
-      { includeSources: true },
+      currentCo
+        ? { ...period, company_id: currentCo, analyticAccountIds, includeSources: true }
+        : { ...period, analyticAccountIds, includeSources: true },
     ),
     [db, period, currentCo, analyticAccountIds],
   );

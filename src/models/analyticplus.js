@@ -6,7 +6,7 @@ import { conversionRate, toCompany } from './currency.js';
 import { convert } from './uom.js';
 import { analyticActualLines, financeModels } from './finance.js';
 import { moreModels } from './more.js';
-import { analyticEligibleAccount, invoiceLines, invoiceLineAccount, invoiceLineAccountResult, journalItems, registerAnalyticPostingHooks } from './ledger.js';
+import { analyticEligibleAccount, invoiceLines, invoiceLineAccount, invoiceLineAccountResult, isIncomeOrExpenseAccount, journalItems, registerAnalyticPostingHooks } from './ledger.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { hasMultiCurrency } from './money.js';
 import { currentCompany } from './company.js';
@@ -425,53 +425,100 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
  *
  * Every budget line contributes its planned amount for the period to the account it targets: the line's
  * own account, or the accounts whose code starts with its general account prefix (split evenly between
- * them). The planned total always stays equal to the budget's planned amount for the period.
+ * them). Only accounts the Profit and Loss of the budget's own company can show receive a share: another
+ * company, another account type or an archived account without activity is never part of the report.
+ * The planned total always stays equal to the budget's planned amount for the period.
  */
 export function profitAndLossBudgetColumns(db, { budgetIds = [], period = {}, company_id = null, analyticAccountIds = null, atDate = today() } = {}) {
   const accounts = search(db, 'account.account', { includeArchived: true });
   return budgetIds.map((budgetId) => {
-    const entries = budgetReport(db, budgetId, atDate, { period, company_id, analyticAccountIds });
-    const byAccount = new Map();
-    let unmatched = 0;
-    for (const entry of entries) {
-      const amount = Number(entry.planned) || 0;
-      if (!amount) continue;
-      if (entry.account_id) {
-        byAccount.set(entry.account_id, round((byAccount.get(entry.account_id) ?? 0) + amount));
-        continue;
+    const budget = read(db, 'account.budget', budgetId);
+    const budgetCompanyId = budget?.company_id ?? company_id ?? 1;
+    try {
+      const entries = budgetReport(db, budgetId, atDate, { period, company_id: budgetCompanyId, analyticAccountIds });
+      const reportingCompanyId = company_id ?? budgetCompanyId;
+      const budgetCurrency = companyCurrencyRecord(db, budgetCompanyId);
+      const reportingCurrency = companyCurrencyRecord(db, reportingCompanyId);
+      const rateDate = period.to ?? atDate;
+      const rate = budgetCurrency.id === reportingCurrency.id
+        ? 1
+        : conversionRate(db, budgetCurrency.id, reportingCurrency.id, rateDate, reportingCompanyId);
+      if (rate == null) {
+        throw new Error(`Configure an exchange rate for ${budgetCurrency.name} and ${reportingCurrency.name} on or before ${rateDate}`);
       }
-      if (entry.general_account) {
-        const matching = accounts.filter((account) => String(account.code ?? '').startsWith(entry.general_account));
-        if (matching.length) {
-          const share = round(amount / matching.length);
-          matching.forEach((account, index) => {
-            const part = index === matching.length - 1 ? round(amount - share * (matching.length - 1)) : share;
-            byAccount.set(account.id, round((byAccount.get(account.id) ?? 0) + part));
-          });
+      const convertAmount = (val) => (rate === 1 ? round(val) : roundCurrency((Number(val) || 0) * rate, reportingCurrency));
+      const byAccount = new Map();
+      let unmatched = 0;
+      // An account can join the report when it is active or when it still carries activity.
+      const activeAccountIds = new Set(journalItems(db, { from: period.from, to: period.to, company_id: budgetCompanyId }).map((item) => item.account_id));
+      const eligible = (account) => Boolean(account)
+        && (account.company_id ?? 1) === budgetCompanyId
+        && isIncomeOrExpenseAccount(account)
+        && (account.active !== false || activeAccountIds.has(account.id));
+      for (const entry of entries) {
+        const amount = Number(entry.planned) || 0;
+        if (!amount) continue;
+        if (entry.account_id) {
+          const account = read(db, 'account.account', entry.account_id);
+          if (!eligible(account)) {
+            unmatched = round(unmatched + amount);
+            continue;
+          }
+          byAccount.set(entry.account_id, round((byAccount.get(entry.account_id) ?? 0) + amount));
           continue;
         }
+        if (entry.general_account) {
+          const matching = accounts.filter((account) => String(account.code ?? '').startsWith(entry.general_account)).filter(eligible);
+          if (matching.length) {
+            const share = round(amount / matching.length);
+            matching.forEach((account, index) => {
+              const part = index === matching.length - 1 ? round(amount - share * (matching.length - 1)) : share;
+              byAccount.set(account.id, round((byAccount.get(account.id) ?? 0) + part));
+            });
+            continue;
+          }
+        }
+        unmatched = round(unmatched + amount);
       }
-      unmatched = round(unmatched + amount);
+      if (rate !== 1) {
+        for (const [accId, val] of byAccount) byAccount.set(accId, convertAmount(val));
+      }
+      const planned = entries.reduce((sum, entry) => sum + (Number(entry.planned) || 0), 0);
+      return {
+        id: budgetId,
+        name: budget?.name ?? '',
+        companyId: budgetCompanyId,
+        planned: convertAmount(planned),
+        byAccount,
+        unmatched: convertAmount(unmatched),
+        error: null,
+      };
+    } catch (error) {
+      // A broken budget is reported on its own column: the report itself stays readable.
+      return {
+        id: budgetId,
+        name: budget?.name ?? '',
+        companyId: budgetCompanyId,
+        planned: 0,
+        byAccount: new Map(),
+        unmatched: 0,
+        error: error?.message || 'Could not compute the budget',
+      };
     }
-    return {
-      id: budgetId,
-      name: read(db, 'account.budget', budgetId)?.name ?? '',
-      planned: round(entries.reduce((sum, entry) => sum + (Number(entry.planned) || 0), 0)),
-      byAccount,
-      unmatched,
-    };
   });
 }
 
 /** Filter budget records for reporting (excluding cancelled, and drafts unless includeDraft is true). */
-export function filterReportBudgets(db, { companyId = null, from = null, to = null, budgetId = null, includeDraft = false } = {}) {
+export function filterReportBudgets(db, { companyId = null, companyIds = null, from = null, to = null, budgetId = null, includeDraft = false } = {}) {
   const targetCompanyId = companyId && companyId !== 'all' ? Number(companyId) : null;
+  const targetCompanyIds = Array.isArray(companyIds) ? companyIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : null;
   const targetBudgetId = budgetId ? Number(budgetId) : null;
   return search(db, 'account.budget').filter((b) => {
     if (b.state === 'cancel') return false;
     if (!includeDraft && b.state === 'draft') return false;
     if (targetBudgetId && b.id !== targetBudgetId) return false;
     if (targetCompanyId && b.company_id && b.company_id !== targetCompanyId) return false;
+    if (targetCompanyIds?.length && b.company_id && !targetCompanyIds.includes(b.company_id)) return false;
     if (from && b.date_to && b.date_to < from) return false;
     if (to && b.date_from && b.date_from > to) return false;
     return true;

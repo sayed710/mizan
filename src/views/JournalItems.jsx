@@ -414,8 +414,41 @@ export function JournalItems({ leaf = {} } = {}) {
   const indirectDrill = cashFlowLine
     ? cashFlowIndirectDrill(reportDb, { from, to, company_id: filterCompany, analyticAccountIds, reviewMode: reportMode, code: cashFlowLine })
     : null;
-  const drillItems = directDrill?.items?.length ? directDrill.items : (indirectDrill?.items?.length ? indirectDrill.items : null);
-  const drillByKey = drillItems ? new Map(drillItems.map((item) => [keyOf(item), item.drill_amount])) : null;
+  // A drill without source items keeps its filter active: the list stays empty instead of showing
+  // every journal item of the period. Identical journal lines keep their own share, in order.
+  const drillItems = directDrill ? directDrill.items : (indirectDrill ? indirectDrill.items : null);
+  const drillShares = drillItems ? new Map() : null;
+  for (const item of drillItems ?? []) {
+    const key = keyOf(item);
+    const shares = drillShares.get(key) ?? [];
+    shares.push(Number(item.drill_amount) || 0);
+    drillShares.set(key, shares);
+  }
+  const hasDrill = Boolean(drillShares);
+  const drillUsed = new Map();
+  // The next share of a journal line, so two identical lines keep their own amount.
+  const nextDrillShare = (key) => {
+    const shares = drillShares?.get(key) ?? [];
+    const used = drillUsed.get(key) ?? 0;
+    drillUsed.set(key, used + 1);
+    return shares[used] ?? 0;
+  };
+  // An analytic drill can point at one analytic line: only its own journal line is shown.
+  const analyticLineId = Number(hashParams.get('analyticLine')) || null;
+  const analyticLine = analyticLineId ? read(db, 'account.analytic.line', analyticLineId) : null;
+  const lineCarriesAnalytic = (line, analyticAccountId) => {
+    const distribution = line.analytic_distribution;
+    return distribution && typeof distribution === 'object'
+      ? Object.keys(distribution).some((id) => Number(id) === Number(analyticAccountId))
+      : Number(line.analytic_account_id) === Number(analyticAccountId);
+  };
+  const matchesAnalyticLine = (line) => {
+    if (!analyticLineId) return true;
+    if (!analyticLine) return false;
+    if (analyticLine.move_id && line.move_id !== analyticLine.move_id) return false;
+    if (analyticLine.general_account != null && line.account_id !== analyticLine.general_account) return false;
+    return lineCarriesAnalytic(line, analyticLine.account_id);
+  };
   const agingInterval = Number(hashParams.get('agingInterval')) || 30;
   const agingBasedOn = hashParams.get('agingBasedOn') ?? 'base_on_maturity_date';
   const ageRange = agedKind && agedBucket ? BUCKETS(agingInterval).find(([key]) => key === agedBucket) : null;
@@ -432,7 +465,7 @@ export function JournalItems({ leaf = {} } = {}) {
     const days = Math.floor((new Date(agedCutoff) - new Date(date)) / 864e5);
     return days >= ageRange[2] && days <= ageRange[3];
   };
-  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: drillByKey ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), ...(filterCompany ? { company_id: filterCompany } : {}) });
+  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: hasDrill ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), ...(filterCompany ? { company_id: filterCompany } : {}) });
   const sourceItems = !matchingGroup && analyticAccountIds.length
     ? ((cashFlowAccount || cashFlowSection || cashFlowLine) ? analyticMoveItems(rawItems, analyticAccountIds, db) : filterByAnalytic(rawItems, analyticAccountIds))
     : rawItems;
@@ -449,8 +482,21 @@ export function JournalItems({ leaf = {} } = {}) {
         reviewMode: reportMode,
       })
     : null;
-  const enriched = preTaxItems
-    .filter((line) => matchingGroup || ((!activeAccountIds.length || activeAccountIds.includes(line.account_id)) && (!hasPartnerFilter || (line.partner_id ?? null) === partnerFilter) && (!drillByKey || drillByKey.has(keyOf(line))) && matchesAgedItem(line) && (!taxDrillLines || taxDrillLines.has(line)) && (!reportAccountType || (reportAccountType === 'both' ? ['asset_receivable', 'liability_payable'] : [reportAccountType === 'payable' ? 'liability_payable' : 'asset_receivable']).includes(read(db, 'account.account', line.account_id)?.account_type)) && (hashParams.get('unreconciled') !== '1' || Math.abs(line.amount_residual ?? 0) > 1e-9) && (!journalFilter || line.journal_id === journalFilter) && (!reportJournalIds.length || reportJournalIds.includes(line.journal_id)) && (!moveFilter || (line.move_id === moveFilter && !['line_section', 'line_subsection', 'line_note'].includes(line.display_type))) && (!reconciledOf || (matchesReconciliation && matchesReconciliation(line)))))
+  const filteredPreTax = preTaxItems
+    .filter((line) => matchingGroup || ((!activeAccountIds.length || activeAccountIds.includes(line.account_id)) && (!hasPartnerFilter || (line.partner_id ?? null) === partnerFilter) && (!hasDrill || drillShares.has(keyOf(line))) && matchesAnalyticLine(line) && matchesAgedItem(line) && (!taxDrillLines || taxDrillLines.has(line)) && (!reportAccountType || (reportAccountType === 'both' ? ['asset_receivable', 'liability_payable'] : [reportAccountType === 'payable' ? 'liability_payable' : 'asset_receivable']).includes(read(db, 'account.account', line.account_id)?.account_type)) && (hashParams.get('unreconciled') !== '1' || Math.abs(line.amount_residual ?? 0) > 1e-9) && (!journalFilter || line.journal_id === journalFilter) && (!reportJournalIds.length || reportJournalIds.includes(line.journal_id)) && (!moveFilter || (line.move_id === moveFilter && !['line_section', 'line_subsection', 'line_note'].includes(line.display_type))) && (!reconciledOf || (matchesReconciliation && matchesReconciliation(line)))));
+  const narrowedPreTax = (() => {
+    if (matchingGroup || !analyticLine || !analyticLine.move_id || filteredPreTax.length <= 1) return filteredPreTax;
+    const siblingAnalytic = (db.records['account.analytic.line'] ?? [])
+      .filter((al) => al.move_id === analyticLine.move_id
+        && Number(al.account_id) === Number(analyticLine.account_id)
+        && (analyticLine.general_account == null || al.general_account === analyticLine.general_account))
+      .sort((a, b) => a.id - b.id);
+    const targetIdx = siblingAnalytic.findIndex((al) => al.id === analyticLine.id);
+    return targetIdx >= 0 && siblingAnalytic.length === filteredPreTax.length
+      ? [filteredPreTax[targetIdx]]
+      : filteredPreTax;
+  })();
+  const enriched = narrowedPreTax
     .map((line) => {
       const move = read(db, 'account.move', line.move_id);
       const lineCompanyCurr = findCompanyCurrencyRecord(db, line.company_id);
@@ -480,7 +526,7 @@ export function JournalItems({ leaf = {} } = {}) {
         to_check: move?.to_check === true,
         status: stateField.options.find(([value]) => value === line.move_state)?.[1] ?? '',
         balance: (Number(line.debit) || 0) - (Number(line.credit) || 0),
-        ...(drillByKey ? { drill_amount: drillByKey.get(keyOf(line)) ?? 0 } : {}),
+        ...(hasDrill ? { drill_amount: nextDrillShare(keyOf(line)) } : {}),
         can_create_asset: canCreateAssetFromJournalItem(db, line, move),
       };
     });
@@ -521,7 +567,7 @@ export function JournalItems({ leaf = {} } = {}) {
     ? [filterCompany]
     : (actualCompanyIds.length > 0 ? actualCompanyIds : allowedIds);
   const availableCols = ITEM_COLUMNS.filter((c) => (c.key !== 'analytic_distribution' || anyAnalyticAccountingEnabled(db, scopedCompanyIds)) && (!c.multiCompanyOnly || multiCompany) && (!c.multiCurrencyOnly || multiCurrency));
-  const drillCols = drillByKey ? [{ key: 'drill_amount', label: 'Drill Amount', numeric: true }] : [];
+  const drillCols = hasDrill ? [{ key: 'drill_amount', label: 'Drill Amount', numeric: true }] : [];
   const visibleCols = [...availableCols.filter((c) => !c.optional || isVisible(c.key, c.optional !== 'hide')), ...drillCols];
   const optionalCols = availableCols.filter((c) => c.optional);
   const sumCurrency = companyCurrencyRecord(db, db.settings?.current_company_id);
@@ -532,7 +578,7 @@ export function JournalItems({ leaf = {} } = {}) {
   const totalCredit = sumField(rows, 'credit');
   const totalBalance = roundCurrency(totalDebit - totalCredit, sumCurrency);
   const totalResidual = sumField(rows, 'amount_residual');
-  const totalDrill = drillByKey ? roundCurrency(rows.reduce((sum, l) => sum + (Number(l.drill_amount) || 0), 0), sumCurrency) : null;
+  const totalDrill = hasDrill ? roundCurrency(rows.reduce((sum, l) => sum + (Number(l.drill_amount) || 0), 0), sumCurrency) : null;
   const todayDate = today();
   const enrichedByKey = new Map(enriched.map((line) => [keyOf(line), line]));
   const selectedRows = selected.map((item) => enrichedByKey.get(keyOf(item))).filter(Boolean);
@@ -608,7 +654,7 @@ export function JournalItems({ leaf = {} } = {}) {
       case 'credit': return money(line.credit || 0, null, line._companyCurrency);
       case 'discount_amount_currency': return line.discount_amount_currency != null ? money(line.discount_amount_currency, null, line._isForeign ? line._currency : line._companyCurrency) : '';
       case 'balance': return money(line.balance, null, line._companyCurrency);
-      case 'drill_amount': return money(line.drill_amount ?? 0, null, line._companyCurrency);
+      case 'drill_amount': return money(line.drill_amount ?? 0, null, sumCurrency);
       case 'amount_residual': return line.amount_residual != null ? money(line.amount_residual, null, line._companyCurrency) : '';
       case 'amount_residual_currency': return line._isForeign && line.amount_residual_currency != null ? money(line.amount_residual_currency, null, line._currency) : '';
       default: return cellValue(line, col);
@@ -743,6 +789,9 @@ export function JournalItems({ leaf = {} } = {}) {
         <button className="btn primary" disabled={busy}>{t('Confirm')}</button><button type="button" className="btn" disabled={busy} onClick={() => setAction('')}>{t('Cancel')}</button>
         {error && <p role="alert">{t(error)}</p>}
       </form>}
+      {directDrill && directDrill.exact === false && (
+        <p className="control-panel muted" role="status">{t('This drill does not cover the whole amount')}</p>
+      )}
       {!action && error && <p role="alert" className="control-panel">{t(error)}</p>}
     </>
   );
@@ -767,7 +816,7 @@ export function JournalItems({ leaf = {} } = {}) {
       <div className="list-wrap" style={{ flex: '1 1 auto', minWidth: 0 }}><table className="list report" ref={tableRef}><thead><tr><th className={isPrinting ? 'no-print' : undefined}><input type="checkbox" aria-label={t('Select all')} disabled={busy || !selectableRows.length} checked={allSelected} onChange={(e) => setSelected([...selected.filter((item) => !visibleKeys.has(keyOf(item))), ...(e.target.checked ? selectableRows.map((line) => ({ move_id: line.move_id, line_identity: line.line_identity })) : [])])} />{t('Select')}</th>{visibleCols.map((col) => <th key={col.key} className={col.numeric ? 'num' : undefined}>{t(col.label)}</th>)}<th className="o2m-cols-th no-print"><OptionalColsMenu items={optionalCols.map((c) => ({ key: c.key, label: c.label, defaultVisible: c.optional !== 'hide' }))} optionalState={optionalState} onToggle={toggleCol} /></th></tr></thead>
         <tbody>{[...groups.entries()].map(([key, lines]) => <Fragment key={String(key ?? 'none')}>
           {group && <tr className="group-row"><th className={isPrinting ? 'no-print' : undefined} /><th colSpan={visibleCols.length}>{groupTitle(key, lines)} <span className="count">({lines.length})</span></th><th className="no-print" /></tr>}
-          {lines.map((line) => <tr key={keyOf(line)} className={line.move_state === 'draft' ? 'info' : undefined}>
+          {lines.map((line, lineIdx) => <tr key={`${keyOf(line)}:${lineIdx}`} className={line.move_state === 'draft' ? 'info' : undefined}>
             <td className={isPrinting ? 'no-print' : undefined}><input type="checkbox" aria-label={t('Select journal item {entry}: {account} — {label}', { entry: line.move_name, account: line.account, label: line.name })} disabled={busy || (action === 'Create Asset' && !line.can_create_asset)} checked={selected.some((item) => keyOf(item) === keyOf(line))} onChange={(e) => setSelected(e.target.checked ? [...selected, { move_id: line.move_id, line_identity: line.line_identity }] : selected.filter((item) => keyOf(item) !== keyOf(line)))} /></td>
             {visibleCols.map((col) => <td key={col.key} className={cellClassName(col, line, todayDate)}>{renderCell(line, col)}</td>)}
             <td className="o2m-cols-td no-print" />

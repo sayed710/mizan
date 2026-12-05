@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react';
-import { search } from '../orm.js';
+import { read, search } from '../orm.js';
 import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportLineKey, targetCompanyIds } from '../models/configurableReports.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
@@ -14,6 +14,7 @@ import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analyticplus.js';
+import { STANDARD_PNL_LINES } from '../models/statementReports.js';
 
 export function scaledReportAmount(value, unit = 'decimals') {
   if (value == null) return null;
@@ -26,6 +27,27 @@ export function scaledReportAmount(value, unit = 'decimals') {
 /** Planned amount of a budget for the accounts of a report line. */
 export function budgetAmount(budget, accountRows = []) {
   return accountRows.reduce((sum, row) => sum + (budget.byAccount.get(row.account.id) ?? 0), 0);
+}
+
+const pnlSpecByCode = new Map(STANDARD_PNL_LINES.map((line) => [line.code, line]));
+
+/** The account type a Profit and Loss leaf line selects, when it selects one. */
+export function lineAccountType(line) {
+  const spec = pnlSpecByCode.get(line?.inline_code ?? line?.code);
+  const formula = String(spec?.formula ?? '');
+  return /^type:[a-z_]+$/.test(formula) ? formula.slice(5) : null;
+}
+
+/** The signed terms of a report line formula, e.g. "OPINC - COR". */
+export function formulaTerms(formula) {
+  const parts = String(formula ?? '').split(/\s*([+-])\s*/);
+  const terms = [];
+  for (let index = 0; index < parts.length; index += 2) {
+    const code = parts[index].trim();
+    if (!code) continue;
+    terms.push({ code, sign: index > 0 && parts[index - 1] === '-' ? -1 : 1 });
+  }
+  return terms;
 }
 
 export function linePercentage(value, base) {
@@ -246,8 +268,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     (a) => !a.company_id || (statementKind ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
   );
   // Odoo's Profit and Loss "Budgets" option: budget and achievement columns next to the report amounts.
+  // The budgets follow the selected companies: an all-company report shows every selected budget.
   const availableBudgets = statementKind === 'pnl'
-    ? filterReportBudgets(companyDb, { companyId: primaryCompanyId, includeDraft: false })
+    ? filterReportBudgets(companyDb, { companyIds: statementKind ? companyIds : null, includeDraft: false })
     : [];
   const activeBudgetIds = availableBudgets.filter((budget) => budgetIds.includes(budget.id)).map((budget) => budget.id);
   let data = null;
@@ -284,10 +307,83 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       computeError = error?.message || 'Could not compute report';
     }
   }
-  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError;
-  const budgetColumns = activeBudgetIds.length && data
-    ? profitAndLossBudgetColumns(db, { budgetIds: activeBudgetIds, period, company_id: primaryCompanyId, analyticAccountIds })
-    : [];
+  // A broken budget never takes the report down: it is reported on its own column.
+  let budgetColumns = [];
+  let budgetError = null;
+  if (activeBudgetIds.length && data) {
+    try {
+      budgetColumns = profitAndLossBudgetColumns(db, { budgetIds: activeBudgetIds, period, company_id: primaryCompanyId, analyticAccountIds });
+    } catch (error) {
+      console.error('Could not compute the budget columns:', error, { budgetIds: activeBudgetIds, period });
+      budgetError = error?.message || 'Could not compute the budget';
+    }
+    budgetError = budgetError ?? budgetColumns.find((budget) => budget.error)?.error ?? null;
+  }
+  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError;
+  // The report lines, indexed by their code, resolve the budget of a formula line from its terms.
+  const rowsByCode = new Map();
+  for (const line of data?.rows ?? []) {
+    for (const code of [line.code, line.inline_code].filter(Boolean)) if (!rowsByCode.has(code)) rowsByCode.set(code, line);
+  }
+  /** The accounts a report line covers in a budget: its own account type, or the accounts of its terms. */
+  const budgetAccountIds = (budget, line, seen = new Set()) => {
+    if (!budget || !line) return [];
+    const accountType = lineAccountType(line);
+    if (accountType) {
+      return [...budget.byAccount.keys()].filter((id) => read(db, 'account.account', id)?.account_type === accountType);
+    }
+    const terms = formulaTerms(line.formula);
+    if (!terms.length) return [];
+    const ids = new Set();
+    for (const term of terms) {
+      if (seen.has(term.code)) continue;
+      const next = new Set(seen);
+      next.add(term.code);
+      for (const id of budgetAccountIds(budget, rowsByCode.get(term.code), next)) ids.add(id);
+    }
+    return [...ids];
+  };
+  /** The planned amount of a budget for a report line, its formula terms keeping their signs. */
+  const budgetAmountForLine = (budget, line, seen = new Set()) => {
+    if (!budget || !line) return 0;
+    const accountType = lineAccountType(line);
+    if (accountType) {
+      return budgetAccountIds(budget, line).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
+    }
+    const terms = formulaTerms(line.formula);
+    if (!terms.length) return budgetAmount(budget, line.accountRows ?? []);
+    return (line.sign ?? 1) * terms.reduce((sum, term) => {
+      if (seen.has(term.code)) return sum;
+      const next = new Set(seen);
+      next.add(term.code);
+      return sum + term.sign * budgetAmountForLine(budget, rowsByCode.get(term.code), next);
+    }, 0);
+  };
+  /** A planned account without postings still belongs to its report line. */
+  const withBudgetAccounts = (line) => {
+    if (!line?.foldable || !budgetColumns.length) return line;
+    const known = new Set((line.accountRows ?? []).map((entry) => entry.account.id));
+    const extra = [];
+    for (const budget of budgetColumns) {
+      for (const id of budgetAccountIds(budget, line)) {
+        if (known.has(id)) continue;
+        const account = read(db, 'account.account', id);
+        if (!account) continue;
+        known.add(id);
+        extra.push({ account, values: (line.values ?? []).map(() => 0), variance: line.variance ? { amount: 0, pct: null } : null });
+      }
+    }
+    if (!extra.length) return line;
+    const accountRows = [...line.accountRows, ...extra]
+      .sort((a, b) => String(a.account.code ?? '').localeCompare(String(b.account.code ?? '')));
+    return { ...line, accountRows };
+  };
+  if (data) data.rows = data.rows.map((line) => withBudgetAccounts(line));
+  /** The accounts a hierarchy group covers, its descendants included. */
+  const groupAccountIds = (node) => {
+    if (!node.group) return node.account ? [node.account.id] : [];
+    return (node.children ?? []).flatMap((child) => groupAccountIds(child));
+  };
 
   const expandableCodes = data ? data.rows.filter(isExpandableLine).flatMap((line) => {
     const keys = [reportLineKey(line)];
@@ -555,7 +651,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                       </td>
                       <RowCells values={displayPeriodArray(line.values, reversePeriods)} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
                       {budgetColumns.map((budget) => {
-                        const amount = budgetAmount(budget, line.accountRows);
+                        const amount = budgetAmountForLine(budget, line);
                         const percentage = linePercentage(line.values[0], amount);
                         return (
                           <Fragment key={`budget-${budget.id}`}>
@@ -569,6 +665,16 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                       <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
                         <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
                         <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        {budgetColumns.map((budget) => {
+                          const amount = groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
+                          const percentage = linePercentage(acc.values[0], amount);
+                          return (
+                            <Fragment key={`budget-${budget.id}`}>
+                              <td className="num">{amount ? money(amount) : ''}</td>
+                              <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                            </Fragment>
+                          );
+                        })}
                       </tr>
                     ) : (
                       <tr
@@ -600,6 +706,18 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                   </Fragment>
                 );
               })}
+              {budgetColumns.some((budget) => budget.unmatched) && (
+                <tr className="rep-detail">
+                  <td>{t('Plans without a profit and loss account')}</td>
+                  {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
+                  {budgetColumns.map((budget) => (
+                    <Fragment key={`budget-unmatched-${budget.id}`}>
+                      <td className="num">{budget.unmatched ? money(budget.unmatched) : ''}</td>
+                      <td className="num" />
+                    </Fragment>
+                  ))}
+                </tr>
+              )}
             </tbody>
             {budgetColumns.length > 0 && (
               <tfoot>
