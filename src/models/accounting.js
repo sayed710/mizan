@@ -422,6 +422,26 @@ export function selfBillingSequenceName(db, journal, move) {
   return result;
 }
 
+/** Extract the commercial partner id encoded in a self-billing move name, falling back to the move partner. */
+function selfBillingIssuedPartnerId(db, journal, move) {
+  const name = move?.name;
+  if (name && name !== '/' && journal?.code) {
+    const refund = isRefund(move) && Boolean(journal.refund_sequence);
+    const prefixes = refund
+      ? [`R${journal.code}`, journal.code]
+      : (isRefund(move) ? [journal.code, `R${journal.code}`] : [journal.code]);
+    for (const prefix of prefixes) {
+      if (!name.startsWith(prefix)) continue;
+      const match = /^(\d{5,})\//.exec(name.slice(prefix.length));
+      if (match) {
+        const id = Number(match[1]);
+        if (Number.isSafeInteger(id) && id > 0) return id;
+      }
+    }
+  }
+  return commercialPartnerId(db, move?.partner_id);
+}
+
 /** Resolve the sequence prefix and next number field to use for posting an invoice or credit note. */
 export function journalInvoiceSequence(journal, move, db = null) {
   if (journal?.is_self_billing) {
@@ -5684,7 +5704,7 @@ export const accountingModels = {
       const numberedSelfBillingJournal = (before?.state === 'posted' || (before?.name && before.name !== '/'))
         && (before.journal_id ?? after.journal_id) != null ? read(db, 'account.journal', before.journal_id ?? after.journal_id) : null;
       if (numberedSelfBillingJournal?.is_self_billing && before?.partner_id != null && (after.partner_id ?? null) !== (before.partner_id ?? null)) {
-        const numberedPartner = commercialPartnerId(db, before.partner_id);
+        const numberedPartner = selfBillingIssuedPartnerId(db, numberedSelfBillingJournal, before);
         if (numberedPartner != null && commercialPartnerId(db, after.partner_id) !== numberedPartner) {
           return 'A self-billing bill cannot change partner once its number is issued';
         }

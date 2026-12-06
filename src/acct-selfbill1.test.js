@@ -914,3 +914,76 @@ test('a self-billing bill posted together with a journal code update is numbered
     /Self Billing cannot change after entries are posted/i,
   );
 });
+
+test('contact moving to another company after numbering keeps partner freeze anchored to the issued number', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+
+  const origCoRes = create(db, 'res.partner', { name: 'Original Co', is_company: true, supplier_rank: 1 });
+  const movedContactRes = create(origCoRes.db, 'res.partner', { name: 'Moved Contact', parent_id: origCoRes.id, supplier_rank: 1 });
+  const origOtherContactRes = create(movedContactRes.db, 'res.partner', { name: 'Original Co Other Contact', parent_id: origCoRes.id, supplier_rank: 1 });
+  const newCoRes = create(origOtherContactRes.db, 'res.partner', { name: 'New Co', is_company: true, supplier_rank: 1 });
+  const newCoContactRes = create(newCoRes.db, 'res.partner', { name: 'New Co Contact', parent_id: newCoRes.id, supplier_rank: 1 });
+  db = newCoContactRes.db;
+
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBMOVE' });
+  db = sbRes.db;
+  const origCoPad = String(origCoRes.id).padStart(5, '0');
+
+  const draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: movedContactRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Consulting', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(draft.db, draft.id);
+  const billId = draft.id;
+  const issuedName = read(db, 'account.move', billId).name;
+  assert.equal(issuedName, `SBMOVE${origCoPad}/2026/12/0001`);
+
+  // The contact moves to New Co after the bill was numbered for Original Co.
+  db = write(db, 'res.partner', movedContactRes.id, { parent_id: newCoRes.id });
+
+  // Reset the bill to draft; its number still belongs to Original Co.
+  const drafted = resetMove(db, billId).db;
+  assert.equal(read(drafted, 'account.move', billId).name, issuedName);
+
+  // Switching to New Co or another contact at New Co is refused (both via ORM and via diffDb + applyDiff).
+  assert.throws(
+    () => write(drafted, 'account.move', billId, { partner_id: newCoRes.id }),
+    /cannot change partner once its number is issued/i,
+  );
+  assert.throws(
+    () => write(drafted, 'account.move', billId, { partner_id: newCoContactRes.id }),
+    /cannot change partner once its number is issued/i,
+  );
+  const forgedToNewCo = {
+    ...drafted,
+    records: {
+      ...drafted.records,
+      'account.move': drafted.records['account.move'].map((m) => (m.id === billId ? { ...m, partner_id: newCoContactRes.id } : m)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(drafted, diffDb(drafted, forgedToNewCo)),
+    /cannot change partner once its number is issued/i,
+  );
+
+  // Switching to another contact of the originally numbered company (Original Co) is allowed via ORM and diffDb + applyDiff.
+  const ormSwitched = write(drafted, 'account.move', billId, { partner_id: origOtherContactRes.id });
+  assert.equal(read(ormSwitched, 'account.move', billId).partner_id, origOtherContactRes.id);
+
+  const syncedSwitched = applyDiff(drafted, diffDb(drafted, ormSwitched));
+  assert.equal(read(syncedSwitched, 'account.move', billId).partner_id, origOtherContactRes.id);
+
+  // Once switched back to Original Co's contact, switching to the moved contact (now at New Co) is refused too.
+  assert.throws(
+    () => write(syncedSwitched, 'account.move', billId, { partner_id: movedContactRes.id }),
+    /cannot change partner once its number is issued/i,
+  );
+
+  const reposted = postMove(syncedSwitched, billId);
+  assert.equal(read(reposted, 'account.move', billId).name, issuedName);
+});
