@@ -1674,7 +1674,8 @@ export function activateDepreciation(db, asset, { date = today(), newAccountAsse
     salvage_value: asset.salvage_value ?? 0, already_depreciated: 0, state: 'draft', depreciation_ids: [],
     company_id: company, journal_id: targetModel?.journal_id ?? asset.journal_id, account_asset_id: target,
     model_id: targetModel?.id ?? null,
-    account_depreciation_id: targetModel?.account_depreciation_id ?? asset.account_depreciation_id, account_depreciation_expense_id: targetModel?.account_depreciation_expense_id ?? asset.account_depreciation_expense_id,
+    account_depreciation_id: targetModel?.account_depreciation_id ?? targetAccount?.asset_depreciation_account_id ?? asset.account_depreciation_id,
+    account_depreciation_expense_id: targetModel?.account_depreciation_expense_id ?? targetAccount?.asset_expense_account_id ?? asset.account_depreciation_expense_id,
     method: targetModel?.method ?? asset.method, method_number: targetModel?.method_number ?? (remaining.length || asset.method_number), method_period: targetModel?.method_period ?? asset.method_period,
     method_progress_factor: targetModel?.method_progress_factor ?? asset.method_progress_factor, prorata: targetModel?.prorata ?? asset.prorata, analytic_distribution: asset.analytic_distribution,
   });
@@ -1937,10 +1938,15 @@ export const assetModels = {
       const company = vals?.company_id ?? (db ? currentCompany(db) : 1);
       const rawModel = vals?.model_id && read(db, 'account.asset.model', vals.model_id);
       const model = rawModel && (!rawModel.company_id || rawModel.company_id === company) ? rawModel : null;
+      const assetAccount = !model && vals?.account_asset_id && db ? read(db, 'account.account', vals.account_asset_id) : null;
       const parent = vals?.parent_id && db ? read(db, 'account.asset', vals.parent_id) : null;
       const rawJournal = model?.journal_id ? read(db, 'account.journal', model.journal_id) : null;
       const modelJournal = rawJournal?.type === 'general' && (!rawJournal.company_id || rawJournal.company_id === company) ? model.journal_id : null;
       const modelDefaults = model ? Object.fromEntries(['method', 'method_number', 'method_period', 'method_progress_factor', 'method_mode', 'method_rate', 'prorata', 'prorata_computation_type', 'prorata_date', 'account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id', 'analytic_distribution'].filter((key) => model[key] !== undefined).map((key) => [key, model[key]])) : {};
+      const accountDefaults = !model && assetAccount ? {
+        ...(assetAccount.asset_depreciation_account_id ? { account_depreciation_id: assetAccount.asset_depreciation_account_id } : {}),
+        ...(assetAccount.asset_expense_account_id ? { account_depreciation_expense_id: assetAccount.asset_expense_account_id } : {}),
+      } : {};
       if (modelJournal) modelDefaults.journal_id = modelJournal;
       const defaultJournal = !vals?.journal_id && !modelDefaults.journal_id ? (journalId(db, 'MISC', company) ?? null) : null;
       const computation = vals?.prorata_computation_type
@@ -1957,6 +1963,7 @@ export const assetModels = {
       return {
         company_id: company,
         ...(defaultJournal ? { journal_id: defaultJournal } : {}),
+        ...accountDefaults,
         ...modelDefaults,
         prorata_computation_type: computation,
         prorata: vals?.prorata ?? (computation !== 'none'),
@@ -1979,6 +1986,15 @@ export const assetModels = {
         const currentJournal = r.journal_id ? read(db, 'account.journal', r.journal_id) : null;
         if (!currentJournal || (currentJournal.company_id && currentJournal.company_id !== company)) {
           return { journal_id: journalId(db, 'MISC', company) ?? null };
+        }
+      }
+      if (key === 'account_asset_id' && r.account_asset_id && !r.model_id && (!r.state || r.state === 'draft')) {
+        const account = read(db, 'account.account', r.account_asset_id);
+        if (account) {
+          return {
+            ...(account.asset_depreciation_account_id ? { account_depreciation_id: account.asset_depreciation_account_id } : {}),
+            ...(account.asset_expense_account_id ? { account_depreciation_expense_id: account.asset_expense_account_id, account_expense_id: account.asset_expense_account_id } : {}),
+          };
         }
       }
       if (key === 'model_id' && r.model_id) {
