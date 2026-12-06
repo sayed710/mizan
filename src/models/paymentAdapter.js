@@ -288,7 +288,7 @@ export function processPaymentWebhook(db, { providerCode = null, rawBody = null,
     let createdPayment;
     if (due > 0) {
       const priorPaymentIds = new Set((db.records['account.payment'] ?? []).map((p) => p.id));
-      settledDb = registerPayment(db, move, { amount: expectedAmount, date: paymentDate, journal_id: resolvedJournal.id }).db;
+      settledDb = registerPayment(db, move, { amount: expectedAmount, date: paymentDate, journal_id: resolvedJournal.id, withhold: 'payment' }).db;
       createdPayment = (settledDb.records['account.payment'] ?? []).find(
         (p) => !priorPaymentIds.has(p.id) && p.state === 'posted' && (p.company_id ?? 1) === (move.company_id ?? 1),
       );

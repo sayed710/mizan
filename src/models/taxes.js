@@ -147,6 +147,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
     tax_include: taxPriceInclude(db, tax, companyId),
     tax_cash_basis: tax.tax_exigibility === 'on_payment',
     tax_name: tax.name,
+    ...(tax.is_withholding_tax ? { tax_is_withholding: true } : {}),
     ...(tax.invoice_legal_notes ? { invoice_legal_notes: tax.invoice_legal_notes } : {}),
     invoice_repartition_line_ids: invRepart,
     refund_repartition_line_ids: refRepart,
@@ -166,7 +167,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
 };
 
 /** Replace all snapshot fields when merging a newly selected tax into a line. */
-export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_sequence: 1, tax_invoice_label: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
+export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
 
 /** Distinct legal notes captured on taxable invoice lines and their tax components. */
 export function invoiceTaxLegalNotes(lines) {
@@ -273,13 +274,14 @@ export function resolveLineTaxes(l) {
   if (Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
     return [...l.tax_breakdown].sort((a, b) => (Number(a.tax_sequence ?? 1) - Number(b.tax_sequence ?? 1)) || ((a.tax_id ?? 0) - (b.tax_id ?? 0)));
   }
-  if (l.tax_id || l.tax_name || (Number(l.tax) || 0) !== 0 || l.tax_cash_basis || l.invoice_repartition_line_ids?.length || l.refund_repartition_line_ids?.length) {
+  if (l.tax_id || l.tax_name || (Number(l.tax) || 0) !== 0 || l.tax_cash_basis || l.tax_is_withholding || l.invoice_repartition_line_ids?.length || l.refund_repartition_line_ids?.length) {
     return [{
       tax_id: l.tax_id ?? null,
       tax: Number(l.tax) || 0,
       tax_type: l.tax_type || 'percent',
       tax_include: !!l.tax_include,
       tax_cash_basis: !!l.tax_cash_basis,
+      tax_is_withholding: !!l.tax_is_withholding,
       tax_name: l.tax_name || '',
       ...(l.tax_invoice_label ? { tax_invoice_label: l.tax_invoice_label } : {}),
       ...(l.tax_group_id != null ? { tax_group_id: l.tax_group_id } : {}),
@@ -489,8 +491,13 @@ export function entryTaxRepartitionSide(tax, baseSide) {
 /** Name a tax goes by on journal items and in the tax return: the tax's own name, else its rate. */
 export const taxLabel = (l) => l.tax_name || `${Number(l.tax) || 0}%`;
 
-/** Invoice-facing label for a tax or snapshot: its invoice label when set, else its tax label. */
-export const taxInvoiceLabel = (l) => (l ? String(l.tax_invoice_label ?? l.invoice_label ?? '').trim() || l.name || taxLabel(l) : '');
+/** Invoice-facing label for a tax or snapshot: its invoice label when set, else its tax label (withholding taxes do not fall back to name). */
+export const taxInvoiceLabel = (l) => {
+  if (!l) return '';
+  const invLabel = String(l.tax_invoice_label ?? l.invoice_label ?? '').trim();
+  if (l.tax_is_withholding || l.is_withholding_tax) return invLabel;
+  return invLabel || l.name || taxLabel(l);
+};
 
 /** Comma-joined invoice-facing tax labels for a line, resolving tax_ids/tax_id via snapshots and tax records, else plain rate. */
 export function lineTaxDisplay(db, l) {
@@ -504,23 +511,28 @@ export function lineTaxDisplay(db, l) {
       .map((b) => [Number(b.tax_id), b]),
   );
   if (ids.length) {
+    let resolvedAny = false;
     const labels = ids.map((rawId) => {
       const id = Number(rawId);
       const breakdownSnap = breakdownById.get(id);
-      if (breakdownSnap) return taxInvoiceLabel(breakdownSnap);
-      if (Number(l.tax_id) === id) {
-        const lineSnap = String(l.tax_invoice_label ?? '').trim() || l.tax_name;
-        if (lineSnap) return lineSnap;
+      if (breakdownSnap) {
+        resolvedAny = true;
+        return taxInvoiceLabel(breakdownSnap);
+      }
+      if (Number(l.tax_id) === id && (l.tax_invoice_label || l.tax_name || l.tax_is_withholding)) {
+        resolvedAny = true;
+        return l.tax_is_withholding ? String(l.tax_invoice_label ?? '').trim() : (String(l.tax_invoice_label ?? '').trim() || l.tax_name);
       }
       const tax = db ? read(db, 'account.tax', id) : null;
+      if (tax) resolvedAny = true;
       return tax ? taxInvoiceLabel(tax) : '';
     }).filter(Boolean);
-    if (labels.length) return labels.join(', ');
+    if (labels.length || resolvedAny) return labels.join(', ');
   }
   if (Array.isArray(l.tax_breakdown) && l.tax_breakdown.length) {
-    const labels = l.tax_breakdown.map((t) => taxInvoiceLabel(t)).filter(Boolean);
-    if (labels.length) return labels.join(', ');
+    return l.tax_breakdown.map((t) => taxInvoiceLabel(t)).filter(Boolean).join(', ');
   }
+  if (l.tax_is_withholding) return String(l.tax_invoice_label ?? '').trim();
   const snapLabel = String(l.tax_invoice_label ?? '').trim() || l.tax_name;
   if (snapLabel) return snapLabel;
   if (Number.isFinite(Number(l.tax)) && Number(l.tax) !== 0) {
@@ -549,12 +561,12 @@ export const taxAmount = (base, t) => {
  * price-included taxes, include_base_amount / is_base_affected, group taxes, fixed taxes,
  * and round_per_line vs round_globally).
  */
-export function computeLineTaxes(l, { currency = null, roundingMethod = null, side = 'invoice' } = {}) {
+export function computeLineTaxes(l, { currency = null, roundingMethod = null, side = 'invoice', includeWithholding = false } = {}) {
   const roundPerLine = roundingMethod === 'round_per_line';
   if (!l || isSectionOrNote(l)) return { untaxed: 0, tax: 0, total: 0, taxes: [] };
   const qty = Number(l.qty) || 0;
   const g = gross(l);
-  const specs = resolveLineTaxes(l);
+  const specs = resolveLineTaxes(l).filter((t) => includeWithholding || !t.tax_is_withholding);
   if (!specs.length) {
     const base = roundPerLine ? roundCurrency(g, currency) : g;
     return { untaxed: base, tax: 0, total: base, taxes: [] };
@@ -922,6 +934,12 @@ export const taxModels = {
     guard: (db, before, after) => {
       const countryError = countryReferenceError(db, after);
       if (countryError) return countryError;
+      if (after.is_withholding_tax) {
+        if (['group', 'division'].includes(after.amount_type)) return 'Withholding taxes cannot use Group of Taxes or Percentage of Price Tax Included computation';
+        if (after.tax_exigibility !== 'on_invoice') return 'Withholding taxes must use Based on Invoice tax exigibility';
+        if (after.price_include_override !== 'tax_excluded') return 'Withholding taxes must use Tax Excluded';
+        if (Number(after.amount) > 0) return 'Withholding taxes cannot have a positive amount';
+      }
       // An on-payment tax cannot post without its transition account, so it is required when saving.
       if (after.cash_basis_transition_account_id || after.tax_exigibility === 'on_payment') {
         try { configuredAccount(db, after.cash_basis_transition_account_id, after.company_id, 'cash basis transition', after.name); } catch (error) { return error.message; }
@@ -958,6 +976,9 @@ export const taxModels = {
       if (after.price_include_override != null && after.price_include_override !== '' && !['tax_included', 'tax_excluded'].includes(after.price_include_override)) {
         return 'Select a valid price include override';
       }
+      if (after.withholding_sequence_next_number != null && (!Number.isInteger(Number(after.withholding_sequence_next_number)) || Number(after.withholding_sequence_next_number) < 1)) {
+        return 'Next withholding sequence number must be at least 1';
+      }
       if (after.amount_type === 'division' && !(Number(after.amount) < 100)) return 'A percentage of price tax included must be below 100%';
       if (after.amount_type === 'group') {
         const children = after.children_tax_ids ?? [];
@@ -986,6 +1007,13 @@ export const taxModels = {
         ],
       },
       amount: { type: 'float', label: 'Amount', tracking: true },
+      is_withholding_tax: {
+        type: 'boolean',
+        label: 'Withhold',
+        help: 'If enabled, this tax will not affect the amount due until applied via the Pay button.',
+        tracking: true,
+        hideWhen: (r) => !(Number(r?.amount) < 0 || r?.is_withholding_tax),
+      },
       children_tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Child Taxes' },
       description: { type: 'text', label: 'Description', optional: 'show' },
       type_tax_use: { type: 'selection', label: 'Tax Type', tracking: true, options: TAX_TYPES },
@@ -1033,6 +1061,17 @@ export const taxModels = {
       },
       tax_group_id: { type: 'many2one', relation: 'account.tax.group', label: 'Tax Group', domain: (g, tax) => !g.company_id || g.company_id === (tax?.company_id ?? 1) },
       country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      withholding_sequence_prefix: {
+        type: 'char',
+        label: 'Withholding Sequence Prefix',
+        help: 'Optional prefix used to number withholding lines.',
+        hideWhen: (r) => !r?.is_withholding_tax,
+      },
+      withholding_sequence_next_number: {
+        type: 'integer',
+        label: 'Next Withholding Number',
+        hideWhen: (r) => !r?.is_withholding_tax,
+      },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },
       invoice_repartition_line_ids: repartitionField('Distribution for Invoices'),
       refund_repartition_line_ids: repartitionField('Distribution for Refunds'),
@@ -1052,6 +1091,9 @@ export const taxModels = {
       price_include_override: null,
       include_base_amount: false,
       is_base_affected: true,
+      is_withholding_tax: false,
+      withholding_sequence_prefix: '',
+      withholding_sequence_next_number: 1,
       analytic: false,
       active: true,
       ...defaultTaxRepartitionLines(null, []),
@@ -1063,6 +1105,12 @@ export const taxModels = {
         nextVals.price_include_override = normalized;
       }
       delete nextVals.price_include;
+      if (nextVals.is_withholding_tax) {
+        if (nextVals.tax_exigibility === undefined) nextVals.tax_exigibility = 'on_invoice';
+        if (nextVals.price_include_override === undefined || nextVals.price_include_override === null) nextVals.price_include_override = 'tax_excluded';
+        if (nextVals.amount === undefined) nextVals.amount = -14;
+        else if (Number(nextVals.amount) > 0) nextVals.amount = -Number(nextVals.amount);
+      }
       return {
         db,
         vals: {
@@ -1107,7 +1155,22 @@ export const taxModels = {
         ...(refLines ? {} : { refund_repartition_line_ids: defaultTaxRepartitionLines(null, [], null, db).refund_repartition_line_ids }),
       };
     },
-    onchange: () => ({}),
+    onchange: (r, field) => {
+      if (field === 'is_withholding_tax') {
+        if (r?.is_withholding_tax) {
+          return {
+            tax_exigibility: 'on_invoice',
+            price_include_override: 'tax_excluded',
+            ...(Number(r.amount) > 0 ? { amount: -Number(r.amount) } : {}),
+          };
+        }
+        if (Number(r?.amount) < 0) return { amount: Math.abs(Number(r.amount)) };
+      }
+      if (field === 'amount' && r?.is_withholding_tax && Number(r.amount) > 0) {
+        return { is_withholding_tax: false };
+      }
+      return {};
+    },
     sort: (a, b) => (a.sequence ?? 1) - (b.sequence ?? 1) || (a.id ?? 0) - (b.id ?? 0),
     searchFields: ['name', 'description', 'amount', 'company_id', 'fiscal_position_ids'],
     groupBys: ['company_id', 'type_tax_use', 'tax_scope', 'fiscal_position_ids'],
@@ -1125,7 +1188,7 @@ export const taxModels = {
     form: {
       title: 'name',
       groups: (r) => [
-        ['amount_type', 'amount', ...(r?.amount_type === 'group' ? ['children_tax_ids'] : [])],
+        ['amount_type', 'amount', 'is_withholding_tax', ...(r?.amount_type === 'group' ? ['children_tax_ids'] : [])],
         // Odoo 20 configures substitutions with Fiscal Position x Replaces; per-position rows exist only on upgraded taxes.
         ['type_tax_use', 'tax_scope', 'fiscal_position_ids', 'original_tax_ids', ...(r?.fiscal_position_mapping_ids?.length ? ['fiscal_position_mapping_ids'] : [])],
       ],
@@ -1140,7 +1203,7 @@ export const taxModels = {
         {
           label: 'Advanced Options',
           groups: [
-            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id'],
+            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id', 'withholding_sequence_prefix', 'withholding_sequence_next_number'],
             ['price_include_override', 'include_base_amount', 'is_base_affected', 'active', 'tax_exigibility', 'cash_basis_transition_account_id'],
           ],
         },

@@ -328,6 +328,7 @@ const CONTROL_FIELDS = [
   'account_journal_suspense_account_id', 'transfer_account_id',
   'income_currency_exchange_account_id', 'expense_currency_exchange_account_id',
   'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id',
+  'withholding_tax_base_account_id',
   'current_year_earnings_account_id', 'opening_equity_account_id',
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
@@ -608,7 +609,7 @@ function companyGuard(db, before, r, ctx) {
     const err = companyAccountError(db, r.down_payment_account_id, r.id, 'Select an active down payment account for this company');
     if (err) return err;
   }
-  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
     if (err) return err;
@@ -1026,6 +1027,12 @@ export const companyModels = {
       expense_currency_exchange_account_id: { type: 'many2one', relation: 'account.account', label: 'Currency Exchange Loss Account' },
       expense_early_payment_discount_account_id: { type: 'many2one', relation: 'account.account', label: 'Early Payment Discount Expense Account' },
       income_early_payment_discount_account_id: { type: 'many2one', relation: 'account.account', label: 'Early Payment Discount Income Account' },
+      withholding_tax_base_account_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Withholding Tax Base',
+        domain: (a) => !['asset_cash', 'liability_credit_card', 'off_balance'].includes(a.account_type),
+      },
       resource_calendar_id: { type: 'many2one', relation: 'resource.calendar', label: 'Default Working Calendar' },
       parent_id: { type: 'many2one', relation: 'res.company', label: 'Parent Company' },
       email: { type: 'char', label: 'Email' }, phone: { type: 'char', label: 'Phone' },

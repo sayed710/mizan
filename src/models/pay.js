@@ -19,6 +19,7 @@ import { companyFilter, currentCompany, recipientBankCompanyError } from './comp
 import { defaultPaymentMethodLineId, isMethodLineJournal, partnerPaymentMethodDefaults, paymentMethodLineError, preferredPaymentMethodLine } from './paymentmethod.js';
 import { openActivitiesText } from './mail.js';
 import { hasMultiCurrency } from './money.js';
+import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingNetResidual, moveWithholdingResidual, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingPaymentError, withholdingTaxUseFor } from './withholding.js';
 
 const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
@@ -459,9 +460,18 @@ export function postPayment(db, p) {
     if (!invoice || invoice.state !== 'posted' || !isInvoice(invoice)) throw new Error('Only posted invoices and bills can be paid');
     if (invoiceAfterPayment(invoice, date)) throw new Error(`The payment date cannot be before the invoice date of ${invoice.name}`);
   }
-  const resolvedJournal = paymentJournal(db, currentPayment.journal_id, currentPayment.company_id ?? 1);
+  const withholdOnly = currentPayment.withhold === 'withhold';
+  const payCompanyId = currentPayment.company_id ?? 1;
+  const selectedJ = currentPayment.journal_id ? read(db, 'account.journal', currentPayment.journal_id) : null;
+  const fallbackGeneralJ = withholdOnly && !currentPayment.journal_id
+    ? search(db, 'account.journal').find((j) => j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === payCompanyId))
+    : null;
+  const effectiveJournalRec = fallbackGeneralJ ?? selectedJ;
+  const resolvedJournal = withholdOnly && effectiveJournalRec?.type === 'general' && effectiveJournalRec.active !== false && (!effectiveJournalRec.company_id || effectiveJournalRec.company_id === payCompanyId)
+    ? { id: effectiveJournalRec.id, code: effectiveJournalRec.code, accountId: null }
+    : paymentJournal(db, currentPayment.journal_id, payCompanyId);
   const resolvedJournalRec = read(db, 'account.journal', resolvedJournal.id);
-  if (isMethodLineJournal(resolvedJournalRec)) {
+  if (!(withholdOnly && resolvedJournalRec?.type === 'general') && isMethodLineJournal(resolvedJournalRec)) {
     if (!currentPayment.payment_method_line_id) throw new Error('Please define a payment method line on your payment.');
     const lineErr = paymentMethodLineError(db, { ...currentPayment, journal_id: resolvedJournal.id });
     if (lineErr) throw new Error(lineErr);
@@ -473,6 +483,8 @@ export function postPayment(db, p) {
       journalId: resolvedJournal.id,
       memo: currentPayment.memo,
       currencyId: currentPayment.currency_id ?? invoice.currency_id ?? companyCurrencyRecord(db, invoice.company_id)?.id,
+      withhold: currentPayment.withhold ?? 'payment',
+      withholdingLines: currentPayment.withholding_line_ids ?? [],
       ...(currentPayment.check_number != null ? { checkNumber: currentPayment.check_number } : {}),
       ...(currentPayment.partner_bank_id ? { partnerBankId: currentPayment.partner_bank_id } : {}),
       ...(currentPayment.payment_method_line_id ? { paymentMethodLineId: currentPayment.payment_method_line_id } : {}),
@@ -485,8 +497,8 @@ export function postPayment(db, p) {
   const isTaxOrDirect = currentPayment.is_tax_payment || currentPayment.return_id || currentPayment.destination_account_id || currentPayment.destination_account_code;
   const inbound = currentPayment.payment_type === 'inbound';
   const journal = read(db, 'account.journal', via.id);
-  const outstanding = outstandingAccount(db, journal, currentPayment.company_id ?? 1, inbound, currentPayment.payment_method_line_id);
-  const liquidity = outstanding ?? via.accountId;
+  const outstanding = withholdOnly ? null : outstandingAccount(db, journal, payCompanyId, inbound, currentPayment.payment_method_line_id);
+  const liquidity = withholdOnly ? null : (outstanding ?? via.accountId);
   let taxClosing = null;
   if (currentPayment.return_id || currentPayment.is_tax_payment) {
     const ret = read(db, 'account.return', currentPayment.return_id);
@@ -530,31 +542,62 @@ export function postPayment(db, p) {
   const amount = isForeignCurrency
     ? toCompany(db, currentPayment.currency_id, rawAmount, date, currentPayment.company_id)
     : companyRound(rawAmount);
-  const payCurrency = isForeignCurrency ? read(db, 'res.currency', currentPayment.currency_id) : null;
+  const payCurrency = isForeignCurrency ? read(db, 'res.currency', currentPayment.currency_id) : companyCurrency;
   const foreignDocAmount = isForeignCurrency ? roundCurrency(rawAmount, payCurrency) : null;
+  const effectiveWithhold = currentPayment.withhold ?? 'payment';
+  const rawWhLines = effectiveWithhold === 'payment' ? [] : (currentPayment.withholding_line_ids ?? []);
+  const { db: dbAfterWh, entryLines: whEntryLines, resolvedLines: resolvedWhLines, whTotalDoc, whTotalComp } = buildWithholdingJournalItems(db, {
+    companyId: payCompanyId,
+    date,
+    partnerId: currentPayment.partner_id,
+    partnerType: currentPayment.partner_type ?? 'customer',
+    inbound,
+    isRefund: (currentPayment.partner_type === 'customer' && !inbound) || (currentPayment.partner_type === 'supplier' && inbound),
+    currencyId: currentPayment.currency_id ?? companyCurrency?.id,
+    journal,
+    liquidityAccountId: liquidity,
+    outstandingAccountId: outstanding,
+    withhold: effectiveWithhold,
+    lines: rawWhLines,
+    consumeSequences: true,
+  });
+  const payStep = Number(payCurrency?.rounding ?? 0.01);
+  if (withholdOnly) {
+    if (!resolvedWhLines.length) throw new Error('Withhold Only requires at least one withholding line');
+    if (Math.abs(whTotalDoc - roundCurrency(rawAmount, payCurrency)) > payStep + 1e-9) {
+      throw new Error('In Withhold Only mode, total withheld amount must equal the payment amount');
+    }
+  } else if (whTotalDoc > roundCurrency(rawAmount, payCurrency) + payStep + 1e-9) {
+    throw new Error('Total withholding amount cannot exceed the payment amount');
+  }
+  const netCompAmount = withholdOnly ? 0 : Math.max(0, companyRound(amount - whTotalComp));
+  const netDocAmount = withholdOnly ? 0 : Math.max(0, roundCurrency(rawAmount - whTotalDoc, payCurrency));
   // Counterpart line keeps the payment currency; liquidity line derives from the journal currency.
   const counterpartFx = (sign) =>
     isForeignCurrency ? { currency_id: currentPayment.currency_id, amount_currency: sign * foreignDocAmount } : {};
   const liquidityCurrency = journal.currency_id ?? currentPayment.currency_id ?? null;
-  const liquidityFx = (sign) => liquidityForeignFields(db, {
-    currencyId: liquidityCurrency, companyAmount: amount * sign, date, companyId: currentPayment.company_id,
-    docAmount: isForeignCurrency && liquidityCurrency === currentPayment.currency_id ? sign * foreignDocAmount : null,
+  const liquidityFx = (sign) => liquidityForeignFields(dbAfterWh, {
+    currencyId: liquidityCurrency, companyAmount: netCompAmount * sign, date, companyId: payCompanyId,
+    docAmount: isForeignCurrency && liquidityCurrency === currentPayment.currency_id ? sign * netDocAmount : null,
   });
-  const { db: booked, id: moveId } = postEntry(db, {
+  const liquidityLines = (withholdOnly || netCompAmount <= 0)
+    ? []
+    : [{ account: liquidity, ...(inbound ? { debit: netCompAmount } : { credit: netCompAmount }), partner_id: currentPayment.partner_id, ...liquidityFx(inbound ? 1 : -1) }];
+  const { db: booked, id: moveId } = postEntry(dbAfterWh, {
     journal: via.code, journal_id: journal.id, date, ref: currentPayment.memo || preName,
     lines: inbound
-      ? [{ account: liquidity, debit: amount, partner_id: currentPayment.partner_id, ...liquidityFx(1) },
-         { account: counterpart, credit: amount, partner_id: currentPayment.partner_id, ...counterpartFx(-1) }]
-      : [{ account: counterpart, debit: amount, partner_id: currentPayment.partner_id, ...counterpartFx(1) },
-         { account: liquidity, credit: amount, partner_id: currentPayment.partner_id, ...liquidityFx(-1) }],
-    company: currentPayment.company_id ?? 1,
+      ? [...liquidityLines, { account: counterpart, credit: amount, partner_id: currentPayment.partner_id, ...counterpartFx(-1) }, ...whEntryLines]
+      : [{ account: counterpart, debit: amount, partner_id: currentPayment.partner_id, ...counterpartFx(1) }, ...liquidityLines, ...whEntryLines],
+    company: payCompanyId,
     is_tax_payment: Boolean(currentPayment.is_tax_payment || currentPayment.return_id),
     tax_return_id: currentPayment.return_id ?? null,
   });
   const name = explicitName ?? paymentName(booked, journal, date, read(booked, 'account.move', moveId).name);
   const registered = write(booked, 'account.payment', p.id, {
     name, state: 'posted', move_id: moveId, journal_id: via.id, outstanding_account_id: outstanding,
-    payment_method_line_id: currentPayment.payment_method_line_id,
+    payment_method_line_id: withholdOnly && journal.type === 'general' ? null : currentPayment.payment_method_line_id,
+    withhold: effectiveWithhold,
+    withholding_line_ids: resolvedWhLines,
     unapplied: isTaxOrDirect ? 0 : amount,
   });
   const settled = taxClosing ? write(registered, 'account.move', taxClosing.move.id, {
@@ -942,11 +985,24 @@ export function registerPayments(db, ids, values = {}) {
 
     const [leadSpec, ...restSpecs] = invSpecs;
     const lead = read(next, 'account.move', leadSpec.id);
-    const amount = requestedAmount ?? totalCashAmount;
+    const leadCurr = documentCurrency(next, lead);
+    const groupDocs = group.map((d) => read(next, 'account.move', d.id));
+    const whRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
+    const netRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
+    const groupWithhold = values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment');
+    const defaultWithholdAmt = groupWithhold === 'withhold' ? whRes : null;
+    const amount = requestedAmount ?? (defaultWithholdAmt > 0 ? defaultWithholdAmt : totalCashAmount);
     const partial = amount < totalCashAmount;
     const leadCash = Math.min(amount, leadSpec.cash);
-    const restCash = roundCurrency(Math.max(0, amount - leadCash), documentCurrency(next, lead));
+    const restCash = roundCurrency(Math.max(0, amount - leadCash), leadCurr);
     const memo = values.memo || (group.length > 1 ? group.map((d) => d.name).join(', ') : undefined);
+    const leadCurrId = lead.currency_id ?? companyCurrencyRecord(next, lead.company_id)?.id;
+    const hasExplicitLines = groups.size === 1 && values.withholding_line_ids !== undefined;
+    const groupWhLines = groupWithhold === 'payment'
+      ? []
+      : (hasExplicitLines
+        ? values.withholding_line_ids
+        : prepareDefaultWithholdingLines(next, groupDocs, { paymentAmount: amount, payCurrencyId: leadCurrId, date: paymentDate, withhold: groupWithhold }));
     next = registerPayment(next, lead, {
       amount: String(amount),
       date: values.date,
@@ -956,6 +1012,8 @@ export function registerPayments(db, ids, values = {}) {
       payment_method_line_id: values.payment_method_line_id,
       settleAmount: leadCash,
       excessAmount: restCash,
+      withhold: groupWithhold,
+      withholding_line_ids: groupWhLines,
       ...(memo !== undefined ? { memo } : {}),
     }).db;
     if (restSpecs.length) {
@@ -1941,6 +1999,14 @@ const paymentBankLabel = (r) => (r?.payment_type === 'outbound'
   ? (r?.partner_type === 'supplier' ? 'Vendor Bank Account' : 'Customer Bank Account')
   : 'Company Bank Account');
 
+/** Whether withholding controls should be shown on a payment form (active WH taxes on draft, or WH already applied). */
+function paymentDisplaysWithholding(r, db) {
+  if (!r || r.is_internal_transfer) return false;
+  if (r.withholding_line_ids?.length || (r.withhold && r.withhold !== 'payment')) return true;
+  if (r.state && r.state !== 'draft') return false;
+  return Boolean(db && hasWithholdingTaxes(db, r.company_id ?? 1, r.partner_type ? withholdingTaxUseFor(r) : null));
+}
+
 /** Company-currency signed payment amount (outbound negative), reusing posted liquidity lines when booked. */
 function paymentCompanySignedAmount(r, db) {
   if (!r) return 0;
@@ -2283,13 +2349,17 @@ export const payModels = {
         'name', 'amount', 'currency_id', 'date', 'state', 'partner_id', 'partner_bank_id',
         'partner_type', 'journal_id', 'payment_method_line_id', 'move_id', 'destination_move_id', 'destination_journal_id',
         'is_internal_transfer', 'invoice_id', 'payment_type', 'memo', 'unapplied', 'company_id', 'active',
-        'paired_internal_transfer_payment_id',
+        'paired_internal_transfer_payment_id', 'withhold', 'withholding_line_ids',
       ], (p) => p.state === 'posted' || p.state === 'rejected')(db, before, after, ctx);
       if (lockErr) return lockErr;
 
       if (after.currency_id) {
         const curr = read(db, 'res.currency', after.currency_id);
         if (!curr || curr.active === false) return 'The payment currency must be active';
+      }
+      if (after.withhold === 'withhold' || (after.withhold === 'withhold_pay' && (after.withholding_line_ids?.length || after.state === 'posted'))) {
+        const whErr = withholdingPaymentError(db, after);
+        if (whErr) return whErr;
       }
       return paymentInvoiceError(db, after, before) ?? paymentMethodGuard(db, before, after);
     },
@@ -2319,6 +2389,60 @@ export const payModels = {
       destination_move_id: { type: 'many2one', relation: 'account.move', label: 'Destination Entry', readonly: true },
       paired_internal_transfer_payment_id: { type: 'many2one', relation: 'account.payment', label: 'Paired Internal Transfer Payment', readonly: true },
       amount: { type: 'monetary', label: 'Amount', tracking: true },
+      display_withholding: {
+        type: 'boolean',
+        label: 'Display Withholding',
+        hidden: true,
+        compute: paymentDisplaysWithholding,
+      },
+      withhold: {
+        type: 'selection',
+        label: 'Withhold',
+        options: WITHHOLD_OPTIONS,
+        tracking: true,
+        hideWhen: (r, db) => !paymentDisplaysWithholding(r, db),
+      },
+      withholding_line_ids: {
+        type: 'one2many',
+        label: 'Withholding Lines',
+        hideWhen: (r) => Boolean(r?.is_internal_transfer || (r?.withhold ?? 'payment') === 'payment'),
+        fields: withholdingLineFieldsSpec((rec, db) => rec?.company_id ?? db?.settings?.current_company_id ?? 1, (rec) => withholdingTaxUseFor(rec)),
+        newLine: (rec, db) => ({
+          line_id: `wh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          tax_id: null,
+          name: '',
+          base_amount: 0,
+          amount: 0,
+          account_id: db ? (read(db, 'res.company', rec?.company_id ?? 1)?.withholding_tax_base_account_id ?? null) : null,
+          analytic_distribution: {},
+        }),
+        onchange: onchangeWithholdingLine,
+      },
+      withholding_amount: {
+        type: 'monetary',
+        label: 'Withholding Amount',
+        compute: (r, db) => {
+          const mode = r?.withhold ?? 'payment';
+          if (mode === 'payment' || !(r?.withholding_line_ids?.length)) return 0;
+          const curr = db && (r?.currency_id ? read(db, 'res.currency', r.currency_id) : companyCurrencyRecord(db, r?.company_id ?? 1));
+          return totalWithholdingLineAmount(r?.withholding_line_ids, curr, mode);
+        },
+      },
+      withholding_net_amount: {
+        type: 'monetary',
+        label: 'Net Amount',
+        help: 'The amount that will actually be paid after deducting withholding taxes.',
+        hideWhen: (r) => Boolean(r?.is_internal_transfer || (r?.withhold ?? 'payment') === 'payment'),
+        compute: (r, db) => {
+          const mode = r?.withhold ?? 'payment';
+          if (mode === 'withhold') return 0;
+          const amt = Number(r?.amount) || 0;
+          if (mode === 'payment' || !(r?.withholding_line_ids?.length)) return amt;
+          const curr = db && (r?.currency_id ? read(db, 'res.currency', r.currency_id) : companyCurrencyRecord(db, r?.company_id ?? 1));
+          const wh = totalWithholdingLineAmount(r?.withholding_line_ids, curr, mode);
+          return curr ? roundCurrency(amt - wh, curr) : round(amt - wh);
+        },
+      },
       amount_signed: { type: 'monetary', label: 'Amount in Currency', compute: paymentSignedAmount },
       amount_company_currency_signed: { type: 'monetary', label: 'Amount', currency: 'company', compute: (r, db) => paymentCompanySignedAmount(r, db) },
       // A payment of an invoice can be made in any active currency.
@@ -2330,7 +2454,7 @@ export const payModels = {
         relation: 'account.payment.method.line',
         label: 'Payment Method',
         domain: (line, r) => Boolean(r?.journal_id) && line.journal_id === r.journal_id && line.payment_type === r.payment_type,
-        hideWhen: (r, db) => Boolean(r?.journal_id) && db && !isMethodLineJournal(read(db, 'account.journal', r.journal_id)),
+        hideWhen: (r, db) => r?.withhold === 'withhold' || (Boolean(r?.journal_id) && db && !isMethodLineJournal(read(db, 'account.journal', r.journal_id))),
       },
       check_printed: { type: 'boolean', label: 'Check Printed', readonly: true },
       check_number: {
@@ -2376,7 +2500,7 @@ export const payModels = {
         compute: (r, db) => (r.state === 'posted' && db && isPaymentMatched(db, r) ? 'reconciled' : r.state),
       },
     },
-    defaults: () => ({ name: '/', payment_type: 'inbound', partner_type: 'customer', date: today(), state: 'draft', amount: 0, is_internal_transfer: false, check_printed: false, is_sent: false, iso20022_charge_bearer: DEFAULT_CHARGE_BEARER }),
+    defaults: () => ({ name: '/', payment_type: 'inbound', partner_type: 'customer', date: today(), state: 'draft', amount: 0, is_internal_transfer: false, check_printed: false, is_sent: false, iso20022_charge_bearer: DEFAULT_CHARGE_BEARER, withhold: 'payment', withholding_line_ids: [] }),
     menuActions: [
       { label: 'Payment Receipt', when: (r) => Boolean(r?.id && r.state === 'posted'), run: (db, r) => printPaymentReceipts(db, [r.id]) },
     ],
@@ -2405,7 +2529,65 @@ export const payModels = {
     },
     onchange: (r, key, db) => {
       if (key === 'invoice_id' && r.invoice_id && db) {
-        return { currency_id: documentCurrency(db, read(db, 'account.move', r.invoice_id))?.id ?? null };
+        const inv = read(db, 'account.move', r.invoice_id);
+        const currId = documentCurrency(db, inv)?.id ?? null;
+        const whRes = moveWithholdingResidual(inv, db);
+        const netRes = moveWithholdingNetResidual(inv, db, residual(inv, db));
+        const mode = whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment';
+        const lines = mode !== 'payment'
+          ? prepareDefaultWithholdingLines(db, [inv], {
+            paymentAmount: Number(r.amount) || (mode === 'withhold' ? whRes : Number(inv?.amount_residual)) || 0,
+            payCurrencyId: currId,
+            date: r.date ?? today(),
+            withhold: mode,
+          })
+          : [];
+        return {
+          currency_id: currId,
+          ...(lines.length ? { withhold: mode, withholding_line_ids: lines } : {}),
+        };
+      }
+      if (key === 'withhold' && db) {
+        const companyId = r.company_id ?? getActiveCompany() ?? currentCompany(db);
+        const mode = r.withhold ?? 'payment';
+        const paymentType = r.payment_type ?? 'inbound';
+        const generalJ = mode === 'withhold'
+          ? search(db, 'account.journal').find((j) => j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === companyId))
+          : null;
+        const currentJ = r.journal_id ? read(db, 'account.journal', r.journal_id) : null;
+        const restoreJ = mode !== 'withhold' && currentJ?.type === 'general'
+          ? (() => {
+            const pref = r.partner_id && !r.is_internal_transfer
+              ? preferredPaymentMethodLine(db, r.partner_id, paymentType, companyId)
+              : null;
+            const jId = pref?.journal_id ?? defaultPaymentJournalId(db, companyId);
+            const mlId = pref?.id ?? (jId ? defaultPaymentMethodLineId(db, jId, paymentType) : null);
+            return jId ? { journal_id: jId, payment_method_line_id: mlId } : {};
+          })()
+          : {};
+        const inv = r.invoice_id ? read(db, 'account.move', r.invoice_id) : null;
+        const lines = mode !== 'payment' && inv && !r.withholding_line_ids?.length
+          ? prepareDefaultWithholdingLines(db, [inv], {
+            paymentAmount: Number(r.amount) || (mode === 'withhold' ? moveWithholdingResidual(inv, db) : Number(inv?.amount_residual)) || 0,
+            payCurrencyId: r.currency_id ?? documentCurrency(db, inv)?.id,
+            date: r.date ?? today(),
+            withhold: mode,
+          })
+          : undefined;
+        return {
+          ...(generalJ ? { journal_id: generalJ.id, payment_method_line_id: null } : restoreJ),
+          ...(lines?.length ? { withholding_line_ids: lines } : {}),
+        };
+      }
+      if (key === 'amount' && r.withhold && r.withhold !== 'payment' && r.withholding_line_ids?.length && db) {
+        return {
+          withholding_line_ids: rescaleWithholdingLines(db, r.withholding_line_ids, {
+            paymentAmount: Number(r.amount) || 0,
+            payCurrencyId: r.currency_id,
+            companyId: r.company_id ?? 1,
+            withhold: r.withhold,
+          }),
+        };
       }
       if ((key === 'partner_id' || key === 'journal_id' || key === 'payment_type' || key === 'company_id') && db) {
         const paymentType = r.payment_type ?? 'inbound';
@@ -2612,6 +2794,8 @@ export const payModels = {
           ...(!r?.state || r?.state === 'draft' ? ['is_internal_transfer'] : (r?.is_internal_transfer ? [{ field: 'is_internal_transfer', readonly: true }] : [])),
           ...(r?.is_internal_transfer ? [] : [{ field: 'partner_id', label: r?.partner_type === 'supplier' ? 'Vendor' : 'Customer' }]),
           { label: 'Amount', fields: ['amount', 'currency_id'] },
+          'withhold',
+          'withholding_net_amount',
           'date',
           'memo',
         ],
@@ -2623,6 +2807,13 @@ export const payModels = {
         ...(r?.invoice_id || r?.state === 'draft' || Number(r?.unapplied) > 0
           ? [[...(r?.invoice_id || r?.state === 'draft' ? ['invoice_id'] : []), ...(Number(r?.unapplied) > 0 ? ['unapplied'] : [])]]
           : []),
+      ],
+      tabs: [
+        {
+          label: 'Withholding',
+          when: (r) => Boolean(!r?.is_internal_transfer && (r?.withhold ?? 'payment') !== 'payment'),
+          groups: [{ fields: ['withholding_line_ids'] }],
+        },
       ],
       chatter: true,
     },

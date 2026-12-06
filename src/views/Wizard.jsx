@@ -6,7 +6,7 @@ import { t } from '../i18n.js';
 import { FieldInput } from '../ui.jsx';
 import { viewRecords } from '../companyView.js';
 
-export const wizardDefaults = (spec) => Object.fromEntries(spec.fields.map((f) => [f.name, f.default ?? (f.type === 'many2many' ? [] : null)]));
+export const wizardDefaults = (spec) => Object.fromEntries(spec.fields.map((f) => [f.name, f.default ?? (f.type === 'many2many' || f.type === 'one2many' ? [] : null)]));
 
 export const isFieldVisible = (f, values) => (typeof f.invisible === 'function' ? !f.invisible(values) : !f.invisible);
 
@@ -223,7 +223,7 @@ function WizardField({ db, field, value, values, onChange, id, disabled = false 
       </select>
     );
   }
-  return <FieldInput db={db} field={field} value={value} onChange={onChange} id={id} label={t(field.label)} disabled={disabled} />;
+  return <FieldInput db={db} field={field} value={value} record={values} onChange={onChange} id={id} label={t(field.label)} disabled={disabled} />;
 }
 
 /** Escape closes a modal dialog; Tab/Shift+Tab keeps keyboard focus inside `container`. */

@@ -1,7 +1,7 @@
 // Line-level deduplication for taxable bases across posted invoices, credit notes, POS orders, and cash-basis releases.
 import { companyRoundingMethod } from './common.js';
 import { allocateJournalSources } from './ledger.js';
-import { computeLineTaxes, isSectionOrNote, taxLabel } from './taxes.js';
+import { computeLineTaxes, isSectionOrNote, resolveLineTaxes, taxLabel } from './taxes.js';
 import { currencyUnits, documentCurrency, findCompanyCurrencyRecord, round } from '../money.js';
 
 const INVOICE_TYPES = ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'];
@@ -46,6 +46,8 @@ function lineTaxRefs(line, computed, cashBasis) {
       .filter((t) => Boolean(t.tax_cash_basis) === cashBasis)
       .map((t) => ({ tax_id: t.tax_id ?? null, tax_name: taxLabel(t), isUntaxedBase: Math.abs((t.base ?? computed.untaxed) - computed.untaxed) < 1e-9 }));
   }
+  const lineTaxes = resolveLineTaxes(line);
+  if (lineTaxes.length && lineTaxes.every((t) => t.tax_is_withholding)) return [];
   return Boolean(line.tax_cash_basis) === cashBasis
     ? [{ tax_id: line.tax_id ?? null, tax_name: line.tax_name || taxLabel(line), isUntaxedBase: true }]
     : [];
