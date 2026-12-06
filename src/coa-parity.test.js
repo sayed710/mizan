@@ -187,6 +187,7 @@ test('account.account form renders Balance header, code+name title, and Accounti
       'Deferred Account',
       'Create Asset',
       'Depreciation Model',
+      'Exclude from unrealized currency gains/losses',
       'Description',
       'Internal Notes',
     ]);

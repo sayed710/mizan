@@ -45,7 +45,7 @@ import { t } from '../i18n.js';
 import { adjustInvoiceDeferralsForCreditNote, createInvoiceDeferrals, deferralLinksMove, registerDeferredPostMoveHook, reverseInvoiceDeferrals, revertInvoiceDeferralCreditAdjustment, syncDeferralOnMoveStateChange, validateInvoiceDeferralCredit } from './deferred.js';
 import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
-import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
+import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, assetReferencesUnlinkedCompany, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingDeducted, moveWithholdingNetResidual, moveWithholdingResidual, moveWithholdingTotal, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingTaxUseFor } from './withholding.js';
 import { productProperty } from './productconfig-helpers.js';
 import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
@@ -1455,8 +1455,9 @@ export function assetDraftValues(db, move, line, { amount, accountId, date }) {
         model_id: null,
         ...ASSET_DEPRECIATION_DEFAULTS,
         prorata_date: defaultProrataDate(acquisitionDate, modelPeriod, modelComputation),
-        account_depreciation_id: null,
-        account_depreciation_expense_id: null,
+        // Without a model the account's own depreciation accounts are the defaults (Odoo 20 parity).
+        account_depreciation_id: account?.asset_depreciation_account_id ?? null,
+        account_depreciation_expense_id: account?.asset_expense_account_id ?? null,
         journal_id: defaultJournal,
         analytic_distribution: null,
       }),
@@ -4474,6 +4475,29 @@ function normalizeAccountCompanies(vals, before = null, { omitEmptyCompanyId = f
   return { ...vals, company_ids: [], company_id: null };
 }
 
+/** Account types whose accounts may carry asset defaults (fixed assets and other non-current assets). */
+const ASSET_ACCOUNT_TYPES = ['asset_fixed', 'asset_non_current'];
+
+/**
+ * Many2one domain for a per-account account setting: an active, non-deprecated account of the same
+ * company scope, never the account being edited itself.
+ */
+const companyAccountDomain = (candidate, account) => Boolean(
+  candidate
+  && candidate.id !== account?.id
+  && candidate.active !== false
+  && !candidate.deprecated
+  && (!account || accountCoversCompanies(candidate, account)),
+);
+
+/** Per-account account settings validated as active, same-company target accounts. */
+const ACCOUNT_TARGET_FIELDS = [
+  ['account_stock_variation_id', 'stock variation'],
+  ['account_stock_expense_id', 'stock expense'],
+  ['asset_depreciation_account_id', 'depreciation'],
+  ['asset_expense_account_id', 'depreciation expense'],
+];
+
 function applyCodeMappingRows(baseMap, rows) {
   const nextMap = { ...normalizeCodeByCompany(baseMap) };
   for (const row of rows) {
@@ -4641,6 +4665,24 @@ export const accountingModels = {
       fiscal_category_id: { type: 'many2one', relation: 'account.fiscal.category', label: 'Fiscal Category', tracking: true },
       group_id: { type: 'many2one', relation: 'account.group', label: 'Account Group', readonly: true },
       tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', domain: (r) => r.applicability === 'accounts' },
+      // Stock closing (Odoo 20 parity): registered on the stock valuation account and read by the
+      // inventory closing entries; hidden unless the account holds current assets, like Odoo.
+      account_stock_variation_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Variation Account',
+        help: 'At closing, register the inventory variation of the period into a specific account',
+        hideWhen: (r) => r?.account_type !== 'asset_current',
+        domain: companyAccountDomain,
+      },
+      account_stock_expense_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Expense Account',
+        help: 'Counterpart used at closing for accounting adjustments to inventory valuation.',
+        hideWhen: (r) => r?.account_type !== 'asset_current',
+        domain: companyAccountDomain,
+      },
       reconcile: { type: 'boolean', label: 'Allow Reconciliation', tracking: true },
       active: { type: 'boolean', label: 'Active', tracking: true },
       is_deferred: {
@@ -4668,6 +4710,32 @@ export const accountingModels = {
         label: 'Create Asset',
         options: [['no', 'No'], ['draft', 'Draft'], ['validate', 'Validated']],
         help: 'Create an asset in draft or validated status upon bill validation.',
+      },
+      // Depreciation accounts used by default when a bill line on this account creates an asset
+      // without a depreciation model (Odoo 20 parity); only meaningful for fixed asset accounts.
+      asset_depreciation_account_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Depreciation Account',
+        help: 'Depreciation account used by an asset created from this account without a depreciation model.',
+        hideWhen: (r) => !ASSET_ACCOUNT_TYPES.includes(r?.account_type),
+        domain: companyAccountDomain,
+      },
+      asset_expense_account_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Depreciation Expense Account',
+        help: 'Depreciation expense account used by an asset created from this account without a depreciation model.',
+        hideWhen: (r) => !ASSET_ACCOUNT_TYPES.includes(r?.account_type),
+        domain: companyAccountDomain,
+      },
+      // Unrealized currency gains/losses: provision currencies this account is not revaluated in.
+      exclude_provision_currency_ids: {
+        type: 'many2many',
+        relation: 'res.currency',
+        label: 'Exclude from unrealized currency gains/losses',
+        help: 'Currencies whose unrealized exchange differences on this account are not revaluated, in the report nor in the adjustment entry.',
+        domain: (candidate) => candidate.active !== false,
       },
       description: { type: 'text', label: 'Description' },
       current_balance: { type: 'monetary', label: 'Balance', currency: 'company', readonly: true },
@@ -4786,6 +4854,21 @@ export const accountingModels = {
         if (after.id && defAcc.id === after.id) return 'An account cannot defer to itself';
         if (!accountCoversCompanies(defAcc, after)) return 'Deferred account must belong to the account company';
       }
+      // Per-account stock, asset and unrealized FX settings: same-company active targets, no self reference.
+      for (const [field, label] of ACCOUNT_TARGET_FIELDS) {
+        if (!after[field]) continue;
+        const target = read(db, 'account.account', after[field]);
+        const changed = !before || (before[field] ?? null) !== after[field];
+        if (!target || (changed && (target.active === false || target.deprecated))) return `Select an active ${label} account`;
+        if (after.id && target.id === after.id) return `An account cannot reference itself as its ${label} account`;
+        if (!accountCoversCompanies(target, after)) return `The ${label} account must belong to the account company`;
+      }
+      for (const currencyId of after.exclude_provision_currency_ids ?? []) {
+        const currency = read(db, 'res.currency', currencyId);
+        if (!currency || (currency.active === false && !(before?.exclude_provision_currency_ids ?? []).includes(currencyId))) {
+          return 'Select an active currency to exclude from unrealized currency gains/losses';
+        }
+      }
       if (after.currency_id) {
         const currency = read(db, 'res.currency', after.currency_id);
         if (!currency) return 'Select an existing account currency';
@@ -4872,6 +4955,23 @@ export const accountingModels = {
         );
         if (hasDeferredRef) {
           return "You can't unlink this company from this account because another account's deferred account references it.";
+        }
+        const hasLinkedAccountRef = (db.records['account.account'] ?? []).some(
+          (a) => a.id !== before.id
+            && ACCOUNT_TARGET_FIELDS.some(([field]) => a[field] === before.id)
+            && accountCoversCompanies(before, a)
+            && !accountCoversCompanies(after, a),
+        );
+        if (hasLinkedAccountRef) {
+          return "You can't unlink this company from this account because another account still references it.";
+        }
+        const assetRecords = (ctx?.finalRecords ?? db.records)['account.asset'] ?? [];
+        if (assetRecords.some((asset) => assetReferencesUnlinkedCompany(asset, before, after))) {
+          return "You can't unlink this company from this account because an asset still references it.";
+        }
+        const assetModelRecords = (ctx?.finalRecords ?? db.records)['account.asset.model'] ?? [];
+        if (assetModelRecords.some((model) => assetReferencesUnlinkedCompany(model, before, after))) {
+          return "You can't unlink this company from this account because a depreciation model still references it.";
         }
         const hasChildRef = (db.records['account.account'] ?? []).some(
           (a) => a.id !== before.id
@@ -4964,8 +5064,8 @@ export const accountingModels = {
         {
           label: 'Accounting',
           groups: [
-            ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'reconcile', 'non_trade', 'active', 'parent_id'],
-            ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id'],
+            ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'account_stock_variation_id', 'account_stock_expense_id', 'reconcile', 'non_trade', 'active', 'parent_id'],
+            ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id', 'asset_depreciation_account_id', 'asset_expense_account_id', 'exclude_provision_currency_ids'],
             ['description', 'note'],
           ],
         },
