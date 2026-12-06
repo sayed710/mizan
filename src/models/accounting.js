@@ -389,19 +389,37 @@ export function selfBillingSequenceName(db, journal, move) {
   const seqDate = move.date ?? move.invoice_date ?? today();
   const commPartnerId = db ? commercialPartnerId(db, move.partner_id) : move.partner_id;
   const refund = isRefund(move) && Boolean(journal.refund_sequence);
+  const companyId = move.company_id ?? 1;
   const matchesBucket = (candidate) => (
     candidate.id !== move.id
     && candidate.journal_id === journal.id
+    && (candidate.company_id ?? 1) === companyId
     && (isInvoice(move) ? isInvoice(candidate) && (isRefund(candidate) && Boolean(journal.refund_sequence)) === refund : candidate.move_type === 'entry')
     && (db ? sameCommercialPartner(db, candidate.partner_id, commPartnerId) : candidate.partner_id === commPartnerId)
   );
   if (journal.sequence_override_regex && db) {
-    return journalSequenceName(db, journal, seqDate, `${basePrefix}0001`, matchesBucket);
+    const regex = journalSequenceRegex(journal.sequence_override_regex);
+    const hasYear = regex.source.includes('(?<year>');
+    const hasMonth = regex.source.includes('(?<month>');
+    const partnerPrefix = basePrefix.slice(0, -8);
+    const year = seqDate.slice(0, 4);
+    const month = seqDate.slice(5, 7);
+    const buildFallback = (yearDigits) => `${partnerPrefix}${[
+      ...(hasYear ? [yearDigits] : []),
+      ...(hasMonth ? [month] : []),
+      '0001',
+    ].join('/')}`;
+    let fallback = buildFallback(year);
+    if (!regex.test(fallback) && hasYear) {
+      const shortFallback = buildFallback(year.slice(-2));
+      if (regex.test(shortFallback)) fallback = shortFallback;
+    }
+    return journalSequenceName(db, journal, seqDate, fallback, matchesBucket, { companyId, excludeId: move.id });
   }
   const moves = db?.records?.['account.move'] ?? [];
   const existingNames = new Set(
     moves
-      .filter((m) => m.id !== move.id && (m.company_id ?? 1) === (move.company_id ?? 1) && m.name && m.name !== '/')
+      .filter((m) => m.id !== move.id && (m.company_id ?? 1) === companyId && m.name && m.name !== '/')
       .map((m) => m.name),
   );
   let maxSeq = 0;
@@ -425,21 +443,33 @@ export function selfBillingSequenceName(db, journal, move) {
 /** Extract the commercial partner id encoded in a self-billing move name, falling back to the move partner. */
 function selfBillingIssuedPartnerId(db, journal, move) {
   const name = move?.name;
-  if (name && name !== '/' && journal?.code) {
-    const refund = isRefund(move) && Boolean(journal.refund_sequence);
-    const prefixes = refund
-      ? [`R${journal.code}`, journal.code]
-      : (isRefund(move) ? [journal.code, `R${journal.code}`] : [journal.code]);
-    for (const prefix of prefixes) {
-      if (!name.startsWith(prefix)) continue;
-      const match = /^(\d{5,})\//.exec(name.slice(prefix.length));
-      if (match) {
-        const id = Number(match[1]);
-        if (Number.isSafeInteger(id) && id > 0) return id;
+  const beforePartner = commercialPartnerId(db, move?.partner_id);
+  if (name && name !== '/') {
+    const headMatch = /^(.*?)\/(?:\d{4}\/(?:\d{2}\/)?)?\d+$/.exec(name);
+    const slashIdx = name.indexOf('/');
+    const head = headMatch ? headMatch[1] : (slashIdx > 0 ? name.slice(0, slashIdx) : '');
+    const beforePad = beforePartner ? String(beforePartner).padStart(5, '0') : null;
+    // If the move's current commercial partner still matches the trailing partner digits in the issued name,
+    // trust that partner regardless of later journal code edits (e.g. SB -> SB1).
+    if (beforePad && head.length > beforePad.length && head.endsWith(beforePad)) {
+      return beforePartner;
+    }
+    if (journal?.code) {
+      const refund = isRefund(move) && Boolean(journal.refund_sequence);
+      const prefixes = refund
+        ? [`R${journal.code}`, journal.code]
+        : (isRefund(move) ? [journal.code, `R${journal.code}`] : [journal.code]);
+      for (const prefix of prefixes) {
+        if (!name.startsWith(prefix)) continue;
+        const match = /^(\d{5,})\//.exec(name.slice(prefix.length));
+        if (match) {
+          const id = Number(match[1]);
+          if (Number.isSafeInteger(id) && id > 0) return id;
+        }
       }
     }
   }
-  return commercialPartnerId(db, move?.partner_id);
+  return beforePartner;
 }
 
 /** Resolve the sequence prefix and next number field to use for posting an invoice or credit note. */
@@ -5696,12 +5726,21 @@ export const accountingModels = {
       if (postedJournal?.is_self_billing && (!after.partner_id || !commercialPartnerId(db, after.partner_id))) {
         return 'A partner is required to compute the sequence number on a self-billing journal';
       }
+      // A numbered self-billing move (or a numbered move moving onto a self-billing journal) cannot switch journals
+      // while retaining its issued number, matching Odoo 20's posted_before journal lock.
+      const hasIssuedName = Boolean(before?.name && before.name !== '/');
+      const beforeJournal = before?.journal_id != null ? read(db, 'account.journal', before.journal_id) : null;
+      const afterJournal = after?.journal_id != null ? read(db, 'account.journal', after.journal_id) : null;
+      if (hasIssuedName && before?.journal_id != null && (after.journal_id ?? null) !== before.journal_id
+        && (beforeJournal?.is_self_billing || afterJournal?.is_self_billing)) {
+        return 'A self-billing bill cannot change journal once its number is issued';
+      }
       // The issued number embeds the commercial partner it was computed for, so once a self-billing bill carries
       // one — posted, or reset to draft/cancelled with the number still on it — that partner is frozen: moving the
       // bill to another vendor would leave the number in the new vendor's bucket while naming the original one.
       // Contacts of the same commercial partner share the sequence and may still replace each other. A legacy entry
       // that carries a number without any partner keeps being editable, as before.
-      const numberedSelfBillingJournal = (before?.state === 'posted' || (before?.name && before.name !== '/'))
+      const numberedSelfBillingJournal = (before?.state === 'posted' || hasIssuedName)
         && (before.journal_id ?? after.journal_id) != null ? read(db, 'account.journal', before.journal_id ?? after.journal_id) : null;
       if (numberedSelfBillingJournal?.is_self_billing && before?.partner_id != null && (after.partner_id ?? null) !== (before.partner_id ?? null)) {
         const numberedPartner = selfBillingIssuedPartnerId(db, numberedSelfBillingJournal, before);
@@ -5954,6 +5993,7 @@ export const accountingModels = {
         relation: 'account.journal',
         label: 'Journal',
         tracking: true,
+        readonly: (r, db) => Boolean(r?.name && r.name !== '/' && r?.journal_id && read(db, 'account.journal', r.journal_id)?.is_self_billing),
         domain: (j, r, db) => {
           const expectedType = expectedMoveJournalType(r?.move_type ?? 'out_invoice');
           return (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (!expectedType || j.type === expectedType);

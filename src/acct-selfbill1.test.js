@@ -20,7 +20,7 @@ import {
   sendMovesWizard,
 } from './models/accounting.js';
 import { accountId } from './models/ledger.js';
-import { INVOICE_PDF_REPORTS, effectiveInvoicePdfReportId } from './models/company.js';
+import { INVOICE_PDF_REPORTS, createCompany, effectiveInvoicePdfReportId } from './models/company.js';
 import { models } from './models/index.js';
 import { translate } from './i18n.js';
 import { generateInvoicePdf } from '../server/invoicePdf.js';
@@ -986,4 +986,330 @@ test('contact moving to another company after numbering keeps partner freeze anc
 
   const reposted = postMove(syncedSwitched, billId);
   assert.equal(read(reposted, 'account.move', billId).name, issuedName);
+});
+
+test('shared self-billing journal isolates numbering per company for default and override-regex sequences', () => {
+  let db = seed();
+  const comp2Res = createCompany(db, { name: 'Self-Billing Branch' });
+  db = comp2Res.db;
+  const vendorRes = create(db, 'res.partner', { name: 'Shared Self-Bill Vendor', supplier_rank: 1, company_id: null });
+  db = vendorRes.db;
+
+  const exp1 = accountId(db, '600000', 1);
+  const exp2 = accountId(db, '600000', comp2Res.id);
+  const sharedExpRes = create(db, 'account.account', { code: '600999', name: 'Shared Self-Bill Expense', account_type: 'expense', company_id: null });
+  db = sharedExpRes.db;
+  const vendorPad = String(vendorRes.id).padStart(5, '0');
+
+  const postBill = (currentDb, journalId, companyId, account) => {
+    const created = create(currentDb, 'account.move', {
+      move_type: 'in_invoice',
+      company_id: companyId,
+      journal_id: journalId,
+      partner_id: vendorRes.id,
+      invoice_date: '2026-12-06',
+      date: '2026-12-06',
+      invoice_line_ids: [{ name: 'Shared Service', qty: 1, price_unit: 100, account_id: account, tax: 0 }],
+    });
+    return { db: postMove(created.db, created.id), id: created.id };
+  };
+
+  // 1. Default self-billing sequence on a shared journal (company_id: null)
+  const sharedJ = create(db, 'account.journal', {
+    name: 'Shared Self Billing',
+    code: 'SBSHR',
+    type: 'purchase',
+    company_id: null,
+    default_account_id: sharedExpRes.id,
+    is_self_billing: true,
+  });
+  db = sharedJ.db;
+
+  const c1b1 = postBill(db, sharedJ.id, 1, exp1);
+  db = c1b1.db;
+  const c1b2 = postBill(db, sharedJ.id, 1, exp1);
+  db = c1b2.db;
+  assert.equal(read(db, 'account.move', c1b1.id).name, `SBSHR${vendorPad}/2026/12/0001`);
+  assert.equal(read(db, 'account.move', c1b2.id).name, `SBSHR${vendorPad}/2026/12/0002`);
+
+  // Company 2 starts at 0001 for the same commercial partner on the same shared journal.
+  const c2b1 = postBill(db, sharedJ.id, comp2Res.id, exp2);
+  db = c2b1.db;
+  const c2b2 = postBill(db, sharedJ.id, comp2Res.id, exp2);
+  db = c2b2.db;
+  assert.equal(read(db, 'account.move', c2b1.id).name, `SBSHR${vendorPad}/2026/12/0001`);
+  assert.equal(read(db, 'account.move', c2b2.id).name, `SBSHR${vendorPad}/2026/12/0002`);
+
+  // 2. Override-regex path on a shared journal also isolates both scan and collision check by company.
+  const sharedOverrideJ = create(db, 'account.journal', {
+    name: 'Shared Override Self Billing',
+    code: 'SBSHRO',
+    type: 'purchase',
+    company_id: null,
+    default_account_id: sharedExpRes.id,
+    is_self_billing: true,
+    sequence_override_regex: String.raw`^(?P<prefix>.*?)(?P<year>\d{4})/(?P<seq>\d+)$`,
+  });
+  db = sharedOverrideJ.db;
+
+  const oc1b1 = postBill(db, sharedOverrideJ.id, 1, exp1);
+  db = oc1b1.db;
+  const oc1b2 = postBill(db, sharedOverrideJ.id, 1, exp1);
+  db = oc1b2.db;
+  assert.equal(read(db, 'account.move', oc1b1.id).name, `SBSHRO${vendorPad}/2026/0001`);
+  assert.equal(read(db, 'account.move', oc1b2.id).name, `SBSHRO${vendorPad}/2026/0002`);
+
+  const oc2b1 = postBill(db, sharedOverrideJ.id, comp2Res.id, exp2);
+  db = oc2b1.db;
+  const oc2b2 = postBill(db, sharedOverrideJ.id, comp2Res.id, exp2);
+  db = oc2b2.db;
+  assert.equal(read(db, 'account.move', oc2b1.id).name, `SBSHRO${vendorPad}/2026/0001`);
+  assert.equal(read(db, 'account.move', oc2b2.id).name, `SBSHRO${vendorPad}/2026/0002`);
+});
+
+test('self-billing journal with year-only or sequence-only override regex posts the first bill of a new partner bucket', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const p1Res = create(db, 'res.partner', { name: 'Year Regex Vendor 1', supplier_rank: 1 });
+  const p2Res = create(p1Res.db, 'res.partner', { name: 'Year Regex Vendor 2', supplier_rank: 1 });
+  db = p2Res.db;
+  const p1Pad = String(p1Res.id).padStart(5, '0');
+  const p2Pad = String(p2Res.id).padStart(5, '0');
+
+  const yearOnlyRes = create(db, 'account.journal', {
+    name: 'Year-Only Self Billing',
+    code: 'SBYR',
+    type: 'purchase',
+    company_id: 1,
+    default_account_id: expenseAcc,
+    is_self_billing: true,
+    refund_sequence: true,
+    sequence_override_regex: String.raw`^(?P<prefix>.*?)(?P<year>\d{4})/(?P<seq>\d+)$`,
+  });
+  db = yearOnlyRes.db;
+
+  const postBill = (currentDb, journalId, partnerId, date, moveType = 'in_invoice') => {
+    const created = create(currentDb, 'account.move', {
+      move_type: moveType,
+      journal_id: journalId,
+      partner_id: partnerId,
+      invoice_date: date,
+      date,
+      invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+    });
+    return { db: postMove(created.db, created.id), id: created.id };
+  };
+
+  // First bill of partner 1 bucket posts cleanly in year-only shape.
+  const b1 = postBill(db, yearOnlyRes.id, p1Res.id, '2026-12-06');
+  db = b1.db;
+  assert.equal(read(db, 'account.move', b1.id).name, `SBYR${p1Pad}/2026/0001`);
+
+  // Second bill in a different month of the same year increments within the year bucket.
+  const b2 = postBill(db, yearOnlyRes.id, p1Res.id, '2026-05-15');
+  db = b2.db;
+  assert.equal(read(db, 'account.move', b2.id).name, `SBYR${p1Pad}/2026/0002`);
+
+  // New year resets partner 1 sequence to 0001.
+  const b3 = postBill(db, yearOnlyRes.id, p1Res.id, '2027-01-10');
+  db = b3.db;
+  assert.equal(read(db, 'account.move', b3.id).name, `SBYR${p1Pad}/2027/0001`);
+
+  // New partner bucket also posts its first bill cleanly.
+  const b4 = postBill(db, yearOnlyRes.id, p2Res.id, '2026-12-08');
+  db = b4.db;
+  assert.equal(read(db, 'account.move', b4.id).name, `SBYR${p2Pad}/2026/0001`);
+
+  // Sequence-only override regex (no year, no month) also posts the first bill cleanly.
+  const seqOnlyRes = create(db, 'account.journal', {
+    name: 'Seq-Only Self Billing',
+    code: 'SBSQ',
+    type: 'purchase',
+    company_id: 1,
+    default_account_id: expenseAcc,
+    is_self_billing: true,
+    sequence_override_regex: String.raw`^(?P<prefix>[^/]+)/(?P<seq>\d+)$`,
+  });
+  db = seqOnlyRes.db;
+  const s1 = postBill(db, seqOnlyRes.id, p1Res.id, '2026-12-06');
+  db = s1.db;
+  const s2 = postBill(db, seqOnlyRes.id, p1Res.id, '2027-01-06');
+  db = s2.db;
+  assert.equal(read(db, 'account.move', s1.id).name, `SBSQ${p1Pad}/0001`);
+  assert.equal(read(db, 'account.move', s2.id).name, `SBSQ${p1Pad}/0002`);
+});
+
+test('a numbered self-billing bill reset to draft cannot change journal while its number is issued', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendorRes = create(db, 'res.partner', { name: 'Journal Lock Vendor', supplier_rank: 1 });
+  db = vendorRes.db;
+
+  const sb1Res = makeSelfBillingJournal(db, { code: 'SBJ1' });
+  const sb2Res = makeSelfBillingJournal(sb1Res.db, { code: 'SBJ2' });
+  const normalBillJournal = search(sb2Res.db, 'account.journal').find((j) => j.code === 'BILL');
+  db = sb2Res.db;
+
+  const draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sb1Res.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = draft.db;
+  // An unnumbered draft may still switch journals freely, and journal_id is editable.
+  assert.equal(models['account.move'].fields.journal_id.readonly(read(db, 'account.move', draft.id), db), false);
+
+  db = postMove(db, draft.id);
+  const issuedName = read(db, 'account.move', draft.id).name;
+
+  // Reset to draft keeps the issued name and locks journal_id in UI, ORM, and sync.applyDiff.
+  const drafted = resetMove(db, draft.id).db;
+  const draftedMove = read(drafted, 'account.move', draft.id);
+  assert.equal(draftedMove.name, issuedName);
+  assert.equal(models['account.move'].fields.journal_id.readonly(draftedMove, drafted), true);
+
+  for (const targetJournalId of [normalBillJournal.id, sb2Res.id]) {
+    assert.throws(
+      () => write(drafted, 'account.move', draft.id, { journal_id: targetJournalId }),
+      /cannot change journal once its number is issued/i,
+    );
+    const forged = {
+      ...drafted,
+      records: {
+        ...drafted.records,
+        'account.move': drafted.records['account.move'].map((m) => (m.id === draft.id ? { ...m, journal_id: targetJournalId } : m)),
+      },
+    };
+    assert.throws(
+      () => applyDiff(drafted, diffDb(drafted, forged)),
+      /cannot change journal once its number is issued/i,
+    );
+  }
+
+  // A numbered normal bill reset to draft cannot switch onto a self-billing journal either.
+  const normBill = create(drafted, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: normalBillJournal.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Normal Service', qty: 1, price_unit: 50, account_id: expenseAcc, tax: 0 }],
+  });
+  const normDrafted = resetMove(postMove(normBill.db, normBill.id), normBill.id).db;
+  assert.throws(
+    () => write(normDrafted, 'account.move', normBill.id, { journal_id: sb1Res.id }),
+    /cannot change journal once its number is issued/i,
+  );
+  const forgedNorm = {
+    ...normDrafted,
+    records: {
+      ...normDrafted.records,
+      'account.move': normDrafted.records['account.move'].map((m) => (m.id === normBill.id ? { ...m, journal_id: sb1Res.id } : m)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(normDrafted, diffDb(normDrafted, forgedNorm)),
+    /cannot change journal once its number is issued/i,
+  );
+
+  // Reposting on the original self-billing journal keeps its issued number.
+  const reposted = postMove(drafted, draft.id);
+  assert.equal(read(reposted, 'account.move', draft.id).name, issuedName);
+
+  // Arabic translation exists for the journal lock message.
+  const ar = translate('A self-billing bill cannot change journal once its number is issued', 'ar');
+  assert.notEqual(ar, 'A self-billing bill cannot change journal once its number is issued');
+  assert.match(ar, /[\u0600-\u06FF]/);
+});
+
+test('editing journal code to overlap issued partner digits does not weaken self-billing partner freeze', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+
+  // Create partners whose IDs overlap when journal code shifts by a leading digit:
+  // SB + 123456 === SB1 + 23456 === SB123456, and S1 + 123456 === S + 1123456 === S1123456.
+  db = { ...db, seq: { ...db.seq, 'res.partner': 23455 } };
+  const p23456Res = create(db, 'res.partner', { name: 'Vendor 23456', supplier_rank: 1 });
+  db = { ...p23456Res.db, seq: { ...p23456Res.db.seq, 'res.partner': 123455 } };
+  const p123456Res = create(db, 'res.partner', { name: 'Vendor 123456', supplier_rank: 1 });
+  const p123456ContactRes = create(p123456Res.db, 'res.partner', { name: 'Vendor 123456 Contact', parent_id: p123456Res.id, supplier_rank: 1 });
+  db = { ...p123456ContactRes.db, seq: { ...p123456ContactRes.db.seq, 'res.partner': 1123455 } };
+  const p1123456Res = create(db, 'res.partner', { name: 'Vendor 1123456', supplier_rank: 1 });
+  db = p1123456Res.db;
+
+  assert.equal(p23456Res.id, 23456);
+  assert.equal(p123456Res.id, 123456);
+  assert.equal(p1123456Res.id, 1123456);
+
+  // 1. Journal code SB -> SB1 while retained name starts with SB123456/
+  const sbRes = makeSelfBillingJournal(db, { code: 'SB' });
+  db = sbRes.db;
+  const b1Draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: p123456Res.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(b1Draft.db, b1Draft.id);
+  const issued1 = read(db, 'account.move', b1Draft.id).name;
+  assert.equal(issued1, 'SB123456/2026/12/0001');
+
+  db = write(db, 'account.journal', sbRes.id, { code: 'SB1' });
+  const drafted1 = resetMove(db, b1Draft.id).db;
+
+  assert.throws(
+    () => write(drafted1, 'account.move', b1Draft.id, { partner_id: p23456Res.id }),
+    /cannot change partner once its number is issued/i,
+  );
+  const forged1 = {
+    ...drafted1,
+    records: {
+      ...drafted1.records,
+      'account.move': drafted1.records['account.move'].map((m) => (m.id === b1Draft.id ? { ...m, partner_id: p23456Res.id } : m)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(drafted1, diffDb(drafted1, forged1)),
+    /cannot change partner once its number is issued/i,
+  );
+
+  // A contact of the actually issued partner 123456 is still permitted via ORM and diffDb + applyDiff.
+  const contactEdit = write(drafted1, 'account.move', b1Draft.id, { partner_id: p123456ContactRes.id });
+  assert.equal(read(applyDiff(drafted1, diffDb(drafted1, contactEdit)), 'account.move', b1Draft.id).partner_id, p123456ContactRes.id);
+
+  // 2. Journal code S1 -> S while retained name starts with S1123456/
+  const s1Res = makeSelfBillingJournal(drafted1, { code: 'S1' });
+  const b2Draft = create(s1Res.db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: s1Res.id,
+    partner_id: p123456Res.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service 2', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  let db2 = postMove(b2Draft.db, b2Draft.id);
+  assert.equal(read(db2, 'account.move', b2Draft.id).name, 'S1123456/2026/12/0001');
+  db2 = write(db2, 'account.journal', s1Res.id, { code: 'S' });
+  const drafted2 = resetMove(db2, b2Draft.id).db;
+
+  assert.throws(
+    () => write(drafted2, 'account.move', b2Draft.id, { partner_id: p1123456Res.id }),
+    /cannot change partner once its number is issued/i,
+  );
+  const forged2 = {
+    ...drafted2,
+    records: {
+      ...drafted2.records,
+      'account.move': drafted2.records['account.move'].map((m) => (m.id === b2Draft.id ? { ...m, partner_id: p1123456Res.id } : m)),
+    },
+  };
+  assert.throws(
+    () => applyDiff(drafted2, diffDb(drafted2, forged2)),
+    /cannot change partner once its number is issued/i,
+  );
 });

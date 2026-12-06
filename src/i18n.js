@@ -4715,6 +4715,7 @@ const ar = {
   'Invoice report is only valid for sale and purchase journals': 'تقرير الفاتورة صالح فقط لدفاتر المبيعات والمشتريات',
   'A partner is required to compute the sequence number on a self-billing journal': 'يلزم تحديد الشريك لحساب الرقم التسلسلي في دفتر الفوترة الذاتية',
   'A self-billing bill cannot change partner once its number is issued': 'لا يمكن تغيير شريك فاتورة الفوترة الذاتية بعد إصدار رقمها',
+  'A self-billing bill cannot change journal once its number is issued': 'لا يمكن تغيير دفتر يومية فاتورة الفوترة الذاتية بعد إصدار رقمها',
   'Select a valid invoice report': 'اختر تقرير فاتورة صالحاً',
   'Self Billing: Sending': 'الفوترة الذاتية: إرسال',
   'Self Billing Credit Note: Sending': 'إشعار دائن للفوترة الذاتية: إرسال',
