@@ -1268,6 +1268,15 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         }
       }
     }
+    if (model === 'account.report') {
+      const droppedLineIds = new Set((records['account.report.line'] ?? []).filter((line) => drop.has(line.report_id)).map((line) => line.id));
+      records = {
+        ...records,
+        ...(records['account.report.line'] ? { 'account.report.line': records['account.report.line'].filter((line) => !drop.has(line.report_id)) } : {}),
+        ...(records['account.report.expression'] ? { 'account.report.expression': records['account.report.expression'].filter((expr) => !droppedLineIds.has(expr.report_line_id)) } : {}),
+        ...(records['account.report.column'] ? { 'account.report.column': records['account.report.column'].filter((col) => !drop.has(col.report_id)) } : {}),
+      };
+    }
     if (model in records) records = { ...records, [model]: records[model].filter((r) => !drop.has(r.id)) };
   }
   if (d.upserts?.['account.account'] || d.upserts?.['account.group'] || d.deletes?.['account.group']) {
