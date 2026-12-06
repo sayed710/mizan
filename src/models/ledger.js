@@ -1134,16 +1134,26 @@ export function outstandingAccount(db, journal, company, inbound, methodLine = n
 /** Statement amounts use the line's recorded currency or the journal currency; open allocations use company currency. */
 export function statementCompanyAmount(db, line, amount = Math.abs(Number(line.amount)), { allowUnavailable = false } = {}) {
   const company = line.company_id ?? 1;
+  const own = findCompanyCurrencyRecord(db, company);
+  const journalCurrencyId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? own?.id;
+  if (
+    line.foreign_currency_id
+    && own
+    && line.foreign_currency_id === own.id
+    && journalCurrencyId !== own.id
+    && amount === Math.abs(Number(line.amount))
+  ) {
+    return roundCurrency(Math.abs(Number(line.amount_currency) || 0), own);
+  }
   if (allowUnavailable) {
-    const own = findCompanyCurrencyRecord(db, company);
-    const currencyId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? own?.id;
+    const currencyId = journalCurrencyId;
     if (!own || !read(db, 'res.currency', currencyId)) return null;
     if (currencyId !== own.id) {
       const baseId = db?.settings?.base_currency_id;
       if (!baseId || !read(db, 'res.currency', baseId) || conversionRate(db, own.id, currencyId, line.date ?? today(), company) == null) return null;
     }
   }
-  const currency = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrencyRecord(db, company)?.id;
+  const currency = journalCurrencyId ?? companyCurrencyRecord(db, company)?.id;
   return toCompany(db, currency, amount, line.date ?? today(), company);
 }
 
@@ -1227,6 +1237,37 @@ export function bookedStatementAmount(db, line) {
       .reduce((s, l) => s + sign * ((Number(l.debit) || 0) - (Number(l.credit) || 0)), 0);
   }, 0);
   return roundCurrency(total, companyCurrencyRecord(db, company));
+}
+
+/**
+ * Booked share of a payment for a bank statement line, matching payMove's two-branch logic.
+ * Returns the company-currency amount that corresponds to `paymentDocAmount` of the invoice currency,
+ * using the statement's booked ratio when applicable, otherwise null (caller falls back to fresh conversion).
+ * Branch 1: statement.foreign_currency_id === invoiceCurrencyId && statement.amount_currency
+ * Branch 2: statement.amount && journal.currency_id === invoiceCurrencyId
+ */
+export function bookedShareForPayment(db, statement, invoiceCurrencyId, paymentDocAmount) {
+  if (!statement?.bank_move_id) return null;
+  const bookedTotal = bookedStatementAmount(db, statement);
+  const company = statement.company_id ?? 1;
+  const companyCurr = companyCurrencyRecord(db, company);
+  const companyRound = (n) => roundCurrency(n, companyCurr);
+  // Branch 1: transaction foreign currency matches invoice currency
+  if (statement.foreign_currency_id === invoiceCurrencyId && statement.amount_currency) {
+    const txAmt = Math.abs(Number(statement.amount_currency) || 0);
+    if (txAmt > 0) {
+      return companyRound(Math.abs(bookedTotal * paymentDocAmount / txAmt));
+    }
+  }
+  // Branch 2: statement amount in journal currency matches invoice currency
+  const journal = read(db, 'account.journal', statement.journal_id);
+  if (statement.amount && journal?.currency_id === invoiceCurrencyId) {
+    const txAmt = Math.abs(Number(statement.amount) || 0);
+    if (txAmt > 0) {
+      return companyRound(Math.abs(bookedTotal * paymentDocAmount / txAmt));
+    }
+  }
+  return null;
 }
 
 /** Check whether a payment is already matched by an active allocation or a reconciled statement line. */

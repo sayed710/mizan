@@ -379,15 +379,17 @@ export function counterpartTaxLines(db, {
 function writeOff(db, rule, line) {
   const incoming = line.amount > 0;
   const company = line.company_id ?? 1;
-  const lineCurrencyId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrencyRecord(db, company)?.id;
-  const foreign = lineCurrencyId && lineCurrencyId !== companyCurrencyRecord(db, company)?.id;
+  const companyCurrency = companyCurrencyRecord(db, company);
+  const lineCurrencyId = line.foreign_currency_id ?? line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrency?.id;
+  const foreign = lineCurrencyId && lineCurrencyId !== companyCurrency?.id;
   const currency = read(db, 'res.currency', lineCurrencyId);
+  const txTotal = line.foreign_currency_id ? Math.abs(Number(line.amount_currency) || 0) : Math.abs(Number(line.amount) || 0);
   const balance = line.open_amount != null
-    ? roundCurrency(line.open_amount * (foreign ? Math.abs(line.amount) / bookedStatementAmount(db, line) : 1), currency)
-    : roundCurrency(Math.abs(line.amount), currency);
+    ? roundCurrency(line.open_amount * (line.foreign_currency_id || foreign ? txTotal / bookedStatementAmount(db, line) : 1), currency)
+    : roundCurrency(txTotal, currency);
   if (!(balance > 0)) throw new Error('This bank transaction has no open amount');
   const ruleLines = rule.line_ids ?? [];
-  const stLineTotal = roundCurrency(Math.abs(line.amount), currency);
+  const stLineTotal = roundCurrency(txTotal, currency);
   const split = splitCounterparts(ruleLines, balance, currency, line.payment_ref, incoming, stLineTotal);
   const counterparts = split.filter((l) => l.value);
   if (!counterparts.length) {
@@ -403,7 +405,6 @@ function writeOff(db, rule, line) {
   }
   const partner_id = line.partner_id ?? null;
   const companyValue = line.open_amount ?? statementCompanyAmount(db, line);
-  const companyCurrency = companyCurrencyRecord(db, company);
   const via = paymentJournal(db, line.journal_id, company);
   const items = counterparts.flatMap((l) => {
     const sameAsCounterpart = l.value > 0;
@@ -456,8 +457,8 @@ function writeOff(db, rule, line) {
     const bankLines = (bankMove?.line_ids ?? []).filter((l) => l.account_id !== suspenseId);
     const externalAllocated = (line.allocations ?? []).filter((a) => a.payment_move_id && a.payment_move_id !== bankMoveId).reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
     const suspLine = externalAllocated > 0 ? (incoming
-      ? { account_id: suspenseId, debit: 0, credit: externalAllocated, ...(foreign ? { currency_id: lineCurrencyId, amount_currency: -roundCurrency(Math.abs(line.amount) * externalAllocated / bookedStatementAmount(current, line), currency) } : {}), name: line.payment_ref || '/' }
-      : { account_id: suspenseId, debit: externalAllocated, credit: 0, ...(foreign ? { currency_id: lineCurrencyId, amount_currency: roundCurrency(Math.abs(line.amount) * externalAllocated / bookedStatementAmount(current, line), currency) } : {}), name: line.payment_ref || '/' }) : null;
+      ? { account_id: suspenseId, debit: 0, credit: externalAllocated, ...(foreign ? { currency_id: lineCurrencyId, amount_currency: -roundCurrency(txTotal * externalAllocated / bookedStatementAmount(current, line), currency) } : {}), name: line.payment_ref || '/' }
+      : { account_id: suspenseId, debit: externalAllocated, credit: 0, ...(foreign ? { currency_id: lineCurrencyId, amount_currency: roundCurrency(txTotal * externalAllocated / bookedStatementAmount(current, line), currency) } : {}), name: line.payment_ref || '/' }) : null;
     const newLines = resolveEntryAnalytics(current, bankMove, [...bankLines, ...items, ...(suspLine ? [suspLine] : [])]);
     current = writeBankStatementMove(current, bankMoveId, newLines);
     current = postAnalytic(removeAnalytic(current, bankMoveId), bankMoveId);
@@ -516,9 +517,19 @@ function applyRuleInternal(db, rule, line) {
   if (isMatchingRule(rule)) {
     const companyCurrency = companyCurrencyRecord(db, line.company_id);
     const target = roundCurrency(line.open_amount ?? statementCompanyAmount(db, line), companyCurrency);
-    const residual = (m) => toCompany(db, m.currency_id, m.amount_residual, line.date, m.company_id);
+    const fxCurrId = line.foreign_currency_id ?? null;
+    const fxCurr = fxCurrId ? read(db, 'res.currency', fxCurrId) : null;
+    const totalCompany = line.bank_move_id ? bookedStatementAmount(db, line) : statementCompanyAmount(db, line);
+    const targetFx = fxCurr && totalCompany ? roundCurrency(Math.abs(Number(line.amount_currency) || 0) * target / totalCompany, fxCurr) : null;
+    const isFxMatch = (m) => Boolean(fxCurr && (m.currency_id ?? companyCurrency.id) === fxCurrId);
+    const residual = (m) => (isFxMatch(m)
+      ? roundCurrency(m.amount_residual, fxCurr)
+      : toCompany(db, m.currency_id, m.amount_residual, line.date, m.company_id));
+    const matchTarget = (m) => (isFxMatch(m) ? targetFx : target);
     const ordered = [...candidates(db, line)].sort(byMatchingOrder(rule.matching_order || 'old_first'));
-    const exact = ordered.filter((m) => residual(m) === target);
+    // Exact match compares in the transaction's currency (residual === matchTarget).
+    // Only the fixed-AMOUNT tolerance comparison uses company currency (see tolType === 'amount' below).
+    const exact = ordered.filter((m) => residual(m) === matchTarget(m));
     if (!line.partner_id) {
       if (exact.length) throw new Error('Select the statement partner, then review and confirm a matching invoice');
       return db;
@@ -533,10 +544,22 @@ function applyRuleInternal(db, rule, line) {
     const tolerance = Number(rule.payment_tolerance) || 0;
     if (tolerance > 0) {
       const tolType = rule.payment_tolerance_type || 'percentage';
+      // Bank transaction amount in company currency
+      const lineCompanyAmount = roundCurrency(line.open_amount ?? statementCompanyAmount(db, line), companyCurrency);
       const within = ordered.filter((m) => {
         const res = residual(m);
-        const limit = tolType === 'amount' ? tolerance : roundCurrency(res * tolerance / 100, companyCurrency);
-        return Math.abs(res - target) <= limit;
+        const mTarget = matchTarget(m);
+        let limit;
+        if (tolType === 'amount') {
+          // Compare bank transaction company amount vs invoice residual in company currency
+          const invoiceResidualCompany = toCompany(db, m.currency_id, m.amount_residual, line.date, m.company_id);
+          limit = tolerance;
+          return Math.abs(lineCompanyAmount - invoiceResidualCompany) <= limit;
+        } else {
+          // Percentage tolerance based on candidate's own currency
+          limit = roundCurrency(res * tolerance / 100, isFxMatch(m) ? fxCurr : companyCurrency);
+          return Math.abs(res - mTarget) <= limit;
+        }
       });
       const dateOf = (m) => m.invoice_date || m.date || '';
       if (within.length > 1 && dateOf(within[0]) === dateOf(within[1])) {
@@ -545,10 +568,14 @@ function applyRuleInternal(db, rule, line) {
       const match = within[0];
       if (match) {
         const res = residual(match);
-        if (target < res) {
+        const mTarget = matchTarget(match);
+        if (mTarget < res) {
           const wo = (rule.line_ids ?? []).find((l) => l.account_id);
           if (wo) {
-            const diff = roundCurrency(res - target, companyCurrency);
+            // Write-off amount in transaction currency (for fxMatch) or company currency
+            const diff = isFxMatch(match)
+              ? roundCurrency(res - mTarget, fxCurr)
+              : roundCurrency(toCompany(db, match.currency_id, match.amount_residual, line.date, match.company_id) - lineCompanyAmount, companyCurrency);
             const withWo = write(db, 'account.bank.statement.line', line.id, {
               writeoff_account_id: wo.account_id,
               writeoff_label: wo.label || rule.name || 'Payment Tolerance',
@@ -560,7 +587,7 @@ function applyRuleInternal(db, rule, line) {
         }
         const afterRec = reconcileWith(db, line, match.id);
         const updatedLine = read(afterRec, 'account.bank.statement.line', line.id);
-        if (target > res && (rule.line_ids ?? []).length && updatedLine.state !== 'reconciled' && (updatedLine.open_amount ?? 0) > 0) {
+        if (mTarget > res && (rule.line_ids ?? []).length && updatedLine.state !== 'reconciled' && (updatedLine.open_amount ?? 0) > 0) {
           return writeOff(afterRec, rule, updatedLine);
         }
         return afterRec;
@@ -580,6 +607,22 @@ export function applyRule(db, rule, line) {
 }
 
 const activeRules = (db) => search(db, 'account.reconcile.model').filter((r) => r.active !== false).sort(bySequence);
+
+/** Find a single active partner matching `name` (case-insensitive) for `companyId`. */
+export function findPartnerByName(db, name, companyId = null) {
+  const needle = String(name ?? '').trim().toLowerCase();
+  if (!needle) return null;
+  const matches = search(db, 'res.partner').filter(
+    (p) => (!p.company_id || !companyId || p.company_id === companyId)
+      && String(p.name ?? '').trim().toLowerCase() === needle,
+  );
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1 && companyId) {
+    const scoped = matches.filter((p) => p.company_id === companyId);
+    if (scoped.length === 1) return scoped[0].id;
+  }
+  return null;
+}
 
 /** Apply the first configured partner mapping before evaluating reconciliation rules. */
 export function mapStatementPartner(db, line) {
@@ -605,6 +648,10 @@ export function mapStatementPartner(db, line) {
         return setStatementLinePartner(db, line, mapping.partner_id);
       }
     }
+  }
+  if (line.partner_name) {
+    const partnerId = findPartnerByName(db, line.partner_name, lineCompany);
+    if (partnerId) return setStatementLinePartner(db, line, partnerId);
   }
   return db;
 }
