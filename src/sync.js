@@ -9,7 +9,8 @@ import { cleanCustomField, installCustomFields } from './models/studio.js';
 import { cleanFavorites, cleanMessage, cleanRecord } from './validate.js';
 import { scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
 import { authorityDeleteRules, authorityRules } from './models/authority.js';
-import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups } from './models/accounting.js';
+import { commercialPartnerId } from './models/common.js';
+import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups, selfBillingSequenceName } from './models/accounting.js';
 import { moveDate } from './models/finance.js';
 import { isIncomeOrExpenseAccount, isReconcilableAccount } from './models/ledger.js';
 import { checkMandatoryPlans } from './models/analyticplus.js';
@@ -253,7 +254,10 @@ function danglingLink(records, upserts, stored) {
 export const isEmptyDiff = (d) =>
   !Object.keys(d.upserts).length && !Object.keys(d.deletes).length && !d.messages.length && !d.removedMessages.length && !d.settings;
 
-/** Rebase one concurrently posted invoice onto the current explicit journal sequence counter. */
+/**
+ * Rebase concurrently posted invoices onto the current explicit journal sequence counter, or — for
+ * self-billing journals, which carry no counter — onto the next free number of their partner/month bucket.
+ */
 function rebaseConcurrentInvoiceSequence(db, diff) {
   const existingMoves = byId(db.records['account.move']);
   const posted = (diff.upserts?.['account.move'] ?? []).filter((move) => {
@@ -270,13 +274,75 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
   };
   const journalUpserts = [...(diff.upserts?.['account.journal'] ?? [])];
   if (journalUpserts.length) nextDiff.upserts['account.journal'] = journalUpserts;
+  const renameIncomingMove = (moveId, newName) => {
+    const index = nextDiff.upserts['account.move'].findIndex((record) => record.id === moveId);
+    if (index === -1) return null;
+    const incoming = nextDiff.upserts['account.move'][index];
+    const previousName = incoming.name;
+    if (previousName === newName) return incoming;
+    const updated = {
+      ...incoming,
+      name: newName,
+      ...(Array.isArray(incoming.line_ids)
+        ? { line_ids: incoming.line_ids.map((line) => (line?.name === previousName ? { ...line, name: newName } : line)) }
+        : {}),
+    };
+    nextDiff.upserts['account.move'][index] = updated;
+    nextDiff.sequenceRenamed.push(['account.move', updated.id, previousName, newName]);
+    return updated;
+  };
+  const journalsById = byId(db.records['account.journal']);
   const groups = new Map();
+  let sbDb = null;
   for (const move of posted) {
-    const journal = byId(db.records['account.journal']).get(move.journal_id);
-    if (!journal) continue;
-    const sequence = journalInvoiceSequence(journal, move, db);
-    const key = `${journal.id}:${sequence.numberField}`;
-    if (!groups.has(key)) groups.set(key, { journal, sequence, moves: [] });
+    const storedJournal = journalsById.get(move.journal_id);
+    if (!storedJournal) continue;
+    // A journal changed in the same change set — a new code, or the self-billing flag itself — is the journal
+    // this move is numbered by: the client computed its number against the updated record, so the rebased
+    // number has to use it too, or the issued number would disagree with the journal validated later.
+    const journalUpdate = journalUpserts.find((record) => record.id === move.journal_id);
+    const journal = journalUpdate ? { ...storedJournal, ...journalUpdate } : storedJournal;
+    if (journal.is_self_billing) {
+      // No journal counter backs these numbers: rescan the partner/month bucket of the merged db, so two
+      // clients posting from one snapshot land on two different numbers instead of a duplicate conflict.
+      if (!sbDb) {
+        const partners = byId(db.records['res.partner']);
+        for (const p of diff.upserts?.['res.partner'] ?? []) {
+          if (p?.id == null) continue;
+          partners.set(p.id, partners.has(p.id) ? { ...partners.get(p.id), ...p } : p);
+        }
+        const journals = byId(db.records['account.journal']);
+        for (const j of journalUpserts) {
+          if (j?.id == null) continue;
+          journals.set(j.id, journals.has(j.id) ? { ...journals.get(j.id), ...j } : j);
+        }
+        sbDb = {
+          ...db,
+          records: {
+            ...db.records,
+            'account.move': [...(db.records['account.move'] ?? [])],
+            'res.partner': [...partners.values()],
+            'account.journal': [...journals.values()],
+          },
+        };
+      }
+      const incoming = nextDiff.upserts['account.move'].find((record) => record.id === move.id);
+      if (!incoming || !incoming.partner_id || !commercialPartnerId(sbDb, incoming.partner_id)) continue;
+      const staged = sbDb.records['account.move'];
+      const rebased = renameIncomingMove(incoming.id, selfBillingSequenceName(sbDb, journal, incoming)) ?? incoming;
+      // Later moves of this change set scan what the earlier ones already took.
+      const at = staged.findIndex((m) => m.id === rebased.id);
+      if (at === -1) staged.push(rebased);
+      else staged[at] = rebased;
+      continue;
+    }
+    // The explicit-counter branch keeps reading the stored journal: the base check below detects another
+    // client's concurrent posting against it, so the sequence the client sent must not feed the comparison.
+    if (storedJournal.is_self_billing) continue;
+    const sequence = journalInvoiceSequence(storedJournal, move, db);
+    if (!sequence.numberField) continue;
+    const key = `${storedJournal.id}:${sequence.numberField}`;
+    if (!groups.has(key)) groups.set(key, { journal: storedJournal, sequence, moves: [] });
     groups.get(key).moves.push(move);
   }
 
@@ -297,13 +363,7 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
     }
 
     const currentSequence = journalInvoiceSequence(journal, moves[0], db);
-    const incoming = nextDiff.upserts['account.move'].find((record) => record.id === moves[0].id);
-    const previousName = incoming.name;
-    incoming.name = currentSequence.name;
-    if (Array.isArray(incoming.line_ids)) {
-      incoming.line_ids = incoming.line_ids.map((line) => line?.name === previousName ? { ...line, name: currentSequence.name } : line);
-    }
-    if (previousName !== currentSequence.name) nextDiff.sequenceRenamed.push(['account.move', incoming.id, previousName, currentSequence.name]);
+    renameIncomingMove(moves[0].id, currentSequence.name);
     journalUpdate[sequence.numberField] = currentSequence.nextNumber + 1;
     journalBase[sequence.numberField] = currentValue;
   }

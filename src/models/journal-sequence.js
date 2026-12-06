@@ -11,7 +11,7 @@ export function journalSequenceRegex(value) {
 }
 
 /** Increment the last matching journal entry, preserving its captured format. */
-export function journalSequenceName(db, journal, date, fallback, predicate = () => true) {
+export function journalSequenceName(db, journal, date, fallback, predicate = () => true, { companyId = null, excludeId = null } = {}) {
   if (!journal.sequence_override_regex) return fallback;
   const regex = journalSequenceRegex(journal.sequence_override_regex);
   const year = date.slice(0, 4);
@@ -35,7 +35,14 @@ export function journalSequenceName(db, journal, date, fallback, predicate = () 
     });
   }
 
-  const existingNames = new Set((db.records['account.move'] ?? []).filter((m) => m.journal_id === journal.id).map((m) => m.name));
+  const existingNames = new Set(
+    (db.records['account.move'] ?? [])
+      .filter((m) => m.journal_id === journal.id
+        && (companyId == null || (m.company_id ?? 1) === companyId)
+        && (excludeId == null || m.id !== excludeId)
+        && m.name && m.name !== '/')
+      .map((m) => m.name),
+  );
 
   const periodMatches = parsed.filter((p) => p.matchesPeriod);
   let templateMatch = null;

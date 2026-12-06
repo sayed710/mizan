@@ -246,13 +246,16 @@ function highestJournalSequenceName(db, move, journal, refDate) {
   if (!move?.journal_id) return null;
   const compId = move.company_id ?? 1;
   const isMoveRefund = ['out_refund', 'in_refund'].includes(move.move_type);
+  const isSelfBilling = Boolean(journal?.is_self_billing);
+  const commPartnerId = isSelfBilling && move.partner_id ? commercialPartnerId(db, move.partner_id) : null;
   const candidates = (db.records?.['account.move'] ?? []).filter((m) => m.active !== false
     && m.id !== move.id
     && m.state === 'posted'
     && (m.company_id ?? 1) === compId
     && m.journal_id === move.journal_id
     && m.name && m.name !== '/'
-    && (!journal?.refund_sequence || ['out_refund', 'in_refund'].includes(m.move_type) === isMoveRefund));
+    && (!journal?.refund_sequence || ['out_refund', 'in_refund'].includes(m.move_type) === isMoveRefund)
+    && (!isSelfBilling || (commPartnerId && sameCommercialPartner(db, m.partner_id, commPartnerId))));
   if (!candidates.length) return null;
   const sameYear = candidates.filter((m) => moveDate(m).slice(0, 4) === refDate.slice(0, 4));
   const pool = sameYear.length ? sameYear : candidates;
