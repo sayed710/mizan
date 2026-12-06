@@ -205,6 +205,19 @@ export function importCsvRows(db, model, defaults, rows, listLabels = null) {
         if (col && !Object.hasOwn(rawRow, col)) rawRow[col] = row[i] ?? '';
       });
       vals.transaction_details = rawRow;
+      // Generate unique_import_id for CSV imports: hash of key fields
+      const date = vals.date ?? '';
+      const amount = vals.amount ?? '';
+      const paymentRef = vals.payment_ref ?? '';
+      const partnerName = vals.partner_name ?? '';
+      const uniqueStr = `${date}|${amount}|${paymentRef}|${partnerName}|${count}`;
+      // Simple hash for uniqueness
+      let hash = 0;
+      for (let i = 0; i < uniqueStr.length; i++) {
+        hash = ((hash << 5) - hash) + uniqueStr.charCodeAt(i);
+        hash |= 0;
+      }
+      vals.unique_import_id = `CSV-${Math.abs(hash).toString(36)}-${count}`;
     }
     next = id ? write(next, model, id, vals) : create(next, model, vals).db;
     count += 1;

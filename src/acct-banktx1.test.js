@@ -419,3 +419,407 @@ test('BANKTX1-4: Arabic translations exist for every new label and constraint me
     globalThis.localStorage = prevStorage;
   }
 });
+
+test('BANKTX1-5: partial payment match keeps transaction-currency suspense when journal currency differs', async () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  // Set journal currency to USD explicitly
+  db = write(db, 'account.journal', journal.id, { currency_id: usd.id });
+  const partner = search(db, 'res.partner')[0];
+
+  // Create an invoice in USD (company currency) for 120 USD
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: usd.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 120, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // Create a payment for 60 USD (partial) on the invoice using payMove
+  // This creates a posted payment with move_id for exactly 60 USD
+  const { payMove } = await import('./models/accounting.js');
+  const payDb = payMove(db, invRes.id, 60, '2026-06-05');
+  db = payDb;
+
+  // Get the created payment
+  const payment = search(db, 'account.payment').find((p) => p.invoice_id === invRes.id);
+  assert.ok(payment, 'Payment should be created');
+  assert.equal(payment.state, 'posted');
+
+  // Bank transaction: 120 USD received, foreign_currency_id = EUR, amount_currency = 100 EUR
+  // This creates a transaction in USD journal with EUR transaction currency
+  // At booked rate: 120 USD / 100 EUR = 1.2 USD/EUR
+  const fxLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'Partial EUR Payment',
+    partner_id: partner.id,
+    amount: 120,
+    foreign_currency_id: eur.id,
+    amount_currency: 100,
+  });
+  db = fxLineRes.db;
+
+  // Match the partial payment (60 USD out of 120 USD)
+  const line = read(db, LINE, fxLineRes.id);
+  const lineWithPayment = write(db, LINE, line.id, { payment_ids: [payment.id] });
+  db = lineWithPayment;
+  const matchRes = runBtn(db, fxLineRes.id, 'Match Payment');
+  db = matchRes;
+
+  const matchedLine = read(db, LINE, fxLineRes.id);
+  assert.equal(matchedLine.state, 'to_check');
+  assert.ok(matchedLine.open_amount > 0, 'Should have remaining open amount');
+
+  // The remaining suspense should be in transaction currency (EUR), not journal currency (USD)
+  const bankMove = read(db, 'account.move', matchedLine.bank_move_id);
+  const suspenseLine = bankMove.line_ids.find((l) => l.account_id === journal.suspense_account_id);
+  assert.ok(suspenseLine, 'Suspense line should exist');
+  assert.equal(suspenseLine.currency_id, eur.id, 'Suspense should be in transaction currency (EUR)');
+  assert.ok(suspenseLine.amount_currency < 0, 'Suspense amount_currency should be negative for incoming');
+});
+
+test('BANKTX1-6: write-off on foreign-currency transaction with matching currencies uses booked ratio', async () => {
+  let db = seed();
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  // Rate: 1 USD = 0.8 EUR (1 EUR = 1.25 USD)
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const partner = search(db, 'res.partner')[0];
+
+  // Create an invoice in EUR (100 EUR = 125 USD at configured rate)
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: eur.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // Bank transaction: 114 USD received, foreign_currency_id = EUR, amount_currency = 95 EUR
+  // Booked at implied rate: 114 USD / 95 EUR = 1.2 USD/EUR (differs from configured 1.25)
+  // This creates a statement line with booked company amount of 114 USD
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const fxLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'EUR Write-off Test',
+    partner_id: partner.id,
+    amount: 114,
+    foreign_currency_id: eur.id,
+    amount_currency: 95,
+  });
+  db = fxLineRes.db;
+
+  // Get the booked statement amount (company currency)
+  const { bookedStatementAmount } = await import('./models/ledger.js');
+  const bookedTotal = bookedStatementAmount(db, read(db, LINE, fxLineRes.id));
+  assert.equal(bookedTotal, 114, 'Booked total should be 114 USD');
+
+  // Test settleWriteoff directly with acceptBookedRatio=true
+  // This simulates what reconcileWith does when sameCurrency && foreign_currency_id
+  const { settleWriteoff } = await import('./models/accounting.js');
+  const writeoffAccount = search(db, 'account.account').find((a) => a.account_type === 'expense');
+  assert.ok(writeoffAccount, 'Expense account must exist');
+
+  // Write-off: 5 EUR in transaction currency
+  // With acceptBookedRatio=true, companyAmount = 5 * 114/95 = 6 USD (booked ratio)
+  // Without acceptBookedRatio, it would be 5 * 1.25 = 6.25 USD (configured rate)
+  const writeoffDb = settleWriteoff(db, invRes.id, 5, 6, '2026-06-05', {
+    accountId: writeoffAccount.id,
+    label: 'FX Difference',
+    journalId: journal.id,
+    acceptBookedRatio: true,
+  });
+
+  // Verify the write-off move was created with correct company amount
+  const writeoffMove = read(writeoffDb.db, 'account.move', writeoffDb.id);
+  assert.ok(writeoffMove, 'Write-off move should exist');
+  const writeoffLine = writeoffMove.line_ids.find((l) => l.name === 'FX Difference');
+  assert.ok(writeoffLine, 'Write-off line should exist');
+  // Company amount should be 6 USD (booked ratio), not 6.25 USD (configured rate)
+  const companyAmount = Math.abs(Number(writeoffLine.debit || 0) - Number(writeoffLine.credit || 0));
+  assert.equal(companyAmount, 6, 'Write-off company amount should use booked ratio (6 USD) not configured rate (6.25 USD)');
+});
+
+test('BANKTX1-7: transaction_details cannot be edited after creation', () => {
+  let db = seed();
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+
+  // Create a line via OFX import (sets transaction_details)
+  const ofx = `<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+  <STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260610<TRNAMT>100.00<FITID>TD-EDIT-1<NAME>Test Partner<MEMO>Test</MEMO></STMTTRN>
+  </BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+  db = importStatement(db, 'td.ofx', ofx, { journal_id: journal.id }).db;
+  const line = search(db, LINE).find((l) => l.unique_import_id === 'TD-EDIT-1');
+  const originalDetails = { ...line.transaction_details };
+
+  // Try to change transaction_details on write - should fail
+  assert.throws(
+    () => write(db, LINE, line.id, { transaction_details: { forged: 'data' } }),
+    (err) => err.message === 'Transaction details cannot be changed after creation',
+  );
+
+  // Verify transaction_details unchanged
+  const unchangedLine = read(db, LINE, line.id);
+  assert.deepEqual(unchangedLine.transaction_details, originalDetails);
+
+  // But creating a new line with transaction_details should work when unique_import_id is set (simulating import)
+  const newLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-11',
+    payment_ref: 'New Line',
+    amount: 50,
+    unique_import_id: 'SIMULATED-IMPORT-1',
+    transaction_details: { custom: 'import data' },
+  });
+  const newLine = read(newLineRes.db, LINE, newLineRes.id);
+  assert.deepEqual(newLine.transaction_details, { custom: 'import data' });
+});
+
+test('BANKTX1-8: exact foreign currency matching and amount tolerance in company currency', async () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  // Rate: 1 EUR = 1.25 USD
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = write(db, 'account.journal', journal.id, { currency_id: usd.id });
+  const partner = search(db, 'res.partner')[0];
+
+  // Create an invoice in EUR: 100 EUR = 125 USD
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: eur.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // Bank transaction in USD journal with EUR transaction currency: 130 USD, 100 EUR
+  // Exact match in EUR succeeds (100 == 100), so tolerance is not needed.
+  const fxLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'Exact Match Test',
+    partner_id: partner.id,
+    amount: 130,
+    foreign_currency_id: eur.id,
+    amount_currency: 100,
+  });
+  db = fxLineRes.db;
+
+  const { applyRule } = await import('./models/reconcile.js');
+
+  // Rule with amount tolerance of 3 USD - exact match should succeed regardless of tolerance
+  const rule = create(db, 'account.reconcile.model', {
+    name: 'Amount Tolerance 3 USD',
+    sequence: 10,
+    rule_type: 'matching_rule',
+    trigger: 'auto_reconcile',
+    match_partner: true,
+    payment_tolerance: 3,
+    payment_tolerance_type: 'amount',
+    line_ids: [],
+  });
+  db = rule.db;
+  const resultDb = applyRule(db, read(db, 'account.reconcile.model', rule.id), read(db, LINE, fxLineRes.id));
+  const resultLine = read(resultDb, LINE, fxLineRes.id);
+  assert.equal(resultLine.state, 'reconciled', 'Exact match in foreign currency should succeed');
+
+  // Now test tolerance behavior: create a line where exact match fails (101 EUR vs 100 EUR invoice)
+  // but amount tolerance in company currency allows match with write-off account.
+  const fxLineRes2 = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-06',
+    payment_ref: 'Tolerance Test',
+    partner_id: partner.id,
+    amount: 130,
+    foreign_currency_id: eur.id,
+    amount_currency: 101,
+  });
+  db = fxLineRes2.db;
+
+  // Need a write-off account for tolerance to fully reconcile
+  const woAcc = search(db, 'account.account').find((a) => a.code === '690000');
+  const rule2 = create(db, 'account.reconcile.model', {
+    name: 'Amount Tolerance 5 USD with Write-off',
+    sequence: 10,
+    rule_type: 'matching_rule',
+    trigger: 'auto_reconcile',
+    match_partner: true,
+    payment_tolerance: 5,
+    payment_tolerance_type: 'amount',
+    line_ids: [{ account_id: woAcc.id, amount_type: 'percentage', amount: 100, label: 'Rate Diff' }],
+  });
+  db = rule2.db;
+  const resultDb2 = applyRule(db, read(db, 'account.reconcile.model', rule2.id), read(db, LINE, fxLineRes2.id));
+  const resultLine2 = read(resultDb2, LINE, fxLineRes2.id);
+  assert.equal(resultLine2.state, 'reconciled', 'Tolerance in company currency with write-off should fully reconcile');
+});
+
+test('BANKTX1-9: foreign payment with company-currency transaction on foreign journal validates against booked amount', async () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  // Rate: 1 EUR = 1.25 USD
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const eurJournal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = write(db, 'account.journal', eurJournal.id, { currency_id: eur.id });
+  const partner = search(db, 'res.partner')[0];
+
+  // Create an invoice in USD
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: usd.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // Bank transaction: EUR journal, but foreign_currency_id = USD (company currency), amount_currency = 100 USD
+  // Booked amount: 100 USD (since foreign_currency_id is company currency)
+  // At spot rate this would be 80 EUR, but booked at 100 USD
+  const fxLineRes = create(db, LINE, {
+    journal_id: eurJournal.id,
+    date: '2026-06-05',
+    payment_ref: 'USD on EUR Journal',
+    partner_id: partner.id,
+    amount: 80, // 80 EUR in journal currency
+    foreign_currency_id: usd.id,
+    amount_currency: 100, // 100 USD in company currency
+  });
+  db = fxLineRes.db;
+
+  // Pay the invoice using this statement line - should not throw "Payment company amount does not match"
+  const { payMove } = await import('./models/accounting.js');
+  const paidDb = payMove(db, invRes.id, 100, '2026-06-05', { statementLineId: fxLineRes.id });
+
+  // Verify the payment was created and the invoice is paid
+  const paidInvoice = read(paidDb, 'account.move', invRes.id);
+  assert.equal(paidInvoice.amount_residual, 0, 'Invoice should be fully paid');
+
+  // The payment should be validated against the booked 100 USD, not spot conversion
+  // (moveInvariant would have thrown if it used spot conversion 80 EUR -> 100 USD)
+  const payment = search(paidDb, 'account.payment').find((p) => p.invoice_id === invRes.id);
+  assert.ok(payment, 'Payment record should exist');
+  assert.equal(payment.state, 'posted');
+});
+
+test('BANKTX1-10: archived currency does not block existing transaction operations', () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = write(db, 'account.journal', journal.id, { currency_id: usd.id });
+  const partner = search(db, 'res.partner')[0];
+
+  // Create an invoice in EUR
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: eur.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // Bank transaction with EUR as foreign currency
+  const fxLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'EUR Transaction',
+    partner_id: partner.id,
+    amount: 120,
+    foreign_currency_id: eur.id,
+    amount_currency: 100,
+  });
+  db = fxLineRes.db;
+
+  // Archive EUR currency
+  db = write(db, 'res.currency', eur.id, { active: false });
+
+  // Operations on the existing line should still work (match, unreconcile, etc.)
+  // Reconcile the line
+  const reconciledDb = runBtn(db, fxLineRes.id, 'Reconcile');
+  const reconciledLine = read(reconciledDb, LINE, fxLineRes.id);
+  assert.equal(reconciledLine.state, 'reconciled');
+
+  // Unreconcile should also work
+  const unrecDb = unreconcile(reconciledDb, read(reconciledDb, LINE, fxLineRes.id)).db;
+  const unrecLine = read(unrecDb, LINE, fxLineRes.id);
+  assert.equal(unrecLine.state, 'to_check');
+
+  // Changing partner should work
+  const partner2 = search(db, 'res.partner').find((p) => p.id !== partner.id);
+  const partnerChangeDb = write(unrecDb, LINE, unrecLine.id, { partner_id: partner2.id });
+  const changedLine = read(partnerChangeDb, LINE, unrecLine.id);
+  assert.equal(changedLine.partner_id, partner2.id);
+});
+
+test('BANKTX1-11: candidates does not filter by name-matched partner', () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = write(db, 'account.journal', journal.id, { currency_id: usd.id });
+  const partners = search(db, 'res.partner');
+  const partner1 = partners[0];
+  const partner2 = partners[1];
+
+  // Create invoices for two different partners
+  const inv1Res = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner1.id,
+    company_id: 1,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(inv1Res.db, inv1Res.id);
+
+  const inv2Res = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner2.id,
+    company_id: 1,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(inv2Res.db, inv2Res.id);
+
+  // Bank transaction with partner_name matching partner1 but no partner_id
+  const lineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'Name Match Test',
+    amount: 100,
+    partner_name: partner1.name,
+  });
+  db = lineRes.db;
+  const line = read(db, LINE, lineRes.id);
+
+  // candidates should return BOTH invoices (not filtered by name-matched partner)
+  const cands = candidates(db, line);
+  assert.ok(cands.some((m) => m.id === inv1Res.id), 'Should include partner1 invoice');
+  assert.ok(cands.some((m) => m.id === inv2Res.id), 'Should include partner2 invoice (not hidden by name match)');
+
+  // But partner1's invoice should be ranked first
+  assert.equal(cands[0].id, inv1Res.id, 'Name-matched partner invoice should be ranked first');
+
+  // If partner_id is set, only that partner's invoices should appear
+  const lineWithPartner = write(db, LINE, line.id, { partner_id: partner2.id });
+  const candsWithPartner = candidates(lineWithPartner, read(lineWithPartner, LINE, line.id));
+  assert.ok(!candsWithPartner.some((m) => m.id === inv1Res.id), 'Should not include partner1 when partner_id is partner2');
+  assert.ok(candsWithPartner.some((m) => m.id === inv2Res.id), 'Should include partner2');
+});

@@ -527,6 +527,8 @@ function applyRuleInternal(db, rule, line) {
       : toCompany(db, m.currency_id, m.amount_residual, line.date, m.company_id));
     const matchTarget = (m) => (isFxMatch(m) ? targetFx : target);
     const ordered = [...candidates(db, line)].sort(byMatchingOrder(rule.matching_order || 'old_first'));
+    // Exact match compares in the transaction's currency (residual === matchTarget).
+    // Only the fixed-AMOUNT tolerance comparison uses company currency (see tolType === 'amount' below).
     const exact = ordered.filter((m) => residual(m) === matchTarget(m));
     if (!line.partner_id) {
       if (exact.length) throw new Error('Select the statement partner, then review and confirm a matching invoice');
@@ -542,11 +544,22 @@ function applyRuleInternal(db, rule, line) {
     const tolerance = Number(rule.payment_tolerance) || 0;
     if (tolerance > 0) {
       const tolType = rule.payment_tolerance_type || 'percentage';
+      // Bank transaction amount in company currency
+      const lineCompanyAmount = roundCurrency(line.open_amount ?? statementCompanyAmount(db, line), companyCurrency);
       const within = ordered.filter((m) => {
         const res = residual(m);
         const mTarget = matchTarget(m);
-        const limit = tolType === 'amount' ? tolerance : roundCurrency(res * tolerance / 100, isFxMatch(m) ? fxCurr : companyCurrency);
-        return Math.abs(res - mTarget) <= limit;
+        let limit;
+        if (tolType === 'amount') {
+          // Compare bank transaction company amount vs invoice residual in company currency
+          const invoiceResidualCompany = toCompany(db, m.currency_id, m.amount_residual, line.date, m.company_id);
+          limit = tolerance;
+          return Math.abs(lineCompanyAmount - invoiceResidualCompany) <= limit;
+        } else {
+          // Percentage tolerance based on candidate's own currency
+          limit = roundCurrency(res * tolerance / 100, isFxMatch(m) ? fxCurr : companyCurrency);
+          return Math.abs(res - mTarget) <= limit;
+        }
       });
       const dateOf = (m) => m.invoice_date || m.date || '';
       if (within.length > 1 && dateOf(within[0]) === dateOf(within[1])) {
@@ -559,7 +572,10 @@ function applyRuleInternal(db, rule, line) {
         if (mTarget < res) {
           const wo = (rule.line_ids ?? []).find((l) => l.account_id);
           if (wo) {
-            const diff = roundCurrency(res - mTarget, isFxMatch(match) ? fxCurr : companyCurrency);
+            // Write-off amount in transaction currency (for fxMatch) or company currency
+            const diff = isFxMatch(match)
+              ? roundCurrency(res - mTarget, fxCurr)
+              : roundCurrency(toCompany(db, match.currency_id, match.amount_residual, line.date, match.company_id) - lineCompanyAmount, companyCurrency);
             const withWo = write(db, 'account.bank.statement.line', line.id, {
               writeoff_account_id: wo.account_id,
               writeoff_label: wo.label || rule.name || 'Payment Tolerance',

@@ -4711,6 +4711,8 @@ const ar = {
   'The foreign currency must be active': 'يجب أن تكون العملة الأجنبية نشطة',
   "You can't provide an amount in foreign currency without specifying a foreign currency.": 'لا يمكنك إدخال مبلغ بالعملة الأجنبية دون تحديد عملة أجنبية.',
   "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.": "لا يمكنك تحديد عملة أجنبية دون إدخال مبلغ في حقل 'المبلغ بالعملة'.",
+  'Transaction details cannot be changed after creation': 'لا يمكن تغيير تفاصيل المعاملة بعد الإنشاء',
+  'Transaction details may only be set on import or online synchronization (unique_import_id required)': 'لا يمكن تعيين تفاصيل المعاملة إلا في الاستيراد أو المزامنة عبر الإنترنت (مطلوب unique_import_id)',
   'Provider transaction partner_name must be a string': 'يجب أن يكون اسم الشريك في معاملة المزود نصاً',
   'Provider transaction transaction_details must be an object': 'يجب أن تكون تفاصيل معاملة المزود كائناً',
 };

@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
@@ -983,11 +983,8 @@ export function moveInvariant(db, after, before, stored = null) {
   const expectedPaymentCompany = (p) => {
     const stLine = (db.records['account.bank.statement.line'] ?? []).find((l) => l.bank_move_id === p.move_id);
     if (stLine) {
-      const txCurrId = stLine.foreign_currency_id ?? stLine.currency_id ?? read(db, 'account.journal', stLine.journal_id)?.currency_id;
-      const txAmt = stLine.foreign_currency_id ? Math.abs(Number(stLine.amount_currency) || 0) : Math.abs(Number(stLine.amount) || 0);
-      if (txCurrId === after.currency_id && txAmt > 0) {
-        return roundCurrency(bookedStatementAmount(db, stLine) * Number(p.amount) / txAmt, companyCurrencyRecord(db, after.company_id));
-      }
+      const booked = bookedShareForPayment(db, stLine, after.currency_id, Number(p.amount));
+      if (booked != null) return booked;
     }
     return toCompany(db, after.currency_id, p.amount, p.date, after.company_id);
   };

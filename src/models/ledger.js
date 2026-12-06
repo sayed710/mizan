@@ -1226,6 +1226,37 @@ export function bookedStatementAmount(db, line) {
   return roundCurrency(total, companyCurrencyRecord(db, company));
 }
 
+/**
+ * Booked share of a payment for a bank statement line, matching payMove's two-branch logic.
+ * Returns the company-currency amount that corresponds to `paymentDocAmount` of the invoice currency,
+ * using the statement's booked ratio when applicable, otherwise null (caller falls back to fresh conversion).
+ * Branch 1: statement.foreign_currency_id === invoiceCurrencyId && statement.amount_currency
+ * Branch 2: statement.amount && journal.currency_id === invoiceCurrencyId
+ */
+export function bookedShareForPayment(db, statement, invoiceCurrencyId, paymentDocAmount) {
+  if (!statement?.bank_move_id) return null;
+  const bookedTotal = bookedStatementAmount(db, statement);
+  const company = statement.company_id ?? 1;
+  const companyCurr = companyCurrencyRecord(db, company);
+  const companyRound = (n) => roundCurrency(n, companyCurr);
+  // Branch 1: transaction foreign currency matches invoice currency
+  if (statement.foreign_currency_id === invoiceCurrencyId && statement.amount_currency) {
+    const txAmt = Math.abs(Number(statement.amount_currency) || 0);
+    if (txAmt > 0) {
+      return companyRound(Math.abs(bookedTotal * paymentDocAmount / txAmt));
+    }
+  }
+  // Branch 2: statement amount in journal currency matches invoice currency
+  const journal = read(db, 'account.journal', statement.journal_id);
+  if (statement.amount && journal?.currency_id === invoiceCurrencyId) {
+    const txAmt = Math.abs(Number(statement.amount) || 0);
+    if (txAmt > 0) {
+      return companyRound(Math.abs(bookedTotal * paymentDocAmount / txAmt));
+    }
+  }
+  return null;
+}
+
 /** Check whether a payment is already matched by an active allocation or a reconciled statement line. */
 export function isPaymentMatched(db, payment, excludeLineId = null) {
   const pId = typeof payment === 'object' && payment ? payment.id : payment;

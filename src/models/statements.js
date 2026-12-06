@@ -142,11 +142,19 @@ export function parseQif(text, { details = false } = {}) {
     }
     if (date && Number.isFinite(amount)) {
       const rawDetails = { date, amount, ...(payee ? { payee } : {}), ...(memo ? { memo } : {}), ...(ref ? { ref } : {}) };
+      // Generate unique_import_id for QIF: hash of key fields
+      const uniqueStr = `${date}|${amount}|${payee}|${memo}|${ref}|${lines.length}`;
+      let hash = 0;
+      for (let i = 0; i < uniqueStr.length; i++) {
+        hash = ((hash << 5) - hash) + uniqueStr.charCodeAt(i);
+        hash |= 0;
+      }
+      const uniqueImportId = `QIF-${Math.abs(hash).toString(36)}-${lines.length}`;
       lines.push({
         date,
         amount,
         payment_ref: [payee, memo].filter(Boolean).join(' - '),
-        unique_import_id: null,
+        unique_import_id: uniqueImportId,
         ...(details ? {
           ...(payee ? { partner_name: payee } : {}),
           ...(memo ? { narration: memo } : {}),

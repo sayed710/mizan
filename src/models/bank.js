@@ -58,7 +58,7 @@ export function candidates(db, line) {
   };
   return search(db, 'account.move')
     .filter((m) => m.state === 'posted' && (m.company_id ?? 1) === company && m.amount_residual > 0 && (incoming ? inboundTypes : outboundTypes).includes(m.move_type)
-      && (!effectivePartnerId || sameCommercialPartner(db, m.partner_id, effectivePartnerId)))
+      && (!line.partner_id || sameCommercialPartner(db, m.partner_id, line.partner_id)))
     .sort((a, b) => Number(sameCommercialPartner(db, b.partner_id, effectivePartnerId)) - Number(sameCommercialPartner(db, a.partner_id, effectivePartnerId))
       || distance(a) - distance(b));
 }
@@ -219,11 +219,15 @@ export function reconcileWith(db, line, moveId) {
     if (!String(line.writeoff_label ?? '').trim()) throw new Error('Set a write-off label');
     const currency = read(db, 'res.currency', sameCurrency ? txCurrId : journalCurrency);
     if (!Number.isFinite(amount) || !(amount > 0) || roundCurrency(amount, currency) !== amount) throw new Error('Write-off amount must be a positive monetary amount');
-    writeoffCompanyAmount = sameCurrency && line.foreign_currency_id
+    const useBookedRatio = sameCurrency && line.foreign_currency_id;
+    writeoffCompanyAmount = useBookedRatio
       ? round(total * amount / txAmount)
       : statementCompanyAmount(db, line, amount);
     writeoffValue = sameCurrency ? amount : docRound(writeoffCompanyAmount * rate);
-    if (!(writeoffValue > 0) || writeoffValue > docRound(move.amount_residual - value) || toCompany(db, move.currency_id, writeoffValue, date, company) !== writeoffCompanyAmount) throw new Error('Write-off amount exceeds the remaining invoice or cannot be represented in its currency');
+    const companyAmountMatches = useBookedRatio
+      ? true
+      : toCompany(db, move.currency_id, writeoffValue, date, company) === writeoffCompanyAmount;
+    if (!(writeoffValue > 0) || writeoffValue > docRound(move.amount_residual - value) || !companyAmountMatches) throw new Error('Write-off amount exceeds the remaining invoice or cannot be represented in its currency');
     const receivable = invoiceCounterpartAccount(db, move);
     const bankAccount = paymentJournal(db, line.journal_id, company).accountId;
     if (account.id === receivable || account.id === bankAccount || account.id === ensureBankSuspense(db, company, line.journal_id).id) throw new Error('Write-off account must differ from the invoice, bank and suspense accounts');
@@ -282,7 +286,7 @@ export function reconcileWith(db, line, moveId) {
   });
   current = settled.db;
 
-  const writeoff = hasWriteoff ? settleWriteoff(current, moveId, writeoffValue, writeoffCompanyAmount, date, { accountId: line.writeoff_account_id, label: line.writeoff_label, journalId: line.journal_id, analyticDistribution: line.writeoff_analytic_distribution ?? null }) : null;
+  const writeoff = hasWriteoff ? settleWriteoff(current, moveId, writeoffValue, writeoffCompanyAmount, date, { accountId: line.writeoff_account_id, label: line.writeoff_label, journalId: line.journal_id, analyticDistribution: line.writeoff_analytic_distribution ?? null, acceptBookedRatio: sameCurrency && line.foreign_currency_id }) : null;
   current = writeoff?.db ?? current;
 
   return write(current, 'account.bank.statement.line', line.id, {
@@ -311,7 +315,7 @@ const batchPaymentCompany = (db, batch) => {
   return (batch.company_id ?? 1) === common ? common : null;
 };
 
-export { bookedBankSuspenseAccountId, bookedStatementAmount, isPaymentMatched, statementCompanyAmount } from './ledger.js';
+export { bookedBankSuspenseAccountId, bookedStatementAmount, bookedShareForPayment, isPaymentMatched, statementCompanyAmount } from './ledger.js';
 
 /**
  * Resolve the outstanding receipts or payments account ID of a payment, or null when booked directly to liquidity.
@@ -539,6 +543,9 @@ export function matchPayment(db, line) {
   const difference = round(paymentsTotal - amount);
   const isPartial = !line.writeoff_account_id && (foreign ? foreignDifference < 0 : difference < 0);
   const needsWriteoff = !isPartial && (foreign ? foreignDifference !== 0 : difference !== 0);
+  
+  // Get transaction currency info for partial payment suspense calculation
+  const { txCurrId, txForeign, txAmount } = statementLineCurrencyInfo(db, line, company);
   let writeoffAccount = null;
   if (needsWriteoff) {
     if (!line.writeoff_account_id) throw new Error('The selected payments must total the bank transaction amount');
@@ -601,8 +608,8 @@ export function matchPayment(db, line) {
   const totalSuspense = round(remaining + externalAllocated);
   let remainingSuspenseLine = null;
   if (totalSuspense > 0) {
-    const foreignRemaining = foreign ? roundCurrency(Math.abs(line.amount) * totalSuspense / bookedTotal, journalCurr) : null;
-    const remFx = (sign) => foreign ? { currency_id: statementCurrencyId, amount_currency: sign * foreignRemaining } : {};
+    const txRemaining = txForeign ? roundCurrency(txAmount * totalSuspense / bookedTotal, read(currentDb, 'res.currency', txCurrId)) : null;
+    const remFx = (sign) => txForeign ? { currency_id: txCurrId, amount_currency: sign * txRemaining } : {};
     remainingSuspenseLine = incoming
       ? { account_id: suspenseId, debit: 0, credit: totalSuspense, ...remFx(-1), name: line.payment_ref || '/' }
       : { account_id: suspenseId, debit: totalSuspense, credit: 0, ...remFx(1), name: line.payment_ref || '/' };
@@ -1509,6 +1516,14 @@ function lineGuard(db, before, after, ctx = null) {
   if (before && Boolean(before.is_cash_difference) !== Boolean(after.is_cash_difference)) {
     return 'Cash difference provenance cannot be changed';
   }
+  // transaction_details is import-only: reject any change on write; on create, allow only when unique_import_id is set (import/sync origin)
+  if (before) {
+    if (JSON.stringify(before.transaction_details ?? null) !== JSON.stringify(after.transaction_details ?? null)) {
+      return 'Transaction details cannot be changed after creation';
+    }
+  } else if (after.transaction_details != null && !after.unique_import_id) {
+    return 'Transaction details may only be set on import or online synchronization (unique_import_id required)';
+  }
 
   if (before?.statement_id) {
     const prevStmt = read(db, 'account.bank.statement', before.statement_id);
@@ -1575,8 +1590,15 @@ function lineGuard(db, before, after, ctx = null) {
   const journal = read(db, 'account.journal', after.journal_id);
   if (!journal || (journal.company_id && journal.company_id !== company)) return 'The bank journal belongs to another company or does not exist';
   if (!isLiquidityJournal(journal)) return 'Bank transactions need a bank or cash journal';
-  const fxErr = foreignCurrencyError(db, after, journal, company);
-  if (fxErr) return fxErr;
+  // foreignCurrencyError only on create or when foreign_currency_id, amount_currency, or journal_id changes
+  const currencyFieldsChanged = !before ||
+    (before.foreign_currency_id ?? null) !== (after.foreign_currency_id ?? null) ||
+    (Number(before.amount_currency) || 0) !== (Number(after.amount_currency) || 0) ||
+    (before.journal_id ?? null) !== (after.journal_id ?? null);
+  if (currencyFieldsChanged) {
+    const fxErr = foreignCurrencyError(db, after, journal, company);
+    if (fxErr) return fxErr;
+  }
 
   if (before?.bank_move_id) {
     const untouched = untouchedBankEntry(db, before);
