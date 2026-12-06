@@ -7,6 +7,7 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { applyDiff, diffDb } from './sync.js';
+import { duplicateValues } from './duplicate.js';
 import {
   creditNote,
   defaultInvoiceMailTemplate,
@@ -1312,4 +1313,27 @@ test('editing journal code to overlap issued partner digits does not weaken self
     () => applyDiff(drafted2, diffDb(drafted2, forged2)),
     /cannot change partner once its number is issued/i,
   );
+});
+
+test('duplicating a posted self-billing bill keeps journal_id', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendorRes = create(db, 'res.partner', { name: 'Dup Self-Bill Vendor', supplier_rank: 1 });
+  db = vendorRes.db;
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBDUP' });
+  db = sbRes.db;
+
+  const draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(draft.db, draft.id);
+  const bill = read(db, 'account.move', draft.id);
+
+  const dup = duplicateValues('account.move', bill, db);
+  assert.equal(dup.journal_id, sbRes.id);
 });

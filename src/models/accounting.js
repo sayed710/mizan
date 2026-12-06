@@ -5993,7 +5993,7 @@ export const accountingModels = {
         relation: 'account.journal',
         label: 'Journal',
         tracking: true,
-        readonly: (r, db) => Boolean(r?.name && r.name !== '/' && r?.journal_id && read(db, 'account.journal', r.journal_id)?.is_self_billing),
+        readonly: (r, db) => Boolean(db && r?.id && r?.name && r.name !== '/' && r?.journal_id && read(db, 'account.journal', r.journal_id)?.is_self_billing),
         domain: (j, r, db) => {
           const expectedType = expectedMoveJournalType(r?.move_type ?? 'out_invoice');
           return (!j.company_id || j.company_id === (r?.company_id ?? db?.settings?.current_company_id ?? 1)) && (!expectedType || j.type === expectedType);
