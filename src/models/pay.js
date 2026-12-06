@@ -986,25 +986,23 @@ export function registerPayments(db, ids, values = {}) {
     const [leadSpec, ...restSpecs] = invSpecs;
     const lead = read(next, 'account.move', leadSpec.id);
     const leadCurr = documentCurrency(next, lead);
-    const whRes = roundCurrency(group.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
-    const netRes = roundCurrency(group.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
-    const inferredWithhold = groups.size === 1
-      ? (values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment'))
-      : values.withhold;
-    const defaultWithholdAmt = inferredWithhold === 'withhold' ? whRes : null;
+    const groupDocs = group.map((d) => read(next, 'account.move', d.id));
+    const whRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
+    const netRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
+    const groupWithhold = values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment');
+    const defaultWithholdAmt = groupWithhold === 'withhold' ? whRes : null;
     const amount = requestedAmount ?? (defaultWithholdAmt > 0 ? defaultWithholdAmt : totalCashAmount);
     const partial = amount < totalCashAmount;
     const leadCash = Math.min(amount, leadSpec.cash);
     const restCash = roundCurrency(Math.max(0, amount - leadCash), leadCurr);
     const memo = values.memo || (group.length > 1 ? group.map((d) => d.name).join(', ') : undefined);
     const leadCurrId = lead.currency_id ?? companyCurrencyRecord(next, lead.company_id)?.id;
-    const defaultWh = groups.size === 1 && inferredWithhold !== 'payment' && values.withholding_line_ids === undefined
-      ? prepareDefaultWithholdingLines(next, group, { paymentAmount: amount, payCurrencyId: leadCurrId, date: paymentDate, withhold: inferredWithhold })
-      : null;
-    const groupWithhold = inferredWithhold;
-    const groupWhLines = groups.size === 1
-      ? (groupWithhold === 'payment' ? [] : (values.withholding_line_ids ?? defaultWh ?? undefined))
-      : undefined;
+    const hasExplicitLines = groups.size === 1 && values.withholding_line_ids !== undefined;
+    const groupWhLines = groupWithhold === 'payment'
+      ? []
+      : (hasExplicitLines
+        ? values.withholding_line_ids
+        : prepareDefaultWithholdingLines(next, groupDocs, { paymentAmount: amount, payCurrencyId: leadCurrId, date: paymentDate, withhold: groupWithhold }));
     next = registerPayment(next, lead, {
       amount: String(amount),
       date: values.date,
@@ -1014,8 +1012,8 @@ export function registerPayments(db, ids, values = {}) {
       payment_method_line_id: values.payment_method_line_id,
       settleAmount: leadCash,
       excessAmount: restCash,
-      ...(groupWithhold !== undefined ? { withhold: groupWithhold } : {}),
-      ...(groupWhLines !== undefined ? { withholding_line_ids: groupWhLines } : {}),
+      withhold: groupWithhold,
+      withholding_line_ids: groupWhLines,
       ...(memo !== undefined ? { memo } : {}),
     }).db;
     if (restSpecs.length) {

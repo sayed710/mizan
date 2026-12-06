@@ -2,7 +2,7 @@
 import { read, search, write } from '../orm.js';
 import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { accountInCompany } from './account-company.js';
-import { companyRoundingMethod, pad } from './common.js';
+import { companyRoundingMethod, pad, total } from './common.js';
 import { rateAt, toCompany } from './currency.js';
 import { invoiceCounterpartAccount, resolveCompanyAccount } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote, mapAccount, taxBaseTags, taxLabel, taxRepartitionSplits, taxSnapshot } from './taxes.js';
@@ -83,24 +83,47 @@ export function moveWithholdingDeducted(r, db) {
   const whSign = ['out_invoice', 'in_refund'].includes(r.move_type) ? 1 : -1;
   const cpSign = -whSign;
 
-  let total = 0;
+  const byMoveId = new Map();
   for (const row of r.payments ?? []) {
     if (row.reversed || row.unapplied || row.discount || !row.move_id) continue;
-    // Raw stored payment move: only line_ids, state, and date are needed, avoiding computed-field recursion across reconciled moves.
-    const pmove = (db.records?.['account.move'] ?? []).find((m) => m.id === row.move_id);
-    if (!pmove || pmove.state !== 'posted') continue;
-    const whLines = (pmove.line_ids ?? []).filter((l) => l.tax_id && read(db, 'account.tax', l.tax_id)?.is_withholding_tax);
-    if (!whLines.length) continue;
+    const prev = byMoveId.get(row.move_id) ?? { rows: [] };
+    prev.rows.push(row);
+    byMoveId.set(row.move_id, prev);
+  }
 
+  let totalDeducted = 0;
+  for (const [moveId, { rows }] of byMoveId) {
+    // Raw stored payment move: only line_ids, state, and date are needed, avoiding computed-field recursion across reconciled moves.
+    const pmove = (db.records?.['account.move'] ?? []).find((m) => m.id === moveId);
+    if (!pmove || pmove.state !== 'posted') continue;
+    const payment = (db.records?.['account.payment'] ?? []).find((p) => p.move_id === moveId && p.state === 'posted');
+
+    const rowComp = rows.reduce(
+      (s, row) => s + (Number(row.company_amount) || toCompany(db, r.currency_id, Number(row.amount) || 0, row.date ?? pmove.date, companyId)),
+      0,
+    );
     let ratio = 1;
     if (cpAcc) {
       const cpTotalComp = (pmove.line_ids ?? [])
         .filter((l) => l.account_id === cpAcc && (!r.partner_id || l.partner_id === r.partner_id))
         .reduce((s, l) => s + ((Number(l.debit) || 0) - (Number(l.credit) || 0)) * cpSign, 0);
-      const rowComp = Number(row.company_amount) || toCompany(db, r.currency_id, Number(row.amount) || 0, row.date ?? pmove.date, companyId);
       ratio = cpTotalComp > 1e-9 ? Math.min(1, Math.max(0, rowComp / cpTotalComp)) : 0;
     }
+
+    const payWhLines = payment && payment.withhold !== 'payment' ? (payment.withholding_line_ids ?? []) : null;
+    if (payWhLines?.length) {
+      const payCurrId = payment.currency_id ?? companyCurr?.id;
+      for (const pl of payWhLines) {
+        if (pl.source_move_id != null && pl.source_move_id !== r.id) continue;
+        const amtDoc = convertBetweenCurrencies(db, Number(pl.amount) || 0, payCurrId, docCurr?.id, pmove.date ?? rows[0].date, companyId);
+        totalDeducted += pl.source_move_id === r.id ? amtDoc : amtDoc * ratio;
+      }
+      continue;
+    }
+
     if (!(ratio > 0)) continue;
+    const whLines = (pmove.line_ids ?? []).filter((l) => l.tax_id && read(db, 'account.tax', l.tax_id)?.is_withholding_tax);
+    if (!whLines.length) continue;
 
     for (const wl of whLines) {
       let wlDoc;
@@ -111,14 +134,14 @@ export function moveWithholdingDeducted(r, db) {
         if (!r.currency_id || !companyCurr?.id || r.currency_id === companyCurr.id) {
           wlDoc = wlComp;
         } else {
-          const rate = rateAt(db, r.currency_id, pmove.date ?? row.date, companyId) || 1;
+          const rate = rateAt(db, r.currency_id, pmove.date ?? rows[0].date, companyId) || 1;
           wlDoc = wlComp * rate;
         }
       }
-      total += wlDoc * ratio;
+      totalDeducted += wlDoc * ratio;
     }
   }
-  return roundCurrency(total, docCurr) || 0;
+  return roundCurrency(totalDeducted, docCurr) || 0;
 }
 
 /** Remaining withholding amount left to deduct on an invoice/bill. */
@@ -188,13 +211,16 @@ export function prepareDefaultWithholdingLines(db, docs, { paymentAmount, payCur
   let sourceWhTotal = 0;
 
   for (const doc of list) {
+    const whExpectedTotal = moveWithholdingTotal(doc, db);
     const whRemaining = moveWithholdingResidual(doc, db);
-    if (Math.abs(whRemaining) < 1e-9) continue;
+    if (!(whRemaining > 1e-9) || !(whExpectedTotal > 1e-9)) continue;
     const docCurr = documentCurrency(db, doc);
     const side = isRefundMove(doc) ? 'refund' : 'invoice';
-    const docTotal = totalDocAmountFn ? totalDocAmountFn(doc) : (Number(doc.amount_total) || 0);
+    const docRemaining = Math.max(0, roundCurrency(total(doc, db) - (Number(doc.amount_paid) || 0), docCurr));
+    const docTotal = totalDocAmountFn ? totalDocAmountFn(doc) : docRemaining;
     sourceMovesTotal += convertBetweenCurrencies(db, docTotal, doc.currency_id, payCurr?.id, date, companyId);
-    sourceWhTotal += convertBetweenCurrencies(db, moveWithholdingTotal(doc, db), doc.currency_id, payCurr?.id, date, companyId);
+    sourceWhTotal += convertBetweenCurrencies(db, whRemaining, doc.currency_id, payCurr?.id, date, companyId);
+    const whRatio = whRemaining / whExpectedTotal;
 
     for (const invLine of doc.invoice_line_ids ?? []) {
       if (!invLine || isSectionOrNote(invLine)) continue;
@@ -206,11 +232,14 @@ export function prepareDefaultWithholdingLines(db, docs, { paymentAmount, payCur
         const tax = read(db, 'account.tax', t.tax_id);
         if (!tax) continue;
         const rawTaxAmt = taxRepartitionSplits(t, invLine, side, docCurr).splits.reduce((s, sp) => s - (Number(sp.amount) || 0), 0);
-        const origBase = convertBetweenCurrencies(db, Number(t.base) || computed.untaxed, doc.currency_id, payCurr?.id, date, companyId);
-        const origTax = convertBetweenCurrencies(db, rawTaxAmt, doc.currency_id, payCurr?.id, date, companyId);
+        const remBaseDoc = (Number(t.base) || computed.untaxed) * whRatio;
+        const remTaxDoc = rawTaxAmt * whRatio;
+        const origBase = convertBetweenCurrencies(db, remBaseDoc, doc.currency_id, payCurr?.id, date, companyId);
+        const origTax = convertBetweenCurrencies(db, remTaxDoc, doc.currency_id, payCurr?.id, date, companyId);
         const accountId = defaultAccountId ?? invLine.account_id ?? null;
-        const key = `${tax.id}|${accountId ?? ''}|${distKey}`;
+        const key = `${doc.id}|${tax.id}|${accountId ?? ''}|${distKey}`;
         const prev = grouped.get(key) ?? {
+          source_move_id: doc.id,
           tax_id: tax.id,
           name: '',
           account_id: accountId,
@@ -241,6 +270,7 @@ export function prepareDefaultWithholdingLines(db, docs, { paymentAmount, payCur
     seq += 1;
     out.push({
       line_id: `wh_${seq}`,
+      source_move_id: row.source_move_id,
       tax_id: row.tax_id,
       name: '',
       base_amount,
@@ -573,6 +603,7 @@ export function buildWithholdingJournalItems(db, {
  */
 export const withholdingLineFieldsSpec = (getCompanyId, getTaxUse) => ({
   line_id: { type: 'char', label: 'Line ID', hidden: true },
+  source_move_id: { type: 'many2one', relation: 'account.move', label: 'Source Move', hidden: true },
   name: { type: 'char', label: 'Number' },
   tax_id: {
     type: 'many2one',

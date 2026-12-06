@@ -35,38 +35,52 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.invoice_pdf_report_id, 'invoices');
   assert.equal(company.invoice_mail_template_id, null);
   assert.equal(company.extract_in_invoice_digitalization_mode, 'auto_send');
+  const whPayableAcc = db.records['account.account'].find((a) => a.code === '251200');
+  assert.ok(whPayableAcc);
+  assert.equal(whPayableAcc.name, 'Withholding Tax Payable');
+  assert.equal(whPayableAcc.account_type, 'liability_current');
+  const earningsAcc = db.records['account.account'].find((a) => a.code === '302000');
+  assert.ok(earningsAcc);
   const whTaxes = db.records['account.tax'].filter((t) => t.is_withholding_tax);
   assert.deepEqual(whTaxes.map((t) => [t.name, t.type_tax_use, t.amount, t.price_include_override]), [
     ['1% WH C D', 'purchase', -1, 'tax_excluded'],
     ['3% WH S D', 'purchase', -3, 'tax_excluded'],
     ['5% WH CB D', 'purchase', -5, 'tax_excluded'],
   ]);
+  for (const whTax of whTaxes) {
+    assert.equal(whTax.invoice_repartition_line_ids.find((l) => l.repartition_type === 'tax')?.account_id, whPayableAcc.id);
+    assert.equal(whTax.refund_repartition_line_ids.find((l) => l.repartition_type === 'tax')?.account_id, whPayableAcc.id);
+  }
   const whGroup = db.records['account.tax.group'].find((g) => g.name === 'Withholding');
   assert.ok(whGroup);
   const actual = Object.fromEntries(keys.map((key) => [
     key,
-    key === 'account.journal'
-      ? db.records[key].map(({ color: _c, show_on_dashboard: _s, ...journal }) => journal)
-      : key === 'account.tax'
-        ? db.records[key]
-          .filter((tax) => !tax.is_withholding_tax)
-          .map(({ is_withholding_tax: _w, withholding_sequence_prefix: _wp, withholding_sequence_next_number: _wn, ...tax }) => tax)
-        : key === 'account.tax.group'
-          ? db.records[key].filter((g) => g.id !== whGroup.id)
-          : key === 'res.company'
-            ? db.records[key].map(({
-              account_revaluation_journal_id: _rj,
-              account_revaluation_income_provision_account_id: _ri,
-              account_revaluation_expense_provision_account_id: _re,
-              chart_template: _ct,
-              invoice_send_by_email: _sbe,
-              invoice_send_attach_pdf: _sap,
-              invoice_pdf_report_id: _pr,
-              invoice_mail_template_id: _mt,
-              extract_in_invoice_digitalization_mode: _dm,
-              ...co
-            }) => co)
-            : db.records[key],
+    key === 'account.account'
+      ? db.records[key]
+        .filter((a) => a.id !== whPayableAcc.id)
+        .map((a) => (a.id === earningsAcc.id ? { ...a, id: whPayableAcc.id } : a))
+      : key === 'account.journal'
+        ? db.records[key].map(({ color: _c, show_on_dashboard: _s, ...journal }) => journal)
+        : key === 'account.tax'
+          ? db.records[key]
+            .filter((tax) => !tax.is_withholding_tax)
+            .map(({ is_withholding_tax: _w, withholding_sequence_prefix: _wp, withholding_sequence_next_number: _wn, ...tax }) => tax)
+          : key === 'account.tax.group'
+            ? db.records[key].filter((g) => g.id !== whGroup.id)
+            : key === 'res.company'
+              ? db.records[key].map(({
+                account_revaluation_journal_id: _rj,
+                account_revaluation_income_provision_account_id: _ri,
+                account_revaluation_expense_provision_account_id: _re,
+                chart_template: _ct,
+                invoice_send_by_email: _sbe,
+                invoice_send_attach_pdf: _sap,
+                invoice_pdf_report_id: _pr,
+                invoice_mail_template_id: _mt,
+                extract_in_invoice_digitalization_mode: _dm,
+                ...co
+              }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
+              : db.records[key],
   ]));
   assert.equal(JSON.stringify(actual), expected);
 });
@@ -77,7 +91,7 @@ test('new company chart installs company-scoped chart, journals, taxes, terms, a
   const db = applyDiff(base, diffDb(base, company.db), { isAdmin: true });
   const co = read(db, 'res.company', company.id);
 
-  assert.equal(db.records['account.account'].filter((r) => r.company_id === company.id).length, 42);
+  assert.equal(db.records['account.account'].filter((r) => r.company_id === company.id).length, 43);
   assert.equal(db.records['account.journal'].filter((r) => r.company_id === company.id).length, 7);
   assert.equal(db.records['account.tax'].filter((r) => r.company_id === company.id).length, 10);
   assert.equal(db.records['account.tax.group'].filter((r) => r.company_id === company.id).length, 3);
@@ -85,7 +99,7 @@ test('new company chart installs company-scoped chart, journals, taxes, terms, a
   assert.equal(db.records['account.payment.term'].filter((r) => r.company_id === company.id).length, 10);
 
   // Repeated codes across companies resolve independently
-  for (const code of ['121000', '211000', '400000', '600000', '450100', '690100', '101404', '101405', '251000', '131000']) {
+  for (const code of ['121000', '211000', '400000', '600000', '450100', '690100', '101404', '101405', '251000', '251200', '131000']) {
     assert.equal(read(db, 'account.account', accountId(db, code, company.id)).company_id, company.id);
   }
   for (const code of ['INV', 'BILL', 'BNK1', 'CSH1', 'MISC', 'SAL', 'POSS']) {

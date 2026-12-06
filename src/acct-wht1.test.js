@@ -5,11 +5,13 @@ import { find, setupDom } from './test-support/dom.js';
 import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { apps, findLeaf, models } from './models/index.js';
-import { applyCreditNote, postMove } from './models/accounting.js';
+import { applyCreditNote, postMove, purchaseInvoiceView, registerPayment, residual } from './models/accounting.js';
 import { accountId, journalId } from './models/ledger.js';
 import { lineTaxDisplay, taxSnapshot } from './models/taxes.js';
-import { postPayment, registerPayments, reversePayment, unreconcileInvoicePayment } from './models/pay.js';
-import { taxesByGrid, taxesByTax } from './models/finance.js';
+import { applyPaymentCredit, postPayment, registerPayments, reversePayment, unreconcileInvoicePayment } from './models/pay.js';
+import { taxReport, taxesByGrid, taxesByTax } from './models/finance.js';
+import { createCompany } from './models/company.js';
+import { createInvoiceCheckout, processPaymentWebhook, signWebhookPayload } from './models/paymentAdapter.js';
 import { applyDiff, diffDb } from './sync.js';
 import { translate } from './i18n.js';
 import { today } from './models/common.js';
@@ -284,7 +286,7 @@ test('customer invoice of 1000 with 10% withholding produces exact payment entry
   assert.deepEqual(gridRows.find((r) => r.id === whSale.baseTags[0]), { id: whSale.baseTags[0], name: '+WH Customer Base', base: 1000, tax: 0 });
   assert.deepEqual(gridRows.find((r) => r.id === whSale.taxTags[0]), { id: whSale.taxTags[0], name: '-WH Customer Tax', base: 0, tax: -100 });
   const taxRows = taxesByTax(db, { from: '2035-04-01', to: '2035-04-30' });
-  assert.deepEqual(taxRows.find((r) => r.tax_id === whSale.id), { side: 'sale', tax_id: whSale.id, name: '10% Customer WH', base: 1000, tax: -100 });
+  assert.equal(taxRows.find((r) => r.tax_id === whSale.id), undefined, 'VAT taxesByTax excludes withholding taxes');
 });
 
 test('vendor bill mirrored outbound entry, seeded Egyptian purchase WH taxes, analytic distribution, and tax report', () => {
@@ -631,6 +633,8 @@ test('Settings > Taxes renders Withholding Tax Base and Arabic translations cove
     'Net Amount',
     'Base Amount',
     'Tax Base Account',
+    'Withholding Tax Payable',
+    'Source Move',
   ];
   for (const label of requiredArabic) {
     assert.notEqual(translate(label, 'ar'), label, `Missing Arabic translation for "${label}"`);
@@ -841,3 +845,315 @@ test('account.move withholding fields are lazy, non-recursive across reconciled 
   await React.act(async () => root.unmount());
   setupDom();
 });
+
+test('Qodo 1: webhook/online payment and default registerPayment on WH-taxed invoice book full amount without WH lines', () => {
+  let { db } = setupWhCompany();
+  const whSale = createWhTax(db, { name: '10% Online WH', type_tax_use: 'sale', amount: -10, accountCode: '131000' });
+  db = whSale.db;
+  const demo = search(db, 'payment.provider').find((p) => p.code === 'demo');
+  db = write(db, 'payment.provider', demo.id, { state: 'enabled' });
+
+  const invCreate = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: 1,
+    invoice_date: '2035-11-01',
+    invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 1000, ...taxSnapshot(read(db, 'account.tax', whSale.id), db) }],
+  });
+  db = postMove(invCreate.db, invCreate.id);
+
+  // Direct registerPayment without explicit withhold defaults to 'payment' (no WH lines).
+  const direct = registerPayment(db, read(db, 'account.move', invCreate.id), {
+    amount: 1000,
+    date: '2035-11-02',
+    journal_id: journalId(db, 'BNK1'),
+  }).db;
+  const directPay = search(direct, 'account.payment').find((p) => p.invoice_id === invCreate.id && p.state === 'posted');
+  assert.equal(directPay.withhold, 'payment');
+  assert.equal(directPay.withholding_line_ids.length, 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(read(direct, 'account.move', invCreate.id), direct), 0);
+
+  // Online payment webhook on WH-taxed invoice settles the full 1000 with no WH lines.
+  const checkout = createInvoiceCheckout(db, invCreate.id, demo.id, { reference: 'TXN-WHT-1000' });
+  db = checkout.db;
+  const secret = 'test-wh-webhook-secret';
+  const body = JSON.stringify({
+    reference: 'TXN-WHT-1000',
+    provider_reference: 'GW-WHT-1',
+    amount: 1000,
+    currency: 'USD',
+    status: 'paid',
+    date: '2035-11-03',
+  });
+  const settled = processPaymentWebhook(db, {
+    providerCode: 'demo',
+    rawBody: body,
+    signature: signWebhookPayload(body, secret),
+    secret,
+  });
+  const paidInv = read(settled.db, 'account.move', invCreate.id);
+  assert.equal(paidInv.payment_state, 'paid');
+  assert.equal(residual(paidInv, settled.db), 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(paidInv, settled.db), 0);
+  const tx = read(settled.db, 'payment.transaction', checkout.transaction.id);
+  const onlinePay = read(settled.db, 'account.payment', tx.payment_id);
+  assert.equal(onlinePay.amount, 1000);
+  assert.equal(onlinePay.withhold, 'payment');
+  assert.deepEqual(onlinePay.withholding_line_ids, []);
+  const payMove = read(settled.db, 'account.move', onlinePay.move_id);
+  const outAccId = onlinePay.outstanding_account_id ?? read(settled.db, 'account.journal', onlinePay.journal_id).default_account_id;
+  assert.equal(payMove.line_ids.find((l) => l.account_id === outAccId).debit, 1000);
+  assert.equal(payMove.line_ids.some((l) => l.tax_id === whSale.id), false);
+});
+
+test('Qodo 2: Egyptian WH taxes post to Withholding Tax Payable (251200) and withheld payments do not alter the VAT report', () => {
+  let { db } = setupWhCompany();
+  const whAcc1 = read(db, 'account.account', byCode(db, '251200'));
+  assert.equal(whAcc1.name, 'Withholding Tax Payable');
+  assert.equal(whAcc1.account_type, 'liability_current');
+  assert.notEqual(translate('Withholding Tax Payable', 'ar'), 'Withholding Tax Payable');
+
+  // Template company ('eg') also installs 251200 and points all three WH taxes there.
+  const co2 = createCompany(db, { name: 'Egypt Co 2', chart_template: 'eg' });
+  const whAcc2 = read(co2.db, 'account.account', byCode(co2.db, '251200', co2.id));
+  assert.equal(whAcc2.name, 'Withholding Tax Payable');
+  assert.equal(whAcc2.account_type, 'liability_current');
+  for (const taxName of ['1% WH C D', '3% WH S D', '5% WH CB D']) {
+    const t1 = search(db, 'account.tax').find((t) => t.name === taxName && (!t.company_id || t.company_id === 1));
+    assert.equal(t1.invoice_repartition_line_ids.find((l) => l.repartition_type === 'tax').account_id, whAcc1.id);
+    assert.equal(t1.refund_repartition_line_ids.find((l) => l.repartition_type === 'tax').account_id, whAcc1.id);
+    const t2 = search(co2.db, 'account.tax').find((t) => t.name === taxName && t.company_id === co2.id);
+    assert.equal(t2.invoice_repartition_line_ids.find((l) => l.repartition_type === 'tax').account_id, whAcc2.id);
+  }
+
+  // Vendor bill with VAT 14% + 5% WH CB D: withheld payment posts to 251200 and leaves VAT report unchanged.
+  const vatPurch = search(db, 'account.tax').find((t) => t.name === 'VAT 14%' && t.type_tax_use === 'purchase');
+  const wh5 = search(db, 'account.tax').find((t) => t.name === '5% WH CB D' && (!t.company_id || t.company_id === 1));
+  const comboSnap = {
+    ...taxSnapshot(vatPurch, db),
+    tax_ids: [vatPurch.id, wh5.id],
+    tax_breakdown: [taxSnapshot(vatPurch, db), taxSnapshot(wh5, db)],
+  };
+  const billCreate = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    company_id: 1,
+    partner_id: 2,
+    invoice_date: '2035-12-05',
+    invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 1000, ...comboSnap }],
+  });
+  db = postMove(billCreate.db, billCreate.id);
+  const postedBill = read(db, 'account.move', billCreate.id);
+  assert.equal(postedBill.amount_total, 1140);
+
+  const period = { from: '2035-12-01', to: '2035-12-31', company_id: 1 };
+  const vatBefore = taxReport(db, period);
+  const byTaxBefore = taxesByTax(db, period);
+  assert.deepEqual(vatBefore, { output: 0, input: 140, payable: -140 });
+
+  const { btn, spec } = registerButtonWizard(db, postedBill);
+  const init = wizardDefaults(spec);
+  db = btn.run(db, postedBill, { ...init, date: '2035-12-10' }).db;
+
+  const payment = search(db, 'account.payment').find((p) => p.invoice_id === postedBill.id && p.state === 'posted');
+  const payMove = read(db, 'account.move', payment.move_id);
+  assert.equal(payMove.line_ids.find((l) => l.tax_id === wh5.id).account_id, whAcc1.id);
+  assert.equal(payMove.line_ids.find((l) => l.tax_id === wh5.id).credit, 50);
+  assert.equal(payMove.line_ids.some((l) => l.account_id === byCode(db, '251000')), false);
+
+  assert.deepEqual(taxReport(db, period), vatBefore);
+  assert.deepEqual(taxesByTax(db, period), byTaxBefore);
+});
+
+test('Qodo 3: partial payments base subsequent default WH deduction and wizard rescaling on remaining WH and remaining payable', () => {
+  let { db } = setupWhCompany();
+  const whSale = createWhTax(db, { name: '10% Partial WH', type_tax_use: 'sale', amount: -10, accountCode: '131000' });
+  db = whSale.db;
+
+  const makeInv100 = (curDb, date) => {
+    const res = create(curDb, 'account.move', {
+      move_type: 'out_invoice',
+      company_id: 1,
+      partner_id: 1,
+      invoice_date: date,
+      invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100, ...taxSnapshot(read(curDb, 'account.tax', whSale.id), curDb) }],
+    });
+    return { db: postMove(res.db, res.id), id: res.id };
+  };
+
+  // Case A: 100 invoice with 10 WH -> pay 50 and edit deduction to 8 -> final default deducts 2.
+  const invA = makeInv100(db, '2036-01-01');
+  db = invA.db;
+  let wiz = registerButtonWizard(db, read(db, 'account.move', invA.id));
+  let vals = wizardDefaults(wiz.spec);
+  vals = { ...vals, amount: '50', ...wiz.spec.onchange({ ...vals, amount: '50' }, 'amount', db) };
+  const linesFieldA = wiz.spec.fields.find((f) => f.name === 'withholding_line_ids');
+  const editedA = linesFieldA.onchange({ ...vals.withholding_line_ids[0], base_amount: 80 }, 'base_amount', db, vals);
+  assert.equal(editedA.amount, 8);
+  db = wiz.btn.run(db, read(db, 'account.move', invA.id), { ...vals, date: '2036-01-02', withholding_line_ids: [editedA] }).db;
+
+  const afterA1 = read(db, 'account.move', invA.id);
+  assert.equal(residual(afterA1, db), 50);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(afterA1, db), 8);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(afterA1, db), 2);
+
+  const wizA2 = registerButtonWizard(db, afterA1);
+  const defA2 = wizardDefaults(wizA2.spec);
+  assert.equal(defA2.amount, '50');
+  assert.equal(defA2.withholding_line_ids[0].amount, 2);
+  assert.equal(defA2.withholding_line_ids[0].base_amount, 20);
+  const rescaledA2 = { ...defA2, amount: '25', ...wizA2.spec.onchange({ ...defA2, amount: '25' }, 'amount', db) };
+  assert.equal(rescaledA2.withholding_line_ids[0].amount, 1);
+  assert.equal(rescaledA2.withholding_line_ids[0].base_amount, 10);
+
+  db = wizA2.btn.run(db, afterA1, { ...defA2, date: '2036-01-03' }).db;
+  assert.equal(residual(read(db, 'account.move', invA.id), db), 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(read(db, 'account.move', invA.id), db), 10);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(read(db, 'account.move', invA.id), db), 0);
+
+  // Case B: 100 invoice with 10 WH -> pay 50 and edit deduction to 2 -> final default deducts 8.
+  const invB = makeInv100(db, '2036-01-10');
+  db = invB.db;
+  wiz = registerButtonWizard(db, read(db, 'account.move', invB.id));
+  vals = wizardDefaults(wiz.spec);
+  vals = { ...vals, amount: '50', ...wiz.spec.onchange({ ...vals, amount: '50' }, 'amount', db) };
+  const linesFieldB = wiz.spec.fields.find((f) => f.name === 'withholding_line_ids');
+  const editedB = linesFieldB.onchange({ ...vals.withholding_line_ids[0], base_amount: 20 }, 'base_amount', db, vals);
+  assert.equal(editedB.amount, 2);
+  db = wiz.btn.run(db, read(db, 'account.move', invB.id), { ...vals, date: '2036-01-11', withholding_line_ids: [editedB] }).db;
+
+  const afterB1 = read(db, 'account.move', invB.id);
+  assert.equal(residual(afterB1, db), 50);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(afterB1, db), 2);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(afterB1, db), 8);
+
+  const wizB2 = registerButtonWizard(db, afterB1);
+  const defB2 = wizardDefaults(wizB2.spec);
+  assert.equal(defB2.amount, '50');
+  assert.equal(defB2.withholding_line_ids[0].amount, 8);
+  assert.equal(defB2.withholding_line_ids[0].base_amount, 80);
+  const rescaledB2 = { ...defB2, amount: '25', ...wizB2.spec.onchange({ ...defB2, amount: '25' }, 'amount', db) };
+  assert.equal(rescaledB2.withholding_line_ids[0].amount, 4);
+  assert.equal(rescaledB2.withholding_line_ids[0].base_amount, 40);
+
+  db = wizB2.btn.run(db, afterB1, { ...defB2, date: '2036-01-12' }).db;
+  assert.equal(residual(read(db, 'account.move', invB.id), db), 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(read(db, 'account.move', invB.id), db), 10);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(read(db, 'account.move', invB.id), db), 0);
+});
+
+test('Qodo 4: multi-partner batch registration resolves WH mode and default lines per group', () => {
+  let { db } = setupWhCompany();
+  const wh1 = search(db, 'account.tax').find((t) => t.name === '1% WH C D' && (!t.company_id || t.company_id === 1));
+  const wh3 = search(db, 'account.tax').find((t) => t.name === '3% WH S D' && (!t.company_id || t.company_id === 1));
+  const wh5 = search(db, 'account.tax').find((t) => t.name === '5% WH CB D' && (!t.company_id || t.company_id === 1));
+
+  const makeBill = (curDb, partnerId, taxRec) => {
+    const line = taxRec
+      ? { product_id: 1, qty: 1, price_unit: 1000, ...taxSnapshot(taxRec, curDb) }
+      : { product_id: 1, qty: 1, price_unit: 1000, tax: 0 };
+    const created = create(curDb, 'account.move', {
+      move_type: 'in_invoice',
+      company_id: 1,
+      partner_id: partnerId,
+      invoice_date: '2036-02-01',
+      invoice_line_ids: [line],
+    });
+    return { db: postMove(created.db, created.id), id: created.id };
+  };
+
+  // Partner 2 has two grouped bills with different WH taxes (1% and 5%); Partner 7 has 3% WH; Partner 3 has no WH.
+  const b1 = makeBill(db, 2, wh1);
+  const b2 = makeBill(b1.db, 2, wh5);
+  const b3 = makeBill(b2.db, 7, wh3);
+  const b4 = makeBill(b3.db, 3, null);
+  db = b4.db;
+
+  const billsList = purchaseInvoiceView.listActions.find((a) => a.label === 'Register Payment');
+  const ids = [b1.id, b2.id, b3.id, b4.id];
+  const wizSpec = billsList.wizard(db, ids);
+  const wizVals = { ...wizardDefaults(wizSpec), date: '2036-02-05', journal_id: journalId(db, 'BNK1') };
+  db = billsList.run(db, ids, wizVals).db;
+
+  const payP2 = search(db, 'account.payment').filter((p) => p.partner_id === 2 && p.state === 'posted' && p.date === '2036-02-05');
+  assert.equal(payP2.length, 1, 'Partner 2 bills grouped into one payment');
+  assert.equal(payP2[0].amount, 2000);
+  assert.equal(payP2[0].withhold, 'withhold_pay');
+  assert.equal(payP2[0].withholding_line_ids.length, 2);
+  assert.equal(models['account.payment'].fields.withholding_amount.compute(payP2[0], db), 60);
+  assert.equal(models['account.payment'].fields.withholding_net_amount.compute(payP2[0], db), 1940);
+
+  const payP7 = search(db, 'account.payment').filter((p) => p.partner_id === 7 && p.state === 'posted' && p.date === '2036-02-05');
+  assert.equal(payP7.length, 1);
+  assert.equal(payP7[0].amount, 1000);
+  assert.equal(payP7[0].withhold, 'withhold_pay');
+  assert.equal(models['account.payment'].fields.withholding_amount.compute(payP7[0], db), 30);
+
+  const payP3 = search(db, 'account.payment').filter((p) => p.partner_id === 3 && p.state === 'posted' && p.date === '2036-02-05');
+  assert.equal(payP3.length, 1);
+  assert.equal(payP3[0].amount, 1000);
+  assert.equal(payP3[0].withhold, 'payment');
+  assert.deepEqual(payP3[0].withholding_line_ids, []);
+
+  for (const id of ids) {
+    assert.equal(residual(read(db, 'account.move', id), db), 0);
+    assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(read(db, 'account.move', id), db), 0);
+  }
+});
+
+test('Qodo 5: per-document source_move_id attribution tracks each bill own withheld amount and falls back to ratio for manual lines', () => {
+  let { db, baseAccId } = setupWhCompany();
+  const wh1 = search(db, 'account.tax').find((t) => t.name === '1% WH C D' && (!t.company_id || t.company_id === 1));
+  const wh5 = search(db, 'account.tax').find((t) => t.name === '5% WH CB D' && (!t.company_id || t.company_id === 1));
+
+  const makeBill = (curDb, taxRec) => {
+    const created = create(curDb, 'account.move', {
+      move_type: 'in_invoice',
+      company_id: 1,
+      partner_id: 2,
+      invoice_date: '2036-03-01',
+      invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 1000, ...taxSnapshot(taxRec, curDb) }],
+    });
+    return { db: postMove(created.db, created.id), id: created.id };
+  };
+
+  const b1 = makeBill(db, wh1);
+  const b2 = makeBill(b1.db, wh5);
+  db = registerPayments(b2.db, [b1.id, b2.id], { date: '2036-03-05', journal_id: journalId(b2.db, 'BNK1') }).db;
+
+  const payment = search(db, 'account.payment').find((p) => p.partner_id === 2 && p.date === '2036-03-05' && p.state === 'posted');
+  assert.equal(payment.withholding_line_ids.length, 2);
+  assert.equal(payment.withholding_line_ids.find((l) => l.tax_id === wh1.id).source_move_id, b1.id);
+  assert.equal(payment.withholding_line_ids.find((l) => l.tax_id === wh5.id).source_move_id, b2.id);
+
+  const bill1 = read(db, 'account.move', b1.id);
+  const bill2 = read(db, 'account.move', b2.id);
+  assert.equal(residual(bill1, db), 0);
+  assert.equal(residual(bill2, db), 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(bill1, db), 10);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(bill1, db), 0);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(bill2, db), 50);
+  assert.equal(models['account.move'].fields.withholding_residual_amount_currency.compute(bill2, db), 0);
+
+  // Manual withholding line without source_move_id still falls back to ratio split across settled bills.
+  const b3 = makeBill(db, wh1);
+  const b4 = makeBill(b3.db, wh5);
+  const manualPay = create(b4.db, 'account.payment', {
+    partner_id: 2,
+    partner_type: 'supplier',
+    payment_type: 'outbound',
+    journal_id: journalId(b4.db, 'BNK1'),
+    amount: 2000,
+    date: '2036-03-10',
+    withhold: 'withhold_pay',
+    withholding_line_ids: [{ line_id: 'manual_1', tax_id: wh3Fallback(b4.db).id, name: 'MAN-RATIO', base_amount: 2000, amount: 60, account_id: baseAccId, analytic_distribution: {} }],
+  });
+  db = postPayment(manualPay.db, read(manualPay.db, 'account.payment', manualPay.id));
+  db = applyPaymentCredit(db, manualPay.id, b3.id, '2036-03-10', 1000);
+  db = applyPaymentCredit(db, manualPay.id, b4.id, '2036-03-10', 1000);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(read(db, 'account.move', b3.id), db), 30);
+  assert.equal(models['account.move'].fields.withholding_deducted_amount_currency.compute(read(db, 'account.move', b4.id), db), 30);
+});
+
+function wh3Fallback(db) {
+  return search(db, 'account.tax').find((t) => t.name === '3% WH S D' && (!t.company_id || t.company_id === 1));
+}

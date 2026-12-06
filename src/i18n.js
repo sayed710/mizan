@@ -4686,6 +4686,8 @@ const ar = {
   'WH Tax': 'ضريبة الاستقطاع',
   'WH Base': 'وعاء الاستقطاع',
   'WH Base Counterpart': 'مقابل وعاء الاستقطاع',
+  'Withholding Tax Payable': 'ضريبة الاستقطاع المستحقة',
+  'Source Move': 'القيد المصدر',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

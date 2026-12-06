@@ -330,9 +330,9 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       tax('VAT 14% Included', 'sale', 14, '251000', { price_include: true });
       tax('VAT 14% (Cash Basis)', 'sale', 14, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'] });
       tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
-      tax('1% WH C D', 'purchase', -1, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
-      tax('3% WH S D', 'purchase', -3, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
-      tax('5% WH CB D', 'purchase', -5, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
+      tax('1% WH C D', 'purchase', -1, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
+      tax('3% WH S D', 'purchase', -3, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
+      tax('5% WH CB D', 'purchase', -5, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
     } else {
       vatSale = tax(cfg.vatSaleName, 'sale', cfg.vatRate, '251000');
       vatPurchase = tax(cfg.vatPurchaseName, 'purchase', cfg.vatRate, '131000');
@@ -346,9 +346,9 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
         tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
       }
       if (cfg.includeWithholding) {
-        tax('1% WH C D', 'purchase', -1, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
-        tax('3% WH S D', 'purchase', -3, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
-        tax('5% WH CB D', 'purchase', -5, '251000', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251000') });
+        tax('1% WH C D', 'purchase', -1, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
+        tax('3% WH S D', 'purchase', -3, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
+        tax('5% WH CB D', 'purchase', -5, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
       }
       const prevCode = previousTemplate !== undefined
         ? previousTemplate

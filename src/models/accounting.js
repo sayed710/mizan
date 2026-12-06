@@ -2007,7 +2007,7 @@ function registerPayment(db, r, values = {}) {
   if (!validDate(date)) throw new Error('Enter a valid payment date');
   const companyId = r.company_id ?? 1;
   const payCurrencyId = values.currency_id ?? r.currency_id ?? companyCurrencyRecord(db, companyId)?.id;
-  const effectiveWithhold = values.withhold ?? (prepareDefaultWithholdingLines(db, [r], { paymentAmount: amount, payCurrencyId, date }).length ? 'withhold_pay' : 'payment');
+  const effectiveWithhold = values.withhold ?? 'payment';
   const withholdingLines = effectiveWithhold === 'payment'
     ? []
     : (values.withholding_line_ids ?? prepareDefaultWithholdingLines(db, [r], { paymentAmount: amount, payCurrencyId, date, withhold: effectiveWithhold }));
@@ -3881,7 +3881,7 @@ const registerPaymentsListAction = {
     const initialGroup = singleGroup({ group_payment: true });
     const initialWhRes = totalWhResidual({ group_payment: true });
     const initialNetRes = totalNetResidual({ group_payment: true });
-    const initialWithhold = initialGroup && initialWhRes > 0 ? (initialNetRes > 0 ? 'withhold_pay' : 'withhold') : 'payment';
+    const initialWithhold = initialGroup ? (initialWhRes > 0 ? (initialNetRes > 0 ? 'withhold_pay' : 'withhold') : 'payment') : null;
     const initialAmtStr = defaultAmount({ group_payment: true, withhold: initialWithhold });
     const initialWhLines = initialGroup
       ? prepareDefaultWithholdingLines(db, initialGroup, { paymentAmount: Number(initialAmtStr) || 0, payCurrencyId: singleCurrency({ group_payment: true })?.id, date: today(), withhold: initialWithhold })
@@ -3991,7 +3991,15 @@ const registerPaymentsListAction = {
       },
     };
   },
-  run: (db, ids, values = {}) => registerPayments(db, ids, values),
+  run: (db, ids, values = {}) => {
+    const docs = paymentDocuments(db, ids);
+    const groups = paymentDocumentGroups(db, docs, values?.group_payment !== false);
+    if (groups.size !== 1) {
+      const { withhold: _w, withholding_line_ids: _wl, ...rest } = values ?? {};
+      return registerPayments(db, ids, rest);
+    }
+    return registerPayments(db, ids, values);
+  },
 };
 
 const INVOICE_GROUP_BYS = ['invoice_user_id', 'partner_id', 'status_in_payment', 'journal_id', 'company_id', 'invoice_date', 'invoice_date_due', 'date'];
