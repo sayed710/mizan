@@ -1482,6 +1482,7 @@ const ar = {
   'Model Expense Account (Fallback)': 'حساب مصروف النموذج (البديل)',
   'Depreciation Expense Account (Override)': 'حساب مصروف الإهلاك (الأولوية)',
   'Compute Loan': 'حساب القرض', 'Loan Amount': 'مبلغ القرض', 'Loan Term (months)': 'مدة القرض بالأشهر',
+  'Loan Date': 'تاريخ القرض',
   'First Payment Date': 'تاريخ الدفعة الأولى', 'Payment Timing': 'موعد الدفع', 'End of Month': 'نهاية الشهر',
   'At Anniversary': 'في اليوم المقابل', 'Day-count Method': 'طريقة احتساب الأيام',
   'Long-term Liability Account': 'حساب الالتزامات طويلة الأجل', 'Short-term Liability Account': 'حساب الالتزامات قصيرة الأجل',
