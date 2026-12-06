@@ -1121,16 +1121,26 @@ export function outstandingAccount(db, journal, company, inbound, methodLine = n
 /** Statement amounts use the line's recorded currency or the journal currency; open allocations use company currency. */
 export function statementCompanyAmount(db, line, amount = Math.abs(Number(line.amount)), { allowUnavailable = false } = {}) {
   const company = line.company_id ?? 1;
+  const own = findCompanyCurrencyRecord(db, company);
+  const journalCurrencyId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? own?.id;
+  if (
+    line.foreign_currency_id
+    && own
+    && line.foreign_currency_id === own.id
+    && journalCurrencyId !== own.id
+    && amount === Math.abs(Number(line.amount))
+  ) {
+    return roundCurrency(Math.abs(Number(line.amount_currency) || 0), own);
+  }
   if (allowUnavailable) {
-    const own = findCompanyCurrencyRecord(db, company);
-    const currencyId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? own?.id;
+    const currencyId = journalCurrencyId;
     if (!own || !read(db, 'res.currency', currencyId)) return null;
     if (currencyId !== own.id) {
       const baseId = db?.settings?.base_currency_id;
       if (!baseId || !read(db, 'res.currency', baseId) || conversionRate(db, own.id, currencyId, line.date ?? today(), company) == null) return null;
     }
   }
-  const currency = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrencyRecord(db, company)?.id;
+  const currency = journalCurrencyId ?? companyCurrencyRecord(db, company)?.id;
   return toCompany(db, currency, amount, line.date ?? today(), company);
 }
 

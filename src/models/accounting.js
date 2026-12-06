@@ -1357,8 +1357,13 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
   // Matching an existing bank statement records money already sent, rather than authorizing a new payout.
   const statement = statementLineId ? read(db, 'account.bank.statement.line', statementLineId) : null;
   // A booked statement in the invoice currency settles its share of the booked company amount, not a fresh conversion.
-  const bookedShare = statement?.bank_move_id && statement.amount && read(db, 'account.journal', statement.journal_id)?.currency_id === r.currency_id
-    ? companyRound(Math.abs(bookedStatementAmount(db, statement) * value / statement.amount)) : null;
+  const bookedShare = statement?.bank_move_id && (
+    statement.foreign_currency_id === r.currency_id && statement.amount_currency
+      ? companyRound(Math.abs(bookedStatementAmount(db, statement) * value / statement.amount_currency))
+      : statement.amount && read(db, 'account.journal', statement.journal_id)?.currency_id === r.currency_id
+        ? companyRound(Math.abs(bookedStatementAmount(db, statement) * value / statement.amount))
+        : null
+  );
   if (statementLineId && (!statement || statement.state !== 'to_check' || (statement.amount > 0) !== isInbound(r)
     || (statement.date ?? today()) !== date || (statement.company_id ?? 1) !== (r.company_id ?? 1)
     || (bookedShare ?? toCompany(db, r.currency_id, amount, date, r.company_id)) > companyRound(statement.open_amount ?? Math.abs(Number(statement.amount))))) {

@@ -3,15 +3,15 @@ import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { monthFilters, shiftMonth, today } from './common.js';
 import { bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
-import { rateAt, toCompany } from './currency.js';
+import { conversionRate, rateAt, toCompany } from './currency.js';
 import { appendDocumentSettlement, markAsReviewed, residual, settleWriteoff } from './accounting.js';
 import { settlementCompanyAmount } from './settlement.js';
-import { applyRule, counterpartTaxLines, mapStatementPartner, sameCommercialPartner, suggestRule } from './reconcile.js';
+import { applyRule, counterpartTaxLines, findPartnerByName, mapStatementPartner, sameCommercialPartner, suggestRule } from './reconcile.js';
 import { importStatement } from './statements.js';
 import { isCashDifferenceCloseContext, statementHasReconciledLines, statementLineOrder, validateCashDifferenceLine } from './bankstatement.js';
 import { datedLockDelete, datedLockGuard, moveDate, recordLockDate, writeBankStatementMove } from './finance.js';
 import { exchangeAccount } from './exchange-account.js';
-import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { shouldBePaid } from './billcontrol.js';
 import { detachLegacyStatementPayment, reverseEntry, reverseWriteoff, unreconcileInvoicePayment } from './pay.js';
 import { postAnalytic, removeAnalytic } from './analyticplus.js';
@@ -41,11 +41,67 @@ export function matchError(db, line, move) {
 /** Open posted invoices (money in) or bills (money out) whose amount due equals the line amount; same partner first. */
 export function candidates(db, line) {
   const incoming = line.amount > 0;
+  const company = line.company_id ?? 1;
+  const companyCurrId = findCompanyCurrencyRecord(db, company)?.id ?? null;
+  const effectivePartnerId = line.partner_id || (line.partner_name ? findPartnerByName(db, line.partner_name, company) : null);
+  const journalCurrId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrId;
+  const txCurrId = line.foreign_currency_id ?? journalCurrId;
+  const txTarget = line.foreign_currency_id ? Math.abs(Number(line.amount_currency) || 0) : Math.abs(Number(line.amount) || 0);
+  const distance = (m) => {
+    const mCurrId = m.currency_id ?? companyCurrId;
+    if (mCurrId === txCurrId) return Math.abs(m.amount_residual - txTarget);
+    try {
+      return Math.abs(toCompany(db, m.currency_id, m.amount_residual, line.date ?? today(), m.company_id) - (Number(line.open_amount ?? statementCompanyAmount(db, line)) || 0));
+    } catch {
+      return Math.abs(m.amount_residual - Math.abs(line.amount));
+    }
+  };
   return search(db, 'account.move')
-    .filter((m) => m.state === 'posted' && (m.company_id ?? 1) === (line.company_id ?? 1) && m.amount_residual > 0 && (incoming ? inboundTypes : outboundTypes).includes(m.move_type)
-      && (!line.partner_id || sameCommercialPartner(db, m.partner_id, line.partner_id)))
-    .sort((a, b) => Number(sameCommercialPartner(db, b.partner_id, line.partner_id)) - Number(sameCommercialPartner(db, a.partner_id, line.partner_id))
-      || Math.abs(a.amount_residual - Math.abs(line.amount)) - Math.abs(b.amount_residual - Math.abs(line.amount)));
+    .filter((m) => m.state === 'posted' && (m.company_id ?? 1) === company && m.amount_residual > 0 && (incoming ? inboundTypes : outboundTypes).includes(m.move_type)
+      && (!effectivePartnerId || sameCommercialPartner(db, m.partner_id, effectivePartnerId)))
+    .sort((a, b) => Number(sameCommercialPartner(db, b.partner_id, effectivePartnerId)) - Number(sameCommercialPartner(db, a.partner_id, effectivePartnerId))
+      || distance(a) - distance(b));
+}
+
+function statementLineCurrencyInfo(db, line, company) {
+  const compId = company ?? line.company_id ?? 1;
+  const companyCurrId = companyCurrencyRecord(db, compId)?.id;
+  const journalCurrId = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrId;
+  const txCurrId = line.foreign_currency_id ?? journalCurrId;
+  const txAmount = line.foreign_currency_id ? Math.abs(Number(line.amount_currency) || 0) : Math.abs(Number(line.amount) || 0);
+  return {
+    companyCurrId,
+    journalCurrId,
+    journalForeign: Boolean(journalCurrId && journalCurrId !== companyCurrId),
+    txCurrId,
+    txForeign: Boolean(txCurrId && txCurrId !== companyCurrId),
+    txAmount,
+  };
+}
+
+function foreignCurrencyError(db, line, journal, company) {
+  const foreignCurrencyId = line.foreign_currency_id ?? null;
+  if (line.amount_currency != null && line.amount_currency !== '' && !Number.isFinite(Number(line.amount_currency))) {
+    return 'Invalid amount in foreign currency';
+  }
+  const amountCurrency = Number(line.amount_currency) || 0;
+  if (foreignCurrencyId) {
+    const fc = read(db, 'res.currency', foreignCurrencyId);
+    if (!fc) return 'The foreign currency does not exist';
+    if (fc.active === false) return 'The foreign currency must be active';
+  }
+  const journalCurrencyId = journal?.currency_id ?? findCompanyCurrencyRecord(db, company)?.id ?? line.currency_id ?? null;
+  if (foreignCurrencyId && journalCurrencyId && foreignCurrencyId === journalCurrencyId) {
+    const currencyName = read(db, 'res.currency', journalCurrencyId)?.name ?? '';
+    return `The foreign currency must be different than the journal one: ${currencyName}`;
+  }
+  if (!foreignCurrencyId && amountCurrency !== 0) {
+    return "You can't provide an amount in foreign currency without specifying a foreign currency.";
+  }
+  if (!amountCurrency && foreignCurrencyId) {
+    return "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.";
+  }
+  return null;
 }
 
 /** Book the statement line's bank movement once into the bank suspense account and record it on the line
@@ -59,9 +115,9 @@ export function bookBankMovement(db, line, company, { date, openAmount }) {
   const via = paymentJournal(suspenseDb, line.journal_id, compId);
   const incoming = line.amount > 0;
   const amount = statementCompanyAmount(suspenseDb, line);
-  const currency = line.currency_id ?? read(suspenseDb, 'account.journal', line.journal_id)?.currency_id;
-  const foreign = currency && currency !== companyCurrencyRecord(suspenseDb, compId)?.id;
-  const fx = (sign) => foreign ? { currency_id: currency, amount_currency: sign * Math.abs(line.amount) } : {};
+  const { journalCurrId, journalForeign, txCurrId, txForeign, txAmount } = statementLineCurrencyInfo(suspenseDb, line, compId);
+  const liqFx = (sign) => journalForeign ? { currency_id: journalCurrId, amount_currency: sign * Math.abs(line.amount) } : {};
+  const suspFx = (sign) => txForeign ? { currency_id: txCurrId, amount_currency: sign * txAmount } : {};
   const moveDate = date ?? line.date ?? today();
   const booked = postEntry(suspenseDb, {
     journal: via.code,
@@ -70,8 +126,8 @@ export function bookBankMovement(db, line, company, { date, openAmount }) {
     ref: line.payment_ref || '/',
     company: compId,
     lines: incoming
-      ? [{ account: via.accountId, debit: amount, ...fx(1) }, { account: suspenseId, credit: amount, ...fx(-1) }]
-      : [{ account: suspenseId, debit: amount, ...fx(1) }, { account: via.accountId, credit: amount, ...fx(-1) }],
+      ? [{ account: via.accountId, debit: amount, ...liqFx(1) }, { account: suspenseId, credit: amount, ...suspFx(-1) }]
+      : [{ account: suspenseId, debit: amount, ...suspFx(1) }, { account: via.accountId, credit: amount, ...liqFx(-1) }],
   });
   const reviewedDb = line.review_requested ? write(booked.db, 'account.move', booked.id, { to_check: true }) : booked.db;
   const updatedDb = line.id ? write(reviewedDb, 'account.bank.statement.line', line.id, { bank_move_id: booked.id, open_amount: openAmount }) : reviewedDb;
@@ -143,28 +199,31 @@ export function reconcileWith(db, line, moveId) {
   const docRound = (n) => roundCurrency(n, docCurrency);
   const step = Number(docCurrency?.rounding ?? 0.01);
   const available = round(line.open_amount ?? statementCompanyAmount(db, line));
-  const rate = rateAt(db, move.currency_id, date, company);
-  const journalCurrency = line.currency_id ?? read(db, 'account.journal', line.journal_id)?.currency_id ?? companyCurrencyRecord(db, company)?.id;
+  const { journalCurrId: journalCurrency, txCurrId, txAmount, txForeign } = statementLineCurrencyInfo(db, line, company);
   const total = bookedStatementAmount(db, line);
-  const foreignOpen = docRound(Math.abs(line.amount) * available / total);
-  const sameCurrency = journalCurrency === (move.currency_id ?? companyCurrencyRecord(db, company)?.id);
+  const foreignOpen = docRound(txAmount * available / total);
+  const sameCurrency = txCurrId === (move.currency_id ?? companyCurrencyRecord(db, company)?.id);
+  const rate = sameCurrency ? 1 : rateAt(db, move.currency_id, date, company);
   const value = Math.min(docRound(move.amount_residual), sameCurrency ? foreignOpen : Number((Math.floor(available * rate / step + 1e-9) * step).toPrecision(15)));
-  const used = sameCurrency && value === foreignOpen ? available : sameCurrency && line.bank_move_id ? round(total * value / Math.abs(line.amount)) : toCompany(db, move.currency_id, value, date, company);
+  const used = sameCurrency && value === foreignOpen ? available : sameCurrency && line.bank_move_id ? round(total * value / txAmount) : toCompany(db, move.currency_id, value, date, company);
   if (!(value > 0) || !(used > 0) || used > available) throw new Error('The open statement amount is too small to settle this invoice');
   const remaining = round(available - used);
   // The write-off fields describe the line's one write-off; once it is booked they are not a new request.
   const hasWriteoff = !line.writeoff_move_id && (line.writeoff_account_id != null || line.writeoff_amount != null || Boolean(line.writeoff_label));
   let writeoffValue = 0;
+  let writeoffCompanyAmount = 0;
   if (hasWriteoff) {
     const amount = Number(line.writeoff_amount);
     const account = read(db, 'account.account', line.writeoff_account_id);
     if (!eligibleCounterpart(account, company)) throw new Error('Write-off account belongs to another company, is inactive, or is not a valid counterpart');
     if (!String(line.writeoff_label ?? '').trim()) throw new Error('Set a write-off label');
-    const currency = read(db, 'res.currency', journalCurrency);
+    const currency = read(db, 'res.currency', sameCurrency ? txCurrId : journalCurrency);
     if (!Number.isFinite(amount) || !(amount > 0) || roundCurrency(amount, currency) !== amount) throw new Error('Write-off amount must be a positive monetary amount');
-    const companyAmount = statementCompanyAmount(db, line, amount);
-    writeoffValue = sameCurrency ? amount : docRound(companyAmount * rate);
-    if (!(writeoffValue > 0) || writeoffValue > docRound(move.amount_residual - value) || toCompany(db, move.currency_id, writeoffValue, date, company) !== companyAmount) throw new Error('Write-off amount exceeds the remaining invoice or cannot be represented in its currency');
+    writeoffCompanyAmount = sameCurrency && line.foreign_currency_id
+      ? round(total * amount / txAmount)
+      : statementCompanyAmount(db, line, amount);
+    writeoffValue = sameCurrency ? amount : docRound(writeoffCompanyAmount * rate);
+    if (!(writeoffValue > 0) || writeoffValue > docRound(move.amount_residual - value) || toCompany(db, move.currency_id, writeoffValue, date, company) !== writeoffCompanyAmount) throw new Error('Write-off amount exceeds the remaining invoice or cannot be represented in its currency');
     const receivable = invoiceCounterpartAccount(db, move);
     const bankAccount = paymentJournal(db, line.journal_id, company).accountId;
     if (account.id === receivable || account.id === bankAccount || account.id === ensureBankSuspense(db, company, line.journal_id).id) throw new Error('Write-off account must differ from the invoice, bank and suspense accounts');
@@ -202,10 +261,8 @@ export function reconcileWith(db, line, moveId) {
   const totalSuspense = round(remaining + externalAllocated);
   let remainingSuspenseLine = null;
   if (totalSuspense > 0) {
-    const journalCurr = line.currency_id ?? read(current, 'account.journal', line.journal_id)?.currency_id;
-    const journalForeign = journalCurr && journalCurr !== companyCurrencyRecord(current, company)?.id;
-    const foreignRemaining = journalForeign ? roundCurrency(Math.abs(line.amount) * totalSuspense / total, read(current, 'res.currency', journalCurr)) : null;
-    const suspenseFx = (sign) => journalForeign ? { currency_id: journalCurr, amount_currency: sign * foreignRemaining } : {};
+    const foreignRemaining = txForeign ? roundCurrency(txAmount * totalSuspense / total, read(current, 'res.currency', txCurrId)) : null;
+    const suspenseFx = (sign) => txForeign ? { currency_id: txCurrId, amount_currency: sign * foreignRemaining } : {};
     remainingSuspenseLine = incoming
       ? { account_id: suspenseId, debit: 0, credit: totalSuspense, ...suspenseFx(-1), name: line.payment_ref }
       : { account_id: suspenseId, debit: totalSuspense, credit: 0, ...suspenseFx(1), name: line.payment_ref };
@@ -225,7 +282,7 @@ export function reconcileWith(db, line, moveId) {
   });
   current = settled.db;
 
-  const writeoff = hasWriteoff ? settleWriteoff(current, moveId, writeoffValue, statementCompanyAmount(db, line, Number(line.writeoff_amount)), date, { accountId: line.writeoff_account_id, label: line.writeoff_label, journalId: line.journal_id, analyticDistribution: line.writeoff_analytic_distribution ?? null }) : null;
+  const writeoff = hasWriteoff ? settleWriteoff(current, moveId, writeoffValue, writeoffCompanyAmount, date, { accountId: line.writeoff_account_id, label: line.writeoff_label, journalId: line.journal_id, analyticDistribution: line.writeoff_analytic_distribution ?? null }) : null;
   current = writeoff?.db ?? current;
 
   return write(current, 'account.bank.statement.line', line.id, {
@@ -583,8 +640,21 @@ export function matchPayment(db, line) {
 function autoReconcile(db, line) {
   db = mapStatementPartner(db, line);
   line = read(db, 'account.bank.statement.line', line.id);
-  const round = (n) => roundCurrency(n, companyCurrencyRecord(db, line.company_id));
-  const exact = candidates(db, line).filter((m) => toCompany(db, m.currency_id, m.amount_residual, line.date ?? today(), m.company_id) === round(line.open_amount ?? statementCompanyAmount(db, line)));
+  const company = line.company_id ?? 1;
+  const companyCurrId = companyCurrencyRecord(db, company)?.id;
+  const round = (n) => roundCurrency(n, companyCurrencyRecord(db, company));
+  const openCompany = round(line.open_amount ?? statementCompanyAmount(db, line));
+  const fxCurrId = line.foreign_currency_id ?? null;
+  const fxCurr = fxCurrId ? read(db, 'res.currency', fxCurrId) : null;
+  const totalCompany = line.bank_move_id ? bookedStatementAmount(db, line) : statementCompanyAmount(db, line);
+  const openFx = fxCurr && totalCompany ? roundCurrency(Math.abs(Number(line.amount_currency) || 0) * openCompany / totalCompany, fxCurr) : null;
+  const exact = candidates(db, line).filter((m) => {
+    const mCurrId = m.currency_id ?? companyCurrId;
+    if (fxCurr && mCurrId === fxCurrId) {
+      return roundCurrency(m.amount_residual, fxCurr) === openFx;
+    }
+    return toCompany(db, m.currency_id, m.amount_residual, line.date ?? today(), m.company_id) === openCompany;
+  });
   if (!line.partner_id) {
     if (exact.length) throw new Error('Select the statement partner, then review and confirm a matching invoice candidate');
     throw new Error('No open invoice or bill with this exact amount. Pick one in "Match with" or book it to an account.');
@@ -625,12 +695,11 @@ export function bookToAccount(db, line, opts = {}) {
   const { db: suspDb, id: sId } = ensureBankSuspense(current, line.company_id ?? 1, line.journal_id);
   current = suspDb;
   const suspenseId = bookedBankSuspenseAccountId(current, line, bankMove) ?? sId;
-  const currency = line.currency_id ?? read(current, 'account.journal', line.journal_id)?.currency_id;
-  const foreign = currency && currency !== companyCurrencyRecord(current, line.company_id)?.id;
+  const { txCurrId: currency, txForeign: foreign, txAmount } = statementLineCurrencyInfo(current, line, line.company_id ?? 1);
   const foreignValue = foreign
     ? (requested === open && line.open_amount == null
-        ? Math.abs(line.amount)
-        : roundCurrency(Math.abs(line.amount) * requested / bookedStatementAmount(current, line), read(current, 'res.currency', currency)))
+        ? txAmount
+        : roundCurrency(txAmount * requested / bookedStatementAmount(current, line), read(current, 'res.currency', currency)))
     : Math.abs(requested);
 
   const company = line.company_id ?? 1;
@@ -659,7 +728,7 @@ export function bookToAccount(db, line, opts = {}) {
   const totalSuspense = round(remaining + externalAllocated);
   let remSuspenseLine = null;
   if (totalSuspense > 0) {
-    const foreignRem = foreign ? roundCurrency(Math.abs(line.amount) * totalSuspense / bookedStatementAmount(current, line), read(current, 'res.currency', currency)) : null;
+    const foreignRem = foreign ? roundCurrency(txAmount * totalSuspense / bookedStatementAmount(current, line), read(current, 'res.currency', currency)) : null;
     const remFx = (sign) => foreign ? { currency_id: currency, amount_currency: sign * foreignRem } : {};
     remSuspenseLine = (line.amount > 0)
       ? { account_id: suspenseId, debit: 0, credit: totalSuspense, ...remFx(-1), name: line.payment_ref || '/' }
@@ -907,17 +976,17 @@ export function unreconcile(db, line, reversalDate = null, ctx = null) {
     const via = paymentJournal(current, target.journal_id, compId);
     const incoming = target.amount > 0;
     const amount = statementCompanyAmount(current, target);
-    const currency = target.currency_id ?? read(current, 'account.journal', target.journal_id)?.currency_id;
-    const foreign = currency && currency !== companyCurrencyRecord(current, compId)?.id;
-    const fx = (sign) => foreign ? { currency_id: currency, amount_currency: sign * Math.abs(target.amount) } : {};
+    const { journalCurrId, journalForeign, txCurrId, txForeign, txAmount } = statementLineCurrencyInfo(current, target, compId);
+    const liqFx = (sign) => journalForeign ? { currency_id: journalCurrId, amount_currency: sign * Math.abs(target.amount) } : {};
+    const suspFx = (sign) => txForeign ? { currency_id: txCurrId, amount_currency: sign * txAmount } : {};
 
     const existingLiq = (bankMove.line_ids ?? []).find((l) => l.account_id === via.accountId);
-    const liqLine = existingLiq ? { ...existingLiq, debit: incoming ? amount : 0, credit: incoming ? 0 : amount, ...fx(incoming ? 1 : -1) } : (incoming
-      ? { account_id: via.accountId, debit: amount, credit: 0, ...fx(1), name: target.payment_ref || '/' }
-      : { account_id: via.accountId, debit: 0, credit: amount, ...fx(-1), name: target.payment_ref || '/' });
+    const liqLine = existingLiq ? { ...existingLiq, debit: incoming ? amount : 0, credit: incoming ? 0 : amount, ...liqFx(incoming ? 1 : -1) } : (incoming
+      ? { account_id: via.accountId, debit: amount, credit: 0, ...liqFx(1), name: target.payment_ref || '/' }
+      : { account_id: via.accountId, debit: 0, credit: amount, ...liqFx(-1), name: target.payment_ref || '/' });
     const suspLine = incoming
-      ? { account_id: suspenseId, debit: 0, credit: amount, ...fx(-1), name: target.payment_ref || '/' }
-      : { account_id: suspenseId, debit: amount, credit: 0, ...fx(1), name: target.payment_ref || '/' };
+      ? { account_id: suspenseId, debit: 0, credit: amount, ...suspFx(-1), name: target.payment_ref || '/' }
+      : { account_id: suspenseId, debit: amount, credit: 0, ...suspFx(1), name: target.payment_ref || '/' };
 
     const restoredLines = incoming ? [liqLine, suspLine] : [suspLine, liqLine];
     current = writeBankStatementMove(current, bankId, restoredLines);
@@ -1067,6 +1136,8 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       }
     }
     const expectedInvoiceTotals = new Map();
+    const expectedInvoiceCurrencyTotals = new Map();
+    const companyCurrId = companyCurrencyRecord(db, company)?.id;
     for (const invoice of addedInvoices.filter(Boolean)) {
       const original = read(ctxForBankEntryGuard.originalDb, 'account.move', invoice.id);
       const oldIds = new Set((original?.payments ?? []).map((row) => row.id));
@@ -1075,6 +1146,12 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       const current = expectedInvoiceTotals.get(id) ?? [0, 0];
       current[incoming ? 1 : 0] = round(current[incoming ? 1 : 0] + rows.reduce((sum, row) => sum + Number(row.company_amount || 0), 0));
       expectedInvoiceTotals.set(id, current);
+      if (invoice.currency_id && invoice.currency_id !== companyCurrId) {
+        const key = `${id}:${invoice.currency_id}`;
+        const sale = inboundTypes.includes(invoice.move_type);
+        const signed = rows.reduce((sum, row) => sum + (sale ? -1 : 1) * Number(row.amount || 0), 0);
+        expectedInvoiceCurrencyTotals.set(key, (expectedInvoiceCurrencyTotals.get(key) ?? 0) + signed);
+      }
     }
     for (const [id, expected] of expectedInvoiceTotals) {
       if (expectedPaymentTotals.has(id) || id === after.writeoff_account_id || id === companyRecord?.income_currency_exchange_account_id || id === companyRecord?.expense_currency_exchange_account_id) continue;
@@ -1083,6 +1160,18 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       const beforeAmounts = amounts(previousEntry);
       const afterAmounts = amounts(bankEntry);
       if (round(afterAmounts[0] - beforeAmounts[0]) !== expected[0] || round(afterAmounts[1] - beforeAmounts[1]) !== expected[1]) return 'The matched counterpart must match the selected invoice';
+    }
+    for (const [key, expectedFx] of expectedInvoiceCurrencyTotals) {
+      const [accStr, currStr] = key.split(':');
+      const id = Number(accStr);
+      const currId = Number(currStr);
+      if (expectedPaymentTotals.has(id) || id === after.writeoff_account_id || id === companyRecord?.income_currency_exchange_account_id || id === companyRecord?.expense_currency_exchange_account_id) continue;
+      const fxCurr = read(db, 'res.currency', currId);
+      const fxSum = (entry) => (entry.line_ids ?? []).filter((item) => item.account_id === id && item.currency_id === currId)
+        .reduce((sum, item) => sum + (Number(item.amount_currency) || 0), 0);
+      if (roundCurrency(fxSum(bankEntry) - fxSum(previousEntry), fxCurr) !== roundCurrency(expectedFx, fxCurr)) {
+        return 'The matched counterpart must match the selected invoice';
+      }
     }
     if (addedInvoices.length && !addedPayments.length) {
       const difference = round(sign * addedInvoices.filter(Boolean).reduce((sum, invoice) => {
@@ -1127,12 +1216,11 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
         return false;
       });
       const taxIds = [...new Set(addedTaxLines.map((item) => item.tax_id))];
-      const journal = read(db, 'account.journal', after.journal_id);
-      const currency = read(db, 'res.currency', after.currency_id ?? journal?.currency_id);
-      const foreign = currency && currency.id !== companyCurrencyRecord(db, company)?.id;
+      const { txCurrId, txForeign: foreign, txAmount } = statementLineCurrencyInfo(db, after, company);
+      const currency = read(db, 'res.currency', txCurrId);
       const expected = newManual.flatMap((allocation) => {
         const requested = Number(allocation.amount);
-        const foreignValue = foreign ? roundCurrency(Math.abs(after.amount) * requested / referenceAmount, currency) : requested;
+        const foreignValue = foreign ? roundCurrency(txAmount * requested / referenceAmount, currency) : requested;
         return counterpartTaxLines(db, { company, tax_ids: taxIds, amount: foreignValue, account_id: after.counterpart_account_id,
           incoming, currency, foreignCurrency: foreign ? currency.id : null, companyValue: requested, balance: foreignValue,
           date: after.date, partner_id: after.partner_id ?? null, name: after.payment_ref });
@@ -1314,7 +1402,9 @@ export function untouchedBankEntry(db, line) {
   const amount = statementCompanyAmount(db, line);
   const sign = line.amount > 0 ? 1 : -1;
   const net = (item) => round(sign * (Number(item.debit || 0) - Number(item.credit || 0)));
-  return lines.length === 2 && bank.length === 1 && susp.length === 1 && net(bank[0]) === amount && net(susp[0]) === -amount;
+  const companyCurrId = companyCurrencyRecord(db, line.company_id ?? 1)?.id;
+  const fxOk = !line.foreign_currency_id || line.foreign_currency_id === companyCurrId || susp[0]?.currency_id === line.foreign_currency_id;
+  return lines.length === 2 && bank.length === 1 && susp.length === 1 && net(bank[0]) === amount && net(susp[0]) === -amount && fxOk;
 }
 
 function hasBankReversal(db, move) {
@@ -1426,7 +1516,7 @@ function lineGuard(db, before, after, ctx = null) {
       if (after.statement_id !== before.statement_id) {
         return 'Cannot remove lines from a closed statement';
       }
-      const changed = ['amount', 'date', 'payment_ref', 'ref', 'partner_id', 'journal_id', 'company_id', 'state'].find(
+      const changed = ['amount', 'date', 'payment_ref', 'ref', 'partner_id', 'partner_name', 'foreign_currency_id', 'amount_currency', 'journal_id', 'company_id', 'state'].find(
         (k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null)
       ) || ((before.active !== false) !== (after.active !== false) ? 'active' : null);
       if (changed) return 'Cannot change lines linked to a closed statement';
@@ -1461,7 +1551,7 @@ function lineGuard(db, before, after, ctx = null) {
   }
 
   if (before?.state === 'reconciled') {
-    const changed = ['state', 'amount', 'date', 'partner_id', 'move_id', 'payment_move_id', 'payment_id', 'payment_ids', 'batch_payment_id', 'writeoff_account_id', 'writeoff_label', 'writeoff_analytic_distribution', 'writeoff_amount', 'writeoff_move_id', 'bank_move_id', 'open_amount', 'allocations', 'payment_ref', 'ref', 'company_id', 'journal_id', 'currency_id', 'statement_id'].find((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null));
+    const changed = ['state', 'amount', 'date', 'partner_id', 'partner_name', 'foreign_currency_id', 'amount_currency', 'transaction_details', 'move_id', 'payment_move_id', 'payment_id', 'payment_ids', 'batch_payment_id', 'writeoff_account_id', 'writeoff_label', 'writeoff_analytic_distribution', 'writeoff_amount', 'writeoff_move_id', 'bank_move_id', 'open_amount', 'allocations', 'payment_ref', 'ref', 'company_id', 'journal_id', 'currency_id', 'statement_id'].find((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null));
     if (changed) return 'A reconciled bank transaction cannot be changed';
     if (!(before.statement_id && statementHasReconciledLines(db, before.statement_id))) return null;
   }
@@ -1473,12 +1563,21 @@ function lineGuard(db, before, after, ctx = null) {
     const authorizedReconcile = partnerChanged
       && before.partner_id == null
       && partnerIdentifiedByReconciliation(db, before, after);
-    const changed = ['amount', 'date', 'payment_ref', 'ref', 'journal_id', 'company_id', 'currency_id'].find(
+    const changed = ['amount', 'date', 'payment_ref', 'ref', 'partner_name', 'foreign_currency_id', 'amount_currency', 'journal_id', 'company_id', 'currency_id'].find(
       (k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null)
     ) || (partnerChanged && !authorizedReconcile ? 'partner_id' : null)
       || ((before.active !== false) !== (after.active !== false) ? 'active' : null);
     if (changed) return 'Cannot change lines of a statement with reconciled lines';
   }
+  const company = after.company_id ?? 1;
+  const round = (n) => roundCurrency(n, companyCurrencyRecord(db, company));
+  if (!after.journal_id) return 'Bank Journal is required';
+  const journal = read(db, 'account.journal', after.journal_id);
+  if (!journal || (journal.company_id && journal.company_id !== company)) return 'The bank journal belongs to another company or does not exist';
+  if (!isLiquidityJournal(journal)) return 'Bank transactions need a bank or cash journal';
+  const fxErr = foreignCurrencyError(db, after, journal, company);
+  if (fxErr) return fxErr;
+
   if (before?.bank_move_id) {
     const untouched = untouchedBankEntry(db, before);
     const rebooked = before.bank_move_id !== after.bank_move_id && before.state === 'to_check' && after.state === 'to_check'
@@ -1486,19 +1585,12 @@ function lineGuard(db, before, after, ctx = null) {
       && hasBankReversal(db, read(db, 'account.move', before.bank_move_id))
       && (!ctx?.originalDb || !read(ctx.originalDb, 'account.move', after.bank_move_id));
     const fields = untouched
-      ? ['amount', 'date', 'payment_ref', 'company_id', 'journal_id', 'bank_move_id']
-      : ['amount', 'date', 'payment_ref', 'ref', 'company_id', 'journal_id', 'bank_move_id', 'statement_id'];
+      ? ['amount', 'date', 'payment_ref', 'foreign_currency_id', 'amount_currency', 'company_id', 'journal_id', 'bank_move_id']
+      : ['amount', 'date', 'payment_ref', 'ref', 'foreign_currency_id', 'amount_currency', 'company_id', 'journal_id', 'bank_move_id', 'statement_id'];
     const changed = fields.find((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null));
     if (changed && !rebooked && !clearingToZero) return 'A booked bank transaction cannot be changed';
     if (before.bank_move_id !== after.bank_move_id && !rebooked && !clearingToZero) return 'The bank entry link cannot be changed to an unrelated entry';
   }
-
-  const company = after.company_id ?? 1;
-  const round = (n) => roundCurrency(n, companyCurrencyRecord(db, company));
-  if (!after.journal_id) return 'Bank Journal is required';
-  const journal = read(db, 'account.journal', after.journal_id);
-  if (!journal || (journal.company_id && journal.company_id !== company)) return 'The bank journal belongs to another company or does not exist';
-  if (!isLiquidityJournal(journal)) return 'Bank transactions need a bank or cash journal';
   if (after.unique_import_id && (db.records['account.bank.statement.line'] ?? []).some((l) => l.id !== after.id && l.active !== false && l.journal_id === after.journal_id && l.unique_import_id === after.unique_import_id)) {
     return 'A bank transaction with this Import ID already exists on this journal';
   }
@@ -1536,6 +1628,8 @@ function lineGuard(db, before, after, ctx = null) {
     after.open_amount != null
     && (!before || (after.open_amount ?? null) !== (before.open_amount ?? null)
       || Number(after.amount) !== Number(before.amount)
+      || (after.foreign_currency_id ?? null) !== (before.foreign_currency_id ?? null)
+      || Number(after.amount_currency) !== Number(before.amount_currency)
       || (after.journal_id ?? null) !== (before.journal_id ?? null)
       || (after.date ?? null) !== (before.date ?? null))
   );
@@ -1580,8 +1674,14 @@ function lineGuard(db, before, after, ctx = null) {
     const suspense = lines.filter((item) => item.account_id === suspenseId);
     const sign = after.amount > 0 ? 1 : -1;
     const net = (item) => round(sign * (Number(item.debit || 0) - Number(item.credit || 0)));
+    const companyCurrId = companyCurrencyRecord(db, company)?.id;
+    const txCurr = after.foreign_currency_id && after.foreign_currency_id !== companyCurrId ? read(db, 'res.currency', after.foreign_currency_id) : null;
+    const suspenseFxOk = !txCurr || (
+      suspense[0]?.currency_id === txCurr.id
+      && roundCurrency(suspense[0]?.amount_currency, txCurr) === roundCurrency(-sign * Math.abs(Number(after.amount_currency)), txCurr)
+    );
     if (after.state === 'reconciled' || move?.journal_id !== after.journal_id || !suspenseId || lines.length !== 2 || bank.length !== 1 || suspense.length !== 1
-      || net(bank[0]) !== referenceAmount || net(suspense[0]) !== -referenceAmount
+      || net(bank[0]) !== referenceAmount || net(suspense[0]) !== -referenceAmount || !suspenseFxOk
       || round(Number(after.open_amount ?? referenceAmount)) !== referenceAmount) {
       return 'The bank entry must book the transaction amount in suspense';
     }
@@ -1682,7 +1782,7 @@ function statementJournalType(db, r) {
 export const bankModels = {
   'account.bank.statement.line': {
     label: 'Bank Transactions',
-    guard: (db, before, after, ctx) => datedLockGuard(['date', 'amount', 'partner_id', 'state', 'move_id', 'payment_move_id', 'payment_id', 'payment_ids', 'batch_payment_id', 'writeoff_account_id', 'writeoff_label', 'writeoff_analytic_distribution', 'writeoff_amount', 'writeoff_move_id', 'bank_move_id', 'open_amount', 'allocations', 'journal_id', 'counterpart_account_id', 'unique_import_id', 'payment_ref', 'company_id', 'active'], (l) => l.state === 'reconciled' || Boolean(l.bank_move_id) || Boolean(l.move_id))(db, before, after, ctx) ?? lineGuard(db, before, after, ctx),
+    guard: (db, before, after, ctx) => datedLockGuard(['date', 'amount', 'partner_id', 'partner_name', 'foreign_currency_id', 'amount_currency', 'state', 'move_id', 'payment_move_id', 'payment_id', 'payment_ids', 'batch_payment_id', 'writeoff_account_id', 'writeoff_label', 'writeoff_analytic_distribution', 'writeoff_amount', 'writeoff_move_id', 'bank_move_id', 'open_amount', 'allocations', 'journal_id', 'counterpart_account_id', 'unique_import_id', 'payment_ref', 'company_id', 'active'], (l) => l.state === 'reconciled' || Boolean(l.bank_move_id) || Boolean(l.move_id))(db, before, after, ctx) ?? lineGuard(db, before, after, ctx),
     protectDelete: (db, l, staged, ctx) => {
       if (l.statement_id) {
         const stmt = read(db, 'account.bank.statement', l.statement_id);
@@ -1708,8 +1808,11 @@ export const bankModels = {
       date: { type: 'date', label: 'Date', required: true, readonly: lineStatementLocked },
       payment_ref: { type: 'char', label: 'Label', required: true, readonly: lineStatementLocked },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', readonly: lineStatementLocked },
+      partner_name: { type: 'char', label: 'Partner Name', readonly: lineStatementLocked },
       amount: { type: 'monetary', label: 'Amount', required: true, readonly: lineStatementLocked },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', readonly: true },
+      foreign_currency_id: { type: 'many2one', relation: 'res.currency', label: 'Foreign Currency', optional: 'hide', readonly: lineStatementLocked },
+      amount_currency: { type: 'monetary', label: 'Amount in Currency', currencyField: 'foreign_currency_id', sum: false, optional: 'hide', readonly: lineStatementLocked },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
       statement_id: { type: 'many2one', relation: 'account.bank.statement', label: 'Statement', readonly: lineStatementLocked },
       running_balance: { type: 'monetary', label: 'Running Balance', readonly: true, sum: false, compute: computeRunningBalance },
@@ -1731,6 +1834,7 @@ export const bankModels = {
       narration: { type: 'char', label: 'Notes', optional: 'hide' },
       ref: { type: 'char', label: 'Reference', optional: 'hide', readonly: lineStatementLocked },
       transaction_type: { type: 'char', label: 'Transaction Type', optional: 'hide' },
+      transaction_details: { type: 'json', label: 'Transaction Details', readonly: true },
       open_amount: { type: 'monetary', label: 'Open Amount', readonly: true },
       allocations: { type: 'one2many', label: 'Matched Documents', readonly: true, fields: {
         invoice_id: { type: 'many2one', relation: 'account.move', label: 'Invoice' },
@@ -1748,22 +1852,28 @@ export const bankModels = {
     },
     prepareCreate: (db, vals) => {
       if (vals.bank_move_id) throw new Error(suppliedBankMoveError);
-      if (!vals.journal_id || !Number(vals.amount)) return { db, vals };
-      const compId = vals.company_id ?? read(db, 'account.journal', vals.journal_id)?.company_id ?? 1;
-      const normalized = { ...vals, company_id: compId };
+      const compId = vals.company_id ?? (vals.journal_id ? read(db, 'account.journal', vals.journal_id)?.company_id : null) ?? 1;
+      const journal = vals.journal_id ? read(db, 'account.journal', vals.journal_id) : null;
+      const journalCurrencyId = journal?.currency_id ?? findCompanyCurrencyRecord(db, compId)?.id ?? null;
+      let nextVals = vals;
+      if (vals.foreign_currency_id && journalCurrencyId && vals.foreign_currency_id === journalCurrencyId) {
+        nextVals = { ...vals, foreign_currency_id: null, amount_currency: 0 };
+      }
+      if (!nextVals.journal_id || !Number(nextVals.amount)) return { db, vals: nextVals };
+      const normalized = { ...nextVals, company_id: compId };
+      if (foreignCurrencyError(db, normalized, journal, compId)) return { db, vals: nextVals };
       const amount = statementCompanyAmount(db, normalized);
-      if (vals.state === 'reconciled') {
-        return { db, vals: { ...vals, open_amount: 0 } };
+      if (nextVals.state === 'reconciled') {
+        return { db, vals: { ...nextVals, open_amount: 0 } };
       }
-      const journal = read(db, 'account.journal', vals.journal_id);
       if (!journal?.default_account_id) {
-        return { db, vals: { ...vals, open_amount: amount } };
+        return { db, vals: { ...nextVals, open_amount: amount } };
       }
-      const booked = bookBankMovement(db, normalized, compId, { date: vals.date, openAmount: amount });
+      const booked = bookBankMovement(db, normalized, compId, { date: nextVals.date, openAmount: amount });
       return {
         db: booked.db,
         vals: {
-          ...vals,
+          ...nextVals,
           company_id: compId,
           bank_move_id: booked.bankMoveId,
           open_amount: amount,
@@ -1771,11 +1881,15 @@ export const bankModels = {
       };
     },
     prepareWrite: (db, vals, before) => {
-      if (before?.bank_move_id && ['amount', 'date', 'payment_ref', 'journal_id'].some((field) => field in vals && vals[field] !== before[field]) && untouchedBankEntry(db, before) && !lineStatementLocked(before, db)) {
+      if (before?.bank_move_id && ['amount', 'date', 'payment_ref', 'journal_id', 'foreign_currency_id', 'amount_currency'].some((field) => field in vals && vals[field] !== before[field]) && untouchedBankEntry(db, before) && !lineStatementLocked(before, db)) {
         const reversed = reverseEntry(db, read(db, 'account.move', before.bank_move_id), [today(), before.date].sort().at(-1));
         const candidate = { ...before, ...vals, id: null, bank_move_id: null };
         if (!candidate.journal_id || !Number(candidate.amount)) {
           return { db: reversed.db, vals: { ...vals, bank_move_id: null, open_amount: 0 } };
+        }
+        const candidateJournal = read(reversed.db, 'account.journal', candidate.journal_id);
+        if (foreignCurrencyError(reversed.db, candidate, candidateJournal, candidate.company_id ?? 1)) {
+          return { db, vals };
         }
         const amount = statementCompanyAmount(reversed.db, candidate);
         const booked = bookBankMovement(reversed.db, candidate, candidate.company_id ?? 1, { date: candidate.date, openAmount: amount });
@@ -1809,19 +1923,42 @@ export const bankModels = {
       };
     },
     onchange: (r, key, db) => {
-      if (key !== 'journal_id') return {};
-      const journal = read(db, 'account.journal', r.journal_id);
-      const companyId = journal?.company_id ?? r.company_id ?? 1;
-      return {
-        company_id: companyId,
-        currency_id: journal?.currency_id ?? companyCurrencyRecord(db, companyId)?.id ?? null,
-      };
+      if (key === 'journal_id') {
+        const journal = read(db, 'account.journal', r.journal_id);
+        const companyId = journal?.company_id ?? r.company_id ?? 1;
+        const journalCurrencyId = journal?.currency_id ?? companyCurrencyRecord(db, companyId)?.id ?? null;
+        return {
+          company_id: companyId,
+          currency_id: journalCurrencyId,
+          ...(r.foreign_currency_id && r.foreign_currency_id === journalCurrencyId
+            ? { foreign_currency_id: null, amount_currency: 0 }
+            : {}),
+        };
+      }
+      if (key === 'foreign_currency_id') {
+        if (!r.foreign_currency_id) return { amount_currency: 0 };
+        if (r.amount && !r.amount_currency) {
+          const journal = r.journal_id ? read(db, 'account.journal', r.journal_id) : null;
+          const companyId = journal?.company_id ?? r.company_id ?? 1;
+          const fromCurrencyId = r.currency_id ?? journal?.currency_id ?? companyCurrencyRecord(db, companyId)?.id;
+          if (fromCurrencyId && fromCurrencyId !== r.foreign_currency_id) {
+            try {
+              const rate = conversionRate(db, fromCurrencyId, r.foreign_currency_id, r.date ?? today(), companyId);
+              const targetCurr = read(db, 'res.currency', r.foreign_currency_id);
+              if (rate != null && targetCurr) {
+                return { amount_currency: roundCurrency(Number(r.amount) * rate, targetCurr) };
+              }
+            } catch { /* no rate configured yet */ }
+          }
+        }
+      }
+      return {};
     },
     sort: statementLineOrder,
     // The handle orders transactions of the same day; the date always comes first.
     dropAllowed: (dragged, target) => Boolean(dragged && target) && dragged.date === target.date && dragged.journal_id === target.journal_id,
     dropRefusal: 'Transactions can only be reordered within the same date and journal',
-    searchFields: ['payment_ref', 'partner_id', 'ref', 'account_number', 'narration', 'transaction_type', 'journal_id', 'bank_move_id', 'move_id'],
+    searchFields: ['payment_ref', 'partner_id', 'partner_name', 'ref', 'account_number', 'narration', 'transaction_type', 'journal_id', 'bank_move_id', 'move_id'],
     defaultFilters: ['open'],
     filters: [
       [{ id: 'open', label: 'Not Matched', fn: (r) => r.state === 'to_check' }, { id: 'done', label: 'Matched', fn: (r) => r.state === 'reconciled' }],
@@ -1840,7 +1977,7 @@ export const bankModels = {
     groupBys: ['currency_id', 'company_id', 'journal_id', 'date'],
     // Odoo's bank transaction kanban is not drag-editable: moving a card must not rewrite its journal or state.
     kanban: { groupBy: 'state', title: 'payment_ref', lines: ['date', 'amount', 'partner_id'], noDrop: true },
-    list: ['sequence', 'date', 'payment_ref', 'partner_id', 'amount', 'journal_id', 'running_balance', 'bank_move_id', 'account_number', 'narration', 'ref', 'transaction_type', 'state'],
+    list: ['sequence', 'date', 'payment_ref', 'partner_id', 'partner_name', 'amount', 'foreign_currency_id', 'amount_currency', 'journal_id', 'running_balance', 'bank_move_id', 'account_number', 'narration', 'ref', 'transaction_type', 'state'],
     listLabels: { journal_id: 'Journal', bank_move_id: 'Journal Entry' },
     listActions: [
       {
@@ -1879,7 +2016,7 @@ export const bankModels = {
         { label: 'Book to Account', when: (r) => r.state === 'to_check', run: bookToAccount },
       ],
       title: 'payment_ref',
-      groups: [['date', 'partner_id', 'amount', 'open_amount', 'journal_id'], ['move_id', 'payment_id', 'counterpart_account_id'], ['writeoff_account_id', 'writeoff_label', 'writeoff_amount']],
+      groups: [['date', 'partner_id', 'partner_name', 'amount', 'foreign_currency_id', 'amount_currency', 'open_amount', 'journal_id'], ['move_id', 'payment_id', 'counterpart_account_id'], ['writeoff_account_id', 'writeoff_label', 'writeoff_amount', 'transaction_details']],
       chatter: true,
     },
   },

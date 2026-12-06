@@ -290,12 +290,16 @@ const validateTransaction = (tx) => {
   }
   for (const [field, msg] of [
     ['payment_ref', 'Provider transaction payment_ref must be a string'],
+    ['partner_name', 'Provider transaction partner_name must be a string'],
     ['narration', 'Provider transaction narration must be a string'],
     ['ref', 'Provider transaction ref must be a string'],
   ]) {
     if (tx[field] !== undefined && tx[field] !== null && typeof tx[field] !== 'string') {
       throw new Error(msg);
     }
+  }
+  if (tx.transaction_details !== undefined && tx.transaction_details !== null && !isPlainObject(tx.transaction_details)) {
+    throw new Error('Provider transaction transaction_details must be an object');
   }
   if (tx.partner_id !== undefined && tx.partner_id !== null && (!Number.isSafeInteger(tx.partner_id) || tx.partner_id < 1)) {
     throw new Error('Provider transaction partner_id must be a positive integer');
@@ -333,8 +337,10 @@ const normalizeTransaction = (tx, account) => ({
   payment_ref: tx.payment_ref || '/',
   ...(account.account_number ? { account_number: String(account.account_number) } : {}),
   ...(tx.partner_id != null ? { partner_id: tx.partner_id } : {}),
+  ...(tx.partner_name != null && tx.partner_name !== '' ? { partner_name: tx.partner_name } : {}),
   ...(tx.narration != null && tx.narration !== '' ? { narration: tx.narration } : {}),
   ...(tx.ref != null && tx.ref !== '' ? { ref: tx.ref } : {}),
+  transaction_details: tx.transaction_details ?? Object.fromEntries(Object.entries(tx).filter(([, v]) => v !== undefined)),
 });
 
 const failConnection = (db, linkId, message) => ({

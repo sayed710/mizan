@@ -4703,6 +4703,16 @@ const ar = {
   'Currency rate must be strictly positive': 'يجب أن يكون سعر الصرف موجباً بشكل قطعي',
   'Currency rate must be 1 for company-currency invoices': 'يجب أن يكون سعر الصرف 1 لفواتير عملة الشركة',
   'Currency rate is only valid on invoices and vendor bills': 'سعر الصرف صالح فقط للفواتير وفواتير الموردين',
+  'Partner Name': 'اسم الشريك',
+  'Transaction Details': 'تفاصيل المعاملة',
+  'Foreign Currency': 'العملة الأجنبية',
+  'Invalid amount in foreign currency': 'مبلغ غير صالح بالعملة الأجنبية',
+  'The foreign currency does not exist': 'العملة الأجنبية غير موجودة',
+  'The foreign currency must be active': 'يجب أن تكون العملة الأجنبية نشطة',
+  "You can't provide an amount in foreign currency without specifying a foreign currency.": 'لا يمكنك إدخال مبلغ بالعملة الأجنبية دون تحديد عملة أجنبية.',
+  "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.": "لا يمكنك تحديد عملة أجنبية دون إدخال مبلغ في حقل 'المبلغ بالعملة'.",
+  'Provider transaction partner_name must be a string': 'يجب أن يكون اسم الشريك في معاملة المزود نصاً',
+  'Provider transaction transaction_details must be an object': 'يجب أن تكون تفاصيل معاملة المزود كائناً',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

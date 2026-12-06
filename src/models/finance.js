@@ -980,7 +980,18 @@ export function moveInvariant(db, after, before, stored = null) {
   if (added.some((p) => p.partial_reconcile_id != null && !hasMatchingPartialLink(db, after, p, { reversed: false }))) {
     return 'GL reconciliation rows must reference a matching active partial reconciliation';
   }
-  if (added.some((p) => p.payment_company_amount != null && Math.abs(Number(p.payment_company_amount) - toCompany(db, after.currency_id, p.amount, p.date, after.company_id)) > companyStep + 1e-9)) return 'Payment company amount does not match the booked conversion';
+  const expectedPaymentCompany = (p) => {
+    const stLine = (db.records['account.bank.statement.line'] ?? []).find((l) => l.bank_move_id === p.move_id);
+    if (stLine) {
+      const txCurrId = stLine.foreign_currency_id ?? stLine.currency_id ?? read(db, 'account.journal', stLine.journal_id)?.currency_id;
+      const txAmt = stLine.foreign_currency_id ? Math.abs(Number(stLine.amount_currency) || 0) : Math.abs(Number(stLine.amount) || 0);
+      if (txCurrId === after.currency_id && txAmt > 0) {
+        return roundCurrency(bookedStatementAmount(db, stLine) * Number(p.amount) / txAmt, companyCurrencyRecord(db, after.company_id));
+      }
+    }
+    return toCompany(db, after.currency_id, p.amount, p.date, after.company_id);
+  };
+  if (added.some((p) => p.payment_company_amount != null && Math.abs(Number(p.payment_company_amount) - expectedPaymentCompany(p)) > companyStep + 1e-9)) return 'Payment company amount does not match the booked conversion';
   for (const [index, p] of added.entries()) {
     const prior = { ...read(db, 'account.move', after.id), payments: now.slice(0, was.length + index) };
     const isTaxClosing = after.move_type === 'entry' && isReturnEntry(db, after);

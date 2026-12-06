@@ -198,6 +198,14 @@ export function importCsvRows(db, model, defaults, rows, listLabels = null) {
       else if (field.type === 'selection') vals[key] = field.options.find((option) => option[0] === raw || option[1].toLowerCase() === raw.toLowerCase())?.[0] ?? undefined;
       else vals[key] = raw;
     });
+    if (model === 'account.bank.statement.line' && !id && vals.transaction_details === undefined) {
+      const rawRow = {};
+      header.forEach((h, i) => {
+        const col = String(h ?? '').trim();
+        if (col && !Object.hasOwn(rawRow, col)) rawRow[col] = row[i] ?? '';
+      });
+      vals.transaction_details = rawRow;
+    }
     next = id ? write(next, model, id, vals) : create(next, model, vals).db;
     count += 1;
   }
