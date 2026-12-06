@@ -1,7 +1,7 @@
 // Fixed assets: depreciation boards and their posting.
 import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write } from '../orm.js';
-import { addDays, subtotal, today, validDate } from './common.js';
+import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
 import { journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
 import { cents } from '../money.js';
@@ -227,13 +227,23 @@ export function canCreateAssetFromJournalItem(db, line, move = null) {
   return !journalItemHasAsset(db, sourceMove, line);
 }
 
+export const ASSET_ACCOUNT_FIELDS = ['account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id'];
+
 export function assetAccountGuard(db, _before, asset) {
-  for (const field of ['account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id']) {
+  for (const field of ASSET_ACCOUNT_FIELDS) {
     if (!asset[field]) continue;
     const account = read(db, 'account.account', asset[field]);
     if (!account || account.active === false || !accountInCompany(account, asset.company_id ?? 1)) return 'Asset accounts must be active and belong to the asset company';
   }
   return null;
+}
+
+/** Whether unlinking a company from `before` -> `after` would invalidate an asset or model account reference. */
+export function assetReferencesUnlinkedCompany(record, before, after) {
+  const company = record?.company_id ?? 1;
+  return ASSET_ACCOUNT_FIELDS.some((field) => record?.[field] === before.id)
+    && accountInCompany(before, company)
+    && !accountInCompany(after, company);
 }
 
 export function saleInvoiceLineInfo(invoice, invoiceLine) {
@@ -1970,7 +1980,7 @@ export const assetModels = {
         prorata_date: vals?.prorata_date || (vals?.parent_id ? defaultDate : (modelDate || defaultDate)),
       };
     },
-    onchange: (r, key, db) => {
+    onchange: (r, key, db, context) => {
       if (['acquisition_date', 'prorata_computation_type', 'method_period'].includes(key) && r.acquisition_date) {
         const computation = assetProrataComputation(r);
         return {
@@ -1988,13 +1998,35 @@ export const assetModels = {
           return { journal_id: journalId(db, 'MISC', company) ?? null };
         }
       }
-      if (key === 'account_asset_id' && r.account_asset_id && !r.model_id && (!r.state || r.state === 'draft')) {
-        const account = read(db, 'account.account', r.account_asset_id);
-        if (account) {
-          return {
-            ...(account.asset_depreciation_account_id ? { account_depreciation_id: account.asset_depreciation_account_id } : {}),
-            ...(account.asset_expense_account_id ? { account_depreciation_expense_id: account.asset_expense_account_id, account_expense_id: account.asset_expense_account_id } : {}),
+      if (key === 'account_asset_id' && !r.model_id && (!r.state || r.state === 'draft')) {
+        const account = r.account_asset_id ? read(db, 'account.account', r.account_asset_id) : null;
+        if (!r.account_asset_id || account) {
+          const previous = context?.previous ?? (r.id ? read(db, 'account.asset', r.id) : null);
+          const prevAccount = !previous?.model_id && previous?.account_asset_id
+            ? read(db, 'account.account', previous.account_asset_id)
+            : null;
+          const shouldSync = (assetField, accountField) => {
+            if (isFieldEdited(assetField, context)) return false;
+            const nextVal = account?.[accountField] ?? null;
+            const current = r[assetField];
+            if (current == null || current === false) return nextVal != null;
+            if (previous?.model_id) return false;
+            if (previous) {
+              const prevDefault = prevAccount?.[accountField] ?? null;
+              return prevDefault != null && current === prevDefault && nextVal !== prevDefault;
+            }
+            return nextVal != null;
           };
+          const out = {};
+          if (shouldSync('account_depreciation_id', 'asset_depreciation_account_id')) {
+            out.account_depreciation_id = account?.asset_depreciation_account_id ?? null;
+          }
+          if (shouldSync('account_depreciation_expense_id', 'asset_expense_account_id')) {
+            const nextExpense = account?.asset_expense_account_id ?? null;
+            out.account_depreciation_expense_id = nextExpense;
+            out.account_expense_id = nextExpense;
+          }
+          return out;
         }
       }
       if (key === 'model_id' && r.model_id) {

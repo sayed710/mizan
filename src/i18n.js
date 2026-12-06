@@ -4728,6 +4728,8 @@ const ar = {
   'The depreciation expense account must belong to the account company': 'يجب أن ينتمي حساب مصروف الإهلاك إلى شركة الحساب',
   'Select an active currency to exclude from unrealized currency gains/losses': 'اختر عملة نشطة لاستبعادها من أرباح/خسائر العملات غير المحققة',
   "You can't unlink this company from this account because another account still references it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن حساباً آخر لا يزال يشير إليه.',
+  "You can't unlink this company from this account because an asset still references it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن أصلاً لا يزال يشير إليه.',
+  "You can't unlink this company from this account because a depreciation model still references it.": 'لا يمكن إزالة هذه الشركة من هذا الحساب لأن نموذج إهلاك لا يزال يشير إليه.',
   'stock variation': 'تغير المخزون',
   'stock expense': 'مصروف المخزون',
   'the valuation account': 'حساب التقييم',

@@ -45,7 +45,7 @@ import { t } from '../i18n.js';
 import { adjustInvoiceDeferralsForCreditNote, createInvoiceDeferrals, deferralLinksMove, registerDeferredPostMoveHook, reverseInvoiceDeferrals, revertInvoiceDeferralCreditAdjustment, syncDeferralOnMoveStateChange, validateInvoiceDeferralCredit } from './deferred.js';
 import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
-import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
+import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, assetReferencesUnlinkedCompany, confirmAsset, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingDeducted, moveWithholdingNetResidual, moveWithholdingResidual, moveWithholdingTotal, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingTaxUseFor } from './withholding.js';
 import { productProperty } from './productconfig-helpers.js';
 import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
@@ -4695,7 +4695,7 @@ export const accountingModels = {
         if (!after[field]) continue;
         const target = read(db, 'account.account', after[field]);
         const changed = !before || (before[field] ?? null) !== after[field];
-        if (!target || target.active === false || (changed && target.deprecated)) return `Select an active ${label} account`;
+        if (!target || (changed && (target.active === false || target.deprecated))) return `Select an active ${label} account`;
         if (after.id && target.id === after.id) return `An account cannot reference itself as its ${label} account`;
         if (!accountCoversCompanies(target, after)) return `The ${label} account must belong to the account company`;
       }
@@ -4800,6 +4800,14 @@ export const accountingModels = {
         );
         if (hasLinkedAccountRef) {
           return "You can't unlink this company from this account because another account still references it.";
+        }
+        const assetRecords = (ctx?.finalRecords ?? db.records)['account.asset'] ?? [];
+        if (assetRecords.some((asset) => assetReferencesUnlinkedCompany(asset, before, after))) {
+          return "You can't unlink this company from this account because an asset still references it.";
+        }
+        const assetModelRecords = (ctx?.finalRecords ?? db.records)['account.asset.model'] ?? [];
+        if (assetModelRecords.some((model) => assetReferencesUnlinkedCompany(model, before, after))) {
+          return "You can't unlink this company from this account because a depreciation model still references it.";
         }
         const hasChildRef = (db.records['account.account'] ?? []).some(
           (a) => a.id !== before.id

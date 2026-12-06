@@ -13,6 +13,8 @@ import { adjustQuantity, revalue, stockAccount } from './models/valuation.js';
 import { foreignBankBalances, foreignBalanceReport, revalueForeignBalances, unrealizedExchange } from './models/closing.js';
 import { applyDiff, diffDb } from './sync.js';
 import { checkBackup } from './backup.js';
+import { changeFormValue } from './views/formDefaults.js';
+import { translate } from './i18n.js';
 
 const accountDef = models['account.account'];
 const STOCK_ACCOUNT_TYPES = ['asset_current'];
@@ -379,4 +381,156 @@ test('excluding one currency on an account leaves other foreign currencies on th
   const entry = search(revalued, 'account.move').find((m) => m.revaluation_date === '2026-02-28');
   assert.ok(entry);
   assert.equal(entry.line_ids.find((l) => l.account_id === bank).debit, 100);
+});
+
+test('switching a draft asset fixed-asset account resets only inherited defaults and preserves user or model picks', () => {
+  let db = seed();
+  const dep1 = create(db, 'account.account', { code: '152501', name: 'Dep 1', account_type: 'asset_fixed', company_id: 1 });
+  const exp1 = create(dep1.db, 'account.account', { code: '680501', name: 'Exp 1', account_type: 'expense', company_id: 1 });
+  const dep2 = create(exp1.db, 'account.account', { code: '152502', name: 'Dep 2', account_type: 'asset_fixed', company_id: 1 });
+  const customDep = create(dep2.db, 'account.account', { code: '152503', name: 'Custom Dep', account_type: 'asset_fixed', company_id: 1 });
+  const accBoth = create(customDep.db, 'account.account', {
+    code: '151501', name: 'Both Defaults', account_type: 'asset_fixed', company_id: 1,
+    asset_depreciation_account_id: dep1.id, asset_expense_account_id: exp1.id,
+  });
+  const accOne = create(accBoth.db, 'account.account', {
+    code: '151502', name: 'One Default', account_type: 'asset_fixed', company_id: 1,
+    asset_depreciation_account_id: dep2.id,
+  });
+  const accNeither = create(accOne.db, 'account.account', {
+    code: '151503', name: 'Neither Default', account_type: 'asset_fixed', company_id: 1,
+  });
+  db = accNeither.db;
+
+  // Switching from an account with both defaults to one with neither clears both inherited defaults.
+  const draftBoth = create(db, 'account.asset', {
+    name: 'Draft Both', account_asset_id: accBoth.id, original_value: 1000, acquisition_date: '2026-01-01',
+  });
+  db = draftBoth.db;
+  const switchedNeither = write(db, 'account.asset', draftBoth.id, { account_asset_id: accNeither.id });
+  assert.equal(read(switchedNeither, 'account.asset', draftBoth.id).account_depreciation_id, null);
+  assert.equal(read(switchedNeither, 'account.asset', draftBoth.id).account_depreciation_expense_id, null);
+
+  // Switching from an account with both defaults to one with only one default updates one and clears the other.
+  const switchedOne = write(db, 'account.asset', draftBoth.id, { account_asset_id: accOne.id });
+  assert.equal(read(switchedOne, 'account.asset', draftBoth.id).account_depreciation_id, dep2.id);
+  assert.equal(read(switchedOne, 'account.asset', draftBoth.id).account_depreciation_expense_id, null);
+
+  // A user-picked depreciation account is never wiped when switching to an account with neither default or another default.
+  const userPicked = write(db, 'account.asset', draftBoth.id, { account_depreciation_id: customDep.id });
+  const afterUserSwitch = write(userPicked, 'account.asset', draftBoth.id, { account_asset_id: accNeither.id });
+  assert.equal(read(afterUserSwitch, 'account.asset', draftBoth.id).account_depreciation_id, customDep.id);
+  assert.equal(read(afterUserSwitch, 'account.asset', draftBoth.id).account_depreciation_expense_id, null);
+  const afterUserSwitchOne = write(userPicked, 'account.asset', draftBoth.id, { account_asset_id: accOne.id });
+  assert.equal(read(afterUserSwitchOne, 'account.asset', draftBoth.id).account_depreciation_id, customDep.id);
+
+  // Form onchange respects editedFields even before saving.
+  const edited = new Set();
+  const baseDraft = read(db, 'account.asset', draftBoth.id);
+  let formChanges = changeFormValue('account.asset', baseDraft, {}, 'account_depreciation_id', customDep.id, db, false, edited);
+  formChanges = changeFormValue('account.asset', baseDraft, formChanges, 'account_asset_id', accNeither.id, db, false, edited);
+  assert.equal(formChanges.account_depreciation_id, customDep.id);
+  assert.equal(formChanges.account_depreciation_expense_id, null);
+
+  // Values set by a depreciation model are never wiped by account_asset_id onchange.
+  const model = create(db, 'account.asset.model', {
+    name: 'Model Keeps Accounts', method: 'linear', method_number: 5, method_period: '12', company_id: 1,
+    account_asset_id: accBoth.id, account_depreciation_id: dep1.id, account_depreciation_expense_id: exp1.id,
+  });
+  const modelled = create(model.db, 'account.asset', {
+    name: 'Modelled Asset', model_id: model.id, original_value: 1000, acquisition_date: '2026-01-01',
+  });
+  const afterModelAccountWrite = write(modelled.db, 'account.asset', modelled.id, { account_asset_id: accNeither.id });
+  assert.equal(read(afterModelAccountWrite, 'account.asset', modelled.id).account_depreciation_id, dep1.id);
+  assert.equal(read(afterModelAccountWrite, 'account.asset', modelled.id).account_depreciation_expense_id, exp1.id);
+});
+
+test('archiving a linked account allows unrelated edits and clearing on the referencing account while blocking posting until cleared', () => {
+  let db = seed();
+  const stockExpense = create(db, 'account.account', { code: '110160', name: 'Stock Adj Exp', account_type: 'expense' });
+  const deprecated = create(stockExpense.db, 'account.account', { code: '110162', name: 'Deprecated Stock Exp', account_type: 'expense', deprecated: true });
+  const valuation = accountId(deprecated.db, '110100');
+  db = write(deprecated.db, 'account.account', valuation, { account_stock_expense_id: stockExpense.id });
+
+  // Archiving the linked target account succeeds.
+  db = write(db, 'account.account', stockExpense.id, { active: false });
+  assert.equal(read(db, 'account.account', stockExpense.id).active, false);
+
+  // Unrelated edits to the referencing account still succeed without changing account_stock_expense_id.
+  const renamed = write(db, 'account.account', valuation, { name: 'Stock Valuation Renamed' });
+  assert.equal(read(renamed, 'account.account', valuation).name, 'Stock Valuation Renamed');
+  assert.equal(read(renamed, 'account.account', valuation).account_stock_expense_id, stockExpense.id);
+
+  // Archiving the referencing account itself also succeeds.
+  const archivedReferencing = write(renamed, 'account.account', valuation, { active: false });
+  assert.equal(read(archivedReferencing, 'account.account', valuation).active, false);
+
+  // Selecting an archived or deprecated account when changing the field is still rejected.
+  const other = create(renamed, 'account.account', { code: '110161', name: 'Other Stock', account_type: 'asset_current' });
+  assert.throws(() => write(other.db, 'account.account', other.id, { account_stock_expense_id: stockExpense.id }), /Select an active stock expense account/);
+  assert.throws(() => write(other.db, 'account.account', other.id, { account_stock_expense_id: deprecated.id }), /Select an active stock expense account/);
+
+  // Posting an inventory adjustment while the configured stock expense account is archived blocks with Mizan's standard configuredAccount error.
+  const qtyBefore = read(renamed, 'product', 2).qty_available;
+  assert.throws(() => adjustQuantity(renamed, 2, qtyBefore + 1), /Configure the stock expense account/);
+
+  // Clearing the archived setting succeeds and lets inventory adjustments post via the default fallback account.
+  const cleared = write(renamed, 'account.account', valuation, { account_stock_expense_id: null });
+  const adjusted = adjustQuantity(cleared, 2, qtyBefore + 1);
+  const layer = search(adjusted, 'stock.valuation.layer').filter((l) => l.product_id === 2 && l.kind === 'adjustment').at(-1);
+  const move = read(adjusted, 'account.move', layer.move_id);
+  const fallbackCounterpart = stockAccount(cleared, read(cleared, 'product', 2), 'price_difference', 1);
+  assert.equal(move.line_ids.find((l) => l.account_id !== valuation).account_id, fallbackCounterpart);
+});
+
+test('company unlinking is blocked when persisted assets reference the account even after source defaults are cleared', () => {
+  let db = seed();
+  const c2 = create(db, 'res.company', { name: 'Second Co' });
+  const dep = create(c2.db, 'account.account', { code: '152600', name: 'Shared Dep', account_type: 'asset_fixed', company_ids: [1, c2.id] });
+  const exp = create(dep.db, 'account.account', { code: '680600', name: 'Shared Exp', account_type: 'expense', company_ids: [1, c2.id] });
+  const assetAcc = create(exp.db, 'account.account', {
+    code: '151650', name: 'Shared Fixed Asset', account_type: 'asset_fixed', company_ids: [1, c2.id],
+    asset_depreciation_account_id: dep.id, asset_expense_account_id: exp.id,
+  });
+  db = assetAcc.db;
+
+  // Create an asset in company 2 that copies the depreciation and expense defaults from assetAcc.
+  const c2Asset = create(db, 'account.asset', {
+    name: 'C2 Equipment', company_id: c2.id, account_asset_id: assetAcc.id, original_value: 1200, acquisition_date: '2026-01-01',
+  });
+  db = c2Asset.db;
+  assert.equal(read(db, 'account.asset', c2Asset.id).account_depreciation_id, dep.id);
+  assert.equal(read(db, 'account.asset', c2Asset.id).account_depreciation_expense_id, exp.id);
+
+  // Clear the defaults on the source fixed-asset account.
+  db = write(db, 'account.account', assetAcc.id, { asset_depreciation_account_id: null, asset_expense_account_id: null });
+
+  // Unlinking company 2 from the depreciation or expense account is still rejected (both directly and via applyDiff).
+  for (const accId of [dep.id, exp.id]) {
+    assert.throws(
+      () => write(db, 'account.account', accId, { company_ids: [1] }),
+      /You can't unlink this company from this account because an asset still references it/,
+    );
+    const forged = {
+      ...db,
+      records: {
+        ...db.records,
+        'account.account': db.records['account.account'].map((a) => (a.id === accId ? { ...a, company_ids: [1] } : a)),
+      },
+    };
+    assert.throws(
+      () => applyDiff(db, diffDb(db, forged), { isAdmin: true }),
+      /You can't unlink this company from this account because an asset still references it/,
+    );
+  }
+  assert.notEqual(
+    translate("You can't unlink this company from this account because an asset still references it.", 'ar'),
+    "You can't unlink this company from this account because an asset still references it.",
+  );
+
+  // Unlinking a third unused company succeeds while company 2 stays linked.
+  const c3 = create(db, 'res.company', { name: 'Third Co' });
+  const withC3 = write(c3.db, 'account.account', dep.id, { company_ids: [1, c2.id, c3.id] });
+  const unlinkedC3 = write(withC3, 'account.account', dep.id, { company_ids: [1, c2.id] });
+  assert.deepEqual(read(unlinkedC3, 'account.account', dep.id).company_ids, [1, c2.id]);
 });
