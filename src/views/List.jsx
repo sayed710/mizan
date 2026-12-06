@@ -7,6 +7,7 @@ import { commit, companiesOf, getDb } from '../store.js';
 import { companySum, unratedCount } from '../models/money.js';
 import { PAGE_SIZE } from './paging.js';
 import { today } from '../models/common.js';
+import { activeDbCompanyId, explicitAccountCode } from '../models/account-company.js';
 import { RateNote } from './RateNote.jsx';
 
 const fieldValue = (db, field, f, r, cache = null) => {
@@ -146,10 +147,13 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
     try { commit(writeMany(current, model, updates)); } catch (e) { alert(t(e.message)); }
   };
 
-  const row = (r, depth) => (
+  const row = (r, depth) => {
+    const hierarchyDepth = !groupBy.length && !sort && def.listHierarchy ? def.listHierarchy(r, db) : 0;
+    return (
     <tr
       key={r.id}
       tabIndex={0}
+      data-depth={def.listHierarchy ? hierarchyDepth : undefined}
       draggable={canDrag || undefined}
       onDragStart={canDrag ? () => setDragId(r.id) : undefined}
       onDragEnd={canDrag ? () => setDragId(null) : undefined}
@@ -164,7 +168,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
           <input type="checkbox" aria-label={r.name} checked={selected.has(r.id)} onChange={() => toggleRow(r.id)} />
         </td>
       )}
-      {cols.map((f) => {
+      {cols.map((f, colIdx) => {
         const field = fields[f];
         if (field.widget === 'boolean_favorite') {
           return <td key={f} onClick={(e) => e.stopPropagation()}><button type="button" className="link" aria-label={t('Favorite')} aria-pressed={!!r[f]} onClick={() => { try { commit(write(getDb(), model, r.id, { [f]: !r[f] })); } catch (e) { alert(t(e.message)); } }}>{r[f] ? '★' : '☆'}</button></td>;
@@ -180,25 +184,36 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
         const isTags = !editable && field.type === 'many2many' && field.widget === 'many2many_tags';
         const cellVal = fieldValue(db, field, f, r, fieldCache);
         const hiddenByRule = Boolean(field.hideWhen?.(r, db));
+        const showPlaceholderCode = model === 'account.account'
+          && f === 'code'
+          && !editable
+          && !explicitAccountCode(db, r, activeDbCompanyId(db))
+          && Object.keys(r.code_by_company ?? {}).length > 0
+          && r.placeholder_code
+          && r.placeholder_code !== r.code;
         const text = editable || isTags ? null : display(db, field, cellVal, r);
         const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);
         const showAvatar = !editable && !isTags && Boolean(field.avatar) && Boolean(text);
         // Odoo's relative-date widget shows a past date in red.
         const pastDue = field.widget === 'remaining_days' && text && r[f] && r[f] < today();
+        const indentStyle = colIdx === 0 && hierarchyDepth > 0 ? { paddingInlineStart: `${8 + hierarchyDepth * 20}px` } : undefined;
         return (
           <td key={f} className={[isNumeric(field) ? 'num' : '', field.bold ? 'bold' : '', pastDue ? 'text-danger' : ''].filter(Boolean).join(' ')}
+            style={indentStyle}
             onClick={editable ? (e) => e.stopPropagation() : undefined}>
             {hiddenByRule ? null : editable ? <FieldInput db={db} field={field} value={r[f]} label={colLabel(fields, f, listLabels)}
               onChange={(value) => { try { commit(write(getDb(), model, r.id, { [f]: value })); } catch (e) { alert(t(e.message)); } }} />
               : isTags ? (<span className="many2many-tags">{(Array.isArray(cellVal) ? cellVal : []).map((id) => { const target = read(db, field.relation, Number(id)); return target ? <Tag key={target.id} name={target.display_name ?? target.name} /> : null; })}</span>)
               : showAvatar ? <span className="list-avatar-cell"><Avatar name={r.name || text} size={24} /><span>{text}</span></span>
+              : showPlaceholderCode ? <span className="muted" style={{ opacity: 0.6 }}>{r.placeholder_code}</span>
               : badge && text ? <span className={badge}>{text}</span> : text}
           </td>
         );
       })}
       {optionalCols.length > 0 && <td />}
     </tr>
-  );
+    );
+  };
 
   // Recursive grouped rows: header row per group, children only when expanded.
   const groupRows = (recs, levels, path, depth) => {

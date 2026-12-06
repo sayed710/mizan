@@ -10,7 +10,10 @@ export const viewRecords = (db, model, options) => companyFilter(db, search(db, 
 
 /** Records visible in an action before search-panel filtering. */
 export const actionRecords = (db, leaf, rel, archived = false) =>
-  viewRecords(db, leaf.model, { includeArchived: archived === true || archived === 'all' })
+  viewRecords(db, leaf.model, {
+    includeArchived: archived === true || archived === 'all',
+    includeInactiveParents: archived === false && Boolean(leaf.includeInactiveParents),
+  })
     .filter((r) => {
       if (archived === true && r.active !== false) return false;
       if (leaf.domain && !leaf.domain(r, db)) return false;

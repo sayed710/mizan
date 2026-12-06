@@ -1,4 +1,5 @@
 import { read } from '../orm.js';
+import { readAccountInCompany } from './account-company.js';
 import { balances, fiscalYearStart, journalItems, filterByAnalytic, analyticMoveItems, weighted } from './ledger.js';
 import { addDays, today } from './common.js';
 import { cents, round } from '../money.js';
@@ -211,17 +212,20 @@ export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCO
     return null;
   }
   const predicate = domainPredicate(db, formula);
-  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: account.company_id ?? 1 }));
+  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: account.company_id ?? 1, _account: account }));
 }
 
-export function domainPredicate(db, formula) {
+export function domainPredicate(db, formula, companyId = null) {
   const domain = JSON.parse(formula);
   if (!Array.isArray(domain)) throw new Error('Report domain must be a list');
   const allowed = new Set(['account_id', 'account_type', 'account_selector', 'date', 'journal_id', 'partner_id', 'company_id', 'debit', 'credit']);
   return (item) => domain.every((term) => {
     if (!Array.isArray(term) || term.length !== 3 || !allowed.has(term[0])) throw new Error('Unsupported report domain');
     const [field, operator, expected] = term;
-    if (field === 'account_selector' && operator === '=' && typeof expected === 'string') return matchesReportAccount(db, read(db, 'account.account', item.account_id), expected.split(',').map((part) => part.trim()));
+    if (field === 'account_selector' && operator === '=' && typeof expected === 'string') {
+      const account = item._account ?? readAccountInCompany(db, read, item.account_id, companyId ?? item.company_id);
+      return matchesReportAccount(db, account, expected.split(',').map((part) => part.trim()));
+    }
     const value = field === 'account_type' ? read(db, 'account.account', item.account_id)?.account_type : item[field];
     if (operator === '=') return value === expected;
     if (operator === '!=') return value !== expected;
@@ -259,8 +263,11 @@ function scopedExpressionItems(db, report, period, companyId, { dateScope = 'str
 export function periodAccountBalances(db, report, period, { companyIds, analyticAccountIds, reviewMode = 'posted', dateScope = 'strict_range' } = {}) {
   const result = new Map();
   for (const companyId of companyIds ?? [report.company_id ?? 1]) {
-    const items = scopedExpressionItems(db, report, period, companyId, { dateScope, reviewMode, analyticAccountIds });
-    for (const row of balances(db, items)) {
+    const scopedDb = db?.settings?.current_company_id === companyId
+      ? db
+      : { ...db, settings: { ...db.settings, current_company_id: companyId } };
+    const items = scopedExpressionItems(scopedDb, report, period, companyId, { dateScope, reviewMode, analyticAccountIds });
+    for (const row of balances(scopedDb, items)) {
       result.set(row.account.id, round((result.get(row.account.id) ?? 0) + row.balance));
     }
   }
@@ -349,14 +356,17 @@ export function evaluateStoredReport(db, report, period, options = {}) {
         const cacheKey = `${expr.id}:${companyId}`;
         let cached = options.itemCache?.get(cacheKey);
         if (!cached) {
-          let items = scopedExpressionItems(db, report, period, companyId, {
+          const scopedDb = db?.settings?.current_company_id === companyId
+            ? db
+            : { ...db, settings: { ...db.settings, current_company_id: companyId } };
+          let items = scopedExpressionItems(scopedDb, report, period, companyId, {
             dateScope: expr.date_scope,
             reviewMode: options.reviewMode ?? 'posted',
             analyticAccountIds: options.analyticAccountIds,
           });
           if (options.weight) items = weighted(items, options.weight);
-          if (expr.engine === 'domain') items = items.filter(domainPredicate(db, expr.formula));
-          const rows = balances(db, items);
+          if (expr.engine === 'domain') items = items.filter(domainPredicate(scopedDb, expr.formula, companyId));
+          const rows = balances(scopedDb, items);
           const predicate = expr.engine === 'account_codes' ? accountCodePredicate(expr.formula) : null;
           const factors = predicate ? new Map(rows.map((row) => [row.account.id, predicate(row.account, row.balance)])) : null;
           const byAccount = new Map();
@@ -370,11 +380,11 @@ export function evaluateStoredReport(db, report, period, options = {}) {
             if (!factor) continue;
             let entry = byAccount.get(item.account_id);
             if (!entry) {
-              entry = { account: read(db, 'account.account', item.account_id), balance: 0, debit: 0, credit: 0 };
+              entry = { account: readAccountInCompany(scopedDb, read, item.account_id, companyId), balance: 0, debit: 0, credit: 0 };
               byAccount.set(item.account_id, entry);
             }
-            entry.debit += reportingBookedAmount(db, item, Number(item.debit) || 0) * factor;
-            entry.credit += reportingBookedAmount(db, item, Number(item.credit) || 0) * factor;
+            entry.debit += reportingBookedAmount(scopedDb, item, Number(item.debit) || 0) * factor;
+            entry.credit += reportingBookedAmount(scopedDb, item, Number(item.credit) || 0) * factor;
           }
           const totals = { balance: 0, debit: 0, credit: 0 };
           for (const entry of byAccount.values()) {

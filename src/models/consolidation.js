@@ -1,3 +1,4 @@
+import { readAccountInCompany } from './account-company.js';
 import { read, write } from '../orm.js';
 import { addDays, today } from './common.js';
 import { rateAt } from './currency.js';
@@ -114,7 +115,7 @@ export function consolidate(db, periodId) {
       const date = move.date ?? move.invoice_date;
       if ((move.company_id ?? 1) !== company.id || move.state !== 'posted' || !date || date > period.date_to) continue;
       for (const item of move.line_ids ?? []) {
-        const account = read(db, 'account.account', item.account_id);
+        const account = readAccountInCompany(db, read, item.account_id, company.id);
         if (!account) continue;
         const balance = (Number(item.debit) || 0) - (Number(item.credit) || 0);
         if (!balance) continue;
