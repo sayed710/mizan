@@ -4647,6 +4647,7 @@ const ar = {
   'Enter a valid delivery date': 'أدخل تاريخ تسليم صالحاً',
   'Taxable Supply Date is only valid on invoices and vendor bills': 'تاريخ التوريد الخاضع للضريبة صالح فقط للفواتير وفواتير الموردين',
   'Enter a valid taxable supply date': 'أدخل تاريخ توريد خاضع للضريبة صالحاً',
+  'Taxable: {date}': 'خاضع للضريبة: {date}',
   'Currency rate must be strictly positive': 'يجب أن يكون سعر الصرف موجباً بشكل قطعي',
   'Currency rate must be 1 for company-currency invoices': 'يجب أن يكون سعر الصرف 1 لفواتير عملة الشركة',
   'Currency rate is only valid on invoices and vendor bills': 'سعر الصرف صالح فقط للفواتير وفواتير الموردين',

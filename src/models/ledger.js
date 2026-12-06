@@ -1800,7 +1800,7 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         move_name: m.display_name ?? m.name,
         date: m.date ?? m.invoice_date,
         invoice_date: m.invoice_date ?? null,
-        taxable_supply_date: m.taxable_supply_date ?? null,
+        taxable_supply_date: m.taxable_supply_date || null,
         ref: m.ref ?? '',
         move_state: m.state,
         inalterable_hash: m.inalterable_hash ?? null,

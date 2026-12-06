@@ -58,7 +58,7 @@ export function creditWarning(db, partnerId, amount, document = {}) {
     : (Number(company.account_default_credit_limit) || 0);
   if (!(limit > 0)) return '';
   const compCurrency = companyCurrencyRecord(db, companyId);
-  const docDate = document.taxable_supply_date ?? document.invoice_date ?? document.date_order ?? document.date;
+  const docDate = document.taxable_supply_date || document.invoice_date || document.date_order || document.date || today();
   const docCompanyAmount = document.invoice_currency_rate != null && Number(document.invoice_currency_rate) > 0
     ? roundCurrency((Number(amount) || 0) / Number(document.invoice_currency_rate), compCurrency)
     : toCompany(db, document.currency_id, amount, docDate, companyId);
@@ -602,12 +602,12 @@ export const appliedValue = (db, inv, p) => {
     ? source
     : (!payment || payment.invoice_id ? inv : null);
   const date = p.partial_reconcile_id != null && !payment && source
-    ? (source.taxable_supply_date ?? source.invoice_date ?? source.date ?? p.date)
+    ? (source.taxable_supply_date || source.invoice_date || source.date || p.date)
     : source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date)
-      ? (source.taxable_supply_date ?? source.invoice_date)
+      ? (source.taxable_supply_date || source.invoice_date)
       : payment && !payment.invoice_id
         ? p.date
-        : (inv.taxable_supply_date ?? inv.invoice_date ?? p.date);
+        : (inv.taxable_supply_date || inv.invoice_date || p.date);
   if (refMove && refMove.move_type !== 'entry' && refMove.currency_id === inv.currency_id
     && refMove.invoice_currency_rate != null && Number(refMove.invoice_currency_rate) > 0) {
     return roundCurrency((Number(p.amount) || 0) / Number(refMove.invoice_currency_rate), companyCurrencyRecord(db, inv.company_id));

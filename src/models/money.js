@@ -3,7 +3,8 @@ import { read } from '../orm.js';
 import { today } from './common.js';
 import { companyCurrencyRecord, roundCurrency } from '../money.js';
 import { companyCurrency, conversionRate } from './currency.js';
-const docDate = (rec) => rec.taxable_supply_date ?? rec.invoice_date ?? rec.date_order ?? rec.date ?? today();
+const INVOICE_TYPES = new Set(['out_invoice', 'in_invoice', 'out_refund', 'in_refund']);
+const docDate = (rec) => rec?.taxable_supply_date || rec?.invoice_date || rec?.date_order || rec?.date || today();
 export const currencyCode = (db, rec) => (rec?.currency_id ? read(db, 'res.currency', rec.currency_id)?.name ?? null : null);
 
 /** True when more than one currency is active in the database. */
@@ -15,9 +16,19 @@ export function reportingValue(db, rec, amount, at = today(), { companyBooked = 
   const target = companyCurrency(db, db.settings?.current_company_id);
   let booked = amount;
   if (!companyBooked && rec.currency_id && rec.currency_id !== own) {
-    const rate = conversionRate(db, rec.currency_id, own, docDate(rec), rec.company_id ?? 1);
-    if (rate == null) return null;
-    booked = roundCurrency(amount * rate, companyCurrencyRecord(db, rec.company_id));
+    const manualRate = INVOICE_TYPES.has(rec?.move_type)
+      && rec.invoice_currency_rate != null
+      && rec.invoice_currency_rate !== ''
+      && typeof rec.invoice_currency_rate !== 'boolean'
+      ? Number(rec.invoice_currency_rate)
+      : NaN;
+    if (Number.isFinite(manualRate) && manualRate > 0) {
+      booked = roundCurrency(amount / manualRate, companyCurrencyRecord(db, rec.company_id));
+    } else {
+      const rate = conversionRate(db, rec.currency_id, own, docDate(rec), rec.company_id ?? 1);
+      if (rate == null) return null;
+      booked = roundCurrency(amount * rate, companyCurrencyRecord(db, rec.company_id));
+    }
   }
   if (own === target) return booked;
   const rate = conversionRate(db, own, target, at, db.settings?.current_company_id ?? 1);

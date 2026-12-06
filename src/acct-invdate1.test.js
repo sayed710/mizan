@@ -7,10 +7,14 @@ import { setupDom, find } from './test-support/dom.js';
 import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
-import { creditNote, postMove } from './models/accounting.js';
+import { creditNote, payMove, postMove } from './models/accounting.js';
+import { createCompany } from './models/company.js';
 import { upsertCurrencyRate } from './models/currency.js';
-import { taxBaseTotal, taxClosingSpec, taxReport, taxesByGrid, taxesByTax, validateTaxReturnPeriod } from './models/finance.js';
-import { invoiceConversionDate, invoiceCurrencyRate } from './models/ledger.js';
+import { appliedValue, creditWarning, journalCards, taxBaseTotal, taxClosingSpec, taxReport, taxesByGrid, taxesByTax, validateTaxReturnPeriod } from './models/finance.js';
+import { invoiceConversionDate, invoiceCurrencyRate, journalItems } from './models/ledger.js';
+import { companyAmount, companySum } from './models/money.js';
+import { taxBoxItems } from './models/taxExport.js';
+import { invoiceKpis } from './dashboardKpis.js';
 import { menusFor, models } from './models/index.js';
 import { taxSnapshot } from './models/taxes.js';
 import { translate } from './i18n.js';
@@ -618,4 +622,238 @@ test('prepareWrite recomputes invoice_currency_rate on currency_id/invoice_date 
   // Writing a changed invoice_date recomputes the rate, overriding the manual value
   const changedDate = write(unchangedDate, 'account.move', inv.id, { invoice_date: '2026-02-10' });
   assert.equal(read(changedDate, 'account.move', inv.id).invoice_currency_rate, 0.5);
+});
+
+test('intercompanyBill copies taxable_supply_date before computing buyer-specific rate and places bill in buyer taxable-date period', () => {
+  const { db: base0, eur, product, saleTax } = setupCurrencyFixture();
+  const sellerCompany = read(base0, 'res.company', 1);
+  const buyerRes = createCompany(base0, {
+    name: 'Buyer Co',
+    currency_id: sellerCompany.currency_id,
+    intercompany_rule: 'invoice_bill',
+  });
+  let db = buyerRes.db;
+  const buyer = read(db, 'res.company', buyerRes.id);
+  const buyerExpense = create(db, 'account.account', { name: 'Buyer Expense', code: 'BUY-EXP', account_type: 'expense', company_id: buyer.id });
+  const buyerPurchaseJournal = create(buyerExpense.db, 'account.journal', {
+    name: 'Buyer Purchases',
+    code: 'BP',
+    type: 'purchase',
+    company_id: buyer.id,
+    default_account_id: buyerExpense.id,
+    invoice_sequence_prefix: 'BP/',
+    invoice_sequence_next_number: 1,
+  });
+  db = write(buyerPurchaseJournal.db, 'res.company', buyer.id, { intercompany_journal_id: buyerPurchaseJournal.id });
+  db = write(db, 'product', product.id, { property_account_expense_id: buyerExpense.id });
+  // Buyer-specific EUR rate on Jan (0.4) vs seller's rate (0.8), and Feb rate (0.5)
+  db = upsertCurrencyRate(db, eur.id, { date: '2026-01-01', rate: 0.4, companyId: buyer.id });
+  db = upsertCurrencyRate(db, eur.id, { date: '2026-02-01', rate: 0.5, companyId: buyer.id });
+
+  const saleSnap = taxSnapshot(saleTax, db);
+  const inv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: buyer.partner_id,
+    currency_id: eur.id,
+    invoice_date: '2026-02-10',
+    taxable_supply_date: '2026-01-20',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 80, ...saleSnap }],
+  });
+  let postedDb = postMove(inv.db, inv.id);
+  const source = read(postedDb, 'account.move', inv.id);
+  const bill = read(postedDb, 'account.move', source.intercompany_move_id);
+
+  assert.equal(bill.company_id, buyer.id);
+  assert.equal(bill.taxable_supply_date, '2026-01-20');
+  assert.equal(bill.invoice_date, '2026-02-10');
+  assert.equal(bill.invoice_currency_rate, 0.4);
+
+  postedDb = postMove(postedDb, bill.id);
+  const janBuyerTax = taxReport(postedDb, { from: '2026-01-01', to: '2026-01-31', company_id: buyer.id });
+  const febBuyerTax = taxReport(postedDb, { from: '2026-02-01', to: '2026-02-28', company_id: buyer.id });
+  assert.ok(janBuyerTax.input > 0, 'buyer bill appears in taxable-date (Jan) tax report');
+  assert.equal(febBuyerTax.input, 0, 'buyer bill is excluded from invoice-date (Feb) tax report');
+});
+
+test('clearing taxable_supply_date and delivery_date normalizes to null and never throws in creditWarning, docDate, or appliedValue', () => {
+  const { db: base, eur, partner, product } = setupCurrencyFixture();
+  const db = write(base, 'res.company', 1, { account_use_credit_limit: true, account_default_credit_limit: 50 });
+  const inv = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    currency_id: eur.id,
+    invoice_date: '2026-01-15',
+    taxable_supply_date: '2026-02-05',
+    delivery_date: '2026-01-15',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 80, tax: 0 }],
+  });
+  assert.equal(read(inv.db, 'account.move', inv.id).invoice_currency_rate, 0.5);
+
+  // Clear dates via '' -> prepareWrite normalizes '' to null and rate falls back to invoice_date (0.8)
+  const clearedDb = write(inv.db, 'account.move', inv.id, { taxable_supply_date: '', delivery_date: '' });
+  const cleared = read(clearedDb, 'account.move', inv.id);
+  assert.equal(cleared.taxable_supply_date, null);
+  assert.equal(cleared.delivery_date, null);
+  assert.equal(cleared.invoice_currency_rate, 0.8);
+
+  // Also test unsaved in-memory '' values on creditWarning and companyAmount (no throw, 80 EUR / 0.8 = 100 USD)
+  const unsavedCleared = { ...cleared, taxable_supply_date: '', invoice_currency_rate: null };
+  const warning = creditWarning(clearedDb, partner.id, 80, unsavedCleared);
+  assert.match(warning, /100\.00/);
+  assert.equal(companyAmount(clearedDb, unsavedCleared, 'amount_total'), 100);
+
+  // Post and register a payment, verifying appliedValue handles '' without throwing
+  const postedDb = postMove(clearedDb, inv.id);
+  const paidDb = payMove(postedDb, inv.id, 80, '2026-01-20');
+  const paidInv = read(paidDb, 'account.move', inv.id);
+  assert.equal(paidInv.amount_residual, 0);
+  const paymentRow = paidInv.payments[0];
+  assert.equal(appliedValue(paidDb, { ...paidInv, taxable_supply_date: '' }, paymentRow), 100);
+});
+
+test('postMove sets empty delivery_date from saleOrderDeliveryDate when picking is completed after draft creation, keeping explicit dates', () => {
+  const { db: base, partner, product } = setupCurrencyFixture();
+  const so = create(base, 'sale.order', {
+    partner_id: partner.id,
+    state: 'sale',
+    order_line: [{ product_id: product.id, name: product.name, qty: 2, price_unit: 50 }],
+  });
+  const picking = create(so.db, 'stock.picking', {
+    sale_id: so.id,
+    picking_type: 'outgoing',
+    state: 'ready',
+    scheduled_date: '2026-04-05',
+    partner_id: partner.id,
+  });
+
+  // Draft invoice created before picking is done -> delivery_date is null
+  const draftInv = create(picking.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    sale_id: so.id,
+    invoice_date: '2026-04-15',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 50, tax: 0 }],
+  });
+  assert.equal(read(draftInv.db, 'account.move', draftInv.id).delivery_date ?? null, null);
+
+  // Also draft an invoice with an explicit delivery_date
+  const explicitInv = create(draftInv.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    sale_id: so.id,
+    invoice_date: '2026-04-15',
+    delivery_date: '2026-04-01',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 50, tax: 0 }],
+  });
+
+  // Complete the picking, then post both invoices
+  let db = write(explicitInv.db, 'stock.picking', picking.id, { state: 'done', date_done: '2026-04-12' });
+  db = postMove(db, draftInv.id);
+  db = postMove(db, explicitInv.id);
+
+  assert.equal(read(db, 'account.move', draftInv.id).delivery_date, '2026-04-12');
+  assert.equal(read(db, 'account.move', explicitInv.id).delivery_date, '2026-04-01');
+});
+
+test('reportingValue uses finite manual invoice_currency_rate so dashboard and list sums match posted journal amounts', () => {
+  const { db: base, eur, partner, product } = setupCurrencyFixture();
+  const beforeKpis = invoiceKpis(base, '2026-01', '2026-01-20');
+  const beforeCard = journalCards(base, '2026-01-20').find((c) => c.kind === 'sale' && c.journal.code === 'INV');
+
+  // res.currency rate on 2026-01-15 is 0.8 (125 USD), but manual invoice_currency_rate is 0.4 (250 USD)
+  const inv = create(base, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    currency_id: eur.id,
+    invoice_date: '2026-01-15',
+    invoice_currency_rate: 0.4,
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  const postedDb = postMove(inv.db, inv.id);
+  const posted = read(postedDb, 'account.move', inv.id);
+  const journalBooked = posted.line_ids.find((l) => l.debit > 0).debit;
+
+  assert.equal(journalBooked, 250);
+  assert.equal(companyAmount(postedDb, posted, 'amount_total', '2026-01-20'), journalBooked);
+  assert.equal(companySum(postedDb, [posted], 'amount_total', '2026-01-20'), journalBooked);
+
+  const afterKpis = invoiceKpis(postedDb, '2026-01', '2026-01-20');
+  const afterCard = journalCards(postedDb, '2026-01-20').find((c) => c.kind === 'sale' && c.journal.code === 'INV');
+  assert.equal(Math.round((afterKpis.invoicedThisMonth - beforeKpis.invoicedThisMonth) * 100) / 100, 250);
+  assert.equal(Math.round((afterKpis.receivable - beforeKpis.receivable) * 100) / 100, 250);
+  assert.equal(Math.round((afterCard.unpaidAmount - beforeCard.unpaidAmount) * 100) / 100, 250);
+
+  // Without invoice_currency_rate, falls back to invoiceConversionDate (taxable_supply_date || invoice_date)
+  assert.equal(companyAmount(postedDb, { ...posted, invoice_currency_rate: null, taxable_supply_date: '2026-02-05' }, 'amount_total', '2026-01-20'), 200);
+});
+
+test('tax-return detail rows show taxable_supply_date suffix when it differs from accounting date and keep Arabic translation', async () => {
+  const { db: base, partner, product, saleTax } = setupCurrencyFixture();
+  const saleSnap = taxSnapshot(saleTax, base);
+
+  const diffInv = create(base, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    invoice_date: '2026-02-10',
+    taxable_supply_date: '2026-01-20',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 100, ...saleSnap }],
+  });
+  const sameInv = create(diffInv.db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    invoice_date: '2026-01-15',
+    invoice_line_ids: [{ product_id: product.id, qty: 1, price_unit: 50, ...saleSnap }],
+  });
+  let db = postMove(sameInv.db, diffInv.id);
+  db = postMove(db, sameInv.id);
+
+  // journalItems keeps accounting date unchanged
+  const janItems = journalItems(db, { from: '2026-01-01', to: '2026-01-31', company_id: 1, useTaxableSupplyDate: true });
+  const febByAccounting = journalItems(db, { from: '2026-02-01', to: '2026-02-28', company_id: 1 });
+  const diffRow = janItems.find((l) => l.move_id === diffInv.id);
+  assert.equal(diffRow.date, '2026-02-10');
+  assert.equal(diffRow.taxable_supply_date, '2026-01-20');
+  assert.ok(febByAccounting.some((l) => l.move_id === diffInv.id && l.date === '2026-02-10'));
+
+  const boxDrill = taxBoxItems(db, { from: '2026-01-01', to: '2026-01-31', company_id: 1 }, 'TOTAL-OUT');
+  assert.equal(boxDrill.items.find((it) => it.move_id === diffInv.id)?.taxable_supply_date, '2026-01-20');
+  assert.equal(boxDrill.items.find((it) => it.move_id === sameInv.id)?.taxable_supply_date, null);
+
+  const { Tax } = await import('./views/Reports.jsx');
+  const ctx = await mountView(
+    (React) => React.createElement(
+      'table',
+      null,
+      React.createElement(Tax, {
+        db,
+        period: { from: '2026-01-01', to: '2026-01-31', company_id: 1 },
+        companyId: 1,
+        variant: 'generic',
+      }),
+    ),
+    db,
+  );
+  try {
+    const toggles = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.tagName === 'BUTTON' && hasClass(node, 'tax-drill-toggle')) toggles.push(node);
+      for (const child of node.childNodes ?? []) walk(child);
+    };
+    walk(ctx.host);
+    assert.ok(toggles.length >= 3);
+    // Open TOTAL-OUT (toggles end with TOTAL-OUT, TOTAL-IN, PAYABLE)
+    await ctx.React.act(async () => props(toggles.at(-3)).onClick());
+    const drillTable = find(ctx.host, (n) => n.tagName === 'TR' && hasClass(n, 'tax-drill'));
+    assert.ok(drillTable, 'tax drill detail row rendered');
+    assert.match(drillTable.textContent, /2026-02-10/);
+    assert.match(drillTable.textContent, /Taxable: 2026-01-20/);
+    assert.doesNotMatch(drillTable.textContent, /Taxable: 2026-01-15/);
+  } finally {
+    await ctx.done();
+  }
+
+  const arLabel = translate('Taxable: {date}', 'ar', { date: '2026-01-20' });
+  assert.ok(arLabel.includes('2026-01-20') && arLabel !== 'Taxable: 2026-01-20');
 });

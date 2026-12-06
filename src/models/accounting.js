@@ -709,7 +709,19 @@ export function intercompanyBill(db, move) {
   if (originalBill && (originalBill.move_type !== 'in_invoice' || originalBill.company_id !== buyer.id || originalBill.intercompany_move_id !== original.id)) {
     throw new Error('The original inter-company bill link is invalid');
   }
-  const billVals = { company_id: buyer.id, move_type: move.move_type === 'out_invoice' ? 'in_invoice' : 'in_refund', partner_id: seller.partner_id, journal_id: journal.id, invoice_date: move.invoice_date, invoice_date_due: move.invoice_date_due ?? move.invoice_date, currency_id: move.currency_id, invoice_line_ids, intercompany_move_id: move.id, ...(originalBill ? { reversed_entry_id: originalBill.id } : {}) };
+  const billVals = {
+    company_id: buyer.id,
+    move_type: move.move_type === 'out_invoice' ? 'in_invoice' : 'in_refund',
+    partner_id: seller.partner_id,
+    journal_id: journal.id,
+    invoice_date: move.invoice_date,
+    invoice_date_due: move.invoice_date_due ?? move.invoice_date,
+    ...(move.taxable_supply_date ? { taxable_supply_date: move.taxable_supply_date } : {}),
+    currency_id: move.currency_id,
+    invoice_line_ids,
+    intercompany_move_id: move.id,
+    ...(originalBill ? { reversed_entry_id: originalBill.id } : {}),
+  };
   const rate = defaultInvoiceCurrencyRate(db, billVals);
   return { ...billVals, ...(rate != null ? { invoice_currency_rate: rate } : {}) };
 }
@@ -1006,7 +1018,13 @@ export function postMove(db, id, { autoPost = false } = {}) {
         ? { payment_reference: r.ref.trim() }
         : {});
   const postingOrderUpdate = r.move_type === 'in_invoice' && !r.posting_order ? { posting_order: nextPostingOrder(db) } : {};
-  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
+  const deliveryDateUpdate = ['out_invoice', 'out_refund'].includes(r.move_type) && !r.delivery_date && r.sale_id
+    ? (() => {
+        const deliveryDate = saleOrderDeliveryDate(db, r.sale_id);
+        return deliveryDate ? { delivery_date: deliveryDate } : {};
+      })()
+    : {};
+  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
     const bill = create(posted, 'account.move', counterpart);
@@ -4847,6 +4865,9 @@ export const accountingModels = {
     actions: { postAutoPostMoves },
     prepareCreate: (db, vals) => {
       let nextVals = { ...vals };
+      for (const field of ['taxable_supply_date', 'delivery_date']) {
+        if (nextVals[field] === '') nextVals[field] = null;
+      }
       if (nextVals.move_type !== 'entry' && (!nextVals.state || nextVals.state === 'draft') && (nextVals.invoice_currency_rate === null || nextVals.invoice_currency_rate === '')) {
         delete nextVals.invoice_currency_rate;
       }
@@ -4860,6 +4881,9 @@ export const accountingModels = {
     },
     prepareWrite: (db, vals, before) => {
       let nextVals = { ...vals };
+      for (const field of ['taxable_supply_date', 'delivery_date']) {
+        if (nextVals[field] === '') nextVals[field] = null;
+      }
       const onchangeFn = accountingModels['account.move']?.onchange;
       const base = { ...nextVals };
       const onchangeUpdates = onchangeFn
