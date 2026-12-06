@@ -142,19 +142,12 @@ export function parseQif(text, { details = false } = {}) {
     }
     if (date && Number.isFinite(amount)) {
       const rawDetails = { date, amount, ...(payee ? { payee } : {}), ...(memo ? { memo } : {}), ...(ref ? { ref } : {}) };
-      // Generate unique_import_id for QIF: hash of key fields
-      const uniqueStr = `${date}|${amount}|${payee}|${memo}|${ref}|${lines.length}`;
-      let hash = 0;
-      for (let i = 0; i < uniqueStr.length; i++) {
-        hash = ((hash << 5) - hash) + uniqueStr.charCodeAt(i);
-        hash |= 0;
-      }
-      const uniqueImportId = `QIF-${Math.abs(hash).toString(36)}-${lines.length}`;
       lines.push({
         date,
         amount,
         payment_ref: [payee, memo].filter(Boolean).join(' - '),
-        unique_import_id: uniqueImportId,
+        // QIF files carry no id of their own, so re-imports deduplicate on (date, payment_ref, amount).
+        unique_import_id: null,
         ...(details ? {
           ...(payee ? { partner_name: payee } : {}),
           ...(memo ? { narration: memo } : {}),
@@ -327,9 +320,12 @@ export function statementImportDefaults(journal, defaults = {}) {
 /**
  * Validate the target liquidity journal and create deduplicated `account.bank.statement.line` records.
  * Deduplicates by `unique_import_id` within `(journal_id, company_id)` (including journal-less same-company
- * legacy lines unless `exactJournalOnly` is `true`); returns `{ db, count }`.
+ * legacy lines unless `exactJournalOnly` is `true`); returns `{ db, count, line_ids }`.
+ *
+ * Every created line carries `import_source` (the importing origin), which is what allows the raw
+ * `transaction_details` a plain user create may not set.
  */
-export function importStatementLines(db, lines, defaults = {}, { camt = false, exactJournalOnly = false } = {}) {
+export function importStatementLines(db, lines, defaults = {}, { camt = false, exactJournalOnly = false, import_source = 'statement' } = {}) {
   if (!defaults.journal_id) throw new Error('Bank Journal is required');
   const journal = read(db, 'account.journal', defaults.journal_id);
   if (!journal) throw new Error('The bank journal does not exist');
@@ -389,6 +385,7 @@ export function importStatementLines(db, lines, defaults = {}, { camt = false, e
       payment_ref: l.payment_ref || '/',
       state: 'to_check',
       transaction_details: transactionDetails,
+      import_source: import_source,
       ...(partnerId ? { partner_id: partnerId } : {}),
     });
     next = res.db;
@@ -543,7 +540,8 @@ export function importStatement(db, fileName, text, defaults = {}) {
     };
 
     const dbBeforeBlock = currentDb;
-    const { db: linesDb, count, line_ids } = importStatementLines(currentDb, lines, blockDefaults, { camt: isCamt });
+    const blockSource = isCamt ? 'camt' : (isQif ? 'qif' : 'ofx');
+    const { db: linesDb, count, line_ids } = importStatementLines(currentDb, lines, blockDefaults, { camt: isCamt, import_source: blockSource });
     if (!count || !line_ids.length) {
       continue;
     }

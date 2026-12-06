@@ -207,7 +207,39 @@ test('BANKTX1-2: transaction_details (Json, readonly) stores raw row on CSV/OFX/
   const csvRows = fromCsv('Date,Label,Amount,Custom Note\n2026-06-12,CSV Row,50,Raw Extra');
   db = importCsvRows(db, LINE, { journal_id: journal.id }, csvRows, models[LINE].listLabels).db;
   const csvLine = search(db, LINE).find((l) => l.payment_ref === 'CSV Row');
+  assert.equal(csvLine.unique_import_id ?? null, null);
+  assert.equal(csvLine.import_source, 'csv');
   assert.deepEqual(csvLine.transaction_details, { Date: '2026-06-12', Label: 'CSV Row', Amount: '50', 'Custom Note': 'Raw Extra' });
+
+  // QIF import
+  const qif = `!Type:Bank\nD06/13/2026\nT42.25\nPQIF Vendor\nMQIF Memo\nNREF-13\n^\n`;
+  const qifFirst = importStatement(db, 'td.qif', qif, { journal_id: journal.id });
+  db = qifFirst.db;
+  const qifLine = search(db, LINE).find((l) => l.payment_ref === 'QIF Vendor - QIF Memo');
+  assert.equal(qifLine.unique_import_id ?? null, null);
+  assert.equal(qifLine.import_source, 'qif');
+  assert.deepEqual(qifLine.transaction_details, { date: '2026-06-13', amount: 42.25, payee: 'QIF Vendor', memo: 'QIF Memo', ref: 'REF-13' });
+  // Re-importing QIF deduplicates by (date, payment_ref, amount) when unique_import_id is null
+  assert.equal(importStatement(db, 'td-dup.qif', qif, { journal_id: journal.id }).count, 0);
+
+  // Online sync import
+  const syncLinkRes = create(db, 'account.online.link', {
+    name: 'TD Feed',
+    provider: 'demo',
+    demo_transactions: {
+      'ACC-TD': {
+        '': {
+          transactions: [{ unique_import_id: 'TD-SYNC-1', date: '2026-06-14', amount: 88, payment_ref: 'Sync TD', extra_code: 'X9' }],
+          nextCursor: 'c1',
+        },
+      },
+    },
+    account_ids: [{ name: 'Checking', account_number: 'ACC-TD', journal_id: journal.id }],
+  });
+  db = syncOnlineConnection(syncLinkRes.db, syncLinkRes.id).db;
+  const syncLine = search(db, LINE).find((l) => l.unique_import_id === 'TD-SYNC-1');
+  assert.equal(syncLine.import_source, 'online');
+  assert.equal(syncLine.transaction_details.extra_code, 'X9');
 
   // Form renders transaction_details read-only (no input/textarea for f-transaction_details, displays JSON content)
   const formCtx = await mountLineForm(db, ofxLine.id);
@@ -405,11 +437,16 @@ test('BANKTX1-4: Arabic translations exist for every new label and constraint me
     for (const msg of [
       'Partner Name',
       'Transaction Details',
+      'Import Origin',
       'Foreign Currency',
       'Amount in Currency',
       'The foreign currency must be different than the journal one: USD',
       "You can't provide an amount in foreign currency without specifying a foreign currency.",
       "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.",
+      'Transaction details cannot be changed after creation',
+      'Transaction details may only be set on import or online synchronization',
+      'Import origin cannot be changed after creation',
+      'Import origin is only set with imported transaction details',
     ]) {
       const tr = t(msg);
       assert.notEqual(tr, msg, `Missing Arabic translation for: ${msg}`);
@@ -561,10 +598,37 @@ test('BANKTX1-7: transaction_details cannot be edited after creation', () => {
   const line = search(db, LINE).find((l) => l.unique_import_id === 'TD-EDIT-1');
   const originalDetails = { ...line.transaction_details };
 
-  // Try to change transaction_details on write - should fail
+  // Try to change transaction_details or import_source on write - should fail
   assert.throws(
     () => write(db, LINE, line.id, { transaction_details: { forged: 'data' } }),
     (err) => err.message === 'Transaction details cannot be changed after creation',
+  );
+  assert.throws(
+    () => write(db, LINE, line.id, { import_source: 'csv' }),
+    (err) => err.message === 'Import origin cannot be changed after creation',
+  );
+
+  // Plain user create with transaction_details (no unique_import_id or import_source) is rejected (directly and via applyDiff)
+  assert.throws(
+    () => create(db, LINE, { journal_id: journal.id, date: '2026-06-11', payment_ref: 'Manual', amount: 10, transaction_details: { forged: 1 } }),
+    (err) => err.message === 'Transaction details may only be set on import or online synchronization',
+  );
+  const forgedDetailsDb = {
+    ...db,
+    records: {
+      ...db.records,
+      [LINE]: [...db.records[LINE], { ...line, id: 99911, bank_move_id: null, unique_import_id: null, import_source: null, transaction_details: { forged: 1 } }],
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forgedDetailsDb), { isAdmin: true }),
+    (err) => err.message === 'Transaction details may only be set on import or online synchronization',
+  );
+
+  // Setting import_source without transaction_details is rejected
+  assert.throws(
+    () => create(db, LINE, { journal_id: journal.id, date: '2026-06-11', payment_ref: 'Manual Source', amount: 10, import_source: 'csv' }),
+    (err) => err.message === 'Import origin is only set with imported transaction details',
   );
 
   // Verify transaction_details unchanged

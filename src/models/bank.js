@@ -1516,13 +1516,19 @@ function lineGuard(db, before, after, ctx = null) {
   if (before && Boolean(before.is_cash_difference) !== Boolean(after.is_cash_difference)) {
     return 'Cash difference provenance cannot be changed';
   }
-  // transaction_details is import-only: reject any change on write; on create, allow only when unique_import_id is set (import/sync origin)
+  // transaction_details is import-only: reject any change on write; on create, it needs the import origin
+  // (import_source, or the Import ID an importer sets). A plain user create may carry neither.
   if (before) {
     if (JSON.stringify(before.transaction_details ?? null) !== JSON.stringify(after.transaction_details ?? null)) {
       return 'Transaction details cannot be changed after creation';
     }
-  } else if (after.transaction_details != null && !after.unique_import_id) {
-    return 'Transaction details may only be set on import or online synchronization (unique_import_id required)';
+    if ((before.import_source ?? null) !== (after.import_source ?? null)) {
+      return 'Import origin cannot be changed after creation';
+    }
+  } else if (after.transaction_details != null && !after.unique_import_id && !after.import_source) {
+    return 'Transaction details may only be set on import or online synchronization';
+  } else if (after.import_source && after.transaction_details == null) {
+    return 'Import origin is only set with imported transaction details';
   }
 
   if (before?.statement_id) {
@@ -1857,6 +1863,7 @@ export const bankModels = {
       ref: { type: 'char', label: 'Reference', optional: 'hide', readonly: lineStatementLocked },
       transaction_type: { type: 'char', label: 'Transaction Type', optional: 'hide' },
       transaction_details: { type: 'json', label: 'Transaction Details', readonly: true },
+      import_source: { type: 'char', label: 'Import Origin', readonly: true, hidden: true },
       open_amount: { type: 'monetary', label: 'Open Amount', readonly: true },
       allocations: { type: 'one2many', label: 'Matched Documents', readonly: true, fields: {
         invoice_id: { type: 'many2one', relation: 'account.move', label: 'Invoice' },

@@ -374,7 +374,7 @@ function runSyncForAccounts(db, link, accounts, { now = new Date().toISOString()
       const imported = importStatementLines(stagedDb, txs, {
         journal_id: account.journal_id,
         company_id: link.company_id ?? 1,
-      }, { exactJournalOnly: true });
+      }, { exactJournalOnly: true, import_source: 'online' });
       stagedDb = imported.db;
       totalCreated += imported.count;
 
