@@ -285,7 +285,9 @@ function journalSequenceGuard(db, before, after) {
     if (sequenceUsed && before[prefixField] !== prefix) {
       return 'A journal sequence prefix cannot change after a document is posted in that sequence';
     }
-    if (sequenceUsed && (nextNumber == null || Number(nextNumber) < Number(before[numberField]))) {
+    // Self-billing journals number by scanning, so they carry no counter to freeze: nothing is frozen
+    // before one is configured either, and setting one later is setup rather than a backward move.
+    if (sequenceUsed && before?.[numberField] != null && (nextNumber == null || Number(nextNumber) < Number(before[numberField]))) {
       return 'A used journal sequence next number cannot be removed or moved backwards';
     }
   }
@@ -4809,7 +4811,14 @@ export const accountingModels = {
       if (after.is_self_billing && !['sale', 'purchase'].includes(after.type)) {
         return 'Self Billing is only valid for sale and purchase journals';
       }
+      if (before && Boolean(before.is_self_billing) !== Boolean(after.is_self_billing)
+        && (db.records['account.move'] ?? []).some((move) => move.state === 'posted' && move.journal_id === before.id)) {
+        return 'Self Billing cannot change after entries are posted in this journal';
+      }
       if (after.invoice_template_pdf_report_id != null && after.invoice_template_pdf_report_id !== '') {
+        if (!['sale', 'purchase'].includes(after.type)) {
+          return 'Invoice report is only valid for sale and purchase journals';
+        }
         const validReports = (accountingModels['account.journal']?.fields?.invoice_template_pdf_report_id?.options ?? INVOICE_PDF_REPORTS).map(([k]) => k);
         if (!validReports.includes(after.invoice_template_pdf_report_id)) {
           return 'Select a valid invoice report';
@@ -5372,7 +5381,12 @@ export const accountingModels = {
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
-      const postedJournal = after.state === 'posted' && after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+      // A posted move keeps the partner it was numbered with: an entry posted before the journal became
+      // self-billing may have none, but dropping one is refused since its issued name is derived from it.
+      const dropsPartner = before?.partner_id != null && (after.partner_id == null || !commercialPartnerId(db, after.partner_id));
+      const postingToSelfBilling = after.state === 'posted'
+        && (before?.state !== 'posted' || (before.journal_id ?? null) !== (after.journal_id ?? null) || dropsPartner);
+      const postedJournal = postingToSelfBilling && after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
       if (postedJournal?.is_self_billing && (!after.partner_id || !commercialPartnerId(db, after.partner_id))) {
         return 'A partner is required to compute the sequence number on a self-billing journal';
       }

@@ -9,7 +9,9 @@ export const INVOICE_PDF_REPORTS = [
 export function effectiveInvoicePdfReportId(db, move, explicitReport = null) {
   if (explicitReport) return explicitReport;
   const journal = db && move?.journal_id ? read(db, 'account.journal', move.journal_id) : null;
-  if (journal?.invoice_template_pdf_report_id) return journal.invoice_template_pdf_report_id;
+  if (journal && ['sale', 'purchase'].includes(journal.type) && journal.invoice_template_pdf_report_id) {
+    return journal.invoice_template_pdf_report_id;
+  }
   const companyId = move?.company_id ?? db?.settings?.current_company_id ?? 1;
   const company = db && companyId ? read(db, 'res.company', companyId) : null;
   return company?.invoice_pdf_report_id || 'invoices';

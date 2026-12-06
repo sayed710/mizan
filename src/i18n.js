@@ -4711,6 +4711,8 @@ const ar = {
   'Cancelled Self Billing Credit Note': 'إشعار دائن للفوترة الذاتية ملغى',
   'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.': 'هذا الدفتر مخصص لفواتير الفوترة الذاتية. سيتم إنشاء الفواتير باستخدام تسلسل مختلف لكل شريك.',
   'Self Billing is only valid for sale and purchase journals': 'الفوترة الذاتية صالحة فقط لدفاتر المبيعات والمشتريات',
+  'Self Billing cannot change after entries are posted in this journal': 'لا يمكن تغيير الفوترة الذاتية بعد ترحيل قيود في هذا الدفتر',
+  'Invoice report is only valid for sale and purchase journals': 'تقرير الفاتورة صالح فقط لدفاتر المبيعات والمشتريات',
   'A partner is required to compute the sequence number on a self-billing journal': 'يلزم تحديد الشريك لحساب الرقم التسلسلي في دفتر الفوترة الذاتية',
   'Select a valid invoice report': 'اختر تقرير فاتورة صالحاً',
   'Self Billing: Sending': 'الفوترة الذاتية: إرسال',

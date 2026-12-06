@@ -13,6 +13,7 @@ import {
   moveDocumentBaseTitle,
   moveDocumentTitle,
   postMove,
+  postedInvoiceLines,
   runSendMoves,
   selfBillingStartingSequence,
   sendMovesWizard,
@@ -279,11 +280,13 @@ test('self-billing sequencing is isolated per commercial partner and month, and 
     () => postMove(noPartner.db, noPartner.id),
     /partner is required/i,
   );
+  const forgedName = 'FORGED/1';
+  const forgedLines = postedInvoiceLines(noPartner.db, read(noPartner.db, 'account.move', noPartner.id), forgedName).line_ids;
   const forgedPosted = {
     ...noPartner.db,
     records: {
       ...noPartner.db.records,
-      'account.move': noPartner.db.records['account.move'].map((m) => (m.id === noPartner.id ? { ...m, state: 'posted', name: 'FORGED/1' } : m)),
+      'account.move': noPartner.db.records['account.move'].map((m) => (m.id === noPartner.id ? { ...m, state: 'posted', name: forgedName, line_ids: forgedLines } : m)),
     },
   };
   assert.throws(() => applyDiff(noPartner.db, diffDb(noPartner.db, forgedPosted)), /partner is required/i);
@@ -519,6 +522,172 @@ test('account.journal.invoice_template_pdf_report_id overrides company invoice r
   }
 });
 
+test('invoice_template_pdf_report_id is limited to sale and purchase journals and ignored on legacy journals', () => {
+  const db = seed();
+  const incomeAcc = accountId(db, '400000', 1);
+
+  // Creating a non-invoice journal with a report is refused through the ORM...
+  assert.throws(
+    () => create(db, 'account.journal', {
+      name: 'Misc Report', code: 'MRPT', type: 'general', company_id: 1,
+      invoice_template_pdf_report_id: 'invoices',
+    }),
+    /only valid for sale and purchase journals/i,
+  );
+
+  // ...and through sync.applyDiff.
+  const gen = create(db, 'account.journal', { name: 'Misc Plain', code: 'MRPT2', type: 'general', company_id: 1 });
+  const forged = {
+    ...gen.db,
+    records: {
+      ...gen.db.records,
+      'account.journal': gen.db.records['account.journal'].map((j) => (j.id === gen.id ? { ...j, invoice_template_pdf_report_id: 'invoices_without_payment' } : j)),
+    },
+  };
+  assert.throws(() => applyDiff(gen.db, diffDb(gen.db, forged)), /only valid for sale and purchase journals/i);
+
+  // A configured sale journal honors its layout, then changing type away clears it.
+  const saleRes = create(gen.db, 'account.journal', {
+    name: 'Report Sales', code: 'RSLS', type: 'sale', company_id: 1, default_account_id: incomeAcc,
+    invoice_template_pdf_report_id: 'invoices_without_payment',
+  });
+  assert.equal(effectiveInvoicePdfReportId(saleRes.db, { id: 9000, move_type: 'out_invoice', journal_id: saleRes.id, company_id: 1 }), 'invoices_without_payment');
+  const general = write(saleRes.db, 'account.journal', saleRes.id, { type: 'general' });
+  const moved = read(general, 'account.journal', saleRes.id);
+  assert.equal(moved.type, 'general');
+  assert.equal(moved.invoice_template_pdf_report_id, null);
+
+  // A legacy non-invoice journal that still carries the field is ignored by the resolver.
+  const company = write(general, 'res.company', 1, { invoice_pdf_report_id: 'invoices' });
+  const partner = create(company, 'res.partner', { name: 'Legacy Customer', customer_rank: 1 });
+  const withLegacy = {
+    ...partner.db,
+    records: {
+      ...partner.db.records,
+      'account.journal': partner.db.records['account.journal'].map((j) => (j.id === gen.id ? { ...j, invoice_template_pdf_report_id: 'invoices_without_payment' } : j)),
+    },
+  };
+  assert.equal(effectiveInvoicePdfReportId(withLegacy, { id: 9001, move_type: 'out_invoice', journal_id: gen.id, company_id: 1 }), 'invoices');
+});
+
+test('is_self_billing cannot be toggled once entries are posted, but posted legacy moves stay editable', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendorRes = create(db, 'res.partner', { name: 'Posted Vendor', supplier_rank: 1 });
+  db = vendorRes.db;
+
+  const postOne = (journalId) => {
+    const created = create(db, 'account.move', {
+      move_type: 'in_invoice',
+      journal_id: journalId,
+      partner_id: vendorRes.id,
+      invoice_date: '2026-12-06',
+      date: '2026-12-06',
+      invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+    });
+    db = postMove(created.db, created.id);
+    return created.id;
+  };
+
+  // Turning a purchase journal with a posted entry into a self-billing journal is refused.
+  const plainRes = create(db, 'account.journal', {
+    name: 'Empty Purchases', code: 'EPUR', type: 'purchase', company_id: 1, default_account_id: expenseAcc,
+    invoice_sequence_prefix: 'EPUR/', invoice_sequence_next_number: 1,
+  });
+  // The same change on a journal nothing was posted in yet is allowed.
+  assert.equal(read(write(plainRes.db, 'account.journal', plainRes.id, { is_self_billing: true }), 'account.journal', plainRes.id).is_self_billing, true);
+
+  const normalRes = create(db, 'account.journal', {
+    name: 'Normal Purchases', code: 'NPUR', type: 'purchase', company_id: 1, default_account_id: expenseAcc,
+    invoice_sequence_prefix: 'NPUR/', invoice_sequence_next_number: 1,
+  });
+  db = normalRes.db;
+  postOne(normalRes.id);
+  assert.throws(
+    () => write(db, 'account.journal', normalRes.id, { is_self_billing: true }),
+    /Self Billing cannot change after entries are posted/i,
+  );
+  const forgedNormal = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.journal': db.records['account.journal'].map((j) => (j.id === normalRes.id ? { ...j, is_self_billing: true } : j)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedNormal)), /Self Billing cannot change after entries are posted/i);
+
+  // Switching a self-billing journal with posted entries back is refused too.
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBPOST' });
+  db = sbRes.db;
+  postOne(sbRes.id);
+  assert.throws(
+    () => write(db, 'account.journal', sbRes.id, { is_self_billing: false }),
+    /Self Billing cannot change after entries are posted/i,
+  );
+  // Only the flag is frozen: unrelated edits of the same journal still apply.
+  db = write(db, 'account.journal', sbRes.id, { name: 'Self Billing Bills (renamed)' });
+  assert.equal(read(db, 'account.journal', sbRes.id).name, 'Self Billing Bills (renamed)');
+
+  // Legacy data: a posted move without a partner on a now self-billing journal remains editable.
+  const legacyId = postOne(normalRes.id);
+  const legacy = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === legacyId ? { ...m, journal_id: sbRes.id, partner_id: null } : m)),
+    },
+  };
+  const edited = {
+    ...legacy,
+    records: {
+      ...legacy.records,
+      'account.move': legacy.records['account.move'].map((m) => (m.id === legacyId ? { ...m, ref: 'legacy edit' } : m)),
+    },
+  };
+  const out = applyDiff(legacy, diffDb(legacy, edited));
+  assert.equal(read(out, 'account.move', legacyId).ref, 'legacy edit');
+});
+
+test('concurrent self-billing posts from one snapshot are rebased to distinct partner sequences', () => {
+  let base = seed();
+  const expenseAcc = accountId(base, '600000', 1);
+  const vendor = create(base, 'res.partner', { name: 'Concurrent Vendor', supplier_rank: 1 });
+  base = vendor.db;
+  const sbRes = makeSelfBillingJournal(base, { code: 'SBILL' });
+  base = sbRes.db;
+  const draftMove = (db, price) => create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: vendor.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: price, account_id: expenseAcc, tax: 0 }],
+  });
+  const a = draftMove(base, 100);
+  const b = draftMove(a.db, 200);
+  base = applyDiff(base, diffDb(base, b.db), {});
+
+  const alice = postMove(base, a.id);
+  const bob = postMove(base, b.id);
+  const prefix = `SBILL${String(vendor.id).padStart(5, '0')}/2026/12/`;
+  assert.equal(read(alice, 'account.move', a.id).name, `${prefix}0001`);
+  assert.equal(read(bob, 'account.move', b.id).name, `${prefix}0001`);
+
+  let server = applyDiff(base, diffDb(base, alice), {});
+  server = applyDiff(server, diffDb(base, bob), {});
+
+  const aPosted = read(server, 'account.move', a.id);
+  const bPosted = read(server, 'account.move', b.id);
+  assert.equal(aPosted.name, `${prefix}0001`);
+  assert.equal(bPosted.name, `${prefix}0002`);
+  const names = search(server, 'account.move')
+    .filter((m) => m.state === 'posted' && m.journal_id === sbRes.id)
+    .map((m) => m.name);
+  assert.deepEqual([...new Set(names)].sort(), [`${prefix}0001`, `${prefix}0002`]);
+  assert.ok(bPosted.line_ids.some((line) => line.name === bPosted.name), 'counterpart line name follows the rebased number');
+  assert.ok(bPosted.line_ids.every((line) => line.name !== `${prefix}0001`), 'no line keeps the colliding number');
+});
+
 test('migration 94 seeds self-billing mail templates and Arabic translations exist for new labels/messages', () => {
   const db = seed();
   assert.equal(SCHEMA_VERSION, 94);
@@ -547,6 +716,8 @@ test('migration 94 seeds self-billing mail templates and Arabic translations exi
     'Cancelled Self Billing Credit Note',
     'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.',
     'Self Billing is only valid for sale and purchase journals',
+    'Self Billing cannot change after entries are posted in this journal',
+    'Invoice report is only valid for sale and purchase journals',
     'A partner is required to compute the sequence number on a self-billing journal',
     'Invoice report',
     'Select a valid invoice report',
