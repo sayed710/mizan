@@ -2785,6 +2785,7 @@ export function migrateAccountCompanyIds(db) {
   return { ...db, records: { ...db.records, 'account.account': nextAccounts } };
 }
 MIGRATIONS.push({ version: 93, name: 'account-company-ids', up: migrateAccountCompanyIds });
+MIGRATIONS.push({ version: 94, name: 'self-billing-mail-templates', up: ensureInvoiceMailTemplates });
 
 function migrateAccountReportStructureDefaults(db) {
   const reports = db.records['account.report'];
@@ -2806,7 +2807,7 @@ function migrateAccountReportStructureDefaults(db) {
   });
   return changed ? { ...db, records: { ...db.records, 'account.report': nextReports } } : db;
 }
-MIGRATIONS.push({ version: 94, name: 'accounting-report-structure-defaults', up: migrateAccountReportStructureDefaults });
+MIGRATIONS.push({ version: 95, name: 'accounting-report-structure-defaults', up: migrateAccountReportStructureDefaults });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
