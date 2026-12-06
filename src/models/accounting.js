@@ -30,7 +30,7 @@ import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, 
 import { unreconcileLedgerItems } from './glReconcile.js';
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
-import { bookedStatementAmount, eligibleCounterpart } from './bank.js';
+import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
@@ -1422,8 +1422,7 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
   // Matching an existing bank statement records money already sent, rather than authorizing a new payout.
   const statement = statementLineId ? read(db, 'account.bank.statement.line', statementLineId) : null;
   // A booked statement in the invoice currency settles its share of the booked company amount, not a fresh conversion.
-  const bookedShare = statement?.bank_move_id && statement.amount && read(db, 'account.journal', statement.journal_id)?.currency_id === r.currency_id
-    ? companyRound(Math.abs(bookedStatementAmount(db, statement) * value / statement.amount)) : null;
+  const bookedShare = bookedShareForPayment(db, statement, r.currency_id, value);
   if (statementLineId && (!statement || statement.state !== 'to_check' || (statement.amount > 0) !== isInbound(r)
     || (statement.date ?? today()) !== date || (statement.company_id ?? 1) !== (r.company_id ?? 1)
     || (bookedShare ?? toCompany(db, r.currency_id, amount, date, r.company_id)) > companyRound(statement.open_amount ?? Math.abs(Number(statement.amount))))) {
@@ -1640,13 +1639,14 @@ export function appendDocumentSettlement(db, docId, {
 }
 
 /** Settle a document with an explicitly chosen company-currency write-off. */
-export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { accountId: writeoffAccount, label, journalId: journal, lineIndex = null, analyticDistribution = null } = {}) {
+export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { accountId: writeoffAccount, label, journalId: journal, lineIndex = null, analyticDistribution = null, acceptBookedRatio = false } = {}) {
   const invoice = read(db, 'account.move', invoiceId);
   if (!invoice || invoice.state !== 'posted' || !isInvoice(invoice) || !Number.isFinite(Number(amount)) || !(amount > 0) || amount > residual(invoice, db)) throw new Error('Write-off exceeds the remaining invoice');
   const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));
   const companyRound = (n) => roundCurrency(n, companyCurrencyRecord(db, invoice.company_id));
   amount = docRound(amount);
-  if (!Number.isFinite(Number(companyAmount)) || !(companyAmount > 0) || toCompany(db, invoice.currency_id, amount, date, invoice.company_id) !== companyRound(companyAmount)) throw new Error('Invalid write-off amount in company currency');
+  if (!acceptBookedRatio && (!Number.isFinite(Number(companyAmount)) || !(companyAmount > 0) || toCompany(db, invoice.currency_id, amount, date, invoice.company_id) !== companyRound(companyAmount))) throw new Error('Invalid write-off amount in company currency');
+  if (acceptBookedRatio && (!Number.isFinite(Number(companyAmount)) || !(companyAmount > 0))) throw new Error('Invalid write-off amount in company currency');
   const account = read(db, 'account.account', writeoffAccount);
   if (!eligibleCounterpart(account, invoice.company_id ?? 1)) {
     if (!account || !accountInCompany(account, invoice.company_id ?? 1)) throw new Error('Write-off account belongs to another company or does not exist');

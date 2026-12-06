@@ -576,10 +576,16 @@ export function BankReconcile() {
                         ))}
                       </select>
                     </label>
+                    {!selectedLine.partner_id && selectedLine.partner_name && (
+                      <span className="muted">({selectedLine.partner_name})</span>
+                    )}
                   </div>
                 </div>
                 <div className="bank-reconcile-amounts">
                   <span>{t('Statement Amount')}: <strong>{formatInCurrency(selectedLine.amount, selectedLineCurrency)}</strong></span>
+                  {selectedLine.foreign_currency_id && selectedLine.amount_currency ? (
+                    <span>{t('Amount in Currency')}: <strong>{formatInCurrency(selectedLine.amount_currency, read(db, 'res.currency', selectedLine.foreign_currency_id))}</strong></span>
+                  ) : null}
                   <span>{t('Open Balance')}: <strong>{formatInCurrency(openBalance(selectedLine), findCompanyCurrencyRecord(db, selectedLine.company_id ?? null))}</strong></span>
                 </div>
                 {selectedStatement && (

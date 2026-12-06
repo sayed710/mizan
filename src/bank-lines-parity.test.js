@@ -39,14 +39,16 @@ test('account.bank.statement.line list columns, optional columns, labels, badge,
   assert.deepEqual(fields.state.badge, { to_check: 'info', reconciled: 'success' });
 
   const initial = visibleListColumns(def, db, {});
-  assert.deepEqual(initial.cols, ['sequence', 'date', 'payment_ref', 'partner_id', 'amount', 'journal_id', 'running_balance']);
+  assert.deepEqual(initial.cols, ['sequence', 'date', 'payment_ref', 'partner_id', 'partner_name', 'amount', 'journal_id', 'running_balance']);
   assert.deepEqual(
     initial.optionalCols.map(([k]) => k),
-    ['bank_move_id', 'account_number', 'narration', 'ref', 'transaction_type', 'state'],
+    ['foreign_currency_id', 'amount_currency', 'bank_move_id', 'account_number', 'narration', 'ref', 'transaction_type', 'state'],
   );
 
   // Toggling all optional hidden columns shows them in Odoo 20 order
   const withAllOptional = visibleListColumns(def, db, {
+    foreign_currency_id: true,
+    amount_currency: true,
     bank_move_id: true,
     account_number: true,
     narration: true,
@@ -55,7 +57,7 @@ test('account.bank.statement.line list columns, optional columns, labels, badge,
     state: true,
   });
   assert.deepEqual(withAllOptional.cols, [
-    'sequence', 'date', 'payment_ref', 'partner_id', 'amount', 'journal_id', 'running_balance',
+    'sequence', 'date', 'payment_ref', 'partner_id', 'partner_name', 'amount', 'foreign_currency_id', 'amount_currency', 'journal_id', 'running_balance',
     'bank_move_id', 'account_number', 'narration', 'ref', 'transaction_type', 'state',
   ]);
 
