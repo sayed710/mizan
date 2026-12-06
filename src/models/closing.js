@@ -184,7 +184,9 @@ export function unrealizedExchange(db, date) {
     const ids = [...new Set(counterpart.map((l) => l.account_id))];
     if (ids.length !== 1) throw new Error(`Invoice ${m.name || m.id} must have one ${accountType} account`);
     const account_id = ids[0];
-    const account = read(db, 'account.account', account_id).code;
+    const accountRec = read(db, 'account.account', account_id);
+    if ((accountRec?.exclude_provision_currency_ids ?? []).includes(m.currency_id)) return [];
+    const account = accountRec.code;
     const sign = (accountType === 'liability_payable' ? -1 : 1) * refundSign;
     const original = counterpart
       .reduce((s, l) => s + sign * ((Number(l.debit) || 0) - (Number(l.credit) || 0)), 0);
@@ -249,6 +251,7 @@ function foreignJournalPositions(db, date, { accountTypes = null, excludedLines 
       // Only items that record their foreign currency and amount can be revalued; the amount is never guessed.
       const currencyId = line.currency_id;
       if (!currencyId || currencyId === companyCurrency(db, company) || line.amount_currency == null) return;
+      if ((account.exclude_provision_currency_ids ?? []).includes(currencyId)) return;
 
       const isPartnerAccount = account.account_type === 'asset_receivable' || account.account_type === 'liability_payable';
       const partnerId = isPartnerAccount ? (line.partner_id ?? null) : null;
