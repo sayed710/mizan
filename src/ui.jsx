@@ -400,7 +400,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');
   const hasNote = displayOpts.some(([v]) => v === 'line_note');
-  const hasActionCol = !readonly || optionalCols.length > 0;
+  const canDeleteRow = !readonly && !field.noDelete;
+  const canAddRow = !readonly && !field.noAdd;
+  const hasActionCol = canDeleteRow || optionalCols.length > 0;
   const rows = field.sort
     ? value.map((l, idx) => [l, idx]).sort((a, b) => field.sort(a[0], b[0]))
     : value.map((l, idx) => [l, idx]);
@@ -447,7 +449,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                       ? <span className="readonly">{l.name ?? ''}</span>
                       : <FieldInput db={db} field={nameField} value={l.name} record={l} onChange={(v) => set(i, 'name', v)} label={`${t(nameField.label)} ${rowIdx + 1}`} placeholder={isSection ? t('Add a section') : t('Add a note')} />}
                   </td>
-                  {!readonly ? (
+                  {canDeleteRow ? (
                     <td>
                       <button type="button" className="link danger" aria-label={t('Delete')} onClick={() => onChange(value.filter((_, j) => j !== i))}>✕</button>
                     </td>
@@ -475,7 +477,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                   );
                 })}
                 {priced && <td className="num">{money(lineSubtotal(l), currencyCode(db, record), documentCurrency(db, record))}</td>}
-                {!readonly ? (
+                {canDeleteRow ? (
                   <td>
                     <button type="button" className="link danger" aria-label={t('Delete')} onClick={() => onChange(value.filter((_, j) => j !== i))}>✕</button>
                   </td>
@@ -483,7 +485,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
               </tr>
             );
           })}
-          {!readonly && (
+          {canAddRow && (
             <tr>
               <td colSpan={cols.length + (priced ? 1 : 0) + 1}>
                 <div className="o2m-add-actions">

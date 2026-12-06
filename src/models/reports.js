@@ -1,4 +1,5 @@
 // Pure accounting reports over the posted journal: trial balance, partner ledgers, cash flow, executive KPIs, customer statements.
+import { readAccountInCompany } from './account-company.js';
 import { read, search } from '../orm.js';
 import { companyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { deferredSettings, lineCreditAdjustmentAmount, recognitionTargetThroughDate, scheduleAsOf } from './deferred.js';
@@ -163,7 +164,7 @@ export function trialBalance(db, { from, to, company_id, analyticAccountIds, inc
   const opening = new Map(balances(db, trialOpeningItems(db, itemsBefore(db, from, company_id, analyticAccountIds, mode), from)).map((b) => [b.account.id, b.balance]));
   const rows = new Map();
   const row = (id) => {
-    if (!rows.has(id)) rows.set(id, { account: read(db, 'account.account', id), initial: round(opening.get(id) ?? 0), debit: 0, credit: 0 });
+    if (!rows.has(id)) rows.set(id, { account: readAccountInCompany(db, read, id, company_id), initial: round(opening.get(id) ?? 0), debit: 0, credit: 0 });
     return rows.get(id);
   };
   for (const id of opening.keys()) row(id);
@@ -210,7 +211,7 @@ export function generalLedger(db, { from, to, company_id, analyticAccountIds, in
   };
 
   const accounts = [...new Set([...periodLines.keys(), ...openingLines.keys()])]
-    .map((id) => read(db, 'account.account', id))
+    .map((id) => readAccountInCompany(db, read, id, company_id))
     .filter(Boolean)
     .sort((x, y) => x.code.localeCompare(y.code));
 

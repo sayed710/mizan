@@ -438,7 +438,7 @@ const allApps = [
           { key: 'accounting-report-expressions', label: 'Accounting Report Expressions', model: 'account.report.expression', hidden: true },
           { key: 'horizontal-groups', label: 'Horizontal Groups', model: 'account.report.horizontal.group' },
           { key: 'configurable-report-view', label: 'Accounting Report', type: 'report', report: 'configurable', hidden: true },
-          { key: 'accounts', label: 'Chart of Accounts', model: 'account.account' },
+          { key: 'accounts', label: 'Chart of Accounts', model: 'account.account', includeInactiveParents: true },
           { key: 'account-groups', label: 'Account Groups', model: 'account.group' },
           { key: 'taxes', label: 'Taxes', model: 'account.tax', view: 'list', defaultFilters: ['sale', 'purchase'], includeArchived: true },
           { key: 'tax-groups', label: 'Tax Groups', model: 'account.tax.group' },
