@@ -111,7 +111,7 @@ test('customer invoice form matches Odoo 20 main sheet, tabs, and Other Info gro
     assert.deepEqual(leftFields, ['Customer']);
 
     const rightLabels = fieldLabelsOf(groups[1]);
-    assert.deepEqual(rightLabels, ['Invoice Date', 'Due Date', 'Journal', 'Currency']);
+    assert.deepEqual(rightLabels, ['Invoice Date', 'Taxable Supply Date', 'Due Date', 'Journal', 'Currency']);
 
     const pair = find(groups[1], (n) => hasClass(n, 'field-pair'));
     assert.ok(pair, 'Due Date and Payment Terms share one row');
@@ -138,7 +138,7 @@ test('customer invoice form matches Odoo 20 main sheet, tabs, and Other Info gro
     const otherPanel = find(ctx.host, (n) => props(n)?.role === 'tabpanel');
     const otherGroups = allFind(otherPanel, (n) => hasClass(n, 'group'));
     const invoiceGroupLabels = fieldLabelsOf(otherGroups[0]);
-    assert.deepEqual(invoiceGroupLabels, ['Customer Reference', 'Recipient Bank Account', 'Payment Reference']);
+    assert.deepEqual(invoiceGroupLabels, ['Customer Reference', 'Recipient Bank Account', 'Payment Reference', 'Delivery Date']);
 
     const accountingGroupLabels = fieldLabelsOf(otherGroups[1]);
     assert.deepEqual(accountingGroupLabels, [
@@ -229,7 +229,7 @@ test('vendor bill form shows Vendor and Bill Reference in the header and a Bill 
   try {
     const groups = allFind(ctx.host, (n) => n.tagName === 'DIV' && hasClass(n, 'group'));
     assert.deepEqual(fieldLabelsOf(groups[0]), ['Vendor', 'Purchase Order', 'Bill Reference']);
-    assert.deepEqual(fieldLabelsOf(groups[1]), ['Bill Date', 'Due Date', 'Journal', 'Currency']);
+    assert.deepEqual(fieldLabelsOf(groups[1]), ['Bill Date', 'Taxable Supply Date', 'Due Date', 'Journal', 'Currency']);
 
     const otherInfoTab = find(ctx.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab' && n.textContent.trim() === 'Other Info');
     await ctx.React.act(async () => props(otherInfoTab).onClick());

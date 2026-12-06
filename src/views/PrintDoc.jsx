@@ -51,7 +51,7 @@ const LAYOUTS = {
       return t(({ draft: { out_invoice: 'Draft Invoice', out_refund: 'Draft Credit Note', in_invoice: 'Draft Bill', in_refund: 'Draft Refund' }, cancel: { out_invoice: 'Cancelled Invoice', out_refund: 'Cancelled Credit Note', in_invoice: 'Cancelled Bill', in_refund: 'Cancelled Refund' } })[r.state]?.[r.move_type] ?? models['account.move'].form.subtitle(r));
     },
     lines: 'invoice_line_ids',
-    info: ['invoice_date', 'invoice_date_due', 'ref', 'invoice_origin', 'payment_reference', 'incoterm_id', 'incoterm_location'],
+    info: ['invoice_date', 'invoice_date_due', 'delivery_date', 'ref', 'invoice_origin', 'payment_reference', 'incoterm_id', 'incoterm_location'],
     totals: (r) => (r.state === 'posted' ? ['amount_untaxed', 'amount_tax', 'amount_total', 'amount_residual'] : ['amount_untaxed', 'amount_tax', 'amount_total']),
   },
   'sale.order': { title: (r) => t(r.state === 'sale' ? 'Sales Order' : 'Quotation'), lines: 'order_line', info: ['date_order', 'validity_date', 'user'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
@@ -316,7 +316,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
       </header>
       <h1>{layout.title(rec, proforma)} {rec.name && rec.name !== '/' && !(model === 'account.move' && rec.state === 'draft' && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(rec.move_type)) ? rec.name : ''}</h1>
       <dl className="paper-info">
-        {layout.info.filter((f) => rec[f]).map((f) => (
+        {layout.info.filter((f) => rec[f] && !def.fields[f]?.hideWhen?.(rec, db)).map((f) => (
           <div key={f}><dt>{t(def.fields[f].label)}</dt><dd>{def.fields[f].type === 'date' ? formatDate(rec[f]) : display(db, def.fields[f], rec[f], rec)}</dd></div>
         ))}
       </dl>

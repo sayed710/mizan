@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, distributeInstallmentSettlements, invoiceCounterpartAccount, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
@@ -39,7 +39,7 @@ export const receivableOf = (db, partnerId, companyId = 1) => {
   if (!commercialId) return 0;
   return roundCurrency((db.records['account.move'] ?? [])
     .filter((m) => m.active !== false && m.state === 'posted' && m.move_type === 'out_invoice' && sameCommercialPartner(db, m.partner_id, commercialId) && (m.company_id ?? 1) === companyId)
-    .reduce((s, m) => s + toCompany(db, m.currency_id, models['account.move'].fields.amount_residual.compute(m, db), m.invoice_date ?? m.date, companyId), 0), companyCurrencyRecord(db, companyId));
+    .reduce((s, m) => s + moveToCompany(db, { ...m, company_id: companyId }, models['account.move'].fields.amount_residual.compute(m, db)), 0), companyCurrencyRecord(db, companyId));
 };
 
 /** Warning for additional credit exposure (0 = no limit). */
@@ -58,8 +58,10 @@ export function creditWarning(db, partnerId, amount, document = {}) {
     : (Number(company.account_default_credit_limit) || 0);
   if (!(limit > 0)) return '';
   const compCurrency = companyCurrencyRecord(db, companyId);
-  const docDate = document.invoice_date ?? document.date_order ?? document.date;
-  const docCompanyAmount = toCompany(db, document.currency_id, amount, docDate, companyId);
+  const docDate = document.taxable_supply_date || document.invoice_date || document.date_order || document.date || today();
+  const docCompanyAmount = document.invoice_currency_rate != null && Number(document.invoice_currency_rate) > 0
+    ? roundCurrency((Number(amount) || 0) / Number(document.invoice_currency_rate), compCurrency)
+    : toCompany(db, document.currency_id, amount, docDate, companyId);
   const exposure = roundCurrency(receivableOf(db, commercial.id, companyId) + docCompanyAmount, compCurrency);
   if (!(exposure > limit)) return '';
   return `${commercial.name} has reached its credit limit of: ${formatCurrency(limit, compCurrency)}. Total amount due (including this document): ${formatCurrency(exposure, compCurrency)}`;
@@ -100,7 +102,7 @@ export function duplicateBillWarning(db, bill) {
     : `Duplicate bill warning (amount/date heuristic only; matching details do not establish document identity): ${vendor} already has bill ${labels} on ${bill.invoice_date} for the same amount`;
 }
 
-const LOCKED_FIELDS = ['name', 'invoice_line_ids', 'line_ids', 'invoice_date', 'date', 'state', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'company_id', 'fiscal_position_id', 'tax_return_id', 'active'];
+const LOCKED_FIELDS = ['name', 'invoice_line_ids', 'line_ids', 'invoice_date', 'taxable_supply_date', 'delivery_date', 'invoice_currency_rate', 'date', 'state', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'company_id', 'fiscal_position_id', 'tax_return_id', 'active'];
 /** Hashed fields that can never change once an entry receives an inalterability hash. */
 const HASHED_FIELDS = ['ref', 'name', 'line_ids', 'invoice_line_ids', 'invoice_date', 'date', 'state', 'partner_id', 'journal_id', 'company_id', 'inalterable_hash', 'secure_sequence_number', 'inalterable_hash_version', 'move_type', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'is_closing', 'currency_id', 'fiscal_position_id'];
 /** Paid status of a locked entry, which only payments dated after the lock may move. */
@@ -400,7 +402,7 @@ export function accountDeleteGuard(db, account, pending = db) {
 }
 
 /** What a posted entry keeps until it is reset to draft. */
-const POSTED_FIELDS = ['name', 'line_ids', 'invoice_line_ids', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'invoice_date', 'invoice_date_due', 'date', 'company_id', 'fiscal_position_id', 'tax_return_id', 'tax_closing_lines', 'active', 'is_storno'];
+const POSTED_FIELDS = ['name', 'line_ids', 'invoice_line_ids', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'invoice_date', 'invoice_date_due', 'taxable_supply_date', 'delivery_date', 'invoice_currency_rate', 'date', 'company_id', 'fiscal_position_id', 'tax_return_id', 'tax_closing_lines', 'active', 'is_storno'];
 
 const bankStatementMoveIds = new WeakMap();
 const bankRewriteToken = Symbol('bank reconciliation');
@@ -596,13 +598,20 @@ const settledByCredit = (inv) => !['in_invoice', 'out_refund'].includes(inv.move
 export const appliedValue = (db, inv, p) => {
   const payment = (db.records['account.payment'] ?? []).find((x) => x.move_id === p.move_id && ['posted', 'reversed'].includes(x.state));
   const source = read(db, 'account.move', p.move_id);
+  const refMove = (p.partial_reconcile_id != null && !payment && source) || (source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date))
+    ? source
+    : (!payment || payment.invoice_id ? inv : null);
   const date = p.partial_reconcile_id != null && !payment && source
-    ? (source.invoice_date ?? source.date ?? p.date)
-    : source?.move_type !== 'entry' && source?.invoice_date
-      ? source.invoice_date
+    ? (source.taxable_supply_date || source.invoice_date || source.date || p.date)
+    : source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date)
+      ? (source.taxable_supply_date || source.invoice_date)
       : payment && !payment.invoice_id
         ? p.date
-        : (inv.invoice_date ?? p.date);
+        : (inv.taxable_supply_date || inv.invoice_date || p.date);
+  if (refMove && refMove.move_type !== 'entry' && refMove.currency_id === inv.currency_id
+    && refMove.invoice_currency_rate != null && Number(refMove.invoice_currency_rate) > 0) {
+    return roundCurrency((Number(p.amount) || 0) / Number(refMove.invoice_currency_rate), companyCurrencyRecord(db, inv.company_id));
+  }
   return toCompany(db, inv.currency_id, p.amount, date, inv.company_id);
 };
 
@@ -1392,9 +1401,10 @@ function selectedTaxIdSet(db, period) {
   return raw.length ? expandTaxIdSet(db, raw) : null;
 }
 
-/** Enable draft-invoice line calculation when a tax report includes draft moves. */
+/** Enable draft-invoice line calculation when a tax report includes draft moves, and select by Taxable Supply Date when set. */
 const taxPeriodWithDrafts = (period = {}) => ({
   ...period,
+  useTaxableSupplyDate: true,
   includeDraftInvoices: period?.includeDraftInvoices ?? ['all', 'draft'].includes(period?.reviewMode),
 });
 
@@ -1449,8 +1459,8 @@ export function validateTaxReturnPeriod(db, ret) {
   // 1. Check for draft moves in the period
   const drafts = search(db, 'account.move').filter(
     (m) => m.state === 'draft'
-      && moveDate(m) >= ret.date_from
-      && moveDate(m) <= ret.date_to
+      && (m.taxable_supply_date || moveDate(m)) >= ret.date_from
+      && (m.taxable_supply_date || moveDate(m)) <= ret.date_to
       && (!ret.company_id || (m.company_id ?? 1) === ret.company_id)
   );
   if (drafts.length > 0) {
@@ -1464,7 +1474,7 @@ export function validateTaxReturnPeriod(db, ret) {
     ...accounts.purchase,
   ].filter(Boolean));
 
-  const items = journalItems(db, { from: ret.date_from, to: ret.date_to, company_id: ret.company_id })
+  const items = journalItems(db, { from: ret.date_from, to: ret.date_to, company_id: ret.company_id, useTaxableSupplyDate: true })
     .filter((l) => taxAccountIds.has(l.account_id) && !l.is_closing && !l.is_tax_closing && !l.is_tax_payment);
 
   if (items.some((l) => !l.tax_name)) {
@@ -1624,11 +1634,11 @@ function closingPeriodCalculation(db, ret, companyId) {
     if (ownRefs) return ownRefs.has(ref(line));
     if (isLegacyOwnClosing) return true;
     return !covered.has(ref(line))
-      && !legacyPeriods.some((period) => line.date >= period.date_from && line.date <= period.date_to);
+      && !legacyPeriods.some((period) => (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
   };
   const itemScope = isLegacyOwnClosing
-    ? { from: ret.date_from, to: ret.date_to, company_id: companyId }
-    : { to: ret.date_to, company_id: companyId };
+    ? { from: ret.date_from, to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true }
+    : { to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true };
   const sourceLines = journalItems(db, itemScope)
     .filter((line) => !line.is_closing && !line.is_tax_closing && !line.is_tax_payment && isItemClosable(line) && available(line));
   const sourceRefs = [...new Set(sourceLines.map(ref))].sort();
@@ -2114,7 +2124,7 @@ export function openInstallments(db, m, kind, at, { includeBlocked = true } = {}
     .filter(({ l }) => read(db, 'account.account', l.account_id)?.account_type === accountType);
   const counterpart = items.reduce((sum, { l }) => sum + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
   const currency = documentCurrency(db, m);
-  const booked = Math.abs(counterpart) || toCompany(db, currency?.id ?? m.currency_id, Number(m.amount_total) || 0, m.invoice_date ?? m.date, m.company_id) || Number(m.amount_total) || 0;
+  const booked = Math.abs(counterpart) || roundCurrency((Number(m.amount_total) || 0) / invoiceCurrencyRate(db, { ...m, currency_id: currency?.id ?? m.currency_id }), companyCurrencyRecord(db, m.company_id)) || Number(m.amount_total) || 0;
   const active = payments.filter((p) => !p.reversed).reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
   const legacy = Math.max(0, (Number(m.amount_paid) || 0) - active);
   const legacyPaid = m.payment_date && m.payment_date <= at ? companyRound(booked * legacy / (Number(m.amount_total) || 1)) : 0;
@@ -2440,7 +2450,7 @@ function buildPartnerReceivable(db, partnerId, moves, partnerCredits, cId, compC
       if (!(res > 0)) {
         continue;
       }
-      const compResidual = toCompany(db, m.currency_id, res, m.invoice_date ?? m.date, cId);
+      const compResidual = moveToCompany(db, { ...m, company_id: cId }, res);
       const rawDues = openInstallments(db, m, 'receivable', at, { includeBlocked: true });
       const duesTotal = rawDues.reduce((s, d) => s + d.amount, 0);
       let dues = [];
@@ -2498,7 +2508,7 @@ function buildPartnerReceivable(db, partnerId, moves, partnerCredits, cId, compC
     if (openCompanyAmount > 0) {
       const currency = documentCurrency(db, m);
       const booked = (m.line_ids ?? []).filter((l) => read(db, 'account.account', l.account_id)?.account_type === 'asset_receivable').reduce((sum, l) => sum + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
-      const bookedAmount = Math.abs(booked) || toCompany(db, currency.id, Number(m.amount_total) || 0, m.invoice_date ?? m.date, cId) || Number(m.amount_total) || 1;
+      const bookedAmount = Math.abs(booked) || moveToCompany(db, { ...m, company_id: cId, currency_id: currency.id }, Number(m.amount_total) || 0) || Number(m.amount_total) || 1;
       const residual = roundCurrency(openCompanyAmount * (Number(m.amount_total) || 0) / bookedAmount, currency);
       const late = moveLines.filter((line) => line.is_overdue).reduce((sum, line) => sum + line.residual_amount, 0);
       const overdueAmount = roundCurrency(late * (Number(m.amount_total) || 0) / bookedAmount, currency);
@@ -2514,7 +2524,7 @@ function buildPartnerReceivable(db, partnerId, moves, partnerCredits, cId, compC
     let residual;
     if (isRefund) {
       const booked = (document.line_ids ?? []).filter((l) => read(db, 'account.account', l.account_id)?.account_type === 'asset_receivable').reduce((sum, l) => sum + (Number(l.credit) || 0) - (Number(l.debit) || 0), 0);
-      const bookedAmount = Math.abs(booked) || toCompany(db, docCurr.id, Number(document.amount_total) || 0, document.invoice_date ?? document.date, cId) || Number(document.amount_total) || 1;
+      const bookedAmount = Math.abs(booked) || moveToCompany(db, { ...document, company_id: cId, currency_id: docCurr.id }, Number(document.amount_total) || 0) || Number(document.amount_total) || 1;
       residual = roundCurrency(amount * (Number(document.amount_total) || 0) / bookedAmount, docCurr);
     } else {
       residual = roundCurrency(amount, compCurr);

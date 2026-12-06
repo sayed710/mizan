@@ -196,6 +196,7 @@ export function taxBoxItems(db, ret, code) {
       move_id: item.move_id,
       move_name: item.move_name,
       date: item.date,
+      taxable_supply_date: item.taxable_supply_date ?? null,
       account_id: item.account_id,
       partner_id: partnerId,
       name: item.name,

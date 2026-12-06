@@ -388,7 +388,12 @@ function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = 
               ? <tr><td colSpan={6}>{t('No records found.')}</td></tr>
               : items.map((it, idx) => (
                 <tr key={`${it.move_id}-${it.account_id}-${idx}`}>
-                  <td>{it.date}</td>
+                  <td>
+                    {it.date}
+                    {it.taxable_supply_date && it.taxable_supply_date !== it.date
+                      ? <>{' '}<span className="muted">{t('Taxable: {date}', { date: it.taxable_supply_date })}</span></>
+                      : null}
+                  </td>
                   <td><a href={`#/open/account.move/${it.move_id}`}>{it.move_name}</a></td>
                   <td>{accountDisplay(it.account_id)}</td>
                   <td>{partnerName(db, it.partner_id)}</td>

@@ -6,7 +6,7 @@ import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js
 import { countryIdFor, countryReferenceError } from './country.js';
 import { create, postNote, read, search, unlink, write } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceCounterpartAccount, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
 import { unreconcileLedgerItems } from './glReconcile.js';
@@ -328,6 +328,22 @@ export const isRefund = (r) => ['out_refund', 'in_refund'].includes(r?.move_type
 export const isPurchase = (r) => ['in_invoice', 'in_refund'].includes(r?.move_type);
 /** Money comes in for customer invoices and vendor refunds, goes out for bills and credit notes. */
 export const isInbound = (r) => ['out_invoice', 'in_refund'].includes(r?.move_type);
+/** Whether an invoice/bill uses a currency different from its company currency. */
+const isForeignCurrencyInvoice = (r, db) => {
+  if (!r || !isInvoice(r) || !r.currency_id) return false;
+  const companyId = r.company_id ?? db?.settings?.current_company_id ?? 1;
+  const ownId = findCompanyCurrencyRecord(db, companyId)?.id;
+  return Boolean(ownId && r.currency_id !== ownId);
+};
+/** Latest completed delivery date among outgoing/dropship pickings linked to `saleId`. */
+function saleOrderDeliveryDate(db, saleId) {
+  if (!db || !saleId) return null;
+  const dates = (db.records?.['stock.picking'] ?? [])
+    .filter((p) => p.sale_id === saleId && p.state === 'done' && !p.return_of && ['outgoing', 'dropship'].includes(p.picking_type))
+    .map((p) => (typeof p.date_done === 'string' && /^\d{4}-\d{2}-\d{2}/.test(p.date_done) ? p.date_done.slice(0, 10) : null))
+    .filter(validDate);
+  return dates.length ? dates.sort().at(-1) : null;
+}
 const recipientBankDomain = (b, r, db) => {
   if (b.active === false) return false;
   const companyId = r?.company_id ?? db?.settings?.current_company_id ?? 1;
@@ -693,7 +709,21 @@ export function intercompanyBill(db, move) {
   if (originalBill && (originalBill.move_type !== 'in_invoice' || originalBill.company_id !== buyer.id || originalBill.intercompany_move_id !== original.id)) {
     throw new Error('The original inter-company bill link is invalid');
   }
-  return { company_id: buyer.id, move_type: move.move_type === 'out_invoice' ? 'in_invoice' : 'in_refund', partner_id: seller.partner_id, journal_id: journal.id, invoice_date: move.invoice_date, invoice_date_due: move.invoice_date_due ?? move.invoice_date, currency_id: move.currency_id, invoice_line_ids, intercompany_move_id: move.id, ...(originalBill ? { reversed_entry_id: originalBill.id } : {}) };
+  const billVals = {
+    company_id: buyer.id,
+    move_type: move.move_type === 'out_invoice' ? 'in_invoice' : 'in_refund',
+    partner_id: seller.partner_id,
+    journal_id: journal.id,
+    invoice_date: move.invoice_date,
+    invoice_date_due: move.invoice_date_due ?? move.invoice_date,
+    ...(move.taxable_supply_date ? { taxable_supply_date: move.taxable_supply_date } : {}),
+    currency_id: move.currency_id,
+    invoice_line_ids,
+    intercompany_move_id: move.id,
+    ...(originalBill ? { reversed_entry_id: originalBill.id } : {}),
+  };
+  const rate = defaultInvoiceCurrencyRate(db, billVals);
+  return { ...billVals, ...(rate != null ? { invoice_currency_rate: rate } : {}) };
 }
 
 const newInvoiceLineId = () => {
@@ -963,13 +993,21 @@ export function postMove(db, id, { autoPost = false } = {}) {
   const name = enteredName ?? sequence.name;
   if (postedBeforeSecuredChain(db, { ...r, state: 'posted', name, journal_id: journal }, r)) throw new Error(SECURED_ORDER_ERROR);
   if (isRefund(r) && r.reversed_entry_id) creditCheck(db, r);
+  const invoiceDateUpdate = !r.invoice_date ? { invoice_date: today() } : {};
+  const effectiveMove = invoiceDateUpdate.invoice_date ? { ...r, ...invoiceDateUpdate } : r;
   const term = r.invoice_payment_term_id ? read(db, 'account.payment.term', r.invoice_payment_term_id) : null;
   const dueDateValue = term
-    ? termDue(db, { ...r, invoice_date: r.invoice_date ?? today() }).invoice_date_due
-    : (r.invoice_date_due || (r.invoice_date ?? today()));
+    ? termDue(db, effectiveMove).invoice_date_due
+    : (r.invoice_date_due || effectiveMove.invoice_date);
   const dueUpdate = { invoice_date_due: dueDateValue };
-  const counterpart = intercompanyBill(db, { ...r, invoice_date: r.invoice_date ?? today(), ...dueUpdate });
-  const { line_ids, resolvedLines } = postedInvoiceLines(db, { ...r, journal_id: journal, ...dueUpdate }, name);
+  const rateUpdate = !r.invoice_date || r.invoice_currency_rate == null || r.invoice_currency_rate === ''
+    ? (() => {
+        const rate = invoiceCurrencyRate(db, { ...effectiveMove, invoice_currency_rate: null });
+        return rate != null ? { invoice_currency_rate: rate } : {};
+      })()
+    : {};
+  const counterpart = intercompanyBill(db, { ...effectiveMove, ...dueUpdate });
+  const { line_ids, resolvedLines } = postedInvoiceLines(db, { ...effectiveMove, journal_id: journal, ...dueUpdate, ...rateUpdate }, name);
   const originIds = [r.reversed_entry_id, r.debit_origin_id, r.correction_of_id].filter(Boolean);
   const paymentReferenceUpdate = !r.payment_reference?.trim() && r.move_type === 'out_invoice' && journalRecord.type === 'sale'
     ? (() => {
@@ -980,7 +1018,13 @@ export function postMove(db, id, { autoPost = false } = {}) {
         ? { payment_reference: r.ref.trim() }
         : {});
   const postingOrderUpdate = r.move_type === 'in_invoice' && !r.posting_order ? { posting_order: nextPostingOrder(db) } : {};
-  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...dateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
+  const deliveryDateUpdate = ['out_invoice', 'out_refund'].includes(r.move_type) && !r.delivery_date && r.sale_id
+    ? (() => {
+        const deliveryDate = saleOrderDeliveryDate(db, r.sale_id);
+        return deliveryDate ? { delivery_date: deliveryDate } : {};
+      })()
+    : {};
+  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
     const bill = create(posted, 'account.move', counterpart);
@@ -1572,7 +1616,10 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   const companyRound = (n) => roundCurrency(n, companyCurrency);
   const roundingMethod = companyRoundingMethod(db, r.company_id);
   const side = refund ? 'refund' : 'invoice';
-  const { taxes: rawTaxGroups, bases: baseGroups } = cashBasisGroups(r.invoice_line_ids, rateAt(db, r.currency_id, r.invoice_date ?? date, r.company_id), documentCurrency(db, r), companyCurrency, {
+  const cashBasisRate = r.invoice_currency_rate != null && Number(r.invoice_currency_rate) > 0
+    ? Number(r.invoice_currency_rate)
+    : rateAt(db, r.currency_id, r.taxable_supply_date || r.invoice_date || date, r.company_id);
+  const { taxes: rawTaxGroups, bases: baseGroups } = cashBasisGroups(r.invoice_line_ids, cashBasisRate, documentCurrency(db, r), companyCurrency, {
     roundingMethod,
     side,
     lineAccount: (line) => invoiceLineAccount(db, r, line),
@@ -1718,6 +1765,7 @@ export function creditNote(db, r, options = {}) {
     currency_id: r.currency_id ?? null,
     fiscal_position_id: r.fiscal_position_id ?? null,
     ...(r.invoice_cash_rounding_id ? { invoice_cash_rounding_id: r.invoice_cash_rounding_id } : {}),
+    ...(r.delivery_date ? { delivery_date: r.delivery_date } : {}),
   }, { archivedOriginIds: [r.id] });
   let synced = syncInvoicedQty(next, read(next, 'account.move', id));
   if (method === 'refund') {
@@ -1744,6 +1792,7 @@ export function creditNote(db, r, options = {}) {
     ...(r.invoice_cash_rounding_id ? { invoice_cash_rounding_id: r.invoice_cash_rounding_id } : {}),
     ...(r.incoterm_id ? { incoterm_id: r.incoterm_id } : {}),
     ...(r.incoterm_location ? { incoterm_location: r.incoterm_location } : {}),
+    ...(r.delivery_date ? { delivery_date: r.delivery_date } : {}),
     sale_id: r.sale_id ?? null,
     purchase_id: r.purchase_id ?? null,
     company_id: r.company_id,
@@ -3300,7 +3349,9 @@ function signedCompanyTotal(r, db) {
   const own = companyCurrencyRecord(db, r.company_id ?? 1);
   const doc = documentCurrency(db, r);
   if (!doc || doc.id === own.id) return sign * base;
-  const rate = conversionRate(db, doc.id, own.id, r.invoice_date ?? r.date ?? today(), r.company_id ?? 1);
+  const rate = r.invoice_currency_rate != null && Number(r.invoice_currency_rate) > 0
+    ? 1 / Number(r.invoice_currency_rate)
+    : conversionRate(db, doc.id, own.id, invoiceConversionDate(r), r.company_id ?? 1);
   return rate == null ? null : sign * roundCurrency(base * rate, own);
 }
 
@@ -4814,6 +4865,12 @@ export const accountingModels = {
     actions: { postAutoPostMoves },
     prepareCreate: (db, vals) => {
       let nextVals = { ...vals };
+      for (const field of ['taxable_supply_date', 'delivery_date']) {
+        if (nextVals[field] === '') nextVals[field] = null;
+      }
+      if (nextVals.move_type !== 'entry' && (!nextVals.state || nextVals.state === 'draft') && (nextVals.invoice_currency_rate === null || nextVals.invoice_currency_rate === '')) {
+        delete nextVals.invoice_currency_rate;
+      }
       if (nextVals.move_type === 'entry' && (!nextVals.state || nextVals.state === 'draft') && Array.isArray(nextVals.line_ids)) {
         nextVals.line_ids = computeEntryTaxLines(nextVals.line_ids, nextVals, db);
       }
@@ -4824,12 +4881,15 @@ export const accountingModels = {
     },
     prepareWrite: (db, vals, before) => {
       let nextVals = { ...vals };
+      for (const field of ['taxable_supply_date', 'delivery_date']) {
+        if (nextVals[field] === '') nextVals[field] = null;
+      }
       const onchangeFn = accountingModels['account.move']?.onchange;
       const base = { ...nextVals };
       const onchangeUpdates = onchangeFn
         ? Object.fromEntries(
             Object.keys(base)
-              .flatMap((k) => Object.entries(onchangeFn({ ...before, ...base }, k, db) ?? {}))
+              .flatMap((k) => Object.entries(onchangeFn({ ...before, ...base }, k, db, { previous: before }) ?? {}))
               .filter(([k]) => !(k in base))
           )
         : {};
@@ -4840,8 +4900,21 @@ export const accountingModels = {
       }
       const moveType = nextVals.move_type ?? before.move_type;
       const state = nextVals.state ?? before.state;
-      if (moveType !== 'entry' && state === 'draft' && 'invoice_date' in vals && vals.invoice_date !== before.invoice_date && !('date' in vals)) {
+      const isDraftInvoice = isInvoice({ move_type: moveType }) && (!state || state === 'draft');
+      if (isDraftInvoice && 'invoice_date' in vals && vals.invoice_date !== before.invoice_date && !('date' in vals)) {
         nextVals.date = vals.invoice_date;
+      }
+      const normRateDriver = (v) => (v === '' ? null : (v ?? null));
+      const rateDriverChanged = ['currency_id', 'company_id', 'invoice_date', 'taxable_supply_date'].some(
+        (k) => normRateDriver(wouldBe[k]) !== normRateDriver(before[k]),
+      );
+      if (isDraftInvoice) {
+        if (!('invoice_currency_rate' in vals) && rateDriverChanged) {
+          nextVals.invoice_currency_rate = defaultInvoiceCurrencyRate(db, wouldBe);
+        } else if ('invoice_currency_rate' in nextVals && (nextVals.invoice_currency_rate === null || nextVals.invoice_currency_rate === '')) {
+          const defaultRate = defaultInvoiceCurrencyRate(db, wouldBe);
+          if (defaultRate != null) nextVals.invoice_currency_rate = defaultRate;
+        }
       }
       if (state === 'draft' && before.posting_order != null && vals.posting_order === undefined) {
         nextVals.posting_order = null;
@@ -4947,6 +5020,22 @@ export const accountingModels = {
       if (['out_invoice', 'out_refund'].includes(before?.move_type) && counterpartBlocked && ((before?.state === 'posted' && after.state !== 'posted') || (before?.state !== 'cancel' && after.state === 'cancel'))) {
         return 'The inter-company bill is posted or paid; issue a credit note instead';
       }
+      if (after.delivery_date != null && after.delivery_date !== '') {
+        if (!['out_invoice', 'out_refund'].includes(after.move_type)) return 'Delivery Date is only valid on customer invoices and credit notes';
+        if (!validDate(after.delivery_date)) return 'Enter a valid delivery date';
+      }
+      if (after.taxable_supply_date != null && after.taxable_supply_date !== '') {
+        if (!isInvoice(after)) return 'Taxable Supply Date is only valid on invoices and vendor bills';
+        if (!validDate(after.taxable_supply_date)) return 'Enter a valid taxable supply date';
+      }
+      if (after.invoice_currency_rate != null && after.invoice_currency_rate !== '') {
+        if (!isInvoice(after)) return 'Currency rate is only valid on invoices and vendor bills';
+        const rate = typeof after.invoice_currency_rate === 'boolean' ? NaN : Number(after.invoice_currency_rate);
+        if (!Number.isFinite(rate) || rate <= 0) return 'Currency rate must be strictly positive';
+        if (!isForeignCurrencyInvoice(after, db) && Math.abs(rate - 1) > 1e-9) {
+          return 'Currency rate must be 1 for company-currency invoices';
+        }
+      }
       const baseErr = archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
@@ -5012,7 +5101,12 @@ export const accountingModels = {
       if (key === 'partner_id' && r.move_type === 'entry') return {};
       if (key === 'journal_id') {
         const currency = read(db, 'account.journal', r.journal_id)?.currency_id;
-        if (currency) return { currency_id: currency };
+        if (currency) {
+          const rate = isInvoice(r) && (!r.state || r.state === 'draft')
+            ? defaultInvoiceCurrencyRate(db, { ...r, currency_id: currency })
+            : null;
+          return { currency_id: currency, ...(rate != null ? { invoice_currency_rate: rate } : {}) };
+        }
       }
       if (['partner_id', 'fiscal_position_id', 'company_id'].includes(key)) {
         const partnerChange = key === 'partner_id';
@@ -5056,10 +5150,18 @@ export const accountingModels = {
             return { ...updated, account_id: accountId, account_fiscal_position_id: accountFiscalPositionId, ...(remapKey ? { price_unit: line.price_unit, qty: line.qty, discount: line.discount } : {}), analytic_distribution: defaultDistributionForLine(db, { ...updated, account_id: accountId }, nextContext, line.analytic_distribution ?? {}) };
           }) }
           : {};
+        const companyChanged = (!context.previous && !r.id) || (r.company_id ?? null) !== (previous.company_id ?? null);
+        const rateUpdate = key === 'company_id' && isInvoice(r) && (!r.state || r.state === 'draft') && (companyChanged || r.invoice_currency_rate == null)
+          ? (() => {
+              const rate = defaultInvoiceCurrencyRate(db, r);
+              return rate != null ? { invoice_currency_rate: rate } : { invoice_currency_rate: null };
+            })()
+          : {};
         return {
           ...fiscal,
           ...(key === 'company_id' && !r.id ? invoiceCompanyDefaults(db, r, previous, context) : {}),
           ...(partnerChange && isPurchase(r) ? { partner_bank_id: partnerBank } : {}),
+          ...rateUpdate,
           ...linesUpdate,
           ...(partnerChange ? {
             invoice_payment_term_id: term ?? null,
@@ -5082,10 +5184,21 @@ export const accountingModels = {
       if (key === 'invoice_date') {
         const prev = context.previous ?? (r.id ? read(db, 'account.move', r.id) : null);
         const accountingDate = r.move_type !== 'entry' && r.state === 'draft' && r.invoice_date !== prev?.invoice_date ? { date: r.invoice_date } : {};
-        if (r.invoice_payment_term_id) return { ...accountingDate, ...termDue(db, r) };
+        const dateChanged = !prev || (r.invoice_date || null) !== (prev.invoice_date || null);
+        const rate = isInvoice(r) && (!r.state || r.state === 'draft') && (dateChanged || r.invoice_currency_rate == null) ? defaultInvoiceCurrencyRate(db, r) : undefined;
+        const rateUpdate = rate !== undefined ? { invoice_currency_rate: rate } : {};
+        if (r.invoice_payment_term_id) return { ...accountingDate, ...rateUpdate, ...termDue(db, r) };
         const prevDate = prev?.invoice_date;
         const shouldFollow = !r.invoice_date_due || Boolean(prevDate && r.invoice_date_due === prevDate);
-        return { ...accountingDate, ...(shouldFollow && r.invoice_date ? { invoice_date_due: r.invoice_date } : {}) };
+        return { ...accountingDate, ...rateUpdate, ...(shouldFollow && r.invoice_date ? { invoice_date_due: r.invoice_date } : {}) };
+      }
+      if ((key === 'taxable_supply_date' || key === 'currency_id') && isInvoice(r) && (!r.state || r.state === 'draft')) {
+        const prev = context.previous ?? (r.id ? read(db, 'account.move', r.id) : null);
+        const fieldChanged = !prev || (r[key] || null) !== (prev[key] || null);
+        if (fieldChanged || r.invoice_currency_rate == null) {
+          const rate = defaultInvoiceCurrencyRate(db, r);
+          return rate !== undefined ? { invoice_currency_rate: rate } : {};
+        }
       }
       if (key === 'invoice_payment_term_id') return termDue(db, r);
       if (key === 'purchase_id') {
@@ -5138,11 +5251,15 @@ export const accountingModels = {
           };
         }).filter((l) => Number(l.qty) > 0);
         const dueInfo = termDue(db, { ...r, partner_id: po.partner_id, invoice_payment_term_id: po.payment_term_id ?? null }, { clear: true });
+        const rate = (!r.state || r.state === 'draft')
+          ? defaultInvoiceCurrencyRate(db, { ...r, company_id: po.company_id ?? 1, currency_id: po.currency_id ?? null })
+          : undefined;
         return {
           partner_id: po.partner_id ?? null,
           company_id: po.company_id ?? 1,
           ...(companyChanged ? { journal_id: journal?.id ?? null } : {}),
           currency_id: po.currency_id ?? null,
+          ...(rate !== undefined ? { invoice_currency_rate: rate } : {}),
           invoice_payment_term_id: po.payment_term_id ?? null,
           invoice_origin: po.name ?? r.invoice_origin,
           invoice_line_ids: [...baseLines, ...unbilledLines.filter((line) => !baseLines.some((existing) => existing.purchase_line_id === line.purchase_line_id))],
@@ -5185,10 +5302,21 @@ export const accountingModels = {
       date: { type: 'date', label: 'Accounting Date', tracking: true },
       accounting_date: { type: 'date', label: 'Date', compute: (r) => r.date ?? r.invoice_date ?? null },
       invoice_date: { type: 'date', label: 'Date', tracking: true },
+      taxable_supply_date: { type: 'date', label: 'Taxable Supply Date', tracking: true, readonly: (r) => r?.state !== 'draft', hideWhen: (r) => !isInvoice(r) },
+      delivery_date: { type: 'date', label: 'Delivery Date', readonly: (r) => r?.state !== 'draft', hideWhen: (r) => !['out_invoice', 'out_refund'].includes(r?.move_type) },
       invoice_date_due: { type: 'date', label: 'Due Date', tracking: true },
       invoice_origin: { type: 'char', label: 'Source Document', readonly: true },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
+      invoice_currency_rate: {
+        type: 'float',
+        label: 'Currency Rate',
+        digits: [6, 6],
+        copy: false,
+        help: 'Currency rate from company currency to document currency.',
+        readonly: (r) => r?.state !== 'draft',
+        hideWhen: (r, db) => !isForeignCurrencyInvoice(r, db),
+      },
       invoice_payment_term_id: { type: 'many2one', relation: 'account.payment.term', label: 'Payment Terms' },
       invoice_cash_rounding_id: {
         type: 'many2one', relation: 'account.cash.rounding', label: 'Cash Rounding',
@@ -5236,7 +5364,11 @@ export const accountingModels = {
           if (!isInvoice(r)) return 0;
           if (!company) return null;
           const doc = documentCurrency(db, r);
-          const rate = !doc || doc.id === company.id ? 1 : conversionRate(db, doc.id, company.id, r.invoice_date ?? r.date ?? today(), r.company_id ?? 1);
+          const rate = !doc || doc.id === company.id
+            ? 1
+            : (r.invoice_currency_rate != null && Number(r.invoice_currency_rate) > 0
+                ? 1 / Number(r.invoice_currency_rate)
+                : conversionRate(db, doc.id, company.id, invoiceConversionDate(r), r.company_id ?? 1));
           return rate == null ? null : signedDocumentAmount(r, roundCurrency(invoiceTaxAmount(r, db) * rate, company));
         },
       },
@@ -5378,9 +5510,18 @@ export const accountingModels = {
           : null;
         const effectiveJournalId = vals.journal_id ?? defaultJournal;
         const journalCurrency = effectiveJournalId ? read(db, 'account.journal', effectiveJournalId)?.currency_id : null;
+        const effectiveCurrencyId = vals.currency_id !== undefined ? vals.currency_id : (journalCurrency ?? null);
+        const rate = vals.invoice_currency_rate === undefined || vals.invoice_currency_rate === null
+          ? defaultInvoiceCurrencyRate(db, { ...vals, move_type: moveType, company_id: companyId, currency_id: effectiveCurrencyId, invoice_date: vals.invoice_date ?? today() })
+          : null;
+        const deliveryDate = ['out_invoice', 'out_refund'].includes(moveType) && vals.delivery_date === undefined && vals.sale_id
+          ? saleOrderDeliveryDate(db, vals.sale_id)
+          : null;
         return {
           ...invoiceCompanyDefaults(db, { ...vals, move_type: moveType, company_id: companyId }),
           ...(vals.currency_id === undefined && journalCurrency ? { currency_id: journalCurrency } : {}),
+          ...(rate != null ? { invoice_currency_rate: rate } : {}),
+          ...(deliveryDate ? { delivery_date: deliveryDate } : {}),
           ...(salesperson ? { invoice_user_id: salesperson } : {}),
           ...(defaultJournal ? { journal_id: defaultJournal } : {}),
         };
@@ -5409,6 +5550,11 @@ export const accountingModels = {
     pivot: { row: 'partner_id', col: 'payment_state', measure: 'amount_total' },
     calendar: { date: 'invoice_date_due' },
     form: {
+      prepare: (r, db) => {
+        if (!isInvoice(r) || r.invoice_currency_rate != null) return r;
+        const rate = defaultInvoiceCurrencyRate(db, r);
+        return rate != null ? { ...r, invoice_currency_rate: rate } : r;
+      },
       statusbar: 'state',
       statusbarHide: ['cancel'],
       lockedWhen: (r) => r.state !== 'draft' || Boolean(r.inalterable_hash),
@@ -5794,9 +5940,10 @@ export const accountingModels = {
           [{ field: 'partner_id', label: isPurchase(r) ? 'Vendor' : 'Customer' }, ...(isPurchase(r) ? ['purchase_id', { field: 'ref', label: 'Bill Reference' }] : []), 'quick_edit_total_amount'],
           [
             { field: 'invoice_date', label: isPurchase(r) ? 'Bill Date' : 'Invoice Date' },
+            'taxable_supply_date',
             { label: 'Due Date', fields: ['invoice_date_due', 'invoice_payment_term_id'], join: 'or' },
             'journal_id',
-            'currency_id',
+            { fields: ['currency_id', 'invoice_currency_rate'], inline: true },
           ],
         ]
         : [
@@ -5817,6 +5964,7 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
+                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date'] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                 ],
               },
