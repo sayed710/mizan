@@ -122,7 +122,12 @@ export function display(db, field, value, rec = null) {
   }
   switch (field.type) {
     case 'monetary': {
-      const context = { ...rec, company_id: rec?.company_id ?? db?.settings?.current_company_id ?? 1 };
+      const overrideCurrencyId = field.currencyField ? rec?.[field.currencyField] : null;
+      const context = {
+        ...rec,
+        company_id: rec?.company_id ?? db?.settings?.current_company_id ?? 1,
+        ...(overrideCurrencyId ? { currency_id: overrideCurrencyId } : {}),
+      };
       let currency;
       try {
         currency = field.currency === 'company' ? companyCurrencyRecord(db, context.company_id) : documentCurrency(db, context);
@@ -131,7 +136,7 @@ export function display(db, field, value, rec = null) {
         if (field.currency === 'company') return unconfiguredMoney(value);
         currency = null;
       }
-      return money(value, currency?.name ?? currencyCode(db, rec), currency);
+      return money(value, currency?.name ?? currencyCode(db, context), currency);
     }
     case 'float': {
       const min = Array.isArray(field.digits) ? field.digits[0] : (field.digits == null ? 2 : 0);
@@ -147,6 +152,7 @@ export function display(db, field, value, rec = null) {
     case 'distribution': return formatDistribution(db, value, field);
     case 'binary': return value?.name ?? '';
     case 'html': return String(value ?? '');
+    case 'json': return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
     case 'date': return field.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
     case 'datetime': return new Date(value).toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
     default: return String(value);
@@ -843,6 +849,10 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
     if (field.type === 'binary') {
       const url = fileUrl(value);
       return <span className="readonly">{url ? <a href={url} download={value?.name || undefined}>{value?.name ?? ''}</a> : (value?.name ?? '')}</span>;
+    }
+    if (field.type === 'json') {
+      const text = display(db, field, value, record);
+      return <pre className="readonly">{text}</pre>;
     }
     return <span className="readonly">{display(db, field, value, record)}</span>;
   }

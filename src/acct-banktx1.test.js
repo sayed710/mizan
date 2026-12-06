@@ -1,0 +1,421 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { seed } from './seed.js';
+import { create, read, search, write } from './orm.js';
+import { models } from './models/index.js';
+import { postMove } from './models/accounting.js';
+import { candidates, reconcileWith, unreconcile } from './models/bank.js';
+import { autoReconcile as batchAutoReconcile, mapStatementPartner } from './models/reconcile.js';
+import { importStatement } from './models/statements.js';
+import { syncOnlineConnection } from './models/onlineSync.js';
+import { fromCsv, importCsvRows } from './csv.js';
+import { applyDiff, diffDb } from './sync.js';
+import { find, setupDom } from './test-support/dom.js';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
+const { display } = await import('./ui.jsx');
+const { List } = await import('./views/List.jsx');
+
+const LINE = 'account.bank.statement.line';
+const runBtn = (db, id, label) => models[LINE].form.buttons.find((b) => b.label === label).run(db, read(db, LINE, id)).db;
+const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+
+function findTextNodes(node, text) {
+  if (!node) return false;
+  if (node.textContent && node.textContent.includes(text)) return true;
+  return (node.childNodes ?? []).some((c) => findTextNodes(c, text));
+}
+
+async function mountLineForm(initialDb, id) {
+  const prevStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+  };
+  setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit, getDb } = await import('./store.js');
+  const { FormView } = await import('./views/FormView.jsx');
+  await initStore();
+  await commit(initialDb);
+  const host = globalThis.document.createElement('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const leaf = { key: 'bank', label: 'Bank Transactions', model: LINE };
+  await React.act(async () => root.render(React.createElement(FormView, { leaf, id, base: '#/accounting/bank', params: new URLSearchParams() })));
+  return {
+    React,
+    host,
+    getDb,
+    done: async () => {
+      await React.act(async () => root.unmount());
+      globalThis.localStorage = prevStorage;
+    },
+  };
+}
+
+test('BANKTX1-1: partner_name is shown on list/form, filled by CSV/OFX/CAMT/onlineSync imports, and matches partners when partner_id is empty', async () => {
+  let db = seed();
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const sara = search(db, 'res.partner').find((p) => /sara hassan/i.test(p.name));
+  assert.ok(sara, 'Seeded partner Sara Hassan must exist');
+
+  // Create an open invoice for Sara Hassan of 333.00
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: sara.id,
+    company_id: 1,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 333, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  // 1) OFX import fills partner_name from <NAME> while leaving partner_id empty when no bank account matches
+  const ofx = `<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260602<TRNAMT>333.00<FITID>BTX-OFX-1<NAME>  sara hassan  <MEMO>Wire payment</MEMO></STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+  const ofxRes = importStatement(db, 'june.ofx', ofx, { journal_id: journal.id });
+  db = ofxRes.db;
+  const ofxLine = search(db, LINE).find((l) => l.unique_import_id === 'BTX-OFX-1');
+  assert.equal(ofxLine.partner_name, 'sara hassan');
+  assert.equal(ofxLine.partner_id ?? null, null);
+
+  // candidates() narrows to Sara Hassan via partner_name when partner_id is empty
+  const matchedCandidates = candidates(db, ofxLine);
+  assert.ok(matchedCandidates.some((m) => m.id === invRes.id));
+  assert.ok(matchedCandidates.every((m) => m.partner_id === sara.id));
+
+  // Reconcile button resolves partner_id from partner_name and settles Sara's invoice
+  db = runBtn(db, ofxLine.id, 'Reconcile');
+  const reconciledOfx = read(db, LINE, ofxLine.id);
+  assert.equal(reconciledOfx.partner_id, sara.id);
+  assert.equal(reconciledOfx.state, 'reconciled');
+  assert.equal(read(db, 'account.move', invRes.id).amount_residual, 0);
+
+  // 2) CAMT.053 import fills partner_name from Dbtr/Cdtr > Nm and batch autoReconcile maps partner_id
+  const camt = `<Document><BkToCstmrStmt><Stmt><Ntry>
+<Amt Ccy="USD">150.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><BookgDt><Dt>2026-06-03</Dt></BookgDt>
+<AcctSvcrRef>BTX-CAMT-1</AcctSvcrRef>
+<NtryDtls><TxDtls><RltdPties><Dbtr><Nm>${sara.name}</Nm></Dbtr></RltdPties><RmtInf><Ustrd>CAMT inflow</Ustrd></RmtInf></TxDtls></NtryDtls>
+</Ntry></Stmt></BkToCstmrStmt></Document>`;
+  const camtRes = importStatement(db, 'june.xml', camt, { journal_id: journal.id });
+  db = camtRes.db;
+  const camtLine = search(db, LINE).find((l) => l.unique_import_id === 'BTX-CAMT-1');
+  assert.equal(camtLine.partner_name, sara.name);
+  assert.equal(camtLine.partner_id ?? null, null);
+  const mappedDb = mapStatementPartner(db, camtLine);
+  assert.equal(read(mappedDb, LINE, camtLine.id).partner_id, sara.id);
+
+  // 3) CSV import fills partner_name from 'Partner Name' column and batchAutoReconcile uses it
+  const csvRows = fromCsv(`Date,Label,Partner Name,Amount\n2026-06-04,CSV Payment,${sara.name},200`);
+  const csvRes = importCsvRows(db, LINE, { journal_id: journal.id }, csvRows, models[LINE].listLabels);
+  db = csvRes.db;
+  const csvLine = search(db, LINE).find((l) => l.payment_ref === 'CSV Payment');
+  assert.equal(csvLine.partner_name, sara.name);
+  const inv2Res = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: sara.id,
+    company_id: 1,
+    invoice_date: '2026-06-04',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 200, tax: 0 }],
+  });
+  db = postMove(inv2Res.db, inv2Res.id);
+  const rule = create(db, 'account.reconcile.model', {
+    name: 'Auto Match Partner Name',
+    sequence: -50,
+    rule_type: 'matching_rule',
+    trigger: 'auto_reconcile',
+    match_partner: true,
+    line_ids: [],
+  });
+  db = batchAutoReconcile(rule.db, { lineIds: [csvLine.id] });
+  assert.equal(read(db, LINE, csvLine.id).partner_id, sara.id);
+  assert.equal(read(db, LINE, csvLine.id).state, 'reconciled');
+
+  // 4) Online sync passes partner_name
+  const linkRes = create(db, 'account.online.link', {
+    name: 'Feed Conn',
+    provider: 'demo',
+    demo_transactions: {
+      'ACC-BTX': {
+        '': {
+          transactions: [{ unique_import_id: 'SYNC-BTX-1', date: '2026-06-05', amount: 45, payment_ref: 'Feed wire', partner_name: 'Feed Counterparty' }],
+          nextCursor: 'c1',
+        },
+      },
+    },
+    account_ids: [{ name: 'Checking', account_number: 'ACC-BTX', journal_id: journal.id }],
+  });
+  db = syncOnlineConnection(linkRes.db, linkRes.id).db;
+  const syncedLine = search(db, LINE).find((l) => l.unique_import_id === 'SYNC-BTX-1');
+  assert.equal(syncedLine.partner_name, 'Feed Counterparty');
+
+  // 5) Shown on list and form
+  const listHtml = renderToStaticMarkup(createElement(List, {
+    db, model: LINE, records: [syncedLine], open: () => {}, selected: new Set(), setSelected: () => {}, groupBy: [], listLabels: models[LINE].listLabels,
+  }));
+  assert.match(listHtml, /Partner Name/);
+  assert.match(listHtml, /Feed Counterparty/);
+
+  const formCtx = await mountLineForm(db, syncedLine.id);
+  try {
+    const partnerNameInput = find(formCtx.host, (n) => n.tagName === 'INPUT' && props(n)?.id === 'f-partner_name');
+    assert.ok(partnerNameInput, 'partner_name input must be rendered on transaction form');
+    assert.equal(props(partnerNameInput).value, 'Feed Counterparty');
+  } finally {
+    await formCtx.done();
+  }
+});
+
+test('BANKTX1-2: transaction_details (Json, readonly) stores raw row on CSV/OFX/CAMT/onlineSync imports and renders read-only on form', async () => {
+  let db = seed();
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+
+  assert.equal(models[LINE].fields.transaction_details.type, 'json');
+  assert.equal(models[LINE].fields.transaction_details.readonly, true);
+
+  // OFX import
+  const ofx = `<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260610<TRNAMT>-75.50<FITID>TD-OFX-1<REFNUM>REF-99<NAME>Cloud Host<MEMO>Server June</MEMO></STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+  db = importStatement(db, 'td.ofx', ofx, { journal_id: journal.id }).db;
+  const ofxLine = search(db, LINE).find((l) => l.unique_import_id === 'TD-OFX-1');
+  assert.equal(ofxLine.transaction_details.FITID, 'TD-OFX-1');
+  assert.equal(ofxLine.transaction_details.NAME, 'Cloud Host');
+  assert.equal(ofxLine.transaction_details.REFNUM, 'REF-99');
+
+  // CAMT import
+  const camt = `<Document><BkToCstmrStmt><Stmt><Ntry>
+<Amt Ccy="USD">90.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><BookgDt><Dt>2026-06-11</Dt></BookgDt>
+<AcctSvcrRef>TD-CAMT-1</AcctSvcrRef><NtryRef>N-11</NtryRef>
+<NtryDtls><TxDtls><RltdPties><Dbtr><Nm>Client Co</Nm></Dbtr></RltdPties><RmtInf><Ustrd>Inv 11</Ustrd></RmtInf></TxDtls></NtryDtls>
+</Ntry></Stmt></BkToCstmrStmt></Document>`;
+  db = importStatement(db, 'td.xml', camt, { journal_id: journal.id }).db;
+  const camtLine = search(db, LINE).find((l) => l.unique_import_id === 'TD-CAMT-1');
+  assert.equal(camtLine.transaction_details.AcctSvcrRef, 'TD-CAMT-1');
+  assert.equal(camtLine.transaction_details.Ccy, 'USD');
+  assert.equal(camtLine.transaction_details.Nm, 'Client Co');
+
+  // CSV import
+  const csvRows = fromCsv('Date,Label,Amount,Custom Note\n2026-06-12,CSV Row,50,Raw Extra');
+  db = importCsvRows(db, LINE, { journal_id: journal.id }, csvRows, models[LINE].listLabels).db;
+  const csvLine = search(db, LINE).find((l) => l.payment_ref === 'CSV Row');
+  assert.deepEqual(csvLine.transaction_details, { Date: '2026-06-12', Label: 'CSV Row', Amount: '50', 'Custom Note': 'Raw Extra' });
+
+  // Form renders transaction_details read-only (no input/textarea for f-transaction_details, displays JSON content)
+  const formCtx = await mountLineForm(db, ofxLine.id);
+  try {
+    assert.equal(find(formCtx.host, (n) => ['INPUT', 'TEXTAREA'].includes(n.tagName) && props(n)?.id === 'f-transaction_details'), null);
+    assert.ok(findTextNodes(formCtx.host, 'Transaction Details'));
+    assert.ok(findTextNodes(formCtx.host, 'TD-OFX-1'));
+    assert.ok(findTextNodes(formCtx.host, 'Cloud Host'));
+  } finally {
+    await formCtx.done();
+  }
+});
+
+test('BANKTX1-3: foreign currency constraints match Odoo verbatim (including via applyDiff), create drops journal currency, and reconciliation settles foreign invoice fully', () => {
+  let db = seed();
+  const usd = search(db, 'res.currency').find((c) => c.name === 'USD');
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const journal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const partner = search(db, 'res.partner')[0];
+
+  // 1) On create, foreign_currency_id equal to journal currency is dropped
+  const droppedRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-01',
+    payment_ref: 'Same Currency Drop',
+    amount: 100,
+    foreign_currency_id: usd.id,
+    amount_currency: 100,
+  });
+  const dropped = read(droppedRes.db, LINE, droppedRes.id);
+  assert.equal(dropped.foreign_currency_id, null);
+  assert.equal(dropped.amount_currency, 0);
+
+  // 2) Constraint 1: foreign_currency_id == journal currency on write & applyDiff
+  assert.throws(
+    () => write(droppedRes.db, LINE, droppedRes.id, { foreign_currency_id: usd.id, amount_currency: 100 }),
+    (err) => err.message === `The foreign currency must be different than the journal one: ${usd.name}`,
+  );
+  const forgedSameCurr = {
+    ...droppedRes.db,
+    records: {
+      ...droppedRes.db.records,
+      [LINE]: [...droppedRes.db.records[LINE], { ...dropped, id: 99901, bank_move_id: null, open_amount: 100, foreign_currency_id: usd.id, amount_currency: 100 }],
+    },
+  };
+  assert.throws(
+    () => applyDiff(droppedRes.db, diffDb(droppedRes.db, forgedSameCurr), { isAdmin: true }),
+    (err) => err.message === `The foreign currency must be different than the journal one: ${usd.name}`,
+  );
+
+  // 3) Constraint 2: amount_currency without foreign_currency_id on create, write & applyDiff
+  const msgNoCurr = "You can't provide an amount in foreign currency without specifying a foreign currency.";
+  assert.throws(
+    () => create(db, LINE, { journal_id: journal.id, date: '2026-06-01', payment_ref: 'No FX Curr', amount: 100, amount_currency: 80 }),
+    (err) => err.message === msgNoCurr,
+  );
+  assert.throws(
+    () => write(droppedRes.db, LINE, droppedRes.id, { amount_currency: 80 }),
+    (err) => err.message === msgNoCurr,
+  );
+  const forgedNoCurr = {
+    ...droppedRes.db,
+    records: {
+      ...droppedRes.db.records,
+      [LINE]: [...droppedRes.db.records[LINE], { ...dropped, id: 99902, bank_move_id: null, open_amount: 100, foreign_currency_id: null, amount_currency: 80 }],
+    },
+  };
+  assert.throws(
+    () => applyDiff(droppedRes.db, diffDb(droppedRes.db, forgedNoCurr), { isAdmin: true }),
+    (err) => err.message === msgNoCurr,
+  );
+
+  // 4) Constraint 3: foreign_currency_id without amount_currency on create, write & applyDiff
+  const msgNoAmt = "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.";
+  assert.throws(
+    () => create(db, LINE, { journal_id: journal.id, date: '2026-06-01', payment_ref: 'No FX Amt', amount: 100, foreign_currency_id: eur.id }),
+    (err) => err.message === msgNoAmt,
+  );
+  assert.throws(
+    () => write(droppedRes.db, LINE, droppedRes.id, { foreign_currency_id: eur.id, amount_currency: 0 }),
+    (err) => err.message === msgNoAmt,
+  );
+  const forgedNoAmt = {
+    ...droppedRes.db,
+    records: {
+      ...droppedRes.db.records,
+      [LINE]: [...droppedRes.db.records[LINE], { ...dropped, id: 99903, bank_move_id: null, open_amount: 100, foreign_currency_id: eur.id, amount_currency: 0 }],
+    },
+  };
+  assert.throws(
+    () => applyDiff(droppedRes.db, diffDb(droppedRes.db, forgedNoAmt), { isAdmin: true }),
+    (err) => err.message === msgNoAmt,
+  );
+
+  // 5) Reconciling a foreign-currency USD-journal transaction against an EUR invoice using amount_currency settles it fully
+  // Invoice: 100 EUR (booked at 0.8 EUR/USD = 125 USD). Bank transaction: 120 USD received, foreign_currency_id = EUR, amount_currency = 100 EUR.
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: eur.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(invRes.db, invRes.id);
+
+  const fxLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'EUR Customer Wire',
+    partner_id: partner.id,
+    amount: 120,
+    foreign_currency_id: eur.id,
+    amount_currency: 100,
+  });
+  db = fxLineRes.db;
+  const fxLineBefore = read(db, LINE, fxLineRes.id);
+  assert.match(display(db, models[LINE].fields.amount_currency, fxLineBefore.amount_currency, fxLineBefore), /€/);
+
+  // Initial booked entry carries EUR amount_currency on the suspense counterpart line
+  const initialMove = read(db, 'account.move', fxLineBefore.bank_move_id);
+  const suspenseLine = initialMove.line_ids.find((l) => l.account_id === journal.suspense_account_id);
+  assert.equal(suspenseLine.currency_id, eur.id);
+  assert.equal(suspenseLine.amount_currency, -100);
+  assert.equal(suspenseLine.credit, 120);
+
+  // Reconcile automatically (uses amount_currency = 100 EUR against 100 EUR invoice despite 120 vs 125 USD difference)
+  const reconciledDb = runBtn(db, fxLineRes.id, 'Reconcile');
+  const reconciledLine = read(reconciledDb, LINE, fxLineRes.id);
+  assert.equal(reconciledLine.state, 'reconciled');
+  assert.equal(reconciledLine.open_amount, 0);
+  assert.equal(reconciledLine.move_id, invRes.id);
+
+  const paidInvoice = read(reconciledDb, 'account.move', invRes.id);
+  assert.equal(paidInvoice.amount_residual, 0);
+  assert.equal(paidInvoice.payment_state, 'paid');
+
+  // Booked entry counterpart line carries foreign currency_id and amount_currency
+  const finalMove = read(reconciledDb, 'account.move', reconciledLine.bank_move_id);
+  const receivableLine = finalMove.line_ids.find((l) => l.credit === 125);
+  assert.ok(receivableLine, 'Receivable counterpart line exists');
+  assert.equal(receivableLine.currency_id, eur.id);
+  assert.equal(receivableLine.amount_currency, -100);
+
+  // Diff-verifiable via applyDiff
+  const synced = applyDiff(db, diffDb(db, reconciledDb), { isAdmin: true });
+  assert.equal(read(synced, LINE, fxLineRes.id).state, 'reconciled');
+  assert.equal(read(synced, 'account.move', invRes.id).amount_residual, 0);
+
+  // Unreconcile restores suspense line with foreign currency & invoice residual
+  const unrecDb = unreconcile(synced, read(synced, LINE, fxLineRes.id)).db;
+  const restoredLine = read(unrecDb, LINE, fxLineRes.id);
+  assert.equal(restoredLine.state, 'to_check');
+  assert.equal(restoredLine.open_amount, 120);
+  assert.equal(read(unrecDb, 'account.move', invRes.id).amount_residual, 100);
+  const restoredMove = read(unrecDb, 'account.move', restoredLine.bank_move_id);
+  const restoredSuspense = restoredMove.line_ids.find((l) => l.account_id === journal.suspense_account_id);
+  assert.equal(restoredSuspense.currency_id, eur.id);
+  assert.equal(restoredSuspense.amount_currency, -100);
+
+  // Also test reconcileWith directly on an outbound EUR bill
+  const billRes = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    partner_id: partner.id,
+    company_id: 1,
+    currency_id: eur.id,
+    invoice_date: '2026-06-01',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 50, tax: 0 }],
+  });
+  db = postMove(billRes.db, billRes.id);
+  const outLineRes = create(db, LINE, {
+    journal_id: journal.id,
+    date: '2026-06-05',
+    payment_ref: 'EUR Vendor Payment',
+    partner_id: partner.id,
+    amount: -60,
+    foreign_currency_id: eur.id,
+    amount_currency: -50,
+  });
+  const outRec = reconcileWith(outLineRes.db, read(outLineRes.db, LINE, outLineRes.id), billRes.id);
+  assert.equal(read(outRec, LINE, outLineRes.id).state, 'reconciled');
+  assert.equal(read(outRec, 'account.move', billRes.id).amount_residual, 0);
+  const outMove = read(outRec, 'account.move', read(outRec, LINE, outLineRes.id).bank_move_id);
+  const payableLine = outMove.line_ids.find((l) => l.debit === 62.5);
+  assert.equal(payableLine.currency_id, eur.id);
+  assert.equal(payableLine.amount_currency, 50);
+});
+
+test('BANKTX1-4: Arabic translations exist for every new label and constraint message', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (k) => (k === 'mizan-lang' ? 'ar' : null), setItem() {} };
+  try {
+    const { t } = await import(`./i18n.js?banktx1=${Date.now()}`);
+    for (const msg of [
+      'Partner Name',
+      'Transaction Details',
+      'Foreign Currency',
+      'Amount in Currency',
+      'The foreign currency must be different than the journal one: USD',
+      "You can't provide an amount in foreign currency without specifying a foreign currency.",
+      "You can't provide a foreign currency without specifying an amount in 'Amount in Currency' field.",
+    ]) {
+      const tr = t(msg);
+      assert.notEqual(tr, msg, `Missing Arabic translation for: ${msg}`);
+      assert.match(tr, /[\u0600-\u06FF]/);
+    }
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
