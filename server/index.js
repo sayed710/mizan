@@ -1008,6 +1008,7 @@ async function api(req, res, path) {
         agingBasis: body.agingBasis === 'base_on_invoice_date' ? 'base_on_invoice_date' : 'base_on_maturity_date',
         annualReportId: body.annualReportId == null ? null : Number(body.annualReportId),
         reportId: body.reportId == null || body.reportId === '' ? null : Number(body.reportId),
+        sectionId: body.sectionId == null || body.sectionId === '' ? null : Number(body.sectionId),
         groupId: body.groupId == null || body.groupId === '' ? null : Number(body.groupId),
         hideZeroLines: Boolean(body.hideZeroLines),
         includeZeroRows: Boolean(body.includeZeroRows),

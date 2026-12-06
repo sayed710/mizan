@@ -1,12 +1,26 @@
 import { Fragment, useState } from 'react';
 import { read, search } from '../orm.js';
-import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportColumnsFor, reportLineKey, reportReviewMode, targetCompanyIds } from '../models/configurableReports.js';
+import {
+  NUMERIC_FIGURE_TYPES,
+  accountJournalItemsHref,
+  compareConfigurableReport,
+  findStatementReport,
+  formatReportColumnValue as formatColumnValue,
+  isExpandableLine,
+  isReportAvailable,
+  reportAccountHierarchy,
+  reportLineKey,
+  reportReviewMode,
+  resolveCompositeSectionTarget,
+  scaledReportAmount,
+  targetCompanyIds,
+} from '../models/configurableReports.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
 import { useDb } from '../store.js';
-import { dateLocale, lang as uiLang, t } from '../i18n.js';
+import { lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
-import { formatDate, money } from '../ui.jsx';
+import { money } from '../ui.jsx';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
@@ -18,13 +32,7 @@ import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analy
 import { accountCodePredicate, domainAccountPredicate, matchesReportAccount, periodAccountBalances } from '../models/reportEngine.js';
 import { round } from '../money.js';
 
-export function scaledReportAmount(value, unit = 'decimals') {
-  if (value == null) return null;
-  const divisor = unit === 'thousands' ? 1000 : unit === 'millions' ? 1000000 : 1;
-  const precision = unit === 'decimals' ? 100 : 1;
-  const scaled = Number(value) / divisor;
-  return Math.sign(scaled) * Math.round((Math.abs(scaled) + Number.EPSILON) * precision) / precision;
-}
+export { scaledReportAmount };
 
 /** Planned amount of a budget for the accounts of a report line. */
 export function budgetAmount(budget, accountRows = []) {
@@ -93,52 +101,9 @@ export function linePercentage(value, base) {
   return value == null || base == null || base === 0 ? null : Math.round(value / base * 10000) / 100;
 }
 
-const NUMERIC_FIGURE_TYPES = new Set(['monetary', 'percentage', 'integer', 'float']);
-
 /** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
-export function formatReportColumnValue(value, column = {}, { unit = 'decimals', currency = null, currencyCode = null } = {}) {
-  if (value == null || value === '') return '';
-  const figureType = column?.figure_type ?? 'monetary';
-  if (column?.blank_if_zero) {
-    if (NUMERIC_FIGURE_TYPES.has(figureType) && Number(value) === 0) return '';
-    if (figureType === 'boolean' && !value) return '';
-  }
-  switch (figureType) {
-    case 'monetary': {
-      const num = Number(value);
-      if (!Number.isFinite(num)) return String(value);
-      return unit === 'decimals' ? money(num, currencyCode, currency) : scaledReportAmount(num, unit).toLocaleString();
-    }
-    case 'percentage': {
-      const num = Number(value);
-      if (!Number.isFinite(num)) return String(value);
-      const pct = Math.round(num * 100) / 100;
-      return `${pct.toLocaleString('en-US', { maximumFractionDigits: 2 })}${t('%')}`;
-    }
-    case 'integer': {
-      const num = Number(value);
-      return Number.isFinite(num) ? Math.round(num).toLocaleString('en-US') : String(value);
-    }
-    case 'float': {
-      const num = Number(value);
-      return Number.isFinite(num) ? num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(value);
-    }
-    case 'date': {
-      const iso = String(value).slice(0, 10);
-      return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? formatDate(iso) : String(value);
-    }
-    case 'datetime': {
-      const d = new Date(value);
-      return Number.isFinite(d.getTime())
-        ? d.toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
-        : String(value);
-    }
-    case 'boolean':
-      return value ? t('Yes') : t('No');
-    case 'string':
-    default:
-      return String(value);
-  }
+export function formatReportColumnValue(value, column = {}, options = {}) {
+  return formatColumnValue(value, column, { lang: uiLang, formatMonetary: money, ...options });
 }
 
 function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive }) {
@@ -355,16 +320,28 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       </main>
     );
   }
+  const availabilityCompanyId = statementKind ? primaryCompanyId : (baseReport.company_id ?? primaryCompanyId);
+  if (!isReportAvailable(companyDb, baseReport, availabilityCompanyId)) {
+    return (
+      <main className="action">
+        <h1>{t(title || baseReport.name || 'Accounting Report')}</h1>
+        <p role="alert">{t('This report is not available for the selected company.')}</p>
+      </main>
+    );
+  }
   const allActiveReports = (companyDb.records['account.report'] ?? []).filter((r) => r.active !== false);
   const baseRootId = baseReport.root_report_id || baseReport.id;
   const familyRoot = allActiveReports.find((r) => r.id === baseRootId) ?? null;
   const familyVariants = allActiveReports
     .filter((r) => r.root_report_id === baseRootId)
     .sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0) || a.id - b.id);
-  const variantOptions = [...(familyRoot ? [familyRoot] : []), ...familyVariants]
-    .filter((item, idx, arr) => arr.findIndex((other) => other.id === item.id) === idx);
+  const availableVariants = familyVariants.filter((r) => isReportAvailable(companyDb, r, availabilityCompanyId));
+  const variantOptions = [
+    ...(familyRoot && isReportAvailable(companyDb, familyRoot, availabilityCompanyId) ? [familyRoot] : []),
+    ...availableVariants,
+  ].filter((item, idx, arr) => arr.findIndex((other) => other.id === item.id) === idx);
   const report = (selectedReportId != null && variantOptions.find((r) => r.id === selectedReportId)) || baseReport;
-  const showVariantSelector = Boolean(baseReport.root_report_id || familyVariants.length > 0);
+  const showVariantSelector = Boolean((baseReport.root_report_id && variantOptions.length > 1) || availableVariants.length > 0);
   const variantLabel = (r) => {
     const country = r.country_id ? read(companyDb, 'res.country', r.country_id) : null;
     return country?.code ? `${r.name} (${country.code})` : r.name;
@@ -377,29 +354,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const activeSection = sections.length
     ? (sections.find((s) => s.id === selectedSectionId) ?? sections[0])
     : null;
-  const parentColumns = reportColumnsFor(companyDb, report.id);
-  const sectionColumns = activeSection ? reportColumnsFor(companyDb, activeSection.id) : [];
-  const effectiveColumns = activeSection
-    ? (sectionColumns.length ? sectionColumns : parentColumns)
-    : parentColumns;
-  const effectiveReport = activeSection
-    ? {
-        ...activeSection,
-        company_id: report.company_id,
-        date_scope: report.date_scope,
-        exclude_closing: report.exclude_closing,
-        show_debit: report.show_debit,
-        show_credit: report.show_credit,
-        filter_date_range: report.filter_date_range,
-        filter_unfold_all: report.filter_unfold_all,
-        filter_hide_0_lines: report.filter_hide_0_lines,
-        filter_period_comparison: report.filter_period_comparison,
-        filter_growth_comparison: report.filter_growth_comparison,
-        filter_line_comparison: report.filter_line_comparison,
-        filter_hierarchy: report.filter_hierarchy,
-        use_fiscal_periods: report.use_fiscal_periods,
-      }
-    : report;
+  const { effectiveReport, effectiveColumns } = resolveCompositeSectionTarget(companyDb, report, activeSection);
 
   const ledgers = statementKind ? scopedLedgers(companyDb, companyIds) : [];
   const ledger = statementKind ? (ledgers.find((item) => item.id === Number(ledgerId)) ?? null) : null;
@@ -645,18 +600,37 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   }) : [];
   const toggle = (code) => setOpenCodes((prev) => toggleReportFold(prev, code));
 
+  const chunkSize = data?.reportColumns?.length > 1 ? data.reportColumns.length : 1;
+  const displayedHeaders = data ? displayPeriodChunks(data.headers, reversePeriods, chunkSize) : [];
+  const displayedColumnMeta = data?.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
+  const canonicalColIndices = data
+    ? displayPeriodChunks(data.headers.map((_, idx) => idx), reversePeriods, chunkSize)
+    : [];
+  const activeSort = sortState && displayedColumnMeta?.[sortState.index]?.sortable
+    ? { ...sortState, canonicalIndex: canonicalColIndices[sortState.index] }
+    : null;
+  const displayedRows = data
+    ? (activeSort ? sortReportRows(data.rows, activeSort.canonicalIndex, activeSort.dir) : data.rows)
+    : [];
+  const toggleSort = (index) => {
+    setSortState((prev) => {
+      if (!prev || prev.index !== index) return { index, dir: 'asc' };
+      if (prev.dir === 'asc') return { index, dir: 'desc' };
+      return null;
+    });
+  };
+
   const exportCsv = () => {
     if (!data) return;
     const baseName = statementKind || report.code || report.name || 'report';
-    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows(data, openCodes, roundingUnit));
+    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit));
   };
 
   const exportXlsx = () => {
     if (!data) return;
     const baseName = statementKind || report.code || report.name || 'report';
     const sheetName = title || report.name || baseName;
-    const chunkSize = data.reportColumns?.length > 1 ? data.reportColumns.length : 1;
-    const xlsxCols = data.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
+    const xlsxCols = displayedColumnMeta;
     const columnTypes = [
       'text',
       ...(xlsxCols
@@ -667,7 +641,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     ];
     downloadXlsx(
       `${String(baseName).toLowerCase().replace(/\s+/g, '_')}.xlsx`,
-      configurableReportExportRows(data, openCodes, roundingUnit),
+      configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit),
       { sheetName, columnTypes },
     );
   };
@@ -685,6 +659,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
         report: pdfKind,
         // The definition shown on screen, so the PDF shows that report and not another one of the same kind.
         reportId: report.id,
+        sectionId: activeSection?.id ?? null,
         from: period.from,
         to: period.to,
         company_id: statementKind ? (pdfCompanyIds ? null : primaryCompanyId) : reportCompany,
@@ -914,26 +889,6 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       )}
     </>
   );
-
-  const chunkSize = data?.reportColumns?.length > 1 ? data.reportColumns.length : 1;
-  const displayedHeaders = data ? displayPeriodChunks(data.headers, reversePeriods, chunkSize) : [];
-  const displayedColumnMeta = data?.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
-  const canonicalColIndices = data
-    ? displayPeriodChunks(data.headers.map((_, idx) => idx), reversePeriods, chunkSize)
-    : [];
-  const activeSort = sortState && displayedColumnMeta?.[sortState.index]?.sortable
-    ? { ...sortState, canonicalIndex: canonicalColIndices[sortState.index] }
-    : null;
-  const displayedRows = data
-    ? (activeSort ? sortReportRows(data.rows, activeSort.canonicalIndex, activeSort.dir) : data.rows)
-    : [];
-  const toggleSort = (index) => {
-    setSortState((prev) => {
-      if (!prev || prev.index !== index) return { index, dir: 'asc' };
-      if (prev.dir === 'asc') return { index, dir: 'desc' };
-      return null;
-    });
-  };
 
   return (
     <ReportPrintView

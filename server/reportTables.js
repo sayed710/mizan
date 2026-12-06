@@ -6,7 +6,13 @@ import { documentCompany } from '../src/models/company.js';
 import { annualReportSections } from '../src/models/auditreport.js';
 import { agedBalance } from '../src/models/finance.js';
 import { cashFlow, generalLedger, partnerLedger, trialBalance } from '../src/models/reports.js';
-import { compareConfigurableReport } from '../src/models/configurableReports.js';
+import {
+  NUMERIC_FIGURE_TYPES,
+  compareConfigurableReport,
+  formatReportColumnValue,
+  isReportAvailable,
+  resolveCompositeSectionTarget,
+} from '../src/models/configurableReports.js';
 import { findStatementReport } from '../src/models/statementReports.js';
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
@@ -60,14 +66,19 @@ const cleanLabel = (value) => String(value ?? '').replace(/\u2192/g, '-').replac
  * `targetColumns` names the output columns: a value is placed under the column of the same name,
  * so reports with different value columns can share one table without mixing their amounts up.
  */
-function statementRows(data, currency, targetColumns = null) {
+function statementRows(data, currency, targetColumns = null, lang = 'en') {
   const sourceColumns = data.columns ?? ['balance'];
+  const columnMeta = data.columnMeta ?? [];
+  const formatCell = (value, index) => {
+    const col = columnMeta[index];
+    return col ? formatReportColumnValue(value, col, { currency, lang }) : amount(value, currency);
+  };
   const cells = (values) => (targetColumns
     ? targetColumns.map((column) => {
         const index = sourceColumns.indexOf(column);
-        return index >= 0 ? amount(values?.[index], currency) : '';
+        return index >= 0 ? formatCell(values?.[index], index) : '';
       })
-    : (values ?? []).map((value) => amount(value, currency)));
+    : (values ?? []).map((value, index) => formatCell(value, index)));
   const rows = [];
   for (const line of data.rows ?? []) {
     const indent = (Number(line.depth) || 0) * 8;
@@ -289,6 +300,9 @@ function resolveStatement(db, kind, reportId, companyId, scopeCompanies) {
   if (companyId == null && scopeCompanies?.length && !scopeCompanies.includes(owner)) {
     throw new Error('The report belongs to another company');
   }
+  if (!isReportAvailable(db, record, companyId ?? owner)) {
+    throw new Error('This report is not available for the selected company.');
+  }
   return record;
 }
 
@@ -317,6 +331,7 @@ export function buildReportTable(db, options = {}) {
     journalIds = null,
     ledgerCompanyId = null,
     reportId = null,
+    sectionId = null,
     groupId = null,
     hideZeroLines = false,
     includeZeroRows = false,
@@ -364,6 +379,18 @@ export function buildReportTable(db, options = {}) {
         ? 'Configure the Balance Sheet report for this company'
         : 'Configure the Profit and Loss report for this company');
     }
+    const requestedSectionId = sectionId != null && sectionId !== '' ? Number(sectionId) : null;
+    const sectionCandidate = requestedSectionId != null
+      && statement.use_sections
+      && (statement.section_report_ids ?? []).includes(requestedSectionId)
+      ? read(scoped, 'account.report', requestedSectionId)
+      : null;
+    const activeSection = sectionCandidate
+      && sectionCandidate.active !== false
+      && (sectionCandidate.company_id ?? 1) === (statement.company_id ?? 1)
+      ? sectionCandidate
+      : null;
+    const { effectiveReport, effectiveColumns } = resolveCompositeSectionTarget(scoped, statement, activeSection);
     const reportOptions = {
       ...(scopeCompanies ? { companyIds: scopeCompanies } : { companyId }),
       analyticAccountIds,
@@ -371,6 +398,9 @@ export function buildReportTable(db, options = {}) {
       reviewMode,
       hideZeroLines,
       includeZeroRows,
+      reportColumns: effectiveColumns,
+      parentReportId: statement.id,
+      parentKind: statement.kind,
     };
     // Comparison columns: the same periods the screen shows, one column each.
     const compared = (Array.isArray(periods) ? periods : []).filter((entry) => entry && (entry.from || entry.to));
@@ -383,13 +413,18 @@ export function buildReportTable(db, options = {}) {
     // The horizontal group the screen shows splits the report into columns; the PDF keeps it.
     const group = groupId != null && groupId !== '' ? read(scoped, 'account.report.horizontal.group', Number(groupId)) : null;
     if (groupId != null && groupId !== '' && !group) throw new Error('Horizontal group is not available for this report');
-    const data = compareConfigurableReport(scoped, statement, evalPeriods, period, group, reportOptions);
+    const data = compareConfigurableReport(scoped, effectiveReport, evalPeriods, period, group, reportOptions);
     const headers = (data.headers ?? []).map((label) => cleanLabel(label));
+    const columnMeta = data.columnMeta ?? [];
     built = {
-      rows: statementRows(data, currency),
+      rows: statementRows(data, currency, null, lang),
       columns: [
         { label: 'Account' },
-        ...headers.map((label) => ({ label, width: COMPARISON_COLUMN_WIDTH })),
+        ...headers.map((label, idx) => {
+          const meta = columnMeta[idx];
+          const isText = meta && !NUMERIC_FIGURE_TYPES.has(meta.figure_type ?? 'monetary');
+          return { label, width: COMPARISON_COLUMN_WIDTH, ...(isText ? { text: true } : {}) };
+        }),
       ],
     };
     if (reportId != null && statement.name && statement.name !== TITLES[report]) title = statement.name;
@@ -457,7 +492,7 @@ export function buildReportTable(db, options = {}) {
         continue;
       }
       rows.push({ kind: 'section', cells: [section.name] });
-      for (const row of statementRows(section.data, currency, sharedColumns)) rows.push(row);
+      for (const row of statementRows(section.data, currency, sharedColumns, lang)) rows.push(row);
     }
     title = record.title || TITLES[report];
     subtitle = periodLabel(record.start_date, record.end_date);

@@ -2,7 +2,8 @@ import { accountInCompany } from './account-company.js';
 import { evaluateStoredReport, matchesReportAccount } from './reportEngine.js';
 import { FIGURE_TYPE_OPTIONS, reportRecordModels, validateReportColumn } from './reportRecords.js';
 import { create, read, unlink, write } from '../orm.js';
-import { countryReferenceError } from './country.js';
+import { translate } from '../i18n.js';
+import { countryIdFor, countryReferenceError } from './country.js';
 import {
   ACCOUNT_TYPES,
   analyticDistributionForLines,
@@ -28,7 +29,7 @@ import {
   statementReportGuard,
   syncInlineStatementLines,
 } from './statementReports.js';
-import { round } from '../money.js';
+import { formatCurrency, round } from '../money.js';
 
 export {
   findStatementReport,
@@ -111,11 +112,25 @@ function syncReportColumns(db, after, vals, before = null) {
   if (removeIds.length) next = unlink(next, 'account.report.column', removeIds);
   // Park any kept column whose current label collides with another kept column's incoming label before updating.
   const incomingLabels = new Set(vals.column_ids.map((c) => c.expression_label));
+  const usedLabels = new Set([
+    ...existing.filter((c) => keepIds.has(c.id)).map((c) => c.expression_label),
+    ...incomingLabels,
+  ]);
+  const nextTempLabel = (colId) => {
+    let n = 0;
+    let candidate = `__swap_${colId}`;
+    while (usedLabels.has(candidate)) {
+      n += 1;
+      candidate = `__swap_${colId}_${n}`;
+    }
+    usedLabels.add(candidate);
+    return candidate;
+  };
   for (const col of vals.column_ids) {
     if (!col.id || !existingById.has(col.id)) continue;
     const prev = existingById.get(col.id);
     if (prev.expression_label !== col.expression_label && incomingLabels.has(prev.expression_label)) {
-      next = write(next, 'account.report.column', col.id, { expression_label: `__swap_${col.id}` });
+      next = write(next, 'account.report.column', col.id, { expression_label: nextTempLabel(col.id) });
     }
   }
   for (const col of vals.column_ids) {
@@ -154,11 +169,14 @@ function reportError(db, before, report, _ctx, vals) {
     if (root.root_report_id) return 'Only a report without a root report of its own can be selected as root report.';
     if ((root.company_id ?? 1) !== companyId) return 'Root report must belong to the same company';
     if (report.id != null && allReports.some((item) => item.id !== report.id && item.root_report_id === report.id)) {
-      return 'Only a report without a root report of its own can be selected as root report.';
+      return 'A report that already has variants cannot become a variant of another report.';
     }
   }
   if (report.id != null && allReports.some((item) => item.id !== report.id && item.root_report_id === report.id && (item.company_id ?? 1) !== companyId)) {
     return 'Variants must belong to the same company as their root report';
+  }
+  if (report.id != null && allReports.some((item) => item.id !== report.id && (item.section_report_ids ?? []).includes(report.id) && (item.company_id ?? 1) !== companyId)) {
+    return 'Section reports must belong to the same company';
   }
   if (report.section_report_ids != null && !Array.isArray(report.section_report_ids)) {
     return 'Report sections must be a list';
@@ -168,6 +186,7 @@ function reportError(db, before, report, _ctx, vals) {
     const sec = read(db, 'account.report', secId);
     if (!sec) return 'Select an existing section report';
     if (report.id != null && sec.id === report.id) return 'A report cannot be a section of itself';
+    if ((sec.company_id ?? 1) !== companyId) return 'Section reports must belong to the same company';
   }
   if (sectionIds.length) {
     const sectionsById = new Map(allReports.map((item) => [item.id, item.section_report_ids ?? []]));
@@ -566,11 +585,12 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const buckets = group ? groupBuckets(evalDb, group, items, { analyticAccountIds: analyticIds }) : [{ key: 'all', label: '', weight: () => 1 }];
   const needEarnings = report.line_ids.some((l) => /^earnings:/i.test(String(l.formula ?? '').trim()));
+  const needDebitCredit = columns.includes('debit') || columns.includes('credit');
   const bucketState = buckets.map((bucket) => {
     const weight = group ? bucket.weight : null;
     const weightedItems = weighted(items, weight);
     const debitCreditByAccount = new Map();
-    if (!hasReportColumns && (report.show_debit || report.show_credit)) {
+    if (needDebitCredit) {
       for (const item of weightedItems) {
         const entry = debitCreditByAccount.get(item.account_id) ?? { debit: 0, credit: 0 };
         entry.debit += reportingBookedAmount(evalDb, item, Number(item.debit) || 0);
@@ -625,8 +645,9 @@ export function configurableReportLegacy(db, report, period, group = null, optio
       memo.set(key, value);
       return value;
     };
+    const legacyColumnLabels = new Set(['balance', 'debit', 'credit']);
     const values = hasReportColumns
-      ? buckets.flatMap((_bucket, stateIdx) => reportColumns.map((col) => (col.expression_label === 'balance' ? round(evaluate(line.code, stateIdx, 'balance')) : null)))
+      ? buckets.flatMap((_bucket, stateIdx) => reportColumns.map((col) => (legacyColumnLabels.has(col.expression_label) ? round(evaluate(line.code, stateIdx, col.expression_label)) : null)))
       : buckets.flatMap((_bucket, stateIdx) => columns.map((column) => round(evaluate(line.code, stateIdx, column))));
     const accountRows = (() => {
       if (!line.foldable) return [];
@@ -634,12 +655,19 @@ export function configurableReportLegacy(db, report, period, group = null, optio
       const totalCols = buckets.length * columns.length;
       if (hasReportColumns) {
         const balanceCols = reportColumns.map((col, idx) => (col.expression_label === 'balance' ? idx : -1)).filter((idx) => idx >= 0);
-        if (!balanceCols.length) return [];
+        const debitCols = reportColumns.map((col, idx) => (col.expression_label === 'debit' ? idx : -1)).filter((idx) => idx >= 0);
+        const creditCols = reportColumns.map((col, idx) => (col.expression_label === 'credit' ? idx : -1)).filter((idx) => idx >= 0);
+        if (!balanceCols.length && !debitCols.length && !creditCols.length) return [];
         bucketState.forEach((state, stateIdx) => {
           const baseIdx = stateIdx * reportColumns.length;
-          for (const { account, amount } of collectAccountContributions(db, definitions, line.code, state)) {
+          for (const { account, amount, dcFactor, dc: earningsDc } of collectAccountContributions(db, definitions, line.code, state)) {
             const entry = accountMap.get(account.id) ?? { account, values: new Array(totalCols).fill(null) };
             for (const cIdx of balanceCols) entry.values[baseIdx + cIdx] = (entry.values[baseIdx + cIdx] ?? 0) + amount;
+            if (debitCols.length || creditCols.length) {
+              const dc = earningsDc ?? state.debitCreditByAccount.get(account.id);
+              for (const cIdx of debitCols) entry.values[baseIdx + cIdx] = (entry.values[baseIdx + cIdx] ?? 0) + (dc ? dcFactor * dc.debit : 0);
+              for (const cIdx of creditCols) entry.values[baseIdx + cIdx] = (entry.values[baseIdx + cIdx] ?? 0) + (dc ? dcFactor * dc.credit : 0);
+            }
             accountMap.set(account.id, entry);
           }
         });
@@ -794,7 +822,121 @@ export function configurableReport(db, report, period, group = null, options = {
   return { ...result, rows: result.rows.filter((line) => !hidden.has(line)) };
 }
 
-const NUMERIC_FIGURE_TYPES = new Set(['monetary', 'percentage', 'integer', 'float']);
+export const NUMERIC_FIGURE_TYPES = new Set(['monetary', 'percentage', 'integer', 'float']);
+
+/** Scale a monetary report amount according to the selected rounding unit. */
+export function scaledReportAmount(value, unit = 'decimals') {
+  if (value == null) return null;
+  const divisor = unit === 'thousands' ? 1000 : unit === 'millions' ? 1000000 : 1;
+  const precision = unit === 'decimals' ? 100 : 1;
+  const scaled = Number(value) / divisor;
+  return Math.sign(scaled) * Math.round((Math.abs(scaled) + Number.EPSILON) * precision) / precision;
+}
+
+/** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
+export function formatReportColumnValue(value, column = {}, { unit = 'decimals', currency = null, currencyCode = null, lang = 'en', formatMonetary = null } = {}) {
+  if (value == null || value === '') return '';
+  const figureType = column?.figure_type ?? 'monetary';
+  if (column?.blank_if_zero) {
+    if (NUMERIC_FIGURE_TYPES.has(figureType) && Number(value) === 0) return '';
+    if (figureType === 'boolean' && !value) return '';
+  }
+  const tr = (label) => translate(label, lang);
+  const locale = lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US';
+  switch (figureType) {
+    case 'monetary': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return String(value);
+      if (unit !== 'decimals') return scaledReportAmount(num, unit).toLocaleString();
+      return formatMonetary ? formatMonetary(num, currencyCode, currency) : formatCurrency(num, currency, currencyCode ?? currency?.name);
+    }
+    case 'percentage': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return String(value);
+      const pct = Math.round(num * 100) / 100;
+      return `${pct.toLocaleString('en-US', { maximumFractionDigits: 2 })}${tr('%')}`;
+    }
+    case 'integer': {
+      const num = Number(value);
+      return Number.isFinite(num) ? Math.round(num).toLocaleString('en-US') : String(value);
+    }
+    case 'float': {
+      const num = Number(value);
+      return Number.isFinite(num) ? num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(value);
+    }
+    case 'date': {
+      const iso = String(value).slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(iso)
+        ? new Date(`${iso}T00:00`).toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' })
+        : String(value);
+    }
+    case 'datetime': {
+      const d = new Date(value);
+      return Number.isFinite(d.getTime())
+        ? d.toLocaleString(locale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : String(value);
+    }
+    case 'boolean':
+      return value ? tr('Yes') : tr('No');
+    case 'string':
+    default:
+      return String(value);
+  }
+}
+
+function companyCountryId(db, company) {
+  if (!company) return null;
+  if (company.country_id != null) return countryIdFor(db, company.country_id);
+  const direct = countryIdFor(db, company.country);
+  if (direct != null) return direct;
+  const partner = company.partner_id ? read(db, 'res.partner', company.partner_id) : null;
+  if (!partner) return null;
+  return partner.country_id != null ? countryIdFor(db, partner.country_id) : countryIdFor(db, partner.country);
+}
+
+/** Whether a report or variant is available to `companyId` based on its availability_condition. */
+export function isReportAvailable(db, report, companyId = null) {
+  if (!report || report.active === false) return false;
+  const condition = report.availability_condition ?? 'always';
+  if (condition === 'always') return true;
+  const targetCompanyId = companyId ?? report.company_id ?? currentCompanyId(db);
+  const company = read(db, 'res.company', targetCompanyId);
+  if (!company) return false;
+  if (condition === 'country') {
+    const compCountry = companyCountryId(db, company);
+    return Boolean(report.country_id && compCountry && compCountry === report.country_id);
+  }
+  if (condition === 'coa') {
+    if (report.chart_template) return company.chart_template === report.chart_template;
+    return true;
+  }
+  return false;
+}
+
+/** Resolve the effective report definition and columns when viewing or exporting a composite section tab. */
+export function resolveCompositeSectionTarget(db, report, activeSection = null) {
+  const parentColumns = reportColumnsFor(db, report?.id);
+  if (!activeSection) return { effectiveReport: report, effectiveColumns: parentColumns };
+  const sectionColumns = reportColumnsFor(db, activeSection.id);
+  const effectiveColumns = sectionColumns.length ? sectionColumns : parentColumns;
+  const effectiveReport = {
+    ...activeSection,
+    company_id: report.company_id,
+    date_scope: report.date_scope,
+    exclude_closing: report.exclude_closing,
+    show_debit: report.show_debit,
+    show_credit: report.show_credit,
+    filter_date_range: report.filter_date_range,
+    filter_unfold_all: report.filter_unfold_all,
+    filter_hide_0_lines: report.filter_hide_0_lines,
+    filter_period_comparison: report.filter_period_comparison,
+    filter_growth_comparison: report.filter_growth_comparison,
+    filter_line_comparison: report.filter_line_comparison,
+    filter_hierarchy: report.filter_hierarchy,
+    use_fiscal_periods: report.use_fiscal_periods,
+  };
+  return { effectiveReport, effectiveColumns };
+}
 
 /** Compute period comparison columns, variances, and merged account drilldown rows for a configurable report. */
 export function compareConfigurableReport(db, report, periods, baseFilter = {}, group = null, options = {}) {
@@ -1003,7 +1145,7 @@ export const configurableReportModels = {
         type: 'many2many',
         relation: 'account.report',
         label: 'Sections',
-        domain: (rec, report) => !report?.id || rec.id !== report.id,
+        domain: (rec, report) => (!report?.id || rec.id !== report.id) && (rec.company_id ?? 1) === (report?.company_id ?? 1),
       },
       use_sections: { type: 'boolean', label: 'Composite Report' },
       column_ids: {

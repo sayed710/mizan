@@ -13,6 +13,9 @@ import { today } from './models/common.js';
 import { configurableReport } from './models/configurableReports.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { translate } from './i18n.js';
+import { fromCsv } from './csv.js';
+import { readXlsx } from './xlsx.js';
+import { buildReportTable } from '../server/reportTables.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const { ConfigurableReportPage, formatReportColumnValue, configurableReportExportRows } = await import('./views/ConfigurableReport.jsx');
@@ -48,7 +51,18 @@ test('variants: root_report_id, computed variant_report_ids, and diff-verifiable
   // Variant cannot have variants (ORM + diff)
   assert.throws(() => create(db, 'account.report', { name: 'Subvariant', company_id: 1, root_report_id: v1.id }), /without a root report/);
   const another = create(db, 'account.report', { name: 'Other Root', company_id: 1 }); db = another.db;
-  assert.throws(() => write(db, 'account.report', root.id, { root_report_id: another.id }), /without a root report/);
+  assert.throws(
+    () => write(db, 'account.report', root.id, { root_report_id: another.id }),
+    /A report that already has variants cannot become a variant of another report\./,
+  );
+  const rootGivenRootDiff = {
+    ...db,
+    records: { ...db.records, 'account.report': db.records['account.report'].map((r) => (r.id === root.id ? { ...r, root_report_id: another.id } : r)) },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, rootGivenRootDiff), { isAdmin: true }),
+    /A report that already has variants cannot become a variant of another report\./,
+  );
   const nestedDiffDb = {
     ...db,
     records: { ...db.records, 'account.report': db.records['account.report'].map((r) => (r.id === another.id ? { ...r, root_report_id: v1.id } : r)) },
@@ -413,11 +427,344 @@ test('i18n: Arabic translations exist for all new report structure labels/errors
     'Use Fiscal Periods', 'Currency Translation', 'Use CTA',
     'Use the most recent rate at the date of the report',
     'Only a report without a root report of its own can be selected as root report.',
+    'A report that already has variants cannot become a variant of another report.',
     'Report sections cannot contain cycles',
+    'Section reports must belong to the same company',
+    'This report is not available for the selected company.',
     'The Expression label must be unique per account report.',
     "You can't delete a report that has variants.",
     "The Availability is set to 'Country Matches' but the field Country is not set.",
   ]) {
     assert.notEqual(translate(text, 'ar'), text, `Missing Arabic translation for: ${text}`);
   }
+});
+
+test('regression 1 & 3: PDF export evaluates selected composite section with parent options, effective columns, and figure_type formatting', async () => {
+  let db = seed();
+  const yr = today().slice(0, 4);
+  const priorDate = `${Number(yr) - 1}-06-01`;
+  const customAcc = create(db, 'account.account', { name: 'Section PDF Account', code: '879600', company_id: 1, account_type: 'expense' });
+  db = customAcc.db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: priorDate,
+    lines: [
+      { account: customAcc.id, debit: 150 },
+      { account: '301000', credit: 150 },
+    ],
+  }).db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: `${yr}-03-01`,
+    lines: [
+      { account: customAcc.id, debit: 250 },
+      { account: '101401', credit: 250 },
+    ],
+  }).db;
+
+  // Section 1: stored report with multiple custom figure_types + blank_if_zero
+  const sec1 = create(db, 'account.report', { name: 'PDF Section One', company_id: 1 }); db = sec1.db;
+  const s1Line = create(db, 'account.report.line', { report_id: sec1.id, name: 'Expense Line', code: 'PEXP', sequence: 10 }); db = s1Line.db;
+  db = create(db, 'account.report.expression', { report_line_id: s1Line.id, label: 'balance', engine: 'account_codes', formula: '879600', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: s1Line.id, label: 'pct', engine: 'aggregation', formula: 'PEXP.balance / 10', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: s1Line.id, label: 'cnt', engine: 'aggregation', formula: 'PEXP.balance / 100', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: s1Line.id, label: 'flt', engine: 'aggregation', formula: 'PEXP.balance / 100', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: s1Line.id, label: 'zero_bal', engine: 'account_codes', formula: '999999', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.column', { report_id: sec1.id, name: 'Monetary', expression_label: 'balance', figure_type: 'monetary', sequence: 10 }).db;
+  db = create(db, 'account.report.column', { report_id: sec1.id, name: 'Pct', expression_label: 'pct', figure_type: 'percentage', sequence: 20 }).db;
+  db = create(db, 'account.report.column', { report_id: sec1.id, name: 'Int', expression_label: 'cnt', figure_type: 'integer', sequence: 30 }).db;
+  db = create(db, 'account.report.column', { report_id: sec1.id, name: 'Float', expression_label: 'flt', figure_type: 'float', sequence: 40 }).db;
+  db = create(db, 'account.report.column', { report_id: sec1.id, name: 'ZeroBlank', expression_label: 'zero_bal', figure_type: 'monetary', blank_if_zero: true, sequence: 50 }).db;
+
+  // Section 2: inline report with date_scope: 'range' and no own columns (inherits parent's columns)
+  const sec2 = create(db, 'account.report', {
+    name: 'PDF Section Two',
+    company_id: 1,
+    date_scope: 'range',
+    line_ids: [{ code: 'S2_EXP', name: 'Section Two Line', formula: '879600', sequence: 10 }],
+  }); db = sec2.db;
+
+  const unrelated = create(db, 'account.report', {
+    name: 'Unrelated Report',
+    company_id: 1,
+    line_ids: [{ code: 'UNREL', name: 'Unrelated Line', formula: '879600', sequence: 10 }],
+  }); db = unrelated.db;
+
+  const comp = create(db, 'account.report', {
+    name: 'PDF Composite',
+    company_id: 1,
+    kind: 'pnl',
+    date_scope: 'cumulative',
+    section_report_ids: [sec1.id, sec2.id],
+    line_ids: [{ code: 'PARENT', name: 'Parent Own Line', formula: '400000', sequence: 10 }],
+  }); db = comp.db;
+  db = create(db, 'account.report.column', { report_id: comp.id, name: 'Parent Float', expression_label: 'balance', figure_type: 'float', sequence: 10 }).db;
+
+  // Section 1 evaluated with its own custom figure types and blank_if_zero
+  const t1 = buildReportTable(db, { report: 'pnl', reportId: comp.id, sectionId: sec1.id, companyId: 1, from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.equal(t1.rows.length, 1);
+  assert.deepEqual(t1.rows[0].cells, ['Expense Line', '$250.00', '25%', '3', '2.50', '']);
+
+  // Section 2 inherits parent's cumulative date_scope (150 + 250 = 400) and parent's float column
+  const t2 = buildReportTable(db, { report: 'pnl', reportId: comp.id, sectionId: sec2.id, companyId: 1, from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.deepEqual(t2.rows[0].cells, ['Section Two Line', '400.00']);
+
+  // Non-member sectionId is ignored and evaluates the parent report
+  const tBadSec = buildReportTable(db, { report: 'pnl', reportId: comp.id, sectionId: unrelated.id, companyId: 1, from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.equal(tBadSec.rows[0].cells[0], 'Parent Own Line');
+
+  // When use_sections is false, sectionId is ignored and evaluates the parent report
+  const compOffDb = write(db, 'account.report', comp.id, { use_sections: false });
+  const tOff = buildReportTable(compOffDb, { report: 'pnl', reportId: comp.id, sectionId: sec1.id, companyId: 1, from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.equal(tOff.rows[0].cells[0], 'Parent Own Line');
+
+  // ConfigurableReport.jsx downloadPdf payload includes sectionId
+  const viewSource = await readFile(new URL('./views/ConfigurableReport.jsx', import.meta.url), 'utf8');
+  assert.ok(viewSource.includes('sectionId: activeSection?.id ?? null'));
+
+  // Non-numeric figure types (date, datetime, boolean, string) in PDF statementRows
+  const secFmt = create(db, 'account.report', { name: 'Fmt Section', company_id: 1, kind: 'pnl', line_ids: [{ code: 'F', name: 'Row', formula: '879600', sequence: 10 }] });
+  db = secFmt.db;
+  db = create(db, 'account.report.column', { report_id: secFmt.id, name: 'BoolFalse', expression_label: 'b_false', figure_type: 'boolean', blank_if_zero: false, sequence: 10 }).db;
+  db = create(db, 'account.report.column', { report_id: secFmt.id, name: 'BoolBlank', expression_label: 'b_blank', figure_type: 'boolean', blank_if_zero: true, sequence: 20 }).db;
+  db = create(db, 'account.report.column', { report_id: secFmt.id, name: 'DateCol', expression_label: 'd_col', figure_type: 'date', sequence: 30 }).db;
+  db = create(db, 'account.report.column', { report_id: secFmt.id, name: 'StrCol', expression_label: 's_col', figure_type: 'string', sequence: 40 }).db;
+  const fmtTable = buildReportTable(db, { report: 'pnl', reportId: secFmt.id, companyId: 1, from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.deepEqual(fmtTable.columns.slice(1).map((c) => Boolean(c.text)), [true, true, true, true]);
+});
+
+test('regression 2: syncReportColumns avoids __swap_<id> collision during inline column rename/swap', () => {
+  let db = seed();
+  const rep = create(db, 'account.report', { name: 'Swap Report', company_id: 1 });
+  db = rep.db;
+  const c1 = create(db, 'account.report.column', { report_id: rep.id, name: 'Col 1', expression_label: 'a', sequence: 10 });
+  db = c1.db;
+  const swapLabel = `__swap_${c1.id}`;
+  const c2 = create(db, 'account.report.column', { report_id: rep.id, name: 'Col 2', expression_label: swapLabel, sequence: 20 });
+  db = c2.db;
+
+  // Rename c1 -> __swap_<c1.id> and c2 -> a simultaneously via inline column_ids
+  db = write(db, 'account.report', rep.id, {
+    column_ids: [
+      { id: c1.id, name: 'Col 1', expression_label: swapLabel, sequence: 10, figure_type: 'monetary' },
+      { id: c2.id, name: 'Col 2', expression_label: 'a', sequence: 20, figure_type: 'monetary' },
+    ],
+  });
+  const updated = read(db, 'account.report', rep.id).column_ids;
+  assert.deepEqual(updated.map((c) => [c.id, c.expression_label]), [[c1.id, swapLabel], [c2.id, 'a']]);
+});
+
+test('regression 4: sections reject cross-company reports (ORM + diff) and domain filters by company', () => {
+  let db = seed();
+  const branch = createCompany(db, { name: 'Foreign Branch' });
+  db = branch.db;
+  const ownSec = create(db, 'account.report', { name: 'Own Sec', company_id: 1 }); db = ownSec.db;
+  const foreignSec = create(db, 'account.report', { name: 'Foreign Sec', company_id: branch.id }); db = foreignSec.db;
+
+  // Guard rejects cross-company section on create and write
+  assert.throws(() => create(db, 'account.report', { name: 'Bad Comp', company_id: 1, section_report_ids: [foreignSec.id] }), /same company/);
+  const comp = create(db, 'account.report', { name: 'Good Comp', company_id: 1, section_report_ids: [ownSec.id] }); db = comp.db;
+  assert.throws(() => write(db, 'account.report', comp.id, { section_report_ids: [foreignSec.id] }), /same company/);
+
+  // Diff guard rejects cross-company section (both adding foreign section and moving an attached section to another company)
+  const addForeignDiff = {
+    ...db,
+    records: { ...db.records, 'account.report': db.records['account.report'].map((r) => (r.id === comp.id ? { ...r, section_report_ids: [foreignSec.id] } : r)) },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, addForeignDiff), { isAdmin: true }), /same company/);
+  const moveSecDiff = {
+    ...db,
+    records: { ...db.records, 'account.report': db.records['account.report'].map((r) => (r.id === ownSec.id ? { ...r, company_id: branch.id } : r)) },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, moveSecDiff), { isAdmin: true }), /same company/);
+
+  // Domain only offers same-company non-self reports
+  const secDomain = models['account.report'].fields.section_report_ids.domain;
+  const compRec = read(db, 'account.report', comp.id);
+  assert.equal(secDomain(read(db, 'account.report', ownSec.id), compRec), true);
+  assert.equal(secDomain(compRec, compRec), false);
+  assert.equal(secDomain(read(db, 'account.report', foreignSec.id), compRec), false);
+});
+
+test('regression 5: CSV and XLSX exports preserve the on-screen sort order of sortable columns', async () => {
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  await initStore();
+
+  let db = seed();
+  const yr = today().slice(0, 4);
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: `${yr}-04-01`,
+    lines: [
+      { account: '400000', credit: 500 },
+      { account: '600000', debit: 120 },
+      { account: '101401', debit: 380 },
+    ],
+  }).db;
+  const rep = create(db, 'account.report', {
+    name: 'Sortable Export',
+    company_id: 1,
+    line_ids: [
+      { code: 'BIG', name: 'Big Line', formula: '400000', sign: -1, sequence: 10 },
+      { code: 'SMALL', name: 'Small Line', formula: '600000', sign: 1, sequence: 20 },
+    ],
+  });
+  db = rep.db;
+  db = create(db, 'account.report.column', { report_id: rep.id, name: 'Amount', expression_label: 'balance', figure_type: 'monetary', sortable: true, sequence: 10 }).db;
+
+  const downloads = [];
+  const origCreateEl = globalThis.document.createElement;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+  globalThis.document.createElement = (tag) => {
+    const el = makeEl(tag);
+    el.click = () => {
+      if (tag.toLowerCase() === 'a') downloads.push({ filename: el.download, blob: downloads.at(-1)?.blob });
+    };
+    return el;
+  };
+  URL.createObjectURL = (blob) => { downloads.push({ filename: null, blob }); return 'blob:sort-test'; };
+  URL.revokeObjectURL = () => {};
+
+  const host = makeEl('div');
+  host.ownerDocument = document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => {
+      commit(db);
+      root.render(React.createElement(ConfigurableReportPage, { key: 'sort-exp', id: rep.id }));
+    });
+    const sortBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent.startsWith('Amount'));
+    assert.ok(sortBtn);
+    await React.act(async () => props(sortBtn).onClick());
+
+    const csvBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Download CSV');
+    const xlsxBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Export XLSX');
+    props(csvBtn).onClick();
+    const csvBlob = downloads.pop().blob;
+    const csvRows = fromCsv(await csvBlob.text());
+    assert.deepEqual(csvRows.slice(1).map((r) => r[0]), ['Small Line', 'Big Line']);
+
+    props(xlsxBtn).onClick();
+    const xlsxBlob = downloads.pop().blob;
+    const xlsxRows = readXlsx(new Uint8Array(await xlsxBlob.arrayBuffer())).rows;
+    assert.deepEqual(xlsxRows.slice(1).map((r) => r[0]), ['Small Line', 'Big Line']);
+  } finally {
+    globalThis.document.createElement = origCreateEl;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+    await React.act(async () => root.unmount());
+  }
+});
+
+test('regression 6: variant selector filters by availability_condition and refuses direct open of unavailable variants', async () => {
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  await initStore();
+
+  let db = seed();
+  const eg = db.records['res.country'].find((c) => c.code === 'EG');
+  const us = db.records['res.country'].find((c) => c.code === 'US');
+  db = write(db, 'res.company', 1, { country: 'Egypt' });
+
+  const rootRep = create(db, 'account.report', {
+    name: 'Global Report',
+    company_id: 1,
+    line_ids: [{ code: 'G', name: 'Global Line', formula: '400000', sign: -1, sequence: 10 }],
+  }); db = rootRep.db;
+  const egVar = create(db, 'account.report', {
+    name: 'Egypt Variant',
+    company_id: 1,
+    root_report_id: rootRep.id,
+    availability_condition: 'country',
+    country_id: eg.id,
+    sequence: 10,
+    line_ids: [{ code: 'E', name: 'Egypt Line', formula: '400000', sign: -1, sequence: 10 }],
+  }); db = egVar.db;
+  const usVar = create(db, 'account.report', {
+    name: 'US Variant',
+    company_id: 1,
+    root_report_id: rootRep.id,
+    availability_condition: 'country',
+    country_id: us.id,
+    sequence: 20,
+    line_ids: [{ code: 'U', name: 'US Line', formula: '400000', sign: -1, sequence: 10 }],
+  }); db = usVar.db;
+  const coaVar = create(db, 'account.report', {
+    name: 'COA Variant',
+    company_id: 1,
+    root_report_id: rootRep.id,
+    availability_condition: 'coa',
+    sequence: 30,
+    line_ids: [{ code: 'C', name: 'COA Line', formula: '400000', sign: -1, sequence: 10 }],
+  }); db = coaVar.db;
+
+  const host = makeEl('div');
+  host.ownerDocument = document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => {
+      commit(db);
+      root.render(React.createElement(ConfigurableReportPage, { key: 'avail-root', id: rootRep.id }));
+    });
+    const varSelect = find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Variant');
+    assert.ok(varSelect);
+    const optionTexts = findAll(varSelect, (n) => n.tagName === 'OPTION').map((o) => o.textContent);
+    assert.deepEqual(optionTexts, ['Global Report', 'Egypt Variant (EG)', 'COA Variant']);
+
+    // Direct open of unavailable US variant is refused
+    await React.act(async () => {
+      root.render(React.createElement(ConfigurableReportPage, { key: 'avail-us', id: usVar.id }));
+    });
+    assert.ok(host.textContent.includes('This report is not available for the selected company.'));
+    assert.equal(host.textContent.includes('US Line'), false);
+  } finally {
+    await React.act(async () => root.unmount());
+  }
+});
+
+test('regression 7: inline legacy reports with custom columns evaluate balance, debit, and credit labels', () => {
+  let db = seed();
+  const yr = today().slice(0, 4);
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: `${yr}-05-01`,
+    lines: [
+      { account: '600000', debit: 300 },
+      { account: '101401', credit: 300 },
+    ],
+  }).db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: `${yr}-05-02`,
+    lines: [
+      { account: '101401', debit: 80 },
+      { account: '600000', credit: 80 },
+    ],
+  }).db;
+
+  const rep = create(db, 'account.report', {
+    name: 'Inline Custom Cols',
+    company_id: 1,
+    line_ids: [{ code: 'EXP', name: 'Expenses', formula: '600000', sequence: 10, foldable: true }],
+  }); db = rep.db;
+  db = create(db, 'account.report.column', { report_id: rep.id, name: 'Balance', expression_label: 'balance', sequence: 10 }).db;
+  db = create(db, 'account.report.column', { report_id: rep.id, name: 'Debit', expression_label: 'debit', sequence: 20 }).db;
+  db = create(db, 'account.report.column', { report_id: rep.id, name: 'Credit', expression_label: 'credit', sequence: 30 }).db;
+  db = create(db, 'account.report.column', { report_id: rep.id, name: 'Custom', expression_label: 'other_lbl', sequence: 40 }).db;
+
+  const data = configurableReport(db, read(db, 'account.report', rep.id), { from: `${yr}-01-01`, to: `${yr}-12-31` });
+  assert.deepEqual(data.rows[0].values, [220, 300, 80, null]);
+  assert.equal(data.rows[0].accountRows.length, 1);
+  assert.deepEqual(data.rows[0].accountRows[0].values, [220, 300, 80, null]);
 });
