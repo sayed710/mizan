@@ -116,10 +116,26 @@ export const allocatedShares = (db, distribution, base) => {
 };
 export { findAnalyticDistribution } from './analytic-distribution-models.js';
 
-const canonicalDistribution = (distribution) => Object.entries(distribution ?? {})
-  .filter(([, percent]) => Number(percent) > 0)
-  .map(([id, percent]) => [String(id), Number(percent)])
-  .sort(([a], [b]) => a.localeCompare(b));
+const canonicalKey = (id) => String(id)
+  .split(',')
+  .map((part) => part.trim())
+  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+  .join(',');
+
+const canonicalDistribution = (distribution) => {
+  if (!distribution || typeof distribution !== 'object' || Array.isArray(distribution)) return [];
+  const totals = new Map();
+  for (const [id, percent] of Object.entries(distribution)) {
+    const share = Number(percent);
+    if (!(share > 0)) continue;
+    const key = canonicalKey(id);
+    totals.set(key, (totals.get(key) ?? 0) + share);
+  }
+  return [...totals.entries()]
+    .map(([key, total]) => [key, Number(total.toFixed(6))])
+    .filter(([, total]) => total > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+};
 
 /** Whether two analytic distributions allocate exactly the same plans and shares. */
 export function sameDistribution(a, b) {
