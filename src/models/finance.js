@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
@@ -985,7 +985,15 @@ export function moveInvariant(db, after, before, stored = null) {
   if (added.some((p) => p.partial_reconcile_id != null && !hasMatchingPartialLink(db, after, p, { reversed: false }))) {
     return 'GL reconciliation rows must reference a matching active partial reconciliation';
   }
-  if (added.some((p) => p.payment_company_amount != null && Math.abs(Number(p.payment_company_amount) - toCompany(db, after.currency_id, p.amount, p.date, after.company_id)) > companyStep + 1e-9)) return 'Payment company amount does not match the booked conversion';
+  const expectedPaymentCompany = (p) => {
+    const stLine = (db.records['account.bank.statement.line'] ?? []).find((l) => l.bank_move_id === p.move_id);
+    if (stLine) {
+      const booked = bookedShareForPayment(db, stLine, after.currency_id, Number(p.amount));
+      if (booked != null) return booked;
+    }
+    return toCompany(db, after.currency_id, p.amount, p.date, after.company_id);
+  };
+  if (added.some((p) => p.payment_company_amount != null && Math.abs(Number(p.payment_company_amount) - expectedPaymentCompany(p)) > companyStep + 1e-9)) return 'Payment company amount does not match the booked conversion';
   for (const [index, p] of added.entries()) {
     const prior = { ...read(db, 'account.move', after.id), payments: now.slice(0, was.length + index) };
     const isTaxClosing = after.move_type === 'entry' && isReturnEntry(db, after);
