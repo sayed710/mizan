@@ -1629,7 +1629,7 @@ function lineGuard(db, before, after, ctx = null) {
     && (!before || (after.open_amount ?? null) !== (before.open_amount ?? null)
       || Number(after.amount) !== Number(before.amount)
       || (after.foreign_currency_id ?? null) !== (before.foreign_currency_id ?? null)
-      || Number(after.amount_currency) !== Number(before.amount_currency)
+      || (Number(after.amount_currency) || 0) !== (Number(before.amount_currency) || 0)
       || (after.journal_id ?? null) !== (before.journal_id ?? null)
       || (after.date ?? null) !== (before.date ?? null))
   );
