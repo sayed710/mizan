@@ -14,6 +14,7 @@ import {
   moveDocumentTitle,
   postMove,
   postedInvoiceLines,
+  resetMove,
   runSendMoves,
   selfBillingStartingSequence,
   sendMovesWizard,
@@ -729,4 +730,187 @@ test('migration 94 seeds self-billing mail templates and Arabic translations exi
     assert.notEqual(ar, label, `Missing Arabic translation for: ${label}`);
     assert.match(ar, /[\u0600-\u06FF]/, `Expected Arabic characters for: ${label}`);
   }
+});
+
+test('a numbered self-billing bill keeps the commercial partner its number was issued for', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendorRes = create(db, 'res.partner', { name: 'Numbered Vendor', supplier_rank: 1 });
+  db = vendorRes.db;
+  const contactRes = create(db, 'res.partner', { name: 'Numbered Vendor Contact', parent_id: vendorRes.id, supplier_rank: 1 });
+  db = contactRes.db;
+  const otherRes = create(db, 'res.partner', { name: 'Other Numbered Vendor', supplier_rank: 1 });
+  db = otherRes.db;
+
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBKEEP' });
+  db = sbRes.db;
+  const vendorPad = String(vendorRes.id).padStart(5, '0');
+
+  const draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Consulting', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(draft.db, draft.id);
+  const billId = draft.id;
+  const issuedName = read(db, 'account.move', billId).name;
+  assert.equal(issuedName, `SBKEEP${vendorPad}/2026/12/0001`);
+
+  // Moving a posted bill or a numbered draft/cancelled bill to another commercial partner (or dropping its partner) is refused.
+  assert.throws(
+    () => write(db, 'account.move', billId, { partner_id: otherRes.id }),
+    /Posted entries cannot be edited/,
+  );
+  const postedResetWithOther = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === billId ? { ...m, state: 'draft', partner_id: otherRes.id } : m)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, postedResetWithOther)), /cannot change partner once its number is issued/i);
+
+  // Resetting the unpaid bill to draft keeps its issued number, so the partner it was numbered with is frozen.
+  const drafted = resetMove(db, billId).db;
+  assert.equal(read(drafted, 'account.move', billId).name, issuedName);
+
+  // Moving the bill to another commercial partner is refused by the ORM, and dropping the partner is refused too.
+  assert.throws(
+    () => write(drafted, 'account.move', billId, { partner_id: otherRes.id }),
+    /cannot change partner once its number is issued/i,
+  );
+  assert.throws(
+    () => write(drafted, 'account.move', billId, { partner_id: null }),
+    /cannot change partner once its number is issued/i,
+  );
+
+  // Cancelling the numbered draft still keeps its number and still freezes its commercial partner.
+  const cancelled = write(drafted, 'account.move', billId, { state: 'cancel' });
+  assert.throws(
+    () => write(cancelled, 'account.move', billId, { partner_id: otherRes.id }),
+    /cannot change partner once its number is issued/i,
+  );
+
+  // The same rule is diff-verifiable: sync.applyDiff refuses a renumbered-to-another-vendor change set.
+  const repartnered = {
+    ...drafted,
+    records: {
+      ...drafted.records,
+      'account.move': drafted.records['account.move'].map((m) => (m.id === billId ? { ...m, partner_id: otherRes.id } : m)),
+    },
+  };
+  assert.throws(() => applyDiff(drafted, diffDb(drafted, repartnered)), /cannot change partner once its number is issued/i);
+
+  // A contact of the same commercial partner shares the sequence, so the bill may move within it and keep its number.
+  const contactEdit = write(drafted, 'account.move', billId, { partner_id: contactRes.id });
+  assert.equal(read(contactEdit, 'account.move', billId).partner_id, contactRes.id);
+  const reposted = postMove(contactEdit, billId);
+  assert.equal(read(reposted, 'account.move', billId).name, issuedName);
+
+  // Unrelated edits of a bill that still carries its number stay allowed, and re-issue the same bill under its partner.
+  const refEdit = write(drafted, 'account.move', billId, { ref: 'corrected reference' });
+  assert.equal(read(refEdit, 'account.move', billId).ref, 'corrected reference');
+  assert.equal(read(postMove(refEdit, billId), 'account.move', billId).name, issuedName);
+
+  // The refusal is translated for Arabic users.
+  const ar = translate('A self-billing bill cannot change partner once its number is issued', 'ar');
+  assert.notEqual(ar, 'A self-billing bill cannot change partner once its number is issued');
+  assert.match(ar, /[\u0600-\u06FF]/);
+});
+
+test('a self-billing bill posted together with a journal code update is numbered with the new code', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendorRes = create(db, 'res.partner', { name: 'Code Change Vendor', supplier_rank: 1 });
+  db = vendorRes.db;
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBRP' });
+  db = sbRes.db;
+  const base = sbRes.db;
+  const vendorPad = String(vendorRes.id).padStart(5, '0');
+
+  const postBill = (journalId) => {
+    const created = create(db, 'account.move', {
+      move_type: 'in_invoice',
+      journal_id: journalId,
+      partner_id: vendorRes.id,
+      invoice_date: '2026-12-06',
+      date: '2026-12-06',
+      invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+    });
+    db = postMove(created.db, created.id);
+    return created.id;
+  };
+
+  // Two drafts exist on the base snapshot; another client posts one with the old code, while this client
+  // renames the journal code and posts the other bill in one change set.
+  const serverDraft = create(base, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Server Service', qty: 1, price_unit: 50, account_id: expenseAcc, tax: 0 }],
+  });
+  const billRes = create(serverDraft.db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  const snapshot = billRes.db;
+  const serverDb = postMove(snapshot, serverDraft.id);
+  assert.equal(read(serverDb, 'account.move', serverDraft.id).name, `SBRP${vendorPad}/2026/12/0001`);
+
+  let client = write(snapshot, 'account.journal', sbRes.id, { code: 'SBNEW' });
+  client = postMove(client, billRes.id);
+  assert.equal(read(client, 'account.move', billRes.id).name, `SBNEW${vendorPad}/2026/12/0001`);
+
+  const synced = applyDiff(serverDb, diffDb(snapshot, client));
+  assert.equal(read(synced, 'account.journal', sbRes.id).code, 'SBNEW');
+  const syncedBill = read(synced, 'account.move', billRes.id);
+  assert.equal(syncedBill.name, `SBNEW${vendorPad}/2026/12/0001`);
+  assert.ok(
+    syncedBill.line_ids.some((line) => line.name === `SBNEW${vendorPad}/2026/12/0001`),
+    'counterpart line name follows the new-code number',
+  );
+
+  // A later bill on the renamed journal continues the new-code sequence without colliding.
+  db = synced;
+  const afterSync = postBill(sbRes.id);
+  assert.equal(read(db, 'account.move', afterSync).name, `SBNEW${vendorPad}/2026/12/0002`);
+
+  // Validation still rejects disallowed journal flag changes: turning a journal with posted entries into a
+  // self-billing journal is refused even when the same change set posts another bill on it.
+  const plainRes = create(db, 'account.journal', {
+    name: 'Flag Flip Purchases', code: 'FLIP', type: 'purchase', company_id: 1, default_account_id: expenseAcc,
+    invoice_sequence_prefix: 'FLIP/', invoice_sequence_next_number: 1,
+  });
+  db = plainRes.db;
+  postBill(plainRes.id);
+  // The flag flip is forged here: the ORM already refuses it once entries are posted in the journal.
+  const flagged = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.journal': db.records['account.journal'].map((j) => (j.id === plainRes.id ? { ...j, is_self_billing: true } : j)),
+    },
+  };
+  const flipBillRes = create(flagged, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: plainRes.id,
+    partner_id: vendorRes.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  const flipper = postMove(flipBillRes.db, flipBillRes.id);
+  assert.throws(
+    () => applyDiff(db, diffDb(db, flipper)),
+    /Self Billing cannot change after entries are posted/i,
+  );
 });

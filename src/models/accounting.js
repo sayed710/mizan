@@ -5676,6 +5676,19 @@ export const accountingModels = {
       if (postedJournal?.is_self_billing && (!after.partner_id || !commercialPartnerId(db, after.partner_id))) {
         return 'A partner is required to compute the sequence number on a self-billing journal';
       }
+      // The issued number embeds the commercial partner it was computed for, so once a self-billing bill carries
+      // one — posted, or reset to draft/cancelled with the number still on it — that partner is frozen: moving the
+      // bill to another vendor would leave the number in the new vendor's bucket while naming the original one.
+      // Contacts of the same commercial partner share the sequence and may still replace each other. A legacy entry
+      // that carries a number without any partner keeps being editable, as before.
+      const numberedSelfBillingJournal = (before?.state === 'posted' || (before?.name && before.name !== '/'))
+        && (before.journal_id ?? after.journal_id) != null ? read(db, 'account.journal', before.journal_id ?? after.journal_id) : null;
+      if (numberedSelfBillingJournal?.is_self_billing && before?.partner_id != null && (after.partner_id ?? null) !== (before.partner_id ?? null)) {
+        const numberedPartner = commercialPartnerId(db, before.partner_id);
+        if (numberedPartner != null && commercialPartnerId(db, after.partner_id) !== numberedPartner) {
+          return 'A self-billing bill cannot change partner once its number is issued';
+        }
+      }
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)

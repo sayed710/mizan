@@ -295,8 +295,13 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
   const groups = new Map();
   let sbDb = null;
   for (const move of posted) {
-    const journal = journalsById.get(move.journal_id);
-    if (!journal) continue;
+    const storedJournal = journalsById.get(move.journal_id);
+    if (!storedJournal) continue;
+    // A journal changed in the same change set — a new code, or the self-billing flag itself — is the journal
+    // this move is numbered by: the client computed its number against the updated record, so the rebased
+    // number has to use it too, or the issued number would disagree with the journal validated later.
+    const journalUpdate = journalUpserts.find((record) => record.id === move.journal_id);
+    const journal = journalUpdate ? { ...storedJournal, ...journalUpdate } : storedJournal;
     if (journal.is_self_billing) {
       // No journal counter backs these numbers: rescan the partner/month bucket of the merged db, so two
       // clients posting from one snapshot land on two different numbers instead of a duplicate conflict.
@@ -306,7 +311,20 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
           if (p?.id == null) continue;
           partners.set(p.id, partners.has(p.id) ? { ...partners.get(p.id), ...p } : p);
         }
-        sbDb = { ...db, records: { ...db.records, 'account.move': [...(db.records['account.move'] ?? [])], 'res.partner': [...partners.values()] } };
+        const journals = byId(db.records['account.journal']);
+        for (const j of journalUpserts) {
+          if (j?.id == null) continue;
+          journals.set(j.id, journals.has(j.id) ? { ...journals.get(j.id), ...j } : j);
+        }
+        sbDb = {
+          ...db,
+          records: {
+            ...db.records,
+            'account.move': [...(db.records['account.move'] ?? [])],
+            'res.partner': [...partners.values()],
+            'account.journal': [...journals.values()],
+          },
+        };
       }
       const incoming = nextDiff.upserts['account.move'].find((record) => record.id === move.id);
       if (!incoming || !incoming.partner_id || !commercialPartnerId(sbDb, incoming.partner_id)) continue;
@@ -318,10 +336,13 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
       else staged[at] = rebased;
       continue;
     }
-    const sequence = journalInvoiceSequence(journal, move, db);
+    // The explicit-counter branch keeps reading the stored journal: the base check below detects another
+    // client's concurrent posting against it, so the sequence the client sent must not feed the comparison.
+    if (storedJournal.is_self_billing) continue;
+    const sequence = journalInvoiceSequence(storedJournal, move, db);
     if (!sequence.numberField) continue;
-    const key = `${journal.id}:${sequence.numberField}`;
-    if (!groups.has(key)) groups.set(key, { journal, sequence, moves: [] });
+    const key = `${storedJournal.id}:${sequence.numberField}`;
+    if (!groups.has(key)) groups.set(key, { journal: storedJournal, sequence, moves: [] });
     groups.get(key).moves.push(move);
   }
 
