@@ -85,7 +85,7 @@ test('tax-unit returns settle each member company obligation with its own paymen
   db = mainPayable.db;
   const mainReceivable = create(db, 'account.account', { code: '131100', name: 'Main Tax Receivable', account_type: 'asset_current', company_id: 1 });
   db = mainReceivable.db;
-  const subPayable = create(db, 'account.account', { code: '251200', name: 'Sub Tax Payable', account_type: 'liability_current', company_id: sub.id });
+  const subPayable = create(db, 'account.account', { code: '251900', name: 'Sub Tax Payable', account_type: 'liability_current', company_id: sub.id });
   db = subPayable.db;
   const subReceivable = create(db, 'account.account', { code: '131200', name: 'Sub Tax Receivable', account_type: 'asset_current', company_id: sub.id });
   db = subReceivable.db;
