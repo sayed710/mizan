@@ -2785,6 +2785,7 @@ export function migrateAccountCompanyIds(db) {
   return { ...db, records: { ...db.records, 'account.account': nextAccounts } };
 }
 MIGRATIONS.push({ version: 93, name: 'account-company-ids', up: migrateAccountCompanyIds });
+MIGRATIONS.push({ version: 94, name: 'self-billing-mail-templates', up: ensureInvoiceMailTemplates });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

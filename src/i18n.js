@@ -4703,6 +4703,18 @@ const ar = {
   'Currency rate must be strictly positive': 'يجب أن يكون سعر الصرف موجباً بشكل قطعي',
   'Currency rate must be 1 for company-currency invoices': 'يجب أن يكون سعر الصرف 1 لفواتير عملة الشركة',
   'Currency rate is only valid on invoices and vendor bills': 'سعر الصرف صالح فقط للفواتير وفواتير الموردين',
+  'Self Billing': 'الفوترة الذاتية',
+  'Self Billing Credit Note': 'إشعار دائن للفوترة الذاتية',
+  'Draft Self Billing': 'مسودة الفوترة الذاتية',
+  'Cancelled Self Billing': 'فوترة ذاتية ملغاة',
+  'Draft Self Billing Credit Note': 'مسودة إشعار دائن للفوترة الذاتية',
+  'Cancelled Self Billing Credit Note': 'إشعار دائن للفوترة الذاتية ملغى',
+  'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.': 'هذا الدفتر مخصص لفواتير الفوترة الذاتية. سيتم إنشاء الفواتير باستخدام تسلسل مختلف لكل شريك.',
+  'Self Billing is only valid for sale and purchase journals': 'الفوترة الذاتية صالحة فقط لدفاتر المبيعات والمشتريات',
+  'A partner is required to compute the sequence number on a self-billing journal': 'يلزم تحديد الشريك لحساب الرقم التسلسلي في دفتر الفوترة الذاتية',
+  'Select a valid invoice report': 'اختر تقرير فاتورة صالحاً',
+  'Self Billing: Sending': 'الفوترة الذاتية: إرسال',
+  'Self Billing Credit Note: Sending': 'إشعار دائن للفوترة الذاتية: إرسال',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

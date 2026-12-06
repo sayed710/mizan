@@ -31,6 +31,7 @@ import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGua
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingDeducted, moveWithholdingNetResidual, moveWithholdingResidual, moveWithholdingTotal, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingTaxUseFor } from './withholding.js';
 import { productProperty } from './productconfig-helpers.js';
 import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
+import { INVOICE_PDF_REPORTS } from './invoiceReports.js';
 import { openActivitiesText } from './mail.js';
 import {
   batchSendAlerts,
@@ -38,7 +39,7 @@ import {
   defaultInvoiceMailTemplate,
   ensureInvoiceMailTemplates,
   invoicePdfAttachment,
-  isSalesDocument,
+  isSendableInvoice,
   moveTemplateContext,
   renderInvoiceMailTemplate,
   resolveMoveSelection,
@@ -96,6 +97,42 @@ export {
 
 /** Document MIME types accepted by the AI bill digitizer (/api/integrations/digitize). */
 export const BILL_DIGITIZE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
+
+/** Base document title for an account.move, accounting for self-billing purchase journals. */
+export function moveDocumentBaseTitle(move, db = null) {
+  if (!move) return '';
+  const journal = db && move.journal_id ? read(db, 'account.journal', move.journal_id) : null;
+  if (journal?.is_self_billing) {
+    if (move.move_type === 'in_invoice') return 'Self Billing';
+    if (move.move_type === 'in_refund') return 'Self Billing Credit Note';
+  }
+  return ({
+    in_invoice: 'Vendor Bill',
+    in_refund: 'Vendor Refund',
+    out_refund: 'Credit Note',
+    entry: 'Journal Entry',
+  })[move.move_type] ?? 'Customer Invoice';
+}
+
+/** Full print/PDF title prefix (including Draft/Cancelled state) for an account.move. */
+export function moveDocumentTitle(move, db = null) {
+  if (!move) return '';
+  const journal = db && move.journal_id ? read(db, 'account.journal', move.journal_id) : null;
+  if (journal?.is_self_billing && ['in_invoice', 'in_refund'].includes(move.move_type)) {
+    if (move.state === 'draft') {
+      return move.move_type === 'in_refund' ? 'Draft Self Billing Credit Note' : 'Draft Self Billing';
+    }
+    if (move.state === 'cancel') {
+      return move.move_type === 'in_refund' ? 'Cancelled Self Billing Credit Note' : 'Cancelled Self Billing';
+    }
+    return moveDocumentBaseTitle(move, db);
+  }
+  const stateTitles = {
+    draft: { out_invoice: 'Draft Invoice', out_refund: 'Draft Credit Note', in_invoice: 'Draft Bill', in_refund: 'Draft Refund' },
+    cancel: { out_invoice: 'Cancelled Invoice', out_refund: 'Cancelled Credit Note', in_invoice: 'Cancelled Bill', in_refund: 'Cancelled Refund' },
+  };
+  return stateTitles[move.state]?.[move.move_type] ?? moveDocumentBaseTitle(move, db);
+}
 
 /** Expected journal type for an invoice/bill/refund move_type, or null for miscellaneous entries. */
 export function expectedMoveJournalType(moveType) {
@@ -260,8 +297,73 @@ function journalSequenceGuard(db, before, after) {
   return duplicates ? 'Each journal sequence prefix must be unique' : null;
 }
 
+/** Starting sequence for a self-billing journal move ("<CODE><partnerId5>/<YYYY>/<MM>/0000", prefixed with "R" for dedicated refund sequences). */
+export function selfBillingStartingSequence(db, journal, move) {
+  if (!journal?.code?.trim()) {
+    throw new Error('Set a short code on the journal');
+  }
+  const partnerId = move?.partner_id;
+  const commPartnerId = partnerId ? (db ? commercialPartnerId(db, partnerId) : partnerId) : null;
+  if (!commPartnerId) {
+    throw new Error('A partner is required to compute the sequence number on a self-billing journal');
+  }
+  const seqDate = move.date ?? move.invoice_date ?? today();
+  const year = seqDate.slice(0, 4);
+  const month = seqDate.slice(5, 7);
+  const refund = isRefund(move) && Boolean(journal.refund_sequence);
+  const partnerPart = String(commPartnerId).padStart(5, '0');
+  return `${refund ? 'R' : ''}${journal.code}${partnerPart}/${year}/${month}/0000`;
+}
+
+/** Compute the next sequence name on a self-billing journal, isolated per commercial partner and month. */
+export function selfBillingSequenceName(db, journal, move) {
+  const starting = selfBillingStartingSequence(db, journal, move);
+  const basePrefix = starting.slice(0, -4);
+  const seqDate = move.date ?? move.invoice_date ?? today();
+  const commPartnerId = db ? commercialPartnerId(db, move.partner_id) : move.partner_id;
+  const refund = isRefund(move) && Boolean(journal.refund_sequence);
+  const matchesBucket = (candidate) => (
+    candidate.id !== move.id
+    && candidate.journal_id === journal.id
+    && (isInvoice(move) ? isInvoice(candidate) && (isRefund(candidate) && Boolean(journal.refund_sequence)) === refund : candidate.move_type === 'entry')
+    && (db ? sameCommercialPartner(db, candidate.partner_id, commPartnerId) : candidate.partner_id === commPartnerId)
+  );
+  if (journal.sequence_override_regex && db) {
+    return journalSequenceName(db, journal, seqDate, `${basePrefix}0001`, matchesBucket);
+  }
+  const moves = db?.records?.['account.move'] ?? [];
+  const existingNames = new Set(
+    moves
+      .filter((m) => m.id !== move.id && (m.company_id ?? 1) === (move.company_id ?? 1) && m.name && m.name !== '/')
+      .map((m) => m.name),
+  );
+  let maxSeq = 0;
+  for (const candidate of moves) {
+    if (!candidate.name || candidate.name === '/' || !matchesBucket(candidate)) continue;
+    if (!candidate.name.startsWith(basePrefix)) continue;
+    const suffix = candidate.name.slice(basePrefix.length);
+    if (!/^\d+$/.test(suffix)) continue;
+    const seqNum = Number(suffix);
+    if (Number.isSafeInteger(seqNum) && seqNum > maxSeq) maxSeq = seqNum;
+  }
+  let nextSeq = maxSeq + 1;
+  let result = `${basePrefix}${String(nextSeq).padStart(4, '0')}`;
+  while (existingNames.has(result)) {
+    nextSeq += 1;
+    result = `${basePrefix}${String(nextSeq).padStart(4, '0')}`;
+  }
+  return result;
+}
+
 /** Resolve the sequence prefix and next number field to use for posting an invoice or credit note. */
 export function journalInvoiceSequence(journal, move, db = null) {
+  if (journal?.is_self_billing) {
+    return {
+      name: selfBillingSequenceName(db, journal, move),
+      numberField: null,
+      nextNumber: null,
+    };
+  }
   const refund = isRefund(move) && Boolean(journal.refund_sequence);
   const prefixField = refund ? 'refund_sequence_prefix' : 'invoice_sequence_prefix';
   const numberField = refund ? 'refund_sequence_next_number' : 'invoice_sequence_next_number';
@@ -895,9 +997,14 @@ export function postMove(db, id, { autoPost = false } = {}) {
     }
     const journalErr = moveJournalError(db, { ...r, journal_id: journal }, r);
     if (journalErr) throw new Error(journalErr);
-  if (!journalRecord.code?.trim()) throw new Error('Set a short code on the journal');
+    if (!journalRecord.code?.trim()) throw new Error('Set a short code on the journal');
+    if (journalRecord.is_self_billing && (!r.partner_id || !commercialPartnerId(db, r.partner_id))) {
+      throw new Error('A partner is required to compute the sequence number on a self-billing journal');
+    }
     const year = (r.invoice_date ?? r.date ?? today()).slice(0, 4);
-    const name = enteredName ?? journalSequenceName(db, journalRecord, r.invoice_date ?? r.date ?? today(), nextName(db, 'account.move', `${journalRecord.code}/${year}/`), (candidate) => candidate.move_type === 'entry');
+    const name = enteredName ?? (journalRecord.is_self_billing
+      ? selfBillingSequenceName(db, journalRecord, r)
+      : journalSequenceName(db, journalRecord, r.invoice_date ?? r.date ?? today(), nextName(db, 'account.move', `${journalRecord.code}/${year}/`), (candidate) => candidate.move_type === 'entry'));
     if (postedBeforeSecuredChain(db, { ...r, state: 'posted', name, journal_id: journal }, r)) throw new Error(SECURED_ORDER_ERROR);
     if ((r.line_ids ?? []).some((line) => {
       const account = read(db, 'account.account', line.account_id);
@@ -953,6 +1060,9 @@ export function postMove(db, id, { autoPost = false } = {}) {
       }
     }
     return spawnRecurringMove(reversed, read(reversed, 'account.move', id));
+  }
+  if (journalRecord.is_self_billing && (!r.partner_id || !commercialPartnerId(db, r.partner_id))) {
+    throw new Error('A partner is required to compute the sequence number on a self-billing journal');
   }
   if (!r.partner_id) throw new Error(isPurchase(r) ? "The field 'Vendor' is required, please complete it to validate the Vendor Bill." : "The 'Customer' field is required to validate the invoice.\nYou probably don't want to explain to your auditor that you invoiced an invisible man :)");
   if (!(r.invoice_line_ids ?? []).length) throw new Error("Even magicians can't post nothing!");
@@ -1032,7 +1142,9 @@ export function postMove(db, id, { autoPost = false } = {}) {
     posted = write(bill.db, 'account.move', id, { intercompany_move_id: bill.id });
   }
   if (matchWarnings.length) posted = postNote(posted, 'account.move', id, `Purchase price mismatch: ${matchWarnings.map((line) => `${read(db, 'product', line.product_id)?.name ?? 'Unknown product'}, difference ${line.priceDifference}`).join('; ')}`);
-  posted = write(posted, 'account.journal', journal, { [sequence.numberField]: sequence.nextNumber + 1 });
+  if (sequence.numberField) {
+    posted = write(posted, 'account.journal', journal, { [sequence.numberField]: sequence.nextNumber + 1 });
+  }
   if (journalRecord.restrict_mode_hash_table) posted = secureEntries(posted, { throughMoveId: id });
   const deferred = createInvoiceDeferrals(posted, read(posted, 'account.move', id));
   if (isRefund(r) && r.reversed_entry_id) {
@@ -4694,6 +4806,15 @@ export const accountingModels = {
         );
         if (duplicate) return 'This vendor bill email alias is already used by another active journal';
       }
+      if (after.is_self_billing && !['sale', 'purchase'].includes(after.type)) {
+        return 'Self Billing is only valid for sale and purchase journals';
+      }
+      if (after.invoice_template_pdf_report_id != null && after.invoice_template_pdf_report_id !== '') {
+        const validReports = (accountingModels['account.journal']?.fields?.invoice_template_pdf_report_id?.options ?? INVOICE_PDF_REPORTS).map(([k]) => k);
+        if (!validReports.includes(after.invoice_template_pdf_report_id)) {
+          return 'Select a valid invoice report';
+        }
+      }
       return journalSequenceGuard(db, before, after) ?? secureHeadsGuard(db, before, after) ?? journalMethodLineGuard(db, before, after, vals);
     },
     protectDelete: (db, journal, staged) => ((journal.secure_chain_heads ?? []).length ? 'Journals with secure chains cannot be deleted' : null)
@@ -4717,6 +4838,17 @@ export const accountingModels = {
       refund_sequence: {
         type: 'boolean', label: 'Dedicated Credit Note Sequence',
         help: 'Check this box if you don\'t want to share the same sequence for invoices and credit notes made from this journal',
+      },
+      is_self_billing: {
+        type: 'boolean',
+        label: 'Self Billing',
+        help: 'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.',
+      },
+      invoice_template_pdf_report_id: {
+        type: 'selection',
+        label: 'Invoice report',
+        options: INVOICE_PDF_REPORTS,
+        hideWhen: () => (accountingModels['account.journal']?.fields?.invoice_template_pdf_report_id?.options ?? INVOICE_PDF_REPORTS).length <= 1,
       },
       payment_sequence: {
         type: 'boolean', label: 'Dedicated Payment Sequence',
@@ -4873,6 +5005,7 @@ export const accountingModels = {
     }),
     prepareCreate: (db, vals) => {
       let nextVals = { ...vals };
+      if (nextVals.invoice_template_pdf_report_id === '') nextVals.invoice_template_pdf_report_id = null;
       // createDefaults gives liquidity journals the active company only after this hook runs.
       const company_id = vals.company_id === undefined && isLiquidityJournal(vals) ? currentCompany(db) : vals.company_id;
       const forcedCurrency = journalForcedCurrencyId(db, { ...vals, company_id });
@@ -4888,6 +5021,9 @@ export const accountingModels = {
     },
     prepareWrite: (db, vals, before) => {
       let nextVals = { ...vals };
+      if ('invoice_template_pdf_report_id' in nextVals && nextVals.invoice_template_pdf_report_id === '') {
+        nextVals.invoice_template_pdf_report_id = null;
+      }
       const nextRecord = { ...before, ...vals };
       const currencyChanged = 'currency_id' in vals && (vals.currency_id ?? null) !== (before?.currency_id ?? null);
       const defaultAccountChanged = 'default_account_id' in vals && (vals.default_account_id ?? null) !== (before?.default_account_id ?? null);
@@ -4911,6 +5047,10 @@ export const accountingModels = {
         }
         if (nextVals.type !== 'purchase' && nextVals.vendor_bill_email_alias === undefined && before?.vendor_bill_email_alias) {
           nextVals.vendor_bill_email_alias = null;
+        }
+        if (!['sale', 'purchase'].includes(nextVals.type)) {
+          if (nextVals.is_self_billing === undefined && before?.is_self_billing) nextVals.is_self_billing = false;
+          if (nextVals.invoice_template_pdf_report_id === undefined && before?.invoice_template_pdf_report_id) nextVals.invoice_template_pdf_report_id = null;
         }
       }
       return { db, vals: nextVals };
@@ -4938,6 +5078,8 @@ export const accountingModels = {
           ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : {}),
           ...(r.type === 'bank' && !r.sepa_pain_version ? { sepa_pain_version: DEFAULT_SEPA_PAIN_VERSION } : r.type !== 'bank' && r.sepa_pain_version ? { sepa_pain_version: null } : {}),
           ...(r.type !== 'purchase' && r.vendor_bill_email_alias ? { vendor_bill_email_alias: null } : {}),
+          ...(!['sale', 'purchase'].includes(r.type) && r.is_self_billing ? { is_self_billing: false } : {}),
+          ...(!['sale', 'purchase'].includes(r.type) && r.invoice_template_pdf_report_id ? { invoice_template_pdf_report_id: null } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_type ? { invoice_reference_type: 'invoice' } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_model ? { invoice_reference_model: 'odoo' } : {}),
           payment_sequence: isLiquidityJournal(r),
@@ -5010,9 +5152,13 @@ export const accountingModels = {
           ...(cashOrBank ? ['profit_account_id', 'loss_account_id'] : []),
           ...(invoiced ? [
             'refund_sequence',
-            'invoice_sequence_prefix',
-            'invoice_sequence_next_number',
-            ...(j.refund_sequence ? ['refund_sequence_prefix', 'refund_sequence_next_number'] : []),
+            'is_self_billing',
+            ...(j.is_self_billing ? [] : [
+              'invoice_sequence_prefix',
+              'invoice_sequence_next_number',
+              ...(j.refund_sequence ? ['refund_sequence_prefix', 'refund_sequence_next_number'] : []),
+            ]),
+            'invoice_template_pdf_report_id',
           ] : []),
           ...(liquidity ? ['payment_sequence', 'default_for_payments'] : []),
         ];
@@ -5064,6 +5210,9 @@ export const accountingModels = {
     },
     prepareWrite: (db, vals, before) => {
       let nextVals = { ...vals };
+      if ('invoice_template_pdf_report_id' in nextVals && nextVals.invoice_template_pdf_report_id === '') {
+        nextVals.invoice_template_pdf_report_id = null;
+      }
       for (const field of ['taxable_supply_date', 'delivery_date']) {
         if (nextVals[field] === '') nextVals[field] = null;
       }
@@ -5223,6 +5372,10 @@ export const accountingModels = {
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
+      const postedJournal = after.state === 'posted' && after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+      if (postedJournal?.is_self_billing && (!after.partner_id || !commercialPartnerId(db, after.partner_id))) {
+        return 'A partner is required to compute the sequence number on a self-billing journal';
+      }
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
@@ -6144,7 +6297,7 @@ export const accountingModels = {
           label: 'Send',
           email: 'document',
           primary: (r) => !r.is_move_sent,
-          when: (r) => r.state === 'posted' && isSalesDocument(r),
+          when: (r, db) => r.state === 'posted' && isSendableInvoice(db, r),
           wizard: sendMovesWizard,
           run: runSendMoves,
         },
@@ -6209,7 +6362,7 @@ export const accountingModels = {
         { label: 'Cancel', when: (r) => r.state === 'draft' && !r.inalterable_hash, visible: (r) => isInvoice(r), run: cancelMove },
       ],
       ribbon: (r) => (r.state === 'cancel' ? 'Cancelled' : paymentState(r) === 'paid' ? 'Paid' : paymentState(r) === 'partial' ? 'Partial' : null),
-      subtitle: (r) => ({ in_invoice: 'Vendor Bill', in_refund: 'Vendor Refund', out_refund: 'Credit Note', entry: 'Journal Entry' })[r.move_type] ?? 'Customer Invoice',
+      subtitle: (r, db) => moveDocumentBaseTitle(r, db),
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables or vendor bill duplicates.
       banner: (r, db) => suggestBillAutopost(db, r) ? 'Automatically post future digitized bills from this vendor?' : null,

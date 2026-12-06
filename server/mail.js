@@ -4,7 +4,7 @@ import { postNote, read, write } from '../src/orm.js';
 import { ConflictError, applyDiff, diffDb } from '../src/sync.js';
 import { sendMail } from './smtp.js';
 import { deliverMailing } from './mailtrack.js';
-import { addressLines, documentCompany, documentTaxBreakdown, visibleTo } from '../src/models/company.js';
+import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId, visibleTo } from '../src/models/company.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { customerStatement } from '../src/models/reports.js';
 import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partnerFollowUp } from '../src/models/finance.js';
@@ -265,7 +265,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     let decodedAttachmentBytes = 0;
     for (const att of rawAttachments) {
       if (att?.kind === 'invoice_pdf') {
-        const pdfReportId = att.pdf_report_id || send.pdf_report_id || 'invoices';
+        const pdfReportId = att.pdf_report_id || send.pdf_report_id || effectiveInvoicePdfReportId(db, rec);
         if (!VALID_INVOICE_REPORTS.has(pdfReportId)) {
           return { status: 400, body: { error: 'Invalid invoice report' } };
         }
