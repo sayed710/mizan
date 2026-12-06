@@ -4349,20 +4349,27 @@ function normalizeAccountCodes(db, vals, before = null, { omitEmptyCompanyId = f
     codeMap = normalizeCodeByCompany(before?.code_by_company);
   }
 
+  const hasExistingMap = Boolean(before?.code_by_company && Object.keys(before.code_by_company).length > 0);
+  const isMultiCompanyAccount = effectiveIds.length > 1;
   // On direct `create`/`write` without explicit `code_by_company`, store `vals.code` under the active company
-  // (or primary company when active company isn't in `effectiveIds`), unless `fullRecord` is already merged (`sync`).
+  // only when the account spans multiple companies or already uses per-company codes (keep single-company seeds clean).
   const touchedDirectCode = !hasCodeMap && !hasMappings && 'code' in restVals && restVals.code !== undefined && !fullRecord;
-  if (touchedDirectCode && targetCid != null && !preserveRawMap) {
+  if (touchedDirectCode && targetCid != null && !preserveRawMap && (isMultiCompanyAccount || hasExistingMap)) {
     if (String(restVals.code) !== '') codeMap[String(targetCid)] = String(restVals.code);
     else delete codeMap[String(targetCid)];
   }
-  if (!before && !hasCodeMap && !hasMappings && fullRecord && targetCid != null && restVals.code && !preserveRawMap) {
+  if (!before && !hasCodeMap && !hasMappings && fullRecord && targetCid != null && restVals.code && !preserveRawMap && isMultiCompanyAccount) {
     codeMap[String(targetCid)] = String(restVals.code);
+  }
+  if (before && !hasCodeMap && !hasMappings && !touchedDirectCode && isMultiCompanyAccount && !hasExistingMap && before.code) {
+    const prevIds = accountCompanyIds(before);
+    const prevCid = prevIds[0] ?? activeDbCompanyId(db, 1);
+    codeMap[String(prevCid)] = String(before.code);
   }
 
   // Keep stored fallback `code` populated with the primary/first company's code when mappings define per-company codes.
   let baseCode = restVals.code;
-  if (!preserveRawMap && (hasMappings || hasCodeMap || touchedDirectCode)) {
+  if (!preserveRawMap && (hasMappings || hasCodeMap || (touchedDirectCode && (isMultiCompanyAccount || hasExistingMap)))) {
     const firstMapped = effectiveIds.map((id) => codeMap[String(id)]).find(Boolean)
       ?? Object.keys(codeMap).sort((a, b) => Number(a) - Number(b)).map((k) => codeMap[k]).find(Boolean);
     if (hasMappings) {
@@ -4409,7 +4416,7 @@ export const accountingModels = {
       name: { type: 'char', label: 'Account Name', required: true, tracking: true, placeholder: 'e.g. Current Assets' },
       display_name: { type: 'char', label: 'Display Name', compute: (r, db) => [r.code || accountPlaceholderCode(db, r), r.name].filter(Boolean).join(' ') },
       code_by_company: { type: 'json', label: 'Codes by Company', tracking: true },
-      placeholder_code: { type: 'char', label: 'Display code', compute: (r, db) => accountPlaceholderCode(db, r) },
+      placeholder_code: { type: 'char', label: 'Display code', lazy: true, compute: (r, db) => accountPlaceholderCode(db, r) },
       parent_id: {
         type: 'many2one',
         relation: 'account.account',
@@ -4420,16 +4427,17 @@ export const accountingModels = {
           && (!acc || accountsShareCompanyWithHierarchy(db, candidate, acc))
           && (!acc?.id || !isAccountDescendant(db, candidate.id, acc.id)),
       },
-      parent_path: { type: 'char', label: 'Parent Path', compute: (r, db) => accountParentPath(db, r) },
-      code_path: { type: 'char', label: 'Code Path', compute: (r, db) => accountFieldPath(db, r, 'code') },
-      name_path: { type: 'char', label: 'Name Path', compute: (r, db) => accountFieldPath(db, r, 'name') },
-      display_mapping_tab: { type: 'boolean', label: 'Display Mapping Tab', compute: (_r, db) => userCompaniesForMapping(db).length > 1 },
+      parent_path: { type: 'char', label: 'Parent Path', lazy: true, compute: (r, db) => accountParentPath(db, r) },
+      code_path: { type: 'char', label: 'Code Path', lazy: true, compute: (r, db) => accountFieldPath(db, r, 'code') },
+      name_path: { type: 'char', label: 'Name Path', lazy: true, compute: (r, db) => accountFieldPath(db, r, 'name') },
+      display_mapping_tab: { type: 'boolean', label: 'Display Mapping Tab', lazy: true, compute: (_r, db) => userCompaniesForMapping(db).length > 1 },
       code_mapping_ids: {
         type: 'one2many',
         label: 'Consolidation',
         editable: true,
         noAdd: true,
         noDelete: true,
+        lazy: true,
         compute: (r, db) => accountCodeMappings(db, r),
         fields: {
           company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
@@ -4503,6 +4511,7 @@ export const accountingModels = {
       },
     },
     onRead: (r, db, activeCompany) => {
+      if (!r?.code_by_company) return r;
       const resolved = accountCode(db, r, null, activeCompany);
       return resolved !== r.code ? { ...r, code: resolved } : r;
     },

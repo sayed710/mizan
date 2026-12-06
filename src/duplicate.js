@@ -54,14 +54,16 @@ export function duplicateValues(model, rec, db = null) {
     .map(([k, v]) => [k, def.fields[k]?.type === 'one2many' && Array.isArray(v) ? v.map((line) => editable(def.fields[k].fields ?? {}, line, line)) : v]));
   if (model === 'account.account' && db) {
     const companies = accountCompanyIds(rec);
-    if (companies.length > 0) {
+    const hasMap = Boolean(rec.code_by_company && Object.keys(rec.code_by_company).length > 0);
+    if (companies.length > 1 || hasMap) {
+      const targetCompanies = companies.length > 0 ? companies : Object.keys(rec.code_by_company).map(Number).filter((n) => n > 0);
       const cacheByRoot = new Map();
       const nextMap = {};
-      for (const cid of companies) {
+      for (const cid of targetCompanies) {
         const rootId = rootCompanyId(db, cid);
         if (Object.hasOwn(nextMap, String(rootId))) continue;
         const startCode = explicitAccountCode(db, rec, cid)
-          ?? explicitAccountCode(db, rec, companies[0])
+          ?? explicitAccountCode(db, rec, targetCompanies[0])
           ?? rec.code
           ?? '';
         if (!startCode) continue;
@@ -77,7 +79,7 @@ export function duplicateValues(model, rec, db = null) {
         || Object.values(nextMap).find(Boolean)
         || rec.code;
     } else if (rec.code) {
-      kept.code = searchNewAccountCode(db, rec.code, null, new Set([rec.code]));
+      kept.code = searchNewAccountCode(db, rec.code, companies[0] ?? null, new Set([rec.code]));
     }
   }
   if (model === 'account.move' && db) {

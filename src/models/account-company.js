@@ -68,12 +68,45 @@ export function accountsOverlapCompanies(a, b) {
   return idsA.some((id) => idsB.includes(id));
 }
 
+const companyMapCache = new WeakMap();
+const accountByIdCache = new WeakMap();
+
+function companyByIdMap(db) {
+  const companies = db?.records?.['res.company'];
+  if (!Array.isArray(companies) || !companies.length) return null;
+  let byId = companyMapCache.get(companies);
+  if (!byId) {
+    byId = new Map(companies.map((c) => [c.id, c]));
+    companyMapCache.set(companies, byId);
+  }
+  return byId;
+}
+
+function accountByIdMap(db) {
+  const records = db?.records?.['account.account'];
+  if (!Array.isArray(records) || !records.length) return null;
+  let byId = accountByIdCache.get(records);
+  if (!byId) {
+    byId = new Map(records.map((a) => [a.id, a]));
+    accountByIdCache.set(records, byId);
+  }
+  return byId;
+}
+
+function hasNonEmptyCodeMap(account) {
+  const map = account?.code_by_company;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
+  for (const k in map) {
+    if (Object.hasOwn(map, k) && map[k] != null && map[k] !== '') return true;
+  }
+  return false;
+}
+
 /** Root company ID for `companyId` by walking `res.company.parent_id` (cycle-safe). */
 export function rootCompanyId(db, companyId) {
   if (companyId == null || companyId === false) return null;
-  const companies = db?.records?.['res.company'] ?? [];
-  if (!companies.length) return companyId;
-  const byId = new Map(companies.map((c) => [c.id, c]));
+  const byId = companyByIdMap(db);
+  if (!byId) return companyId;
   let cur = byId.get(companyId);
   if (!cur) return companyId;
   const seen = new Set([cur.id]);
@@ -88,8 +121,8 @@ export function rootCompanyId(db, companyId) {
 export function isCompanyAncestor(db, ancestorId, companyId) {
   if (ancestorId == null || companyId == null) return false;
   if (ancestorId === companyId) return true;
-  const companies = db?.records?.['res.company'] ?? [];
-  const byId = new Map(companies.map((c) => [c.id, c]));
+  const byId = companyByIdMap(db);
+  if (!byId) return false;
   let cur = byId.get(companyId);
   const seen = new Set();
   while (cur && !seen.has(cur.id)) {
@@ -170,6 +203,7 @@ export function explicitAccountCode(db, account, companyId) {
 /** Resolve an account's effective code in `companyId` (falling back to its base `code`). */
 export function accountCode(db, account, companyId = null, fallbackActive = null) {
   if (!account) return '';
+  if (!hasNonEmptyCodeMap(account)) return account.code ?? '';
   const cid = companyId ?? activeDbCompanyId(db, fallbackActive);
   const explicit = explicitAccountCode(db, account, cid);
   if (explicit != null && explicit !== '') return explicit;
@@ -181,18 +215,18 @@ export function codeForUniqueness(db, account, companyId) {
   if (!account) return null;
   const explicit = explicitAccountCode(db, account, companyId);
   if (explicit != null && explicit !== '') return explicit;
-  if (account.code_by_company && Object.keys(account.code_by_company).length > 0) return null;
+  if (hasNonEmptyCodeMap(account)) return null;
   return account.code || null;
 }
 
 /** Compute Odoo-style `placeholder_code`: active company's code, else `"<first company code> (<company name>)"`. */
 export function accountPlaceholderCode(db, account, companyId = null, fallbackActive = null) {
   if (!account) return '';
+  if (!hasNonEmptyCodeMap(account)) return account.code ?? '';
   const cid = companyId ?? activeDbCompanyId(db, fallbackActive);
   const explicit = explicitAccountCode(db, account, cid);
   if (explicit != null && explicit !== '') return explicit;
   const map = account.code_by_company;
-  if (!map || Object.keys(map).length === 0) return account.code ?? '';
   const companies = db?.records?.['res.company'] ?? [];
   const ids = [...accountCompanyIds(account)].sort((a, b) => a - b);
   for (const cId of ids) {
@@ -225,8 +259,9 @@ export function accountCodeMappings(db, account) {
 /** Ancestor chain `[root, ..., parent, account]` from stored `account.account` records (cycle-safe). */
 export function accountParentChain(db, account) {
   if (!account) return [];
-  const records = db?.records?.['account.account'] ?? [];
-  const byId = new Map(records.map((a) => [a.id, a]));
+  if (!account.parent_id) return [account];
+  const byId = accountByIdMap(db);
+  if (!byId) return [account];
   const chain = [account];
   const seen = new Set(account.id != null ? [account.id] : []);
   let cur = account;
@@ -242,12 +277,13 @@ export function accountParentChain(db, account) {
 /** Odoo `_parent_store` style path `"1/5/12/"` from root down to `account.id`. */
 export function accountParentPath(db, account) {
   if (!account?.id) return '';
+  if (!account.parent_id) return `${account.id}/`;
   return `${accountParentChain(db, account).map((a) => a.id).join('/')}/`;
 }
 
 /** Hierarchy depth (0 for root accounts) derived from `parent_path` or parent chain. */
 export function accountHierarchyDepth(db, account) {
-  if (!account) return 0;
+  if (!account || !account.parent_id) return 0;
   if (typeof account.parent_path === 'string' && account.parent_path) {
     return Math.max(0, account.parent_path.split('/').filter(Boolean).length - 1);
   }
@@ -256,6 +292,10 @@ export function accountHierarchyDepth(db, account) {
 
 /** Compute `"A / B"` path of `fieldName` (`code` or `name`) across the account's parent chain. */
 export function accountFieldPath(db, account, fieldName, fallbackActive = null) {
+  if (!account) return '';
+  if (!account.parent_id) {
+    return fieldName === 'code' ? accountCode(db, account, null, fallbackActive) : (account[fieldName] ?? '');
+  }
   const chain = accountParentChain(db, account);
   if (!chain.length) return '';
   const values = chain.map((node) => (

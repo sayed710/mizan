@@ -26,12 +26,22 @@ export const setActiveCompany = (id) => { activeCompany = Number(id) || null; };
 export const getActiveCompany = () => activeCompany;
 const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (r.company_id ?? 1) === activeCompany;
 
+const computedFieldsCache = new WeakMap();
+const getComputedFields = (fields) => {
+  let cached = computedFieldsCache.get(fields);
+  if (!cached) {
+    cached = Object.entries(fields).filter(([, f]) => f.compute);
+    computedFieldsCache.set(fields, cached);
+  }
+  return cached;
+};
+
 /**
  * Computed fields are evaluated on read, except `lazy` ones (expensive, rarely shown): those are non-enumerable
  * getters evaluated on first access, so ordinary lookups never pay for them and spreads/serialisation skip them.
  */
 const withComputed = (fields, r, db, onRead = null) => {
-  const computed = Object.entries(fields).filter(([, f]) => f.compute);
+  const computed = getComputedFields(fields);
   if (!computed.length && !onRead) return r;
   let out = { ...r };
   if (onRead) out = onRead(out, db, activeCompany) ?? out;
@@ -526,7 +536,9 @@ export function referenceTo(db, model, ids) {
 export function unlink(db, model, ids) {
   assertWritable(model);
   const drop = new Set(ids);
-  const afterDeleteDb = { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) } };
+  const afterDeleteDb = model === 'account.account'
+    ? { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) } }
+    : undefined;
   const blocked = (db.records[model] ?? []).filter((r) => drop.has(r.id)).map((r) => models[model].protectDelete?.(db, r, afterDeleteDb)).find(Boolean);
   if (blocked) throw new Error(blocked);
   const removed = (db.records[model] ?? []).filter((r) => drop.has(r.id));
