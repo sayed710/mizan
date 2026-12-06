@@ -1,4 +1,4 @@
-import { accountCompanyIds, accountInCompany } from './account-company.js';
+import { accountCode, accountCompanyIds, accountInCompany, codeForUniqueness } from './account-company.js';
 import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
@@ -757,7 +757,7 @@ export function createCompany(db, vals, legacyMain = false) {
     next = chart.db;
     const byCode = chart.installedByCode;
     const ensureAccount = (code, vals) => {
-      const existing = (next.records['account.account'] ?? []).find((a) => a.code === code && accountInCompany(a, res.id, { allowShared: false }));
+      const existing = (next.records['account.account'] ?? []).find((a) => (codeForUniqueness(next, a, res.id) ?? accountCode(next, a, res.id)) === code && accountInCompany(a, res.id, { allowShared: false }));
       if (existing) return existing.id;
       const created = create(next, 'account.account', { code, ...vals, company_id: res.id });
       next = created.db;
@@ -953,6 +953,7 @@ export const companyModels = {
     label: 'Companies',
     fields: {
       name: { type: 'char', label: 'Company Name', required: true },
+      sequence: { type: 'integer', label: 'Sequence' },
       chart_template: { type: 'selection', label: 'Fiscal Localization', options: CHART_TEMPLATE_OPTIONS },
       group_analytic_accounting: { type: 'boolean', label: 'Analytic Accounting' },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Company Contact' },

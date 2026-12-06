@@ -182,6 +182,7 @@ test('account.account form renders Balance header, code+name title, and Accounti
       'Tags',
       'Allow Reconciliation',
       'Active',
+      'Parent Account',
       'Deferred',
       'Deferred Account',
       'Create Asset',

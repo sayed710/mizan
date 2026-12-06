@@ -417,11 +417,14 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     }
   }
   const companies = targetCompanyIds(db, report, group, options);
+  const evalDb = companies.length === 1 && db?.settings?.current_company_id !== companies[0]
+    ? { ...db, settings: { ...db.settings, current_company_id: companies[0] } }
+    : db;
   const analyticIds = options?.analyticAccountIds;
   const reviewMode = reportReviewMode(period, options);
-  const items = resolveReportItems(db, report, period, companies, { analyticAccountIds: analyticIds, reviewMode });
+  const items = resolveReportItems(evalDb, report, period, companies, { analyticAccountIds: analyticIds, reviewMode });
   const columns = ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
-  const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: analyticIds }) : [{ key: 'all', label: '', weight: () => 1 }];
+  const buckets = group ? groupBuckets(evalDb, group, items, { analyticAccountIds: analyticIds }) : [{ key: 'all', label: '', weight: () => 1 }];
   const needEarnings = report.line_ids.some((l) => /^earnings:/i.test(String(l.formula ?? '').trim()));
   const bucketState = buckets.map((bucket) => {
     const weight = group ? bucket.weight : null;
@@ -430,16 +433,16 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     if (report.show_debit || report.show_credit) {
       for (const item of weightedItems) {
         const entry = debitCreditByAccount.get(item.account_id) ?? { debit: 0, credit: 0 };
-        entry.debit += reportingBookedAmount(db, item, Number(item.debit) || 0);
-        entry.credit += reportingBookedAmount(db, item, Number(item.credit) || 0);
+        entry.debit += reportingBookedAmount(evalDb, item, Number(item.debit) || 0);
+        entry.credit += reportingBookedAmount(evalDb, item, Number(item.credit) || 0);
         debitCreditByAccount.set(item.account_id, entry);
       }
     }
     return {
       bucket,
-      accountRows: balances(db, weightedItems),
+      accountRows: balances(evalDb, weightedItems),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode }) : null,
+      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode }) : null,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));
