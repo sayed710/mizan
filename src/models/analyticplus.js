@@ -131,7 +131,10 @@ const canonicalDistribution = (distribution) => {
     const key = canonicalKey(id);
     totals.set(key, (totals.get(key) ?? 0) + share);
   }
-  return [...totals.entries()].sort(([a], [b]) => a.localeCompare(b));
+  return [...totals.entries()]
+    .map(([key, total]) => [key, Number(total.toFixed(6))])
+    .filter(([, total]) => total > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
 };
 
 /** Whether two analytic distributions allocate exactly the same plans and shares. */

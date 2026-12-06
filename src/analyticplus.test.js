@@ -198,6 +198,7 @@ test('seed and timesheet fields, defaults, views and hours remain compatible', (
 test('sameDistribution treats reordered compound keys and entry order as equivalent', () => {
   assert.equal(sameDistribution({ '1,2': 100 }, { '2,1': 100 }), true);
   assert.equal(sameDistribution({ '10,2': 60, 3: 40 }, { 3: 40, '2,10': 60 }), true);
+  assert.equal(sameDistribution({ '1,2': 0.1, '2,1': 0.2 }, { '1,2': 0.3 }), true);
   assert.equal(sameDistribution({ '1,2': 100 }, { 1: 100 }), false);
   assert.equal(sameDistribution({ '1,2': 60 }, { '2,1': 40 }), false);
 });

@@ -230,6 +230,19 @@ test('confirmed loan accepts reordered account ids in compound analytic_distribu
   assert.throws(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: { [`${high},${low}`]: 50, [low]: 50 } }), /running loan/);
 });
 
+test('confirmed loan accepts equivalent fractional compound shares despite floating-point sum drift', () => {
+  const base = modernLoan();
+  const regionsPlan = search(base.db, 'account.analytic.plan').find((p) => p.name === 'Regions');
+  const regionAcc = create(base.db, 'account.analytic.account', { name: 'Region North', plan_id: regionsPlan.id });
+  const splitDist = { [`${base.a1},${regionAcc.id}`]: 0.1, [`${regionAcc.id},${base.a1}`]: 0.2 };
+  const mergedDist = { [`${base.a1},${regionAcc.id}`]: 0.3 };
+
+  const draftDb = write(regionAcc.db, 'account.loan', base.id, { analytic_distribution: splitDist });
+  const runningDb = confirmLoan(draftDb, read(draftDb, 'account.loan', base.id));
+  assert.doesNotThrow(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: mergedDist }));
+  assert.throws(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: { [`${base.a1},${regionAcc.id}`]: 0.4 } }), /running loan/);
+});
+
 test('Finding 2: loan guard validates asset_group_id existence and company, and group guard blocks company change when linked to a loan', () => {
   const { db, id } = modernLoan();
   assert.throws(() => write(db, 'account.loan', id, { asset_group_id: 99999 }), /does not exist/);
