@@ -5,6 +5,7 @@ import { promptedAmount, today } from './common.js';
 import { postEntry } from './ledger.js';
 import { cents } from '../money.js';
 import { postMove } from './accounting.js';
+import { sameDistribution } from './analyticplus.js';
 import { t } from '../i18n.js';
 
 const monthEnd = (y, m) => `${y}-${String(m).padStart(2, '0')}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
@@ -305,6 +306,7 @@ export function confirmLoan(db, loan) {
 function confirmModernLoan(db, loan) {
   const generatedFromTerms = !loan.line_ids?.length;
   const lines = loanBalances(generatedFromTerms ? board(loan) : loan.line_ids);
+  const dist = loan.analytic_distribution ?? null;
   let next = db;
   const generated = lines.map((line, i) => {
     if (loan.skip_until_date && line.date < loan.skip_until_date) return { ...line, posted: false, move_id: null, generated_move_ids: [] };
@@ -321,7 +323,7 @@ function confirmModernLoan(db, loan) {
     }
     const payment = postEntry(next, { ...common, ref: `${loan.name} ${line.date.slice(0, 7)}`, lines: [
       { account: loan.short_term_account_id, debit: line.principal, partner_id: loan.lender_id ?? undefined },
-      { account: loan.expense_account_id, debit: line.interest, partner_id: loan.lender_id ?? undefined },
+      { account: loan.expense_account_id, debit: line.interest, partner_id: loan.lender_id ?? undefined, ...(dist ? { analytic_distribution: dist } : {}) },
       { account: loan.bank_account_id, credit: line.payment, partner_id: loan.lender_id ?? undefined },
     ] });
     next = payment.db; ids.push(payment.id);
@@ -354,13 +356,14 @@ export function postDueLines(db, loan, upTo = today()) {
     const complete = line_ids.every((line) => line.posted || (loan.skip_until_date && line.date < loan.skip_until_date));
     return write(next, 'account.loan', loan.id, { line_ids, state: complete ? 'closed' : 'running' });
   }
+  const dist = loan.analytic_distribution ?? null;
   const { db: next, line_ids } = (loan.line_ids ?? []).reduce((acc, l) => {
     if (l.posted || l.date > upTo) return { ...acc, line_ids: [...acc.line_ids, l] };
     const { db: booked, id } = postEntry(acc.db, {
       journal: loan.journal_id, company: loan.company_id, date: l.date, ref: `${loan.name} ${l.date.slice(0, 7)}`,
       lines: [
         { account: loan.principal_account_id, debit: l.principal, partner_id: loan.lender_id ?? undefined },
-        { account: loan.interest_account_id, debit: l.interest, partner_id: loan.lender_id ?? undefined },
+        { account: loan.interest_account_id, debit: l.interest, partner_id: loan.lender_id ?? undefined, ...(dist ? { analytic_distribution: dist } : {}) },
         { account: loan.bank_account_id, credit: l.payment, partner_id: loan.lender_id ?? undefined },
       ],
     });
@@ -430,9 +433,11 @@ export const loanModels = {
       long_term_account_id: { type: 'many2one', relation: 'account.account', label: 'Long-term Liability Account', readonly: (r) => r?.state && r.state !== 'draft' },
       short_term_account_id: { type: 'many2one', relation: 'account.account', label: 'Short-term Liability Account', readonly: (r) => r?.state && r.state !== 'draft' },
       expense_account_id: { type: 'many2one', relation: 'account.account', label: 'Interest Expense Account', readonly: (r) => r?.state && r.state !== 'draft' },
+      asset_group_id: { type: 'many2one', relation: 'account.asset.group', label: 'Asset Group', readonly: (r) => r?.state && r.state !== 'draft', domain: (g, r) => (g.company_id ?? 1) === (r?.company_id ?? 1) },
+      analytic_distribution: { type: 'distribution', label: 'Analytic Distribution', readonly: (r) => r?.state && r.state !== 'draft' },
       amount: { type: 'monetary', label: 'Amount Borrowed', readonly: (r) => r?.state && r.state !== 'draft' },
       interest: { type: 'monetary', label: 'Total Interest', readonly: (r) => r?.state && r.state !== 'draft' },
-      start_date: { type: 'date', label: 'Start Date', readonly: (r) => r?.state && r.state !== 'draft' },
+      start_date: { type: 'date', label: 'Loan Date', readonly: (r) => r?.state && r.state !== 'draft', importLabels: ['Start Date'] },
       skip_until_date: { type: 'date', label: 'Skip Until Date', readonly: (r) => r?.state && r.state !== 'draft' },
       close_date: { type: 'date', label: 'Closing Date', readonly: true, hideWhen: (r) => !r?.close_date },
       duration: { type: 'integer', label: 'Duration (months)', readonly: (r) => r?.state && r.state !== 'draft' },
@@ -487,8 +492,18 @@ export const loanModels = {
       if (before?.state === 'closed' && modern(before) && (r.state !== 'closed' || r.close_date !== before.close_date)) {
         return 'A closed loan cannot be reopened';
       }
+      // Validate asset_group_id: must exist and belong to the loan's company
+      if (r.asset_group_id != null && r.asset_group_id !== '') {
+        const group = read(db, 'account.asset.group', r.asset_group_id);
+        if (!group) return 'Selected asset group does not exist';
+        if ((group.company_id ?? 1) !== (r.company_id ?? 1)) return 'Asset group must belong to the loan company';
+      }
       if (modern(r) && r.state === 'running' && before?.state !== 'running' && !generatedLoanEntriesValid(db, r)) {
         return 'Generated loan entries do not match the schedule';
+      }
+      if (before && (['running', 'closed'].includes(before.state) || before.receipt_move_id)
+        && !sameDistribution(r.analytic_distribution, before.analytic_distribution)) {
+        return 'Cannot change a running loan schedule or accounts';
       }
       if (before && ['running', 'closed'].includes(before.state) && modern(before)) {
         if (before.state === 'running' && !['running', 'closed'].includes(r.state)) return 'Cannot change a running loan schedule or accounts';
@@ -499,7 +514,8 @@ export const loanModels = {
         if (oldLines.length !== newLines.length || oldLines.some((line, i) => {
           const { posted: oldPosted, ...oldRest } = line; const { posted: newPosted, ...newRest } = newLines[i] ?? {};
           const keys = new Set([...Object.keys(oldRest), ...Object.keys(newRest)]);
-          return [...keys].some((key) => JSON.stringify(oldRest[key]) !== JSON.stringify(newRest[key])) || (oldPosted && !newPosted)
+          return [...keys].some((key) => JSON.stringify(oldRest[key]) !== JSON.stringify(newRest[key]))
+            || (oldPosted && !newPosted)
             || (!oldPosted && newPosted && !(newRest.generated_move_ids ?? []).every((id) => read(db, 'account.move', id)?.state === 'posted'));
         })) return 'Cannot change a running loan schedule or accounts';
         if (before.state === 'running' && r.state === 'closed') {
@@ -548,7 +564,7 @@ export const loanModels = {
         { label: 'Cancel', when: (r) => r.state === 'draft', vals: { state: 'cancelled' } },
       ],
       title: 'name',
-      groups: [['lender_id', 'amount', 'interest'], ['journal_id', 'bank_account_id', 'long_term_account_id', 'short_term_account_id', 'expense_account_id', 'principal_account_id', 'interest_account_id', 'company_id'], ['start_date', 'skip_until_date', 'close_date', 'duration', 'interest_rate', 'method'], ['outstanding_balance', 'total_interest', 'amount_borrowed_difference', 'interest_difference', 'duration_difference']],
+      groups: [['lender_id', 'amount', 'interest'], ['journal_id', 'bank_account_id', 'long_term_account_id', 'short_term_account_id', 'expense_account_id', 'principal_account_id', 'interest_account_id', 'asset_group_id', 'analytic_distribution', 'company_id'], ['start_date', 'skip_until_date', 'close_date', 'duration', 'interest_rate', 'method'], ['outstanding_balance', 'total_interest', 'amount_borrowed_difference', 'interest_difference', 'duration_difference']],
       tabs: [{ label: 'Amortization Schedule', fields: ['line_ids'] }],
       chatter: true,
     },

@@ -1826,7 +1826,17 @@ export function assetMoveKinds(db) {
 export const assetModels = {
   'account.asset.group': {
     label: 'Asset Groups',
-    guard: (db, before, group) => before && before.company_id !== group.company_id && (db.records['account.asset'] ?? []).some((asset) => asset.asset_group_id === group.id && (asset.company_id ?? 1) !== (group.company_id ?? 1)) ? 'Asset group must belong to the asset company' : null,
+    guard: (db, before, group) => {
+      if (before && (before.company_id ?? 1) !== (group.company_id ?? 1)) {
+        if ((db.records['account.asset'] ?? []).some((asset) => asset.asset_group_id === group.id && (asset.company_id ?? 1) !== (group.company_id ?? 1))) {
+          return 'Asset group must belong to the asset company';
+        }
+        if ((db.records['account.loan'] ?? []).some((loan) => loan.asset_group_id === group.id && (loan.company_id ?? 1) !== (group.company_id ?? 1))) {
+          return 'Asset group must belong to the loan company';
+        }
+      }
+      return null;
+    },
     fields: { name: { type: 'char', label: 'Name', required: true }, company_id: { type: 'many2one', relation: 'res.company', label: 'Company', required: true } },
     list: ['name', 'company_id'],
     form: { title: 'name', groups: [['name', 'company_id']] },
