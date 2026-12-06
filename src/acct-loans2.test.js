@@ -215,6 +215,21 @@ test('Finding 1: analytic_distribution is immutable by content on confirmed mode
   assert.deepEqual(read(legacyClosedDb, 'account.loan', legacy.id).analytic_distribution, legacyDist);
 });
 
+test('confirmed loan accepts reordered account ids in compound analytic_distribution keys while refusing real changes', () => {
+  const base = modernLoan();
+  const regionsPlan = search(base.db, 'account.analytic.plan').find((p) => p.name === 'Regions');
+  const regionAcc = create(base.db, 'account.analytic.account', { name: 'Region North', plan_id: regionsPlan.id });
+  const [low, high] = base.a1 < regionAcc.id ? [base.a1, regionAcc.id] : [regionAcc.id, base.a1];
+  const initialDist = { [`${low},${high}`]: 100 };
+  const reorderedDist = { [`${high},${low}`]: 100 };
+
+  const draftDb = write(regionAcc.db, 'account.loan', base.id, { analytic_distribution: initialDist });
+  const runningDb = confirmLoan(draftDb, read(draftDb, 'account.loan', base.id));
+  assert.doesNotThrow(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: reorderedDist }));
+  assert.throws(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: { [low]: 100 } }), /running loan/);
+  assert.throws(() => write(runningDb, 'account.loan', base.id, { analytic_distribution: { [`${high},${low}`]: 50, [low]: 50 } }), /running loan/);
+});
+
 test('Finding 2: loan guard validates asset_group_id existence and company, and group guard blocks company change when linked to a loan', () => {
   const { db, id } = modernLoan();
   assert.throws(() => write(db, 'account.loan', id, { asset_group_id: 99999 }), /does not exist/);

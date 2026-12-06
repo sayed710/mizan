@@ -6,7 +6,7 @@ import { seed } from './seed.js';
 import { defaultTaxRepartitionLines } from './models/taxes.js';
 import { moreModels } from './models/more.js';
 import { postMove } from './models/accounting.js';
-import { analyticPlusModels, normalizeDistribution, distributionOfLine, analyticLinesForMove, postAnalytic, removeAnalytic, analyticBalance, budgetReport, checkMandatoryPlans } from './models/analyticplus.js';
+import { analyticPlusModels, normalizeDistribution, distributionOfLine, analyticLinesForMove, postAnalytic, removeAnalytic, analyticBalance, budgetReport, checkMandatoryPlans, sameDistribution } from './models/analyticplus.js';
 
 /** Test fixture: set fields directly, as stored data, without the workflow rules. */
 const force = (db, model, id, vals) => ({ ...db, records: { ...db.records, [model]: db.records[model].map((r) => (r.id === id ? { ...r, ...vals } : r)) } });
@@ -193,4 +193,11 @@ test('seed and timesheet fields, defaults, views and hours remain compatible', (
   assert.equal(line.employee_id, 1);
   assert.equal(line.category, 'timesheet');
   assert.equal(line.amount, 0);
+});
+
+test('sameDistribution treats reordered compound keys and entry order as equivalent', () => {
+  assert.equal(sameDistribution({ '1,2': 100 }, { '2,1': 100 }), true);
+  assert.equal(sameDistribution({ '10,2': 60, 3: 40 }, { 3: 40, '2,10': 60 }), true);
+  assert.equal(sameDistribution({ '1,2': 100 }, { 1: 100 }), false);
+  assert.equal(sameDistribution({ '1,2': 60 }, { '2,1': 40 }), false);
 });

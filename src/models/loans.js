@@ -5,6 +5,7 @@ import { promptedAmount, today } from './common.js';
 import { postEntry } from './ledger.js';
 import { cents } from '../money.js';
 import { postMove } from './accounting.js';
+import { sameDistribution } from './analyticplus.js';
 import { t } from '../i18n.js';
 
 const monthEnd = (y, m) => `${y}-${String(m).padStart(2, '0')}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
@@ -122,9 +123,6 @@ function instalments(opening, months, rate, method) {
 const rateOf = (loan) => (Number(loan.interest_rate) || 0) / 12 / 100;
 const board = (loan) => loanBalances(amortization(loan)).map((l) => ({ ...l, posted: false, move_id: null }));
 const modern = (loan) => Boolean(loan.long_term_account_id || loan.short_term_account_id || loan.expense_account_id);
-const distributionKey = (value) => JSON.stringify(
-  Object.entries(value && typeof value === 'object' && !Array.isArray(value) ? value : {}).sort(([a], [b]) => a.localeCompare(b)),
-);
 
 function postingConfig(db, loan) {
   const company = loan.company_id ?? 1;
@@ -504,7 +502,7 @@ export const loanModels = {
         return 'Generated loan entries do not match the schedule';
       }
       if (before && (['running', 'closed'].includes(before.state) || before.receipt_move_id)
-        && distributionKey(r.analytic_distribution) !== distributionKey(before.analytic_distribution)) {
+        && !sameDistribution(r.analytic_distribution, before.analytic_distribution)) {
         return 'Cannot change a running loan schedule or accounts';
       }
       if (before && ['running', 'closed'].includes(before.state) && modern(before)) {
