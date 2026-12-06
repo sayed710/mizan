@@ -1,0 +1,561 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import { inflateSync } from 'node:zlib';
+import { setupDom, find } from './test-support/dom.js';
+import { create, read, search, write } from './orm.js';
+import { seed } from './seed.js';
+import { migrate, SCHEMA_VERSION } from './migrations.js';
+import { applyDiff, diffDb } from './sync.js';
+import {
+  creditNote,
+  defaultInvoiceMailTemplate,
+  moveDocumentBaseTitle,
+  moveDocumentTitle,
+  postMove,
+  runSendMoves,
+  selfBillingStartingSequence,
+  sendMovesWizard,
+} from './models/accounting.js';
+import { accountId } from './models/ledger.js';
+import { INVOICE_PDF_REPORTS, effectiveInvoicePdfReportId } from './models/company.js';
+import { models } from './models/index.js';
+import { translate } from './i18n.js';
+import { generateInvoicePdf } from '../server/invoicePdf.js';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
+
+const textOf = (node) => (node.nodeType === 3 ? node.nodeValue : (node.childNodes ?? []).map(textOf).join(''));
+const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+
+function readPdfLiteralString(txt, startParen) {
+  const bytes = [];
+  let depth = 1;
+  let i = startParen + 1;
+  while (i < txt.length && depth > 0) {
+    const ch = txt[i++];
+    if (ch === '\\') {
+      const nxt = txt[i++];
+      if (nxt === 'n') bytes.push(10);
+      else if (nxt === 'r') bytes.push(13);
+      else if (nxt === 't') bytes.push(9);
+      else if (nxt === 'b') bytes.push(8);
+      else if (nxt === 'f') bytes.push(12);
+      else if (nxt >= '0' && nxt <= '7') {
+        let oct = nxt;
+        while (txt[i] >= '0' && txt[i] <= '7' && oct.length < 3) oct += txt[i++];
+        bytes.push(parseInt(oct, 8));
+      } else if (nxt !== undefined) {
+        bytes.push(nxt.charCodeAt(0));
+      }
+    } else if (ch === '(') {
+      depth++;
+      bytes.push(ch.charCodeAt(0));
+    } else if (ch === ')') {
+      depth--;
+      if (depth > 0) bytes.push(ch.charCodeAt(0));
+    } else {
+      bytes.push(ch.charCodeAt(0));
+    }
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = '';
+    for (let j = 2; j < bytes.length; j += 2) out += String.fromCharCode((bytes[j] << 8) | bytes[j + 1]);
+    return out;
+  }
+  return Buffer.from(bytes).toString('latin1');
+}
+
+function inspectPdfText(pdfBuffer) {
+  const raw = pdfBuffer.toString('latin1');
+  const cmaps = new Map();
+  const pageFontRefs = {};
+  const contentStreams = [];
+  for (const m of raw.matchAll(/(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g)) {
+    const objId = m[1];
+    const body = m[2];
+    if (body.includes('/Font <<')) {
+      for (const fm of body.matchAll(/\/(F\d+)\s+(\d+)\s+0\s+R/g)) pageFontRefs[fm[1]] = fm[2];
+    }
+    if (body.includes('/ToUnicode')) {
+      const um = /\/ToUnicode\s+(\d+)\s+0\s+R/.exec(body);
+      if (um) pageFontRefs[`obj_${objId}`] = um[1];
+    }
+    if (!body.includes('stream\n') || !body.includes('\nendstream')) continue;
+    const objStart = pdfBuffer.indexOf(Buffer.from(m[0].slice(0, 40), 'latin1'));
+    const rawStart = pdfBuffer.indexOf(Buffer.from('stream\n', 'latin1'), objStart) + 7;
+    const rawEnd = pdfBuffer.indexOf(Buffer.from('\nendstream', 'latin1'), rawStart);
+    let data = pdfBuffer.subarray(rawStart, rawEnd);
+    if (body.includes('/FlateDecode')) data = inflateSync(data);
+    const txt = data.toString('latin1');
+    if (txt.includes('begincmap')) {
+      const cmap = new Map();
+      for (const rm of txt.matchAll(/<([0-9a-f]+)>\s+<([0-9a-f]+)>\s+\[([^\]]+)\]/gi)) {
+        let cid = parseInt(rm[1], 16);
+        for (const gm of rm[3].matchAll(/<([0-9a-f]*)>/gi)) {
+          let u = '';
+          for (let i = 0; i < gm[1].length; i += 4) u += String.fromCodePoint(parseInt(gm[1].slice(i, i + 4), 16));
+          cmap.set(cid.toString(16).padStart(4, '0').toLowerCase(), u);
+          cid++;
+        }
+      }
+      for (const bm of txt.matchAll(/beginbfchar([\s\S]*?)endbfchar/gi)) {
+        for (const pm of bm[1].matchAll(/<([0-9a-f]+)>\s+<([0-9a-f]*)>/gi)) {
+          let u = '';
+          for (let i = 0; i < pm[2].length; i += 4) u += String.fromCodePoint(parseInt(pm[2].slice(i, i + 4), 16));
+          cmap.set(pm[1].toLowerCase(), u);
+        }
+      }
+      cmaps.set(objId, cmap);
+    } else if (txt.includes('BT') && (txt.includes('TJ') || txt.includes('/ActualText'))) {
+      contentStreams.push(txt);
+    }
+  }
+  const actualTexts = [];
+  const chunks = [];
+  for (const stream of contentStreams) {
+    let idx = 0;
+    while ((idx = stream.indexOf('/ActualText', idx)) !== -1) {
+      const paren = stream.indexOf('(', idx);
+      if (paren === -1) break;
+      actualTexts.push(readPdfLiteralString(stream, paren));
+      idx = paren + 1;
+    }
+    let activeFont = null;
+    for (const token of stream.matchAll(/\/(F\d+)\s+[\d.]+\s+Tf|<([0-9a-f]+)>|\[([^\]]+)\]\s*TJ/gi)) {
+      if (token[1]) activeFont = token[1];
+      else {
+        const fontObj = pageFontRefs[activeFont];
+        const cmap = cmaps.get(pageFontRefs[`obj_${fontObj}`]);
+        const hexParts = token[3] ? [...token[3].matchAll(/<([0-9a-f]+)>/gi)].map((x) => x[1]) : [token[2]];
+        let decoded = '';
+        for (const hex of hexParts) {
+          for (let i = 0; i < hex.length; i += 4) {
+            decoded += cmap?.get(hex.slice(i, i + 4).toLowerCase()) ?? '';
+          }
+        }
+        if (decoded) chunks.push(decoded);
+      }
+    }
+  }
+  return actualTexts.length ? actualTexts.join(' ') : chunks.join(' ');
+}
+
+function makeSelfBillingJournal(db, opts = {}) {
+  const expenseAcc = accountId(db, '600000', 1);
+  return create(db, 'account.journal', {
+    name: opts.name ?? 'Self Billing Bills',
+    code: opts.code ?? 'BILL',
+    type: opts.type ?? 'purchase',
+    company_id: 1,
+    default_account_id: expenseAcc,
+    is_self_billing: opts.is_self_billing ?? true,
+    refund_sequence: opts.refund_sequence ?? false,
+    ...(opts.invoice_template_pdf_report_id !== undefined
+      ? { invoice_template_pdf_report_id: opts.invoice_template_pdf_report_id }
+      : {}),
+  });
+}
+
+test('account.journal.is_self_billing field metadata, form visibility, and diff-verifiable guard', () => {
+  const jDef = models['account.journal'];
+  const sbField = jDef.fields.is_self_billing;
+  assert.equal(sbField.type, 'boolean');
+  assert.equal(sbField.label, 'Self Billing');
+  assert.equal(
+    sbField.help,
+    'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.',
+  );
+
+  // Shown only on sale and purchase journal forms.
+  const tabFields = (type) => jDef.form.tabs({ type }).flatMap((tb) => (tb.groups ?? []).flatMap((g) => (Array.isArray(g) ? g : g.fields ?? [])));
+  assert.ok(tabFields('sale').includes('is_self_billing'));
+  assert.ok(tabFields('purchase').includes('is_self_billing'));
+  for (const type of ['bank', 'cash', 'credit', 'general']) {
+    assert.ok(!tabFields(type).includes('is_self_billing'), `${type} journal must not show is_self_billing`);
+  }
+
+  let db = seed();
+  // Seeded journals do not carry extra default keys.
+  for (const j of db.records['account.journal']) {
+    assert.equal('is_self_billing' in j, false);
+    assert.equal('invoice_template_pdf_report_id' in j, false);
+  }
+
+  // Guard rejects is_self_billing on non-sale/non-purchase journals both via ORM and via sync.applyDiff.
+  assert.throws(
+    () => create(db, 'account.journal', { name: 'Bad SB', code: 'BADSB', type: 'general', is_self_billing: true }),
+    /sale and purchase journals/i,
+  );
+  const gen = create(db, 'account.journal', { name: 'Misc', code: 'MSC2', type: 'general', company_id: 1 });
+  db = gen.db;
+  const forged = { ...db, records: { ...db.records, 'account.journal': db.records['account.journal'].map((j) => (j.id === gen.id ? { ...j, is_self_billing: true } : j)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged)), /sale and purchase journals/i);
+
+  // Changing type away from purchase via onchange clears is_self_billing and invoice_template_pdf_report_id.
+  const sb = makeSelfBillingJournal(db, { code: 'SBCLR', invoice_template_pdf_report_id: 'invoices_without_payment' });
+  const changed = jDef.onchange({ ...read(sb.db, 'account.journal', sb.id), type: 'general' }, 'type', sb.db);
+  assert.equal(changed.is_self_billing, false);
+  assert.equal(changed.invoice_template_pdf_report_id, null);
+});
+
+test('self-billing sequencing is isolated per commercial partner and month, and refuses missing partner', () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+
+  const p1Res = create(db, 'res.partner', { name: 'Vendor Parent', supplier_rank: 1, email: 'v1@example.com' });
+  const p1ContactRes = create(p1Res.db, 'res.partner', { name: 'Vendor Child Contact', parent_id: p1Res.id, email: 'c1@example.com' });
+  const p2Res = create(p1ContactRes.db, 'res.partner', { name: 'Other Vendor', supplier_rank: 1, email: 'v2@example.com' });
+  db = p2Res.db;
+
+  // Give the self-billing journal a unique code (BILL is already used by seeded purchase journal).
+  const sbRes = makeSelfBillingJournal(db, { code: 'SBILL', refund_sequence: true });
+  db = sbRes.db;
+  const journal = read(db, 'account.journal', sbRes.id);
+
+  // Starting sequence helper matches "<CODE><commercial partner id 5-padded>/<year>/<month>/0000"
+  const p1Pad = String(p1Res.id).padStart(5, '0');
+  const p2Pad = String(p2Res.id).padStart(5, '0');
+  assert.equal(
+    selfBillingStartingSequence(db, journal, { move_type: 'in_invoice', partner_id: p1ContactRes.id, date: '2026-12-06' }),
+    `SBILL${p1Pad}/2026/12/0000`,
+  );
+  assert.equal(
+    selfBillingStartingSequence(db, journal, { move_type: 'in_refund', partner_id: p1Res.id, date: '2026-12-06' }),
+    `RSBILL${p1Pad}/2026/12/0000`,
+  );
+
+  const postBill = (currentDb, { partnerId, date, moveType = 'in_invoice', journalId = sbRes.id }) => {
+    const created = create(currentDb, 'account.move', {
+      move_type: moveType,
+      journal_id: journalId,
+      partner_id: partnerId,
+      invoice_date: date,
+      date,
+      invoice_line_ids: [{ name: 'Consulting', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+    });
+    return { db: postMove(created.db, created.id), id: created.id };
+  };
+
+  // Partner 1 in 2026-12 -> 0001
+  const b1 = postBill(db, { partnerId: p1Res.id, date: '2026-12-05' });
+  db = b1.db;
+  assert.equal(read(db, 'account.move', b1.id).name, `SBILL${p1Pad}/2026/12/0001`);
+
+  // Child contact of Partner 1 in 2026-12 shares Partner 1's commercial partner sequence -> 0002
+  const b2 = postBill(db, { partnerId: p1ContactRes.id, date: '2026-12-10' });
+  db = b2.db;
+  assert.equal(read(db, 'account.move', b2.id).name, `SBILL${p1Pad}/2026/12/0002`);
+
+  // Partner 2 in 2026-12 starts independently at 0001
+  const b3 = postBill(db, { partnerId: p2Res.id, date: '2026-12-12' });
+  db = b3.db;
+  assert.equal(read(db, 'account.move', b3.id).name, `SBILL${p2Pad}/2026/12/0001`);
+
+  // Partner 1 in next month (2027-01) starts independently at 0001
+  const b4 = postBill(db, { partnerId: p1Res.id, date: '2027-01-03' });
+  db = b4.db;
+  assert.equal(read(db, 'account.move', b4.id).name, `SBILL${p1Pad}/2027/01/0001`);
+
+  // Partner 1 back in 2026-12 continues from 0002 -> 0003
+  const b5 = postBill(db, { partnerId: p1Res.id, date: '2026-12-20' });
+  db = b5.db;
+  assert.equal(read(db, 'account.move', b5.id).name, `SBILL${p1Pad}/2026/12/0003`);
+
+  // Refund on journal with refund_sequence=true uses RSBILL...0001
+  const r1 = creditNote(db, read(db, 'account.move', b1.id), { date: '2026-12-21', journal_id: sbRes.id });
+  db = postMove(r1.db, r1.id);
+  assert.equal(read(db, 'account.move', r1.id).name, `RSBILL${p1Pad}/2026/12/0001`);
+
+  // Posting without a partner is refused by both postMove and sync.applyDiff
+  const noPartner = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    invoice_date: '2026-12-22',
+    date: '2026-12-22',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 50, account_id: expenseAcc, tax: 0 }],
+  });
+  assert.throws(
+    () => postMove(noPartner.db, noPartner.id),
+    /partner is required/i,
+  );
+  const forgedPosted = {
+    ...noPartner.db,
+    records: {
+      ...noPartner.db.records,
+      'account.move': noPartner.db.records['account.move'].map((m) => (m.id === noPartner.id ? { ...m, state: 'posted', name: 'FORGED/1' } : m)),
+    },
+  };
+  assert.throws(() => applyDiff(noPartner.db, diffDb(noPartner.db, forgedPosted)), /partner is required/i);
+
+  // Sync applyDiff succeeds for a valid self-billing post and does not mutate journal sequence counters.
+  const b6Draft = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sbRes.id,
+    partner_id: p2Res.id,
+    invoice_date: '2026-12-25',
+    date: '2026-12-25',
+    invoice_line_ids: [{ name: 'Sync item', qty: 1, price_unit: 75, account_id: expenseAcc, tax: 0 }],
+  });
+  const b6Posted = postMove(b6Draft.db, b6Draft.id);
+  const synced = applyDiff(b6Draft.db, diffDb(b6Draft.db, b6Posted));
+  assert.equal(read(synced, 'account.move', b6Draft.id).name, `SBILL${p2Pad}/2026/12/0002`);
+
+  // Normal purchase journal numbering remains unchanged.
+  const normalJournal = search(db, 'account.journal').find((j) => j.code === 'BILL');
+  const norm = postBill(db, { partnerId: p1Res.id, date: '2026-12-06', journalId: normalJournal.id });
+  assert.match(read(norm.db, 'account.move', norm.id).name, /^BILL\/2026\/\d{5}$/);
+});
+
+test('self-billing document titles in form subtitle, PrintDoc, PDF, and Send wizard mail templates', async () => {
+  let db = seed();
+  const expenseAcc = accountId(db, '600000', 1);
+  const vendor = create(db, 'res.partner', { name: 'Self-Billing Supplier', supplier_rank: 1, email: 'supplier@example.com' });
+  db = vendor.db;
+
+  const sb = makeSelfBillingJournal(db, { code: 'SB', refund_sequence: true });
+  db = sb.db;
+  const normalBillJournal = search(db, 'account.journal').find((j) => j.code === 'BILL');
+
+  const billRes = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: sb.id,
+    partner_id: vendor.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Freelance Dev', qty: 1, price_unit: 500, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(billRes.db, billRes.id);
+  const bill = read(db, 'account.move', billRes.id);
+
+  const refundRes = creditNote(db, bill, { date: '2026-12-07', journal_id: sb.id });
+  db = postMove(refundRes.db, refundRes.id);
+  const refund = read(db, 'account.move', refundRes.id);
+
+  // Normal bill stays Vendor Bill
+  const normalBillRes = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    journal_id: normalBillJournal.id,
+    partner_id: vendor.id,
+    invoice_date: '2026-12-06',
+    date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Supplies', qty: 1, price_unit: 100, account_id: expenseAcc, tax: 0 }],
+  });
+  db = postMove(normalBillRes.db, normalBillRes.id);
+  const normalBill = read(db, 'account.move', normalBillRes.id);
+
+  assert.equal(models['account.move'].form.subtitle(bill, db), 'Self Billing');
+  assert.equal(models['account.move'].form.subtitle(refund, db), 'Self Billing Credit Note');
+  assert.equal(models['account.move'].form.subtitle(normalBill, db), 'Vendor Bill');
+  assert.equal(moveDocumentBaseTitle(bill, db), 'Self Billing');
+  assert.equal(moveDocumentBaseTitle(refund, db), 'Self Billing Credit Note');
+  assert.equal(moveDocumentTitle(bill, db), 'Self Billing');
+  assert.equal(moveDocumentTitle(refund, db), 'Self Billing Credit Note');
+
+  // FormView subtitle & PrintDoc DOM rendering
+  const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { PrintDoc } = await import('./views/PrintDoc.jsx');
+  const { FormView } = await import('./views/FormView.jsx');
+  await initStore();
+  await React.act(async () => commit(db));
+
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => root.render(React.createElement(FormView, {
+      model: 'account.move',
+      id: bill.id,
+      leaf: { label: 'Vendor Bills', model: 'account.move', domain: (r) => r.move_type === 'in_invoice' },
+      base: '#/accounting/bills',
+      params: new URLSearchParams(),
+    })));
+    const subtitleEl = find(host, (n) => props(n)?.className === 'subtitle');
+    assert.equal(textOf(subtitleEl), 'Self Billing');
+
+    await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: bill.id, preview: true })));
+    assert.ok(textOf(host).includes(`Self Billing ${bill.name}`));
+
+    await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: refund.id, preview: true })));
+    assert.ok(textOf(host).includes(`Self Billing Credit Note ${refund.name}`));
+  } finally {
+    await React.act(async () => root.unmount());
+  }
+
+  // Server PDF generation in English and Arabic
+  const billPdfEn = inspectPdfText(await generateInvoicePdf(db, bill, { lang: 'en' }));
+  assert.ok(billPdfEn.includes(`Self Billing ${bill.name}`));
+  const refundPdfEn = inspectPdfText(await generateInvoicePdf(db, refund, { lang: 'en' }));
+  assert.ok(refundPdfEn.includes(`Self Billing Credit Note ${refund.name}`));
+
+  const billPdfAr = inspectPdfText(await generateInvoicePdf(db, bill, { lang: 'ar' }));
+  assert.ok(billPdfAr.includes('الفوترة الذاتية'));
+  const refundPdfAr = inspectPdfText(await generateInvoicePdf(db, refund, { lang: 'ar' }));
+  assert.ok(refundPdfAr.includes('إشعار دائن للفوترة الذاتية'));
+
+  // Send wizard & mail templates: self-billing bills & refunds use self-billing templates; normal bills still refused
+  const billTpl = defaultInvoiceMailTemplate(db, bill);
+  const refundTpl = defaultInvoiceMailTemplate(db, refund);
+  assert.equal(billTpl.name, 'Self Billing: Sending');
+  assert.equal(refundTpl.name, 'Self Billing Credit Note: Sending');
+
+  const billWiz = sendMovesWizard(db, bill);
+  assert.equal(billWiz.fields.find((f) => f.name === 'template_id').default, billTpl.id);
+  assert.ok(billWiz.fields.find((f) => f.name === 'subject').default.includes(`Self Billing ${bill.name}`));
+
+  const refundWiz = sendMovesWizard(db, refund);
+  assert.equal(refundWiz.fields.find((f) => f.name === 'template_id').default, refundTpl.id);
+  assert.ok(refundWiz.fields.find((f) => f.name === 'subject').default.includes(`Self Billing Credit Note ${refund.name}`));
+
+  const sendBtn = models['account.move'].form.buttons.find((b) => b.label === 'Send');
+  assert.equal(sendBtn.when(bill, db), true);
+  assert.equal(sendBtn.when(refund, db), true);
+  assert.equal(sendBtn.when(normalBill, db), false);
+  assert.throws(() => sendMovesWizard(db, normalBill), /self-billing/i);
+
+  const sendOut = runSendMoves(db, [bill.id, refund.id], { email: true, download: false, live: true });
+  assert.equal(sendOut.emailPayloads[bill.id].template_id, billTpl.id);
+  assert.equal(sendOut.emailPayloads[refund.id].template_id, refundTpl.id);
+});
+
+test('account.journal.invoice_template_pdf_report_id overrides company invoice report in PrintDoc, PDF, and Send wizard', async () => {
+  let db = seed();
+  // Enable ZATCA QR on company 1 so invoices vs invoices_without_payment produce an observable QR difference.
+  db = write(db, 'res.company', 1, {
+    vat: '300000000000003',
+    invoice_qr: 'zatca',
+    invoice_pdf_report_id: 'invoices',
+  });
+  const partner = create(db, 'res.partner', { name: 'Report Customer', customer_rank: 1, email: 'rc@example.com' });
+  db = partner.db;
+  const incomeAcc = accountId(db, '400000', 1);
+
+  // Field metadata & visibility when > 1 layout exists vs <= 1 layout
+  const jFields = models['account.journal'].fields;
+  const reportField = jFields.invoice_template_pdf_report_id;
+  assert.equal(reportField.label, 'Invoice report');
+  assert.deepEqual(reportField.options, INVOICE_PDF_REPORTS);
+  assert.equal(reportField.hideWhen(), false, 'Shown when more than one invoice PDF layout exists');
+
+  const savedOptions = reportField.options;
+  try {
+    reportField.options = [['invoices', 'Invoices']];
+    assert.equal(reportField.hideWhen(), true, 'Hidden when only one invoice PDF layout exists');
+  } finally {
+    reportField.options = savedOptions;
+  }
+
+  // Guard rejects invalid report values (including via sync.applyDiff)
+  assert.throws(
+    () => create(db, 'account.journal', { name: 'Bad Rpt', code: 'BRPT', type: 'sale', company_id: 1, default_account_id: incomeAcc, invoice_template_pdf_report_id: 'bogus_layout' }),
+    /valid invoice report/i,
+  );
+
+  // Journal configured with invoices_without_payment overrides company default ('invoices')
+  const jNoPayRes = create(db, 'account.journal', {
+    name: 'No Payment QR Sales',
+    code: 'SNPQ',
+    type: 'sale',
+    company_id: 1,
+    default_account_id: incomeAcc,
+    invoice_sequence_prefix: 'SNPQ/',
+    invoice_sequence_next_number: 1,
+    refund_sequence_prefix: 'RSNPQ/',
+    refund_sequence_next_number: 1,
+    invoice_template_pdf_report_id: 'invoices_without_payment',
+  });
+  db = jNoPayRes.db;
+
+  const invNoPayRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    journal_id: jNoPayRes.id,
+    partner_id: partner.id,
+    invoice_date: '2026-12-06',
+    invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 200, account_id: incomeAcc, tax: 14 }],
+  });
+  db = postMove(invNoPayRes.db, invNoPayRes.id);
+  const invNoPay = read(db, 'account.move', invNoPayRes.id);
+
+  assert.equal(effectiveInvoicePdfReportId(db, invNoPay), 'invoices_without_payment');
+  const sendSpec = sendMovesWizard(db, invNoPay);
+  assert.equal(sendSpec.fields.find((f) => f.name === 'pdf_report_id').default, 'invoices_without_payment');
+  assert.equal(sendSpec.fields.find((f) => f.name === 'attachments').default[0].pdf_report_id, 'invoices_without_payment');
+
+  const noQrPdfText = inspectPdfText(await generateInvoicePdf(db, invNoPay, { lang: 'en' }));
+  assert.ok(!noQrPdfText.includes('Scan to verify this invoice'), 'Journal report invoices_without_payment omits QR in PDF');
+
+  // PrintDoc also omits QR when journal sets invoices_without_payment
+  const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { PrintDoc } = await import('./views/PrintDoc.jsx');
+  await initStore();
+  await React.act(async () => commit(db));
+
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: invNoPay.id, preview: true })));
+    assert.equal(find(host, (n) => n.tagName?.toLowerCase() === 'svg'), null, 'PrintDoc omits QR SVG when journal report is invoices_without_payment');
+
+    // Journal configured with 'invoices' overrides company default 'invoices_without_payment'
+    let db2 = write(db, 'res.company', 1, { invoice_pdf_report_id: 'invoices_without_payment' });
+    db2 = write(db2, 'account.journal', jNoPayRes.id, { invoice_template_pdf_report_id: 'invoices' });
+    assert.equal(effectiveInvoicePdfReportId(db2, invNoPay), 'invoices');
+    const qrPdfText = inspectPdfText(await generateInvoicePdf(db2, invNoPay, { lang: 'en' }));
+    assert.ok(qrPdfText.includes('Scan to verify this invoice'), 'Journal report invoices overrides company invoices_without_payment');
+    await React.act(async () => commit(db2));
+    await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: invNoPay.id, preview: true })));
+    assert.ok(find(host, (n) => n.tagName?.toLowerCase() === 'svg'), 'PrintDoc renders QR SVG when journal report overrides company');
+  } finally {
+    await React.act(async () => root.unmount());
+  }
+});
+
+test('migration 94 seeds self-billing mail templates and Arabic translations exist for new labels/messages', () => {
+  const db = seed();
+  assert.equal(SCHEMA_VERSION, 94);
+  const pre94 = {
+    ...db,
+    schema_version: 93,
+    records: {
+      ...db.records,
+      'mail.template': (db.records['mail.template'] ?? []).filter(
+        (t) => !['self_billing_invoice_sending', 'self_billing_credit_note_sending'].includes(t.code),
+      ),
+    },
+  };
+  const migrated = migrate(pre94, SCHEMA_VERSION);
+  assert.equal(migrated.schema_version, 94);
+  assert.ok(search(migrated, 'mail.template').some((t) => t.code === 'self_billing_invoice_sending'));
+  assert.ok(search(migrated, 'mail.template').some((t) => t.code === 'self_billing_credit_note_sending'));
+  assert.equal(migrate(migrated, SCHEMA_VERSION), migrated);
+
+  const requiredArabic = [
+    'Self Billing',
+    'Self Billing Credit Note',
+    'Draft Self Billing',
+    'Cancelled Self Billing',
+    'Draft Self Billing Credit Note',
+    'Cancelled Self Billing Credit Note',
+    'This journal is for self-billing invoices. Invoices will be created using a different sequence per partner.',
+    'Self Billing is only valid for sale and purchase journals',
+    'A partner is required to compute the sequence number on a self-billing journal',
+    'Invoice report',
+    'Select a valid invoice report',
+    'Self Billing: Sending',
+    'Self Billing Credit Note: Sending',
+  ];
+  for (const label of requiredArabic) {
+    const ar = translate(label, 'ar');
+    assert.notEqual(ar, label, `Missing Arabic translation for: ${label}`);
+    assert.match(ar, /[\u0600-\u06FF]/, `Expected Arabic characters for: ${label}`);
+  }
+});

@@ -9,7 +9,8 @@ import { paymentReceiptData, paymentRemittanceLines } from '../models/pay.js';
 import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
-import { documentCompany, addressLines, documentTaxBreakdown } from '../models/company.js';
+import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
+import { moveDocumentTitle } from '../models/accounting.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../models/terms.js';
@@ -44,11 +45,11 @@ const isProformaMove = (r, isProforma = false) => Boolean(
 // Document layouts per model: which fields form the header block and which one2many holds the lines.
 const LAYOUTS = {
   'account.move': {
-    title: (r, isProforma = false) => {
+    title: (r, isProforma = false, db = null) => {
       if (isProformaMove(r, isProforma)) {
         return t('Proforma Invoice');
       }
-      return t(({ draft: { out_invoice: 'Draft Invoice', out_refund: 'Draft Credit Note', in_invoice: 'Draft Bill', in_refund: 'Draft Refund' }, cancel: { out_invoice: 'Cancelled Invoice', out_refund: 'Cancelled Credit Note', in_invoice: 'Cancelled Bill', in_refund: 'Cancelled Refund' } })[r.state]?.[r.move_type] ?? models['account.move'].form.subtitle(r));
+      return t(moveDocumentTitle(r, db));
     },
     lines: 'invoice_line_ids',
     info: ['invoice_date', 'invoice_date_due', 'delivery_date', 'ref', 'invoice_origin', 'payment_reference', 'incoterm_id', 'incoterm_location'],
@@ -288,6 +289,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
   const company = documentCompany(db, rec);
   const qrSettings = invoiceQrSettingsForCompany(db, company);
   const isProformaInvoice = model === 'account.move' && isProformaMove(rec, proforma);
+  const effectiveReport = model === 'account.move' ? effectiveInvoicePdfReportId(db, rec, report) : report;
   const partner = read(db, layout.partnerModel ?? 'res.partner', rec[layout.partner ?? 'partner_id']);
   const taxBreakdown = model === 'account.move' ? documentTaxBreakdown(db, rec, rec[layout.lines] ?? []) : [];
   const lineDef = def.fields[layout.lines];
@@ -314,7 +316,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
           </address>
         )}
       </header>
-      <h1>{layout.title(rec, proforma)} {rec.name && rec.name !== '/' && !(model === 'account.move' && rec.state === 'draft' && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(rec.move_type)) ? rec.name : ''}</h1>
+      <h1>{layout.title(rec, proforma, db)} {rec.name && rec.name !== '/' && !(model === 'account.move' && rec.state === 'draft' && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(rec.move_type)) ? rec.name : ''}</h1>
       <dl className="paper-info">
         {layout.info.filter((f) => rec[f] && !def.fields[f]?.hideWhen?.(rec, db)).map((f) => (
           <div key={f}><dt>{t(def.fields[f].label)}</dt><dd>{def.fields[f].type === 'date' ? formatDate(rec[f]) : display(db, def.fields[f], rec[f], rec)}</dd></div>
@@ -374,7 +376,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
           );
         })()}
       </dl>
-      {model === 'account.move' && !['without_payment', 'invoices_without_payment'].includes(report) && <PaymentQr db={db} company={company} settings={qrSettings} move={rec} />}
+      {model === 'account.move' && !['without_payment', 'invoices_without_payment'].includes(effectiveReport) && <PaymentQr db={db} company={company} settings={qrSettings} move={rec} />}
       {model === 'account.move' && (() => {
         const term = rec.invoice_payment_term_id && read(db, 'account.payment.term', rec.invoice_payment_term_id);
         const note = invoiceTermNote(db, rec) && <p className="paper-note">{invoiceTermNote(db, rec)}</p>;

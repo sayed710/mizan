@@ -1,8 +1,8 @@
 // Genuine Unicode/RTL-capable PDF 1.4 generator for account.move invoice/credit note reports.
-import { models } from '../src/models/index.js';
 import { read } from '../src/orm.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
-import { addressLines, documentCompany, documentTaxBreakdown } from '../src/models/company.js';
+import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../src/models/company.js';
+import { moveDocumentTitle } from '../src/models/accounting.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
 import { invoiceTaxLegalNotes, isSectionOrNote, lineTaxDisplay } from '../src/models/taxes.js';
@@ -24,20 +24,17 @@ function formatMoneyAmount(db, rec, currency, value) {
   return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function moveTitle(rec, tr = (s) => s) {
-  const stateTitles = {
-    draft: { out_invoice: 'Draft Invoice', out_refund: 'Draft Credit Note', in_invoice: 'Draft Bill', in_refund: 'Draft Refund' },
-    cancel: { out_invoice: 'Cancelled Invoice', out_refund: 'Cancelled Credit Note', in_invoice: 'Cancelled Bill', in_refund: 'Cancelled Refund' },
-  };
-  const base = tr(stateTitles[rec.state]?.[rec.move_type] ?? models['account.move'].form.subtitle(rec));
+function moveTitle(rec, tr = (s) => s, db = null) {
+  const base = tr(moveDocumentTitle(rec, db));
   const showName = rec.name && rec.name !== '/' && !(rec.state === 'draft' && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(rec.move_type));
   return showName ? `${base} ${rec.name}` : base;
 }
 
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
-export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', company = null, lang = 'en' } = {}) {
+export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = 'en' } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
+  const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
   const isRtl = lang === 'ar';
   const tr = (label, vars) => translate(label, lang, vars);
   const currency = documentCurrency(db, move);
@@ -93,7 +90,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
   // Document Title
   const titleX = isRtl ? PAGE_W - MARGIN_X : MARGIN_X;
   const textAlign = isRtl ? 'right' : 'left';
-  pdf.drawText(titleX, pdf.y, moveTitle(move, tr), { size: 16, bold: true, color: dark, align: textAlign });
+  pdf.drawText(titleX, pdf.y, moveTitle(move, tr, db), { size: 16, bold: true, color: dark, align: textAlign });
   pdf.y += 22;
 
   // Header info fields (matching PrintDoc LAYOUTS['account.move'].info)
@@ -304,7 +301,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = 'invoices', c
   }
 
   // Payment QR Code (omitted for without_payment / invoices_without_payment reports, matching PrintDoc.jsx)
-  if (!WITHOUT_PAYMENT_REPORTS.has(pdfReportId)) {
+  if (!WITHOUT_PAYMENT_REPORTS.has(resolvedReportId)) {
     const qrSettings = invoiceQrSettingsForCompany(db, docCompany);
     let qrPayload;
     try {

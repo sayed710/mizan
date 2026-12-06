@@ -1,11 +1,11 @@
 import { create, read, write } from '../orm.js';
 import { commercialPartnerId, total } from './common.js';
-import { currentCompany, documentCompany, INVOICE_PDF_REPORTS } from './company.js';
+import { currentCompany, documentCompany, effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './company.js';
 import { renderTemplate } from './mailing.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../money.js';
 import { LANGUAGES, lang as currentUiLang } from '../i18n.js';
 
-export { INVOICE_PDF_REPORTS };
+export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
 const EMAIL_ADDRESS_RE = /^[^@\s<>,;"]{1,64}@[^@\s<>,;"]{1,190}$/;
 
 export const INVOICE_SEND_TEMPLATE_SPECS = [
@@ -67,9 +67,72 @@ export const INVOICE_SEND_TEMPLATE_SPECS = [
     ].join('\n'),
     attachments: [],
   },
+  {
+    code: 'self_billing_invoice_sending',
+    name: 'Self Billing: Sending',
+    model: 'account.move',
+    subject: '{{ object.company_id.name }} — Self Billing {{ object.name }}',
+    body: [
+      'Dear {{ object.partner_id.name }},',
+      '',
+      'Please find attached self-billing invoice {{ object.name }} for a total amount of {{ object.amount_total }}.',
+      'Due date: {{ object.invoice_date_due }}.',
+      '',
+      'Thank you for your business.',
+      '',
+      'Best regards,',
+      '{{ object.company_id.name }}',
+    ].join('\n'),
+    subject_ar: '{{ object.company_id.name }} — الفوترة الذاتية {{ object.name }}',
+    body_ar: [
+      'عزيزي {{ object.partner_id.name }}،',
+      '',
+      'يرجى التكرم بالاطلاع على مستند الفوترة الذاتية المرفق رقم {{ object.name }} بمبلغ إجمالي قدره {{ object.amount_total }}.',
+      'تاريخ الاستحقاق: {{ object.invoice_date_due }}.',
+      '',
+      'نشكركم على تعاملكم معنا.',
+      '',
+      'مع أطيب التحيات،',
+      '{{ object.company_id.name }}',
+    ].join('\n'),
+    attachments: [],
+  },
+  {
+    code: 'self_billing_credit_note_sending',
+    name: 'Self Billing Credit Note: Sending',
+    model: 'account.move',
+    subject: '{{ object.company_id.name }} — Self Billing Credit Note {{ object.name }}',
+    body: [
+      'Dear {{ object.partner_id.name }},',
+      '',
+      'Please find attached self-billing credit note {{ object.name }} for a total amount of {{ object.amount_total }}.',
+      '',
+      'Thank you for your business.',
+      '',
+      'Best regards,',
+      '{{ object.company_id.name }}',
+    ].join('\n'),
+    subject_ar: '{{ object.company_id.name }} — إشعار دائن للفوترة الذاتية {{ object.name }}',
+    body_ar: [
+      'عزيزي {{ object.partner_id.name }}،',
+      '',
+      'يرجى التكرم بالاطلاع على الإشعار الدائن للفوترة الذاتية المرفق رقم {{ object.name }} بمبلغ إجمالي قدره {{ object.amount_total }}.',
+      '',
+      'نشكركم على تعاملكم معنا.',
+      '',
+      'مع أطيب التحيات،',
+      '{{ object.company_id.name }}',
+    ].join('\n'),
+    attachments: [],
+  },
 ];
 
 export const isSalesDocument = (r) => Boolean(r && ['out_invoice', 'out_refund', 'out_receipt'].includes(r.move_type));
+export const isSelfBillingDocument = (db, r) => Boolean(
+  r && ['in_invoice', 'in_refund'].includes(r.move_type)
+  && db && r.journal_id && read(db, 'account.journal', r.journal_id)?.is_self_billing
+);
+export const isSendableInvoice = (db, r) => isSalesDocument(r) || isSelfBillingDocument(db, r);
 
 export function isValidEmailAddress(email) {
   return EMAIL_ADDRESS_RE.test(String(email ?? '').trim());
@@ -116,7 +179,7 @@ export function resolveSendMoves(db, moveOrIds) {
   if (moves.some((m) => m.state !== 'posted')) {
     throw new Error("You can't generate invoices that are not posted.");
   }
-  if (moves.some((m) => !isSalesDocument(m))) {
+  if (moves.some((m) => !isSendableInvoice(db, m))) {
     throw new Error('You can only generate sales documents or purchase documents for self-billing.');
   }
   return moves;
@@ -149,6 +212,17 @@ export function defaultInvoiceMailTemplate(db, move) {
     (t) => (!t.model || t.model === 'account.move') && (!t.company_id || !company || t.company_id === company.id),
   );
   if (!templates.length) return null;
+  if (isSelfBillingDocument(db, move)) {
+    const isSelfBillingRefund = move.move_type === 'in_refund';
+    const targetCode = isSelfBillingRefund ? 'self_billing_credit_note_sending' : 'self_billing_invoice_sending';
+    const targetName = isSelfBillingRefund ? 'Self Billing Credit Note: Sending' : 'Self Billing: Sending';
+    return (
+      templates.find((t) => t.code === targetCode)
+      ?? templates.find((t) => t.name === targetName)
+      ?? templates.find((t) => t.model === 'account.move')
+      ?? templates[0]
+    );
+  }
   const isCreditNote = move?.move_type === 'out_refund';
   if (!isCreditNote && company?.invoice_mail_template_id) {
     const configured = templates.find((t) => t.id === company.invoice_mail_template_id);
@@ -170,7 +244,7 @@ function companySendDefaults(db, move) {
   return {
     sendByEmail: company?.invoice_send_by_email !== false,
     attachPdf: company?.invoice_send_attach_pdf !== false,
-    pdfReportId: company?.invoice_pdf_report_id || 'invoices',
+    pdfReportId: effectiveInvoicePdfReportId(db, move),
   };
 }
 
@@ -564,7 +638,10 @@ export function runSendMoves(db, moveOrIds, values = {}) {
 
   const emailSet = new Set(emailMoves.map((m) => m.id));
   const toMarkSent = values.live ? downloadMovesList.filter((m) => !emailSet.has(m.id)) : downloadMovesList;
-  const reportQuery = moves.length === 1 && values.pdf_report_id && values.pdf_report_id !== 'invoices'
+  const defaultSingleReport = moves.length === 1 ? effectiveInvoicePdfReportId(db, moves[0]) : 'invoices';
+  const reportQuery = moves.length === 1 && values.pdf_report_id
+    && (values.pdf_report_id !== 'invoices' || defaultSingleReport !== 'invoices')
+    && values.pdf_report_id !== defaultSingleReport
     ? `?report=${encodeURIComponent(values.pdf_report_id)}`
     : '';
   return {

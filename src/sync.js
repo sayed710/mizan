@@ -275,6 +275,7 @@ function rebaseConcurrentInvoiceSequence(db, diff) {
     const journal = byId(db.records['account.journal']).get(move.journal_id);
     if (!journal) continue;
     const sequence = journalInvoiceSequence(journal, move, db);
+    if (!sequence.numberField) continue;
     const key = `${journal.id}:${sequence.numberField}`;
     if (!groups.has(key)) groups.set(key, { journal, sequence, moves: [] });
     groups.get(key).moves.push(move);
