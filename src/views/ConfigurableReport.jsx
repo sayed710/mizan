@@ -1,12 +1,12 @@
 import { Fragment, useState } from 'react';
 import { read, search } from '../orm.js';
-import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportLineKey, reportReviewMode, targetCompanyIds } from '../models/configurableReports.js';
+import { accountJournalItemsHref, compareConfigurableReport, findStatementReport, isExpandableLine, reportAccountHierarchy, reportColumnsFor, reportLineKey, reportReviewMode, targetCompanyIds } from '../models/configurableReports.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
 import { useDb } from '../store.js';
-import { lang as uiLang, t } from '../i18n.js';
+import { dateLocale, lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
-import { money } from '../ui.jsx';
+import { formatDate, money } from '../ui.jsx';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
@@ -93,10 +93,65 @@ export function linePercentage(value, base) {
   return value == null || base == null || base === 0 ? null : Math.round(value / base * 10000) / 100;
 }
 
-function RowCells({ values, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive }) {
+const NUMERIC_FIGURE_TYPES = new Set(['monetary', 'percentage', 'integer', 'float']);
+
+/** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
+export function formatReportColumnValue(value, column = {}, { unit = 'decimals', currency = null, currencyCode = null } = {}) {
+  if (value == null || value === '') return '';
+  const figureType = column?.figure_type ?? 'monetary';
+  if (column?.blank_if_zero) {
+    if (NUMERIC_FIGURE_TYPES.has(figureType) && Number(value) === 0) return '';
+    if (figureType === 'boolean' && !value) return '';
+  }
+  switch (figureType) {
+    case 'monetary': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return String(value);
+      return unit === 'decimals' ? money(num, currencyCode, currency) : scaledReportAmount(num, unit).toLocaleString();
+    }
+    case 'percentage': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return String(value);
+      const pct = Math.round(num * 100) / 100;
+      return `${pct.toLocaleString('en-US', { maximumFractionDigits: 2 })}${t('%')}`;
+    }
+    case 'integer': {
+      const num = Number(value);
+      return Number.isFinite(num) ? Math.round(num).toLocaleString('en-US') : String(value);
+    }
+    case 'float': {
+      const num = Number(value);
+      return Number.isFinite(num) ? num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(value);
+    }
+    case 'date': {
+      const iso = String(value).slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? formatDate(iso) : String(value);
+    }
+    case 'datetime': {
+      const d = new Date(value);
+      return Number.isFinite(d.getTime())
+        ? d.toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : String(value);
+    }
+    case 'boolean':
+      return value ? t('Yes') : t('No');
+    case 'string':
+    default:
+      return String(value);
+  }
+}
+
+function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive }) {
   return (
     <>
-      {values.map((value, index) => <td className="num" key={index}>{value == null ? '' : unit === 'decimals' ? money(value) : scaledReportAmount(value, unit).toLocaleString()}</td>)}
+      {values.map((value, index) => {
+        const col = columnMeta?.[index];
+        const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+        const text = col
+          ? formatReportColumnValue(value, col, { unit })
+          : (value == null ? '' : unit === 'decimals' ? money(value) : scaledReportAmount(value, unit).toLocaleString());
+        return <td className={isNum ? 'num' : undefined} key={index}>{text}</td>;
+      })}
       {lineComparison && <td className="num">{linePercentage(values[0], baseValue) == null ? '' : `${linePercentage(values[0], baseValue)}${t('%')}`}</td>}
       {showVariance && (
         <>
@@ -151,15 +206,78 @@ export function displayPeriodArray(items, reverse = false) {
   return reverse ? [...items].reverse() : items;
 }
 
+function displayPeriodChunks(items, reverse = false, chunkSize = 1) {
+  if (!reverse || !Array.isArray(items) || chunkSize <= 1) return displayPeriodArray(items, reverse);
+  const out = [];
+  for (let i = items.length; i > 0; i -= chunkSize) {
+    out.push(...items.slice(Math.max(0, i - chunkSize), i));
+  }
+  return out;
+}
+
+function sortReportRows(rows, colIdx, dir) {
+  if (colIdx == null || !dir) return rows;
+  const cmp = (a, b) => {
+    const va = a.values?.[colIdx];
+    const vb = b.values?.[colIdx];
+    if (va == null && vb == null) return 0;
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    const base = typeof va === 'number' && typeof vb === 'number'
+      ? va - vb
+      : String(va).localeCompare(String(vb));
+    return dir === 'asc' ? base : -base;
+  };
+  const byId = new Map(rows.filter((r) => r.id != null).map((r) => [r.id, r]));
+  const byCode = new Map(rows.filter((r) => r.code).map((r) => [r.code, r]));
+  const children = new Map(rows.map((r) => [r, []]));
+  const roots = [];
+  for (const row of rows) {
+    const parent = row.id != null
+      ? (row.parent_id != null ? byId.get(row.parent_id) : null)
+      : (row.parent_code ? byCode.get(row.parent_code) : null);
+    if (parent && children.has(parent)) children.get(parent).push(row);
+    else roots.push(row);
+  }
+  const out = [];
+  const visit = (list) => {
+    for (const item of [...list].sort(cmp)) {
+      out.push(item);
+      visit(children.get(item) ?? []);
+    }
+  };
+  visit(roots);
+  return out;
+}
+
 /** Build structured CSV/XLSX rows from computed report data (preserving hierarchy indentation and numeric values). */
 export function configurableReportExportRows(data, openCodes = new Set(), unit = 'decimals') {
   if (!data) return [];
   const reversePeriods = Boolean(data.reversePeriods);
-  const headers = displayPeriodArray(data.headers, reversePeriods);
+  const chunkSize = data.reportColumns?.length > 1 ? data.reportColumns.length : 1;
+  const headers = displayPeriodChunks(data.headers, reversePeriods, chunkSize);
+  const columnMeta = data.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
   const headerLabels = [...headers, ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])]
-    .map((header) => header.split(' ').map((part) => t(part)).join(' '));
-  if (data.unitLabel) for (let index = 0; index < headers.length; index++) headerLabels[index] += ` (${data.unitLabel})`;
+    .map((header) => (data.rawHeaders ? t(header) : header.split(' ').map((part) => t(part)).join(' ')));
+  if (data.unitLabel) for (let index = 0; index < headers.length; index++) {
+    const col = columnMeta?.[index];
+    if (!col || (col.figure_type ?? 'monetary') === 'monetary') headerLabels[index] += ` (${data.unitLabel})`;
+  }
   const rows = [[t('Report Lines'), ...headerLabels]];
+  const formatExportCell = (v, index) => {
+    if (v == null) return '';
+    const col = columnMeta?.[index];
+    if (!col) return scaledReportAmount(v, unit);
+    const figureType = col.figure_type ?? 'monetary';
+    if (col.blank_if_zero) {
+      if (NUMERIC_FIGURE_TYPES.has(figureType) && Number(v) === 0) return '';
+      if (figureType === 'boolean' && !v) return '';
+    }
+    if (figureType === 'monetary') return scaledReportAmount(v, unit);
+    if (figureType === 'integer') return Math.round(Number(v));
+    if (figureType === 'float') return Number(v);
+    return formatReportColumnValue(v, col, { unit });
+  };
   const formatVariance = (variance) => (
     data.showVariance
       ? [variance?.amount == null ? '' : scaledReportAmount(variance.amount, unit), ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? (variance?.amount == null ? '' : scaledReportAmount(variance.amount, unit)) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)] : [])]
@@ -168,19 +286,19 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const indent = (depth, label) => `${'  '.repeat(Math.max(0, Number(depth) || 0))}${label}`;
   for (const line of data.rows) {
     const depth = Number(line.depth) || 0;
-    const lineValues = displayPeriodArray(line.values, reversePeriods);
+    const lineValues = displayPeriodChunks(line.values, reversePeriods, chunkSize);
     rows.push([
       indent(depth, t(line.name)),
-      ...lineValues.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
+      ...lineValues.map((v, idx) => formatExportCell(v, idx)),
       ...(data.lineComparison ? [linePercentage(lineValues[0], data.baseValue) == null ? '' : `${linePercentage(lineValues[0], data.baseValue)}${t('%')}`] : []),
       ...formatVariance(line.variance),
     ]);
     if (isExpandableLine(line) && openCodes?.has(reportLineKey(line))) {
       for (const acc of data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))) {
-        const accValues = displayPeriodArray(acc.values, reversePeriods);
+        const accValues = displayPeriodChunks(acc.values, reversePeriods, chunkSize);
         rows.push([
           indent(depth + acc.depth, acc.group ? `${acc.group.code_prefix_start ?? ''} ${acc.group.name}` : `${acc.account.code} ${acc.account.name}`),
-          ...accValues.map((v) => (v == null ? '' : scaledReportAmount(v, unit))),
+          ...accValues.map((v, idx) => formatExportCell(v, idx)),
           ...(data.lineComparison ? [linePercentage(accValues[0], data.baseValue) == null ? '' : `${linePercentage(accValues[0], data.baseValue)}${t('%')}`] : []),
           ...formatVariance(acc.variance),
         ]);
@@ -197,6 +315,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const initialFilter = initialReport?.default_opening_date_filter ?? (statementKind === 'balance' ? 'today' : 'this_year');
   const initialPeriodKey = ({ this_year: 'year', this_quarter: 'quarter', this_month: 'month', today: 'today', previous_month: 'previous_month', previous_quarter: 'previous_quarter', previous_year: 'previous_year' })[initialFilter] ?? 'year';
   const [companyId, setCompanyId] = useState('all');
+  const [selectedReportId, setSelectedReportId] = useState(null);
+  const [selectedSectionId, setSelectedSectionId] = useState(null);
+  const [sortState, setSortState] = useState(null);
   const [periodKey, setPeriodKey] = useState(initialPeriodKey);
   const [comparison, setComparison] = useState('none');
   const [previousPeriods, setPreviousPeriods] = useState('1');
@@ -223,10 +344,10 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
   const companyIds = statementKind ? selectedCompanyIds(companies, selectedCompany) : null;
 
-  const report = statementKind
+  const baseReport = statementKind
     ? (findStatementReport(companyDb, statementKind, primaryCompanyId) ?? findStatementReport(companyDb, statementKind))
     : (companyDb.records['account.report'] ?? []).find((r) => r.id === Number(id) && r.active !== false);
-  if (!report) {
+  if (!baseReport) {
     return (
       <main className="action">
         <h1>{t(title || 'Accounting Report')}</h1>
@@ -234,6 +355,51 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       </main>
     );
   }
+  const allActiveReports = (companyDb.records['account.report'] ?? []).filter((r) => r.active !== false);
+  const baseRootId = baseReport.root_report_id || baseReport.id;
+  const familyRoot = allActiveReports.find((r) => r.id === baseRootId) ?? null;
+  const familyVariants = allActiveReports
+    .filter((r) => r.root_report_id === baseRootId)
+    .sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0) || a.id - b.id);
+  const variantOptions = [...(familyRoot ? [familyRoot] : []), ...familyVariants]
+    .filter((item, idx, arr) => arr.findIndex((other) => other.id === item.id) === idx);
+  const report = (selectedReportId != null && variantOptions.find((r) => r.id === selectedReportId)) || baseReport;
+  const showVariantSelector = Boolean(baseReport.root_report_id || familyVariants.length > 0);
+  const variantLabel = (r) => {
+    const country = r.country_id ? read(companyDb, 'res.country', r.country_id) : null;
+    return country?.code ? `${r.name} (${country.code})` : r.name;
+  };
+  const sections = report.use_sections
+    ? (report.section_report_ids ?? [])
+        .map((secId) => allActiveReports.find((r) => r.id === secId))
+        .filter(Boolean)
+    : [];
+  const activeSection = sections.length
+    ? (sections.find((s) => s.id === selectedSectionId) ?? sections[0])
+    : null;
+  const parentColumns = reportColumnsFor(companyDb, report.id);
+  const sectionColumns = activeSection ? reportColumnsFor(companyDb, activeSection.id) : [];
+  const effectiveColumns = activeSection
+    ? (sectionColumns.length ? sectionColumns : parentColumns)
+    : parentColumns;
+  const effectiveReport = activeSection
+    ? {
+        ...activeSection,
+        company_id: report.company_id,
+        date_scope: report.date_scope,
+        exclude_closing: report.exclude_closing,
+        show_debit: report.show_debit,
+        show_credit: report.show_credit,
+        filter_date_range: report.filter_date_range,
+        filter_unfold_all: report.filter_unfold_all,
+        filter_hide_0_lines: report.filter_hide_0_lines,
+        filter_period_comparison: report.filter_period_comparison,
+        filter_growth_comparison: report.filter_growth_comparison,
+        filter_line_comparison: report.filter_line_comparison,
+        filter_hierarchy: report.filter_hierarchy,
+        use_fiscal_periods: report.use_fiscal_periods,
+      }
+    : report;
 
   const ledgers = statementKind ? scopedLedgers(companyDb, companyIds) : [];
   const ledger = statementKind ? (ledgers.find((item) => item.id === Number(ledgerId)) ?? null) : null;
@@ -244,6 +410,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     : null;
   const onCompanyChange = (nextCompany) => {
     setCompanyId(nextCompany);
+    setSelectedReportId(null);
+    setSelectedSectionId(null);
+    setSortState(null);
     if (!statementKind) return;
     const nextIds = selectedCompanyIds(companies, nextCompany);
     const nextPrimaryId = nextCompany === 'all' ? currentCompany(companyDb) : Number(nextCompany);
@@ -281,10 +450,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
 
   const reportCompany = report.company_id ?? 1;
   const periodCompanyId = statementKind ? primaryCompanyId : reportCompany;
+  const useFiscalPeriods = report.use_fiscal_periods !== false;
   const preset = periodKey.startsWith('previous_') ? periodKey.slice(9) : periodKey;
   const period = periodKey === 'custom' ? { from: report.filter_date_range === false ? '' : from, to }
     : periodKey === 'today' ? { from: today(), to: today() }
-      : reportPeriodRange(companyDb, preset, { companyId: periodCompanyId, offset: periodKey.startsWith('previous_') ? -1 : 0 });
+      : reportPeriodRange(companyDb, preset, { companyId: periodCompanyId, offset: periodKey.startsWith('previous_') ? -1 : 0, useFiscalPeriods });
   const comparable = periodKey !== 'all';
   const activePeriodKey = ['month', 'quarter', 'year'].includes(periodKey) ? periodKey : 'custom';
   const hasDateComparison = comparable && comparison !== 'none' && comparison !== 'report_line';
@@ -322,7 +492,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   if (hasDateComparison && canComputePeriods) {
     try {
       periods = activePeriodKey !== 'custom'
-        ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId, count: parsedPreviousPeriods })
+        ? periodsFor(activePeriodKey, comparison, comparisonPeriod, { db: companyDb, companyId: periodCompanyId, count: parsedPreviousPeriods, useFiscalPeriods })
         : periodsFor(activePeriodKey, comparison, comparisonPeriod, { count: parsedPreviousPeriods });
     } catch {
       periods = [{ ...period, label: '' }];
@@ -332,11 +502,20 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     try {
       data = compareConfigurableReport(
         db,
-        report,
+        effectiveReport,
         periods,
         period,
         group,
-        { companyIds, analyticAccountIds, includeUnposted, hideZeroLines, includeZeroRows: Boolean(statementKind) },
+        {
+          companyIds,
+          analyticAccountIds,
+          includeUnposted,
+          hideZeroLines,
+          includeZeroRows: Boolean(statementKind),
+          reportColumns: effectiveColumns,
+          parentReportId: report.id,
+          parentKind: report.kind,
+        },
       );
       data.showGrowth = report.filter_growth_comparison !== false && data.showVariance;
       data.growthDisplay = growthDisplay;
@@ -476,9 +655,13 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     if (!data) return;
     const baseName = statementKind || report.code || report.name || 'report';
     const sheetName = title || report.name || baseName;
+    const chunkSize = data.reportColumns?.length > 1 ? data.reportColumns.length : 1;
+    const xlsxCols = data.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
     const columnTypes = [
       'text',
-      ...data.headers.map(() => 'number'),
+      ...(xlsxCols
+        ? xlsxCols.map((col) => (['monetary', 'integer', 'float'].includes(col.figure_type ?? 'monetary') ? 'number' : 'text'))
+        : data.headers.map(() => 'number')),
       ...(data.lineComparison ? ['text'] : []),
       ...(data.showVariance ? ['number', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'number' : 'text'] : [])] : []),
     ];
@@ -560,6 +743,24 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     <>
       <div className="control-panel">
         <h1 className="cp-title">{statementKind ? t(title || report.name) : report.name}</h1>
+        {showVariantSelector && (
+          <label className="inline-select">
+            {t('Variant')}
+            <select
+              aria-label={t('Variant')}
+              value={String(report.id)}
+              onChange={(e) => {
+                setSelectedReportId(Number(e.target.value));
+                setSelectedSectionId(null);
+                setOpenCodes(new Set());
+                setBaseLine('');
+                setSortState(null);
+              }}
+            >
+              {variantOptions.map((item) => <option key={item.id} value={item.id}>{variantLabel(item)}</option>)}
+            </select>
+          </label>
+        )}
         {statementKind ? (
           <>
             <label className="inline-select">
@@ -714,6 +915,26 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     </>
   );
 
+  const chunkSize = data?.reportColumns?.length > 1 ? data.reportColumns.length : 1;
+  const displayedHeaders = data ? displayPeriodChunks(data.headers, reversePeriods, chunkSize) : [];
+  const displayedColumnMeta = data?.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
+  const canonicalColIndices = data
+    ? displayPeriodChunks(data.headers.map((_, idx) => idx), reversePeriods, chunkSize)
+    : [];
+  const activeSort = sortState && displayedColumnMeta?.[sortState.index]?.sortable
+    ? { ...sortState, canonicalIndex: canonicalColIndices[sortState.index] }
+    : null;
+  const displayedRows = data
+    ? (activeSort ? sortReportRows(data.rows, activeSort.canonicalIndex, activeSort.dir) : data.rows)
+    : [];
+  const toggleSort = (index) => {
+    setSortState((prev) => {
+      if (!prev || prev.index !== index) return { index, dir: 'asc' };
+      if (prev.dir === 'asc') return { index, dir: 'desc' };
+      return null;
+    });
+  };
+
   return (
     <ReportPrintView
       active={isPrinting && Boolean(data)}
@@ -724,14 +945,47 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       controls={controls}
       onBack={() => setIsPrinting(false)}
     >
+      {sections.length > 0 && (
+        <div className="tabs no-print" role="tablist" aria-label={t('Sections')}>
+          {sections.map((section) => (
+            <button
+              key={section.id}
+              type="button"
+              role="tab"
+              aria-selected={activeSection?.id === section.id}
+              onClick={() => {
+                setSelectedSectionId(section.id);
+                setOpenCodes(new Set());
+                setBaseLine('');
+                setSortState(null);
+              }}
+            >
+              {section.name}
+            </button>
+          ))}
+        </div>
+      )}
       {data && (
         <div className="list-wrap">
           <table className="list report">
             <thead>
               <tr>
                 <th>{t('Report Lines')}</th>
-                {[...displayPeriodArray(data.headers, reversePeriods), ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
-                  <th className="num" key={index}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
+                {displayedHeaders.map((header, index) => {
+                  const col = displayedColumnMeta?.[index];
+                  const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                  const label = data.rawHeaders ? t(header) : header.split(' ').map((part) => t(part)).join(' ');
+                  const sortedDir = activeSort?.index === index ? activeSort.dir : null;
+                  return (
+                    <th className={isNum ? 'num' : undefined} key={index} aria-sort={col?.sortable ? (sortedDir === 'asc' ? 'ascending' : sortedDir === 'desc' ? 'descending' : 'none') : undefined}>
+                      {col?.sortable
+                        ? <button type="button" className="link" onClick={() => toggleSort(index)}>{label}{sortedDir === 'asc' ? ' ↑' : sortedDir === 'desc' ? ' ↓' : ''}</button>
+                        : label}
+                    </th>
+                  );
+                })}
+                {[...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
+                  <th className="num" key={`extra-${index}`}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
                 ))}
                 {budgetColumns.map((budget) => (
                   <Fragment key={`budget-${budget.id}`}>
@@ -742,7 +996,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
               </tr>
             </thead>
             <tbody>
-              {data.rows.map((line) => {
+              {displayedRows.map((line) => {
                 const lineKey = reportLineKey(line);
                 const canExpand = isExpandableLine(line);
                 const isOpen = canExpand && openCodes.has(lineKey);
@@ -758,7 +1012,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                         {canExpand && !isPrinting && <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />}
                         {t(line.name)}
                       </td>
-                      <RowCells values={displayPeriodArray(line.values, reversePeriods)} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
+                      <RowCells values={displayPeriodChunks(line.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
                       {budgetColumns.map((budget) => {
                         const amount = budgetAmountForLine(budget, line);
                         const percentage = linePercentage(line.values[0], amount);
@@ -773,7 +1027,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                     {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
                       <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
                         <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
-                        <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
                         {budgetColumns.map((budget) => {
                           const amount = groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
                           const percentage = linePercentage(acc.values[0], amount);
@@ -799,7 +1053,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                             </>
                           )}
                         </td>
-                        <RowCells values={displayPeriodArray(acc.values, reversePeriods)} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
+                        <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
                         {budgetColumns.map((budget) => {
                           const amount = budget.byAccount.get(acc.account.id) ?? 0;
                           const percentage = linePercentage(acc.values[0], amount);

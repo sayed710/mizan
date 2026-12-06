@@ -2786,6 +2786,28 @@ export function migrateAccountCompanyIds(db) {
 }
 MIGRATIONS.push({ version: 93, name: 'account-company-ids', up: migrateAccountCompanyIds });
 
+function migrateAccountReportStructureDefaults(db) {
+  const reports = db.records['account.report'];
+  if (!reports?.length) return db;
+  let changed = false;
+  const nextReports = reports.map((report) => {
+    const patch = {
+      ...(report.root_report_id === undefined ? { root_report_id: null } : {}),
+      ...(report.section_report_ids === undefined ? { section_report_ids: [] } : {}),
+      ...(report.use_sections === undefined ? { use_sections: Boolean(report.section_report_ids?.length) } : {}),
+      ...(report.availability_condition === undefined ? { availability_condition: 'always' } : {}),
+      ...(report.country_id === undefined ? { country_id: null } : {}),
+      ...(report.use_fiscal_periods === undefined ? { use_fiscal_periods: true } : {}),
+      ...(report.currency_translation === undefined ? { currency_translation: 'cta' } : {}),
+    };
+    if (!Object.keys(patch).length) return report;
+    changed = true;
+    return { ...report, ...patch };
+  });
+  return changed ? { ...db, records: { ...db.records, 'account.report': nextReports } } : db;
+}
+MIGRATIONS.push({ version: 94, name: 'accounting-report-structure-defaults', up: migrateAccountReportStructureDefaults });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

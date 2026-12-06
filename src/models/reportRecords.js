@@ -1,7 +1,40 @@
 import { REPORT_DATE_SCOPES, REPORT_ENGINES, validateReportExpressions } from './reportEngine.js';
 
+export const FIGURE_TYPE_OPTIONS = [
+  ['monetary', 'Monetary'],
+  ['percentage', 'Percentage'],
+  ['integer', 'Integer'],
+  ['float', 'Float'],
+  ['date', 'Date'],
+  ['datetime', 'Datetime'],
+  ['boolean', 'Boolean'],
+  ['string', 'String'],
+];
+const FIGURE_TYPE_VALUES = new Set(FIGURE_TYPE_OPTIONS.map(([code]) => code));
+
 const label = (type, text, extra = {}) => ({ type, label: text, ...extra });
 const related = (model, field, id, db) => (db.records?.[model] ?? []).filter((record) => record[field] === id);
+
+/** Validate a report column definition against required fields, figure type, and expression label uniqueness. */
+export function validateReportColumn(column, seenLabels = new Set()) {
+  if (!String(column?.name ?? '').trim()) return 'Name is required';
+  const exprLabel = String(column?.expression_label ?? '');
+  if (!exprLabel.trim()) return 'Expression Label is required';
+  const figureType = column?.figure_type ?? 'monetary';
+  if (!FIGURE_TYPE_VALUES.has(figureType)) return 'Invalid figure type';
+  if (seenLabels.has(exprLabel)) return 'The Expression label must be unique per account report.';
+  seenLabels.add(exprLabel);
+  return null;
+}
+
+function columnGuard(db, _before, column) {
+  const report = (db.records?.['account.report'] ?? []).find((item) => item.id === column.report_id);
+  if (!report) return 'Select an existing report';
+  if ((column.company_id ?? 1) !== (report.company_id ?? 1)) return 'Report column company must match the report';
+  const siblings = related('account.report.column', 'report_id', column.report_id, db).filter((item) => item.id !== column.id);
+  const seenLabels = new Set(siblings.map((item) => item.expression_label).filter((v) => v != null && v !== ''));
+  return validateReportColumn(column, seenLabels);
+}
 
 function lineGuard(db, before, line) {
   const report = (db.records['account.report'] ?? []).find((item) => item.id === line.report_id);
@@ -94,5 +127,25 @@ export const reportRecordModels = {
     guard: expressionGuard,
     list: ['label', 'report_line_id', 'engine', 'formula'],
     form: { title: 'label', groups: [['report_line_id', 'label', 'engine'], ['formula', 'subformula', 'date_scope'], ['figure_type', 'green_on_positive', 'blank_if_zero', 'carryover_target']] },
+  },
+  'account.report.column': {
+    label: 'Accounting Report Columns',
+    fields: {
+      report_id: label('many2one', 'Report', { relation: 'account.report', required: true }),
+      sequence: label('integer', 'Sequence'),
+      name: label('char', 'Name', { required: true }),
+      expression_label: label('char', 'Expression Label', { required: true }),
+      sortable: label('boolean', 'Sortable'),
+      figure_type: label('selection', 'Figure Type', { required: true, options: FIGURE_TYPE_OPTIONS }),
+      blank_if_zero: label('boolean', 'Blank if Zero'),
+    },
+    defaults: () => ({ sequence: 10, sortable: false, figure_type: 'monetary', blank_if_zero: false }),
+    createDefaults: (db, vals) => ({
+      company_id: (db?.records?.['account.report'] ?? []).find((item) => item.id === vals?.report_id)?.company_id ?? vals?.company_id ?? 1,
+    }),
+    guard: columnGuard,
+    sort: (a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0) || (a.id ?? 0) - (b.id ?? 0),
+    list: ['sequence', 'name', 'expression_label', 'report_id', 'figure_type', 'sortable', 'blank_if_zero'],
+    form: { title: 'name', groups: [['report_id', 'sequence'], ['name', 'expression_label'], ['figure_type', 'sortable', 'blank_if_zero']] },
   },
 };

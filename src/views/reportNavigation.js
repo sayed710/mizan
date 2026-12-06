@@ -49,7 +49,7 @@ function stepRange(initialRange, offset, computeAtDate) {
  * Canonical fiscal-year-aware report preset range ({ from, to }).
  * Reuses `fiscalYearDates` for company fiscal settings and supports stepping `offset` periods back/forward.
  */
-export function reportPeriodRange(db, periodKey, { companyId = null, date = today(), offset = 0 } = {}) {
+export function reportPeriodRange(db, periodKey, { companyId = null, date = today(), offset = 0, useFiscalPeriods = true } = {}) {
   if (periodKey === 'all') return { from: '', to: '9999-12-31' };
   const refDate = date || today();
   if (!validDate(refDate)) throw new Error('Enter a valid date');
@@ -66,9 +66,19 @@ export function reportPeriodRange(db, periodKey, { companyId = null, date = toda
     return { from: `${y}-${mm}-01`, to: `${y}-${mm}-${String(daysInMonth(y, m)).padStart(2, '0')}` };
   }
   if (periodKey === 'quarter') {
+    if (!useFiscalPeriods) {
+      const [y0, m0] = refDate.split('-').map(Number);
+      const start = new Date(Date.UTC(y0, Math.floor((m0 - 1) / 3) * 3 + steps * 3, 1));
+      const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 3, 0));
+      return { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) };
+    }
     return stepRange(fiscalQuarterRange(db, refDate, resolvedCompanyId), steps, (d) => fiscalQuarterRange(db, d, resolvedCompanyId));
   }
   if (periodKey === 'year') {
+    if (!useFiscalPeriods) {
+      const y = Number(refDate.slice(0, 4)) + steps;
+      return { from: `${y}-01-01`, to: `${y}-12-31` };
+    }
     return stepRange(fiscalYearDates(db, refDate, resolvedCompanyId), steps, (d) => fiscalYearDates(db, d, resolvedCompanyId));
   }
   throw new Error('Choose a valid period');

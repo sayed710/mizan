@@ -68,7 +68,7 @@ function customRangePeriods(from, to, mode, count = 1) {
 }
 
 /** Full calendar, fiscal or custom periods, oldest first; modes are none, previous, lastYear and last3. */
-export function periodsFor(periodKey, mode, anchor, { db = null, companyId = null, count = 1 } = {}) {
+export function periodsFor(periodKey, mode, anchor, { db = null, companyId = null, count = 1, useFiscalPeriods = true } = {}) {
   if (periodKey === 'all') return [{ from: '', to: '9999-12-31', label: 'All Dates' }];
   if (periodKey === 'custom') {
     const from = typeof anchor === 'object' && anchor !== null ? anchor.from : anchor;
@@ -91,7 +91,7 @@ export function periodsFor(periodKey, mode, anchor, { db = null, companyId = nul
       }[mode];
     const resolvedCompanyId = companyId ?? db?.settings?.current_company_id ?? 1;
     return stepOffsets.map((step) => {
-      const range = reportPeriodRange(db, periodKey, { companyId: resolvedCompanyId, date: anchorIso, offset: step });
+      const range = reportPeriodRange(db, periodKey, { companyId: resolvedCompanyId, date: anchorIso, offset: step, useFiscalPeriods });
       const y = range.from.slice(0, 4);
       const m = Number(range.from.slice(5, 7)) - 1;
       let label;
@@ -101,6 +101,8 @@ export function periodsFor(periodKey, mode, anchor, { db = null, companyId = nul
         label = range.from.endsWith('-01-01') && range.to.endsWith('-12-31') && y === range.to.slice(0, 4)
           ? y
           : `${range.from} → ${range.to}`;
+      } else if (!useFiscalPeriods) {
+        label = `Q${Math.floor(m / 3) + 1} ${y}`;
       } else {
         const fy = fiscalYearDates(db, range.from, resolvedCompanyId);
         const isCalendarFy = fy.from.endsWith('-01-01') && fy.to.endsWith('-12-31') && fy.from.slice(0, 4) === fy.to.slice(0, 4);
