@@ -105,3 +105,84 @@ test('loan totals format in company 1 currency for legacy company-less loans whe
   } finally { await React.act(async () => root.unmount()); }
 });
 
+test('LoansAnalysis filters by stored status, inclusive Loan Date bounds, and clears while preserving As of cut-off and legacy defaults', async () => {
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const store = await import('./store.js');
+  await store.initStore();
+  const db = seed();
+  const company = db.records['res.company'][0];
+  db.records['account.move'].push(
+    { id: 99102, company_id: company.id, state: 'posted', date: '2020-01-15', line_ids: [{ account_id: 999, credit: 200, debit: 0 }] },
+    { id: 99103, company_id: company.id, state: 'posted', date: '2020-01-25', line_ids: [{ account_id: 999, credit: 300, debit: 0 }] },
+    { id: 99104, company_id: company.id, state: 'posted', date: '2020-02-01', line_ids: [{ account_id: 999, debit: 50, credit: 0 }] },
+    { id: 99105, company_id: company.id, state: 'posted', date: '2020-01-10', line_ids: [{ account_id: 999, credit: 400, debit: 0 }] },
+  );
+  db.records['account.loan'] = [
+    { id: 99101, name: 'Draft Loan', state: 'draft', start_date: '2020-01-05', company_id: company.id, principal_account_id: 999 },
+    { id: 99102, name: 'Running Loan', state: 'running', start_date: '2020-01-15', company_id: company.id, receipt_move_id: 99102, principal_account_id: 999 },
+    { id: 99103, name: 'Closed Loan', state: 'closed', start_date: '2020-01-25', company_id: company.id, receipt_move_id: 99103, principal_account_id: 999, line_ids: [{ move_id: 99104 }] },
+    { id: 99105, name: 'Legacy No-Status', company_id: company.id, receipt_move_id: 99105, principal_account_id: 999 },
+  ];
+  await React.act(async () => store.commit(db));
+  const { LoansAnalysis } = await import('./views/LoansAnalysis.jsx');
+  const host = makeEl('div'); host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => root.render(React.createElement(LoansAnalysis)));
+    const tbody = () => find(host, (n) => n.tagName === 'TBODY').textContent;
+    const tfoot = () => find(host, (n) => n.tagName === 'TFOOT').textContent;
+    assert.doesNotMatch(tbody(), /Draft Loan/);
+    assert.match(tbody(), /Running Loan/);
+    assert.match(tbody(), /Closed Loan/);
+    assert.match(tbody(), /Legacy No-Status/);
+
+    const statusSelect = find(host, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Status');
+    await React.act(async () => props(statusSelect).onChange({ target: { value: 'current' } }));
+    assert.doesNotMatch(tbody(), /Draft Loan/);
+    assert.match(tbody(), /Running Loan/);
+    assert.doesNotMatch(tbody(), /Closed Loan/);
+    assert.doesNotMatch(tbody(), /Legacy No-Status/);
+
+    await React.act(async () => props(statusSelect).onChange({ target: { value: 'closed' } }));
+    assert.doesNotMatch(tbody(), /Draft Loan/);
+    assert.doesNotMatch(tbody(), /Running Loan/);
+    assert.match(tbody(), /Closed Loan/);
+
+    const asOfInput = find(host, (n) => n.tagName === 'INPUT' && props(n)?.type === 'date' && !props(n)?.['aria-label']);
+    await React.act(async () => props(asOfInput).onChange({ target: { value: '2020-01-26' } }));
+    assert.match(tbody(), /Closed Loan/);
+    assert.match(tfoot(), /\$300\.00/);
+    assert.doesNotMatch(tfoot(), /\$50\.00/);
+
+    await React.act(async () => props(asOfInput).onChange({ target: { value: '2020-02-10' } }));
+    await React.act(async () => props(statusSelect).onChange({ target: { value: 'all' } }));
+    const fromInput = find(host, (n) => n.tagName === 'INPUT' && props(n)?.['aria-label'] === 'Loan Date From');
+    const toInput = find(host, (n) => n.tagName === 'INPUT' && props(n)?.['aria-label'] === 'Loan Date To');
+    await React.act(async () => props(fromInput).onChange({ target: { value: '2020-01-15' } }));
+    assert.doesNotMatch(tbody(), /Draft Loan/);
+    assert.match(tbody(), /Running Loan/);
+    assert.match(tbody(), /Closed Loan/);
+    assert.doesNotMatch(tbody(), /Legacy No-Status/);
+
+    await React.act(async () => props(toInput).onChange({ target: { value: '2020-01-15' } }));
+    assert.match(tbody(), /Running Loan/);
+    assert.doesNotMatch(tbody(), /Closed Loan/);
+
+    await React.act(async () => props(fromInput).onChange({ target: { value: '2020-01-20' } }));
+    assert.match(find(host, (n) => props(n)?.role === 'status').textContent, /Loan Date From cannot be after Loan Date To/);
+    assert.equal(find(host, (n) => n.tagName === 'TABLE'), null);
+    for (const label of ['Print', 'Download CSV', 'Download XLSX']) {
+      assert.equal(props(find(host, (n) => n.tagName === 'BUTTON' && n.textContent === label)).disabled, true);
+    }
+
+    const clearBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Clear');
+    await React.act(async () => props(clearBtn).onClick());
+    assert.doesNotMatch(tbody(), /Draft Loan/);
+    assert.match(tbody(), /Running Loan/);
+    assert.match(tbody(), /Closed Loan/);
+    assert.match(tbody(), /Legacy No-Status/);
+  } finally { await React.act(async () => root.unmount()); }
+});
+

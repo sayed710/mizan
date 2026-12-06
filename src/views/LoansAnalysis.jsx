@@ -16,8 +16,23 @@ export function LoansAnalysis() {
   const [companyId, setCompanyId] = useState('all');
   const { companyDb: db, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId);
   const [date, setDate] = useState(today());
+  const [status, setStatus] = useState('all');
+  const [loanDateFrom, setLoanDateFrom] = useState('');
+  const [loanDateTo, setLoanDateTo] = useState('');
+  const hasDateBound = Boolean(loanDateFrom || loanDateTo);
+  const invalidDateRange = Boolean(loanDateFrom && loanDateTo && loanDateFrom > loanDateTo);
   const tableRef = useRef(null);
-  const loans = viewRecords(db, 'account.loan').filter((loan) => selectedCompany === 'all' || (loan.company_id ?? 1) === Number(selectedCompany));
+  const loans = viewRecords(db, 'account.loan').filter((loan) => {
+    if (selectedCompany !== 'all' && (loan.company_id ?? 1) !== Number(selectedCompany)) return false;
+    if (status === 'current' && loan.state !== 'draft' && loan.state !== 'running') return false;
+    if (status === 'closed' && loan.state !== 'closed') return false;
+    if (hasDateBound) {
+      if (!loan.start_date) return false;
+      if (loanDateFrom && loan.start_date < loanDateFrom) return false;
+      if (loanDateTo && loan.start_date > loanDateTo) return false;
+    }
+    return true;
+  });
   const posted = (id, loan) => {
     const move = read(db, 'account.move', id);
     return move?.state === 'posted' && (move.company_id ?? 1) === (loan.company_id ?? 1) && (move.date || move.invoice_date) <= date ? move : null;
@@ -63,18 +78,31 @@ export function LoansAnalysis() {
   const controls = <div className="control-panel"><h1 className="cp-title">{t('Loans Analysis')}</h1>
       <label>{t('As of')} <input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>
       {availableCompanies.length > 1 && <CompanySelect companies={companies} value={selectedCompany} onChange={setCompanyId} />}
+      <label>{t('Status')}
+        <select value={status} onChange={(event) => setStatus(event.target.value)} aria-label={t('Status')}>
+          <option value="all">{t('All')}</option>
+          <option value="current">{t('Current')}</option>
+          <option value="closed">{t('Closed')}</option>
+        </select>
+      </label>
+      <label>{t('Loan Date From')} <input type="date" value={loanDateFrom} onChange={(event) => setLoanDateFrom(event.target.value)} aria-label={t('Loan Date From')} /></label>
+      <label>{t('Loan Date To')} <input type="date" value={loanDateTo} onChange={(event) => setLoanDateTo(event.target.value)} aria-label={t('Loan Date To')} /></label>
+      {(hasDateBound || status !== 'all') && (
+        <button type="button" className="btn sm" onClick={() => { setStatus('all'); setLoanDateFrom(''); setLoanDateTo(''); }}>{t('Clear')}</button>
+      )}
+      {invalidDateRange && <span role="status" className="status-msg">{t('Loan Date From cannot be after Loan Date To')}</span>}
       <span className="spacer" />
-      <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
-      <button type="button" className="btn sm" onClick={() => downloadCsv('loans-analysis.csv', tableToRows(tableRef.current))}>{t('Download CSV')}</button>
-      <button type="button" className="btn sm" onClick={exportXlsx}>{t('Download XLSX')}</button>
+      <button type="button" className="btn sm" disabled={invalidDateRange} onClick={() => setIsPrinting(true)}>{t('Print')}</button>
+      <button type="button" className="btn sm" disabled={invalidDateRange} onClick={() => downloadCsv('loans-analysis.csv', tableToRows(tableRef.current))}>{t('Download CSV')}</button>
+      <button type="button" className="btn sm" disabled={invalidDateRange} onClick={exportXlsx}>{t('Download XLSX')}</button>
     </div>;
   return <ReportPrintView active={isPrinting} company={printCompanies[0]} companies={printCompanies} title={t('Loans Analysis')} subtitle={date} controls={controls} onBack={() => setIsPrinting(false)}>
-    <div className="list-wrap"><table ref={tableRef} className="list report"><thead><tr>{['Loan', 'Lender', 'Amount Borrowed', 'Principal Repaid', 'Interest Paid', 'Outstanding Balance'].map((label, i) => <th key={label} className={i >= 2 ? 'num' : undefined}>{t(label)}</th>)}</tr></thead>
+    {!invalidDateRange && <div className="list-wrap"><table ref={tableRef} className="list report"><thead><tr>{['Loan', 'Lender', 'Amount Borrowed', 'Principal Repaid', 'Interest Paid', 'Outstanding Balance'].map((label, i) => <th key={label} className={i >= 2 ? 'num' : undefined}>{t(label)}</th>)}</tr></thead>
       <tbody>{rows.map(({ loan, unavailable, principal, repaid, interest, balance }) => <tr key={loan.id}>
         <td><a href={`#/accounting/loans/${loan.id}`}>{loan.name}</a></td><td>{read(db, 'res.partner', loan.lender_id)?.name ?? ''}</td>
         {unavailable ? <td colSpan="4">{t('Historical entry links unavailable')}</td> : [principal, repaid, interest, balance].map((value, i) => <td key={i} className="num">{reportMoney(db, loan.company_id ?? 1)(value)}</td>)}
       </tr>)}</tbody>
       <tfoot><tr><th colSpan="2">{t('Total')}</th>{totals.map((value, i) => <td key={i}>{canTotal ? reportMoney(db, totalCompany)(value) : t('Unavailable')}</td>)}</tr></tfoot>
-    </table></div>
+    </table></div>}
   </ReportPrintView>;
 }
