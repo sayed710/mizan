@@ -141,14 +141,18 @@ export function parseQif(text, { details = false } = {}) {
       else if (code === 'N') ref = val;
     }
     if (date && Number.isFinite(amount)) {
+      const rawDetails = { date, amount, ...(payee ? { payee } : {}), ...(memo ? { memo } : {}), ...(ref ? { ref } : {}) };
       lines.push({
         date,
         amount,
         payment_ref: [payee, memo].filter(Boolean).join(' - '),
+        // QIF files carry no id of their own, so re-imports deduplicate on (date, payment_ref, amount).
         unique_import_id: null,
         ...(details ? {
+          ...(payee ? { partner_name: payee } : {}),
           ...(memo ? { narration: memo } : {}),
           ...(ref ? { ref } : {}),
+          transaction_details: rawDetails,
         } : {}),
       });
     }
@@ -160,6 +164,15 @@ const ofxDate = (v) => (/^\d{8}/.test(v ?? '') ? `${v.slice(0, 4)}-${v.slice(4, 
 // OFX 1.x is SGML: tags may be left unclosed, so a value runs to the next "<".
 const ofxTag = (block, tag) => block.match(new RegExp(`<${tag}>([^<\\r\\n]*)`, 'i'))?.[1]?.trim() ?? '';
 
+const ofxRawRow = (block) => {
+  const row = {};
+  for (const [, tag, val] of block.matchAll(/<([A-Za-z0-9_]+)>([^<\r\n]*)/g)) {
+    const trimmed = val.trim();
+    if (trimmed && !Object.hasOwn(row, tag)) row[tag] = trimmed;
+  }
+  return row;
+};
+
 /** Transactions of an OFX/QFX file as { date, amount, payment_ref, unique_import_id }, or with metadata details. */
 export function parseOfx(text, { details = false } = {}) {
   const fileCurrency = ofxTag(text, 'CURDEF') || null;
@@ -169,6 +182,7 @@ export function parseOfx(text, { details = false } = {}) {
   return blocks.flatMap((block) => {
     const blockCurrency = ofxTag(block, 'CURDEF') || fileCurrency;
     return [...block.matchAll(/<STMTTRN>([\s\S]*?)(?=<\/STMTTRN>|<STMTTRN>|<\/BANKTRANLIST>|<\/CCBANKTRANLIST>|$)/gi)].map(([, b]) => {
+      const partner_name = ofxTag(b, 'NAME');
       const memo = ofxTag(b, 'MEMO');
       const account_number = ofxTag(b, 'ACCTID');
       const ref = ofxTag(b, 'REFNUM') || ofxTag(b, 'CHECKNUM');
@@ -178,13 +192,15 @@ export function parseOfx(text, { details = false } = {}) {
         date: ofxDate(ofxTag(b, 'DTPOSTED')),
         ...(currency ? { currency } : {}),
         amount: Number(ofxTag(b, 'TRNAMT').replace(',', '.')),
-        payment_ref: [ofxTag(b, 'NAME'), memo].filter(Boolean).join(' - '),
+        payment_ref: [partner_name, memo].filter(Boolean).join(' - '),
         unique_import_id: ofxTag(b, 'FITID') || null,
         ...(details ? {
+          ...(partner_name ? { partner_name } : {}),
           ...(account_number ? { account_number } : {}),
           ...(memo ? { narration: memo } : {}),
           ...(ref ? { ref } : {}),
           ...(transaction_type ? { transaction_type } : {}),
+          transaction_details: ofxRawRow(b),
         } : {}),
       };
     }).filter((l) => l.date && Number.isFinite(l.amount));
@@ -203,6 +219,28 @@ const camtAccount = (block, isDebit) => {
     if (iban) return unescapeXml(iban);
   }
   return '';
+};
+
+const camtPartnerName = (block, isDebit) => {
+  const order = isDebit ? ['Cdtr', 'Dbtr'] : ['Dbtr', 'Cdtr'];
+  for (const tag of order) {
+    const party = xmlTag(block, [tag]);
+    if (!party) continue;
+    const name = xmlTag(party, ['Nm']);
+    if (name) return unescapeXml(name);
+  }
+  return '';
+};
+
+const camtRawRow = (block) => {
+  const row = {};
+  const amtCcy = block.match(/<(?:\w+:)?Amt\b[^>]*\sCcy\s*=\s*["']([^"']+)["']/i)?.[1];
+  if (amtCcy) row.Ccy = amtCcy;
+  for (const [, tag, val] of block.matchAll(/<(?:\w+:)?([A-Za-z0-9_]+)\b[^>]*>([^<]+)<\/(?:\w+:)?\1>/g)) {
+    const trimmed = unescapeXml(val.trim());
+    if (trimmed && !Object.hasOwn(row, tag)) row[tag] = trimmed;
+  }
+  return row;
 };
 
 const camtTxType = (block) => {
@@ -225,6 +263,7 @@ export function parseCamt(text, { details = false } = {}) {
     const reversed = /^(true|1)$/i.test(xmlTag(b, ['RvslInd']));
     // A batch entry (several TxDtls) books one total: transaction-level details would describe only one of them.
     const single = (b.match(/<(?:\w+:)?TxDtls\b/g) ?? []).length <= 1;
+    const partner_name = details && single ? camtPartnerName(b, reversed ? !isDebit : isDebit) : '';
     const account_number = details && single ? camtAccount(b, reversed ? !isDebit : isDebit) : '';
     const narration = details ? unescapeXml((single ? xmlTag(b, ['AddtlTxInf']) : '') || xmlTag(b, ['AddtlNtryInf'])) : '';
     const lineRef = details ? unescapeXml([
@@ -239,10 +278,12 @@ export function parseCamt(text, { details = false } = {}) {
       payment_ref: unescapeXml(ref),
       unique_import_id: xmlTag(b, ['AcctSvcrRef']) || null,
       ...(details ? {
+        ...(partner_name ? { partner_name } : {}),
         ...(account_number ? { account_number } : {}),
         ...(narration ? { narration } : {}),
         ...(lineRef ? { ref: lineRef } : {}),
         ...(transaction_type ? { transaction_type } : {}),
+        transaction_details: camtRawRow(b),
       } : {}),
     };
   }).filter((l) => /^\d{4}-\d{2}-\d{2}$/.test(l.date ?? '') && Number.isFinite(l.amount));
@@ -279,9 +320,12 @@ export function statementImportDefaults(journal, defaults = {}) {
 /**
  * Validate the target liquidity journal and create deduplicated `account.bank.statement.line` records.
  * Deduplicates by `unique_import_id` within `(journal_id, company_id)` (including journal-less same-company
- * legacy lines unless `exactJournalOnly` is `true`); returns `{ db, count }`.
+ * legacy lines unless `exactJournalOnly` is `true`); returns `{ db, count, line_ids }`.
+ *
+ * Every created line carries `import_source` (the importing origin), which is what allows the raw
+ * `transaction_details` a plain user create may not set.
  */
-export function importStatementLines(db, lines, defaults = {}, { camt = false, exactJournalOnly = false } = {}) {
+export function importStatementLines(db, lines, defaults = {}, { camt = false, exactJournalOnly = false, import_source = 'statement' } = {}) {
   if (!defaults.journal_id) throw new Error('Bank Journal is required');
   const journal = read(db, 'account.journal', defaults.journal_id);
   if (!journal) throw new Error('The bank journal does not exist');
@@ -332,6 +376,7 @@ export function importStatementLines(db, lines, defaults = {}, { camt = false, e
     if (!partnerId && l.account_number && sanitizeAccountNumber(l.account_number) !== ownKey) {
       partnerId = partnerByAccount.get(sanitizeAccountNumber(l.account_number)) ?? null;
     }
+    const transactionDetails = l.transaction_details ?? Object.fromEntries(Object.entries(l).filter(([, v]) => v !== undefined));
     const res = create(next, 'account.bank.statement.line', {
       ...defaults,
       ...l,
@@ -339,6 +384,8 @@ export function importStatementLines(db, lines, defaults = {}, { camt = false, e
       ...(journal ? { company_id: journalCompany(journal) } : {}),
       payment_ref: l.payment_ref || '/',
       state: 'to_check',
+      transaction_details: transactionDetails,
+      import_source: import_source,
       ...(partnerId ? { partner_id: partnerId } : {}),
     });
     next = res.db;
@@ -493,7 +540,8 @@ export function importStatement(db, fileName, text, defaults = {}) {
     };
 
     const dbBeforeBlock = currentDb;
-    const { db: linesDb, count, line_ids } = importStatementLines(currentDb, lines, blockDefaults, { camt: isCamt });
+    const blockSource = isCamt ? 'camt' : (isQif ? 'qif' : 'ofx');
+    const { db: linesDb, count, line_ids } = importStatementLines(currentDb, lines, blockDefaults, { camt: isCamt, import_source: blockSource });
     if (!count || !line_ids.length) {
       continue;
     }
