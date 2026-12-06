@@ -2,7 +2,7 @@ import { models } from './models/index.js';
 import { fieldReadonly } from './field-metadata.js';
 import { moveDate, recordLockDate } from './models/finance.js';
 import { addDays, today } from './models/common.js';
-import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, rootCompanyId } from './models/account-company.js';
+import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, hasNonEmptyCodeMap, rootCompanyId } from './models/account-company.js';
 
 const ACCOUNT_CODE_NUMBER_REGEX = /^(.*?)(\d*)(\D*?)$/;
 
@@ -16,7 +16,9 @@ function searchNewAccountCode(db, startCode, companyId, cache = new Set([startCo
       if (companyId == null) {
         return ids.length === 0 && (acc.code === candidate);
       }
-      if (ids.length === 0) return false;
+      if (ids.length === 0) {
+        return hasNonEmptyCodeMap(acc) && codeForUniqueness(db, acc, companyId) === candidate;
+      }
       return ids.some((cid) => cid === companyId && codeForUniqueness(db, acc, cid) === candidate);
     });
   };
@@ -56,22 +58,25 @@ export function duplicateValues(model, rec, db = null) {
     const companies = accountCompanyIds(rec);
     const hasMap = Boolean(rec.code_by_company && Object.keys(rec.code_by_company).length > 0);
     if (companies.length > 1 || hasMap) {
-      const targetCompanies = companies.length > 0 ? companies : Object.keys(rec.code_by_company).map(Number).filter((n) => n > 0);
-      const cacheByRoot = new Map();
+      const mappedCompanies = Object.keys(rec.code_by_company ?? {}).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+      const targetCompanies = companies.length > 0 ? companies : mappedCompanies;
       const nextMap = {};
       for (const cid of targetCompanies) {
+        const direct = rec.code_by_company?.[String(cid)];
+        const hasDirect = direct != null && direct !== '';
         const rootId = rootCompanyId(db, cid);
-        if (Object.hasOwn(nextMap, String(rootId))) continue;
-        const startCode = explicitAccountCode(db, rec, cid)
+        if (!hasDirect && rootId !== cid && Object.hasOwn(nextMap, String(rootId))) {
+          const rootCode = nextMap[String(rootId)];
+          const resolved = searchNewAccountCode(db, rootCode, cid, new Set());
+          if (resolved !== rootCode) nextMap[String(cid)] = resolved;
+          continue;
+        }
+        const startCode = (hasDirect ? String(direct) : explicitAccountCode(db, rec, cid))
           ?? explicitAccountCode(db, rec, targetCompanies[0])
           ?? rec.code
           ?? '';
         if (!startCode) continue;
-        const cache = cacheByRoot.get(rootId) ?? new Set([startCode]);
-        cacheByRoot.set(rootId, cache);
-        const newCode = searchNewAccountCode(db, startCode, cid, cache);
-        nextMap[String(rootId)] = newCode;
-        cache.add(newCode);
+        nextMap[String(cid)] = searchNewAccountCode(db, startCode, cid, new Set([startCode]));
       }
       kept.code_by_company = nextMap;
       const activeCid = activeDbCompanyId(db);

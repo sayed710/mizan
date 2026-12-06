@@ -13,6 +13,10 @@ import { actionRecords } from './companyView.js';
 import { duplicateValues } from './duplicate.js';
 import { applyDiff, diffDb } from './sync.js';
 import { translate } from './i18n.js';
+import { restrictRecords } from './models/company.js';
+import { evaluateStoredReport } from './models/reportEngine.js';
+import { configurableReport } from './models/configurableReports.js';
+import { journalAuditExportRows } from './models/journal_audit_export.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -502,4 +506,332 @@ test('Arabic translations cover new labels and error patterns', () => {
   assert.notEqual(translate("Account codes must be unique. You can't create accounts with these duplicate codes: 101000", 'ar'), "Account codes must be unique. You can't create accounts with these duplicate codes: 101000");
   assert.ok(translate('680000 Root has child accounts and cannot be deleted', 'ar').includes('680000 Root'));
   assert.notEqual(translate('680000 Root has child accounts and cannot be deleted', 'ar'), '680000 Root has child accounts and cannot be deleted');
+});
+
+test('limited-company user sync can edit own company code on shared account but cannot change foreign company code', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  const shared = create(db, 'account.account', {
+    code: '661000',
+    name: 'Shared Security Account',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+    code_by_company: { '1': '661000', [String(c2Id)]: '761000' },
+  });
+  db = shared.db;
+  const onlyC1 = { companies: new Set([1]), isAdmin: false };
+
+  // Editing company 1's own code on the shared account succeeds via sync.
+  const clientDb = { ...db, records: restrictRecords(db, new Set([1])).records };
+  const clientEdited = write(clientDb, 'account.account', shared.id, { code: '661100' });
+  const synced = applyDiff(db, diffDb(clientDb, clientEdited), onlyC1);
+  assert.equal(read(synced, 'account.account', shared.id).code, '661100');
+  assert.equal(read(updateSettings(synced, { current_company_id: c2Id }), 'account.account', shared.id).code, '761000');
+
+  // Tampering company 2's code via code_by_company is rejected.
+  const tamperMap = {
+    ...synced,
+    records: {
+      ...synced.records,
+      'account.account': synced.records['account.account'].map((a) => (
+        a.id === shared.id ? { ...a, code_by_company: { '1': '661100', [String(c2Id)]: '999999' } } : a
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(synced, diffDb(synced, tamperMap), onlyC1), /No access to this company/);
+
+  // Deleting company 2's key from code_by_company is rejected.
+  const dropKey = {
+    ...synced,
+    records: {
+      ...synced.records,
+      'account.account': synced.records['account.account'].map((a) => (
+        a.id === shared.id ? { ...a, code_by_company: { '1': '661100' } } : a
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(synced, diffDb(synced, dropKey), onlyC1), /No access to this company/);
+
+  // Raw invalid map touching company 2 is rejected as a company access error.
+  const rawInvalid = {
+    upserts: {
+      'account.account': [{ ...read(synced, 'account.account', shared.id), code_by_company: { '1': '661100', [String(c2Id)]: '' } }],
+    },
+    deletes: {},
+  };
+  assert.throws(() => applyDiff(synced, rawInvalid, onlyC1), /No access to this company/);
+
+  // Mapping-row submission targeting company 2 is rejected via sync and direct write.
+  const mappingDiff = {
+    upserts: {
+      'account.account': [{
+        ...read(synced, 'account.account', shared.id),
+        code_mapping_ids: [{ company_id: 1, code: '661100' }, { company_id: c2Id, code: '999999' }],
+      }],
+    },
+    deletes: {},
+  };
+  assert.throws(() => applyDiff(synced, mappingDiff, onlyC1), /No access to this company/);
+  assert.throws(
+    () => write(synced, 'account.account', shared.id, {
+      code_mapping_ids: [{ company_id: 1, code: '661100' }, { company_id: c2Id, code: '999999' }],
+    }, onlyC1),
+    /No access to this company/,
+  );
+
+  // Creating a legacy-shared account with a mapping for company 2 is rejected for company-1-only user.
+  assert.throws(
+    () => create(synced, 'account.account', {
+      code: '662000',
+      name: 'Foreign Map Create',
+      account_type: 'expense',
+      company_ids: [],
+      code_by_company: { [String(c2Id)]: '762000' },
+    }, onlyC1),
+    /No access to this company/,
+  );
+});
+
+test('stored reports and journal audit export use each company account code when another company is active', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  db = updateSettings(db, { current_company_id: 1, allowed_company_ids: [1, c2Id] });
+  const shared = create(db, 'account.account', {
+    code: '671000',
+    name: 'Cross-Company Expense',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+    code_by_company: { '1': '671000', [String(c2Id)]: '771000' },
+  });
+  db = shared.db;
+
+  const c1Cash = accountId(db, '101401', 1);
+  const c2Cash = accountId(db, '101401', c2Id);
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2026-06-10',
+    lines: [
+      { account_id: shared.id, debit: 45, credit: 0 },
+      { account_id: c1Cash, debit: 0, credit: 45 },
+    ],
+  }).db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: c2Id,
+    date: '2026-06-15',
+    lines: [
+      { account_id: shared.id, debit: 120, credit: 0 },
+      { account_id: c2Cash, debit: 0, credit: 120 },
+    ],
+  }).db;
+
+  // Stored report evaluated for non-active company c2Id while company 1 is active.
+  const rep = create(db, 'account.report', { name: 'Scoped Code Test', company_id: c2Id });
+  db = rep.db;
+  const lCodeC2 = create(db, 'account.report.line', { report_id: rep.id, company_id: c2Id, name: 'Code 771', code: 'C771', sequence: 1, foldable: true });
+  db = lCodeC2.db;
+  const lDomC2 = create(db, 'account.report.line', { report_id: rep.id, company_id: c2Id, name: 'Dom 771', code: 'D771', sequence: 2, foldable: true });
+  db = lDomC2.db;
+  const lCodeC1 = create(db, 'account.report.line', { report_id: rep.id, company_id: c2Id, name: 'Code 671', code: 'C671', sequence: 3 });
+  db = lCodeC1.db;
+  const lDomC1 = create(db, 'account.report.line', { report_id: rep.id, company_id: c2Id, name: 'Dom 671', code: 'D671', sequence: 4 });
+  db = lDomC1.db;
+  db = create(db, 'account.report.expression', { report_line_id: lCodeC2.id, company_id: c2Id, label: 'balance', engine: 'account_codes', formula: '771', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: lDomC2.id, company_id: c2Id, label: 'balance', engine: 'domain', formula: '[["account_selector","=","771"]]', subformula: 'sum', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: lCodeC1.id, company_id: c2Id, label: 'balance', engine: 'account_codes', formula: '671', date_scope: 'strict_range' }).db;
+  db = create(db, 'account.report.expression', { report_line_id: lDomC1.id, company_id: c2Id, label: 'balance', engine: 'domain', formula: '[["account_selector","=","671"]]', subformula: 'sum', date_scope: 'strict_range' }).db;
+
+  const report = read(db, 'account.report', rep.id);
+  const period = { from: '2026-06-01', to: '2026-06-30' };
+  const evaluated = evaluateStoredReport(db, report, period, { companyIds: [c2Id] });
+  const byCode = new Map(evaluated.map((r) => [r.code, r.expressions.balance]));
+  assert.equal(byCode.get('C771'), 120);
+  assert.equal(byCode.get('D771'), 120);
+  assert.equal(byCode.get('C671'), 0);
+  assert.equal(byCode.get('D671'), 0);
+
+  const conf = configurableReport(db, report, period, null, { companyIds: [c2Id] });
+  const c771Row = conf.rows.find((r) => r.code === 'C771');
+  assert.equal(c771Row?.accountRows?.[0]?.account.code, '771000');
+
+  // Journal audit export resolves the Account column code per move.company_id.
+  const { rows: exportRows } = journalAuditExportRows(db, { period, companyId: 'all' });
+  const accountCols = exportRows.map((r) => r[6]).filter((v) => typeof v === 'string' && v.includes('Cross-Company Expense'));
+  assert.ok(accountCols.includes('671000 Cross-Company Expense'), `expected company 1 code in export, got ${JSON.stringify(accountCols)}`);
+  assert.ok(accountCols.includes('771000 Cross-Company Expense'), `expected company 2 code in export, got ${JSON.stringify(accountCols)}`);
+});
+
+test('writing code on a company-2 account while company 1 is active checks company-2 uniqueness without stray map', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  db = updateSettings(db, { current_company_id: 1, allowed_company_ids: [1, c2Id] });
+
+  const takenC2 = create(db, 'account.account', {
+    code: '681000',
+    name: 'Taken In C2',
+    account_type: 'expense',
+    company_ids: [c2Id],
+  });
+  db = takenC2.db;
+
+  const targetC2 = create(db, 'account.account', {
+    code: '682000',
+    name: 'Target In C2',
+    account_type: 'expense',
+    company_ids: [c2Id],
+  });
+  db = targetC2.db;
+
+  // Writing a duplicate company-2 code while company 1 is active must be rejected.
+  assert.throws(
+    () => write(db, 'account.account', targetC2.id, { code: '681000' }),
+    /Account codes must be unique\. You can't create accounts with these duplicate codes: 681000/,
+  );
+
+  // Writing a valid new code while company 1 is active does not create a stray company-1 map entry.
+  const updated = write(db, 'account.account', targetC2.id, { code: '683000' });
+  const rawAfter = updated.records['account.account'].find((a) => a.id === targetC2.id);
+  assert.equal(rawAfter.code, '683000');
+  assert.equal(rawAfter.code_by_company, undefined);
+
+  // If the company-2 account already has a code_by_company map, writing { code } while company 1 is active still keys to company 2.
+  const mappedC2 = create(updated, 'account.account', {
+    code: '684000',
+    name: 'Mapped In C2',
+    account_type: 'expense',
+    company_ids: [c2Id],
+    code_by_company: { [String(c2Id)]: '684000' },
+  });
+  assert.throws(
+    () => write(mappedC2.db, 'account.account', mappedC2.id, { code: '681000' }),
+    /Account codes must be unique\. You can't create accounts with these duplicate codes: 681000/,
+  );
+});
+
+test('uniqueness guard rejects two legacy-shared accounts with different fallback codes and the same mapped code', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  const sharedA = create(db, 'account.account', {
+    code: '691000',
+    name: 'Legacy Shared A',
+    account_type: 'expense',
+    company_ids: [],
+    code_by_company: { [String(c2Id)]: '791000' },
+  });
+  db = sharedA.db;
+
+  assert.throws(
+    () => create(db, 'account.account', {
+      code: '692000',
+      name: 'Legacy Shared B',
+      account_type: 'expense',
+      company_ids: [],
+      code_by_company: { [String(c2Id)]: '791000' },
+    }),
+    /Account codes must be unique\. You can't create accounts with these duplicate codes: 791000/,
+  );
+
+  const sharedC = create(db, 'account.account', {
+    code: '693000',
+    name: 'Legacy Shared C',
+    account_type: 'expense',
+    company_ids: [],
+    code_by_company: { [String(c2Id)]: '792000' },
+  });
+  assert.equal(read(updateSettings(sharedC.db, { current_company_id: c2Id }), 'account.account', sharedC.id).code, '792000');
+});
+
+test('duplicating an account across parent and child companies keeps distinct unused codes per company', () => {
+  let db = seed();
+  const childCo = createCompany(db, { name: 'Subsidiary Co', parent_id: 1 });
+  db = childCo.db;
+  const c2Id = childCo.id;
+
+  const src = create(db, 'account.account', {
+    code: '655000',
+    name: 'Parent-Child Mapped',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+    code_by_company: { '1': '655000', [String(c2Id)]: '755000' },
+  });
+  db = src.db;
+  db = create(db, 'account.account', {
+    code: '755001',
+    name: 'Occupied In Child Co',
+    account_type: 'expense',
+    company_ids: [c2Id],
+  }).db;
+
+  const dupVals = duplicateValues('account.account', read(db, 'account.account', src.id), db);
+  const copy = create(db, 'account.account', dupVals);
+  db = copy.db;
+
+  assert.equal(read(db, 'account.account', copy.id).code, '655001');
+  assert.equal(read(updateSettings(db, { current_company_id: c2Id }), 'account.account', copy.id).code, '755002');
+});
+
+test('parent account requires coverage of every child company and blocks unlinking one company from parent', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  const branchCo = createCompany(db, { name: 'Branch Of Main', parent_id: 1 });
+  db = branchCo.db;
+  const c3Id = branchCo.id;
+
+  const parentBoth = create(db, 'account.account', {
+    code: '685000',
+    name: 'Parent Both',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+  });
+  db = parentBoth.db;
+
+  const parentOnlyMain = create(db, 'account.account', {
+    code: '686000',
+    name: 'Parent Main Only',
+    account_type: 'expense',
+    company_ids: [1],
+  });
+  db = parentOnlyMain.db;
+
+  // Assigning a single-company parent to a multi-company child spanning an uncovered company is refused.
+  assert.throws(
+    () => create(db, 'account.account', {
+      code: '685100',
+      name: 'Multi Child',
+      account_type: 'expense',
+      company_ids: [1, c2Id],
+      parent_id: parentOnlyMain.id,
+    }),
+    /Parent account must belong to the same company/i,
+  );
+
+  // Assigning a parent covering every child company succeeds, and unlinking one company from the parent is refused.
+  const multiChild = create(db, 'account.account', {
+    code: '685100',
+    name: 'Multi Child',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+    parent_id: parentBoth.id,
+  });
+  db = multiChild.db;
+  assert.throws(
+    () => write(db, 'account.account', parentBoth.id, { company_ids: [1] }),
+    /child account references it/i,
+  );
+
+  // Ancestor company coverage: parent in [1] covers child in [1, branch-of-1], but not [c2Id, branch-of-1].
+  const branchChild = create(db, 'account.account', {
+    code: '686100',
+    name: 'Branch Hierarchy Child',
+    account_type: 'expense',
+    company_ids: [1, c3Id],
+    parent_id: parentOnlyMain.id,
+  });
+  assert.equal(read(branchChild.db, 'account.account', branchChild.id).parent_id, parentOnlyMain.id);
+  assert.throws(
+    () => create(branchChild.db, 'account.account', {
+      code: '686200',
+      name: 'Partial Uncovered Child',
+      account_type: 'expense',
+      company_ids: [c2Id, c3Id],
+      parent_id: parentOnlyMain.id,
+    }),
+    /Parent account must belong to the same company/i,
+  );
 });

@@ -1,4 +1,5 @@
 import { findCompanyCurrencyRecord, formatCurrency } from '../money.js';
+import { accountCode } from './account-company.js';
 import { journalAudit, journalAuditTotals } from './journal_audit.js';
 
 /** Complete, unfolded journal report rows shared by CSV and XLSX exports. */
@@ -30,10 +31,11 @@ export function journalAuditExportRows(db, { period = {}, companyId = 'all', sor
     ]);
     for (const { move, line, date } of items) {
       const account = find('account.account', line.account_id);
-      const company = find('res.company', move.company_id ?? 1);
+      const moveCompanyId = move.company_id ?? 1;
+      const company = find('res.company', moveCompanyId);
       const currency = line.currency_id && line.currency_id !== company?.currency_id && line.amount_currency != null
         ? formatCurrency(line.amount_currency, find('res.currency', line.currency_id)) : '';
-      rows.push(['', '', '', date, move.name ?? '', find('res.partner', line.partner_id ?? move.partner_id)?.name ?? '', account ? `${account.code} ${account.name}` : '', line.name ?? '', currency, Number(line.debit) || 0, Number(line.credit) || 0, '', '', '']);
+      rows.push(['', '', '', date, move.name ?? '', find('res.partner', line.partner_id ?? move.partner_id)?.name ?? '', account ? `${accountCode(db, account, moveCompanyId)} ${account.name}` : '', line.name ?? '', currency, Number(line.debit) || 0, Number(line.credit) || 0, '', '', '']);
     }
     for (const { move, date, error } of group.incomplete_moves ?? []) {
       rows.push([

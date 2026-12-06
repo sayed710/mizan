@@ -12,6 +12,7 @@ import {
   activeDbCompanyId,
   codeForUniqueness,
   explicitAccountCode,
+  hasNonEmptyCodeMap,
   isAccountDescendant,
   normalizeCodeByCompany,
   userCompaniesForMapping,
@@ -192,7 +193,8 @@ function accountCodeGuard(db, before, after) {
     for (const [k, v] of Object.entries(after.code_by_company)) {
       const cid = Number(k);
       if (!Number.isSafeInteger(cid) || cid < 1) return 'Select an existing company';
-      if (companies.length && !companies.some((c) => c.id === cid)) return 'Select an existing company';
+      const unchangedFromBefore = before?.code_by_company && before.code_by_company[k] === v;
+      if (!unchangedFromBefore && companies.length && !companies.some((c) => c.id === cid)) return 'Select an existing company';
       if (v != null && typeof v !== 'string') return 'Invalid account code';
       if (v && /[^A-Za-z0-9.-]/.test(v)) {
         return `The account code can only contain alphanumeric characters, dots, and dashes. (account code: ${v})`;
@@ -204,17 +206,29 @@ function accountCodeGuard(db, before, after) {
   const codeMapChanged = JSON.stringify(before?.code_by_company ?? {}) !== JSON.stringify(after?.code_by_company ?? {});
   const codeOrCompanyChanged = !before || before.code !== after.code || !sameCompanyList(beforeIds, afterIds) || codeMapChanged;
   if (!codeOrCompanyChanged) return null;
+  const afterMapIds = Object.keys(after.code_by_company ?? {}).map(Number).filter((n) => Number.isSafeInteger(n) && n >= 1);
+  const hasMapA = hasNonEmptyCodeMap(after);
   const duplicates = new Set();
   for (const account of db.records['account.account'] ?? []) {
     if (account.id === after.id) continue;
     const otherIds = accountCompanyIds(account);
+    const otherMapIds = Object.keys(account.code_by_company ?? {}).map(Number).filter((n) => Number.isSafeInteger(n) && n >= 1);
+    const hasMapB = hasNonEmptyCodeMap(account);
     if (afterIds.length === 0 && otherIds.length === 0) {
-      if (after.code && account.code === after.code) duplicates.add(after.code);
+      if ((!hasMapA || !hasMapB) && after.code && account.code === after.code) duplicates.add(after.code);
+      for (const cid of new Set([...afterMapIds, ...otherMapIds])) {
+        const codeA = codeForUniqueness(db, after, cid);
+        if (!codeA) continue;
+        const codeB = codeForUniqueness(db, account, cid);
+        if (codeB && codeA === codeB) duplicates.add(codeA);
+      }
       continue;
     }
-    if (afterIds.length > 0 && otherIds.length > 0) {
-      for (const cidA of afterIds) {
-        if (!otherIds.includes(cidA)) continue;
+    const checkIdsA = afterIds.length > 0 ? afterIds : afterMapIds;
+    const checkIdsB = otherIds.length > 0 ? otherIds : otherMapIds;
+    if (checkIdsA.length > 0 && checkIdsB.length > 0) {
+      for (const cidA of checkIdsA) {
+        if (!checkIdsB.includes(cidA)) continue;
         const codeA = codeForUniqueness(db, after, cidA);
         if (!codeA) continue;
         const codeB = codeForUniqueness(db, account, cidA);
@@ -4308,13 +4322,14 @@ function applyCodeMappingRows(baseMap, rows) {
   return nextMap;
 }
 
-function isValidRawCodeMap(db, map) {
+function isValidRawCodeMap(db, map, before = null) {
   if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
   const companies = db?.records?.['res.company'] ?? [];
   for (const [k, v] of Object.entries(map)) {
     const cid = Number(k);
     if (!Number.isSafeInteger(cid) || cid < 1) return false;
-    if (companies.length && !companies.some((c) => c.id === cid)) return false;
+    const unchangedFromBefore = before?.code_by_company && before.code_by_company[k] === v;
+    if (!unchangedFromBefore && companies.length && !companies.some((c) => c.id === cid)) return false;
     if (v != null && typeof v !== 'string') return false;
   }
   return true;
@@ -4332,14 +4347,14 @@ function normalizeAccountCodes(db, vals, before = null, { omitEmptyCompanyId = f
   let codeMap;
   let preserveRawMap = false;
   if (hasMappings) {
-    const seedMap = hasCodeMap && isValidRawCodeMap(db, compVals.code_by_company)
+    const seedMap = hasCodeMap && isValidRawCodeMap(db, compVals.code_by_company, before)
       ? compVals.code_by_company
       : before?.code_by_company;
     codeMap = applyCodeMappingRows(seedMap, mappingRows);
   } else if (hasCodeMap) {
     if (compVals.code_by_company == null) {
       codeMap = {};
-    } else if (isValidRawCodeMap(db, compVals.code_by_company)) {
+    } else if (isValidRawCodeMap(db, compVals.code_by_company, before)) {
       codeMap = normalizeCodeByCompany(compVals.code_by_company);
     } else {
       preserveRawMap = true;
@@ -4542,7 +4557,7 @@ export const accountingModels = {
       const fullRecord = !before || ('id' in vals && vals.id === before.id);
       return normalizeAccountCodes(db, vals, before, { omitEmptyCompanyId: fullRecord, fullRecord });
     },
-    guard: (db, before, after, ctx) => {
+    guard: (db, before, after, ctx, submitted) => {
       const beforeIds = accountCompanyIds(before);
       const afterIds = accountCompanyIds(after);
       const companiesChanged = before && (!sameCompanyList(beforeIds, afterIds) || (before.company_id ?? null) !== (after.company_id ?? null));
@@ -4555,6 +4570,37 @@ export const accountingModels = {
           : afterIds;
         if (touched.some((id) => !ctx.companies.has(id))) {
           return "No access to this company's account.account records";
+        }
+        const normMapValue = (v) => (v == null || v === '' ? null : v);
+        const isPlainMap = (m) => m != null && typeof m === 'object' && !Array.isArray(m);
+        const beforeMap = isPlainMap(before?.code_by_company) ? before.code_by_company : {};
+        const afterMap = isPlainMap(after?.code_by_company) ? after.code_by_company : {};
+        for (const k of new Set([...Object.keys(beforeMap), ...Object.keys(afterMap)])) {
+          if (normMapValue(beforeMap[k]) === normMapValue(afterMap[k])) continue;
+          const cid = Number(k);
+          if (Number.isSafeInteger(cid) && cid >= 1 && !ctx.companies.has(cid)) {
+            return "No access to this company's account.account records";
+          }
+        }
+        if (isPlainMap(submitted?.code_by_company)) {
+          for (const [k, v] of Object.entries(submitted.code_by_company)) {
+            if (normMapValue(beforeMap[k]) === normMapValue(v)) continue;
+            const cid = Number(k);
+            if (Number.isSafeInteger(cid) && cid >= 1 && !ctx.companies.has(cid)) {
+              return "No access to this company's account.account records";
+            }
+          }
+        }
+        if (Array.isArray(submitted?.code_mapping_ids)) {
+          for (const row of submitted.code_mapping_ids) {
+            if (!row || row.company_id == null || row.company_id === false) continue;
+            const cid = Number(row.company_id);
+            if (!Number.isSafeInteger(cid) || cid < 1 || ctx.companies.has(cid)) continue;
+            const nextVal = normMapValue(row.code == null || typeof row.code === 'string' ? row.code : String(row.code));
+            if (normMapValue(beforeMap[String(cid)]) !== nextVal) {
+              return "No access to this company's account.account records";
+            }
+          }
         }
       }
       if (after.non_trade && !canBeNonTrade(after)) return 'Non Trade requires a receivable or payable account';
@@ -4743,8 +4789,12 @@ export const accountingModels = {
     onchange: (r, key, db) => {
       if (key === 'account_type' && !canBeNonTrade(r)) return { non_trade: false };
       if (key === 'code') {
-        const cid = activeDbCompanyId(db, accountCompanyIds(r)[0] ?? 1);
-        const nextMap = { ...normalizeCodeByCompany(r.code_by_company) };
+        const ids = accountCompanyIds(r);
+        const currentMap = normalizeCodeByCompany(r.code_by_company);
+        if (Object.keys(currentMap).length === 0 && ids.length <= 1) return {};
+        const activeCid = activeDbCompanyId(db, ids[0] ?? 1);
+        const cid = ids.length > 0 ? (ids.includes(activeCid) ? activeCid : ids[0]) : activeCid;
+        const nextMap = { ...currentMap };
         if (r.code != null && String(r.code) !== '') nextMap[String(cid)] = String(r.code);
         else delete nextMap[String(cid)];
         return {

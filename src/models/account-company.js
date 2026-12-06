@@ -93,7 +93,7 @@ function accountByIdMap(db) {
   return byId;
 }
 
-function hasNonEmptyCodeMap(account) {
+export function hasNonEmptyCodeMap(account) {
   const map = account?.code_by_company;
   if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
   for (const k in map) {
@@ -140,14 +140,14 @@ export function companiesOverlapHierarchy(db, cidA, cidB) {
 
 /**
  * Whether `parent` covers/shares companies with `child` (`check_company` semantics):
- * true when either is legacy-shared or some company of `parent` is equal to or ancestor of a company of `child`.
+ * true when either is legacy-shared or every company of `child` is covered by a company (or ancestor) of `parent`.
  */
 export function accountsShareCompanyWithHierarchy(db, parent, child) {
   if (!parent || !child) return false;
   const idsP = accountCompanyIds(parent);
   const idsC = accountCompanyIds(child);
   if (idsP.length === 0 || idsC.length === 0) return true;
-  return idsC.some((cidC) => idsP.some((cidP) => isCompanyAncestor(db, cidP, cidC)));
+  return idsC.every((cidC) => idsP.some((cidP) => isCompanyAncestor(db, cidP, cidC)));
 }
 
 /** Resolve active company ID from `db.settings.current_company_id` or fallback. */
