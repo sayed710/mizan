@@ -93,7 +93,12 @@ const validateMany2Many = (db, field, tokens, label = field.label) => {
 export function importCsvRows(db, model, defaults, rows, listLabels = null) {
   const fields = models[model].fields;
   // A menu's own column labels (what export writes, e.g. Customer / Invoice Date) are accepted next to the model labels.
-  const labelsOf = (key) => [fields[key].label, listLabels?.[key]].filter(Boolean).flatMap((label) => [label, t(label)]).map((label) => label.toLowerCase());
+  // Also accept field-level legacy labels (field.importLabels) for backward compatibility.
+  const labelsOf = (key) => {
+    const field = fields[key];
+    const legacyLabels = field?.importLabels ?? [];
+    return [field.label, listLabels?.[key], ...legacyLabels].filter(Boolean).flatMap((label) => [label, t(label)]).map((label) => label.toLowerCase());
+  };
   const keyOf = (header) => {
     const trimmed = (header ?? '').trim();
     const lower = trimmed.toLowerCase();

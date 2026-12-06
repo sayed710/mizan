@@ -3964,6 +3964,8 @@ const ar = {
   "Transferred Value": "القيمة المحولة",
   "Source Entry": "القيد المصدر",
   "Asset group must belong to the asset company": "يجب أن تنتمي مجموعة الأصول إلى شركة الأصل",
+  'Selected asset group does not exist': 'مجموعة الأصول المحددة غير موجودة',
+  'Asset group must belong to the loan company': 'يجب أن تنتمي مجموعة الأصول إلى شركة القرض',
   "Activation Date": "تاريخ التفعيل",
   'Invalid activation date': 'تاريخ التفعيل غير صالح',
   'Select a valid depreciation method and duration': 'اختر طريقة إهلاك ومدة صالحتين',

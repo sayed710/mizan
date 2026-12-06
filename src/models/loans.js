@@ -122,6 +122,9 @@ function instalments(opening, months, rate, method) {
 const rateOf = (loan) => (Number(loan.interest_rate) || 0) / 12 / 100;
 const board = (loan) => loanBalances(amortization(loan)).map((l) => ({ ...l, posted: false, move_id: null }));
 const modern = (loan) => Boolean(loan.long_term_account_id || loan.short_term_account_id || loan.expense_account_id);
+const distributionKey = (value) => JSON.stringify(
+  Object.entries(value && typeof value === 'object' && !Array.isArray(value) ? value : {}).sort(([a], [b]) => a.localeCompare(b)),
+);
 
 function postingConfig(db, loan) {
   const company = loan.company_id ?? 1;
@@ -436,7 +439,7 @@ export const loanModels = {
       analytic_distribution: { type: 'distribution', label: 'Analytic Distribution', readonly: (r) => r?.state && r.state !== 'draft' },
       amount: { type: 'monetary', label: 'Amount Borrowed', readonly: (r) => r?.state && r.state !== 'draft' },
       interest: { type: 'monetary', label: 'Total Interest', readonly: (r) => r?.state && r.state !== 'draft' },
-      start_date: { type: 'date', label: 'Loan Date', readonly: (r) => r?.state && r.state !== 'draft' },
+      start_date: { type: 'date', label: 'Loan Date', readonly: (r) => r?.state && r.state !== 'draft', importLabels: ['Start Date'] },
       skip_until_date: { type: 'date', label: 'Skip Until Date', readonly: (r) => r?.state && r.state !== 'draft' },
       close_date: { type: 'date', label: 'Closing Date', readonly: true, hideWhen: (r) => !r?.close_date },
       duration: { type: 'integer', label: 'Duration (months)', readonly: (r) => r?.state && r.state !== 'draft' },
@@ -491,8 +494,18 @@ export const loanModels = {
       if (before?.state === 'closed' && modern(before) && (r.state !== 'closed' || r.close_date !== before.close_date)) {
         return 'A closed loan cannot be reopened';
       }
+      // Validate asset_group_id: must exist and belong to the loan's company
+      if (r.asset_group_id != null && r.asset_group_id !== '') {
+        const group = read(db, 'account.asset.group', r.asset_group_id);
+        if (!group) return 'Selected asset group does not exist';
+        if ((group.company_id ?? 1) !== (r.company_id ?? 1)) return 'Asset group must belong to the loan company';
+      }
       if (modern(r) && r.state === 'running' && before?.state !== 'running' && !generatedLoanEntriesValid(db, r)) {
         return 'Generated loan entries do not match the schedule';
+      }
+      if (before && (['running', 'closed'].includes(before.state) || before.receipt_move_id)
+        && distributionKey(r.analytic_distribution) !== distributionKey(before.analytic_distribution)) {
+        return 'Cannot change a running loan schedule or accounts';
       }
       if (before && ['running', 'closed'].includes(before.state) && modern(before)) {
         if (before.state === 'running' && !['running', 'closed'].includes(r.state)) return 'Cannot change a running loan schedule or accounts';
