@@ -60,8 +60,12 @@ export function duplicateValues(model, rec, db = null) {
     if (companies.length > 1 || hasMap) {
       const mappedCompanies = Object.keys(rec.code_by_company ?? {}).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
       const targetCompanies = companies.length > 0 ? companies : mappedCompanies;
+      const orderedCompanies = [
+        ...targetCompanies.filter((cid) => rootCompanyId(db, cid) === cid),
+        ...targetCompanies.filter((cid) => rootCompanyId(db, cid) !== cid),
+      ];
       const nextMap = {};
-      for (const cid of targetCompanies) {
+      for (const cid of orderedCompanies) {
         const direct = rec.code_by_company?.[String(cid)];
         const hasDirect = direct != null && direct !== '';
         const rootId = rootCompanyId(db, cid);

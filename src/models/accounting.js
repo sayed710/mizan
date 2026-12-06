@@ -4376,11 +4376,6 @@ function normalizeAccountCodes(db, vals, before = null, { omitEmptyCompanyId = f
   if (!before && !hasCodeMap && !hasMappings && fullRecord && targetCid != null && restVals.code && !preserveRawMap && isMultiCompanyAccount) {
     codeMap[String(targetCid)] = String(restVals.code);
   }
-  if (before && !hasCodeMap && !hasMappings && !touchedDirectCode && isMultiCompanyAccount && !hasExistingMap && before.code) {
-    const prevIds = accountCompanyIds(before);
-    const prevCid = prevIds[0] ?? activeDbCompanyId(db, 1);
-    codeMap[String(prevCid)] = String(before.code);
-  }
 
   // Keep stored fallback `code` populated with the primary/first company's code when mappings define per-company codes.
   let baseCode = restVals.code;
@@ -4557,7 +4552,7 @@ export const accountingModels = {
       const fullRecord = !before || ('id' in vals && vals.id === before.id);
       return normalizeAccountCodes(db, vals, before, { omitEmptyCompanyId: fullRecord, fullRecord });
     },
-    guard: (db, before, after, ctx, submitted) => {
+    guard: (db, before, after, ctx) => {
       const beforeIds = accountCompanyIds(before);
       const afterIds = accountCompanyIds(after);
       const companiesChanged = before && (!sameCompanyList(beforeIds, afterIds) || (before.company_id ?? null) !== (after.company_id ?? null));
@@ -4580,26 +4575,6 @@ export const accountingModels = {
           const cid = Number(k);
           if (Number.isSafeInteger(cid) && cid >= 1 && !ctx.companies.has(cid)) {
             return "No access to this company's account.account records";
-          }
-        }
-        if (isPlainMap(submitted?.code_by_company)) {
-          for (const [k, v] of Object.entries(submitted.code_by_company)) {
-            if (normMapValue(beforeMap[k]) === normMapValue(v)) continue;
-            const cid = Number(k);
-            if (Number.isSafeInteger(cid) && cid >= 1 && !ctx.companies.has(cid)) {
-              return "No access to this company's account.account records";
-            }
-          }
-        }
-        if (Array.isArray(submitted?.code_mapping_ids)) {
-          for (const row of submitted.code_mapping_ids) {
-            if (!row || row.company_id == null || row.company_id === false) continue;
-            const cid = Number(row.company_id);
-            if (!Number.isSafeInteger(cid) || cid < 1 || ctx.companies.has(cid)) continue;
-            const nextVal = normMapValue(row.code == null || typeof row.code === 'string' ? row.code : String(row.code));
-            if (normMapValue(beforeMap[String(cid)]) !== nextVal) {
-              return "No access to this company's account.account records";
-            }
           }
         }
       }

@@ -139,14 +139,16 @@ export function companiesOverlapHierarchy(db, cidA, cidB) {
 }
 
 /**
- * Whether `parent` covers/shares companies with `child` (`check_company` semantics):
- * true when either is legacy-shared or every company of `child` is covered by a company (or ancestor) of `parent`.
+ * Whether `parent` covers every company of `child` (`check_company` hierarchy semantics):
+ * true when `parent` is legacy-shared, false when `child` is legacy-shared and `parent` is restricted,
+ * otherwise every company of `child` must be covered by a company (or ancestor) of `parent`.
  */
 export function accountsShareCompanyWithHierarchy(db, parent, child) {
   if (!parent || !child) return false;
   const idsP = accountCompanyIds(parent);
+  if (idsP.length === 0) return true;
   const idsC = accountCompanyIds(child);
-  if (idsP.length === 0 || idsC.length === 0) return true;
+  if (idsC.length === 0) return false;
   return idsC.every((cidC) => idsP.some((cidP) => isCompanyAncestor(db, cidP, cidC)));
 }
 

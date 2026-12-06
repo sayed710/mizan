@@ -6,6 +6,7 @@ import { create, read, search, unlink, updateSettings, write } from './orm.js';
 import { seed } from './seed.js';
 import { menusFor, models } from './models/index.js';
 import { createCompany } from './models/company.js';
+import { accountsShareCompanyWithHierarchy } from './models/account-company.js';
 import { accountId, postEntry } from './models/ledger.js';
 import { trialBalance } from './models/reports.js';
 import { consolidate } from './models/consolidation.js';
@@ -560,8 +561,12 @@ test('limited-company user sync can edit own company code on shared account but 
   };
   assert.throws(() => applyDiff(synced, rawInvalid, onlyC1), /No access to this company/);
 
-  // Mapping-row submission targeting company 2 is rejected via sync and direct write.
-  const mappingDiff = {
+  // Mapping-row submission targeting company 2 is rejected via client-sync and direct write, and raw computed code_mapping_ids in sync cannot alter stored codes.
+  const clientMappingEdit = write(synced, 'account.account', shared.id, {
+    code_mapping_ids: [{ company_id: 1, code: '661100' }, { company_id: c2Id, code: '999999' }],
+  });
+  assert.throws(() => applyDiff(synced, diffDb(synced, clientMappingEdit), onlyC1), /No access to this company/);
+  const rawMappingDiff = {
     upserts: {
       'account.account': [{
         ...read(synced, 'account.account', shared.id),
@@ -570,7 +575,8 @@ test('limited-company user sync can edit own company code on shared account but 
     },
     deletes: {},
   };
-  assert.throws(() => applyDiff(synced, mappingDiff, onlyC1), /No access to this company/);
+  const afterRawMapping = applyDiff(synced, rawMappingDiff, onlyC1);
+  assert.equal(read(updateSettings(afterRawMapping, { current_company_id: c2Id }), 'account.account', shared.id).code, '761000');
   assert.throws(
     () => write(synced, 'account.account', shared.id, {
       code_mapping_ids: [{ company_id: 1, code: '661100' }, { company_id: c2Id, code: '999999' }],
@@ -834,4 +840,196 @@ test('parent account requires coverage of every child company and blocks unlinki
     }),
     /Parent account must belong to the same company/i,
   );
+});
+
+test('journal audit export resolves move company from journal when move.company_id is omitted', () => {
+  let db = seed();
+  if (!search(db, 'res.currency').some((c) => c.name === 'EUR')) {
+    db = create(db, 'res.currency', { name: 'EUR', symbol: '€', rate: 0.9 }).db;
+  }
+  const eurId = search(db, 'res.currency').find((c) => c.name === 'EUR').id;
+  const c1CurrId = read(db, 'res.company', 1).currency_id;
+  const c2Res = createCompany(db, { name: 'Euro Branch', currency_id: eurId });
+  db = c2Res.db;
+  const c2Id = c2Res.id;
+  const c2Journal = search(db, 'account.journal').find((j) => j.company_id === c2Id && j.type === 'general');
+  const shared = create(db, 'account.account', {
+    code: '672000',
+    name: 'Mapped Export Expense',
+    account_type: 'expense',
+    company_ids: [1, c2Id],
+    code_by_company: { '1': '672000', [String(c2Id)]: '772000' },
+  });
+  db = shared.db;
+  const c2Cash = accountId(db, '101401', c2Id);
+
+  const nextMoveId = (db.seq['account.move'] ?? 0) + 1;
+  const moveWithoutCompany = {
+    id: nextMoveId,
+    name: 'MISC/C2/NOCID',
+    move_type: 'entry',
+    state: 'posted',
+    journal_id: c2Journal.id,
+    date: '2026-07-10',
+    line_ids: [
+      { account_id: shared.id, name: 'Eur Line', debit: 85, credit: 0, currency_id: eurId, amount_currency: 85 },
+      { account_id: c2Cash, name: 'Usd Line', debit: 0, credit: 85, currency_id: c1CurrId, amount_currency: -95 },
+    ],
+  };
+  db = {
+    ...db,
+    seq: { ...db.seq, 'account.move': nextMoveId },
+    records: { ...db.records, 'account.move': [...db.records['account.move'], moveWithoutCompany] },
+  };
+
+  const { rows } = journalAuditExportRows(db, { period: { from: '2026-07-01', to: '2026-07-31' }, companyId: 'all' });
+  const eurRow = rows.find((r) => r[4] === 'MISC/C2/NOCID' && r[7] === 'Eur Line');
+  const usdRow = rows.find((r) => r[4] === 'MISC/C2/NOCID' && r[7] === 'Usd Line');
+  assert.equal(eurRow?.[6], '772000 Mapped Export Expense');
+  assert.equal(eurRow?.[8], '');
+  assert.equal(usdRow?.[8], '-$95.00');
+});
+
+test('non-code edits on older multi-company accounts without code map succeed for limited-company users', () => {
+  let { db, c2Id } = setupTwoCompanies();
+  const nextAccId = Math.max(0, ...(db.records['account.account'] ?? []).map((a) => a.id)) + 1;
+  const olderMulti = {
+    id: nextAccId,
+    code: '663000',
+    name: 'Legacy Multi Account',
+    account_type: 'asset_current',
+    company_ids: [c2Id, 1],
+    company_id: c2Id,
+    reconcile: false,
+    active: true,
+    tax_ids: [],
+  };
+  db = {
+    ...db,
+    seq: { ...db.seq, 'account.account': nextAccId },
+    records: { ...db.records, 'account.account': [...db.records['account.account'], olderMulti] },
+  };
+
+  const onlyC1 = { companies: new Set([1]), isAdmin: false };
+  const directEdited = write(db, 'account.account', nextAccId, { reconcile: true }, onlyC1);
+  assert.equal(read(directEdited, 'account.account', nextAccId).reconcile, true);
+  assert.equal(directEdited.records['account.account'].find((a) => a.id === nextAccId).code_by_company, undefined);
+
+  const clientDb = { ...db, records: restrictRecords(db, new Set([1])).records };
+  const clientEdited = write(clientDb, 'account.account', nextAccId, { reconcile: true });
+  const synced = applyDiff(db, diffDb(clientDb, clientEdited), onlyC1);
+  assert.equal(read(synced, 'account.account', nextAccId).reconcile, true);
+  assert.equal(synced.records['account.account'].find((a) => a.id === nextAccId).code_by_company, undefined);
+});
+
+test('duplicating with subsidiary listed before root keeps inherited code unless subsidiary collides and preserves explicit mappings', () => {
+  let db = seed();
+  const childCo = createCompany(db, { name: 'Sub First', parent_id: 1 });
+  db = childCo.db;
+  const subId = childCo.id;
+
+  const inheritedSrc = create(db, 'account.account', {
+    code: '656000',
+    name: 'Sub First Inherited',
+    account_type: 'expense',
+    company_ids: [subId, 1],
+    code_by_company: { '1': '656000' },
+  });
+  db = inheritedSrc.db;
+
+  const inheritedDup = duplicateValues('account.account', read(db, 'account.account', inheritedSrc.id), db);
+  assert.deepEqual(inheritedDup.code_by_company, { '1': '656001' });
+  const inheritedCopy = create(db, 'account.account', inheritedDup);
+  assert.equal(read(updateSettings(inheritedCopy.db, { current_company_id: subId }), 'account.account', inheritedCopy.id).code, '656001');
+
+  // When the inherited root code collides in the subsidiary, generate a direct subsidiary code only on collision.
+  const dbWithCollision = create(db, 'account.account', {
+    code: '656001',
+    name: 'Sub Collision',
+    account_type: 'expense',
+    company_ids: [subId],
+  }).db;
+  const collisionDup = duplicateValues('account.account', read(dbWithCollision, 'account.account', inheritedSrc.id), dbWithCollision);
+  assert.deepEqual(collisionDup.code_by_company, { '1': '656001', [String(subId)]: '656002' });
+
+  // Explicit subsidiary mapping is preserved even when the subsidiary is listed first.
+  const explicitSrc = create(db, 'account.account', {
+    code: '657000',
+    name: 'Sub First Explicit',
+    account_type: 'expense',
+    company_ids: [subId, 1],
+    code_by_company: { '1': '657000', [String(subId)]: '757000' },
+  });
+  const explicitDup = duplicateValues('account.account', read(explicitSrc.db, 'account.account', explicitSrc.id), explicitSrc.db);
+  assert.deepEqual(explicitDup.code_by_company, { '1': '657001', [String(subId)]: '757001' });
+});
+
+test('legacy-shared child cannot take a restricted parent and blocks restricting a legacy-shared parent', () => {
+  let { db } = setupTwoCompanies();
+  const restrictedParent = create(db, 'account.account', {
+    code: '687000',
+    name: 'Restricted Parent',
+    account_type: 'expense',
+    company_ids: [1],
+  });
+  db = restrictedParent.db;
+  const sharedParent = create(db, 'account.account', {
+    code: '688000',
+    name: 'Legacy Shared Parent',
+    account_type: 'expense',
+    company_ids: [],
+  });
+  db = sharedParent.db;
+  const sharedChild = create(db, 'account.account', {
+    code: '688100',
+    name: 'Legacy Shared Child',
+    account_type: 'expense',
+    company_ids: [],
+    parent_id: sharedParent.id,
+  });
+  db = sharedChild.db;
+
+  const rRestricted = read(db, 'account.account', restrictedParent.id);
+  const rSharedParent = read(db, 'account.account', sharedParent.id);
+  const rSharedChild = read(db, 'account.account', sharedChild.id);
+  assert.equal(accountsShareCompanyWithHierarchy(db, rSharedParent, rSharedChild), true);
+  assert.equal(accountsShareCompanyWithHierarchy(db, rRestricted, rSharedChild), false);
+
+  const parentDomain = models['account.account'].fields.parent_id.domain;
+  assert.equal(parentDomain(rSharedParent, rSharedChild, db), true);
+  assert.equal(parentDomain(rRestricted, rSharedChild, db), false);
+
+  // Parent guard rejects restricted parent for legacy-shared child via create, write, and applyDiff.
+  assert.throws(
+    () => create(db, 'account.account', {
+      code: '687100',
+      name: 'Invalid Shared Child',
+      account_type: 'expense',
+      company_ids: [],
+      parent_id: restrictedParent.id,
+    }),
+    /Parent account must belong to the same company/i,
+  );
+  assert.throws(
+    () => write(db, 'account.account', sharedChild.id, { parent_id: restrictedParent.id }),
+    /Parent account must belong to the same company/i,
+  );
+  const crossParentDiff = {
+    upserts: {
+      'account.account': [{ ...rSharedChild, parent_id: restrictedParent.id }],
+    },
+  };
+  assert.throws(() => applyDiff(db, crossParentDiff, { isAdmin: true }), /Parent account must belong to the same company/i);
+
+  // Parent company-reduction guard rejects narrowing a legacy-shared parent when a legacy-shared child points to it.
+  assert.throws(
+    () => write(db, 'account.account', sharedParent.id, { company_ids: [1] }),
+    /child account references it/i,
+  );
+  const reduceParentDiff = {
+    upserts: {
+      'account.account': [{ ...rSharedParent, company_ids: [1], company_id: 1 }],
+    },
+  };
+  assert.throws(() => applyDiff(db, reduceParentDiff, { isAdmin: true }), /child account references it/i);
 });

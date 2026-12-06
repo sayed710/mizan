@@ -166,7 +166,9 @@ export function journalAudit(db, { from = '', to = '', companyId = null, ledgerC
       const debit = Number(line.debit) || 0, credit = Number(line.credit) || 0;
       group.debit = round(group.debit + debit); group.credit = round(group.credit + credit);
       compTotal.debit = round(compTotal.debit + debit); compTotal.credit = round(compTotal.credit + credit);
-      group.items.push({ move, line, date });
+      const item = { move, line, date };
+      Object.defineProperty(item, 'company_id', { value: moveCompanyId });
+      group.items.push(item);
       const lineWithFlags = {
         ...line,
         is_closing: Boolean(line.is_closing || move.is_closing),

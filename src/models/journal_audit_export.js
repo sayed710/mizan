@@ -29,9 +29,10 @@ export function journalAuditExportRows(db, { period = {}, companyId = 'all', sor
       groupMixed ? '' : group.incomplete ? translate('Unavailable') : group.balance,
       '', '',
     ]);
-    for (const { move, line, date } of items) {
+    for (const item of items) {
+      const { move, line, date } = item;
       const account = find('account.account', line.account_id);
-      const moveCompanyId = move.company_id ?? 1;
+      const moveCompanyId = item.company_id ?? move.company_id ?? journal.company_id ?? 1;
       const company = find('res.company', moveCompanyId);
       const currency = line.currency_id && line.currency_id !== company?.currency_id && line.amount_currency != null
         ? formatCurrency(line.amount_currency, find('res.currency', line.currency_id)) : '';
