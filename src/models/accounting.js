@@ -1,4 +1,21 @@
-import { accountCompanyIds, accountCoversCompanies, accountInCompany, accountsOverlapCompanies } from './account-company.js';
+import {
+  accountCode,
+  accountCodeMappings,
+  accountCompanyIds,
+  accountCoversCompanies,
+  accountFieldPath,
+  accountHierarchyDepth,
+  accountInCompany,
+  accountParentPath,
+  accountPlaceholderCode,
+  accountsShareCompanyWithHierarchy,
+  activeDbCompanyId,
+  codeForUniqueness,
+  explicitAccountCode,
+  isAccountDescendant,
+  normalizeCodeByCompany,
+  userCompaniesForMapping,
+} from './account-company.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
@@ -167,12 +184,46 @@ function accountCodeGuard(db, before, after) {
   if (after.code && /[^A-Za-z0-9.-]/.test(after.code)) {
     return `The account code can only contain alphanumeric characters, dots, and dashes. (account code: ${after.code})`;
   }
+  if (after.code_by_company != null) {
+    if (typeof after.code_by_company !== 'object' || Array.isArray(after.code_by_company)) {
+      return 'Invalid per-company account code mapping';
+    }
+    const companies = db.records['res.company'] ?? [];
+    for (const [k, v] of Object.entries(after.code_by_company)) {
+      const cid = Number(k);
+      if (!Number.isSafeInteger(cid) || cid < 1) return 'Select an existing company';
+      if (companies.length && !companies.some((c) => c.id === cid)) return 'Select an existing company';
+      if (v != null && typeof v !== 'string') return 'Invalid account code';
+      if (v && /[^A-Za-z0-9.-]/.test(v)) {
+        return `The account code can only contain alphanumeric characters, dots, and dashes. (account code: ${v})`;
+      }
+    }
+  }
   const beforeIds = accountCompanyIds(before);
   const afterIds = accountCompanyIds(after);
-  const codeOrCompanyChanged = !before || before.code !== after.code || !sameCompanyList(beforeIds, afterIds);
-  if (codeOrCompanyChanged && (db.records['account.account'] ?? []).some((account) => account.id !== after.id
-    && account.code === after.code && accountsOverlapCompanies(account, after))) {
-    return `Account code ${after.code} is already used for this company`;
+  const codeMapChanged = JSON.stringify(before?.code_by_company ?? {}) !== JSON.stringify(after?.code_by_company ?? {});
+  const codeOrCompanyChanged = !before || before.code !== after.code || !sameCompanyList(beforeIds, afterIds) || codeMapChanged;
+  if (!codeOrCompanyChanged) return null;
+  const duplicates = new Set();
+  for (const account of db.records['account.account'] ?? []) {
+    if (account.id === after.id) continue;
+    const otherIds = accountCompanyIds(account);
+    if (afterIds.length === 0 && otherIds.length === 0) {
+      if (after.code && account.code === after.code) duplicates.add(after.code);
+      continue;
+    }
+    if (afterIds.length > 0 && otherIds.length > 0) {
+      for (const cidA of afterIds) {
+        if (!otherIds.includes(cidA)) continue;
+        const codeA = codeForUniqueness(db, after, cidA);
+        if (!codeA) continue;
+        const codeB = codeForUniqueness(db, account, cidA);
+        if (codeB && codeA === codeB) duplicates.add(codeA);
+      }
+    }
+  }
+  if (duplicates.size > 0) {
+    return `Account codes must be unique. You can't create accounts with these duplicate codes: ${[...duplicates].join(', ')}`;
   }
   return null;
 }
@@ -4176,8 +4227,10 @@ function matchAccountGroup(groups, code, company, excluded = null, maxLength = I
 }
 
 function recomputeAccountGroup(db, account, before) {
-  if (before && before.code === account.code && before.company_id === account.company_id) return db;
-  const groupId = matchAccountGroup(db.records['account.group'] ?? [], account.code, account.company_id);
+  const afterCode = accountCode(db, account, account.company_id);
+  const beforeCode = before ? accountCode(db, before, before.company_id) : null;
+  if (before && beforeCode === afterCode && before.company_id === account.company_id) return db;
+  const groupId = matchAccountGroup(db.records['account.group'] ?? [], afterCode, account.company_id);
   if ((account.group_id ?? null) === groupId) return db;
   return { ...db, records: { ...db.records, 'account.account': db.records['account.account'].map((a) => a.id === account.id ? { ...a, group_id: groupId } : a) } };
 }
@@ -4190,7 +4243,7 @@ export function recomputeAccountGroups(db) {
     return (g.parent_id ?? null) === parentId ? g : { ...g, parent_id: parentId };
   });
   const accounts = (db.records['account.account'] ?? []).map((a) => {
-    const groupId = match(a.code, a.company_id);
+    const groupId = match(accountCode(db, a, a.company_id), a.company_id);
     return (a.group_id ?? null) === groupId ? a : { ...a, group_id: groupId };
   });
   return { ...db, records: { ...db.records,
@@ -4243,6 +4296,108 @@ function normalizeAccountCompanies(vals, before = null, { omitEmptyCompanyId = f
   return { ...vals, company_ids: [], company_id: null };
 }
 
+function applyCodeMappingRows(baseMap, rows) {
+  const nextMap = { ...normalizeCodeByCompany(baseMap) };
+  for (const row of rows) {
+    if (!row || row.company_id == null || row.company_id === false) continue;
+    const cid = Number(row.company_id);
+    if (!Number.isSafeInteger(cid) || cid < 1) continue;
+    if (row.code != null && String(row.code) !== '') nextMap[String(cid)] = String(row.code);
+    else delete nextMap[String(cid)];
+  }
+  return nextMap;
+}
+
+function isValidRawCodeMap(db, map) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
+  const companies = db?.records?.['res.company'] ?? [];
+  for (const [k, v] of Object.entries(map)) {
+    const cid = Number(k);
+    if (!Number.isSafeInteger(cid) || cid < 1) return false;
+    if (companies.length && !companies.some((c) => c.id === cid)) return false;
+    if (v != null && typeof v !== 'string') return false;
+  }
+  return true;
+}
+
+function normalizeAccountCodes(db, vals, before = null, { omitEmptyCompanyId = false, fullRecord = false } = {}) {
+  const compVals = normalizeAccountCompanies(vals, before, { omitEmptyCompanyId });
+  const { code_mapping_ids: mappingRows, ...restVals } = compVals;
+  const hasMappings = Array.isArray(mappingRows);
+  const hasCodeMap = 'code_by_company' in compVals;
+  const effectiveIds = accountCompanyIds({ ...before, ...restVals });
+  const activeCid = activeDbCompanyId(db, effectiveIds[0] ?? 1);
+  const targetCid = effectiveIds.length > 0 ? (effectiveIds.includes(activeCid) ? activeCid : effectiveIds[0]) : null;
+
+  let codeMap;
+  let preserveRawMap = false;
+  if (hasMappings) {
+    const seedMap = hasCodeMap && isValidRawCodeMap(db, compVals.code_by_company)
+      ? compVals.code_by_company
+      : before?.code_by_company;
+    codeMap = applyCodeMappingRows(seedMap, mappingRows);
+  } else if (hasCodeMap) {
+    if (compVals.code_by_company == null) {
+      codeMap = {};
+    } else if (isValidRawCodeMap(db, compVals.code_by_company)) {
+      codeMap = normalizeCodeByCompany(compVals.code_by_company);
+    } else {
+      preserveRawMap = true;
+      codeMap = compVals.code_by_company;
+    }
+  } else {
+    codeMap = normalizeCodeByCompany(before?.code_by_company);
+  }
+
+  // On direct `create`/`write` without explicit `code_by_company`, store `vals.code` under the active company
+  // (or primary company when active company isn't in `effectiveIds`), unless `fullRecord` is already merged (`sync`).
+  const touchedDirectCode = !hasCodeMap && !hasMappings && 'code' in restVals && restVals.code !== undefined && !fullRecord;
+  if (touchedDirectCode && targetCid != null && !preserveRawMap) {
+    if (String(restVals.code) !== '') codeMap[String(targetCid)] = String(restVals.code);
+    else delete codeMap[String(targetCid)];
+  }
+  if (!before && !hasCodeMap && !hasMappings && fullRecord && targetCid != null && restVals.code && !preserveRawMap) {
+    codeMap[String(targetCid)] = String(restVals.code);
+  }
+
+  // Keep stored fallback `code` populated with the primary/first company's code when mappings define per-company codes.
+  let baseCode = restVals.code;
+  if (!preserveRawMap && (hasMappings || hasCodeMap || touchedDirectCode)) {
+    const firstMapped = effectiveIds.map((id) => codeMap[String(id)]).find(Boolean)
+      ?? Object.keys(codeMap).sort((a, b) => Number(a) - Number(b)).map((k) => codeMap[k]).find(Boolean);
+    if (hasMappings) {
+      baseCode = firstMapped ?? '';
+    } else if (effectiveIds.length > 0) {
+      baseCode = firstMapped ?? (String(restVals.code ?? '') === '' ? '' : (restVals.code ?? before?.code ?? ''));
+    }
+  }
+
+  const out = { ...restVals };
+  if (baseCode !== undefined) out.code = baseCode;
+  if (preserveRawMap) {
+    out.code_by_company = codeMap;
+  } else if (Object.keys(codeMap).length > 0) {
+    out.code_by_company = codeMap;
+  } else if (before?.code_by_company || hasCodeMap || hasMappings) {
+    out.code_by_company = {};
+  }
+  return out;
+}
+
+function compareAccountHierarchy(a, b) {
+  const pa = String(a.code_path || a.code || '').split(' / ');
+  const pb = String(b.code_path || b.code || '').split(' / ');
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= pa.length) return -1;
+    if (i >= pb.length) return 1;
+    if (pa[i] !== pb[i]) return pa[i].localeCompare(pb[i]);
+  }
+  return String(a.account_type ?? '').localeCompare(String(b.account_type ?? ''))
+    || String(a.name_path || a.name || '').localeCompare(String(b.name_path || b.name || ''))
+    || (a.id ?? 0) - (b.id ?? 0);
+}
+
 export const accountingModels = {
   'account.account': {
     label: 'Chart of Accounts',
@@ -4250,9 +4405,37 @@ export const accountingModels = {
     // Currency validation looks at the journal items of the whole change set, so it runs after move changes.
     guardLast: true,
     fields: {
-      code: { type: 'char', label: 'Code', required: true, tracking: true },
-      name: { type: 'char', label: 'Account Name', required: true, tracking: true },
-      display_name: { type: 'char', label: 'Display Name', compute: (r) => [r.code, r.name].filter(Boolean).join(' ') },
+      code: { type: 'char', label: 'Code', required: true, tracking: true, placeholder: 'e.g. 101000', placeholderField: 'placeholder_code' },
+      name: { type: 'char', label: 'Account Name', required: true, tracking: true, placeholder: 'e.g. Current Assets' },
+      display_name: { type: 'char', label: 'Display Name', compute: (r, db) => [r.code || accountPlaceholderCode(db, r), r.name].filter(Boolean).join(' ') },
+      code_by_company: { type: 'json', label: 'Codes by Company', tracking: true },
+      placeholder_code: { type: 'char', label: 'Display code', compute: (r, db) => accountPlaceholderCode(db, r) },
+      parent_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Parent Account',
+        placeholder: 'Root account',
+        tracking: true,
+        domain: (candidate, acc, db) => candidate.id !== acc?.id
+          && (!acc || accountsShareCompanyWithHierarchy(db, candidate, acc))
+          && (!acc?.id || !isAccountDescendant(db, candidate.id, acc.id)),
+      },
+      parent_path: { type: 'char', label: 'Parent Path', compute: (r, db) => accountParentPath(db, r) },
+      code_path: { type: 'char', label: 'Code Path', compute: (r, db) => accountFieldPath(db, r, 'code') },
+      name_path: { type: 'char', label: 'Name Path', compute: (r, db) => accountFieldPath(db, r, 'name') },
+      display_mapping_tab: { type: 'boolean', label: 'Display Mapping Tab', compute: (_r, db) => userCompaniesForMapping(db).length > 1 },
+      code_mapping_ids: {
+        type: 'one2many',
+        label: 'Consolidation',
+        editable: true,
+        noAdd: true,
+        noDelete: true,
+        compute: (r, db) => accountCodeMappings(db, r),
+        fields: {
+          company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
+          code: { type: 'char', label: 'Code' },
+        },
+      },
       account_type: { type: 'selection', label: 'Type', options: ACCOUNT_TYPES, tracking: true },
       company_ids: {
         type: 'many2many',
@@ -4319,11 +4502,36 @@ export const accountingModels = {
         compute: (r, db) => openingAmounts(db, r).credit,
       },
     },
+    onRead: (r, db, activeCompany) => {
+      const resolved = accountCode(db, r, null, activeCompany);
+      return resolved !== r.code ? { ...r, code: resolved } : r;
+    },
     defaults: () => ({ account_type: 'expense', active: true, tax_ids: [], company_ids: [] }),
-    prepareCreate: (db, vals) => ({ db, vals: normalizeAccountCompanies(vals, null, { omitEmptyCompanyId: true }) }),
-    finalizeWrite: (_db, vals, before) => {
+    prepareCreate: (db, vals) => ({ db, vals: normalizeAccountCodes(db, vals, null, { omitEmptyCompanyId: true }) }),
+    prepareWrite: (db, vals, before) => {
+      const hasOpeningDebit = vals && 'opening_debit' in vals;
+      const hasOpeningCredit = vals && 'opening_credit' in vals;
+      let nextDb = db;
+      let nextVals = vals;
+      if (hasOpeningDebit || hasOpeningCredit) {
+        const companyId = openingCompanyId(db, before);
+        const current = openingAmounts(db, before, companyId);
+        const d = hasOpeningDebit ? (Number(vals.opening_debit) || 0) : current.debit;
+        const c = hasOpeningCredit ? (Number(vals.opening_credit) || 0) : current.credit;
+        nextDb = setOpeningBalance(db, before.id, { debit: d, credit: c, companyId });
+        // The amounts live on the opening entry; the account only computes them.
+        const { opening_debit: _debit, opening_credit: _credit, ...rest } = vals;
+        nextVals = rest;
+      }
+      if (nextVals && ('code' in nextVals || 'code_by_company' in nextVals || 'code_mapping_ids' in nextVals || 'company_ids' in nextVals || 'company_id' in nextVals)) {
+        nextVals = normalizeAccountCodes(nextDb, nextVals, before, { omitEmptyCompanyId: false });
+      }
+      if (nextDb === db && nextVals === vals) return null;
+      return { db: nextDb, vals: nextVals };
+    },
+    finalizeWrite: (db, vals, before) => {
       const fullRecord = !before || ('id' in vals && vals.id === before.id);
-      return normalizeAccountCompanies(vals, before, { omitEmptyCompanyId: fullRecord });
+      return normalizeAccountCodes(db, vals, before, { omitEmptyCompanyId: fullRecord, fullRecord });
     },
     guard: (db, before, after, ctx) => {
       const beforeIds = accountCompanyIds(before);
@@ -4345,6 +4553,17 @@ export const accountingModels = {
       if (useError) return useError;
       const codeError = accountCodeGuard(db, before, after);
       if (codeError) return codeError;
+      if (after.parent_id != null && after.parent_id !== false) {
+        const parent = read(db, 'account.account', after.parent_id);
+        if (!parent) return 'Select an existing parent account';
+        if (after.id && parent.id === after.id) return 'An account cannot be its own parent';
+        if (!accountsShareCompanyWithHierarchy(db, parent, after)) {
+          return 'Parent account must belong to the same company';
+        }
+        if (after.id && isAccountDescendant(db, parent.id, after.id)) {
+          return 'Parent account hierarchy cannot contain a cycle';
+        }
+      }
       if ((after.tag_ids ?? []).some((id) => read(db, 'account.account.tag', id)?.applicability !== 'accounts')) return 'Select only account tags';
       for (const taxId of after.tax_ids ?? []) {
         const tax = read(db, 'account.tax', taxId);
@@ -4460,6 +4679,14 @@ export const accountingModels = {
         if (hasDeferredRef) {
           return "You can't unlink this company from this account because another account's deferred account references it.";
         }
+        const hasChildRef = (db.records['account.account'] ?? []).some(
+          (a) => a.id !== before.id
+            && a.parent_id === before.id
+            && !accountsShareCompanyWithHierarchy(db, after, a),
+        );
+        if (hasChildRef) {
+          return "You can't unlink this company from this account because a child account references it.";
+        }
       }
       const addedIds = before ? afterIds.filter((id) => !beforeIds.includes(id)) : afterIds;
       const addedSingle = after.company_id != null && after.company_id !== false
@@ -4491,25 +4718,44 @@ export const accountingModels = {
       return nextDb;
     },
     protectDelete: accountDeleteGuard,
-    sort: (a, b) => String(a.code ?? '').localeCompare(String(b.code ?? '')),
+    sort: compareAccountHierarchy,
+    listHierarchy: (r, db) => accountHierarchyDepth(db, r),
+    listDecoration: (r) => (r.active === false ? 'muted' : ''),
     groupBys: ['account_type', 'group_id'],
     kanban: { title: 'name', lines: ['code', 'account_type'] },
-    list: ['code', 'name', 'account_type', 'opening_debit', 'opening_credit', 'reconcile', 'currency_id'],
-    listFields: { currency_id: { optional: (db) => (hasMultiCurrency(db) ? 'show' : 'hide') }, opening_debit: { optional: 'hide' }, opening_credit: { optional: 'hide' } },
+    list: ['code', 'name', 'account_type', 'parent_id', 'opening_debit', 'opening_credit', 'reconcile', 'currency_id'],
+    listFields: {
+      parent_id: { optional: 'hide' },
+      currency_id: { optional: (db) => (hasMultiCurrency(db) ? 'show' : 'hide') },
+      opening_debit: { optional: 'hide' },
+      opening_credit: { optional: 'hide' },
+    },
     editableList: ['reconcile', 'opening_debit', 'opening_credit'],
-    onchange: (r, key) => key === 'account_type' && !canBeNonTrade(r) ? { non_trade: false } : {},
-    prepareWrite: (db, vals, before) => {
-      const hasOpeningDebit = vals && 'opening_debit' in vals;
-      const hasOpeningCredit = vals && 'opening_credit' in vals;
-      if (!hasOpeningDebit && !hasOpeningCredit) return null;
-      const companyId = openingCompanyId(db, before);
-      const current = openingAmounts(db, before, companyId);
-      const d = hasOpeningDebit ? (Number(vals.opening_debit) || 0) : current.debit;
-      const c = hasOpeningCredit ? (Number(vals.opening_credit) || 0) : current.credit;
-      const nextDb = setOpeningBalance(db, before.id, { debit: d, credit: c, companyId });
-      // The amounts live on the opening entry; the account only computes them.
-      const { opening_debit: _debit, opening_credit: _credit, ...rest } = vals;
-      return { db: nextDb, vals: rest };
+    onchange: (r, key, db) => {
+      if (key === 'account_type' && !canBeNonTrade(r)) return { non_trade: false };
+      if (key === 'code') {
+        const cid = activeDbCompanyId(db, accountCompanyIds(r)[0] ?? 1);
+        const nextMap = { ...normalizeCodeByCompany(r.code_by_company) };
+        if (r.code != null && String(r.code) !== '') nextMap[String(cid)] = String(r.code);
+        else delete nextMap[String(cid)];
+        return {
+          code_by_company: nextMap,
+          ...(Array.isArray(r.code_mapping_ids)
+            ? { code_mapping_ids: accountCodeMappings(db, { ...r, code_by_company: nextMap }) }
+            : {}),
+        };
+      }
+      if (key === 'code_mapping_ids' && Array.isArray(r.code_mapping_ids)) {
+        const nextMap = applyCodeMappingRows(r.code_by_company, r.code_mapping_ids);
+        const cid = activeDbCompanyId(db, accountCompanyIds(r)[0] ?? 1);
+        const ids = accountCompanyIds(r);
+        const nextCode = (explicitAccountCode(db, { ...r, code_by_company: nextMap }, cid))
+          ?? ids.map((id) => nextMap[String(id)]).find(Boolean)
+          ?? Object.keys(nextMap).sort((a, b) => Number(a) - Number(b)).map((k) => nextMap[k]).find(Boolean)
+          ?? r.code;
+        return { code_by_company: nextMap, code: nextCode ?? '' };
+      }
+      return {};
     },
     views: ['list', 'kanban'],
     form: {
@@ -4520,10 +4766,16 @@ export const accountingModels = {
         {
           label: 'Accounting',
           groups: [
-            ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'reconcile', 'non_trade', 'active'],
+            ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'reconcile', 'non_trade', 'active', 'parent_id'],
             ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id'],
             ['description', 'note'],
           ],
+        },
+        {
+          name: 'mapping',
+          label: 'Consolidation',
+          when: (r) => Boolean(r.display_mapping_tab),
+          fields: ['code_mapping_ids'],
         },
       ],
     },

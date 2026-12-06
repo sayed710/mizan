@@ -1,5 +1,5 @@
 // Double-entry core: chart of accounts, journals, and helpers that turn business documents into balanced entries.
-import { accountCompanyIds, accountInCompany } from './account-company.js';
+import { accountCode, accountCompanyIds, accountInCompany, codeForUniqueness } from './account-company.js';
 import { roundingAccount } from './configured-account.js';
 import { journalSequenceName } from './journal-sequence.js';
 import { create, read, search, write } from '../orm.js';
@@ -100,8 +100,15 @@ export function paymentName(db, journal, date, moveName = null) {
   return moveName ?? nextName(db, 'account.move', `${journal.code}/${date.slice(0, 4)}/`);
 }
 
-const uniqueByCode = (records, model, code, predicate = () => true) => {
-  const matches = records.filter((record) => record.code === code && predicate(record));
+const uniqueByCode = (db, records, model, code, company, predicate = () => true) => {
+  if (model === 'account.account' && company != null) {
+    const exactMatches = records.filter((record) => predicate(record) && codeForUniqueness(db, record, company) === code);
+    if (exactMatches.length > 1) throw new Error(`Multiple ${model} records use code ${code}; select a record explicitly`);
+    if (exactMatches.length === 1) return exactMatches[0];
+  }
+  const matches = records.filter(
+    (record) => predicate(record) && (model === 'account.account' ? accountCode(db, record, company) : record.code) === code,
+  );
   if (matches.length > 1) throw new Error(`Multiple ${model} records use code ${code}; select a record explicitly`);
   return matches[0] ?? null;
 };
@@ -112,12 +119,12 @@ const idByCode = (db, model, code, company) => {
   const matchesCompany = (record, cid) => (isAccount ? accountInCompany(record, cid, { allowShared: false }) : record.company_id === cid);
   const isUnscoped = (record) => (isAccount ? accountCompanyIds(record).length === 0 : !record.company_id);
   if (company) {
-    const match = uniqueByCode(records, model, code, (record) => matchesCompany(record, company));
+    const match = uniqueByCode(db, records, model, code, company, (record) => matchesCompany(record, company));
     if (match) return match.id;
-    return uniqueByCode(records, model, code, isUnscoped)?.id ?? null;
+    return uniqueByCode(db, records, model, code, company, isUnscoped)?.id ?? null;
   }
-  return (uniqueByCode(records, model, code, isUnscoped)
-    ?? uniqueByCode(records, model, code))?.id ?? null;
+  return (uniqueByCode(db, records, model, code, null, isUnscoped)
+    ?? uniqueByCode(db, records, model, code, null))?.id ?? null;
 };
 
 export const accountId = (db, code, company = null) => idByCode(db, 'account.account', code, company);
@@ -934,8 +941,10 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     else if (l.account) {
       // Chart-code lines are an import/fixture convenience only: runtime models pass account ids (see codesd.test.js).
       accId = accountId(db, l.account, company);
-      if (!accId && company && (db.records['account.account'] ?? []).some((account) => account.code === l.account
-        && !accountInCompany(account, company))) {
+      if (!accId && company && (db.records['account.account'] ?? []).some(
+        (account) => (account.code === l.account || Object.values(account.code_by_company ?? {}).includes(l.account))
+          && !accountInCompany(account, company),
+      )) {
         throw new Error(`Account ${l.account} belongs to another company`);
       }
     }
@@ -1022,7 +1031,11 @@ export function paymentJournal(db, selectedJournalId = null, companyId = 1) {
 
 /** Create a company account using `startCode` or the next free numeric code not taken by shared or company accounts. */
 export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, account_type = 'asset_current', reconcile = false }) {
-  const taken = new Set((db.records['account.account'] ?? []).filter((a) => accountInCompany(a, companyId)).map((a) => a.code));
+  const taken = new Set(
+    (db.records['account.account'] ?? [])
+      .filter((a) => accountInCompany(a, companyId))
+      .map((a) => codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)),
+  );
   let code = Number(startCode);
   while (taken.has(String(code))) code += 1;
   return create(db, 'account.account', {

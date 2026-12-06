@@ -32,7 +32,9 @@ export function exportTable(db, model, records, paths, compatible, labels = {}, 
   const effective = compatible && !paths.includes('.id') ? ['.id', ...paths] : paths;
   const info = effective.map((path) => path === '.id' ? { path, label: 'Database ID', field: { type: 'integer' } } : fields.find((entry) => entry.path === path));
   if (info.some((item) => !item)) throw new Error('Invalid export fields');
-  const rows = records.map((record) => info.map(({ path, field }) => {
+  const rows = records.map((rawRecord) => {
+    const record = models[model]?.onRead ? models[model].onRead(rawRecord, db, db?.settings?.current_company_id ?? 1) : rawRecord;
+    return info.map(({ path, field }) => {
     if (path === '.id') return record.id;
     const [first, second] = path.split('/');
     const firstField = listFields?.[first]
@@ -49,7 +51,8 @@ export function exportTable(db, model, records, paths, compatible, labels = {}, 
     if (field.hideWhen?.(parent, db)) return '';
     if (['integer', 'float', 'monetary', 'priority'].includes(field.type) && typeof value === 'number' && Number.isFinite(value)) return value;
     return display(db, field, value, parent);
-  }));
+    });
+  });
   return { rows: [info.map(({ path, label }) => compatible ? path : translateLabel(labels?.[path] ?? label)), ...rows],
     columnTypes: info.map(({ field }) => ['integer', 'float', 'monetary', 'priority'].includes(field.type) ? 'number' : 'text') };
 }

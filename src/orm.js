@@ -30,10 +30,11 @@ const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (r
  * Computed fields are evaluated on read, except `lazy` ones (expensive, rarely shown): those are non-enumerable
  * getters evaluated on first access, so ordinary lookups never pay for them and spreads/serialisation skip them.
  */
-const withComputed = (fields, r, db) => {
+const withComputed = (fields, r, db, onRead = null) => {
   const computed = Object.entries(fields).filter(([, f]) => f.compute);
-  if (!computed.length) return r;
-  const out = { ...r };
+  if (!computed.length && !onRead) return r;
+  let out = { ...r };
+  if (onRead) out = onRead(out, db, activeCompany) ?? out;
   for (const [k, f] of computed) {
     if (!f.lazy) { out[k] = f.compute(out, db); continue; }
     Object.defineProperty(out, k, {
@@ -58,12 +59,28 @@ function assertWritable(model) {
 }
 
 /** Records of a model in the active company, with computed fields. Archived (active === false) hidden by default. */
-export function search(db, model, { includeArchived = false } = {}) {
+export function search(db, model, { includeArchived = false, includeInactiveParents = false } = {}) {
   const def = models[model];
   const fields = def.fields;
-  return rawRecords(db, model, def)
-    .filter((r) => (includeArchived || r.active !== false) && inCompany(model, r))
-    .map((r) => withComputed(fields, r, db));
+  const list = rawRecords(db, model, def);
+  let activeParents = null;
+  if (includeInactiveParents && !includeArchived && model === 'account.account') {
+    activeParents = new Set();
+    const byId = new Map(list.map((r) => [r.id, r]));
+    for (const r of list) {
+      if (r.active === false) continue;
+      let cur = r.parent_id ? byId.get(r.parent_id) : null;
+      const seen = new Set([r.id]);
+      while (cur && !seen.has(cur.id)) {
+        activeParents.add(cur.id);
+        seen.add(cur.id);
+        cur = cur.parent_id ? byId.get(cur.parent_id) : null;
+      }
+    }
+  }
+  return list
+    .filter((r) => (includeArchived || r.active !== false || Boolean(activeParents?.has(r.id))) && inCompany(model, r))
+    .map((r) => withComputed(fields, r, db, def.onRead));
 }
 
 // id -> position per records array. Arrays are never mutated (writes copy them), so an index stays valid for the
@@ -91,7 +108,7 @@ export function readStoredField(db, model, id, field) {
 export function read(db, model, id) {
   const def = models[model];
   const r = locate(rawRecords(db, model, def), id);
-  return r && withComputed(def.fields, r, db);
+  return r && withComputed(def.fields, r, db, def.onRead);
 }
 
 const isEmpty = (v) => v == null || v === '';
@@ -509,7 +526,8 @@ export function referenceTo(db, model, ids) {
 export function unlink(db, model, ids) {
   assertWritable(model);
   const drop = new Set(ids);
-  const blocked = (db.records[model] ?? []).filter((r) => drop.has(r.id)).map((r) => models[model].protectDelete?.(db, r)).find(Boolean);
+  const afterDeleteDb = { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) } };
+  const blocked = (db.records[model] ?? []).filter((r) => drop.has(r.id)).map((r) => models[model].protectDelete?.(db, r, afterDeleteDb)).find(Boolean);
   if (blocked) throw new Error(blocked);
   const removed = (db.records[model] ?? []).filter((r) => drop.has(r.id));
   const retainAuditOnDelete = Boolean(models[model].auditDelete);
