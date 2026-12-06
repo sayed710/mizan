@@ -517,9 +517,40 @@ function plainRateTaxAccount(db, move, sale, side) {
   return account;
 }
 
+/** Date used to resolve an invoice/bill's exchange rate: Taxable Supply Date if set, else Invoice/Accounting Date. */
+export const invoiceConversionDate = (move) => move?.taxable_supply_date || move?.invoice_date || move?.date || today();
+
+/** Default currency rate (document currency units per 1 company currency unit) for `move` on its conversion date, or null when unconfigured. */
+export function defaultInvoiceCurrencyRate(db, move) {
+  if (!db || !move) return null;
+  const companyId = move.company_id ?? db.settings?.current_company_id ?? 1;
+  const own = findCompanyCurrencyRecord(db, companyId)?.id ?? null;
+  const doc = move.currency_id;
+  if (!doc || (own && doc === own)) return 1;
+  if (!own || !db.settings?.base_currency_id || !read(db, 'res.currency', doc)) return null;
+  return conversionRate(db, own, doc, invoiceConversionDate(move), companyId);
+}
+
+/** Effective currency rate for converting `move`'s document amounts to company currency (honoring manual draft/stored rate). */
+export function invoiceCurrencyRate(db, move) {
+  const companyId = move?.company_id ?? db?.settings?.current_company_id ?? 1;
+  const own = companyCurrency(db, companyId);
+  if (!move?.currency_id || move.currency_id === own) return 1;
+  if (move.invoice_currency_rate != null && move.invoice_currency_rate !== '') {
+    const rate = Number(move.invoice_currency_rate);
+    if (Number.isFinite(rate) && rate > 0) return rate;
+  }
+  return rateAt(db, move.currency_id, invoiceConversionDate(move), move.company_id);
+}
+
+/** Convert a document-currency `amount` on `move` to company currency using `invoiceCurrencyRate(db, move)`. */
+export function moveToCompany(db, move, amount) {
+  return roundCurrency((Number(amount) || 0) / invoiceCurrencyRate(db, move), companyCurrencyRecord(db, move?.company_id));
+}
+
 /** Tax groups for an invoice/bill, applying mixed early-payment discount rounding per group when present. */
 export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMethod(db, move.company_id)) {
-  const rate = rateAt(db, move.currency_id, move.invoice_date ?? today(), move.company_id);
+  const rate = invoiceCurrencyRate(db, move);
   const docCurrency = documentCurrency(db, move);
   const ownCurrency = companyCurrencyRecord(db, move.company_id);
   const docRound = (n) => roundCurrency(n, docCurrency);
@@ -659,7 +690,7 @@ export function invoiceLines(db, move) {
   // Customer side for invoices and credit notes; a credit note mirrors the invoice (debits ↔ credits).
   const sale = !['in_invoice', 'in_refund'].includes(move.move_type);
   const refund = ['out_refund', 'in_refund'].includes(move.move_type);
-  const rate = rateAt(db, move.currency_id, move.invoice_date ?? today(), move.company_id);
+  const rate = invoiceCurrencyRate(db, move);
   const docCurrency = documentCurrency(db, move);
   const ownCurrency = companyCurrencyRecord(db, move.company_id);
   const docRound = (n) => roundCurrency(n, docCurrency);
@@ -1753,14 +1784,14 @@ export function draftInvoiceLines(db, move, { name = move?.name } = {}) {
 }
 
 /** Journal items with their move date, optionally limited by review status, date, company, and closing flag. */
-export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false } = {}) {
+export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false, useTaxableSupplyDate = false } = {}) {
   const targetCompany = company_id ?? company;
   const wantedState = reviewMode === 'draft' ? 'draft' : 'posted';
   const returns = new Map((db.records?.['account.return'] ?? []).map((r) => [r.id, r]));
   const settlementMoves = new Set((db.records?.['account.payment'] ?? []).filter((p) => p.is_tax_payment || p.return_id).map((p) => p.move_id).filter(Boolean));
   const rows = search(db, 'account.move')
     .filter((m) => {
-      const date = m.date ?? m.invoice_date;
+      const date = useTaxableSupplyDate ? (m.taxable_supply_date || m.date || m.invoice_date) : (m.date ?? m.invoice_date);
       const stateOk = reviewMode === 'all_with_cancel' ? ['draft', 'posted', 'cancel'].includes(m.state) : reviewMode === 'all' ? (m.state === 'draft' || m.state === 'posted') : m.state === wantedState;
       return stateOk
       && includeClosingItem(m, includeClosing)
@@ -1784,6 +1815,7 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         move_name: m.display_name ?? m.name,
         date: m.date ?? m.invoice_date,
         invoice_date: m.invoice_date ?? null,
+        taxable_supply_date: m.taxable_supply_date || null,
         ref: m.ref ?? '',
         move_state: m.state,
         inalterable_hash: m.inalterable_hash ?? null,

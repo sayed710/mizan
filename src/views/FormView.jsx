@@ -136,6 +136,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
             );
           })}
           {item.suffix && <span className="field-join">{t(item.suffix)}</span>}
+          {fieldsToRender.map((f) => def.fields[f]?.help && <div key={`help-${f}`} className="field-help">{t(def.fields[f].help)}</div>)}
         </div>
       </div>
     );

@@ -240,6 +240,7 @@ html[dir='rtl'] .toggle-switch:checked::before { transform: translateX(-14px); }
 .field-pair > :first-child, .field-pair > :last-child { flex: 1; min-width: 0; }
 .field-inline { flex-wrap: wrap; }
 .field-inline > *, .field-inline > :first-child, .field-inline > :last-child { flex: 0 0 auto; }
+.field-inline > .field-help { flex: 1 0 100%; }
 .field-inline input:not([type='checkbox']):not([type='radio']) { width: auto; min-width: 64px; max-width: 140px; }
 .group textarea { width: 100%; border: 0; border-bottom: 1px solid var(--border-input); padding: 4px 2px; background: none; outline: 0; resize: vertical; margin: 6px 0; }
 .group textarea:focus { border-bottom-color: var(--brand); }

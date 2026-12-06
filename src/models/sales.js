@@ -16,7 +16,7 @@ import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
-import { mapLineAccount, resolveDocumentJournal } from './ledger.js';
+import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
 import { documentCurrency, roundCurrency } from '../money.js';
 import { priceFor } from './pricelist.js';
@@ -344,9 +344,9 @@ function uninvoicedAmount(db, order) {
   const billed = order.id == null ? 0 : search(db, 'account.move')
     .filter((m) => m.sale_id === order.id && m.state !== 'cancel' && ['out_invoice', 'out_refund'].includes(m.move_type))
     .reduce((sum, m) => {
-      const date = m.invoice_date ?? m.date ?? order.date_order ?? today();
+      const date = invoiceConversionDate(m);
       const total = amounts(m.invoice_line_ids ?? [], documentCurrency(db, m)).total;
-      const inOrderCurr = total * rateAt(db, order.currency_id, date, companyId) / rateAt(db, m.currency_id, date, companyId);
+      const inOrderCurr = total * rateAt(db, order.currency_id, date, companyId) / invoiceCurrencyRate(db, m);
       return sum + (m.move_type === 'out_refund' ? -1 : 1) * inOrderCurr;
     }, 0);
   return Math.max(0, roundCurrency(amounts(order.order_line, orderCurr).total - billed, orderCurr));

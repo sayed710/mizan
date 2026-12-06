@@ -54,7 +54,14 @@ test('a document in the company\'s own currency is never revalued, even when tha
 
 test('a currency with no rate is counted as unconverted, not as 1:1', () => {
   const { db, id, sar } = sarInvoice();
-  const bare = { ...db, records: { ...db.records, 'res.currency': db.records['res.currency'].map((c) => (c.id === sar.id ? { ...c, rate_ids: [] } : c)) } };
+  const bare = {
+    ...db,
+    records: {
+      ...db.records,
+      'res.currency': db.records['res.currency'].map((c) => (c.id === sar.id ? { ...c, rate_ids: [] } : c)),
+      'account.move': db.records['account.move'].map((m) => (m.id === id ? { ...m, invoice_currency_rate: null } : m)),
+    },
+  };
   const move = read(bare, 'account.move', id);
   assert.equal(companyAmount(bare, move, 'amount_total'), 0);
   assert.equal(companySum(bare, [move], 'amount_total'), 0);

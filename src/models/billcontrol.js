@@ -2,8 +2,7 @@ import { purchaseLineId } from './purchase-links.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, subtotal, today } from './common.js';
 import { dueDate } from './terms.js';
-import { resolveDocumentJournal } from './ledger.js';
-import { rateAt } from './currency.js';
+import { invoiceCurrencyRate, resolveDocumentJournal } from './ledger.js';
 import { purchasePlusModels } from './purchaseplus.js';
 import { stockAccount, valuationModels } from './valuation.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
@@ -144,7 +143,7 @@ export function priceDifferenceLines(db, bill) {
   if (!po) return [];
   const prior = previousBills(db, bill, po).flatMap((m) => m.invoice_line_ids ?? []);
   const used = new Map();
-  const rate = rateAt(db, bill.currency_id, bill.invoice_date ?? today(), bill.company_id);
+  const rate = invoiceCurrencyRate(db, bill);
   const result = [];
   for (const l of bill.invoice_line_ids ?? []) {
     const p = read(db, 'product', l.product_id);

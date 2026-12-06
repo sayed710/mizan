@@ -471,7 +471,7 @@ export function JournalItems({ leaf = {} } = {}) {
     const days = Math.floor((new Date(agedCutoff) - new Date(date)) / 864e5);
     return days >= ageRange[2] && days <= ageRange[3];
   };
-  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: hasDrill ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), ...(filterCompany ? { company_id: filterCompany } : {}) });
+  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: hasDrill ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), useTaxableSupplyDate: Boolean(reportTaxId), ...(filterCompany ? { company_id: filterCompany } : {}) });
   const sourceItems = !matchingGroup && analyticAccountIds.length
     ? ((cashFlowAccount || cashFlowSection || cashFlowLine) ? analyticMoveItems(rawItems, analyticAccountIds, db) : filterByAnalytic(rawItems, analyticAccountIds))
     : rawItems;
