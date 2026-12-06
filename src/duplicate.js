@@ -2,6 +2,43 @@ import { models } from './models/index.js';
 import { fieldReadonly } from './field-metadata.js';
 import { moveDate, recordLockDate } from './models/finance.js';
 import { addDays, today } from './models/common.js';
+import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, hasNonEmptyCodeMap, rootCompanyId } from './models/account-company.js';
+
+const ACCOUNT_CODE_NUMBER_REGEX = /^(.*?)(\d*)(\D*?)$/;
+
+function searchNewAccountCode(db, startCode, companyId, cache = new Set([startCode])) {
+  if (!startCode) return startCode;
+  const accounts = db?.records?.['account.account'] ?? [];
+  const isAvailable = (candidate) => {
+    if (cache.has(candidate)) return false;
+    return !accounts.some((acc) => {
+      const ids = accountCompanyIds(acc);
+      if (companyId == null) {
+        return ids.length === 0 && (acc.code === candidate);
+      }
+      if (ids.length === 0) {
+        return hasNonEmptyCodeMap(acc) && codeForUniqueness(db, acc, companyId) === candidate;
+      }
+      return ids.some((cid) => cid === companyId && codeForUniqueness(db, acc, cid) === candidate);
+    });
+  };
+  if (isAvailable(startCode)) return startCode;
+  const [, startStr = '', digitsStr = '', endStr = ''] = ACCOUNT_CODE_NUMBER_REGEX.exec(startCode) ?? [];
+  if (digitsStr !== '') {
+    const d = digitsStr.length;
+    const n = Number(digitsStr);
+    const limit = Math.min(10 ** d, n + accounts.length + cache.size + 1000);
+    for (let num = n + 1; num < limit; num += 1) {
+      const candidate = `${startStr}${String(num).padStart(d, '0')}${endStr}`;
+      if (isAvailable(candidate)) return candidate;
+    }
+  }
+  for (let num = 0; num < 99; num += 1) {
+    const candidate = `${startCode}.copy${num ? num + 1 : ''}`;
+    if (isAvailable(candidate)) return candidate;
+  }
+  throw new Error('Cannot generate an unused account code.');
+}
 
 // Readonly fields are left to the model defaults unless the field is marked `copy: true` (it defines what the record is).
 const editable = (fields, vals, target) => Object.fromEntries(Object.entries(vals).filter(([k]) => fields[k]?.copy !== false && (!fieldReadonly(fields[k], target) || fields[k]?.copy)));
@@ -17,6 +54,43 @@ export function duplicateValues(model, rec, db = null) {
   const kept = Object.fromEntries(Object.entries(editable(def.fields, vals, target))
     .filter(([k]) => k !== def.form?.statusbar && !excluded.has(k))
     .map(([k, v]) => [k, def.fields[k]?.type === 'one2many' && Array.isArray(v) ? v.map((line) => editable(def.fields[k].fields ?? {}, line, line)) : v]));
+  if (model === 'account.account' && db) {
+    const companies = accountCompanyIds(rec);
+    const hasMap = Boolean(rec.code_by_company && Object.keys(rec.code_by_company).length > 0);
+    if (companies.length > 1 || hasMap) {
+      const mappedCompanies = Object.keys(rec.code_by_company ?? {}).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+      const targetCompanies = companies.length > 0 ? companies : mappedCompanies;
+      const orderedCompanies = [
+        ...targetCompanies.filter((cid) => rootCompanyId(db, cid) === cid),
+        ...targetCompanies.filter((cid) => rootCompanyId(db, cid) !== cid),
+      ];
+      const nextMap = {};
+      for (const cid of orderedCompanies) {
+        const direct = rec.code_by_company?.[String(cid)];
+        const hasDirect = direct != null && direct !== '';
+        const rootId = rootCompanyId(db, cid);
+        if (!hasDirect && rootId !== cid && Object.hasOwn(nextMap, String(rootId))) {
+          const rootCode = nextMap[String(rootId)];
+          const resolved = searchNewAccountCode(db, rootCode, cid, new Set());
+          if (resolved !== rootCode) nextMap[String(cid)] = resolved;
+          continue;
+        }
+        const startCode = (hasDirect ? String(direct) : explicitAccountCode(db, rec, cid))
+          ?? explicitAccountCode(db, rec, targetCompanies[0])
+          ?? rec.code
+          ?? '';
+        if (!startCode) continue;
+        nextMap[String(cid)] = searchNewAccountCode(db, startCode, cid, new Set([startCode]));
+      }
+      kept.code_by_company = nextMap;
+      const activeCid = activeDbCompanyId(db);
+      kept.code = accountCode(db, { ...kept, code_by_company: nextMap }, activeCid)
+        || Object.values(nextMap).find(Boolean)
+        || rec.code;
+    } else if (rec.code) {
+      kept.code = searchNewAccountCode(db, rec.code, companies[0] ?? null, new Set([rec.code]));
+    }
+  }
   if (model === 'account.move' && db) {
     const lock = recordLockDate(db, rec);
     const original = moveDate(rec);

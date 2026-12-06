@@ -6,6 +6,7 @@ import { downloadCsv } from '../csv.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { ReportPrintView } from './ReportPrintView.jsx';
 import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
+import { readAccountInCompany } from '../models/account-company.js';
 import { companyFilter } from '../models/company.js';
 import { isLiquidityJournal } from '../models/ledger.js';
 import {
@@ -162,7 +163,9 @@ export function BankReconcile() {
   const counterpartAccounts = useMemo(() => {
     if (!selectedLine) return [];
     const company = selectedLine.company_id ?? 1;
-    return (db.records['account.account'] ?? []).filter((a) => eligibleCounterpart(a, company));
+    return (db.records['account.account'] ?? [])
+      .filter((a) => eligibleCounterpart(a, company))
+      .map((a) => readAccountInCompany(db, read, a.id, company) ?? a);
   }, [db, selectedLine]);
 
   const taxes = useMemo(() => {

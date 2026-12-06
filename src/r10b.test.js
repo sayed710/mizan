@@ -47,7 +47,7 @@ test('account code lookup rejects ambiguity and permits company chart copies', (
   assert.equal(accountId(db, '400000', company.id), copy.id);
   assert.throws(() => create(db, 'account.account', {
     code: '400000', name: 'Duplicate company sales', account_type: 'income', company_id: company.id,
-  }), /already used for this company/i);
+  }), /Account codes must be unique/i);
 
   const duplicate = { ...read(db, 'account.account', accountId(db, '400000')), id: (db.seq['account.account'] ?? 0) + 1 };
   const legacyDb = {
