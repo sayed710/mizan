@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { updateSettings, write } from '../orm.js';
+import { accountCode } from '../models/account-company.js';
 import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
@@ -851,7 +852,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
 
           if (!defaultAccountRows.length) return null;
 
-          const acctLabel = (a) => (a.code ? `${a.code} ${a.name}` : a.name);
+          const acctLabel = (a) => {
+            const code = accountCode(db, a, company?.id);
+            return code ? `${code} ${a.name}` : a.name;
+          };
 
           return (
             <div className="settings-block" data-block="default_accounts">

@@ -11,6 +11,7 @@ import { dateLocale, t } from '../i18n.js';
 import { Avatar, display, FieldInput, isLabelable, money, PagerButtons, SimulatedNote } from '../ui.jsx';
 import { currencyCode } from '../models/money.js';
 import { companyCurrencyRecord } from '../money.js';
+import { activeDbCompanyId, explicitAccountCode } from '../models/account-company.js';
 import { actionRecords, parseRel } from './ActionView.jsx';
 import { viewRecords } from '../companyView.js';
 import { duplicateValues } from '../duplicate.js';
@@ -810,7 +811,17 @@ export function FormView({ leaf, id, base, params }) {
               {Array.isArray(def.form.titleFields)
                 ? <div className="field-pair">{def.form.titleFields.map((f) => {
                     const fd = def.fields[f];
-                    return <FieldInput key={f} db={db} model={model} fieldName={f} field={fd} value={current[f]} onChange={set(f)} id={`f-${f}`} readonly={locked || fieldReadonly(fd, current, db, { isNew, stored }) || isFieldAdminLocked(fd)} record={current} label={t(fd.label)} placeholder={t(fd.placeholder ?? fd.label)} isNew={isNew} stored={stored} />;
+                    const hasImplicitPlaceholder = model === 'account.account'
+                      && f === 'code'
+                      && fd.placeholderField
+                      && !explicitAccountCode(db, current, activeDbCompanyId(db))
+                      && Object.keys(current.code_by_company ?? {}).length > 0
+                      && (!Object.hasOwn(changes, 'code') || !changes.code);
+                    const fieldValue = hasImplicitPlaceholder ? '' : current[f];
+                    const fieldPlaceholder = hasImplicitPlaceholder && current[fd.placeholderField]
+                      ? current[fd.placeholderField]
+                      : t(fd.placeholder ?? fd.label);
+                    return <FieldInput key={f} db={db} model={model} fieldName={f} field={fd} value={fieldValue} onChange={set(f)} id={`f-${f}`} readonly={locked || fieldReadonly(fd, current, db, { isNew, stored }) || isFieldAdminLocked(fd)} record={current} label={t(fd.label)} placeholder={fieldPlaceholder} isNew={isNew} stored={stored} />;
                   })}</div>
                 : titleField.readonly || titleField.compute
                   ? <h2>{isNew ? t('Draft') : displayTitle}</h2>

@@ -401,6 +401,8 @@ export function accountCurrencyChangeError(db, before, after) {
 /** Accounts used by journal items cannot be deleted (archive them instead): their balances would vanish from reports. */
 export function accountDeleteGuard(db, account, pending = db) {
   // `pending` is the database as the diff leaves it, so moves created in the same diff count too.
+  const hasChild = (pending.records['account.account'] ?? []).some((a) => a.id !== account.id && a.parent_id === account.id);
+  if (hasChild) return `${account.code} ${account.name} has child accounts and cannot be deleted`;
   const used = [...(db.records['account.move'] ?? []), ...(pending.records['account.move'] ?? [])].some((m) => (m.line_ids ?? []).some((l) => l.account_id === account.id));
   return used ? `${account.code} ${account.name} has journal items and cannot be deleted` : null;
 }
