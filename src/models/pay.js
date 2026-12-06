@@ -2001,6 +2001,14 @@ const paymentBankLabel = (r) => (r?.payment_type === 'outbound'
   ? (r?.partner_type === 'supplier' ? 'Vendor Bank Account' : 'Customer Bank Account')
   : 'Company Bank Account');
 
+/** Whether withholding controls should be shown on a payment form (active WH taxes on draft, or WH already applied). */
+function paymentDisplaysWithholding(r, db) {
+  if (!r || r.is_internal_transfer) return false;
+  if (r.withholding_line_ids?.length || (r.withhold && r.withhold !== 'payment')) return true;
+  if (r.state && r.state !== 'draft') return false;
+  return Boolean(db && hasWithholdingTaxes(db, r.company_id ?? 1, r.partner_type ? withholdingTaxUseFor(r) : null));
+}
+
 /** Company-currency signed payment amount (outbound negative), reusing posted liquidity lines when booked. */
 function paymentCompanySignedAmount(r, db) {
   if (!r) return 0;
@@ -2387,20 +2395,14 @@ export const payModels = {
         type: 'boolean',
         label: 'Display Withholding',
         hidden: true,
-        compute: (r, db) => Boolean(
-          !r?.is_internal_transfer
-          && (r?.withholding_line_ids?.length || (r?.withhold && r.withhold !== 'payment') || (db && hasWithholdingTaxes(db, r?.company_id ?? 1, r?.partner_type ? withholdingTaxUseFor(r) : null)))
-        ),
+        compute: paymentDisplaysWithholding,
       },
       withhold: {
         type: 'selection',
         label: 'Withhold',
         options: WITHHOLD_OPTIONS,
         tracking: true,
-        hideWhen: (r, db) => Boolean(
-          r?.is_internal_transfer
-          || !(r?.withholding_line_ids?.length || (r?.withhold && r.withhold !== 'payment') || (db && hasWithholdingTaxes(db, r?.company_id ?? 1, r?.partner_type ? withholdingTaxUseFor(r) : null)))
-        ),
+        hideWhen: (r, db) => !paymentDisplaysWithholding(r, db),
       },
       withholding_line_ids: {
         type: 'one2many',
@@ -2422,8 +2424,10 @@ export const payModels = {
         type: 'monetary',
         label: 'Withholding Amount',
         compute: (r, db) => {
+          const mode = r?.withhold ?? 'payment';
+          if (mode === 'payment' || !(r?.withholding_line_ids?.length)) return 0;
           const curr = db && (r?.currency_id ? read(db, 'res.currency', r.currency_id) : companyCurrencyRecord(db, r?.company_id ?? 1));
-          return totalWithholdingLineAmount(r?.withholding_line_ids, curr, r?.withhold ?? 'payment');
+          return totalWithholdingLineAmount(r?.withholding_line_ids, curr, mode);
         },
       },
       withholding_net_amount: {
@@ -2434,9 +2438,10 @@ export const payModels = {
         compute: (r, db) => {
           const mode = r?.withhold ?? 'payment';
           if (mode === 'withhold') return 0;
+          const amt = Number(r?.amount) || 0;
+          if (mode === 'payment' || !(r?.withholding_line_ids?.length)) return amt;
           const curr = db && (r?.currency_id ? read(db, 'res.currency', r.currency_id) : companyCurrencyRecord(db, r?.company_id ?? 1));
           const wh = totalWithholdingLineAmount(r?.withholding_line_ids, curr, mode);
-          const amt = Number(r?.amount) || 0;
           return curr ? roundCurrency(amt - wh, curr) : round(amt - wh);
         },
       },
