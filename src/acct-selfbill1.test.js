@@ -28,6 +28,44 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const textOf = (node) => (node.nodeType === 3 ? node.nodeValue : (node.childNodes ?? []).map(textOf).join(''));
 const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
 
+function readPdfLiteralString(txt, startParen) {
+  const bytes = [];
+  let depth = 1;
+  let i = startParen + 1;
+  while (i < txt.length && depth > 0) {
+    const ch = txt[i++];
+    if (ch === '\\') {
+      const nxt = txt[i++];
+      if (nxt === 'n') bytes.push(10);
+      else if (nxt === 'r') bytes.push(13);
+      else if (nxt === 't') bytes.push(9);
+      else if (nxt === 'b') bytes.push(8);
+      else if (nxt === 'f') bytes.push(12);
+      else if (nxt >= '0' && nxt <= '7') {
+        let oct = nxt;
+        while (txt[i] >= '0' && txt[i] <= '7' && oct.length < 3) oct += txt[i++];
+        bytes.push(parseInt(oct, 8));
+      } else if (nxt !== undefined) {
+        bytes.push(nxt.charCodeAt(0));
+      }
+    } else if (ch === '(') {
+      depth++;
+      bytes.push(ch.charCodeAt(0));
+    } else if (ch === ')') {
+      depth--;
+      if (depth > 0) bytes.push(ch.charCodeAt(0));
+    } else {
+      bytes.push(ch.charCodeAt(0));
+    }
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = '';
+    for (let j = 2; j < bytes.length; j += 2) out += String.fromCharCode((bytes[j] << 8) | bytes[j + 1]);
+    return out;
+  }
+  return Buffer.from(bytes).toString('latin1');
+}
+
 function inspectPdfText(pdfBuffer) {
   const raw = pdfBuffer.toString('latin1');
   const cmaps = new Map();
@@ -69,12 +107,20 @@ function inspectPdfText(pdfBuffer) {
         }
       }
       cmaps.set(objId, cmap);
-    } else if (txt.includes('BT') && txt.includes('TJ')) {
+    } else if (txt.includes('BT') && (txt.includes('TJ') || txt.includes('/ActualText'))) {
       contentStreams.push(txt);
     }
   }
+  const actualTexts = [];
   const chunks = [];
   for (const stream of contentStreams) {
+    let idx = 0;
+    while ((idx = stream.indexOf('/ActualText', idx)) !== -1) {
+      const paren = stream.indexOf('(', idx);
+      if (paren === -1) break;
+      actualTexts.push(readPdfLiteralString(stream, paren));
+      idx = paren + 1;
+    }
     let activeFont = null;
     for (const token of stream.matchAll(/\/(F\d+)\s+[\d.]+\s+Tf|<([0-9a-f]+)>|\[([^\]]+)\]\s*TJ/gi)) {
       if (token[1]) activeFont = token[1];
@@ -92,7 +138,7 @@ function inspectPdfText(pdfBuffer) {
       }
     }
   }
-  return chunks.join(' ');
+  return actualTexts.length ? actualTexts.join(' ') : chunks.join(' ');
 }
 
 function makeSelfBillingJournal(db, opts = {}) {
@@ -308,6 +354,7 @@ test('self-billing document titles in form subtitle, PrintDoc, PDF, and Send wiz
 
   // FormView subtitle & PrintDoc DOM rendering
   const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
   const { initStore, commit } = await import('./store.js');
@@ -325,6 +372,7 @@ test('self-billing document titles in form subtitle, PrintDoc, PDF, and Send wiz
       id: bill.id,
       leaf: { label: 'Vendor Bills', model: 'account.move', domain: (r) => r.move_type === 'in_invoice' },
       base: '#/accounting/bills',
+      params: new URLSearchParams(),
     })));
     const subtitleEl = find(host, (n) => props(n)?.className === 'subtitle');
     assert.equal(textOf(subtitleEl), 'Self Billing');
@@ -442,6 +490,7 @@ test('account.journal.invoice_template_pdf_report_id overrides company invoice r
 
   // PrintDoc also omits QR when journal sets invoices_without_payment
   const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
   const { initStore, commit } = await import('./store.js');
@@ -454,7 +503,7 @@ test('account.journal.invoice_template_pdf_report_id overrides company invoice r
   const root = createRoot(host);
   try {
     await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: invNoPay.id, preview: true })));
-    assert.equal(find(host, (n) => n.tagName === 'svg'), null, 'PrintDoc omits QR SVG when journal report is invoices_without_payment');
+    assert.equal(find(host, (n) => n.tagName?.toLowerCase() === 'svg'), null, 'PrintDoc omits QR SVG when journal report is invoices_without_payment');
 
     // Journal configured with 'invoices' overrides company default 'invoices_without_payment'
     let db2 = write(db, 'res.company', 1, { invoice_pdf_report_id: 'invoices_without_payment' });
@@ -464,7 +513,7 @@ test('account.journal.invoice_template_pdf_report_id overrides company invoice r
     assert.ok(qrPdfText.includes('Scan to verify this invoice'), 'Journal report invoices overrides company invoices_without_payment');
     await React.act(async () => commit(db2));
     await React.act(async () => root.render(React.createElement(PrintDoc, { model: 'account.move', id: invNoPay.id, preview: true })));
-    assert.ok(find(host, (n) => n.tagName === 'svg'), 'PrintDoc renders QR SVG when journal report overrides company');
+    assert.ok(find(host, (n) => n.tagName?.toLowerCase() === 'svg'), 'PrintDoc renders QR SVG when journal report overrides company');
   } finally {
     await React.act(async () => root.unmount());
   }

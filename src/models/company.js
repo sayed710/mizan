@@ -14,6 +14,7 @@ import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
 import { createCompanyFreeCodeAccount, fiscalYearStart, journalBooksCompanySuspense, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
+import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
@@ -342,7 +343,6 @@ const CONTROL_FIELDS = [
   'extract_in_invoice_digitalization_mode',
 ];
 
-import { hasCashBasisTaxes } from './cash-basis-setting.js';
 export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
 
 export const BILL_DIGITIZATION_MODES = [
