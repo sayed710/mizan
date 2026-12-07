@@ -4,7 +4,7 @@ import { postNote, read, search, write } from '../orm.js';
 import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from '../money.js';
 import { today, validDate } from './common.js';
 import { isInvoice, postMove } from './accounting.js';
-import { installmentSettlementState, isIncomeOrExpenseAccount, isReconcilableAccount, journalItemIdentity, postEntry, reversalLine } from './ledger.js';
+import { installmentSettlementState, isIncomeOrExpenseAccount, isReconcilableAccount, isValidAccrualAccount, journalItemIdentity, postEntry, reversalLine } from './ledger.js';
 import { selectedItems } from './pay.js';
 import { reconcileLedgerItems } from './glReconcile.js';
 
@@ -67,20 +67,26 @@ export function canChangePeriod(lines = [], db = null) {
   return new Set(lines.map((it) => accountSide(itemAccount(it, db)))).size === 1;
 }
 
+const isEligibleAutomaticJournal = (j, companyId) => Boolean(
+  j && j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === (companyId ?? 1)),
+);
+
 /** Default general journal for automatic entries in a company. */
 export function defaultAutomaticJournalId(db, companyId, kind = 'general') {
-  const company = read(db, 'res.company', companyId ?? 1);
+  const cid = companyId ?? 1;
+  const company = read(db, 'res.company', cid);
+  const generalJournals = search(db, 'account.journal')
+    .filter((j) => isEligibleAutomaticJournal(j, cid))
+    .sort((a, b) => Number(b.company_id === cid) - Number(a.company_id === cid));
   const candidates = [
     company?.automatic_entry_default_journal_id,
     kind === 'expense' ? company?.deferred_expense_journal_id : kind === 'income' ? company?.deferred_revenue_journal_id : null,
     company?.default_general_journal_id,
-    ...search(db, 'account.journal')
-      .filter((j) => j.active !== false && j.type === 'general' && (j.company_id ?? 1) === (companyId ?? 1))
-      .map((j) => j.id),
+    ...generalJournals.map((j) => j.id),
   ].filter(Boolean);
   for (const id of candidates) {
     const j = read(db, 'account.journal', id);
-    if (j && j.active !== false && j.type === 'general' && (j.company_id ?? 1) === (companyId ?? 1)) return j.id;
+    if (isEligibleAutomaticJournal(j, cid)) return j.id;
   }
   return null;
 }
@@ -90,17 +96,22 @@ const itemDateOf = (it) => it?.moveDate ?? it?.move?.date ?? it?.move?.invoice_d
 /** Resolve the default deferral or accrual balance-sheet account for Change Period (`mode` or date < source date). */
 export function defaultChangePeriodAccountId(db, companyId, side, { date = null, lines = [], mode = null } = {}) {
   if (side !== 'income' && side !== 'expense') return null;
-  const company = read(db, 'res.company', companyId ?? 1);
+  const cid = companyId ?? 1;
+  const company = read(db, 'res.company', cid);
+  const usable = (id) => {
+    const acc = id ? read(db, 'account.account', id) : null;
+    return acc && isValidAccrualAccount(acc) && accountInCompany(acc, cid) ? acc.id : null;
+  };
   const isAccrual = mode === 'accrual'
     || (mode !== 'deferral' && Boolean(date) && lines.some((it) => {
       const srcDate = itemDateOf(it);
       return Boolean(srcDate) && date < srcDate;
     }));
   if (isAccrual) {
-    const accrualId = company?.[side === 'income' ? 'revenue_accrual_account_id' : 'expense_accrual_account_id'];
+    const accrualId = usable(company?.[side === 'income' ? 'revenue_accrual_account_id' : 'expense_accrual_account_id']);
     if (accrualId) return accrualId;
   }
-  return company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'] ?? null;
+  return usable(company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id']);
 }
 
 /** Compute default wizard values (`date`, `journalId`, `accountId`, `percentage`) for the current selection. */
@@ -121,11 +132,11 @@ export function automaticEntryDefaults(db, lines = [], action = '', options = {}
   };
 }
 
-/** Validate and resolve an active miscellaneous journal belonging to `companyId`. */
+/** Validate and resolve an active miscellaneous journal belonging to or shared with `companyId`. */
 function resolveGeneralJournal(db, journalId, companyId, kind = 'general') {
   const id = journalId ? Number(journalId) : defaultAutomaticJournalId(db, companyId, kind);
   const j = id ? read(db, 'account.journal', id) : null;
-  if (!j || j.active === false || j.type !== 'general' || (j.company_id ?? 1) !== companyId) {
+  if (!isEligibleAutomaticJournal(j, companyId)) {
     throw new Error('Select an active miscellaneous journal for this company');
   }
   return j;

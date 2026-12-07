@@ -24,7 +24,7 @@ import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js
 import { countryIdFor, countryReferenceError } from './country.js';
 import { create, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
 import { unreconcileLedgerItems } from './glReconcile.js';
@@ -4835,12 +4835,18 @@ function syncAccountRates(db, after, vals, before = null) {
 function cashDifferenceAccountDefaults(db, companyId, current = {}) {
   const company = companyId ? read(db, 'res.company', companyId) : null;
   if (!company) return {};
-  const validDiffAcc = (id) => {
+  const validDiffAcc = (id, allowedTypes) => {
     const acc = id ? read(db, 'account.account', id) : null;
-    return acc && acc.active !== false && accountInCompany(acc, companyId) ? acc.id : null;
+    return acc && acc.active !== false && accountInCompany(acc, companyId) && allowedTypes.includes(acc.account_type)
+      ? acc.id
+      : null;
   };
-  const profitId = current.profit_account_id === undefined ? validDiffAcc(company.default_cash_difference_income_account_id) : null;
-  const lossId = current.loss_account_id === undefined ? validDiffAcc(company.default_cash_difference_expense_account_id) : null;
+  const profitId = current.profit_account_id === undefined
+    ? validDiffAcc(company.default_cash_difference_income_account_id, CASH_DIFF_INCOME_TYPES)
+    : null;
+  const lossId = current.loss_account_id === undefined
+    ? validDiffAcc(company.default_cash_difference_expense_account_id, CASH_DIFF_EXPENSE_TYPES)
+    : null;
   return {
     ...(profitId ? { profit_account_id: profitId } : {}),
     ...(lossId ? { loss_account_id: lossId } : {}),
@@ -5869,10 +5875,17 @@ export const accountingModels = {
         ...(vals.type === 'cash' ? cashDifferenceAccountDefaults(db, companyId, vals) : {}),
       };
     },
-    onchange: (r, key, db) => {
+    onchange: (r, key, db, context = {}) => {
       if (key === 'type') {
         const cashOrBank = isMethodLineJournal(r);
         const companyId = r.company_id || (db ? currentCompany(db) : 1);
+        const cashDefaults = db && !r.id ? cashDifferenceAccountDefaults(db, companyId) : {};
+        const keepCashOrBank = ['cash', 'bank'].includes(r.type);
+        const leavingCashToBank = !r.id && r.type === 'bank' && context?.previous?.type === 'cash';
+        const clearProfit = (!keepCashOrBank && r.profit_account_id)
+          || (leavingCashToBank && r.profit_account_id && !isFieldEdited('profit_account_id', context) && r.profit_account_id === cashDefaults.profit_account_id);
+        const clearLoss = (!keepCashOrBank && r.loss_account_id)
+          || (leavingCashToBank && r.loss_account_id && !isFieldEdited('loss_account_id', context) && r.loss_account_id === cashDefaults.loss_account_id);
         const methodLines = db && !r.id
           ? {
               inbound_payment_method_line_ids: cashOrBank ? defaultJournalLinesForForm(db, r.type, 'inbound') : [],
@@ -5881,13 +5894,20 @@ export const accountingModels = {
           : {};
         return {
           ...(isLiquidityJournal(r) && !r.company_id ? { company_id: companyId } : {}),
-          ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : {}),
+          ...(r.type === 'bank' && !r.bank_statements_source ? { bank_statements_source: 'undefined' } : r.type !== 'bank' && r.bank_statements_source ? { bank_statements_source: null } : {}),
+          ...(r.type !== 'bank' && r.bank_account_id ? { bank_account_id: null } : {}),
           ...(r.type === 'bank' && !r.sepa_pain_version ? { sepa_pain_version: DEFAULT_SEPA_PAIN_VERSION } : r.type !== 'bank' && r.sepa_pain_version ? { sepa_pain_version: null } : {}),
           ...(r.type !== 'purchase' && r.vendor_bill_email_alias ? { vendor_bill_email_alias: null } : {}),
+          ...(r.type !== 'purchase' && r.non_deductible_account_id ? { non_deductible_account_id: null } : {}),
+          ...(!isLiquidityJournal(r) && r.suspense_account_id ? { suspense_account_id: null } : {}),
+          ...(!isLiquidityJournal(r) && r.outstanding_receipts_account_id ? { outstanding_receipts_account_id: null } : {}),
+          ...(!isLiquidityJournal(r) && r.outstanding_payments_account_id ? { outstanding_payments_account_id: null } : {}),
           ...(!['sale', 'purchase'].includes(r.type) && r.is_self_billing ? { is_self_billing: false } : {}),
           ...(!['sale', 'purchase'].includes(r.type) && r.invoice_template_pdf_report_id ? { invoice_template_pdf_report_id: null } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_type ? { invoice_reference_type: 'invoice' } : {}),
           ...(r.type === 'sale' && !r.invoice_reference_model ? { invoice_reference_model: 'odoo' } : {}),
+          ...(clearProfit ? { profit_account_id: null } : {}),
+          ...(clearLoss ? { loss_account_id: null } : {}),
           ...(db && !r.id && r.type === 'cash' ? cashDifferenceAccountDefaults(db, companyId, {
             profit_account_id: r.profit_account_id || undefined,
             loss_account_id: r.loss_account_id || undefined,
@@ -5896,6 +5916,27 @@ export const accountingModels = {
           ...(r.refund_sequence ? {} : derivedRefundSequence(r)),
           ...methodLines,
         };
+      }
+      if (key === 'company_id' && db && !r.id && r.type === 'cash') {
+        const nextCompanyId = r.company_id || currentCompany(db);
+        const prevCompanyId = context?.previous?.company_id || currentCompany(db);
+        const prevDefaults = cashDifferenceAccountDefaults(db, prevCompanyId);
+        const nextDefaults = cashDifferenceAccountDefaults(db, nextCompanyId);
+        const isValidCompanyAcc = (id) => {
+          const acc = id ? read(db, 'account.account', id) : null;
+          return Boolean(acc && acc.active !== false && accountInCompany(acc, nextCompanyId));
+        };
+        const out = {};
+        for (const field of ['profit_account_id', 'loss_account_id']) {
+          const fieldEdited = context?.editedFields ? isFieldEdited(field, context) : false;
+          const curVal = r[field] || null;
+          const curValid = curVal ? isValidCompanyAcc(curVal) : false;
+          const wasAutoFilled = !fieldEdited && (!curVal || !curValid || (prevDefaults[field] != null && curVal === prevDefaults[field]));
+          if (wasAutoFilled || (curVal && !curValid)) {
+            out[field] = nextDefaults[field] ?? null;
+          }
+        }
+        return out;
       }
       return {};
     },

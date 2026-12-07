@@ -180,6 +180,29 @@ export function resolveBatchMethodLine(db, batch, journal = null) {
   return { method, line, error: null };
 }
 
+/** Resolve the company batch payment sequence prefix or default direction prefix. */
+export function batchSequencePrefix(db, companyId, batchType) {
+  const companyRec = read(db, 'res.company', companyId ?? 1);
+  return companyRec?.batch_payment_sequence_prefix
+    || (batchType === 'inbound' ? 'BATCH-IN/' : 'BATCH-OUT/');
+}
+
+/** Compute the next per-company batch payment reference (`prefix + 00001`). */
+export function nextBatchPaymentName(db, companyId, batchType) {
+  const cid = companyId ?? 1;
+  const prefix = batchSequencePrefix(db, cid, batchType);
+  const used = (db.records['account.batch.payment'] ?? [])
+    .filter((b) => (b.company_id ?? 1) === cid && b.name?.startsWith(prefix))
+    .map((b) => {
+      const tail = b.name.slice(prefix.length);
+      return /^\d+$/.test(tail) ? Number(tail) : NaN;
+    })
+    .filter(Number.isSafeInteger);
+  const mark = db.numbering?.['account.batch.payment']?.[`${cid}:${prefix}`] ?? 0;
+  const seqNum = Math.max(0, mark, ...used) + 1;
+  return `${prefix}${String(seqNum).padStart(5, '0')}`;
+}
+
 /** Validate the batch, pay each line, number the checks (outbound), assign the reference and post. */
 export function postBatch(db, batch) {
   if (batch.state !== 'draft') throw new Error('Only draft batches can be validated');
@@ -284,35 +307,9 @@ export function postBatch(db, batch) {
     const createdPayment = search(next, 'account.payment').find((p) => p.move_id === entryId);
     return { ...line, check_number: isCheck ? (line.check_number ?? createdPayment?.check_number ?? null) : null, payment_id: createdPayment?.id, cancelled: false };
   });
-  const companyRec = read(next, 'res.company', company);
-  const useCompanyBatchSeq = Boolean(companyRec?.batch_payment_sequence_prefix || companyRec?.batch_payment_sequence_next_number != null);
-  const prefix = useCompanyBatchSeq && companyRec?.batch_payment_sequence_prefix
-    ? companyRec.batch_payment_sequence_prefix
-    : (batch.batch_type === 'inbound' ? 'BATCH-IN/' : 'BATCH-OUT/');
-  let name;
-  if (batch.name && batch.name !== 'New') {
-    name = batch.name;
-  } else if (useCompanyBatchSeq) {
-    const minNext = Number.isSafeInteger(Number(companyRec?.batch_payment_sequence_next_number)) && Number(companyRec.batch_payment_sequence_next_number) >= 1
-      ? Number(companyRec.batch_payment_sequence_next_number)
-      : 1;
-    const allBatches = next.records['account.batch.payment'] ?? [];
-    const existingNames = new Set(allBatches.map((b) => b.name).filter(Boolean));
-    const usedMax = allBatches
-      .filter((b) => (b.company_id ?? 1) === company && b.name?.startsWith(prefix))
-      .map((b) => Number(b.name.slice(prefix.length)))
-      .filter(Number.isSafeInteger)
-      .reduce((m, n) => Math.max(m, n), 0);
-    let seqNum = Math.max(minNext, usedMax + 1);
-    name = `${prefix}${String(seqNum).padStart(5, '0')}`;
-    while (existingNames.has(name)) {
-      seqNum += 1;
-      name = `${prefix}${String(seqNum).padStart(5, '0')}`;
-    }
-    next = write(next, 'res.company', company, { batch_payment_sequence_next_number: seqNum + 1 });
-  } else {
-    name = nextName(next, 'account.batch.payment', prefix);
-  }
+  const name = batch.name && batch.name !== 'New'
+    ? batch.name
+    : nextBatchPaymentName(next, company, batch.batch_type);
   const sepaFile = sepa ? generateSepaFile(next, { ...batch, name, company_id: company, lines: linked }).content : null;
   return write(next, 'account.batch.payment', batch.id, {
     ...(sepa ? { sepa_file: sepaFile } : {}),
@@ -328,6 +325,15 @@ const paymentMethodCode = (db, payment) => {
   const method = read(db, 'account.payment.method', line?.payment_method_id);
   return method?.payment_type === payment?.payment_type ? method?.code : null;
 };
+
+/** Derive a bounded (<= 35 char), deterministic bank identifier when a batch reference exceeds SEPA's 35-char limit. */
+export function formatSepaBatchIdentifier(batch) {
+  const raw = String(batch?.name || 'SEPA');
+  if (raw.length <= 35) return raw;
+  const suffix = `-B${batch?.id ?? '0'}`;
+  const maxBaseLen = Math.max(1, 35 - suffix.length);
+  return `${raw.slice(0, maxBaseLen)}${suffix}`;
+}
 
 export function formatReplacementIdentifier(name, sequence = 1) {
   const suffix = `-R${sequence}`;
@@ -346,7 +352,7 @@ export function generateSepaFile(db, batch, createdAt = new Date().toISOString()
   const bank = read(db, 'res.partner.bank', journal?.bank_account_id);
   const company = read(db, 'res.company', batch.company_id ?? journal?.company_id);
   const isReplacement = Boolean(options.replacement || batch.replacement_identifier || (batch.lines ?? []).some((line) => line.cancelled));
-  let id = batch.name;
+  let id = formatSepaBatchIdentifier(batch);
   let date = batch.date;
   if (isReplacement) {
     const nextSeq = (batch.replacement_sequence ?? 0) + 1;
@@ -551,6 +557,63 @@ export function isBatchReconciled(db, batch) {
   return lines.length > 0 && lines.every((l) => isPaymentMatched(db, l.payment_id));
 }
 
+function batchStateAndNameGuard(db, before, after) {
+  const companyId = after.company_id ?? 1;
+  if (after.name != null && after.name !== 'New') {
+    if (typeof after.name !== 'string' || !after.name.trim() || after.name.trim() !== after.name) {
+      return 'Batch reference cannot be empty or start or end with spaces';
+    }
+    const duplicate = (db.records['account.batch.payment'] ?? []).some(
+      (o) => o.id !== after.id && (o.company_id ?? 1) === companyId && o.name === after.name,
+    );
+    if (duplicate) return 'Batch reference must be unique per company';
+  }
+  if (after.state !== 'posted') return null;
+  if (typeof after.name !== 'string' || !after.name.trim() || after.name.trim() !== after.name) {
+    return 'Batch reference cannot be empty or start or end with spaces';
+  }
+  if (before && after.name === 'New') {
+    return 'Validated batch payments must have a sequence reference';
+  }
+  if (before?.state === 'posted' && before.name !== after.name) {
+    return 'A validated batch reference cannot be changed';
+  }
+  if (before?.state === 'draft' && before.name === 'New') {
+    const expectedPrefix = batchSequencePrefix(db, companyId, after.batch_type);
+    const tail = after.name.startsWith(expectedPrefix) ? after.name.slice(expectedPrefix.length) : null;
+    if (!tail || !/^\d{5,}$/.test(tail)) {
+      return 'Batch reference must match the company batch sequence prefix';
+    }
+  }
+  const lines = after.lines ?? [];
+  const checkLines = before?.state === 'draft' || (!before && lines.some((l) => l?.payment_id || l?.move_id));
+  if (checkLines) {
+    if (!lines.length) return 'Add at least one invoice to the batch';
+    let resolvedJournalId = after.journal_id ?? defaultPaymentJournalId(db, companyId);
+    if (!resolvedJournalId) {
+      try {
+        resolvedJournalId = paymentJournal(db, null, companyId).id;
+      } catch {
+        resolvedJournalId = null;
+      }
+    }
+    for (const line of lines) {
+      if (line?.cancelled) continue;
+      const payment = line?.payment_id ? read(db, 'account.payment', line.payment_id) : null;
+      if (!payment || payment.state !== 'posted'
+        || payment.payment_type !== after.batch_type
+        || (payment.company_id ?? 1) !== companyId
+        || (resolvedJournalId && payment.journal_id !== resolvedJournalId)
+        || read(db, 'account.move', payment.move_id)?.state !== 'posted'
+        || !(Number(line.amount) > 0)
+        || roundCurrency(Number(line.amount) - Number(payment.amount), documentCurrency(db, payment)) !== 0) {
+        return 'A validated batch payment requires posted payments matching the journal, company and amounts';
+      }
+    }
+  }
+  return null;
+}
+
 export const paymentModels = {
   'account.batch.payment': {
     label: 'Batch Payments',
@@ -558,7 +621,9 @@ export const paymentModels = {
     guard: (db, before, after) => {
       const methodError = batchPaymentMethodGuard(db, before, after);
       if (methodError) return methodError;
-      return sepaBatchGuard(db, before, after);
+      const sepaError = sepaBatchGuard(db, before, after);
+      if (sepaError) return sepaError;
+      return batchStateAndNameGuard(db, before, after);
     },
     fields: {
       name: { type: 'char', label: 'Reference', required: true },

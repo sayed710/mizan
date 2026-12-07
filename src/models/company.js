@@ -13,7 +13,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { createCompanyFreeCodeAccount, fiscalYearStart, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
+import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 
@@ -335,7 +335,7 @@ const CONTROL_FIELDS = [
   'outstanding_receipts_account_id', 'outstanding_payments_account_id',
   'account_journal_suspense_account_id', 'transfer_account_id',
   'bank_account_code_prefix', 'cash_account_code_prefix', 'transfer_account_code_prefix',
-  'batch_payment_sequence_prefix', 'batch_payment_sequence_next_number',
+  'batch_payment_sequence_prefix',
   'income_currency_exchange_account_id', 'expense_currency_exchange_account_id',
   'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id',
   'account_discount_income_allocation_id', 'account_discount_expense_allocation_id',
@@ -453,11 +453,8 @@ function companyGuard(db, before, r, ctx) {
     if (typeof r.batch_payment_sequence_prefix !== 'string' || !r.batch_payment_sequence_prefix.trim() || r.batch_payment_sequence_prefix.trim() !== r.batch_payment_sequence_prefix) {
       return 'Batch payment sequence prefix cannot be empty or start or end with spaces';
     }
-  }
-  if (r.batch_payment_sequence_next_number != null && r.batch_payment_sequence_next_number !== '') {
-    const n = typeof r.batch_payment_sequence_next_number === 'boolean' ? NaN : Number(r.batch_payment_sequence_next_number);
-    if (!Number.isSafeInteger(n) || n < 1) {
-      return 'Batch payment sequence next number must be a positive integer';
+    if (r.batch_payment_sequence_prefix.length > 30) {
+      return 'Batch payment sequence prefix cannot exceed 30 characters';
     }
   }
   if (r.tax_periodicity != null && r.tax_periodicity !== '' && !['monthly', 'trimester', 'semester', 'year'].includes(r.tax_periodicity)) return 'Select a valid tax periodicity';
@@ -504,7 +501,6 @@ function companyGuard(db, before, r, ctx) {
     JSON.stringify(before?.[field] ?? null) !== JSON.stringify(r[field] ?? null)
     && !(field === 'tax_lock_date' && returnLockChange(db, r.id, before?.tax_lock_date || null, r.tax_lock_date || null))
     && !(field === 'account_journal_suspense_account_id' && canFillSuspenseAccount(db, before, r))
-    && !(field === 'batch_payment_sequence_next_number' && ctx.batchSeqSync?.has(r.id))
   ))) {
     return 'Only administrators can change lock dates or the audit trail or other company accounting settings';
   }
@@ -645,15 +641,31 @@ function companyGuard(db, before, r, ctx) {
     const err = companyAccountError(db, r.down_payment_account_id, r.id, 'Select an active down payment account for this company');
     if (err) return err;
   }
-  if (r.account_purchase_receipt_fiscal_position_id) {
+  const receiptFpChanged = !before || (before.account_purchase_receipt_fiscal_position_id ?? null) !== (r.account_purchase_receipt_fiscal_position_id ?? null);
+  if (r.account_purchase_receipt_fiscal_position_id && receiptFpChanged) {
     const fp = record(db, 'account.fiscal.position', r.account_purchase_receipt_fiscal_position_id);
     if (!fp || fp.active === false || (!shared(fp.company_id) && fp.company_id !== r.id)) {
       return 'Purchase Receipt Fiscal Position must be an active fiscal position shared with or belonging to this company';
     }
   }
-  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'expense_accrual_account_id', 'revenue_accrual_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'default_cash_difference_income_account_id', 'default_cash_difference_expense_account_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
+    if (err) return err;
+  }
+  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+    if (!r[field]) continue;
+    const acc = record(db, 'account.account', r[field]);
+    if (!isValidAccrualAccount(acc) || !accountInCompany(acc, r.id)) {
+      return `Select an active balance sheet ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`;
+    }
+  }
+  if (r.default_cash_difference_income_account_id) {
+    const err = companyAccountError(db, r.default_cash_difference_income_account_id, r.id, 'Cash Difference Gain Account must be an active income account belonging to this company', { types: CASH_DIFF_INCOME_TYPES });
+    if (err) return err;
+  }
+  if (r.default_cash_difference_expense_account_id) {
+    const err = companyAccountError(db, r.default_cash_difference_expense_account_id, r.id, 'Cash Difference Loss Account must be an active expense account belonging to this company', { types: CASH_DIFF_EXPENSE_TYPES });
     if (err) return err;
   }
   if (r.current_year_earnings_account_id) {
@@ -811,7 +823,7 @@ export function createCompany(db, vals, legacyMain = false) {
     };
     const earningsId = ensureAccount('302000', { name: 'Retained Earnings', account_type: 'equity' });
     const transferCode = values.transfer_account_code_prefix
-      ? nextPrefixedAccountCode(next, res.id, values.transfer_account_code_prefix)
+      ? nextPrefixedAccountCode(next, res.id, values.transfer_account_code_prefix, new Set(['302000']))
       : '101405';
     const transferId = ensureAccount(transferCode, { name: 'Internal Transfers', account_type: 'asset_current', reconcile: true });
     const existingPayroll = (next.records['hr.payroll.structure'] ?? []).find((s) => s.name === 'Employees' && s.company_id === res.id);
@@ -1035,7 +1047,6 @@ export const companyModels = {
       cash_account_code_prefix: { type: 'char', label: 'Cash Account Code Prefix' },
       transfer_account_code_prefix: { type: 'char', label: 'Transfer Account Code Prefix' },
       batch_payment_sequence_prefix: { type: 'char', label: 'Batch Payment Sequence Prefix' },
-      batch_payment_sequence_next_number: { type: 'integer', label: 'Next Batch Payment Number' },
       company_iban: { type: 'char', label: 'Company IBAN for Payment QR' },
       use_invoice_terms: { type: 'boolean', label: 'Default Terms & Conditions' },
       invoice_terms: { type: 'text', label: 'Terms and Conditions' },

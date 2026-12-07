@@ -8,22 +8,30 @@ import { readFileSync } from 'node:fs';
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 const { seed } = await import('./seed.js');
-const { create, read, search, write } = await import('./orm.js');
+const { create, read, search, setAuthor, write } = await import('./orm.js');
+const { setActor } = await import('./models/actor.js');
 const { models } = await import('./models/index.js');
 const { applyDiff, diffDb } = await import('./sync.js');
 const { commit, getDb, initStore } = await import('./store.js');
 const { createCompanyWithDefaultInvoiceJournals, withDefaultVat } = await import('./test-support/accounting-company.js');
 const { createCompany } = await import('./models/company.js');
 const { ensureTransferAccount, ensureBankSuspense, journalItems } = await import('./models/ledger.js');
-const { ensureReturnTypes, generateReturns, reviewReturn, submitReturn, taxReturnReminderDeadline } = await import('./models/taxreturn.js');
+const { ensureReturnTypes, generateReturns, resetReturnToDraft, reviewReturn, submitReturn, taxReturnReminderDeadline } = await import('./models/taxreturn.js');
 const { payWithDiscount, postMove } = await import('./models/accounting.js');
 const { postPayment } = await import('./models/pay.js');
 const { automaticEntryDefaults, changePeriod, moveToAccount } = await import('./models/automaticEntry.js');
-const { postBatch } = await import('./models/payments.js');
+const { formatSepaBatchIdentifier, postBatch } = await import('./models/payments.js');
+const { installCompanyChartTemplate } = await import('./models/chart-template.js');
+const { accountCode } = await import('./models/account-company.js');
+const { taxClosingMatchesReturn } = await import('./models/finance.js');
 const { closeStatement } = await import('./models/bankstatement.js');
-const { addDays } = await import('./models/common.js');
+const { addDays, today } = await import('./models/common.js');
 const { translate } = await import('./i18n.js');
 const { Settings, validateCompanySettingWrite } = await import('./views/Settings.jsx');
+const { JournalItems } = await import('./views/JournalItems.jsx');
+const { changeFormValue } = await import('./views/formDefaults.js');
+const { Navbar } = await import('./Navbar.jsx');
+const { find, setupDom } = await import('./test-support/dom.js');
 
 function makeAccount(db, companyId, code, name, account_type, extra = {}) {
   return create(db, 'account.account', {
@@ -128,7 +136,6 @@ test('compset1: all 15 company settings save, reload, render in Settings.jsx, tr
     cash_account_code_prefix: '1030',
     transfer_account_code_prefix: '1090',
     batch_payment_sequence_prefix: 'BP/2026/',
-    batch_payment_sequence_next_number: 25,
     default_cash_difference_income_account_id: cashDiffInc.id,
     default_cash_difference_expense_account_id: cashDiffExp.id,
     expense_accrual_account_id: expAccrual.id,
@@ -175,7 +182,6 @@ test('compset1: all 15 company settings save, reload, render in Settings.jsx, tr
       'cash_account_code_prefix',
       'transfer_account_code_prefix',
       'batch_payment_sequence_prefix',
-      'batch_payment_sequence_next_number',
       'default_cash_difference_income_account_id',
       'default_cash_difference_expense_account_id',
       'expense_accrual_account_id',
@@ -201,13 +207,13 @@ test('compset1: all 15 company settings save, reload, render in Settings.jsx, tr
 
   const settingsSrc = readFileSync(new URL('./views/Settings.jsx', import.meta.url), 'utf8');
   const startIdx = settingsSrc.indexOf('account_return_reminder_day');
-  const endIdx = settingsSrc.indexOf('batch_payment_sequence_next_number');
+  const endIdx = settingsSrc.indexOf('batch_payment_sequence_prefix');
   assert.ok(startIdx > 0 && endIdx > startIdx);
   const blockSlice = settingsSrc.slice(Math.max(0, startIdx - 500), endIdx + 800);
   assert.equal(/#[0-9a-fA-F]{3,8}\b|rgba?\(/i.test(blockSlice), false, 'Settings UI additions must not use hardcoded colors');
 });
 
-// 2. Multi-company isolation + ORM & diffDb/applyDiff guard rejection + non-admin CONTROL_FIELDS / batchSeqSync
+// 2. Multi-company isolation + ORM & diffDb/applyDiff guard rejection + non-admin CONTROL_FIELDS
 test('compset1: multi-company isolation and ORM + applyDiff rejection of foreign/invalid accounts & journals', () => {
   let db = seed();
   const c2 = createCompany(db, { name: 'Beta Co', currency_id: 1 });
@@ -267,8 +273,8 @@ test('compset1: multi-company isolation and ORM + applyDiff rejection of foreign
     { bank_account_code_prefix: 'BAD PREFIX!' },
     { cash_account_code_prefix: '10 20' },
     { transfer_account_code_prefix: '10/20' },
-    { batch_payment_sequence_next_number: 0 },
-    { batch_payment_sequence_next_number: 2.5 },
+    { batch_payment_sequence_prefix: '   ' },
+    { batch_payment_sequence_prefix: 'P'.repeat(31) },
   ];
 
   const c1Obj = read(db, 'res.company', 1);
@@ -292,10 +298,8 @@ test('compset1: multi-company isolation and ORM + applyDiff rejection of foreign
     /Only administrators/i
   );
 
-  // Non-admin forged batch_payment_sequence_next_number without matching posted batch in diff must fail
-  const batchSeqTampered = patchCompanyInReplica(db, 1, { batch_payment_sequence_next_number: 99 });
-  const batchSeqDiff = diffDb(db, batchSeqTampered);
-  assert.throws(() => applyDiff(db, batchSeqDiff, { isAdmin: false }));
+  // batch_payment_sequence_next_number is no longer on res.company
+  assert.equal('batch_payment_sequence_next_number' in models['res.company'].fields, false);
 });
 
 // 3. Behavior 1: account_return_reminder_day
@@ -718,15 +722,15 @@ test('compset1: bank, cash, and transfer account code prefixes create unique cod
   assert.equal(read(db, 'account.account', existingBankJ.default_account_id).code, existingBankCode);
 });
 
-// 9. Behavior 7: batch_payment_sequence_prefix / batch_payment_sequence_next_number
-test('compset1: batch payment sequence settings number new batches and survive non-admin applyDiff', () => {
+// 9. Behavior 7: batch_payment_sequence_prefix (per-company sequence without mutable company counter)
+test('compset1: batch payment sequence prefix numbers new batches per company and survives non-admin applyDiff without company writes', () => {
   let db = seed();
   const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'BatchSeqCo', currency_id: 1 });
   db = c2.db;
   const bankJ = search(db, 'account.journal').find((j) => j.company_id === c2.id && j.type === 'bank');
   const partner = search(db, 'res.partner')[0];
 
-  const makeInboundPayment = (d, amount) => {
+  const makeInboundPayment = (d, amount, companyId = c2.id, journalId = bankJ.id) => {
     const p = create(d, 'account.payment', {
       state: 'draft',
       payment_type: 'inbound',
@@ -734,8 +738,8 @@ test('compset1: batch payment sequence settings number new batches and survive n
       partner_id: partner.id,
       amount,
       date: '2026-04-10',
-      journal_id: bankJ.id,
-      company_id: c2.id,
+      journal_id: journalId,
+      company_id: companyId,
     });
     return { db: postPayment(p.db, read(p.db, 'account.payment', p.id)), id: p.id };
   };
@@ -753,10 +757,9 @@ test('compset1: batch payment sequence settings number new batches and survive n
   db = postBatch(b1.db, read(b1.db, 'account.batch.payment', b1.id));
   assert.equal(read(db, 'account.batch.payment', b1.id).name, 'BATCH-IN/00001');
 
-  // Set custom prefix + next number
+  // Set custom prefix on Company 2
   db = write(db, 'res.company', c2.id, {
     batch_payment_sequence_prefix: 'BP-C2/',
-    batch_payment_sequence_next_number: 42,
   });
 
   const p2 = makeInboundPayment(db, 200);
@@ -772,16 +775,15 @@ test('compset1: batch payment sequence settings number new batches and survive n
 
   const clientBefore = db;
   db = postBatch(db, read(db, 'account.batch.payment', b2.id));
-  assert.equal(read(db, 'account.batch.payment', b2.id).name, 'BP-C2/00042');
-  assert.equal(read(db, 'res.company', c2.id).batch_payment_sequence_next_number, 43);
+  assert.equal(read(db, 'account.batch.payment', b2.id).name, 'BP-C2/00001');
 
-  // Sync from a non-admin client verifies batchSeqSync cleanly without CONTROL_FIELDS rejection
+  // Sync from a non-admin client writes no res.company fields and succeeds cleanly
   const diff = diffDb(clientBefore, db);
+  assert.equal(diff.upserts['res.company'], undefined, 'postBatch must not mutate res.company');
   const serverAfter = applyDiff(clientBefore, diff, { isAdmin: false });
-  assert.equal(read(serverAfter, 'account.batch.payment', b2.id).name, 'BP-C2/00042');
-  assert.equal(read(serverAfter, 'res.company', c2.id).batch_payment_sequence_next_number, 43);
+  assert.equal(read(serverAfter, 'account.batch.payment', b2.id).name, 'BP-C2/00001');
 
-  // Next batch gets 00043
+  // Next batch gets 00002
   const p3 = makeInboundPayment(serverAfter, 300);
   const b3 = create(p3.db, 'account.batch.payment', {
     journal_id: bankJ.id,
@@ -791,60 +793,7 @@ test('compset1: batch payment sequence settings number new batches and survive n
     lines: [{ payment_id: p3.id, amount: 300 }],
   });
   const after3 = postBatch(b3.db, read(b3.db, 'account.batch.payment', b3.id));
-  assert.equal(read(after3, 'account.batch.payment', b3.id).name, 'BP-C2/00043');
-  assert.equal(read(after3, 'res.company', c2.id).batch_payment_sequence_next_number, 44);
-
-  // Non-admin diff cannot mutate another company field alongside batch_payment_sequence_next_number
-  const extraCompanyFieldDiff = diffDb(
-    serverAfter,
-    patchCompanyInReplica(after3, c2.id, { name: 'Tampered BatchSeqCo' }),
-  );
-  assert.throws(
-    () => applyDiff(serverAfter, extraCompanyFieldDiff, { isAdmin: false }),
-    /Only administrators/i,
-  );
-
-  // Non-admin diff jumping batch_payment_sequence_next_number (e.g. 1 -> 50 with batch ...00049) is rejected
-  const c3 = createCompanyWithDefaultInvoiceJournals(after3, { name: 'BatchJumpCo', currency_id: 1 });
-  const c3WithPrefix = write(c3.db, 'res.company', c3.id, {
-    batch_payment_sequence_prefix: 'BP-JUMP/',
-    batch_payment_sequence_next_number: 1,
-  });
-  const c3BankJ = search(c3WithPrefix, 'account.journal').find((j) => j.company_id === c3.id && j.type === 'bank');
-  const pJump = create(c3WithPrefix, 'account.payment', {
-    state: 'draft',
-    payment_type: 'inbound',
-    partner_type: 'customer',
-    partner_id: partner.id,
-    amount: 150,
-    date: '2026-04-11',
-    journal_id: c3BankJ.id,
-    company_id: c3.id,
-  });
-  const pJumpPosted = postPayment(pJump.db, read(pJump.db, 'account.payment', pJump.id));
-  const bJump = create(pJumpPosted, 'account.batch.payment', {
-    journal_id: c3BankJ.id,
-    batch_type: 'inbound',
-    company_id: c3.id,
-    amount: 150,
-    lines: [{ payment_id: pJump.id, amount: 150 }],
-  });
-  const jumpBase = bJump.db;
-  const bJumpPosted = postBatch(jumpBase, read(jumpBase, 'account.batch.payment', bJump.id));
-  const jumpedCompany = patchCompanyInReplica(bJumpPosted, c3.id, { batch_payment_sequence_next_number: 50 });
-  const jumpedReplica = {
-    ...jumpedCompany,
-    records: {
-      ...jumpedCompany.records,
-      'account.batch.payment': jumpedCompany.records['account.batch.payment'].map((b) => (
-        b.id === bJump.id ? { ...b, name: 'BP-JUMP/00049' } : b
-      )),
-    },
-  };
-  assert.throws(
-    () => applyDiff(jumpBase, diffDb(jumpBase, jumpedReplica), { isAdmin: false }),
-    /Only administrators/i,
-  );
+  assert.equal(read(after3, 'account.batch.payment', b3.id).name, 'BP-C2/00002');
 });
 
 // 10. Behavior 8: default_cash_difference_income_account_id / default_cash_difference_expense_account_id
@@ -912,4 +861,926 @@ test('compset1: default cash difference accounts copy to new cash journals and b
     (m) => m.company_id === c2.id && m.line_ids?.some((l) => l.account_id === cashGain.id)
   );
   assert.ok(diffMove, 'Closing statement with count difference should book to default cash difference income account');
+});
+
+// --- Regression tests for all 15 PR #377 review findings ---
+
+// Finding 1: Unverified batches cannot bypass posted payment checks or mutate company counters
+test('finding 1: unverified non-SEPA batch posting without posted payments is rejected via diffDb+applyDiff and never touches res.company', () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'BatchGuardCo', currency_id: 1 });
+  db = write(c2.db, 'res.company', c2.id, { batch_payment_sequence_prefix: 'BG/' });
+  const bankJ = search(db, 'account.journal').find((j) => j.company_id === c2.id && j.type === 'bank');
+  const partner = search(db, 'res.partner')[0];
+  const accts = findAccounts(db, c2.id);
+  const inv = makePostedInvoice(db, c2.id, 'out_invoice', {
+    partnerId: partner.id,
+    accountId: accts.income.id,
+    price: 100,
+    date: '2026-04-10',
+  });
+  db = inv.db;
+
+  const draft = create(db, 'account.batch.payment', {
+    journal_id: bankJ.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ move_id: inv.id, amount: 100 }],
+  });
+  db = draft.db;
+
+  // Forged draft -> posted without creating/linking posted payment
+  const forgedNoPay = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.batch.payment': db.records['account.batch.payment'].map((b) => (
+        b.id === draft.id ? { ...b, state: 'posted', name: 'BG/00001' } : b
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forgedNoPay), { isAdmin: false }),
+    /posted payments matching/i,
+  );
+
+  // Forged draft -> posted with a draft (unposted) payment
+  const draftPay = create(db, 'account.payment', {
+    state: 'draft',
+    payment_type: 'inbound',
+    partner_type: 'customer',
+    partner_id: partner.id,
+    amount: 100,
+    date: '2026-04-10',
+    journal_id: bankJ.id,
+    company_id: c2.id,
+  });
+  const forgedDraftPay = {
+    ...draftPay.db,
+    records: {
+      ...draftPay.db.records,
+      'account.batch.payment': draftPay.db.records['account.batch.payment'].map((b) => (
+        b.id === draft.id ? { ...b, state: 'posted', name: 'BG/00001', lines: [{ payment_id: draftPay.id, amount: 100 }] } : b
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forgedDraftPay), { isAdmin: false }),
+    /posted payments matching/i,
+  );
+
+  // Legitimate posting touches no res.company record
+  const posted = postBatch(db, read(db, 'account.batch.payment', draft.id));
+  const diff = diffDb(db, posted);
+  assert.equal(diff.upserts['res.company'], undefined);
+  const synced = applyDiff(db, diff, { isAdmin: false });
+  assert.equal(read(synced, 'account.batch.payment', draft.id).name, 'BG/00001');
+});
+
+// Finding 2 & 13: Concurrent batch postings from same snapshot + multiple offline batches + cross-company same prefix
+test('finding 2 & 13: concurrent non-admin batch postings from the same snapshot and multi-batch non-admin syncs succeed with per-company unique numbers', () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'ConcCo', currency_id: 1 });
+  db = write(c2.db, 'res.company', c2.id, { batch_payment_sequence_prefix: 'CONC/' });
+  db = write(db, 'res.company', 1, { batch_payment_sequence_prefix: 'CONC/' });
+  const bankJ1 = search(db, 'account.journal').find((j) => (j.company_id ?? 1) === 1 && j.type === 'bank');
+  const bankJ2 = search(db, 'account.journal').find((j) => j.company_id === c2.id && j.type === 'bank');
+  const partner = search(db, 'res.partner')[0];
+
+  const mkPay = (d, companyId, journalId, amount) => {
+    const p = create(d, 'account.payment', {
+      state: 'draft',
+      payment_type: 'inbound',
+      partner_type: 'customer',
+      partner_id: partner.id,
+      amount,
+      date: '2026-04-10',
+      journal_id: journalId,
+      company_id: companyId,
+    });
+    return { db: postPayment(p.db, read(p.db, 'account.payment', p.id)), id: p.id };
+  };
+
+  // Two drafts in Company 2 on the shared snapshot S0 (plus one in Company 1 with same prefix)
+  const pA = mkPay(db, c2.id, bankJ2.id, 100);
+  const pB = mkPay(pA.db, c2.id, bankJ2.id, 200);
+  const pC = mkPay(pB.db, c2.id, bankJ2.id, 300);
+  const pD1 = mkPay(pC.db, 1, bankJ1.id, 400);
+  db = pD1.db;
+
+  const bA = create(db, 'account.batch.payment', {
+    journal_id: bankJ2.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ payment_id: pA.id, amount: 100 }],
+  });
+  const bB = create(bA.db, 'account.batch.payment', {
+    journal_id: bankJ2.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ payment_id: pB.id, amount: 200 }],
+  });
+  const bC = create(bB.db, 'account.batch.payment', {
+    journal_id: bankJ2.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ payment_id: pC.id, amount: 300 }],
+  });
+  const bD1 = create(bC.db, 'account.batch.payment', {
+    journal_id: bankJ1.id,
+    batch_type: 'inbound',
+    company_id: 1,
+    lines: [{ payment_id: pD1.id, amount: 400 }],
+  });
+  const s0 = bD1.db;
+
+  // Staff 1 posts bA from s0 -> CONC/00001
+  const client1 = postBatch(s0, read(s0, 'account.batch.payment', bA.id));
+  assert.equal(read(client1, 'account.batch.payment', bA.id).name, 'CONC/00001');
+
+  // Staff 2 posts TWO batches (bB and bC) from the SAME snapshot s0 -> CONC/00001 and CONC/00002
+  let client2 = postBatch(s0, read(s0, 'account.batch.payment', bB.id));
+  client2 = postBatch(client2, read(client2, 'account.batch.payment', bC.id));
+  assert.equal(read(client2, 'account.batch.payment', bB.id).name, 'CONC/00001');
+  assert.equal(read(client2, 'account.batch.payment', bC.id).name, 'CONC/00002');
+
+  // Sync Staff 1 then Staff 2 as non-admin: both succeed, bB renumbered to CONC/00002, bC to CONC/00003
+  let server = applyDiff(s0, diffDb(s0, client1), { isAdmin: false });
+  server = applyDiff(server, diffDb(s0, client2), { isAdmin: false });
+  assert.equal(read(server, 'account.batch.payment', bA.id).name, 'CONC/00001');
+  assert.equal(read(server, 'account.batch.payment', bB.id).name, 'CONC/00002');
+  assert.equal(read(server, 'account.batch.payment', bC.id).name, 'CONC/00003');
+
+  // Company 1 using the same prefix 'CONC/' still gets its own CONC/00001 without colliding with Company 2
+  const clientCo1 = postBatch(server, read(server, 'account.batch.payment', bD1.id));
+  const serverWithCo1 = applyDiff(server, diffDb(server, clientCo1), { isAdmin: false });
+  assert.equal(read(serverWithCo1, 'account.batch.payment', bD1.id).name, 'CONC/00001');
+
+  // Batch guard rejects duplicate custom reference in the same company and mismatched prefix from 'New'
+  const pExtra = mkPay(serverWithCo1, c2.id, bankJ2.id, 50);
+  const bDup = create(pExtra.db, 'account.batch.payment', {
+    name: 'CUSTOM-DUP',
+    journal_id: bankJ2.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ payment_id: pExtra.id, amount: 50 }],
+  });
+  const bDupPosted = postBatch(bDup.db, read(bDup.db, 'account.batch.payment', bDup.id));
+  const pExtra2 = mkPay(bDupPosted, c2.id, bankJ2.id, 60);
+  assert.throws(
+    () => create(pExtra2.db, 'account.batch.payment', {
+      name: 'CUSTOM-DUP',
+      journal_id: bankJ2.id,
+      batch_type: 'inbound',
+      company_id: c2.id,
+      lines: [{ payment_id: pExtra2.id, amount: 60 }],
+    }),
+    /unique per company/i,
+  );
+
+  const bWrongPrefix = create(pExtra2.db, 'account.batch.payment', {
+    journal_id: bankJ2.id,
+    batch_type: 'inbound',
+    company_id: c2.id,
+    lines: [{ payment_id: pExtra2.id, amount: 60 }],
+  });
+  const forgedWrongPrefix = {
+    ...bWrongPrefix.db,
+    records: {
+      ...bWrongPrefix.db.records,
+      'account.batch.payment': bWrongPrefix.db.records['account.batch.payment'].map((b) => (
+        b.id === bWrongPrefix.id ? { ...b, state: 'posted', name: 'WRONG/00001' } : b
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(bWrongPrefix.db, diffDb(bWrongPrefix.db, forgedWrongPrefix), { isAdmin: false }),
+    /sequence prefix/i,
+  );
+});
+
+// Finding 3: Prefix boundary (30 chars ok, 31 rejected) and 5->6 digit rollover on SEPA bank batch
+test('finding 3: batch prefix validates 30-char boundary and SEPA bank batch succeeds across 99999 -> 100000 rollover', () => {
+  let db = seed();
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  const sepa = search(db, 'account.payment.method').find((m) => m.code === 'sepa_ct' && m.payment_type === 'outbound');
+  const bankJ = search(db, 'account.journal').find((j) => (j.company_id ?? 1) === 1 && j.type === 'bank');
+  const partner = search(db, 'res.partner')[0];
+
+  const prefix30 = 'A'.repeat(29) + '/'; // 30 chars
+  const prefix31 = 'A'.repeat(30) + '/'; // 31 chars
+
+  // 31 chars rejected in UI, ORM, and applyDiff
+  assert.ok(validateCompanySettingWrite(db, read(db, 'res.company', 1), { batch_payment_sequence_prefix: prefix31 }));
+  assert.throws(() => write(db, 'res.company', 1, { batch_payment_sequence_prefix: prefix31 }), /exceed 30 characters/i);
+  assert.throws(
+    () => applyDiff(db, diffDb(db, patchCompanyInReplica(db, 1, { batch_payment_sequence_prefix: prefix31 })), { isAdmin: true }),
+    /exceed 30 characters/i,
+  );
+
+  // 30 chars accepted
+  assert.equal(validateCompanySettingWrite(db, read(db, 'res.company', 1), { batch_payment_sequence_prefix: prefix30 }), null);
+  db = write(db, 'res.company', 1, { currency_id: eur.id, batch_payment_sequence_prefix: prefix30 });
+
+  const debtorPartnerId = read(db, 'res.company', 1).partner_id;
+  const debtorBank = create(db, 'res.partner.bank', { account_number: 'DE89370400440532013000', bank_bic: 'COBADEFFXXX', partner_id: debtorPartnerId, company_id: 1 });
+  const vendorBank = create(debtorBank.db, 'res.partner.bank', { account_number: 'FR7630006000011234567890189', partner_id: partner.id, allow_out_payment: true });
+  db = write(vendorBank.db, 'account.journal', bankJ.id, { bank_account_id: debtorBank.id, currency_id: eur.id });
+  const methodLine = create(db, 'account.payment.method.line', { name: 'SEPA Credit Transfer', journal_id: bankJ.id, payment_method_id: sepa.id, sequence: 99 });
+  db = methodLine.db;
+
+  const mkSepaPay = (d, amt) => {
+    const p = create(d, 'account.payment', {
+      state: 'draft',
+      payment_type: 'outbound',
+      partner_type: 'supplier',
+      partner_id: partner.id,
+      partner_bank_id: vendorBank.id,
+      payment_method_line_id: methodLine.id,
+      amount: amt,
+      currency_id: eur.id,
+      date: today(),
+      journal_id: bankJ.id,
+      company_id: 1,
+    });
+    return { db: postPayment(p.db, read(p.db, 'account.payment', p.id)), id: p.id };
+  };
+
+  // Seed a historical batch at 99998 so next is 99999 (35 chars = boundary) and following is 100000 (36 chars = rollover)
+  const pSeed = mkSepaPay(db, 10);
+  const bSeed = create(pSeed.db, 'account.batch.payment', {
+    name: `${prefix30}99998`,
+    batch_type: 'outbound',
+    journal_id: bankJ.id,
+    payment_method_id: sepa.id,
+    company_id: 1,
+    lines: [{ payment_id: pSeed.id, amount: 10 }],
+  });
+  db = postBatch(bSeed.db, read(bSeed.db, 'account.batch.payment', bSeed.id));
+
+  const p99 = mkSepaPay(db, 20);
+  const b99 = create(p99.db, 'account.batch.payment', {
+    journal_id: bankJ.id,
+    batch_type: 'outbound',
+    payment_method_id: sepa.id,
+    company_id: 1,
+    lines: [{ payment_id: p99.id, amount: 20 }],
+  });
+  db = postBatch(b99.db, read(b99.db, 'account.batch.payment', b99.id));
+  const rec99 = read(db, 'account.batch.payment', b99.id);
+  assert.equal(rec99.name, `${prefix30}99999`);
+  assert.equal(rec99.name.length, 35);
+  assert.match(rec99.sepa_file, new RegExp(`<MsgId>${rec99.name}</MsgId>`));
+
+  // Digit rollover: 100000 produces 36-char batch name, SEPA identifier stays <= 35 chars and passes guard + sync
+  const p100 = mkSepaPay(db, 30);
+  const b100 = create(p100.db, 'account.batch.payment', {
+    journal_id: bankJ.id,
+    batch_type: 'outbound',
+    payment_method_id: sepa.id,
+    company_id: 1,
+    lines: [{ payment_id: p100.id, amount: 30 }],
+  });
+  const before100 = b100.db;
+  const after100 = postBatch(before100, read(before100, 'account.batch.payment', b100.id));
+  const rec100 = read(after100, 'account.batch.payment', b100.id);
+  assert.equal(rec100.name, `${prefix30}100000`);
+  assert.equal(rec100.name.length, 36);
+  const boundedId = formatSepaBatchIdentifier(rec100);
+  assert.ok(boundedId.length <= 35 && boundedId !== rec99.name);
+  assert.match(rec100.sepa_file, new RegExp(`<MsgId>${boundedId}</MsgId>`));
+
+  const synced100 = applyDiff(before100, diffDb(before100, after100), { isAdmin: false });
+  assert.equal(read(synced100, 'account.batch.payment', b100.id).state, 'posted');
+});
+
+// Finding 4: Package switch reuses existing prefixed liquidity accounts without creating extra unprefixed ones
+test('finding 4: switching localization packages reuses existing prefixed bank and cash accounts without creating duplicates', () => {
+  let db = seed();
+  const c2 = createCompany(db, {
+    name: 'SwitchPrefCo',
+    currency_id: 1,
+    bank_account_code_prefix: '1025',
+    cash_account_code_prefix: '1035',
+  });
+  db = c2.db;
+  const c2Id = c2.id;
+
+  const liquidityBefore = search(db, 'account.account').filter((a) => a.company_id === c2Id && a.account_type === 'asset_cash');
+  assert.equal(liquidityBefore.length, 2);
+  const bankJBefore = search(db, 'account.journal').find((j) => j.company_id === c2Id && j.code === 'BNK1');
+  const cashJBefore = search(db, 'account.journal').find((j) => j.company_id === c2Id && j.code === 'CSH1');
+  assert.ok(read(db, 'account.account', bankJBefore.default_account_id).code.startsWith('1025'));
+  assert.ok(read(db, 'account.account', cashJBefore.default_account_id).code.startsWith('1035'));
+
+  db = installCompanyChartTemplate(db, c2Id, 'sa').db;
+  db = installCompanyChartTemplate(db, c2Id, 'generic_coa').db;
+
+  const liquidityAfter = search(db, 'account.account').filter((a) => a.company_id === c2Id && a.account_type === 'asset_cash');
+  assert.equal(liquidityAfter.length, 2, 'Switching chart packages must not create extra unprefixed bank/cash accounts');
+  assert.equal(search(db, 'account.journal').find((j) => j.company_id === c2Id && j.code === 'BNK1').default_account_id, bankJBefore.default_account_id);
+  assert.equal(search(db, 'account.journal').find((j) => j.company_id === c2Id && j.code === 'CSH1').default_account_id, cashJBefore.default_account_id);
+});
+
+// Finding 5: Settings UI exposes admin-only Provision Transfer Account using transfer_account_code_prefix
+test('finding 5: Settings Provision Transfer Account action provisions missing/invalid transfer account with saved prefix and preserves valid ones', async () => {
+  const { makeEl } = setupDom();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: () => 'en', setItem: () => {}, removeItem: () => {} };
+  const { createRoot } = await import('react-dom/client');
+  await initStore();
+  let db = seed();
+  const c2 = createCompany(db, { name: 'TransferRepairCo', currency_id: 1 });
+  db = c2.db;
+  const origTransferId = read(db, 'res.company', c2.id).transfer_account_id;
+  // Clear transfer account and set custom prefix
+  db = write(db, 'res.company', c2.id, {
+    transfer_account_id: null,
+    transfer_account_code_prefix: '1092',
+  });
+  db = { ...db, settings: { ...db.settings, current_company_id: c2.id, allowed_company_ids: [1, c2.id] } };
+
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+  const prevFetch = globalThis.fetch;
+  const prevInterval = globalThis.setInterval;
+  const jsonReply = (body) => ({
+    ok: true,
+    status: 200,
+    headers: { get: (h) => ({ 'content-type': 'application/json', etag: '"1"' })[h.toLowerCase()] ?? null },
+    json: async () => body,
+  });
+
+  try {
+    // Non-admin in server mode sees the Provision Transfer Account button disabled
+    globalThis.setInterval = () => 0;
+    globalThis.fetch = async (path) => jsonReply(
+      path === '/api/session'
+        ? { id: 2, login: 'staff', name: 'Staff', isAdmin: false, apps: ['accounting'] }
+        : path === '/api/db'
+          ? db
+          : [],
+    );
+    await React.act(async () => initStore());
+    await React.act(async () => root.render(React.createElement(Settings)));
+    const nonAdminBtn = find(host, (n) => props(n)?.id === 'provision_transfer_account');
+    assert.ok(nonAdminBtn);
+    assert.equal(props(nonAdminBtn).disabled, true, 'Non-admin cannot trigger Provision Transfer Account');
+
+    // Switch back to local/admin mode to execute provisioning via Settings
+    globalThis.fetch = prevFetch;
+    setActor(null);
+    setAuthor('Admin');
+    await React.act(async () => initStore());
+    await React.act(async () => {
+      await commit(db);
+      root.render(React.createElement(Settings));
+    });
+    const btn = find(host, (n) => props(n)?.id === 'provision_transfer_account');
+    assert.ok(btn, 'Provision Transfer Account button should render');
+    assert.equal(props(btn).disabled, false, 'Button is enabled for admin when transfer account is missing');
+
+    await React.act(async () => {
+      props(btn).onClick();
+    });
+
+    const updatedComp = read(getDb(), 'res.company', c2.id);
+    assert.ok(updatedComp.transfer_account_id, 'Transfer account should be provisioned');
+    const createdAcc = read(getDb(), 'account.account', updatedComp.transfer_account_id);
+    assert.ok(createdAcc.code.startsWith('1092'), `Provisioned code ${createdAcc.code} should start with 1092`);
+
+    // Button becomes disabled once valid transfer account exists, and calling ensureTransferAccount preserves it
+    const btnAfter = find(host, (n) => props(n)?.id === 'provision_transfer_account');
+    assert.equal(props(btnAfter).disabled, true);
+    const preserved = ensureTransferAccount(getDb(), c2.id);
+    assert.equal(preserved.id, updatedComp.transfer_account_id);
+
+    // Internal transfer payment succeeds with the newly provisioned account
+    const bankJ = search(getDb(), 'account.journal').find((j) => j.company_id === c2.id && j.type === 'bank');
+    const cashJ = search(getDb(), 'account.journal').find((j) => j.company_id === c2.id && j.type === 'cash');
+    const xfer = create(getDb(), 'account.payment', {
+      is_internal_transfer: true,
+      payment_type: 'outbound',
+      amount: 50,
+      date: '2026-04-15',
+      journal_id: bankJ.id,
+      destination_journal_id: cashJ.id,
+      company_id: c2.id,
+    });
+    const postedXfer = postPayment(xfer.db, read(xfer.db, 'account.payment', xfer.id));
+    assert.equal(read(postedXfer, 'account.payment', xfer.id).state, 'posted');
+
+    // Foreign-currency transfer account is treated as unusable and replaced by ensureTransferAccount
+    const eur = search(postedXfer, 'res.currency').find((c) => c.name === 'EUR');
+    const foreignAcc = makeAccount(postedXfer, c2.id, '109901', 'Foreign Transfer', 'asset_current', { reconcile: true, currency_id: eur.id });
+    const withBroken = {
+      ...foreignAcc.db,
+      records: {
+        ...foreignAcc.db.records,
+        'res.company': foreignAcc.db.records['res.company'].map((c) => (c.id === c2.id ? { ...c, transfer_account_id: foreignAcc.id } : c)),
+      },
+    };
+    const repaired = ensureTransferAccount(withBroken, c2.id);
+    assert.notEqual(repaired.id, foreignAcc.id);
+    assert.ok(read(repaired.db, 'account.account', repaired.id).code.startsWith('1092'));
+    assert.ok(origTransferId);
+  } finally {
+    globalThis.setInterval = prevInterval;
+    globalThis.fetch = prevFetch;
+    setActor(null);
+    setAuthor('Admin');
+    await React.act(async () => root.unmount());
+    await React.act(async () => initStore());
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+// Finding 6: Shared automatic-entry journal works in non-primary company (Settings, defaults, JournalItems dropdown, execution)
+test('finding 6: shared general journal configured as automatic_entry_default_journal_id works for non-primary company', async () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'SharedAutoJCo', currency_id: 1 });
+  db = c2.db;
+
+  const sharedGen = create(db, 'account.journal', {
+    name: 'Shared Automatic Journal',
+    code: 'SHAU',
+    type: 'general',
+    company_id: null,
+  });
+  db = write(sharedGen.db, 'res.company', c2.id, {
+    automatic_entry_default_journal_id: sharedGen.id,
+  });
+
+  const accts = findAccounts(db, c2.id);
+  const partner = search(db, 'res.partner')[0];
+  const bill = makePostedInvoice(db, c2.id, 'in_invoice', {
+    partnerId: partner.id,
+    accountId: accts.expense.id,
+    price: 500,
+    date: '2026-05-10',
+  });
+  db = bill.db;
+  const expLine = journalItems(db).find((l) => l.move_id === bill.id && l.account_id === accts.expense.id);
+  assert.ok(expLine);
+
+  const defs = automaticEntryDefaults(db, [expLine], 'Move to Account');
+  assert.equal(defs.journalId, sharedGen.id, 'Shared journal should be preselected for non-primary company');
+
+  const targetExp = makeAccount(db, c2.id, '699200', 'Target Expense', 'expense');
+  db = moveToAccount(targetExp.db, [expLine], {
+    destinationAccountId: targetExp.id,
+    date: '2026-05-15',
+    journalId: sharedGen.id,
+  });
+  const postedMove = search(db, 'account.move').find(
+    (m) => m.company_id === c2.id && m.journal_id === sharedGen.id && m.line_ids?.some((l) => l.account_id === targetExp.id),
+  );
+  assert.ok(postedMove, 'moveToAccount must post into explicit shared journal for non-primary company');
+
+  // Verify JournalItems wizard dropdown includes shared general journal when selecting company-2 line
+  const { makeEl } = setupDom();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: () => 'en', setItem: () => {}, removeItem: () => {} };
+  const { createRoot } = await import('react-dom/client');
+  await initStore();
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
+  try {
+    await React.act(async () => {
+      await commit({ ...db, settings: { ...db.settings, current_company_id: c2.id, allowed_company_ids: [1, c2.id] } });
+      root.render(React.createElement(JournalItems));
+    });
+    const chk = find(host, (n) => n.tagName === 'INPUT' && props(n)?.type === 'checkbox' && String(props(n)?.['aria-label'] ?? '').includes(accts.expense.name));
+    assert.ok(chk, 'Expense item checkbox renders');
+    await React.act(async () => {
+      props(chk).onChange({ target: { checked: true } });
+    });
+    const moveBtn = find(host, (n) => n.tagName === 'BUTTON' && n.textContent === 'Move to Account');
+    await React.act(async () => {
+      props(moveBtn).onClick();
+    });
+    assert.ok(host.textContent.includes('Shared Automatic Journal'), 'JournalItems wizard dropdown must include shared general journal');
+  } finally {
+    await React.act(async () => root.unmount());
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+// Finding 7: companyGuard + Settings reject P&L accrual accounts; automaticEntryDefaults skips unusable stored accrual accounts
+test('finding 7: accrual account validation rejects P&L accounts and defaults skip archived/unusable stored accounts', () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'AccrualGuardCo', currency_id: 1 });
+  db = c2.db;
+  const accts = findAccounts(db, c2.id);
+
+  // Direct company write, Settings validation, and applyDiff reject income/expense/receivable/payable/off_balance/deprecated accrual accounts
+  const offBal = makeAccount(db, c2.id, '999001', 'Off Balance', 'off_balance');
+  const deprecatedAcc = makeAccount(offBal.db, c2.id, '219999', 'Deprecated Accrual', 'liability_current', { deprecated: true });
+  db = deprecatedAcc.db;
+
+  for (const badId of [accts.income.id, accts.expense.id, offBal.id, deprecatedAcc.id]) {
+    for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+      assert.ok(validateCompanySettingWrite(db, read(db, 'res.company', c2.id), { [field]: badId }));
+      assert.throws(() => write(db, 'res.company', c2.id, { [field]: badId }), /balance sheet/i);
+      const tampered = patchCompanyInReplica(db, c2.id, { [field]: badId });
+      assert.throws(() => applyDiff(db, diffDb(db, tampered), { isAdmin: true }), /balance sheet/i);
+    }
+  }
+
+  // Valid accrual account saved, then later archived -> automaticEntryDefaults does NOT preselect archived account
+  const validExpAcc = makeAccount(db, c2.id, '219050', 'Valid Accrued Exp', 'liability_current');
+  const defExpAcc = makeAccount(validExpAcc.db, c2.id, '155050', 'Deferred Exp', 'asset_prepayments');
+  db = write(defExpAcc.db, 'res.company', c2.id, {
+    expense_accrual_account_id: validExpAcc.id,
+    deferred_expense_account_id: defExpAcc.id,
+  });
+  db = write(db, 'account.account', validExpAcc.id, { active: false });
+
+  const partner = search(db, 'res.partner')[0];
+  const bill = makePostedInvoice(db, c2.id, 'in_invoice', {
+    partnerId: partner.id,
+    accountId: accts.expense.id,
+    price: 400,
+    date: '2026-05-10',
+  });
+  db = bill.db;
+  const expLine = journalItems(db).find((l) => l.move_id === bill.id && l.account_id === accts.expense.id);
+  const defs = automaticEntryDefaults(db, [expLine], 'Change Period', { date: '2026-04-01' });
+  assert.notEqual(defs.accountId, String(validExpAcc.id), 'Archived accrual account must not be preselected');
+  assert.equal(defs.accountId, String(defExpAcc.id), 'Falls back to usable deferred expense account');
+});
+
+// Finding 8: Journal draft onchange clears incompatible cash defaults on type switch and recomputes on company switch
+test('finding 8: new journal draft clears hidden cash profit/loss defaults when switching away from cash and recomputes on company switch', () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'JournalOnchangeCo', currency_id: 1 });
+  db = c2.db;
+
+  const c1Gain = makeAccount(db, 1, '493201', 'C1 Gain', 'income_other');
+  const c1Loss = makeAccount(c1Gain.db, 1, '693201', 'C1 Loss', 'expense');
+  const c2Gain = makeAccount(c1Loss.db, c2.id, '493202', 'C2 Gain', 'income_other');
+  const c2Loss = makeAccount(c2Gain.db, c2.id, '693202', 'C2 Loss', 'expense');
+  const sharedGain = makeAccount(c2Loss.db, null, '493299', 'Shared Gain', 'income_other');
+  db = write(sharedGain.db, 'res.company', 1, {
+    default_cash_difference_income_account_id: c1Gain.id,
+    default_cash_difference_expense_account_id: c1Loss.id,
+  });
+  db = write(db, 'res.company', c2.id, {
+    default_cash_difference_income_account_id: c2Gain.id,
+    default_cash_difference_expense_account_id: c2Loss.id,
+  });
+
+  const base = { name: 'Draft J', code: 'DRJ', type: 'general', company_id: 1 };
+  const edited = new Set();
+  // Switch general -> cash: populates Company 1 defaults
+  let changes = changeFormValue('account.journal', base, {}, 'type', 'cash', db, false, edited);
+  assert.equal(changes.profit_account_id, c1Gain.id);
+  assert.equal(changes.loss_account_id, c1Loss.id);
+
+  // Switch cash -> general: clears profit_account_id and loss_account_id so saving succeeds
+  const afterGeneral = changeFormValue('account.journal', base, changes, 'type', 'general', db, false, edited);
+  assert.equal(afterGeneral.profit_account_id, null);
+  assert.equal(afterGeneral.loss_account_id, null);
+  const savedGeneral = create(db, 'account.journal', { ...base, ...afterGeneral });
+  assert.equal(read(savedGeneral.db, 'account.journal', savedGeneral.id).type, 'general');
+
+  // Switch back to cash, explicitly choose sharedGain, keep loss auto-filled, then switch company 1 -> c2
+  const edited2 = new Set();
+  let c2Changes = changeFormValue('account.journal', base, {}, 'type', 'cash', db, false, edited2);
+  c2Changes = changeFormValue('account.journal', base, c2Changes, 'profit_account_id', sharedGain.id, db, false, edited2);
+  c2Changes = changeFormValue('account.journal', base, c2Changes, 'company_id', c2.id, db, false, edited2);
+  assert.equal(c2Changes.profit_account_id, sharedGain.id, 'Valid explicit shared choice is preserved across company change');
+  assert.equal(c2Changes.loss_account_id, c2Loss.id, 'Auto-filled loss account recomputes for the new company');
+});
+
+// Finding 9: Foreign staff do not receive tax reminders; company-level queue shows in Navbar for company staff
+test('finding 9: generateReturns does not assign foreign employees and company-level reminders appear for company staff in Navbar', async () => {
+  let db = ensureReturnTypes(seed());
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'ReminderQueueCo', currency_id: 1 });
+  db = withDefaultVat(c2.db, c2.id);
+  const accts2 = findAccounts(db, c2.id);
+  const monthStart = `${today().slice(0, 7)}-01`;
+  const vatType2 = create(db, 'account.return.type', {
+    name: 'VAT C2 Queue',
+    code: 'vat_c2q',
+    company_id: c2.id,
+    deadline_periodicity: 'monthly',
+    deadline_start_date: monthStart,
+    deadline_days_delay: 10,
+    tax_payable_account_id: accts2.taxPayable.id,
+    tax_receivable_account_id: accts2.taxReceivable.id,
+  });
+  db = write(vatType2.db, 'res.company', c2.id, { account_return_reminder_day: 15 });
+
+  // Company 2 has NO employees -> user_id must be null (never assigned to Company 1's employee)
+  const gen1 = generateReturns(db, vatType2.id, { asOf: '2026-04-05' });
+  db = gen1.db;
+  const act1 = search(db, 'mail.activity').find((a) => a.res_model === 'account.return' && a.company_id === c2.id);
+  assert.ok(act1);
+  assert.equal(act1.user_id, null, 'Reminder for company without employees stays in company-level queue');
+
+  // Make act1 due today so ActivityCounter counts it
+  db = write(db, 'mail.activity', act1.id, { date_deadline: today() });
+
+  // Company 2 gets an accounting user employee -> Navbar ActivityCounter includes the company-level reminder
+  const c2Emp = create(db, 'hr.employee', {
+    name: 'C2 Accountant',
+    job_title: 'Senior Accountant',
+    user_login: 'c2_acct',
+    company_id: c2.id,
+  });
+  db = c2Emp.db;
+
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: () => 'en', setItem: () => {}, removeItem: () => {} };
+  const prevFetch = globalThis.fetch;
+  const prevInterval = globalThis.setInterval;
+  const jsonReply = (body) => ({
+    ok: true,
+    status: 200,
+    headers: { get: (h) => ({ 'content-type': 'application/json', etag: '"1"' })[h.toLowerCase()] ?? null },
+    json: async () => body,
+  });
+  const scopedDb = { ...db, settings: { ...db.settings, current_company_id: c2.id, allowed_company_ids: [c2.id] } };
+  try {
+    globalThis.setInterval = () => 0;
+    globalThis.fetch = async (path) => jsonReply(
+      path === '/api/session'
+        ? { id: 2, login: 'c2_acct', name: 'C2 Accountant', isAdmin: false, apps: ['accounting'] }
+        : path === '/api/db'
+          ? scopedDb
+          : [],
+    );
+    await initStore();
+    const navC2 = renderToStaticMarkup(React.createElement(Navbar, { app: { id: 'accounting', name: 'Accounting', menus: [] }, active: 'dashboard' }));
+    assert.ok(navC2.includes('Activities: 1'), `Expected company-level reminder in Navbar for C2 accountant, got: ${navC2}`);
+
+    // A non-accounting user in Company 2 should NOT see unassigned tax return reminders
+    globalThis.fetch = async (path) => jsonReply(
+      path === '/api/session'
+        ? { id: 3, login: 'c2_acct', name: 'C2 Sales', isAdmin: false, apps: ['sales'] }
+        : path === '/api/db'
+          ? scopedDb
+          : [],
+    );
+    await initStore();
+    const navC2Sales = renderToStaticMarkup(React.createElement(Navbar, { app: { id: 'sales', name: 'Sales', menus: [] }, active: 'orders' }));
+    assert.ok(navC2Sales.includes('Activities: 0'));
+  } finally {
+    globalThis.setInterval = prevInterval;
+    globalThis.fetch = prevFetch;
+    setActor(null);
+    setAuthor('Admin');
+    await initStore();
+    globalThis.localStorage = prevStorage;
+  }
+
+  // Subsequent generation for Company 2 assigns the accounting employee of Company 2
+  const vatType2b = create(db, 'account.return.type', {
+    name: 'VAT C2 Queue B',
+    code: 'vat_c2qb',
+    company_id: c2.id,
+    deadline_periodicity: 'monthly',
+    deadline_start_date: monthStart,
+    deadline_days_delay: 10,
+    tax_payable_account_id: accts2.taxPayable.id,
+    tax_receivable_account_id: accts2.taxReceivable.id,
+  });
+  const gen2 = generateReturns(vatType2b.db, vatType2b.id);
+  assert.equal(gen2.created.length, 1);
+  const newAct = search(gen2.db, 'mail.activity').find((a) => a.res_model === 'account.return' && a.res_id === gen2.created[0].id);
+  assert.ok(newAct);
+  assert.equal(newAct.user_id, c2Emp.id);
+});
+
+// Finding 10: Filing a return completes its system-generated reminder; resetting to draft restores it; manual activities stay untouched
+test('finding 10: submitReturn completes system filing reminder, resetReturnToDraft restores it, and manual activities stay untouched', () => {
+  let db = ensureReturnTypes(seed());
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'ReminderLifecycleCo', currency_id: 1, vat: 'EG-RL-1', country: 'Egypt' });
+  db = withDefaultVat(c2.db, c2.id);
+  const accts2 = findAccounts(db, c2.id);
+  const partner = search(db, 'res.partner')[0];
+  const vatType2 = create(db, 'account.return.type', {
+    name: 'VAT Lifecycle',
+    code: 'vat_life',
+    company_id: c2.id,
+    periodicity: 'monthly',
+    deadline_days_delay: 10,
+    tax_payable_account_id: accts2.taxPayable.id,
+    tax_receivable_account_id: accts2.taxReceivable.id,
+    payment_partner_id: partner.id,
+  });
+  db = write(vatType2.db, 'res.company', c2.id, { account_return_reminder_day: 20 });
+
+  const gen = generateReturns(db, vatType2.id, { asOf: '2026-04-05' });
+  db = gen.db;
+  const retId = gen.created[0].id;
+  const sysActBefore = search(db, 'mail.activity').find((a) => a.res_model === 'account.return' && a.res_id === retId && a.is_tax_return_reminder);
+  assert.ok(sysActBefore);
+  assert.equal(sysActBefore.done, false);
+
+  // Add a manual activity on the same return
+  const manualAct = create(db, 'mail.activity', {
+    res_model: 'account.return',
+    res_id: retId,
+    activity_type: 'call',
+    summary: 'Call tax advisor',
+    date_deadline: '2026-04-10',
+    company_id: c2.id,
+  });
+  db = manualAct.db;
+
+  db = reviewReturn(db, retId);
+  const beforeSubmit = db;
+  db = submitReturn(db, retId);
+
+  const syncedSubmit = applyDiff(beforeSubmit, diffDb(beforeSubmit, db), { isAdmin: true });
+  const sysActSubmitted = read(syncedSubmit, 'mail.activity', sysActBefore.id);
+  assert.equal(sysActSubmitted.done, true, 'System-generated filing reminder must be completed on submit');
+  assert.equal(read(syncedSubmit, 'mail.activity', manualAct.id).done, false, 'Manual activity must remain open');
+
+  // Reset to draft -> system reminder restored, manual activity untouched
+  const beforeReset = syncedSubmit;
+  const resetDb = resetReturnToDraft(syncedSubmit, retId);
+  const syncedReset = applyDiff(beforeReset, diffDb(beforeReset, resetDb), { isAdmin: true });
+  const sysActReset = read(syncedReset, 'mail.activity', sysActBefore.id);
+  assert.equal(sysActReset.done, false, 'System-generated filing reminder must reopen on reset to draft');
+  assert.equal(sysActReset.date_done, null);
+  assert.equal(read(syncedReset, 'mail.activity', manualAct.id).done, false);
+});
+
+// Finding 11: Sync rejects new tax closings in an outdated journal, while allowing payment of historical submitted returns
+test('finding 11: sync rejects new tax closings using an outdated journal while preserving historical submitted returns', () => {
+  let db = ensureReturnTypes(seed());
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'TaxJournalSyncCo', currency_id: 1, vat: 'EG-TJS-1', country: 'Egypt' });
+  db = withDefaultVat(c2.db, c2.id);
+  const accts2 = findAccounts(db, c2.id);
+  const partner = search(db, 'res.partner')[0];
+  const jOld = makeJournal(db, c2.id, 'TXO', 'Old Tax Journal', 'general');
+  const jNew = makeJournal(jOld.db, c2.id, 'TXN', 'New Tax Journal', 'general');
+  db = write(jNew.db, 'res.company', c2.id, { account_tax_return_journal_id: jOld.id });
+
+  const vatType2 = create(db, 'account.return.type', {
+    name: 'VAT Journal Sync',
+    code: 'vat_jsync',
+    company_id: c2.id,
+    periodicity: 'monthly',
+    tax_payable_account_id: accts2.taxPayable.id,
+    tax_receivable_account_id: accts2.taxReceivable.id,
+    payment_partner_id: partner.id,
+  });
+  db = vatType2.db;
+
+  // Historical return submitted while jOld was configured
+  const invHist = makePostedInvoice(db, c2.id, 'out_invoice', {
+    partnerId: partner.id,
+    accountId: accts2.income.id,
+    tax: 14,
+    date: '2026-01-15',
+  });
+  const retHist = create(invHist.db, 'account.return', {
+    name: 'VAT Jan Historical',
+    type_id: vatType2.id,
+    company_id: c2.id,
+    date_from: '2026-01-01',
+    date_to: '2026-01-31',
+  });
+  db = reviewReturn(retHist.db, retHist.id);
+  db = submitReturn(db, retHist.id);
+
+  // Offline accountant prepares submission for Feb return from snapshot where jOld is active
+  const invFeb = makePostedInvoice(db, c2.id, 'out_invoice', {
+    partnerId: partner.id,
+    accountId: accts2.income.id,
+    tax: 14,
+    date: '2026-02-15',
+  });
+  const retFeb = create(invFeb.db, 'account.return', {
+    name: 'VAT Feb Offline',
+    type_id: vatType2.id,
+    company_id: c2.id,
+    date_from: '2026-02-01',
+    date_to: '2026-02-28',
+  });
+  const baseSnap = reviewReturn(retFeb.db, retFeb.id);
+  const offlineSubmitted = submitReturn(baseSnap, retFeb.id);
+  const offlineDiff = diffDb(baseSnap, offlineSubmitted);
+
+  // Server admin changes account_tax_return_journal_id to jNew
+  const serverDb = write(baseSnap, 'res.company', c2.id, { account_tax_return_journal_id: jNew.id });
+
+  // Syncing the offline submission in jOld must be rejected
+  assert.throws(
+    () => applyDiff(serverDb, offlineDiff, { isAdmin: false }),
+    /closing move/i,
+  );
+
+  // Historical Jan return can still be paid / matched without failing journal check retroactively
+  assert.equal(taxClosingMatchesReturn(serverDb, read(serverDb, 'account.return', retHist.id)), true);
+  const directPayDiff = diffDb(serverDb, write(serverDb, 'account.return', retHist.id, { is_completed: true }));
+  const completedHist = applyDiff(serverDb, directPayDiff, { isAdmin: true });
+  assert.equal(read(completedHist, 'account.return', retHist.id).is_completed, true);
+});
+
+// Finding 12: Archiving stored purchase receipt fiscal position does not block unrelated company settings updates
+test('finding 12: archiving stored account_purchase_receipt_fiscal_position_id does not block unrelated res.company edits', () => {
+  let db = seed();
+  const fp = makeFiscalPosition(db, 1, 'Archived Receipt FP');
+  db = write(fp.db, 'res.company', 1, { account_purchase_receipt_fiscal_position_id: fp.id });
+  db = write(db, 'account.fiscal.position', fp.id, { active: false });
+
+  // Unrelated company update succeeds via ORM and applyDiff
+  const before = db;
+  db = write(db, 'res.company', 1, { account_return_reminder_day: 12 });
+  const synced = applyDiff(before, diffDb(before, db), { isAdmin: true });
+  assert.equal(read(synced, 'res.company', 1).account_return_reminder_day, 12);
+
+  // Clearing the archived reference succeeds
+  const cleared = write(synced, 'res.company', 1, { account_purchase_receipt_fiscal_position_id: null });
+  assert.equal(read(cleared, 'res.company', 1).account_purchase_receipt_fiscal_position_id, null);
+
+  // Setting/changing to an archived fiscal position is rejected in ORM and applyDiff
+  assert.throws(
+    () => write(cleared, 'res.company', 1, { account_purchase_receipt_fiscal_position_id: fp.id }),
+    /Purchase Receipt Fiscal Position/i,
+  );
+  assert.throws(
+    () => applyDiff(cleared, diffDb(cleared, patchCompanyInReplica(cleared, 1, { account_purchase_receipt_fiscal_position_id: fp.id })), { isAdmin: true }),
+    /Purchase Receipt Fiscal Position/i,
+  );
+});
+
+// Finding 14: Overlapping custom prefixes never collide with CHART or company-bootstrap codes
+test('finding 14: overlapping bank and cash prefixes (1015, 10150, 1014) keep distinct accounts and avoid duplicate CHART codes', () => {
+  const base = seed();
+
+  for (const bankPrefix of ['1015', '10150']) {
+    const c = createCompany(base, {
+      name: `OverlapBank_${bankPrefix}`,
+      currency_id: 1,
+      bank_account_code_prefix: bankPrefix,
+    });
+    const bankJ = search(c.db, 'account.journal').find((j) => j.company_id === c.id && j.code === 'BNK1');
+    const cashJ = search(c.db, 'account.journal').find((j) => j.company_id === c.id && j.code === 'CSH1');
+    assert.notEqual(bankJ.default_account_id, cashJ.default_account_id, `Bank and cash journals must use distinct accounts for prefix ${bankPrefix}`);
+    assert.equal(accountCode(c.db, read(c.db, 'account.account', cashJ.default_account_id), c.id), '101501');
+    const bankCode = accountCode(c.db, read(c.db, 'account.account', bankJ.default_account_id), c.id);
+    assert.ok(bankCode.startsWith(bankPrefix) && bankCode !== '101501', `Got unexpected bank code ${bankCode}`);
+  }
+
+  // Cash prefix 1014 must not claim 101402 (Outstanding Receipts) or 101405 (Internal Transfers)
+  const cCash = createCompany(base, {
+    name: 'OverlapCash_1014',
+    currency_id: 1,
+    cash_account_code_prefix: '1014',
+  });
+  const cCashComp = read(cCash.db, 'res.company', cCash.id);
+  const cshJ = search(cCash.db, 'account.journal').find((j) => j.company_id === cCash.id && j.code === 'CSH1');
+  const bnkJ = search(cCash.db, 'account.journal').find((j) => j.company_id === cCash.id && j.code === 'BNK1');
+  const cashCode = accountCode(cCash.db, read(cCash.db, 'account.account', cshJ.default_account_id), cCash.id);
+  assert.ok(cashCode.startsWith('1014'));
+  assert.notEqual(cshJ.default_account_id, bnkJ.default_account_id);
+  assert.notEqual(cshJ.default_account_id, cCashComp.outstanding_receipts_account_id);
+  assert.notEqual(cshJ.default_account_id, cCashComp.transfer_account_id);
+  const companyCodes = search(cCash.db, 'account.account')
+    .filter((a) => a.company_id === cCash.id)
+    .map((a) => accountCode(cCash.db, a, cCash.id));
+  assert.equal(new Set(companyCodes).size, companyCodes.length, 'No duplicate account codes in company chart');
+});
+
+// Finding 15: Cash difference defaults enforce income/expense types in validation and journal defaults
+test('finding 15: cash difference defaults enforce income/expense account types in guard, UI, applyDiff, and cash journal defaults', () => {
+  let db = seed();
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'CashDiffTypeCo', currency_id: 1 });
+  db = c2.db;
+
+  const assetAcc = makeAccount(db, c2.id, '193100', 'Wrong Asset', 'asset_current');
+  const liabAcc = makeAccount(assetAcc.db, c2.id, '293100', 'Wrong Liab', 'liability_current');
+  db = liabAcc.db;
+
+  // Reject balance-sheet accounts in Settings validation, ORM, and applyDiff
+  for (const [field, badId] of [
+    ['default_cash_difference_income_account_id', assetAcc.id],
+    ['default_cash_difference_expense_account_id', liabAcc.id],
+  ]) {
+    assert.ok(validateCompanySettingWrite(db, read(db, 'res.company', c2.id), { [field]: badId }));
+    assert.throws(() => write(db, 'res.company', c2.id, { [field]: badId }), /Cash Difference/i);
+    assert.throws(
+      () => applyDiff(db, diffDb(db, patchCompanyInReplica(db, c2.id, { [field]: badId })), { isAdmin: true }),
+      /Cash Difference/i,
+    );
+  }
+
+  // Even if legacy/unvalidated db had a balance-sheet account stored, cashDifferenceAccountDefaults ignores it
+  const legacyDb = patchCompanyInReplica(db, c2.id, {
+    default_cash_difference_income_account_id: assetAcc.id,
+    default_cash_difference_expense_account_id: liabAcc.id,
+  });
+  const defs = models['account.journal'].createDefaults(legacyDb, { type: 'cash', company_id: c2.id });
+  assert.equal(defs.profit_account_id, undefined);
+  assert.equal(defs.loss_account_id, undefined);
 });

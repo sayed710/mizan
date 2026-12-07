@@ -4964,6 +4964,19 @@ const ar = {
   'Default balance sheet account preselected for accrued expense cut-off entries.': 'حساب الميزانية الافتراضي المحدد مسبقاً لقيود المصروفات المستحقة.',
   'Revenue Accrual Account': 'حساب الإيرادات المستحقة',
   'Default balance sheet account preselected for accrued revenue cut-off entries.': 'حساب الميزانية الافتراضي المحدد مسبقاً لقيود الإيرادات المستحقة.',
+  'Batch payment sequence prefix cannot exceed 30 characters': 'لا يمكن أن تتجاوز بادئة تسلسل المدفوعات المجمعة 30 حرفاً',
+  'Cash Difference Gain Account must be an active income account belonging to this company': 'يجب أن يكون حساب أرباح فروق النقدية حساب إيرادات نشطاً يتبع هذه الشركة',
+  'Cash Difference Loss Account must be an active expense account belonging to this company': 'يجب أن يكون حساب خسائر فروق النقدية حساب مصروفات نشطاً يتبع هذه الشركة',
+  'Select an active balance sheet Expense Accrual Account belonging to this company': 'اختر حساب ميزانية نشطاً للمصروفات المستحقة يتبع هذه الشركة',
+  'Select an active balance sheet Revenue Accrual Account belonging to this company': 'اختر حساب ميزانية نشطاً للإيرادات المستحقة يتبع هذه الشركة',
+  'Provision Transfer Account': 'إنشاء حساب التحويل',
+  'Tax Return Reminder': 'تذكير الإقرار الضريبي',
+  'Batch reference cannot be empty or start or end with spaces': 'لا يمكن أن يكون مرجع الدفعة فارغاً أو يبدأ أو ينتهي بمسافات',
+  'Batch reference must be unique per company': 'يجب أن يكون مرجع الدفعة فريداً لكل شركة',
+  'Validated batch payments must have a sequence reference': 'يجب أن تحمل دفعات المدفوعات المعتمدة مرجعاً تسلسلياً',
+  'A validated batch reference cannot be changed': 'لا يمكن تعديل مرجع الدفعة المعتمدة',
+  'Batch reference must match the company batch sequence prefix': 'يجب أن يطابق مرجع الدفعة بادئة تسلسل الدفعات الخاصة بالشركة',
+  'A validated batch payment requires posted payments matching the journal, company and amounts': 'تتطلب دفعة المدفوعات المعتمدة دفعات مرحّلة تطابق دفتر اليومية والشركة والمبالغ',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

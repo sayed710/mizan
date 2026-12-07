@@ -797,6 +797,20 @@ export function taxReturnReminderDeadline(dateTo, reminderDay) {
   return `${nextYear}-${String(nextMonth).padStart(2, '0')}-${String(reminderDay).padStart(2, '0')}`;
 }
 
+function taxReturnReminderAssignee(db, companyId) {
+  const cid = companyId ?? 1;
+  const employees = (db.records?.['hr.employee'] ?? []).filter((e) => e.active !== false && (e.company_id ?? 1) === cid);
+  if (!employees.length) return null;
+  const deptName = (e) => (e.department_id ? read(db, 'hr.department', e.department_id)?.name ?? '' : '');
+  const isAccountingOwner = (e) => /account|finance|tax|audit|bookkeep/i.test(`${e.job_title ?? ''} ${deptName(e)}`);
+  return (
+    employees.find((e) => isAccountingOwner(e) && e.user_login)
+    ?? employees.find(isAccountingOwner)
+    ?? employees.find((e) => e.user_login)
+    ?? employees[0]
+  ).id;
+}
+
 /** Create missing returns for each period up to today for return type `typeId`. */
 export function generateReturns(db, typeId) {
   let nextDb = ensureReturnTypes(db);
@@ -850,9 +864,7 @@ export function generateReturns(db, typeId) {
     });
     nextDb = res.db;
     if (!isAudit && reminderDay) {
-      const assignee = (nextDb.records?.['hr.employee'] ?? []).find((e) => e.active !== false && (!e.company_id || e.company_id === companyId))?.id
-        ?? (nextDb.records?.['hr.employee'] ?? []).find((e) => e.active !== false)?.id
-        ?? null;
+      const assignee = taxReturnReminderAssignee(nextDb, companyId);
       nextDb = create(nextDb, 'mail.activity', {
         res_model: 'account.return',
         res_id: res.id,
@@ -862,6 +874,7 @@ export function generateReturns(db, typeId) {
         date_deadline: deadline,
         user_id: assignee,
         company_id: companyId,
+        is_tax_return_reminder: true,
       }).db;
     }
     created.push(read(nextDb, 'account.return', res.id));
@@ -931,6 +944,12 @@ export function submitReturn(db, returnId) {
     closing_move_ids: moveIds,
     is_completed: false,
   });
+
+  for (const act of nextDb.records?.['mail.activity'] ?? []) {
+    if (act.res_model === 'account.return' && act.res_id === currentRet.id && act.is_tax_return_reminder === true && !act.done) {
+      nextDb = write(nextDb, 'mail.activity', act.id, { done: true, date_done: today() });
+    }
+  }
 
   return syncTaxLockDate(nextDb, currentRet);
 }
@@ -1088,6 +1107,12 @@ export function resetReturnToDraft(db, returnId) {
     date_submission: null,
     is_completed: false,
   });
+
+  for (const act of nextDb.records?.['mail.activity'] ?? []) {
+    if (act.res_model === 'account.return' && act.res_id === ret.id && act.is_tax_return_reminder === true && act.done) {
+      nextDb = write(nextDb, 'mail.activity', act.id, { done: false, date_done: null });
+    }
+  }
 
   return syncTaxLockDate(nextDb, ret);
 }

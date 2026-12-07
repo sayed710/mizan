@@ -159,14 +159,42 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
     const indirectTagsByName = indirectTagIdsByName(db);
     // The demo chart tags loans payable as financing explicitly; every other account follows its type.
     const chartActivity = { '260000': 'financing' };
+    const chartCodes = new Set(CHART.map(([c]) => c));
+    const createdInRun = new Set();
+    const createdIdsInRun = new Set();
+    const liquidityJournalByCode = new Map(
+      JOURNALS.filter((j) => j.account && isLiquidityJournal(j)).map((j) => [j.account, j.code]),
+    );
     CHART.forEach(([code, name, account_type, key]) => {
       const customPrefix = !legacy && key === 'liquidity_bank' && bankCodePrefix
         ? String(bankCodePrefix).trim()
         : !legacy && key === 'liquidity_cash' && cashCodePrefix
           ? String(cashCodePrefix).trim()
           : '';
-      const existing = !legacy && (db.records['account.account'] ?? []).find((a) => (codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)) === code && accountInCompany(a, companyId, { allowShared: false }));
-      const resolvedCode = customPrefix && !existing ? nextPrefixedAccountCode(db, companyId, customPrefix) : code;
+      let existing = !legacy
+        ? (db.records['account.account'] ?? []).find((a) => (
+            !createdIdsInRun.has(a.id)
+            && a.account_type === account_type
+            && (codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)) === code
+            && accountInCompany(a, companyId, { allowShared: false })
+          ))
+        : null;
+      if (!existing && !legacy && (key === 'liquidity_bank' || key === 'liquidity_cash')) {
+        const tplJournalCode = liquidityJournalByCode.get(code);
+        const tplJournal = tplJournalCode
+          ? (db.records['account.journal'] ?? []).find((j) => j.code === tplJournalCode && j.company_id === companyId)
+          : null;
+        const linked = tplJournal?.default_account_id ? read(db, 'account.account', tplJournal.default_account_id) : null;
+        if (linked && !createdIdsInRun.has(linked.id) && linked.account_type === account_type && accountInCompany(linked, companyId, { allowShared: false })) {
+          existing = linked;
+        }
+      }
+      let resolvedCode = code;
+      if (!existing && customPrefix) {
+        const reserved = new Set([...chartCodes, '302000', '101405', ...createdInRun]);
+        reserved.delete(code);
+        resolvedCode = nextPrefixedAccountCode(db, companyId, customPrefix, reserved);
+      }
       const indirectIds = (INDIRECT_CHART_TAGS[code] ?? []).flatMap((tagName) => indirectTagsByName.get(tagName) ?? []);
       const id = existing ? existing.id : add('account.account', {
         code: resolvedCode, name, account_type,
@@ -178,6 +206,10 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
           || (!legacy && code === '101404'),
         tag_ids: [cashFlowTags[chartActivity[code] ?? defaultCashFlowActivity(account_type)], ...indirectIds],
       });
+      if (!existing) {
+        createdInRun.add(resolvedCode);
+        createdIdsInRun.add(id);
+      }
       installedByCode[code] = id;
       if (key) installedAccountIds[key] = id;
     });
@@ -419,7 +451,12 @@ export function installCompanyChartTemplate(db, companyId, template, { previousT
     throw new Error('Cannot change the fiscal localization package after accounting entries have been posted.');
   }
   const prevTpl = previousTemplate !== undefined ? previousTemplate : (company.chart_template ?? null);
-  const chart = installChartTemplate(db, companyId, { template, previousTemplate: prevTpl });
+  const chart = installChartTemplate(db, companyId, {
+    template,
+    previousTemplate: prevTpl,
+    bankCodePrefix: company.bank_account_code_prefix,
+    cashCodePrefix: company.cash_account_code_prefix,
+  });
   const qrPatch = chart.invoiceQr !== undefined
     ? { invoice_qr: chart.invoiceQr }
     : (company.invoice_qr === 'zatca' ? { invoice_qr: null } : {});

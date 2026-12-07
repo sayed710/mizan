@@ -12,7 +12,8 @@ import { authorityDeleteRules, authorityRules } from './models/authority.js';
 import { commercialPartnerId } from './models/common.js';
 import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups, selfBillingSequenceName } from './models/accounting.js';
 import { moveDate } from './models/finance.js';
-import { isIncomeOrExpenseAccount, isReconcilableAccount } from './models/ledger.js';
+import { isIncomeOrExpenseAccount, isReconcilableAccount, isValidAccrualAccount } from './models/ledger.js';
+import { batchSequencePrefix, generateSepaFile } from './models/payments.js';
 import { checkMandatoryPlans } from './models/analyticplus.js';
 import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js';
 import { isRevaluationMovePair } from './models/closing.js';
@@ -436,7 +437,10 @@ function highWater(numbering = {}, records) {
     const candidates = (records[model] ?? []).filter((record) => model !== 'account.move' || record.move_type === 'entry');
     for (const r of candidates) {
       const m = sequencedName(model, r.name);
-      if (m && Number.isSafeInteger(Number(m[2]))) marks[m[1]] = Math.max(marks[m[1]] ?? 0, Number(m[2]));
+      if (m && Number.isSafeInteger(Number(m[2]))) {
+        const key = model === 'account.batch.payment' ? `${r.company_id ?? 1}:${m[1]}` : m[1];
+        marks[key] = Math.max(marks[key] ?? 0, Number(m[2]));
+      }
     }
     if (Object.keys(marks).length) out[model] = marks;
   }
@@ -450,7 +454,7 @@ function highWater(numbering = {}, records) {
 function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
   let out = records;
   const renamed = [];
-  for (const model of SEQUENCED.filter((m) => Array.isArray(upserts[m]))) {
+  for (const model of SEQUENCED.filter((m) => m !== 'account.batch.payment' && Array.isArray(upserts[m]))) {
     const all = [...out[model] ?? []];
     const storedById = byId(stored[model]);
     if (model === 'account.move') {
@@ -762,14 +766,6 @@ function reconcilesLineWithSources(seen, ownCurr, rec, idx, line, isDebit, sourc
 /** Foreign currency id of a journal item, or null when it is in the company currency. */
 function foreignCurrencyOf(line, ownCurr) {
   return line?.currency_id && line.currency_id !== (ownCurr?.id ?? null) ? line.currency_id : null;
-}
-
-function isValidAccrualAccount(acc) {
-  return Boolean(
-    acc && acc.active !== false && !acc.deprecated
-    && !isIncomeOrExpenseAccount(acc)
-    && !['asset_receivable', 'liability_payable', 'off_balance'].includes(acc.account_type),
-  );
 }
 
 /** Direction of a journal item: the sign of its company-currency balance, else of its amount_currency. */
@@ -1173,28 +1169,76 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       }
     }
   }
-  const seen = { ...db, records };
-  const batchSeqSync = new Set();
-  for (const [model, rec] of changed) {
-    if (model !== 'res.company') continue;
-    const oldCompany = stored('res.company', rec.id);
-    if (!oldCompany || (!oldCompany.batch_payment_sequence_prefix && oldCompany.batch_payment_sequence_next_number == null)) continue;
-    const companyFields = new Set([...Object.keys(oldCompany), ...Object.keys(rec)]);
-    if ([...companyFields].some((field) => field !== 'batch_payment_sequence_next_number' && same(oldCompany[field]) !== same(rec[field]))) continue;
-    const nextNum = rec.batch_payment_sequence_next_number;
-    const prevNum = oldCompany.batch_payment_sequence_next_number ?? 1;
-    if (!Number.isSafeInteger(nextNum) || nextNum !== prevNum + 1) continue;
-    const assigned = nextNum - 1;
-    const postedBatch = changed.some(([m, b]) => {
-      if (m !== 'account.batch.payment' || b.state !== 'posted' || (b.company_id ?? 1) !== rec.id) return false;
-      const oldBatch = stored('account.batch.payment', b.id);
-      if (oldBatch?.state === 'posted') return false;
-      const expectedPrefix = oldCompany.batch_payment_sequence_prefix || (b.batch_type === 'inbound' ? 'BATCH-IN/' : 'BATCH-OUT/');
-      return b.name === `${expectedPrefix}${String(assigned).padStart(5, '0')}`;
-    });
-    if (postedBatch) batchSeqSync.add(rec.id);
+  const marks = highWater(db.numbering, db.records);
+  const batchRenamed = [];
+  const incomingBatchIds = new Set(
+    changed
+      .filter(([model, rec]) => model === 'account.batch.payment' && rec.state === 'posted' && stored('account.batch.payment', rec.id)?.state !== 'posted')
+      .map(([, rec]) => rec.id),
+  );
+  if (incomingBatchIds.size) {
+    const batchList = [...(records['account.batch.payment'] ?? [])];
+    const ownerByCompany = new Map();
+    const companyOwnerSet = (companyId) => {
+      if (!ownerByCompany.has(companyId)) ownerByCompany.set(companyId, new Set());
+      return ownerByCompany.get(companyId);
+    };
+    for (const b of batchList) {
+      if (!incomingBatchIds.has(b.id) && b.name && b.name !== 'New') {
+        companyOwnerSet(b.company_id ?? 1).add(b.name);
+      }
+    }
+    const snapshotForBatch = { ...db, records };
+    for (let i = 0; i < changed.length; i += 1) {
+      const [model, rec] = changed[i];
+      if (model !== 'account.batch.payment' || !incomingBatchIds.has(rec.id)) continue;
+      const companyId = rec.company_id ?? 1;
+      const taken = companyOwnerSet(companyId);
+      const expectedPrefix = batchSequencePrefix(snapshotForBatch, companyId, rec.batch_type);
+      const tail = rec.name?.startsWith(expectedPrefix) ? rec.name.slice(expectedPrefix.length) : null;
+      if (!tail || !/^\d{5,}$/.test(tail)) continue;
+      if (!taken.has(rec.name)) {
+        taken.add(rec.name);
+        continue;
+      }
+      const mark = marks['account.batch.payment']?.[`${companyId}:${expectedPrefix}`] ?? 0;
+      const usedMax = [...taken]
+        .filter((name) => name.startsWith(expectedPrefix))
+        .map((name) => {
+          const t = name.slice(expectedPrefix.length);
+          return /^\d+$/.test(t) ? Number(t) : NaN;
+        })
+        .filter(Number.isSafeInteger)
+        .reduce((m, n) => Math.max(m, n), 0);
+      let seqNum = Math.max(0, mark, usedMax) + 1;
+      let newName = `${expectedPrefix}${String(seqNum).padStart(5, '0')}`;
+      while (taken.has(newName)) {
+        seqNum += 1;
+        newName = `${expectedPrefix}${String(seqNum).padStart(5, '0')}`;
+      }
+      taken.add(newName);
+      let updated = { ...rec, name: newName };
+      if (rec.sepa_file) {
+        const timestamp = rec.sepa_file.match(/<CreDtTm>([^<]+)<\/CreDtTm>/)?.[1];
+        if (timestamp && Number.isFinite(Date.parse(timestamp))) {
+          try {
+            updated = { ...updated, sepa_file: generateSepaFile(snapshotForBatch, updated, timestamp).content };
+          } catch {
+            // Leave invalid SEPA content as-is so sepaBatchGuard reports the validation error.
+          }
+        }
+      }
+      growth += json(updated) - json(rec);
+      changed[i] = [model, updated];
+      const idx = batchList.findIndex((b) => b.id === updated.id);
+      if (idx !== -1) batchList[idx] = updated;
+      batchRenamed.push([model, updated.id, rec.name, newName]);
+    }
+    records = { ...records, 'account.batch.payment': batchList };
+    snapshotForBatch.records = records;
   }
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db, batchSeqSync };
+  const seen = { ...db, records };
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange
@@ -1272,7 +1316,6 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
     records = { ...records, 'account.bank.statement.line': (records['account.bank.statement.line'] ?? []).map((line) => cashDiffRecords.get(line.id) ?? line) };
   }
-  const marks = highWater(db.numbering, db.records);
   const numbered = uniqueNumbers(records, d.upserts, db.records, marks);
   for (const [model, id] of numbered.renamed) {
     growth += json(numbered.records[model].find((r) => r.id === id)) - json(records[model].find((r) => r.id === id));
@@ -1468,7 +1511,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     });
   let next = { ...db, records, seq, settings, numbering: highWater(marks, records), messages: [...existingMessages, ...incoming] };
   // The audit trail shows the number the server finally gave, not only the one the browser proposed.
-  for (const [model, id, from, to] of [...numbered.renamed, ...(d.sequenceRenamed ?? [])]) {
+  for (const [model, id, from, to] of [...numbered.renamed, ...batchRenamed, ...(d.sequenceRenamed ?? [])]) {
     const record = (next.records[model] ?? []).find((r) => r.id === id);
     if (models[model].audited?.(next, record)) next = postTracking(next, model, id, `Number: ${from} → ${to} (assigned by the server)`, author);
   }

@@ -12,6 +12,7 @@ import { migrate } from '../migrations.js';
 import { appOpen } from '../access.js';
 import { cashBasisEnabled } from '../models/cash-basis-setting.js';
 import { invoiceCashRoundingEnabled } from '../models/configured-account.js';
+import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, ensureTransferAccount, isValidAccrualAccount, isValidTransferAccount } from '../models/ledger.js';
 
 const isDb = (x) => x && typeof x === 'object' && x.records && typeof x.records === 'object' && x.seq && Array.isArray(x.messages);
 
@@ -267,11 +268,30 @@ export function validateCompanySettingWrite(db, company, vals) {
       return 'Select an active general journal belonging to this company';
     }
   }
-  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'withholding_tax_base_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'default_cash_difference_income_account_id', 'default_cash_difference_expense_account_id', 'expense_accrual_account_id', 'revenue_accrual_account_id']) {
+  for (const field of ['deferred_revenue_account_id', 'deferred_expense_account_id', 'account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'withholding_tax_base_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
     if (!account || account.active === false || !accountInCompany(account, company.id)) {
       return 'Select an active account belonging to this company';
+    }
+  }
+  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+    if (vals[field] === undefined || vals[field] === null) continue;
+    const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
+    if (!isValidAccrualAccount(account) || !accountInCompany(account, company.id)) {
+      return `Select an active balance sheet ${models['res.company']?.fields?.[field]?.label ?? field} belonging to this company`;
+    }
+  }
+  if (vals.default_cash_difference_income_account_id !== undefined && vals.default_cash_difference_income_account_id !== null) {
+    const account = (db.records['account.account'] ?? []).find((x) => x.id === vals.default_cash_difference_income_account_id);
+    if (!account || account.active === false || !accountInCompany(account, company.id) || !CASH_DIFF_INCOME_TYPES.includes(account.account_type)) {
+      return 'Cash Difference Gain Account must be an active income account belonging to this company';
+    }
+  }
+  if (vals.default_cash_difference_expense_account_id !== undefined && vals.default_cash_difference_expense_account_id !== null) {
+    const account = (db.records['account.account'] ?? []).find((x) => x.id === vals.default_cash_difference_expense_account_id);
+    if (!account || account.active === false || !accountInCompany(account, company.id) || !CASH_DIFF_EXPENSE_TYPES.includes(account.account_type)) {
+      return 'Cash Difference Loss Account must be an active expense account belonging to this company';
     }
   }
   if (vals.account_purchase_receipt_fiscal_position_id !== undefined && vals.account_purchase_receipt_fiscal_position_id !== null) {
@@ -297,11 +317,8 @@ export function validateCompanySettingWrite(db, company, vals) {
     if (typeof vals.batch_payment_sequence_prefix !== 'string' || !vals.batch_payment_sequence_prefix.trim() || vals.batch_payment_sequence_prefix.trim() !== vals.batch_payment_sequence_prefix) {
       return 'Batch payment sequence prefix cannot be empty or start or end with spaces';
     }
-  }
-  if (vals.batch_payment_sequence_next_number !== undefined && vals.batch_payment_sequence_next_number !== null) {
-    const n = typeof vals.batch_payment_sequence_next_number === 'boolean' ? NaN : Number(vals.batch_payment_sequence_next_number);
-    if (!Number.isSafeInteger(n) || n < 1) {
-      return 'Batch payment sequence next number must be a positive integer';
+    if (vals.batch_payment_sequence_prefix.length > 30) {
+      return 'Batch payment sequence prefix cannot exceed 30 characters';
     }
   }
   for (const [field, label] of [['outstanding_receipts_account_id', 'Outstanding Receipts'], ['outstanding_payments_account_id', 'Outstanding Payments']]) {
@@ -344,7 +361,7 @@ export function validateCompanySettingWrite(db, company, vals) {
 }
 
 /** Odoo-ordered Accounting settings blocks editing active res.company fields via the ORM write path. */
-function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallChartTemplate }) {
+function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallChartTemplate, onEnsureTransferAccount }) {
   const [rateError, setRateError] = useState(null);
   const fields = models['res.company']?.fields ?? {};
   const hasField = (name) => Boolean(fields[name]);
@@ -531,15 +548,27 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               </select>
             </SettingRow>
           )}
-          {hasField('account_purchase_receipt_fiscal_position_id') && (
-            <SettingRow id="account_purchase_receipt_fiscal_position_id" label="Purchase Receipt Fiscal Position" description="Default fiscal position applied automatically to purchase receipts.">
-              <select id="account_purchase_receipt_fiscal_position_id" disabled={readOnly || !company} value={company?.account_purchase_receipt_fiscal_position_id ?? ''}
-                onChange={(e) => onWriteCompany({ account_purchase_receipt_fiscal_position_id: e.target.value ? Number(e.target.value) : null })}>
-                <option value="">{t('None')}</option>
-                {companyFiscalPositions.map((fp) => <option key={fp.id} value={fp.id}>{fp.name}</option>)}
-              </select>
-            </SettingRow>
-          )}
+          {hasField('account_purchase_receipt_fiscal_position_id') && (() => {
+            const currentFpId = company?.account_purchase_receipt_fiscal_position_id ?? null;
+            const inFps = companyFiscalPositions.some((fp) => fp.id === currentFpId);
+            const ghostFp = company && currentFpId && !inFps
+              ? (db.records['account.fiscal.position'] ?? []).find((fp) => fp.id === currentFpId && (!fp.company_id || fp.company_id === company.id))
+              : null;
+            return (
+              <SettingRow id="account_purchase_receipt_fiscal_position_id" label="Purchase Receipt Fiscal Position" description="Default fiscal position applied automatically to purchase receipts.">
+                <select id="account_purchase_receipt_fiscal_position_id" disabled={readOnly || !company} value={ghostFp || inFps ? (currentFpId ?? '') : ''}
+                  onChange={(e) => onWriteCompany({ account_purchase_receipt_fiscal_position_id: e.target.value ? Number(e.target.value) : null })}>
+                  <option value="">{t('None')}</option>
+                  {ghostFp && (
+                    <option value={currentFpId} disabled>
+                      {ghostFp.name}{ghostFp.active === false ? ` (${t('Archived')})` : ''}
+                    </option>
+                  )}
+                  {companyFiscalPositions.map((fp) => <option key={fp.id} value={fp.id}>{fp.name}</option>)}
+                </select>
+              </SettingRow>
+            );
+          })()}
           {hasField('vat') && (
             <SettingRow id="company_vat" label="Company Tax ID" description="Company VAT registration number printed on invoices, tax reports and ZATCA QR codes.">
               <input id="company_vat" disabled={readOnly || !company} value={company?.vat ?? ''}
@@ -920,25 +949,25 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               field: 'default_cash_difference_income_account_id',
               label: fields['default_cash_difference_income_account_id']?.label ?? 'Cash Difference Gain Account',
               description: 'Default profit account copied to new cash journals for positive cash count differences.',
-              candidateFn: (a) => ['income', 'income_other'].includes(a.account_type),
+              candidateFn: (a) => CASH_DIFF_INCOME_TYPES.includes(a.account_type),
             },
             {
               field: 'default_cash_difference_expense_account_id',
               label: fields['default_cash_difference_expense_account_id']?.label ?? 'Cash Difference Loss Account',
               description: 'Default loss account copied to new cash journals for negative cash count differences.',
-              candidateFn: (a) => ['expense', 'expense_other'].includes(a.account_type),
+              candidateFn: (a) => CASH_DIFF_EXPENSE_TYPES.includes(a.account_type),
             },
             {
               field: 'expense_accrual_account_id',
               label: fields['expense_accrual_account_id']?.label ?? 'Expense Accrual Account',
               description: 'Default balance sheet account preselected for accrued expense cut-off entries.',
-              candidateFn: (a) => !['asset_receivable', 'liability_payable', 'off_balance', 'income', 'income_other', 'expense', 'expense_direct_cost', 'expense_depreciation', 'expense_other'].includes(a.account_type),
+              candidateFn: (a) => isValidAccrualAccount(a),
             },
             {
               field: 'revenue_accrual_account_id',
               label: fields['revenue_accrual_account_id']?.label ?? 'Revenue Accrual Account',
               description: 'Default balance sheet account preselected for accrued revenue cut-off entries.',
-              candidateFn: (a) => !['asset_receivable', 'liability_payable', 'off_balance', 'income', 'income_other', 'expense', 'expense_direct_cost', 'expense_depreciation', 'expense_other'].includes(a.account_type),
+              candidateFn: (a) => isValidAccrualAccount(a),
             },
           ].filter(({ field }) => hasField(field));
 
@@ -1048,22 +1077,28 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               onChange={(e) => onWriteCompany({ cash_account_code_prefix: e.target.value.trim() || null })} />
           </SettingRow>
         )}
-        {hasField('transfer_account_code_prefix') && (
-          <SettingRow id="transfer_account_code_prefix" label="Transfer Account Code Prefix" description="Prefix used when creating a new internal transfer account for the company.">
-            <input id="transfer_account_code_prefix" type="text" disabled={readOnly || !company} value={company?.transfer_account_code_prefix ?? ''}
-              onChange={(e) => onWriteCompany({ transfer_account_code_prefix: e.target.value.trim() || null })} />
-          </SettingRow>
-        )}
+        {hasField('transfer_account_code_prefix') && (() => {
+          const currentTransferAcc = company?.transfer_account_id
+            ? (db.records['account.account'] ?? []).find((a) => a.id === company.transfer_account_id)
+            : null;
+          const hasValidTransfer = Boolean(company && isValidTransferAccount(db, company.id, currentTransferAcc));
+          return (
+            <SettingRow id="transfer_account_code_prefix" label="Transfer Account Code Prefix" description="Prefix used when creating a new internal transfer account for the company.">
+              <div className="row gap-sm" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <input id="transfer_account_code_prefix" type="text" disabled={readOnly || !company} value={company?.transfer_account_code_prefix ?? ''}
+                  onChange={(e) => onWriteCompany({ transfer_account_code_prefix: e.target.value.trim() || null })} />
+                {hasField('transfer_account_id') && (
+                  <button type="button" className="btn sm" id="provision_transfer_account" disabled={readOnly || !company || hasValidTransfer}
+                    onClick={() => onEnsureTransferAccount?.()}>{t('Provision Transfer Account')}</button>
+                )}
+              </div>
+            </SettingRow>
+          );
+        })()}
         {hasField('batch_payment_sequence_prefix') && (
           <SettingRow id="batch_payment_sequence_prefix" label="Batch Payment Sequence Prefix" description="Numbering prefix used when validating new batch payments for this company.">
-            <input id="batch_payment_sequence_prefix" type="text" disabled={readOnly || !company} value={company?.batch_payment_sequence_prefix ?? ''}
+            <input id="batch_payment_sequence_prefix" type="text" maxLength={30} disabled={readOnly || !company} value={company?.batch_payment_sequence_prefix ?? ''}
               onChange={(e) => onWriteCompany({ batch_payment_sequence_prefix: e.target.value.trim() || null })} />
-          </SettingRow>
-        )}
-        {hasField('batch_payment_sequence_next_number') && (
-          <SettingRow id="batch_payment_sequence_next_number" label="Next Batch Payment Number" description="Next sequence number assigned when validating a new batch payment.">
-            <input id="batch_payment_sequence_next_number" type="number" min="1" step="1" disabled={readOnly || !company} value={company?.batch_payment_sequence_next_number ?? ''}
-              onChange={(e) => onWriteCompany({ batch_payment_sequence_next_number: e.target.value === '' ? null : Number(e.target.value) })} />
           </SettingRow>
         )}
       </div>
@@ -1275,6 +1310,10 @@ export function Settings() {
     { chart_template: template },
     (currentDb) => installCompanyChartTemplate(currentDb, company.id, template).db,
   );
+  const provisionTransferAccount = () => commitCompanyChange(
+    {},
+    (currentDb) => ensureTransferAccount(currentDb, company.id).db,
+  );
 
   return (
     <main className="action settings">
@@ -1320,7 +1359,7 @@ export function Settings() {
             </select>
           </div>
         </div>
-        <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} />
+        <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} onEnsureTransferAccount={provisionTransferAccount} />
         <h3>{t('Data')}</h3>
         <p className="muted">{t('Records stored')}: {total}</p>
         <div className="row">

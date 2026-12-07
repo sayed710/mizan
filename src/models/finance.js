@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
@@ -1929,8 +1929,18 @@ export function taxUnitPaymentEntryError(db, payment, entry, spec = null) {
   return null;
 }
 
+/** Resolve the journal ID used for posting and validating a company's tax return closing entry. */
+export function taxReturnClosingJournalId(db, companyId) {
+  const comp = read(db, 'res.company', companyId);
+  const customJournal = comp?.account_tax_return_journal_id ? read(db, 'account.journal', comp.account_tax_return_journal_id) : null;
+  if (customJournal && customJournal.active !== false && customJournal.type === 'general' && (!customJournal.company_id || customJournal.company_id === companyId)) {
+    return customJournal.id;
+  }
+  return journalId(db, 'MISC', companyId) ?? journalId(db, 'MISC');
+}
+
 /** Validate a submitted closing against its linked return and the posted ledger. */
-export function taxClosingMatchesReturn(db, ret, validateCoverage = false) {
+export function taxClosingMatchesReturn(db, ret, validateCoverage = false, { checkJournal = validateCoverage } = {}) {
   const ids = ret.closing_move_ids ?? [];
   // The candidate link may not yet be written on a local transition.
   const staged = { ...db, records: { ...db.records, 'account.return': (db.records['account.return'] ?? []).map((r) => r.id === ret.id ? ret : r) } };
@@ -1942,6 +1952,10 @@ export function taxClosingMatchesReturn(db, ret, validateCoverage = false) {
       const move = ids.map((id) => read(db, 'account.move', id)).find((m) => (m?.company_id ?? 1) === companyId);
       if (!move || move.tax_return_id !== ret.id || move.state !== 'posted' || move.move_type !== 'entry'
         || move.date !== ret.date_to || move.invoice_date !== ret.date_to) return false;
+      if (checkJournal) {
+        const expectedJournalId = taxReturnClosingJournalId(staged, companyId);
+        if (expectedJournalId && move.journal_id !== expectedJournalId) return false;
+      }
       const spec = taxClosingSpec(staged, ret, companyId);
       if (validateCoverage) {
         const open = closingPeriodCalculation(staged, { ...ret, state: 'reviewed' }, companyId);
@@ -1970,11 +1984,8 @@ export function postTaxReturnClosing(db, returnId) {
   let next = db;
   const ids = [];
   for (const { company, lines, sourceRefs } of specs) {
-    const comp = read(next, 'res.company', company);
-    const customJournal = comp?.account_tax_return_journal_id ? read(next, 'account.journal', comp.account_tax_return_journal_id) : null;
-    const journalArg = customJournal && customJournal.active !== false && customJournal.type === 'general' && (!customJournal.company_id || customJournal.company_id === company)
-      ? { journal_id: customJournal.id }
-      : { journal: 'MISC' };
+    const expectedJournalId = taxReturnClosingJournalId(next, company);
+    const journalArg = expectedJournalId ? { journal_id: expectedJournalId } : { journal: 'MISC' };
     const entry = postEntry(next, { ...journalArg, date: ret.date_to, ref: `Tax Closing: ${ret.name}`, lines, company, tax_return_id: ret.id });
     next = { ...entry.db, records: { ...entry.db.records, 'account.move': entry.db.records['account.move'].map((move) =>
       move.id === entry.id ? { ...move, tax_closing_lines: sourceRefs } : move) } };

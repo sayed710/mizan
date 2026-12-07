@@ -24,6 +24,28 @@ export { STOCK_CHART_ROLES } from './stock-accounts.js';
 export const isIncomeOrExpenseAccount = (account) => ['income', 'income_other', 'expense', 'expense_direct_cost', 'expense_depreciation', 'expense_other'].includes(account?.account_type);
 export const analyticEligibleAccount = isIncomeOrExpenseAccount;
 
+/** Whether `account` is an active, non-deprecated balance-sheet account eligible for accrual/deferral cut-offs. */
+export const isValidAccrualAccount = (account) => Boolean(
+  account
+  && account.active !== false
+  && !account.deprecated
+  && !isIncomeOrExpenseAccount(account)
+  && !['asset_receivable', 'liability_payable', 'off_balance'].includes(account.account_type),
+);
+
+export const CASH_DIFF_INCOME_TYPES = ['income', 'income_other'];
+export const CASH_DIFF_EXPENSE_TYPES = ['expense', 'expense_other'];
+
+/** Whether `account` is valid as a company's internal transfer account (active, reconcilable asset_current in company currency). */
+export function isValidTransferAccount(db, companyId, account) {
+  if (!account || account.active === false || account.account_type !== 'asset_current' || account.reconcile !== true) return false;
+  if (!accountInCompany(account, companyId)) return false;
+  const company = read(db, 'res.company', companyId);
+  const companyCurrencyId = findCompanyCurrencyRecord(db, companyId)?.id ?? company?.currency_id ?? null;
+  if (account.currency_id && companyCurrencyId && account.currency_id !== companyCurrencyId) return false;
+  return true;
+}
+
 export function resolveEntryAnalytics(db, move, lines, { systemGenerated = false } = {}) {
   const resolved = lines.map((line) => {
     let distribution = line.analytic_distribution ?? (line.analytic_account_id != null ? { [line.analytic_account_id]: 100 } : null);
@@ -1047,8 +1069,8 @@ export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, a
   });
 }
 
-/** Return the next free account code in `companyId` starting with `prefix`. */
-export function nextPrefixedAccountCode(db, companyId, prefix) {
+/** Return the next free account code in `companyId` starting with `prefix`, skipping any `reserved` codes. */
+export function nextPrefixedAccountCode(db, companyId, prefix, reserved = null) {
   const cleanPrefix = String(prefix ?? '').trim();
   const taken = new Set(
     (db.records['account.account'] ?? [])
@@ -1056,6 +1078,11 @@ export function nextPrefixedAccountCode(db, companyId, prefix) {
       .map((a) => codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId))
       .filter(Boolean),
   );
+  if (reserved) {
+    for (const code of reserved) {
+      if (code) taken.add(String(code));
+    }
+  }
   const padLen = cleanPrefix.length === 5 ? 1 : Math.max(2, 6 - cleanPrefix.length);
   for (let i = 1; ; i += 1) {
     const candidate = `${cleanPrefix}${String(i).padStart(padLen, '0')}`;
@@ -1069,7 +1096,7 @@ export function ensureTransferAccount(db, companyId = 1) {
   const company = read(db, 'res.company', compId);
   if (company?.transfer_account_id) {
     const existing = read(db, 'account.account', company.transfer_account_id);
-    if (existing && existing.active !== false && existing.account_type === 'asset_current' && existing.reconcile === true && accountInCompany(existing, compId)) {
+    if (isValidTransferAccount(db, compId, existing)) {
       return { db, id: existing.id };
     }
   }
