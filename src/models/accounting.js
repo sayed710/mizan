@@ -22,7 +22,7 @@ import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
-import { create, postNote, read, readStoredField, search, unlink, write } from '../orm.js';
+import { create, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
@@ -4623,6 +4623,174 @@ function compareAccountHierarchy(a, b) {
     || (a.id ?? 0) - (b.id ?? 0);
 }
 
+const rateAccountCompanyId = (account) => account?.company_id ?? accountCompanyIds(account)[0] ?? null;
+
+const fiscalRateIndexCache = new WeakMap();
+
+function compareFiscalRatesDesc(a, b) {
+  const ad = String(a?.date_from ?? '');
+  const bd = String(b?.date_from ?? '');
+  if (bd !== ad) return bd > ad ? 1 : -1;
+  return (b?.id ?? 0) - (a?.id ?? 0);
+}
+
+/**
+ * Shared per-account index of fiscal rates sorted by `date_from` desc, `id` desc.
+ * Cached by the immutable `account.account.fiscal.rate` array for reuse across
+ * `rate_ids` computation and report lookups.
+ */
+export function fiscalRateIndex(db) {
+  const rows = db?.records?.['account.account.fiscal.rate'];
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { allByAccount: new Map(), finiteByAccount: new Map() };
+  }
+  const cached = fiscalRateIndexCache.get(rows);
+  if (cached && cached.length === rows.length) return cached.index;
+  const allByAccount = new Map();
+  const finiteByAccount = new Map();
+  for (const row of rows) {
+    if (!row || row.account_id == null) continue;
+    let list = allByAccount.get(row.account_id);
+    if (!list) {
+      list = [];
+      allByAccount.set(row.account_id, list);
+    }
+    list.push(row);
+    if (row.date_from && Number.isFinite(Number(row.rate))) {
+      let finiteList = finiteByAccount.get(row.account_id);
+      if (!finiteList) {
+        finiteList = [];
+        finiteByAccount.set(row.account_id, finiteList);
+      }
+      finiteList.push(row);
+    }
+  }
+  for (const list of allByAccount.values()) list.sort(compareFiscalRatesDesc);
+  for (const list of finiteByAccount.values()) list.sort(compareFiscalRatesDesc);
+  const index = { allByAccount, finiteByAccount };
+  fiscalRateIndexCache.set(rows, { length: rows.length, index });
+  return index;
+}
+
+/** Binary search an account's finite rates (sorted `date_from` desc, `id` desc) for `date_from <= date`. */
+export function lookupFiscalRate(rates, date) {
+  if (!rates || !rates.length || !date) return null;
+  let lo = 0;
+  let hi = rates.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rates[mid].date_from <= date) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo < rates.length ? Number(rates[lo].rate) : null;
+}
+
+/** Fiscal rate lines belonging to one account, newest start date first. */
+export function accountFiscalRatesFor(db, accountId) {
+  if (accountId == null) return [];
+  const list = fiscalRateIndex(db).allByAccount.get(accountId);
+  return list ? [...list] : [];
+}
+
+/** Latest fiscal rate (0..100) for `account` with `date_from <= date`, else `null` (no disallowance). */
+export function fiscalRateAt(db, account, date) {
+  const accountId = typeof account === 'object' ? account?.id : account;
+  if (accountId == null || !date) return null;
+  let best = null;
+  for (const row of db?.records?.['account.account.fiscal.rate'] ?? []) {
+    if (row.account_id !== accountId || !row.date_from || row.date_from > date) continue;
+    const rate = Number(row.rate);
+    if (!Number.isFinite(rate)) continue;
+    if (!best || row.date_from > best.date_from || (row.date_from === best.date_from && (row.id ?? 0) > (best.id ?? 0))) {
+      best = row;
+    }
+  }
+  return best ? Number(best.rate) : null;
+}
+
+function validateFiscalRate(line, seenDates = new Set()) {
+  if (!line || typeof line !== 'object' || Array.isArray(line)) return 'Invalid fiscal rate';
+  if (!validDate(line.date_from)) return 'Start Date must be a valid date';
+  if (line.rate == null || line.rate === '') return 'Fiscal Rate (%) is required';
+  const rate = Number(line.rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) return 'Fiscal rate must be between 0 and 100';
+  if (seenDates.has(line.date_from)) return 'A fiscal rate already exists for this account on this start date';
+  seenDates.add(line.date_from);
+  return null;
+}
+
+function fiscalRateDuplicateError(db, row) {
+  const duplicate = (db.records['account.account.fiscal.rate'] ?? []).some(
+    (r) => r.id !== row.id && r.account_id === row.account_id && r.date_from && r.date_from === row.date_from,
+  );
+  return duplicate ? 'A fiscal rate already exists for this account on this start date' : null;
+}
+
+function fiscalRateGuard(db, before, after, ctx) {
+  const account = after.account_id ? read(db, 'account.account', after.account_id) : null;
+  if (!account) return 'Select an existing account';
+  if (after.company_id != null && !accountInCompany(account, after.company_id)) {
+    return 'Fiscal rate company must match the account';
+  }
+  const err = validateFiscalRate(after);
+  if (err) return err;
+  // Sync re-runs uniqueness in `invariant` after authorized deletes are applied.
+  return ctx?.originalDb ? null : fiscalRateDuplicateError(db, { ...after, id: before?.id ?? after.id });
+}
+
+function stripAccountComputedFields(db, accountId) {
+  return {
+    ...db,
+    records: {
+      ...db.records,
+      'account.account': (db.records['account.account'] ?? []).map((a) => {
+        if (a.id !== accountId || !Object.hasOwn(a, 'rate_ids')) return a;
+        const { rate_ids: _omit, ...rest } = a;
+        return rest;
+      }),
+    },
+  };
+}
+
+function syncAccountRates(db, after, vals, before = null) {
+  let next = stripAccountComputedFields(db, after.id);
+  const companyId = rateAccountCompanyId(after);
+  if (before && rateAccountCompanyId(before) !== companyId) {
+    for (const row of (next.records['account.account.fiscal.rate'] ?? []).filter((r) => r.account_id === after.id)) {
+      if ((row.company_id ?? null) !== companyId) {
+        next = write(next, 'account.account.fiscal.rate', row.id, { company_id: companyId });
+      }
+    }
+  }
+  const hasRates = vals && Object.hasOwn(vals, 'rate_ids');
+  if (!hasRates || !Array.isArray(vals.rate_ids)) return next;
+  const existing = (next.records['account.account.fiscal.rate'] ?? []).filter((r) => r.account_id === after.id);
+  const existingById = new Map(existing.map((r) => [r.id, r]));
+  const keepIds = new Set(vals.rate_ids.map((r) => r.id).filter((id) => existingById.has(id)));
+  const removeIds = existing.filter((r) => !keepIds.has(r.id)).map((r) => r.id);
+  if (removeIds.length) next = unlink(next, 'account.account.fiscal.rate', removeIds);
+  const updates = new Map();
+  const additions = [];
+  for (const row of vals.rate_ids) {
+    const payload = {
+      date_from: row.date_from,
+      rate: Number(row.rate),
+      company_id: companyId,
+    };
+    if (row.id && existingById.has(row.id)) {
+      updates.set(row.id, payload);
+    } else {
+      additions.push({ ...payload, account_id: after.id });
+    }
+  }
+  // Apply existing-row edits atomically so date swaps validate without temporary placeholder dates.
+  if (updates.size) next = writeManyAtomic(next, 'account.account.fiscal.rate', updates);
+  for (const payload of additions) {
+    next = create(next, 'account.account.fiscal.rate', payload).db;
+  }
+  return next;
+}
+
 export const accountingModels = {
   'account.account': {
     label: 'Chart of Accounts',
@@ -4683,6 +4851,21 @@ export const accountingModels = {
       },
       tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Default Taxes', tracking: true, domain: (r, acc) => !r.company_id || !acc || accountInCompany(acc, r.company_id) },
       fiscal_category_id: { type: 'many2one', relation: 'account.fiscal.category', label: 'Fiscal Category', tracking: true },
+      rate_ids: {
+        type: 'one2many',
+        label: 'Fiscal Rates',
+        relation: 'account.account.fiscal.rate',
+        editable: true,
+        tracking: true,
+        fields: {
+          id: { type: 'integer', label: 'ID', hidden: true, copy: false },
+          date_from: { type: 'date', label: 'Start Date', required: true },
+          rate: { type: 'float', label: 'Fiscal Rate (%)', required: true, help: 'Share of the expense that is not deductible' },
+        },
+        newLine: () => ({ date_from: today(), rate: 0 }),
+        sort: (a, b) => String(b.date_from ?? '').localeCompare(String(a.date_from ?? '')) || (b.id ?? 0) - (a.id ?? 0),
+        compute: (account, db) => (account?.id == null ? [] : accountFiscalRatesFor(db, account.id)),
+      },
       group_id: { type: 'many2one', relation: 'account.group', label: 'Account Group', readonly: true },
       tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', domain: (r) => r.applicability === 'accounts' },
       // Stock closing (Odoo 20 parity): registered on the stock valuation account and read by the
@@ -4804,7 +4987,7 @@ export const accountingModels = {
       const fullRecord = !before || ('id' in vals && vals.id === before.id);
       return normalizeAccountCodes(db, vals, before, { omitEmptyCompanyId: fullRecord, fullRecord });
     },
-    guard: (db, before, after, ctx) => {
+    guard: (db, before, after, ctx, vals) => {
       const beforeIds = accountCompanyIds(before);
       const afterIds = accountCompanyIds(after);
       const companiesChanged = before && (!sameCompanyList(beforeIds, afterIds) || (before.company_id ?? null) !== (after.company_id ?? null));
@@ -4856,6 +5039,18 @@ export const accountingModels = {
         const category = read(db, 'account.fiscal.category', after.fiscal_category_id);
         if (!category) return 'Select an existing fiscal category';
         if (afterIds.length && category.company_id && !accountInCompany(after, category.company_id)) return 'Fiscal category must belong to the account company';
+      }
+      const hasInlineRates = vals
+        ? Object.hasOwn(vals, 'rate_ids') && vals.rate_ids !== undefined
+        : Object.hasOwn(after ?? {}, 'rate_ids') && after.rate_ids !== undefined;
+      if (hasInlineRates) {
+        const rateList = vals ? vals.rate_ids : after.rate_ids;
+        if (!Array.isArray(rateList)) return 'Fiscal rates must be a list';
+        const seenDates = new Set();
+        for (const row of rateList) {
+          const rateErr = validateFiscalRate(row, seenDates);
+          if (rateErr) return rateErr;
+        }
       }
       if (after.asset_model_id) {
         const model = read(db, 'account.asset.model', after.asset_model_id);
@@ -5013,11 +5208,11 @@ export const accountingModels = {
       }
       return null;
     },
-    onCreate: recomputeAccountGroup,
-    onWrite: (db, account, before) => {
-      const nextDb = recomputeAccountGroup(db, account, before);
+    onCreate: (db, account, _before, vals) => syncAccountRates(recomputeAccountGroup(db, account), account, vals),
+    onWrite: (db, account, before, vals) => {
+      let nextDb = recomputeAccountGroup(db, account, before);
       if ('company_id' in account && account.company_id == null) {
-        return {
+        nextDb = {
           ...nextDb,
           records: {
             ...nextDb.records,
@@ -5029,8 +5224,22 @@ export const accountingModels = {
           },
         };
       }
-      return nextDb;
+      return syncAccountRates(nextDb, account, vals, before);
     },
+    onUnlink: (db, account) => (db.records['account.account.fiscal.rate']
+      ? {
+          ...db,
+          records: {
+            ...db.records,
+            'account.account.fiscal.rate': db.records['account.account.fiscal.rate'].filter((r) => r.account_id !== account.id),
+          },
+        }
+      : db),
+    invariant: (db, rec) => ((db.records?.['account.account.fiscal.rate'] ?? []).some(
+      (r) => r.account_id === rec.id && r.company_id != null && !accountInCompany(rec, r.company_id),
+    )
+      ? 'Fiscal rate company must match the account'
+      : null),
     protectDelete: accountDeleteGuard,
     sort: compareAccountHierarchy,
     listHierarchy: (r, db) => accountHierarchyDepth(db, r),
@@ -5095,6 +5304,10 @@ export const accountingModels = {
           when: (r) => Boolean(r.display_mapping_tab),
           fields: ['code_mapping_ids'],
         },
+        {
+          label: 'Fiscal Rates',
+          fields: ['rate_ids'],
+        },
       ],
     },
   },
@@ -5137,11 +5350,46 @@ export const accountingModels = {
     form: { title: 'name', groups: [['name', 'parent_id', 'company_id'], ['code_prefix_start', 'code_prefix_end']] },
   },
 
+  'account.account.fiscal.rate': {
+    label: 'Fiscal Rates',
+    fields: {
+      account_id: { type: 'many2one', relation: 'account.account', label: 'Account', required: true },
+      date_from: { type: 'date', label: 'Start Date', required: true, tracking: true },
+      rate: { type: 'float', label: 'Fiscal Rate (%)', required: true, tracking: true, help: 'Share of the expense that is not deductible' },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
+    },
+    defaults: () => ({}),
+    createDefaults: (db, vals) => {
+      const account = vals?.account_id ? read(db, 'account.account', vals.account_id) : null;
+      return { company_id: account ? rateAccountCompanyId(account) : null };
+    },
+    prepareWrite: (db, vals) => {
+      if (vals && 'account_id' in vals && !('company_id' in vals)) {
+        const account = vals.account_id ? read(db, 'account.account', vals.account_id) : null;
+        if (account) return { db, vals: { ...vals, company_id: rateAccountCompanyId(account) } };
+      }
+      return null;
+    },
+    finalizeWrite: (db, vals, before) => {
+      if (!before && vals && !('company_id' in vals) && vals.account_id) {
+        const account = read(db, 'account.account', vals.account_id);
+        if (account) return { ...vals, company_id: rateAccountCompanyId(account) };
+      }
+      return vals;
+    },
+    guardLast: true,
+    guard: fiscalRateGuard,
+    invariant: (db, rec) => fiscalRateDuplicateError(db, rec),
+    sort: (a, b) => String(b.date_from ?? '').localeCompare(String(a.date_from ?? '')) || (b.id ?? 0) - (a.id ?? 0),
+    list: ['account_id', 'date_from', 'rate', 'company_id'],
+    form: { title: 'date_from', groups: [['account_id', 'company_id'], ['date_from', 'rate']] },
+  },
+
   'account.fiscal.category': {
     label: 'Fiscal Categories',
     fields: {
       name: { type: 'char', label: 'Name', required: true },
-      code: { type: 'char', label: 'Code' },
+      code: { type: 'char', label: 'Code', copy: false },
       active: { type: 'boolean', label: 'Active' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', required: true },
       account_ids: {
@@ -5151,7 +5399,21 @@ export const accountingModels = {
       },
     },
     defaults: () => ({ active: true }),
-    guard: (db, before, after) => before && before.company_id !== after.company_id && (db.records['account.account'] ?? []).some((a) => a.fiscal_category_id === after.id && !accountInCompany(a, after.company_id)) ? 'Fiscal category must belong to the account company' : null,
+    guard: (db, before, after) => {
+      if (before && before.company_id !== after.company_id && (db.records['account.account'] ?? []).some((a) => a.fiscal_category_id === after.id && !accountInCompany(a, after.company_id))) {
+        return 'Fiscal category must belong to the account company';
+      }
+      const code = String(after.code ?? '').trim();
+      const companyId = after.company_id ?? 1;
+      const keyChanged = !before || String(before.code ?? '').trim() !== code || (before.company_id ?? 1) !== companyId;
+      if (code && keyChanged) {
+        const duplicate = (db.records['account.fiscal.category'] ?? []).some(
+          (c) => c.id !== (before?.id ?? after.id) && (c.company_id ?? 1) === companyId && String(c.code ?? '').trim() === code,
+        );
+        if (duplicate) return 'Fiscal category code must be unique per company';
+      }
+      return null;
+    },
     list: ['name', 'code', 'company_id'],
     form: { title: 'name', groups: [['name', 'code'], ['company_id', 'active']], tabs: [{ label: 'Accounts', fields: ['account_ids'], readonly: true }] },
   },

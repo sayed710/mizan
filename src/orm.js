@@ -381,29 +381,34 @@ function trackingMessages(db, model, before, after, vals) {
   const fields = models[model].fields;
   const audited = models[model].audited?.(db, before) || models[model].audited?.(db, after);
   const partnerAudit = model === 'res.partner' ? partnerAuditMeta(db, before.id) : null;
+  const prevVal = (k, field) => (before[k] === undefined && field.compute && field.type === 'one2many'
+    ? field.compute(before, db)
+    : before[k]);
   return Object.entries(vals)
-    .filter(([k, v]) => {
+    .flatMap(([k, v]) => {
       const field = fields[k];
-      if (!field || (!field.shouldTrack && !field.tracking && !audited)) return false;
-      if (JSON.stringify(before[k]) === JSON.stringify(v)) return false;
-      if (field.shouldTrack) return Boolean(field.shouldTrack(db, before, after, before[k], v));
-      return true;
-    })
-    .map(([k, v]) => {
-      const { body, old_value, new_value } = formatTrackingChange(db, model, k, before[k], v, db);
+      if (!field || (!field.shouldTrack && !field.tracking && !audited)) return [];
+      const oldVal = prevVal(k, field);
+      if (JSON.stringify(oldVal) === JSON.stringify(v)) return [];
+      if (field.shouldTrack && !field.shouldTrack(db, before, after, oldVal, v)) return [];
+      if (field.type === 'one2many' && field.fields && field.compute && (Array.isArray(oldVal) || Array.isArray(v))
+        && !lineChangeDetail(db, db, field, oldVal ?? [], v ?? [])) {
+        return [];
+      }
+      const { body, old_value, new_value } = formatTrackingChange(db, model, k, oldVal, v, db);
       const ownedCompanyId = fields[k]?.shouldTrack
         && Number.isInteger(after?.company_id)
         && after.company_id > 0
         && before?.company_id === after.company_id
         ? after.company_id
         : null;
-      return message(model, before.id, body, 'tracking', after, null, {
+      return [message(model, before.id, body, 'tracking', after, null, {
         field: k,
         old_value,
         new_value,
         ...(ownedCompanyId ? { company_id: ownedCompanyId } : {}),
         ...(partnerAudit ?? {}),
-      });
+      })];
     });
 }
 
