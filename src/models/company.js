@@ -129,6 +129,12 @@ export function visibleTo(companies, model, r, db = null) {
     if (ids.length === 0) return SHARED_MODELS.has(model) || companies.has(1);
     return ids.some((id) => companies.has(id));
   }
+  if (model === 'account.account.fiscal.rate') {
+    const acc = db && r?.account_id ? record(db, 'account.account', r.account_id) : null;
+    if (acc) return visibleTo(companies, 'account.account', acc, db);
+    if (shared(r?.company_id)) return true;
+    return companies.has(r.company_id);
+  }
   if (shared(r?.company_id)) return SHARED_MODELS.has(model) || companies.has(1);
   return companies.has(r.company_id);
 }
