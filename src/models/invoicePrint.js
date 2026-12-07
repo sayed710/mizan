@@ -105,7 +105,7 @@ export function invoiceTotalInWords(db, move, company, lang = 'en') {
   if (!company?.display_invoice_amount_total_words || !move) return null;
   const rawTotal = move.amount_total ?? (db ? total(move, db) : null);
   if (rawTotal == null || !Number.isFinite(Number(rawTotal))) return null;
-  let currency = null;
+  let currency;
   try {
     currency = db ? documentCurrency(db, move) : null;
   } catch {
@@ -128,7 +128,7 @@ export function invoiceCompanyCurrencyTaxes(db, move, company, taxBreakdown = []
   if (!company?.display_invoice_tax_company_currency || !move || !db) return null;
   const companyId = move.company_id ?? company.id ?? 1;
   const own = findCompanyCurrencyRecord(db, companyId);
-  let doc = null;
+  let doc;
   try {
     doc = documentCurrency(db, move);
   } catch {

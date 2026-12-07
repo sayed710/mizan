@@ -4937,7 +4937,6 @@ const ar = {
   'Taxes in company currency setting must be a boolean': 'يجب أن يكون إعداد الضرائب بعملة الشركة قيمة منطقية',
   'QR Code Method': 'طريقة رمز الاستجابة السريعة',
   'QR Code Method is only valid on customer invoices and credit notes': 'طريقة رمز الاستجابة السريعة صالحة فقط لفواتير العملاء والإشعارات الدائنة',
-  'Invoice PDF': 'ملف PDF للفاتورة',
   'Download Stored PDF': 'تنزيل ملف PDF المحفوظ',
   'Stored invoice PDF is only valid on posted invoices': 'ملف PDF المحفوظ للفاتورة صالح فقط للفواتير المرحّلة',
   'Stored invoice PDF cannot be removed while the invoice is posted': 'لا يمكن حذف ملف PDF المحفوظ بينما الفاتورة مرحّلة',

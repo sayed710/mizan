@@ -14,7 +14,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const { setupDom, find } = await import('./test-support/dom.js');
 const { seed } = await import('./seed.js');
 const { create, read, search, write, aggregate } = await import('./orm.js');
-const { initStore, commit, getDb } = await import('./store.js');
+const { initStore, commit } = await import('./store.js');
 const { models } = await import('./registry.js');
 const { applyDiff, diffDb } = await import('./sync.js');
 const {
@@ -27,7 +27,7 @@ const {
   purchaseInvoiceView,
   vendorRefundView,
 } = await import('./models/accounting.js');
-const { createCompany, setCompanies, accountInCompany, documentTaxBreakdown } = await import('./models/company.js');
+const { createCompany, accountInCompany, documentTaxBreakdown } = await import('./models/company.js');
 const { upsertCurrencyRate } = await import('./models/currency.js');
 const { amountInWords } = await import('./models/payments.js');
 const { invoiceQrPayload, invoiceQrSettingsForCompany, INVOICE_QR_OPTIONS } = await import('./models/qr.js');
@@ -46,7 +46,7 @@ const { toCsv } = await import('./csv.js');
 const { buildXlsx, readXlsx } = await import('./xlsx.js');
 const { PrintDoc } = await import('./views/PrintDoc.jsx');
 const { FormView } = await import('./views/FormView.jsx');
-const { List, visibleListColumns } = await import('./views/List.jsx');
+const { visibleListColumns } = await import('./views/List.jsx');
 const { Pivot } = await import('./views/Pivot.jsx');
 const { Graph, measuresOf, formatMeasure } = await import('./views/Graph.jsx');
 const { exportFields, exportTable } = await import('./views/ExportDialog.jsx');
