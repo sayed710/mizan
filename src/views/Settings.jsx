@@ -223,6 +223,12 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.invoice_send_attach_pdf !== undefined && typeof vals.invoice_send_attach_pdf !== 'boolean') {
     return 'Attach Invoice PDF setting must be a boolean';
   }
+  if (vals.display_invoice_amount_total_words !== undefined && typeof vals.display_invoice_amount_total_words !== 'boolean') {
+    return 'Total amount in words setting must be a boolean';
+  }
+  if (vals.display_invoice_tax_company_currency !== undefined && typeof vals.display_invoice_tax_company_currency !== 'boolean') {
+    return 'Taxes in company currency setting must be a boolean';
+  }
   if (vals.invoice_pdf_report_id !== undefined && vals.invoice_pdf_report_id !== null && !['invoices', 'invoices_without_payment'].includes(vals.invoice_pdf_report_id)) {
     return 'Select a valid default invoice report';
   }
@@ -659,6 +665,18 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
                 <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
               ))}
             </select>
+          </SettingRow>
+        )}
+        {hasField('display_invoice_amount_total_words') && (
+          <SettingRow id="display_invoice_amount_total_words" label="Total amount in words" description="Display the total amount spelled out in words on invoice and bill PDFs.">
+            <input id="display_invoice_amount_total_words" type="checkbox" checked={Boolean(company?.display_invoice_amount_total_words)} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ display_invoice_amount_total_words: e.target.checked })} />
+          </SettingRow>
+        )}
+        {hasField('display_invoice_tax_company_currency') && (
+          <SettingRow id="display_invoice_tax_company_currency" label="Taxes in company currency" description="Display tax amounts converted to company currency on foreign-currency invoice PDFs.">
+            <input id="display_invoice_tax_company_currency" type="checkbox" checked={Boolean(company?.display_invoice_tax_company_currency)} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ display_invoice_tax_company_currency: e.target.checked })} />
           </SettingRow>
         )}
           {hasField('account_check_printing_layout') && (

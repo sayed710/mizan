@@ -293,11 +293,16 @@ export function renderInvoiceMailTemplate(db, template, move, langCode = 'en') {
 /** Build the default generated invoice document attachment descriptor for the Send wizard. */
 export function invoicePdfAttachment(move, pdfReportId = 'invoices') {
   const safeName = String(move?.name || `invoice-${move?.id ?? 'doc'}`).replace(/[^A-Za-z0-9._-]+/g, '_');
+  const stored = move?.invoice_pdf_report_file;
   return {
     id: `invoice_pdf_${move?.id ?? 'doc'}`,
     kind: 'invoice_pdf',
-    name: `${safeName}.pdf`,
+    name: stored?.name || `${safeName}.pdf`,
     type: 'application/pdf',
+    ...(stored?.size ? { size: stored.size } : {}),
+    ...(stored?.blob ? { blob: stored.blob } : {}),
+    ...(stored?.data ? { data: stored.data } : {}),
+    ...(stored ? { stored: true } : {}),
     pdf_report_id: pdfReportId || 'invoices',
   };
 }
@@ -492,6 +497,7 @@ export function sendMoveSingleWizard(db, move) {
         label: 'Invoice report',
         options: INVOICE_PDF_REPORTS,
         default: pdfReportId,
+        readonly: () => Boolean(move?.invoice_pdf_report_file),
         invisible: (vals) => !vals?.email && !vals?.download,
       },
       {
@@ -638,6 +644,7 @@ export function runSendMoves(db, moveOrIds, values = {}) {
 
   const emailSet = new Set(emailMoves.map((m) => m.id));
   const toMarkSent = values.live ? downloadMovesList.filter((m) => !emailSet.has(m.id)) : downloadMovesList;
+  const storedDownload = downloadMovesList.length === 1 ? downloadMovesList[0].invoice_pdf_report_file : null;
   const defaultSingleReport = moves.length === 1 ? effectiveInvoicePdfReportId(db, moves[0]) : 'invoices';
   const reportQuery = moves.length === 1 && values.pdf_report_id
     && (values.pdf_report_id !== 'invoices' || defaultSingleReport !== 'invoices')
@@ -648,6 +655,10 @@ export function runSendMoves(db, moveOrIds, values = {}) {
     db: toMarkSent.reduce((acc, m) => write(acc, 'account.move', m.id, { is_move_sent: true }), db),
     emailIds: emailMoves.map((m) => m.id),
     emailPayloads,
-    ...(downloadMovesList.length ? { go: `#/print/account.move/${downloadMovesList.map((m) => m.id).join(',')}${reportQuery}` } : {}),
+    ...(storedDownload
+      ? { download: storedDownload }
+      : downloadMovesList.length
+        ? { go: `#/print/account.move/${downloadMovesList.map((m) => m.id).join(',')}${reportQuery}` }
+        : {}),
   };
 }

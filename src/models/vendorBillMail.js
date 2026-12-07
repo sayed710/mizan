@@ -148,6 +148,52 @@ export function validateVendorBillSourceFile(value, { fromAdapter = false } = {}
   };
 }
 
+const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+
+/**
+ * Validate a stored/submitted `account.move.invoice_pdf_report_file`
+ * (`{ name, type: 'application/pdf', size, data }` or `{ name, type: 'application/pdf', size, blob }`).
+ * @param {any} value
+ * @returns {{ ok: true, file: { name: string, type: string, size: number, data?: string, blob?: string } } | { ok: false, error: string }}
+ */
+export function validateInvoicePdfFile(value) {
+  if (!isPlainObject(value)) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  if (typeof value.name !== 'string' || !value.name || value.name !== value.name.trim()
+    || value.name.length > MAX_FILENAME_LEN || CONTROL_CHAR_RE.test(value.name)
+    || value.name.includes('/') || value.name.includes('\\') || value.name.includes('..') || value.name === '.') {
+    return { ok: false, error: 'File name must be a valid basename' };
+  }
+  if (value.type !== 'application/pdf') {
+    return { ok: false, error: 'Stored invoice PDF must have application/pdf MIME type' };
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 4 || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'type') || !Object.hasOwn(value, 'size')) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  if (Object.hasOwn(value, 'blob')) {
+    if (typeof value.blob !== 'string' || !BLOB_ID_RE.test(value.blob)
+      || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > VENDOR_BILL_MAX_FILE_BYTES) {
+      return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+    }
+    return { ok: true, file: { name: value.name, type: value.type, size: value.size, blob: value.blob } };
+  }
+  if (!Object.hasOwn(value, 'data') || typeof value.data !== 'string') {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  const match = DATA_URL_RE.exec(value.data);
+  if (!match || match[1] !== value.type) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  const core = validateAttachmentCore({ name: value.name, type: value.type, base64: match[2] });
+  if ('error' in core) return { ok: false, error: core.error };
+  if (!Number.isSafeInteger(value.size) || value.size !== core.size) {
+    return { ok: false, error: 'Stored invoice PDF size does not match file content' };
+  }
+  return { ok: true, file: { name: value.name, type: value.type, size: core.size, data: value.data } };
+}
+
 /**
  * Create an error tagged with HTTP status, machine code, and user-facing detail
  * while preserving the generic Error.message expected by direct callers.

@@ -2,14 +2,15 @@ import { useEffect, Fragment } from 'react';
 import { models } from '../models/index.js';
 import { read } from '../orm.js';
 import { useDb } from '../store.js';
-import { t } from '../i18n.js';
-import { display, formatDate } from '../ui.jsx';
+import { t, lang } from '../i18n.js';
+import { display, fileUrl, formatDate } from '../ui.jsx';
 import { batchCurrency, checkAmountDisplay } from '../models/payments.js';
 import { paymentReceiptData, paymentRemittanceLines } from '../models/pay.js';
 import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines } from '../models/invoicePrint.js';
 import { moveDocumentTitle } from '../models/accounting.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
@@ -287,14 +288,22 @@ function printCell(db, model, k, f, l, rec) {
 
 function DocumentPaper({ db, model, def, layout, rec, proforma = false, report = null }) {
   const company = documentCompany(db, rec);
-  const qrSettings = invoiceQrSettingsForCompany(db, company);
+  const qrSettings = invoiceQrSettingsForCompany(db, company, model === 'account.move' ? rec : null);
   const isProformaInvoice = model === 'account.move' && isProformaMove(rec, proforma);
   const effectiveReport = model === 'account.move' ? effectiveInvoicePdfReportId(db, rec, report) : report;
   const partner = read(db, layout.partnerModel ?? 'res.partner', rec[layout.partner ?? 'partner_id']);
+  const docLang = partner?.lang === 'ar' ? 'ar' : partner?.lang === 'en' ? 'en' : lang;
   const taxBreakdown = model === 'account.move' ? documentTaxBreakdown(db, rec, rec[layout.lines] ?? []) : [];
+  const companyTaxInfo = model === 'account.move' ? invoiceCompanyCurrencyTaxes(db, rec, company, taxBreakdown) : null;
+  const totalWords = model === 'account.move' ? invoiceTotalInWords(db, rec, company, docLang) : null;
   const lineDef = def.fields[layout.lines];
   const cols = Object.entries(lineDef.fields).filter(([, f]) => !f.hidden);
   const priced = 'price_unit' in lineDef.fields;
+  const rawLines = rec[layout.lines] ?? [];
+  const preparedLines = model === 'account.move'
+    ? preparePrintInvoiceLines(rawLines)
+    : rawLines.map((line, index) => ({ line, index, visible: true, hidePrices: false, isSection: false, isSubsection: false, isNote: false, showSubtotal: false, subtotalAmount: 0 }));
+  const PRICE_HIDDEN_KEYS = new Set(['price_unit', 'discount', 'tax_id', 'tax_ids']);
   return (
     <article className="paper paper-doc">
       {isProformaInvoice && (
@@ -325,23 +334,55 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
       <table className="paper-lines">
         <thead><tr>{cols.map(([k, f]) => <th key={k}>{t(f.label)}</th>)}{priced && <th className="num">{t('Amount')}</th>}</tr></thead>
         <tbody>
-          {(rec[layout.lines] ?? []).map((l, i) => (
-            <tr key={i}>
-              {cols.map(([k, f]) => <td key={k} className={['monetary', 'float'].includes(f.type) ? 'num' : ''}>{printCell(db, model, k, f, l, rec)}</td>)}
-              {priced && <td className="num">{display(db, { type: 'monetary' }, subtotal(l), rec)}</td>}
-            </tr>
-          ))}
+          {preparedLines.filter((item) => item.visible).map((item) => {
+            const { line: l, index: i, hidePrices, isSection, isSubsection, isNote, showSubtotal, subtotalAmount } = item;
+            if (isSection || isSubsection) {
+              return (
+                <tr key={i} className={isSubsection ? 'paper-subsection' : 'paper-section'}>
+                  <td colSpan={showSubtotal && priced ? cols.length : cols.length + (priced ? 1 : 0)}><b>{l.name ?? ''}</b></td>
+                  {showSubtotal && priced && <td className="num"><b>{display(db, { type: 'monetary' }, subtotalAmount, rec)}</b></td>}
+                </tr>
+              );
+            }
+            if (isNote) {
+              return (
+                <tr key={i} className="paper-note-row">
+                  <td colSpan={cols.length + (priced ? 1 : 0)} className="muted">{l.name ?? ''}</td>
+                </tr>
+              );
+            }
+            return (
+              <tr key={i}>
+                {cols.map(([k, f]) => (
+                  <td key={k} className={['monetary', 'float'].includes(f.type) ? 'num' : ''}>
+                    {hidePrices && PRICE_HIDDEN_KEYS.has(k) ? '' : printCell(db, model, k, f, l, rec)}
+                  </td>
+                ))}
+                {priced && <td className="num">{hidePrices ? '' : display(db, { type: 'monetary' }, subtotal(l), rec)}</td>}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       {model === 'account.move' && taxBreakdown.length > 0 && (
         <table className="paper-lines paper-taxes">
-          <thead><tr><th>{t('Tax')}</th><th className="num">{t('Base')}</th><th className="num">{t('Amount')}</th></tr></thead>
+          <thead>
+            <tr>
+              <th>{t('Tax')}</th>
+              <th className="num">{t('Base')}</th>
+              <th className="num">{t('Amount')}</th>
+              {companyTaxInfo && <th className="num">{t('Amount')} ({companyTaxInfo.companyCurrency.name})</th>}
+            </tr>
+          </thead>
           <tbody>
             {taxBreakdown.map((row, i) => (
               <tr key={i}>
                 <td>{row.label}</td>
                 <td className="num">{display(db, { type: 'monetary' }, row.base, rec)}</td>
                 <td className="num">{display(db, { type: 'monetary' }, row.amount, rec)}</td>
+                {companyTaxInfo && (
+                  <td className="num">{formatCurrency(companyTaxInfo.breakdownCompany[i]?.companyAmount ?? 0, companyTaxInfo.companyCurrency)}</td>
+                )}
               </tr>
             ))}
           </tbody>
@@ -372,10 +413,16 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
               {totalsFields.filter((f) => !['amount_untaxed', 'amount_tax'].includes(f)).map((f) => (
                 <div key={f} className={f === 'amount_total' || f === 'net_wage' ? 'grand' : ''}><dt>{t(def.fields[f].label)}</dt><dd>{display(db, def.fields[f], rec[f], rec)}</dd></div>
               ))}
+              {companyTaxInfo && ((rec.amount_tax ?? 0) !== 0 || taxBreakdown.length > 0) && (
+                <div><dt>{t('Taxes')} ({companyTaxInfo.companyCurrency.name})</dt><dd>{formatCurrency(companyTaxInfo.totalTaxCompany, companyTaxInfo.companyCurrency)}</dd></div>
+              )}
             </>
           );
         })()}
       </dl>
+      {model === 'account.move' && totalWords && (
+        <p className="paper-amount-words"><span>{t('Total amount in words')}:</span> <strong>{totalWords}</strong></p>
+      )}
       {model === 'account.move' && !['without_payment', 'invoices_without_payment'].includes(effectiveReport) && <PaymentQr db={db} company={company} settings={qrSettings} move={rec} />}
       {model === 'account.move' && (() => {
         const term = rec.invoice_payment_term_id && read(db, 'account.payment.term', rec.invoice_payment_term_id);
@@ -609,6 +656,9 @@ export function PrintDoc({ model, id, proforma = false, report = null, preview =
     <main className="print-page">
       <div className="no-print print-toolbar">
         <button type="button" className="btn primary" onClick={() => window.print()}>{t('Print')}</button>
+        {model === 'account.move' && docs.length === 1 && docs[0].invoice_pdf_report_file && fileUrl(docs[0].invoice_pdf_report_file) && (
+          <a className="btn" href={fileUrl(docs[0].invoice_pdf_report_file)} download={docs[0].invoice_pdf_report_file.name}>{t('Download Stored PDF')}</a>
+        )}
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
       {docs.map((doc) => (

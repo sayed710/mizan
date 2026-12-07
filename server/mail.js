@@ -10,6 +10,7 @@ import { customerStatement } from '../src/models/reports.js';
 import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partnerFollowUp } from '../src/models/finance.js';
 import { defaultInvoiceMailTemplate, isValidEmailAddress, renderInvoiceMailTemplate } from '../src/models/invoiceSend.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
+import { MAX_BINARY_BYTES } from '../src/validate.js';
 import { generateInvoicePdf } from './invoicePdf.js';
 import { buildReportTable } from './reportTables.js';
 import { renderReportPdf } from './reportPdf.js';
@@ -174,6 +175,30 @@ function decodeDataUrlAttachment(att, authorizedTemplate = null, blobs = null) {
   return null;
 }
 
+function storedInvoicePdfAttachment(rec, blobs = null) {
+  const file = rec?.invoice_pdf_report_file;
+  if (!file || typeof file !== 'object') return null;
+  if (typeof file.blob === 'string' && /^[0-9a-f]{32}$/.test(file.blob) && blobs) {
+    const stored = blobs.get(file.blob);
+    if (!stored) return null;
+    return {
+      filename: safeAttachmentFilename(file.name || `${rec.name || `invoice-${rec.id}`}.pdf`),
+      contentType: 'application/pdf',
+      content: Buffer.from(stored.data),
+    };
+  }
+  if (typeof file.data === 'string') {
+    const decoded = decodeDataUrlAttachment(file);
+    if (!decoded) return null;
+    return {
+      filename: safeAttachmentFilename(file.name || `${rec.name || `invoice-${rec.id}`}.pdf`),
+      contentType: 'application/pdf',
+      content: decoded.content,
+    };
+  }
+  return null;
+}
+
 /**
  * @returns {Promise<{status: number, body: object, db?: object}>}
  */
@@ -263,24 +288,40 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     }
     const smtpAttachments = [];
     let decodedAttachmentBytes = 0;
+    let generatedInvoicePdfFile = null;
     for (const att of rawAttachments) {
       if (att?.kind === 'invoice_pdf') {
-        const pdfReportId = att.pdf_report_id || send.pdf_report_id || effectiveInvoicePdfReportId(db, rec);
-        if (!VALID_INVOICE_REPORTS.has(pdfReportId)) {
-          return { status: 400, body: { error: 'Invalid invoice report' } };
-        }
+        const existingStored = storedInvoicePdfAttachment(rec, blobs);
         let pdfBytes;
-        try {
-          pdfBytes = await generateInvoicePdf(db, rec, { pdfReportId, company, lang: langCode });
-        } catch (err) {
-          return { status: 400, body: { error: err.message } };
+        let filename;
+        if (existingStored) {
+          pdfBytes = existingStored.content;
+          filename = existingStored.filename;
+        } else {
+          const pdfReportId = att.pdf_report_id || send.pdf_report_id || effectiveInvoicePdfReportId(db, rec);
+          if (!VALID_INVOICE_REPORTS.has(pdfReportId)) {
+            return { status: 400, body: { error: 'Invalid invoice report' } };
+          }
+          try {
+            pdfBytes = await generateInvoicePdf(db, rec, { pdfReportId, company, lang: langCode });
+          } catch (err) {
+            return { status: 400, body: { error: err.message } };
+          }
+          const rawBase = String(att.name || rec.name || `invoice-${rec.id}`).replace(/\.html?$/i, '');
+          filename = safeAttachmentFilename(rawBase.toLowerCase().endsWith('.pdf') ? rawBase : `${rawBase}.pdf`);
+          if (pdfBytes.length <= MAX_BINARY_BYTES) {
+            generatedInvoicePdfFile = {
+              name: filename,
+              type: 'application/pdf',
+              size: pdfBytes.length,
+              data: `data:application/pdf;base64,${Buffer.from(pdfBytes).toString('base64')}`,
+            };
+          }
         }
         decodedAttachmentBytes += pdfBytes.length;
         if (decodedAttachmentBytes > MAX_SEND_ATTACHMENTS_BYTES) {
           return { status: 400, body: { error: 'Attachments exceed the 3 MB limit' } };
         }
-        const rawBase = String(att.name || rec.name || `invoice-${rec.id}`).replace(/\.html?$/i, '');
-        const filename = safeAttachmentFilename(rawBase.toLowerCase().endsWith('.pdf') ? rawBase : `${rawBase}.pdf`);
         smtpAttachments.push({
           filename,
           contentType: 'application/pdf',
@@ -313,7 +354,10 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     }));
     const attNote = attMeta.length ? `\nAttachments: ${attMeta.map((a) => a.name).join(', ')}` : '';
     const noteBody = `Sent by email to ${recipients.join(', ')}${subject ? ` — ${subject}` : ''}${attNote}`;
-    let next = write(db, model, rec.id, { is_move_sent: true });
+    let next = write(db, model, rec.id, {
+      is_move_sent: true,
+      ...(generatedInvoicePdfFile && !rec.invoice_pdf_report_file ? { invoice_pdf_report_file: generatedInvoicePdfFile } : {}),
+    });
     next = postNote(next, model, rec.id, noteBody, null, attMeta.length ? { attachments: attMeta } : null);
     let validated;
     try {
@@ -637,6 +681,7 @@ export function recordSent(current, snapshot, sent, opts, { document = null, rec
     const base = ((diff.bases['account.move'] ??= {})[original.id] ??= {});
     base.state = original.state;
     base.is_move_sent = original.is_move_sent ?? null;
+    base.invoice_pdf_report_file = original.invoice_pdf_report_file ?? null;
   }
   try {
     return { db: applyDiff(current, diff, opts) };
