@@ -2,6 +2,7 @@ import { read } from '../orm.js';
 import { readAccountInCompany } from './account-company.js';
 import { balances, fiscalYearStart, journalItems, filterByAnalytic, analyticMoveItems, weighted } from './ledger.js';
 import { addDays, today } from './common.js';
+import { isNonTaxSettlementItem } from './finance.js';
 import { cents, round } from '../money.js';
 import { reportingBookedAmount } from './money.js';
 
@@ -250,9 +251,16 @@ export function accountCodePredicate(formula) {
 }
 
 /** Resolve scoped journal items for one company and expression date scope. */
-function scopedExpressionItems(db, report, period, companyId, { dateScope = 'strict_range', reviewMode = 'posted', analyticAccountIds = null } = {}) {
+function scopedExpressionItems(db, report, period, companyId, { dateScope = 'strict_range', reviewMode = 'posted', analyticAccountIds = null, useTaxableSupplyDate = false, excludeTaxClosing = false } = {}) {
   const range = expressionPeriod(db, dateScope, period, companyId);
-  const items = journalItems(db, { ...range, company_id: companyId, reviewMode, includeClosing: !report.exclude_closing });
+  let items = journalItems(db, {
+    ...range,
+    company_id: companyId,
+    reviewMode,
+    includeClosing: !report.exclude_closing,
+    ...(useTaxableSupplyDate ? { useTaxableSupplyDate: true } : {}),
+  });
+  if (excludeTaxClosing) items = items.filter(isNonTaxSettlementItem);
   if (!analyticAccountIds?.length) return items;
   return report.date_scope === 'cumulative'
     ? analyticMoveItems(items, analyticAccountIds, db)
@@ -363,6 +371,8 @@ export function evaluateStoredReport(db, report, period, options = {}) {
             dateScope: expr.date_scope,
             reviewMode: options.reviewMode ?? 'posted',
             analyticAccountIds: options.analyticAccountIds,
+            useTaxableSupplyDate: Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate),
+            excludeTaxClosing: Boolean(options.excludeTaxClosing || period?.excludeTaxClosing),
           });
           if (options.weight) items = weighted(items, options.weight);
           if (expr.engine === 'domain') items = items.filter(domainPredicate(scopedDb, expr.formula, companyId));

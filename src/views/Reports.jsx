@@ -46,7 +46,8 @@ import { Checks } from './Checks.jsx';
 import { CashflowAnalysis } from './CashflowAnalysis.jsx';
 import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 import { ConfigurableReportPage, configurableReportExportRows } from './ConfigurableReport.jsx';
-import { compareConfigurableReport } from '../models/configurableReports.js';
+import { formatReportColumnValue, NUMERIC_FIGURE_TYPES } from '../models/configurableReports.js';
+import { evaluateReturnCustomReport, resolveReturnCustomReport } from '../models/taxreturn.js';
 
 // Periods are defined in reportNavigation.js and re-exported above.
 
@@ -328,46 +329,69 @@ const exportTaxReturnXml = (db, retOrSpec, baseName = retOrSpec?.name || 'tax-re
 export function TaxReportTable({ db, period, returnRecord = null }) {
   const safeBase = String(returnRecord?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
   const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
-  const returnType = returnRecord?.type_id ? read(db, 'account.return.type', returnRecord.type_id) : null;
-  const customReport = returnType?.report_id ? read(db, 'account.report', returnType.report_id) : null;
-  if (customReport && customReport.active !== false) {
+  const customReport = resolveReturnCustomReport(db, returnRecord || { company_id: period?.company_id });
+  if (customReport) {
     let companyIds = [returnRecord?.company_id ?? period?.company_id ?? 1];
     try {
       companyIds = returnCompanies(db, returnRecord || period);
     } catch { /* fallback */ }
-    const data = compareConfigurableReport(
-      db,
-      customReport,
-      [{ from: period.from, to: period.to, label: customReport.name }],
-      period,
-      null,
-      { companyIds },
-    );
-    const exportRows = configurableReportExportRows(data);
+    const sections = evaluateReturnCustomReport(db, customReport, period, companyIds);
+    const exportRows = sections.flatMap((sec, idx) => {
+      const secRows = configurableReportExportRows(sec.data);
+      if (sections.length === 1) return secRows;
+      const head = [t(sec.section?.name ?? customReport.name), ...(secRows[0]?.slice(1) ?? [])];
+      return [...(idx > 0 ? [[]] : []), head, ...secRows.slice(1)];
+    });
+    const firstData = sections[0]?.data;
+    const xlsxColTypes = [
+      'text',
+      ...(firstData?.columnMeta
+        ? firstData.columnMeta.map((col) => (['monetary', 'integer', 'float'].includes(col.figure_type ?? 'monetary') ? 'number' : 'text'))
+        : (firstData?.headers ?? []).map(() => 'number')),
+    ];
     return (
       <div className="list-wrap">
         <div className="row" style={{ marginBottom: 8 }}>
           <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, exportRows)}>{t('Export CSV')}</button>
-          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, columnTypes: ['text', ...(data.headers ?? []).map(() => 'number')] })}>{t('Export XLSX')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, columnTypes: xlsxColTypes })}>{t('Export XLSX')}</button>
         </div>
-        <table className="list report">
-          <thead>
-            <tr>
-              <th>{t(customReport.name)}</th>
-              {(data.headers ?? []).map((h, idx) => <th key={idx} className="num">{t(h)}</th>)}
-            </tr>
-          </thead>
-          <tbody>
-            {(data.rows ?? []).map((row, idx) => (
-              <tr key={row.code || row.id || idx} className={row.strong ? 'rep-total strong' : 'rep-detail'}>
-                <td style={{ paddingInlineStart: `${(Number(row.depth) || 0) * 16 + 8}px` }}>{t(row.name)}</td>
-                {(row.values ?? []).map((val, vIdx) => (
-                  <td key={vIdx} className="num">{val == null ? '' : fmtMoney(val)}</td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {sections.map((sec, sIdx) => {
+          const data = sec.data;
+          const sectionTitle = sec.section?.name ?? customReport.name;
+          return (
+            <div key={sec.section?.id ?? `sec-${sIdx}`} style={sIdx > 0 ? { marginTop: 16 } : undefined}>
+              {sections.length > 1 && <h4>{t(sectionTitle)}</h4>}
+              <table className="list report">
+                <thead>
+                  <tr>
+                    <th>{t(sectionTitle)}</th>
+                    {(data.headers ?? []).map((h, idx) => {
+                      const col = data.columnMeta?.[idx];
+                      const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                      return <th key={idx} className={isNum ? 'num' : undefined}>{t(h)}</th>;
+                    })}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(data.rows ?? []).map((row, idx) => (
+                    <tr key={row.code || row.id || idx} className={row.strong ? 'rep-total strong' : 'rep-detail'}>
+                      <td style={{ paddingInlineStart: `${(Number(row.depth) || 0) * 16 + 8}px` }}>{t(row.name)}</td>
+                      {(row.values ?? []).map((val, vIdx) => {
+                        const col = data.columnMeta?.[vIdx];
+                        const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                        const formatted = formatReportColumnValue(val, col ?? { figure_type: 'monetary' }, {
+                          lang: uiLang,
+                          formatMonetary: fmtMoney,
+                        });
+                        return <td key={vIdx} className={isNum ? 'num' : undefined}>{formatted}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })}
       </div>
     );
   }

@@ -50,7 +50,7 @@ test('invoice account onchange preserves a manually entered unit price', () => {
 });
 
 test('submission revalidates tax entries posted after review', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const made = create(db, 'account.return', { name: 'Review race', type_id: type.id, company_id: 1, date_from: '2025-03-01', date_to: '2025-03-31' });
   const actions = models['account.return'].form.buttons;
@@ -65,7 +65,7 @@ test('submission revalidates tax entries posted after review', () => {
 });
 
 test('direct return state writes cannot bypass actions or alter locked fields during transitions', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type')[0];
   const made = create(initial, 'account.return', { name: 'State guard', type_id: type.id, company_id: 1, date_from: '2025-01-01', date_to: '2025-01-31' });
   for (const state of ['submitted', 'paid']) {
@@ -81,7 +81,7 @@ test('direct return state writes cannot bypass actions or alter locked fields du
 });
 
 test('sync rejects forged return transitions and accepts linked review, submit, reset and pay', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   db = postEntry(db, { journal: 'MISC', date: '2025-04-15', company: 1, lines: [
     { account: '101401', debit: 14 }, { account: '251000', credit: 14, tax_name: 'VAT' },
@@ -118,7 +118,7 @@ test('sync rejects forged return transitions and accepts linked review, submit, 
 });
 
 test('submission revalidates drafts created after review through form actions', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type')[0];
   const made = create(initial, 'account.return', { name: 'Draft race', type_id: type.id, company_id: 1, date_from: '2025-03-01', date_to: '2025-03-31' });
   const actions = models['account.return'].form.buttons;
@@ -138,7 +138,7 @@ test('a forged tax closing reference cannot bypass a period lock', () => {
 });
 
 test('a return closing cannot post into a globally locked period', () => {
-  let db = write(seed(), 'res.company', 1, { lock_date: '2025-03-31' });
+  let db = write(seed(), 'res.company', 1, { lock_date: '2025-03-31', vat: 'EG-TAX-001', country: 'Egypt' });
   const manualJournal = create(db, 'account.journal', { name: 'Lock test journal', code: 'LOCKTEST', type: 'general', company_id: 1 });
   db = manualJournal.db;
   const bank = search(db, 'account.account').find((a) => a.code === '101401');
@@ -160,7 +160,7 @@ test('a return closing cannot post into a globally locked period', () => {
 });
 
 test('sync round trips preserve manual locks and reset returns in lock order', () => {
-  let db = write(seed(), 'res.company', 1, { lock_date: '2024-12-31' });
+  let db = write(seed(), 'res.company', 1, { lock_date: '2024-12-31', vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const actions = models['account.return'].form.buttons;
   const run = (label, id) => { const next = actions.find((action) => action.label === label).run(db, read(db, 'account.return', id)).db; db = applyDiff(db, diffDb(db, next), { isAdmin: true }); };
@@ -191,8 +191,8 @@ test('sync round trips preserve manual locks and reset returns in lock order', (
 });
 
 test('tax return locks and resets are isolated by company through synced actions', () => {
-  let db = seed();
-  const company = createCompany(db, { name: 'Second company' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
+  const company = createCompany(db, { name: 'Second company', vat: 'EG-TAX-002', country: 'Egypt' });
   db = company.db;
   const authority = create(db, 'res.partner', { name: 'Second company tax authority' });
   db = authority.db;
@@ -333,8 +333,8 @@ test('journal entries sync with exact, shared and other-company account fallback
 });
 
 test('tax return actions post closing and payment to the company chart when account codes repeat', () => {
-  let db = seed();
-  const company = createCompany(db, { name: 'Separate chart company' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
+  const company = createCompany(db, { name: 'Separate chart company', vat: 'EG-TAX-003', country: 'Egypt' });
   db = company.db;
   const accounts = {
     '251000': accountId(db, '251000', company.id),
@@ -470,7 +470,7 @@ test('return generation and deadlines: seeds VAT return type and generates missi
 });
 
 test('review checks for draft entries and unbalanced tax accounts', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const { db: withReturns, created } = generateReturns(db, vatType.id);
   const ret = created[0];
@@ -495,7 +495,7 @@ test('review checks for draft entries and unbalanced tax accounts', () => {
 });
 
 test('the closing entry line-level assertions: moves tax balances, sets partner on payable, and books rounding line', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const from = '2026-05-01';
   const to = '2026-05-20';
@@ -510,6 +510,7 @@ test('the closing entry line-level assertions: moves tax balances, sets partner 
   // Create a vendor bill with purchase tax
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: 2, invoice_date: from,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [invoiceLine(db, 'VAT 14%', 'purchase', { price_unit: 50 })], // 14% of 50 = 7.00
   });
   db = postMove(bill.db, bill.id);
@@ -558,7 +559,7 @@ test('the closing entry line-level assertions: moves tax balances, sets partner 
 });
 
 test('stale totals: review and submit refresh total_amount_to_pay from latest ledger/report', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const from = '2026-06-01';
   const to = '2026-06-30';
@@ -612,7 +613,7 @@ test('stale totals: review and submit refresh total_amount_to_pay from latest le
 });
 
 test('company isolation: tax report, journal items, and closing entries isolate by company', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return' && (t.company_id ?? 1) === 1);
   const from = '2026-07-01';
   const to = '2026-07-20';
@@ -625,7 +626,7 @@ test('company isolation: tax report, journal items, and closing entries isolate 
   db = postMove(inv1.db, inv1.id);
 
   // Ensure Company 2 exists and post invoice in Company 2 (500 tax)
-  const co2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'Company Two' });
+  const co2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'Company Two', vat: 'EG-TAX-002', country: 'Egypt' });
   db = co2.db;
   const inv2 = create(db, 'account.move', {
     company_id: co2.id, move_type: 'out_invoice', partner_id: 1, invoice_date: from,
@@ -669,7 +670,7 @@ test('company isolation: tax report, journal items, and closing entries isolate 
 });
 
 test('tax payment settles tax obligation without settling unrelated open vendor bills', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const partner = search(db, 'res.partner')[0];
   db = create(db, 'res.partner.bank', { partner_id: partner.id, account_number: 'TAX BANK' }).db;
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
@@ -727,7 +728,7 @@ test('tax payment settles tax obligation without settling unrelated open vendor 
 });
 
 test('direct-pay return refreshes and settles its closing obligation', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   db = create(db, 'res.partner.bank', { partner_id: type.payment_partner_id, account_number: 'DIRECT TAX BANK' }).db;
   db = write(db, 'account.return.type', type.id, { states_workflow: 'generic_state_only_pay' });
@@ -754,7 +755,7 @@ test('direct-pay return refreshes and settles its closing obligation', () => {
 });
 
 test('negative return: posts debit to tax receivable and registers inbound payment refund', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const partner = search(db, 'res.partner')[0];
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   db = write(db, 'account.return.type', vatType.id, { payment_partner_id: partner.id });
@@ -764,6 +765,7 @@ test('negative return: posts debit to tax receivable and registers inbound payme
   // Vendor bill with 140 tax
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: partner.id, invoice_date: from,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [invoiceLine(db, 'VAT 14%', 'purchase', { price_unit: 1000 })],
   });
   db = postMove(bill.db, bill.id);
@@ -818,7 +820,7 @@ test('negative return: posts debit to tax receivable and registers inbound payme
 });
 
 test('manual locks are preserved and prevent closing cancellation inside their period', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
 
   // 1. Pre-existing manual lock date preserved on reset
@@ -862,7 +864,7 @@ test('manual locks are preserved and prevent closing cancellation inside their p
 });
 
 test('states workflow transitions and immutability of submitted/paid returns', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((type) => type.name === 'VAT Return' && (type.company_id ?? 1) === 1);
 
   // Workflow: generic_state_review_submit
@@ -1551,7 +1553,7 @@ test('company tax periodicity setting, start date, and period generation', () =>
 });
 
 test('review and submit use posted tax balances rather than re-deriving source lines', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const saleTax = search(db, 'account.account').find((a) => a.code === '251000');
   const receivable = search(db, 'account.account').find((a) => a.code === '121000');
@@ -1580,7 +1582,7 @@ test('review and submit use posted tax balances rather than re-deriving source l
 });
 
 test('review and submit accept invoice rounding booked on the largest tax', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const rounding = create(db, 'account.cash.rounding', { name: 'Round up to five cents', rounding: 0.05, rounding_method: 'UP', strategy: 'biggest_tax' });
   const inv = create(rounding.db, 'account.move', { move_type: 'out_invoice', partner_id: 1, company_id: 1,
@@ -1600,7 +1602,7 @@ test('review and submit accept invoice rounding booked on the largest tax', () =
 });
 
 test('tax review uses posted foreign-currency journal amounts after rates change', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const currency = create(db, 'res.currency', { name: 'TAX-FOREIGN', rate_ids: [{ date: '2020-01-01', rate: 2 }] });
   const type = search(currency.db, 'account.return.type')[0];
   const invoice = create(currency.db, 'account.move', { move_type: 'out_invoice', partner_id: 1, company_id: 1, currency_id: currency.id, invoice_date: '2020-05-15',
@@ -1628,7 +1630,7 @@ test('tax review uses posted foreign-currency journal amounts after rates change
 });
 
 test('unbalanced tax account ledger check in review and relational fields', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const from = '2026-08-01';
   const to = '2026-08-31';
@@ -1669,7 +1671,7 @@ test('unbalanced tax account ledger check in review and relational fields', () =
 });
 
 test('submit applies a tax-only lock to taxed invoices and tax account entries', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const pastStart = '2026-01-01';
   const pastEnd = '2026-01-31';
@@ -1707,7 +1709,7 @@ test('submit applies a tax-only lock to taxed invoices and tax account entries',
 });
 
 test('reset rules: reset to draft cancels closing move and unlocks, but is forbidden after pay', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
   const periodTo = '2026-02-28';
   const retRes = create(db, 'account.return', {
@@ -1796,7 +1798,7 @@ test('i18n has no duplicate keys in Arabic translations', async () => {
 });
 
 test('closing and payment entries on tax accounts do not fail subsequent or overlapping reviews or pollute tax reports', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const partner = search(db, 'res.partner')[0];
   db = create(db, 'res.partner.bank', { partner_id: partner.id, account_number: 'TAX-BANK-001' }).db;
   const vatType = search(db, 'account.return.type').find((t) => t.name === 'VAT Return');
@@ -1817,6 +1819,7 @@ test('closing and payment entries on tax accounts do not fail subsequent or over
     partner_id: partner.id,
     company_id: 1,
     invoice_date: '2025-01-15',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [invoiceLine(db, 'VAT 14%', 'purchase', { price_unit: 400 })],
   });
   db = postMove(bill.db, bill.id);

@@ -230,17 +230,29 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   }
   const rows = [[t('Report Lines'), ...headerLabels]];
   const formatExportCell = (v, index) => {
-    if (v == null) return '';
+    if (v == null || v === '') return '';
     const col = columnMeta?.[index];
-    if (!col) return scaledReportAmount(v, unit);
+    if (!col) {
+      const num = Number(v);
+      return Number.isFinite(num) ? scaledReportAmount(num, unit) : String(v);
+    }
     const figureType = col.figure_type ?? 'monetary';
     if (col.blank_if_zero) {
       if (NUMERIC_FIGURE_TYPES.has(figureType) && Number(v) === 0) return '';
       if (figureType === 'boolean' && !v) return '';
     }
-    if (figureType === 'monetary') return scaledReportAmount(v, unit);
-    if (figureType === 'integer') return Math.round(Number(v));
-    if (figureType === 'float') return Number(v);
+    if (figureType === 'monetary') {
+      const num = Number(v);
+      return Number.isFinite(num) ? scaledReportAmount(num, unit) : String(v);
+    }
+    if (figureType === 'integer') {
+      const num = Number(v);
+      return Number.isFinite(num) ? Math.round(num) : String(v);
+    }
+    if (figureType === 'float') {
+      const num = Number(v);
+      return Number.isFinite(num) ? num : String(v);
+    }
     return formatReportColumnValue(v, col, { unit });
   };
   const formatVariance = (variance) => (

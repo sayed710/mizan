@@ -1,6 +1,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
@@ -15,15 +16,20 @@ import { taxSnapshot } from './models/taxes.js';
 import { readXlsx } from './xlsx.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { translate } from './i18n.js';
+import { formatReportColumnValue, isReportAvailable, NUMERIC_FIGURE_TYPES } from './models/configurableReports.js';
 import {
   buildReturnAllXlsxRows,
   computeAuditChecks,
   computeReturnChecks,
   defaultCheckReviewStatus,
+  evaluateReturnCustomReport,
   exportReturnAllXlsx,
+  formatCheckMessage,
+  isAuditReturnForm,
   markReturnAsCompleted,
   payReturn,
   refreshReturnChecks,
+  resolveReturnCustomReport,
   reviewReturn,
   setReturnCheckReviewStatus,
   submitReturn,
@@ -382,27 +388,27 @@ test('all standard automatic checks detect offending records with counts and pas
 
   assert.equal(byName('Bank Matching').status, 'warning');
   assert.equal(byName('Bank Matching').review_status, 'anomaly');
-  assert.match(byName('Bank Matching').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('Bank Matching')), /\b1\b/);
 
   assert.equal(byName('Bill attachments').status, 'failed');
   assert.equal(byName('Bill attachments').review_status, 'anomaly');
-  assert.match(byName('Bill attachments').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('Bill attachments')), /\b1\b/);
 
   assert.equal(byName('Company data').status, 'failed');
   assert.equal(byName('Company data').review_status, 'anomaly');
-  assert.match(byName('Company data').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('Company data')), /\b1\b/);
 
   assert.equal(byName('Draft Entries').status, 'warning');
   assert.equal(byName('Draft Entries').review_status, 'anomaly');
-  assert.match(byName('Draft Entries').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('Draft Entries')), /\b1\b/);
 
   assert.equal(byName('No negative amount in VAT report').status, 'failed');
   assert.equal(byName('No negative amount in VAT report').review_status, 'anomaly');
-  assert.match(byName('No negative amount in VAT report').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('No negative amount in VAT report')), /\b1\b/);
 
   assert.equal(byName('Taxes and countries matching').status, 'failed');
   assert.equal(byName('Taxes and countries matching').review_status, 'anomaly');
-  assert.match(byName('Taxes and countries matching').message, /\b1\b/);
+  assert.match(formatCheckMessage(byName('Taxes and countries matching')), /\b1\b/);
 
   // Audit return: Bank Matching must be 'failed' (not 'warning')
   const auditChecks = computeAuditChecks(db, { company_id: 1, date_from: from, date_to: to });
@@ -429,6 +435,7 @@ test('all standard automatic checks detect offending records with counts and pas
     company_id: 1,
     res_model: 'account.move',
     res_id: bill1.id,
+    file: 'JVBERi0xLjQK',
   }).db;
   // Fix Company data
   db = write(db, 'res.company', 1, { vat: 'EG-123456', country: 'Egypt' });
@@ -666,7 +673,7 @@ test('return type report_id and country_id, Tax Report tab uses type report_id, 
 });
 
 test('Mark as Completed sets is_completed in the payment step without creating a payment', () => {
-  let db = seed();
+  let db = setupCleanCompanyEnv(seed()).db;
   const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
   const ret = create(db, 'account.return', {
     name: 'Advance Payment VAT',
@@ -765,4 +772,753 @@ test('migration 95 backfills check review_status and return type fields, and Ara
     assert.notEqual(ar, key);
     assert.match(ar, /[\u0600-\u06FF]/);
   }
+});
+
+test('Fixes 1+2: anomaly gate recomputes from ledger on every transition out of draft and blocks forged/empty checks', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const directType = create(db, 'account.return.type', {
+    name: 'Direct Pay Tax',
+    category: 'account_return',
+    company_id: 1,
+    states_workflow: 'generic_state_only_pay',
+  });
+  db = directType.db;
+
+  // Posted unattached vendor bill in period makes automatic ledger check 'Bill attachments' fail -> anomaly
+  const bill1 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-01-15',
+    invoice_line_ids: [{ qty: 1, price_unit: 100 }],
+  });
+  db = postMove(bill1.db, bill1.id);
+
+  const r1 = create(db, 'account.return', {
+    name: 'Gate Direct Return',
+    type_id: directType.id,
+    company_id: 1,
+    date_from: '2029-01-01',
+    date_to: '2029-01-31',
+  });
+  db = r1.db;
+
+  // Clearing checks or forging passing checks via applyDiff cannot bypass new -> reviewed, nor direct pay via payReturn
+  const forgedClearReview = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === r1.id ? { ...r, state: 'reviewed', checks: [] } : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedClearReview), { isAdmin: true }), /anomaly/i);
+
+  const forgedPassReview = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === r1.id
+          ? { ...r, state: 'reviewed', checks: [{ name: 'Bill attachments', status: 'passed', review_status: 'reviewed', message: 'All posted vendor bills have attachments' }] }
+          : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedPassReview), { isAdmin: true }), /anomaly/i);
+  assert.throws(() => reviewReturn(db, r1.id), /anomaly/i);
+  assert.throws(() => payReturn(db, r1.id), /anomaly/i);
+
+  // Approve the Bill attachments anomaly -> review succeeds, then new ledger anomaly introduced after review blocks direct pay!
+  db = refreshReturnChecks(db, r1.id);
+  const idx = read(db, 'account.return', r1.id).checks.findIndex((c) => c.name === 'Bill attachments');
+  db = setReturnCheckReviewStatus(db, r1.id, idx, 'reviewed');
+  db = reviewReturn(db, r1.id);
+  assert.equal(read(db, 'account.return', r1.id).state, 'reviewed');
+
+  // Add second unattached posted bill -> Bill attachments params/count changes in ledger -> direct pay blocks!
+  const bill2 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-01-20',
+    invoice_line_ids: [{ qty: 1, price_unit: 50 }],
+  });
+  db = postMove(bill2.db, bill2.id);
+  assert.throws(() => payReturn(db, r1.id), /anomaly/i);
+
+  const r2 = create(db, 'account.return', {
+    name: 'Gate Standard Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-01-01',
+    date_to: '2029-01-31',
+  });
+  db = refreshReturnChecks(r2.db, r2.id);
+  const idx2 = read(db, 'account.return', r2.id).checks.findIndex((c) => c.name === 'Bill attachments');
+  db = setReturnCheckReviewStatus(db, r2.id, idx2, 'reviewed');
+  db = reviewReturn(db, r2.id);
+  // New anomaly added while reviewed: reviewed -> submitted must block!
+  const bill3 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-01-22',
+    invoice_line_ids: [{ qty: 1, price_unit: 40 }],
+  });
+  db = postMove(bill3.db, bill3.id);
+  assert.throws(() => submitReturn(db, r2.id), /anomaly/i);
+  const forgedSubmit = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === r2.id ? { ...r, state: 'submitted', checks: [] } : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedSubmit), { isAdmin: true }), /anomaly/i);
+});
+
+test('Fix 3: custom-report figures on a return exclude tax closing/payment entries and select by taxable supply date', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const salesTax = search(db, 'account.tax').find((t) => (t.company_id ?? 1) === 1 && t.type_tax_use === 'sale' && t.amount > 0);
+  const revId = accountId(db, '400000', 1);
+
+  // Invoice dated in Jan, taxable_supply_date in Feb 2029 -> belongs to Feb return, NOT Jan!
+  const invFebSupply = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2029-01-28',
+    taxable_supply_date: '2029-02-05',
+    invoice_line_ids: [{ qty: 1, price_unit: 1000, ...taxSnapshot(salesTax) }],
+  });
+  db = postMove(invFebSupply.db, invFebSupply.id);
+
+  // Create an earlier return whose closing_move_ids and is_tax_payment move fall inside Feb 2029 on revenue -> must be excluded!
+  const closingEntry = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2029-02-15',
+    ref: 'Closing Exclusion',
+    lines: [
+      { account: '101401', debit: 500 },
+      { account: '400000', credit: 500 },
+    ],
+  });
+  db = closingEntry.db;
+  const dummyType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const dummyRet = create(db, 'account.return', {
+    name: 'Prior Settled Return',
+    type_id: dummyType.id,
+    company_id: 1,
+    date_from: '2028-12-01',
+    date_to: '2028-12-31',
+    closing_move_ids: [closingEntry.id],
+  });
+  db = dummyRet.db;
+  db = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (
+        m.id === closingEntry.id ? { ...m, tax_return_id: dummyRet.id } : m
+      )),
+    },
+  };
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2029-02-20',
+    ref: 'Tax Payment Exclusion',
+    is_tax_payment: true,
+    tax_return_id: dummyRet.id,
+    lines: [
+      { account: '101401', debit: 300 },
+      { account: '400000', credit: 300 },
+    ],
+  }).db;
+
+  const rep = create(db, 'account.report', {
+    name: 'Scoped Tax Report',
+    availability_condition: 'always',
+    column_ids: [{ name: 'Revenue', expression_label: 'bal', figure_type: 'monetary' }],
+  });
+  db = rep.db;
+  const repLine = create(db, 'account.report.line', {
+    report_id: rep.id,
+    name: 'Sales Revenue',
+    code: 'SALES_REV',
+    company_id: 1,
+  });
+  db = create(repLine.db, 'account.report.expression', {
+    report_line_id: repLine.id,
+    label: 'bal',
+    engine: 'domain',
+    formula: JSON.stringify([['account_id', '=', revId]]),
+    subformula: '-sum',
+    company_id: 1,
+  }).db;
+
+  const rt = create(db, 'account.return.type', {
+    name: 'Scoped Report Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: rep.id,
+  });
+  db = rt.db;
+  const retJan = create(db, 'account.return', {
+    name: 'Jan Scoped Return',
+    type_id: rt.id,
+    company_id: 1,
+    date_from: '2029-01-01',
+    date_to: '2029-01-31',
+  });
+  db = retJan.db;
+  const retFeb = create(db, 'account.return', {
+    name: 'Feb Scoped Return',
+    type_id: rt.id,
+    company_id: 1,
+    date_from: '2029-02-01',
+    date_to: '2029-02-28',
+  });
+  db = retFeb.db;
+
+  const repObj = read(db, 'account.report', rep.id);
+  const janEval = evaluateReturnCustomReport(db, repObj, { from: '2029-01-01', to: '2029-01-31' }, [1]);
+  const febEval = evaluateReturnCustomReport(db, repObj, { from: '2029-02-01', to: '2029-02-28' }, [1]);
+  assert.equal(janEval[0].data.rows[0].values[0], 0);
+  assert.equal(febEval[0].data.rows[0].values[0], 1000);
+});
+
+test('Fix 4: audit return FormView keeps editable one2many Checks grid and newLine keeps review_status todo', async () => {
+  const newCheckLine = models['account.return'].fields.checks.newLine({});
+  assert.equal(newCheckLine.review_status, 'todo');
+
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => t.category === 'account_return' && (t.company_id ?? 1) === 1);
+  const auditTypeRes = create(db, 'account.return.type', {
+    name: 'Audit Working File Type',
+    category: 'audit',
+    states_workflow: 'generic_state_review_submit',
+    company_id: 1,
+  });
+  db = auditTypeRes.db;
+  const auditType = read(db, 'account.return.type', auditTypeRes.id);
+
+  const taxRet = create(db, 'account.return', {
+    name: 'UI Tax Return Checks',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-03-01',
+    date_to: '2029-03-31',
+    checks: [{ name: 'Manual Check', status: 'pending', review_status: 'todo', message: 'Pending' }],
+  });
+  db = taxRet.db;
+  const auditRet = create(db, 'account.return', {
+    name: 'UI Audit Return Checks',
+    type_id: auditType.id,
+    audit_status: 'ongoing',
+    company_id: 1,
+    date_from: '2029-03-01',
+    date_to: '2029-03-31',
+    checks: [{ name: 'Audit Procedure', status: 'pending', review_status: 'todo', message: 'Pending' }],
+  });
+  db = auditRet.db;
+
+  assert.equal(isAuditReturnForm(read(db, 'account.return', auditRet.id), db), true);
+  assert.equal(isAuditReturnForm(read(db, 'account.return', taxRet.id), db), false);
+
+  const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
+  const { initStore, commit } = await import('./store.js');
+  const { FormView } = await import('./views/FormView.jsx');
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await initStore();
+  await React.act(async () => commit(db));
+
+  const leaf = { model: 'account.return', label: 'Tax Returns' };
+  const renderReturn = async (recId) => {
+    const host = makeEl('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    await React.act(async () => {
+      root.render(React.createElement(FormView, {
+        leaf,
+        id: String(recId),
+        base: '#/accounting/tax-returns',
+        params: new URLSearchParams(),
+      }));
+    });
+    const checksTab = find(host, (n) => n.tagName === 'BUTTON' && textOf(n).trim() === 'Checks');
+    assert.ok(checksTab);
+    await React.act(async () => { props(checksTab).onClick(); });
+    return host;
+  };
+
+  // Tax Return Checks tab -> uses ReturnChecksPanel (.return-checks-grid / .return-check-card)
+  const taxHost = await renderReturn(taxRet.id);
+  assert.ok(find(taxHost, (n) => String(props(n)?.className ?? '').includes('return-checks-grid')));
+
+  // Audit Return Checks tab -> renders standard editable one2many Lines grid (not ReturnChecksPanel)
+  const auditHost = await renderReturn(auditRet.id);
+  assert.equal(find(auditHost, (n) => String(props(n)?.className ?? '').includes('return-checks-grid')), null);
+  assert.ok(find(auditHost, (n) => n.tagName === 'TABLE'));
+});
+
+test('Fix 5 & Fix 6: reviewed/supervised persists only on identical result and resets on change; non-manager cannot set/keep supervised on changed check', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const auditTypeRes = create(db, 'account.return.type', {
+    name: 'Audit Stability Type',
+    category: 'audit',
+    states_workflow: 'generic_state_review_submit',
+    company_id: 1,
+  });
+  db = auditTypeRes.db;
+  const auditType = read(db, 'account.return.type', auditTypeRes.id);
+
+  // Create a draft entry so ledger produces a real anomaly
+  const draft1 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2029-04-05',
+    invoice_line_ids: [{ qty: 1, price_unit: 100 }],
+  });
+  db = draft1.db;
+
+  const ret = create(db, 'account.return', {
+    name: 'Status Stability Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-04-01',
+    date_to: '2029-04-30',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+  const draftIdx = read(db, 'account.return', ret.id).checks.findIndex((c) => c.name === 'Draft Entries');
+  db = setReturnCheckReviewStatus(db, ret.id, draftIdx, 'supervised', { isAdmin: true });
+
+  // Fix 6: Refresh Checks keeps 'supervised' when Draft Entries result is identical
+  db = refreshReturnChecks(db, ret.id);
+  let draftCheck = read(db, 'account.return', ret.id).checks.find((c) => c.name === 'Draft Entries');
+  assert.equal(draftCheck.review_status, 'supervised');
+
+  // Fix 5 (direct check field edits reset reviewed/supervised to default)
+  const changedMsg = write(db, 'account.return', ret.id, {
+    checks: read(db, 'account.return', ret.id).checks.map((c) => (
+      c.name === 'Draft Entries' ? { ...c, message: 'Tampered message' } : c
+    )),
+  });
+  assert.equal(read(changedMsg, 'account.return', ret.id).checks.find((c) => c.name === 'Draft Entries').review_status, 'anomaly');
+
+  // Change status / name via write resets supervised -> default
+  const changedStatus = write(db, 'account.return', ret.id, {
+    checks: read(db, 'account.return', ret.id).checks.map((c) => (
+      c.name === 'Draft Entries' ? { ...c, status: 'pending' } : c
+    )),
+  });
+  assert.equal(read(changedStatus, 'account.return', ret.id).checks.find((c) => c.name === 'Draft Entries').review_status, 'todo');
+
+  // Non-manager cannot set or keep 'supervised' on a changed check via applyDiff
+  const nonMgrKeepSupervised = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === ret.id
+          ? {
+              ...r,
+              checks: r.checks.map((c) => (
+                c.name === 'Draft Entries' ? { ...c, message: 'Different message', review_status: 'supervised' } : c
+              )),
+            }
+          : r
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, nonMgrKeepSupervised), { isAdmin: false }),
+    /supervised|Only accounting managers|default review status/i,
+  );
+
+  // Add second draft entry -> Refresh Checks sees different params/count -> resets supervised -> anomaly
+  db = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2029-04-12',
+    invoice_line_ids: [{ qty: 1, price_unit: 75 }],
+  }).db;
+  db = refreshReturnChecks(db, ret.id);
+  draftCheck = read(db, 'account.return', ret.id).checks.find((c) => c.name === 'Draft Entries');
+  assert.equal(draftCheck.params.count, 2);
+  assert.equal(draftCheck.review_status, 'anomaly');
+
+  // Fix 6 for Audit Mark as Done button: keeps unchanged supervised, resets changed check
+  const auditRet = create(db, 'account.return', {
+    name: 'Audit Stability Return',
+    type_id: auditType.id,
+    audit_status: 'ongoing',
+    company_id: 1,
+    date_from: '2029-04-01',
+    date_to: '2029-04-30',
+  });
+  db = refreshReturnChecks(auditRet.db, auditRet.id);
+  const companyIdx = read(db, 'account.return', auditRet.id).checks.findIndex((c) => c.name === 'Company data');
+  db = setReturnCheckReviewStatus(db, auditRet.id, companyIdx, 'supervised', { isAdmin: true });
+  const doneBtn = models['account.return'].form.buttons.find((b) => b.label === 'Mark as Done');
+  const afterDone = doneBtn.run(db, read(db, 'account.return', auditRet.id)).db;
+  assert.equal(
+    read(afterDone, 'account.return', auditRet.id).checks.find((c) => c.name === 'Company data').review_status,
+    'supervised',
+  );
+  assert.equal(
+    read(afterDone, 'account.return', auditRet.id).checks.find((c) => c.name === 'Draft Entries').review_status,
+    'anomaly',
+  );
+});
+
+test('Fix 7: Bill attachments check requires a real file (empty document request does not count)', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const bill = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-05-10',
+    invoice_line_ids: [{ qty: 1, price_unit: 200 }],
+  });
+  db = postMove(bill.db, bill.id);
+
+  // Empty document request attached to the bill must NOT satisfy Bill attachments
+  const reqDoc = create(db, 'documents.document', {
+    name: 'Requested Invoice Scan',
+    folder: 'finance',
+    company_id: 1,
+    res_model: 'account.move',
+    res_id: bill.id,
+    is_request: true,
+    file: 'placeholder',
+  });
+  db = reqDoc.db;
+  // Also an ordinary document without file must NOT count
+  const emptyDoc = create(db, 'documents.document', {
+    name: 'Empty Placeholder',
+    folder: 'finance',
+    company_id: 1,
+    res_model: 'account.move',
+    res_id: bill.id,
+  });
+  db = emptyDoc.db;
+
+  let checks = computeReturnChecks(db, { company_id: 1, date_from: '2029-05-01', date_to: '2029-05-31' });
+  assert.equal(checks.find((c) => c.name === 'Bill attachments').status, 'failed');
+
+  // Attach real file -> passes
+  db = write(db, 'documents.document', emptyDoc.id, { file: 'JVBERi0xLjQK' });
+  checks = computeReturnChecks(db, { company_id: 1, date_from: '2029-05-01', date_to: '2029-05-31' });
+  assert.equal(checks.find((c) => c.name === 'Bill attachments').status, 'passed');
+});
+
+test('Fix 8: Company data requires a real res.country and Taxes/countries check compares against it', () => {
+  let db = seed();
+  db = write(db, 'res.company', 1, { vat: 'XX-123', country: 'Atlantis' });
+  let checks = computeReturnChecks(db, { company_id: 1, date_from: '2029-06-01', date_to: '2029-06-30' });
+  assert.equal(checks.find((c) => c.name === 'Company data').status, 'failed');
+
+  // Resolve to real Egypt res.country + post a Saudi-taxed invoice -> Company data passes, Taxes & countries fails
+  db = setupCleanCompanyEnv(db, { countryName: 'Egypt', vat: 'EG-123' }).db;
+  const ksaCountry = search(db, 'res.country').find((c) => c.code === 'SA' || c.name === 'Saudi Arabia');
+  assert.ok(ksaCountry);
+  const foreignTax = create(db, 'account.tax', {
+    name: 'Foreign VAT 15%',
+    type_tax_use: 'sale',
+    amount: 15,
+    country_id: ksaCountry.id,
+    company_id: 1,
+  });
+  db = foreignTax.db;
+  const inv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2029-06-15',
+    invoice_line_ids: [{ qty: 1, price_unit: 100, ...taxSnapshot(read(db, 'account.tax', foreignTax.id)) }],
+  });
+  db = postMove(inv.db, inv.id);
+
+  checks = computeReturnChecks(db, { company_id: 1, date_from: '2029-06-01', date_to: '2029-06-30' });
+  assert.equal(checks.find((c) => c.name === 'Company data').status, 'passed');
+  assert.equal(checks.find((c) => c.name === 'Taxes and countries matching').status, 'failed');
+});
+
+test('Fix 9, Fix 10 & Fix 11: figure_type formatting, non-numeric safety, monetary-only negative check, and composite sections', async () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2029-07-10',
+    lines: [
+      { account: '101401', debit: 250 },
+      { account: '400000', credit: 250 },
+    ],
+  }).db;
+
+  const createStoredReport = (name, columns, lines) => {
+    const rep = create(db, 'account.report', {
+      name,
+      availability_condition: 'always',
+      column_ids: columns,
+    });
+    db = rep.db;
+    for (const l of lines) {
+      const ln = create(db, 'account.report.line', {
+        report_id: rep.id,
+        name: l.name,
+        code: l.code,
+        company_id: 1,
+      });
+      db = ln.db;
+      for (const ex of l.expressions) {
+        db = create(db, 'account.report.expression', {
+          report_line_id: ln.id,
+          company_id: 1,
+          ...ex,
+        }).db;
+      }
+    }
+    return rep.id;
+  };
+
+  const repSec1Id = createStoredReport(
+    'Section One Report',
+    [
+      { name: 'Tax Amount', expression_label: 'tax_amt', figure_type: 'monetary' },
+      { name: 'Rate Pct', expression_label: 'pct', figure_type: 'percentage' },
+      { name: 'Count', expression_label: 'cnt', figure_type: 'integer' },
+      { name: 'ZeroBlank', expression_label: 'zb', figure_type: 'float', blank_if_zero: true },
+      { name: 'Flag', expression_label: 'flg', figure_type: 'boolean' },
+    ],
+    [
+      {
+        name: 'Line One',
+        code: 'L1',
+        expressions: [
+          { label: 'tax_amt', engine: 'account_codes', formula: '101401' }, // +250 monetary
+          { label: 'pct', engine: 'aggregation', formula: 'L1.tax_amt * -0.02' }, // -5 non-monetary: must NOT fail negative check!
+          { label: 'cnt', engine: 'aggregation', formula: 'L1.tax_amt / 250 * 4' }, // 4
+          { label: 'zb', engine: 'aggregation', formula: 'L1.tax_amt * 0' }, // 0 -> blank
+          { label: 'flg', engine: 'aggregation', formula: 'L1.tax_amt / 250' }, // 1 -> Yes
+        ],
+      },
+    ],
+  );
+
+  const repSec2Id = createStoredReport(
+    'Section Two Report',
+    [{ name: 'Tax Amount', expression_label: 'tax_amt', figure_type: 'monetary' }],
+    [
+      {
+        name: 'Line Two',
+        code: 'L2',
+        expressions: [{ label: 'tax_amt', engine: 'account_codes', formula: '400000' }], // -250 negative monetary inside 2nd section!
+      },
+    ],
+  );
+
+  // First test single report (non-monetary negative -5 does NOT trigger negative check; formatting works for non-numeric text)
+  assert.ok(NUMERIC_FIGURE_TYPES.has('monetary'));
+  assert.equal(formatReportColumnValue('N/A', { figure_type: 'percentage' }), 'N/A');
+  assert.equal(formatReportColumnValue('N/A', { figure_type: 'monetary' }), 'N/A');
+  assert.equal(formatReportColumnValue(12.5, { figure_type: 'percentage' }), '12.5%');
+
+  const rtSingle = create(db, 'account.return.type', {
+    name: 'Single Custom Report Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: repSec1Id,
+  });
+  db = rtSingle.db;
+  const retSingle = create(db, 'account.return', {
+    name: 'Single Formatting Return',
+    type_id: rtSingle.id,
+    company_id: 1,
+    date_from: '2029-07-01',
+    date_to: '2029-07-31',
+  });
+  db = retSingle.db;
+
+  // Fix 10: negative in percentage column did NOT trigger No negative amount check
+  const singleChecks = computeReturnChecks(db, read(db, 'account.return', retSingle.id));
+  assert.equal(singleChecks.find((c) => c.name === 'No negative amount in VAT report').status, 'passed');
+
+  // Fix 9: TaxReportTable & Export All format columns by figure_type without converting non-numeric text to 0
+  const { makeEl } = setupDom();
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
+  const { TaxReportTable } = await import('./views/Reports.jsx');
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const container = makeEl('div');
+  container.ownerDocument = globalThis.document;
+  const root = createRoot(container);
+  await React.act(async () => {
+    root.render(React.createElement(TaxReportTable, {
+      db,
+      period: { from: '2029-07-01', to: '2029-07-31', company_id: 1 },
+      returnRecord: read(db, 'account.return', retSingle.id),
+    }));
+  });
+  const htmlText = textOf(container);
+  assert.match(htmlText, /-5%/);
+  assert.match(htmlText, /Yes/);
+
+  const singleExport = buildReturnAllXlsxRows(db, read(db, 'account.return', retSingle.id));
+  const dataRow = singleExport.rows.find((r) => String(r[0]).includes('Line One'));
+  assert.equal(dataRow[2], '-5%');
+  assert.equal(dataRow[3], '4');
+  assert.equal(dataRow[4], '');
+  assert.equal(dataRow[5], 'Yes');
+  assert.deepEqual(singleExport.columnTypes, ['text', 'number', 'text', 'number', 'number', 'text']);
+
+  // Fix 11: Composite report (use_sections) evaluates each section for display, export, and negative monetary checks
+  const compositeRep = create(db, 'account.report', {
+    name: 'Composite Tax Report',
+    availability_condition: 'always',
+    use_sections: true,
+    section_report_ids: [repSec1Id, repSec2Id],
+  });
+  db = compositeRep.db;
+  const rtComp = create(db, 'account.return.type', {
+    name: 'Composite Return Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: compositeRep.id,
+  });
+  db = rtComp.db;
+  const retComp = create(db, 'account.return', {
+    name: 'Composite Return',
+    type_id: rtComp.id,
+    company_id: 1,
+    date_from: '2029-07-01',
+    date_to: '2029-07-31',
+  });
+  db = retComp.db;
+
+  const compEval = evaluateReturnCustomReport(db, read(db, 'account.report', compositeRep.id), { from: '2029-07-01', to: '2029-07-31' }, [1]);
+  assert.equal(compEval.length, 2);
+  const compChecks = computeReturnChecks(db, read(db, 'account.return', retComp.id));
+  assert.equal(compChecks.find((c) => c.name === 'No negative amount in VAT report').status, 'failed');
+  assert.equal(compChecks.find((c) => c.name === 'No negative amount in VAT report').params.count, 1);
+
+  const compBytes = exportReturnAllXlsx(db, read(db, 'account.return', retComp.id));
+  const parsedComp = readXlsx(compBytes);
+  assert.ok(parsedComp.rows.some((r) => String(r[0]).includes('Section One Report')));
+  assert.ok(parsedComp.rows.some((r) => String(r[0]).includes('Section Two Report')));
+  assert.ok(parsedComp.rows.some((r) => String(r[0]).includes('Line Two')));
+});
+
+test('Fix 12: return type picker domain, guard, and return evaluation honour isReportAvailable', () => {
+  let db = setupCleanCompanyEnv(seed(), { countryName: 'Egypt', vat: 'EG-12' }).db;
+  const ksaCountry = search(db, 'res.country').find((c) => c.code === 'SA' || c.name === 'Saudi Arabia');
+  const ksaReport = create(db, 'account.report', {
+    name: 'Saudi Only Report',
+    availability_condition: 'country',
+    country_id: ksaCountry.id,
+    column_ids: [{ name: 'Amt', expression_label: 'amt', figure_type: 'monetary' }],
+  });
+  db = ksaReport.db;
+  const ksaLine = create(db, 'account.report.line', {
+    report_id: ksaReport.id,
+    name: 'KSA Box',
+    code: 'KSA',
+    company_id: 1,
+  });
+  db = create(ksaLine.db, 'account.report.expression', {
+    report_line_id: ksaLine.id,
+    label: 'amt',
+    engine: 'account_codes',
+    formula: '400000',
+    company_id: 1,
+  }).db;
+
+  assert.equal(isReportAvailable(db, read(db, 'account.report', ksaReport.id), 1), false);
+  const domainFn = models['account.return.type'].fields.report_id.domain;
+  assert.equal(domainFn(read(db, 'account.report', ksaReport.id), { company_id: 1 }, db), false);
+
+  // Return type guard rejects assigning an unavailable report
+  assert.throws(
+    () => create(db, 'account.return.type', {
+      name: 'Invalid Country Report Type',
+      category: 'account_return',
+      company_id: 1,
+      report_id: ksaReport.id,
+    }),
+    /not available/i,
+  );
+
+  // Even if pre-existing on a record, resolveReturnCustomReport ignores unavailable report for the return's company
+  const cleanType = create(db, 'account.return.type', {
+    name: 'Clean Return Type',
+    category: 'account_return',
+    company_id: 1,
+  });
+  db = cleanType.db;
+  db = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return.type': db.records['account.return.type'].map((rt) => (
+        rt.id === cleanType.id ? { ...rt, report_id: ksaReport.id } : rt
+      )),
+    },
+  };
+  const ret = create(db, 'account.return', {
+    name: 'Unavailable Report Guarded Return',
+    type_id: cleanType.id,
+    company_id: 1,
+    date_from: '2029-08-01',
+    date_to: '2029-08-31',
+  });
+  assert.equal(resolveReturnCustomReport(ret.db, read(ret.db, 'account.return', ret.id)), null);
+});
+
+test('Fix 13 & Fix 14: checks store English templates + params, translate at display/export time, and dark mode CSS sets foreground colors', async () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const draftInv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2029-09-10',
+    invoice_line_ids: [{ qty: 1, price_unit: 100 }],
+  });
+  db = draftInv.db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const ret = create(db, 'account.return', {
+    name: 'I18n Checks Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-09-01',
+    date_to: '2029-09-30',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+  const storedDraft = read(db, 'account.return', ret.id).checks.find((c) => c.name === 'Draft Entries');
+  assert.equal(storedDraft.message, '{count} draft entries found');
+  assert.deepEqual(storedDraft.params, { count: 1 });
+
+  // Translates dynamically to Arabic at display/export time, and legacy literal strings still display verbatim
+  const arText = formatCheckMessage(storedDraft, 'ar');
+  assert.match(arText, /[\u0600-\u06FF]/);
+  assert.match(arText, /1/);
+  assert.equal(formatCheckMessage({ message: 'Legacy stored text' }, 'ar'), 'Legacy stored text');
+
+  // Dark mode CSS variables on return check cards (Fix 14)
+  const css = readFileSync(new URL('./views.css', import.meta.url), 'utf8');
+  assert.match(css, /:root\[data-theme='dark'\]\s+\.return-check-card\.check-card-reviewed/);
+  assert.match(css, /\.return-check-head\s*\{[^}]*color:\s*var\(--text\)/);
+  assert.match(css, /\.return-check-message\s*\{[^}]*color:\s*var\(--muted\)/);
 });

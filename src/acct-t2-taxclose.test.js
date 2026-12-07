@@ -12,7 +12,7 @@ import { taxClosingMatchesReturn, taxClosingSpec } from './models/finance.js';
 import { payReturn, reviewReturn, submitReturn } from './models/taxreturn.js';
 
 function setupTaxClosingEnv(db, { separatePayable = true, configureRounding = true } = {}) {
-  let next = db;
+  let next = write(db, 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(next, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.name === 'VAT Return');
   const profitAcc = search(next, 'account.account').find((a) => (a.company_id ?? 1) === 1 && a.code === '450000')
     ?? create(next, 'account.account', { code: '450991', name: 'Tax Rounding Profit', account_type: 'income_other', company_id: 1 });
@@ -87,6 +87,7 @@ test('item 1: small positive rounding difference books to rounding_profit_accoun
 
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2026-04-12', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Purchase', qty: 1, price_unit: 50, ...taxSnapshot(env.purchTax) }], // 7.00 VAT
   });
   db = postMove(bill.db, bill.id);
@@ -146,6 +147,7 @@ test('item 1: small negative rounding difference (including refund return) books
 
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2026-04-12', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Purchase', qty: 1, price_unit: 100, ...taxSnapshot(env.purchTax) }], // 14.00
   });
   db = postMove(bill.db, bill.id);

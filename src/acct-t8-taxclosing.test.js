@@ -22,7 +22,7 @@ function accountBalanceUpTo(db, accountId, toDate, companyId = 1) {
 }
 
 function setupBaseTaxClosingEnv(db) {
-  let next = db;
+  let next = write(db, 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType = search(next, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.name === 'VAT Return');
 
   const defPayableCreated = create(next, 'account.account', {
@@ -267,6 +267,7 @@ test('TAX-8: two tax groups closing to their own accounts', () => {
   // Post bill with Tax 2: 150 base -> 30.00 input tax on tax2InAcc
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2026-05-12', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Purchase Item', qty: 1, price_unit: 150, ...taxSnapshot(tax2) }],
   });
   db = postMove(bill.db, bill.id);
@@ -450,6 +451,7 @@ test('TAX-13: a repartition line excluded from closing stays out of the closing 
   // Post vendor bill: 100 base -> 10.00 to deductibleVatAcc, 10.00 to nonDeductibleExpenseAcc
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2026-07-10', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Partially Deductible Purchase', qty: 1, price_unit: 100, ...taxSnapshot(splitTax) }],
   });
   db = postMove(bill.db, bill.id);
@@ -920,7 +922,7 @@ test('TAX-8: paying a return with group-configured payable accounts settles ever
 test('TAX-8: tax unit settlement clears member group-account obligations across two groups and balances intercompany entries', () => {
   const env = setupBaseTaxClosingEnv(seed());
   let db = write(env.db, 'res.company', 1, { country: 'Egypt' });
-  const branch = createCompanyWithDefaultInvoiceJournals(db, { name: 'Unit Member Co', country: 'Egypt' });
+  const branch = createCompanyWithDefaultInvoiceJournals(db, { name: 'Unit Member Co', vat: 'EG-UNIT-001', country: 'Egypt' });
   db = ensureReturnTypes(branch.db);
   const memberId = branch.id;
 
@@ -1037,6 +1039,7 @@ test('TAX-8: tax unit settlement clears member group-account obligations across 
   db = postMove(mInv.db, mInv.id);
   const mBill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2026-07-14', company_id: memberId,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Member Purch', qty: 1, price_unit: 200, ...taxSnapshot(read(db, 'account.tax', mTax2Res.id)) }],
   });
   db = postMove(mBill.db, mBill.id);
@@ -1098,6 +1101,7 @@ test('TAX-13: per-line exclusion works when included/excluded rows share an acco
 
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: env.partnerId, invoice_date: '2027-05-10', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Shared Split Purchase', qty: 1, price_unit: 100, ...taxSnapshot(splitSharedTax) }],
   });
   db = postMove(bill.db, bill.id);

@@ -22,7 +22,7 @@ import { RecordAnalysis } from './Analysis.jsx';
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
 import { Wizard } from './Wizard.jsx';
 import { TaxReportTable } from './Reports.jsx';
-import { CHECK_REVIEW_STATUSES, defaultCheckReviewStatus, setReturnCheckReviewStatus } from '../models/taxreturn.js';
+import { CHECK_REVIEW_STATUSES, defaultCheckReviewStatus, formatCheckMessage, isAuditReturnForm, setReturnCheckReviewStatus } from '../models/taxreturn.js';
 import { isAccountingManager } from '../models/lockexception.js';
 
 const CHECK_STATUS_LABELS = { passed: 'Passed', failed: 'Failed', warning: 'Warning', pending: 'Pending' };
@@ -52,7 +52,7 @@ function ReturnChecksPanel({ checks = [], readonly, canSupervise, onApprove }) {
                 <span className={`badge ${CHECK_REVIEW_BADGE[reviewStatus] ?? 'badge-muted'}`}>{t(CHECK_REVIEW_LABELS[reviewStatus] ?? reviewStatus ?? '')}</span>
               </div>
             </div>
-            {chk.message && <p className="return-check-message">{t(chk.message)}</p>}
+            {chk.message && <p className="return-check-message">{formatCheckMessage(chk)}</p>}
             {reviewStatus === 'anomaly' && !readonly && (
               <div className="return-check-actions">
                 <button type="button" className="btn sm" onClick={() => onApprove(idx, 'reviewed')}>{t('Reviewed')}</button>
@@ -950,7 +950,7 @@ export function FormView({ leaf, id, base, params }) {
                               }}
                             />
                           )
-                        ) : model === 'account.return' && activeTab.label === 'Checks' ? (
+                        ) : model === 'account.return' && activeTab.label === 'Checks' && !isAuditReturnForm(current, db, { isNew, leaf }) ? (
                           <ReturnChecksPanel
                             checks={current.checks ?? []}
                             readonly={tabReadonly}

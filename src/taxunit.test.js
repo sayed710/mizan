@@ -11,8 +11,8 @@ import { taxReport, taxesByTax } from './models/finance.js';
 import { accountId } from './models/ledger.js';
 
 test('tax unit return reviews and closes each company once', () => {
-  let db = seed();
-  const company = createCompanyWithDefaultInvoiceJournals(db, { name: 'Subsidiary' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-MAIN-001', country: 'Egypt' });
+  const company = createCompanyWithDefaultInvoiceJournals(db, { name: 'Subsidiary', vat: 'EG-SUB-001', country: 'Egypt' });
   db = company.db;
   const unit = create(db, 'account.tax.unit', { name: 'Unit', company_ids: [1, company.id], main_company_id: 1 });
   db = unit.db;

@@ -6,7 +6,7 @@ import { seed } from './seed.js';
 import { applyDiff } from './sync.js';
 
 test('ordinary paid returns cannot be moved to the audit workflow or unlocked by a status flag', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type').find((row) => row.category === 'account_return');
   const made = create(initial, 'account.return', { name: 'VAT', type_id: type.id, company_id: 1, date_from: '2025-01-01', date_to: '2025-01-31' });
   const actions = models['account.return'].form.buttons;

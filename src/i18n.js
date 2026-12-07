@@ -4857,6 +4857,14 @@ const ar = {
   'Only submitted or paid tax returns can be marked as completed': 'يمكن تحديد الإقرارات الضريبية المقدمة أو المدفوعة فقط كمكتملة',
   'Tax return is already completed': 'الإقرار الضريبي مكتمل بالفعل',
   'Report must belong to the return type company': 'يجب أن ينتمي التقرير إلى شركة نوع الإقرار',
+  'Report is not available for the return type company': 'التقرير غير متاح لشركة نوع الإقرار',
+  'Changed or added checks must use the default review status': 'يجب أن تستخدم الفحوصات المضافة أو المعدّلة حالة المراجعة الافتراضية',
+  'Balanced Entries': 'القيود المتوازنة',
+  'All journal entries are balanced': 'جميع قيود اليومية متوازنة',
+  '{count} unbalanced entries found': 'تم العثور على {count} قيد غير متوازن',
+  'Data Inalterability': 'عدم قابلية تعديل البيانات',
+  'All journal hash chains are valid': 'جميع سلاسل التجزئة لليوميات صالحة',
+  'Hash chain issues in {journals}': 'مشاكل في سلسلة التجزئة في {journals}',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
