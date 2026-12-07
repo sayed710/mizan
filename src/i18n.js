@@ -4369,6 +4369,8 @@ const ar = {
   'Automatic Entries': 'القيود التلقائية',
   'Origin Entries': 'القيود الأصلية',
   'Adjusting Entry Origin Label': 'تسمية قيد التسوية الأصلي',
+  'Sales Receipt': 'إيصال مبيعات',
+  'Purchase Receipt': 'إيصال مشتريات',
   'Source Entries': 'القيود المصدرية',
   'Select only draft journal items': 'اختر بنود قيود مسودة فقط',
   'Select unreconciled posted journal items from a single company': 'اختر بنود قيود مرحّلة غير مسوّاة من شركة واحدة',

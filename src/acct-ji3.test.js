@@ -9,7 +9,7 @@ import { seed } from './seed.js';
 import { models } from './registry.js';
 import { diffDb, applyDiff } from './sync.js';
 import { journalItems, postEntry } from './models/ledger.js';
-import { postMove } from './models/accounting.js';
+import { creditNote, moveDocumentBaseTitle, postMove } from './models/accounting.js';
 import { canChangePeriod, canMoveToAccount, canPostJournalItems, changePeriod, moveToAccount, postJournalItems } from './models/automaticEntry.js';
 
 function optionalAccount(db, filter) {
@@ -510,7 +510,7 @@ test('ji3 UI + i18n: JournalItems shows Post, Move to Account, and Change Period
     const { t: tAr } = await import('./i18n.js?lang=ar-ji3');
     for (const label of [
       'Post', 'Move to Account', 'Change Period', 'Destination Account', 'Accrual Account', 'Percentage',
-      'Automatic Entries', 'Origin Entries', 'Adjusting Entry Origin Label', 'Invoices', 'Customer Invoice', 'Vendor Bill', 'Journal Entry',
+      'Automatic Entries', 'Origin Entries', 'Adjusting Entry Origin Label', 'Invoices', 'Customer Invoice', 'Vendor Bill', 'Sales Receipt', 'Purchase Receipt', 'Journal Entry',
       'Only draft entries can be posted',
       'You can only use this wizard on posted journal items.',
       'You cannot create automatic entries for items from different companies.',
@@ -811,10 +811,9 @@ test('adjusting_entry_origin_label and Origin smart button show move-type label 
   const income = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'income');
   const expense = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'expense');
   const prepaid = findAccount(db, (a) => (a.company_id ?? 1) === 1 && ['asset_prepayments', 'asset_current'].includes(a.account_type));
-  const originBtn = models['account.move'].form.smart.find((b) => (
-    typeof b.label === 'function' && b.label({ automatic_entry_source_move_ids: [] }, db) === 'Invoices'
-  ));
-  assert.ok(originBtn, 'Origin smart button exists');
+  const originBtn = models['account.move'].form.smart.find((b) => b.id === 'automatic_entry_origins');
+  assert.ok(originBtn, 'Origin smart button exists with id automatic_entry_origins');
+  assert.equal(originBtn.label({ automatic_entry_source_move_ids: [] }, db), 'Invoices');
 
   // 1) Change period on a single Customer Invoice -> created entries get adjusting_entry_origin_label "Customer Invoice"
   const inv1Created = create(db, 'account.move', {
@@ -884,4 +883,201 @@ test('adjusting_entry_origin_label and Origin smart button show move-type label 
   assert.equal(transferRead.adjusting_entry_origin_label, 'Journal Entry');
   assert.equal(originBtn.label(transferRead, moved), 'Journal Entry');
   assert.equal(originBtn.target(transferRead), `accounting/entries/${je.id}`);
+});
+
+test('adjusting_entry_origin_label and Origin smart button show Self Billing / Self Billing Credit Note for self-billing origins', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const expense = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'expense');
+  const sbJournalRes = create(db, 'account.journal', {
+    name: 'Self Billing Bills',
+    code: 'SBB',
+    type: 'purchase',
+    company_id: 1,
+    default_account_id: expense.id,
+    is_self_billing: true,
+  });
+  db = sbJournalRes.db;
+
+  const sbBillCreated = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    partner_id: partner.id,
+    journal_id: sbJournalRes.id,
+    company_id: 1,
+    invoice_date: '2026-01-10',
+    date: '2026-01-10',
+    invoice_line_ids: [{ name: 'Subcontracting', account_id: expense.id, qty: 1, price_unit: 400, tax: 0 }],
+  });
+  db = syncDb(db, postMove(sbBillCreated.db, sbBillCreated.id));
+
+  const sbBillChanged = syncDb(db, changePeriod(db, itemsOf(db, sbBillCreated.id, expense.id), { date: '2026-02-01', percentage: 50 }));
+  const sbBillAuto = (sbBillChanged.records['account.move'] ?? []).filter((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(sbBillAuto.length, 2);
+
+  const originBtn = models['account.move'].form.smart.find((b) => b.id === 'automatic_entry_origins');
+  for (const created of sbBillAuto) {
+    const rec = read(sbBillChanged, 'account.move', created.id);
+    assert.equal(rec.adjusting_entry_origin_label, 'Self Billing');
+    assert.equal(originBtn.label(rec, sbBillChanged), 'Self Billing');
+    assert.equal(originBtn.value(sbBillChanged, rec), '');
+  }
+
+  const sbBill = read(sbBillChanged, 'account.move', sbBillCreated.id);
+  const sbRefundCreated = creditNote(sbBillChanged, sbBill, { date: '2026-01-12', journal_id: sbJournalRes.id });
+  db = syncDb(sbBillChanged, postMove(sbRefundCreated.db, sbRefundCreated.id));
+
+  const sbRefundChanged = syncDb(db, changePeriod(db, itemsOf(db, sbRefundCreated.id, expense.id), { date: '2026-02-15', percentage: 50 }));
+  const sbRefundAuto = (sbRefundChanged.records['account.move'] ?? []).filter((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(sbRefundAuto.length, 2);
+  for (const created of sbRefundAuto) {
+    const rec = read(sbRefundChanged, 'account.move', created.id);
+    assert.equal(rec.adjusting_entry_origin_label, 'Self Billing Credit Note');
+    assert.equal(originBtn.label(rec, sbRefundChanged), 'Self Billing Credit Note');
+    assert.equal(originBtn.value(sbRefundChanged, rec), '');
+  }
+});
+
+test('adjusting_entry_origin_label and Origin smart button show receipt titles for out_receipt and in_receipt origins', () => {
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const saleJournal = findJournal(db, 1, 'sale');
+  const purchaseJournal = findJournal(db, 1, 'purchase');
+  const income = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'income');
+  const expense = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'expense');
+  const payable = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'liability_payable');
+  const originBtn = models['account.move'].form.smart.find((b) => b.id === 'automatic_entry_origins');
+
+  const outReceiptCreated = create(db, 'account.move', {
+    move_type: 'out_receipt',
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    company_id: 1,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{ name: 'POS Sale Receipt', account_id: income.id, qty: 1, price_unit: 250, tax: 0 }],
+  });
+  db = syncDb(db, postMove(outReceiptCreated.db, outReceiptCreated.id));
+  assert.equal(moveDocumentBaseTitle(read(db, 'account.move', outReceiptCreated.id), db), 'Sales Receipt');
+
+  const outReceiptChanged = syncDb(db, changePeriod(db, itemsOf(db, outReceiptCreated.id, income.id), { date: '2026-02-01', percentage: 100 }));
+  const outReceiptAuto = (outReceiptChanged.records['account.move'] ?? []).filter((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(outReceiptAuto.length, 2);
+  for (const created of outReceiptAuto) {
+    const rec = read(outReceiptChanged, 'account.move', created.id);
+    assert.equal(rec.adjusting_entry_origin_label, 'Sales Receipt');
+    assert.equal(originBtn.label(rec, outReceiptChanged), 'Sales Receipt');
+    assert.equal(originBtn.value(outReceiptChanged, rec), '');
+  }
+
+  const inReceiptCreated = create(outReceiptChanged, 'account.move', {
+    name: 'PRCP/2026/0001',
+    move_type: 'in_receipt',
+    partner_id: partner.id,
+    journal_id: purchaseJournal.id,
+    company_id: 1,
+    date: '2026-01-14',
+    invoice_date: '2026-01-14',
+    state: 'posted',
+    invoice_line_ids: [{ name: 'Cash Purchase', account_id: expense.id, qty: 1, price_unit: 180, tax: 0 }],
+    line_ids: [
+      { account_id: expense.id, partner_id: partner.id, debit: 180, credit: 0, name: 'Cash Purchase' },
+      { account_id: payable.id, partner_id: partner.id, debit: 0, credit: 180, name: 'Payable' },
+    ],
+  });
+  db = inReceiptCreated.db;
+  assert.equal(moveDocumentBaseTitle(read(db, 'account.move', inReceiptCreated.id), db), 'Purchase Receipt');
+
+  const inReceiptChanged = syncDb(db, changePeriod(db, itemsOf(db, inReceiptCreated.id, expense.id), { date: '2026-02-10', percentage: 100 }));
+  const inReceiptAuto = (inReceiptChanged.records['account.move'] ?? []).filter((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(inReceiptAuto.length, 2);
+  for (const created of inReceiptAuto) {
+    const rec = read(inReceiptChanged, 'account.move', created.id);
+    assert.equal(rec.adjusting_entry_origin_label, 'Purchase Receipt');
+    assert.equal(originBtn.label(rec, inReceiptChanged), 'Purchase Receipt');
+    assert.equal(originBtn.value(inReceiptChanged, rec), '');
+  }
+});
+
+test('origin and reversal smart buttons on one move render with distinct React keys without warnings', async () => {
+  let db = seed();
+  const expense = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'expense');
+  const cash = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'asset_cash');
+  const prepaid = findAccount(db, (a) => (a.company_id ?? 1) === 1 && ['asset_prepayments', 'asset_current'].includes(a.account_type));
+
+  const jeOrigin = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2026-01-15',
+    ref: 'JE-ORIGIN',
+    lines: [
+      { account_id: expense.id, debit: 120, name: 'Origin Expense' },
+      { account_id: cash.id, credit: 120, name: 'Origin Cash' },
+    ],
+  });
+  db = jeOrigin.db;
+
+  const jeReversedTarget = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2026-01-16',
+    ref: 'JE-REVERSED-TARGET',
+    lines: [
+      { account_id: expense.id, debit: 50, name: 'Reversed Target' },
+      { account_id: cash.id, credit: 50, name: 'Reversed Cash' },
+    ],
+  });
+  db = jeReversedTarget.db;
+
+  const movedDb = syncDb(db, moveToAccount(db, itemsOf(db, jeOrigin.id, expense.id), { destinationAccountId: prepaid.id, date: '2026-01-20' }));
+  const transfer = (movedDb.records['account.move'] ?? []).find((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  const combinedDb = write(movedDb, 'account.move', transfer.id, { reversed_entry_id: jeReversedTarget.id });
+  const combinedRec = read(combinedDb, 'account.move', transfer.id);
+
+  const smart = models['account.move'].form.smart;
+  const reversalBtn = smart.find((b) => b.id === 'reversed_entry');
+  const originBtn = smart.find((b) => b.id === 'automatic_entry_origins');
+  assert.ok(reversalBtn && originBtn);
+  assert.notEqual(reversalBtn.id, originBtn.id);
+  assert.equal(reversalBtn.when(combinedRec, combinedDb), true);
+  assert.equal(originBtn.when(combinedRec, combinedDb), true);
+  assert.equal(reversalBtn.label(combinedRec, combinedDb), 'Journal Entry');
+  assert.equal(originBtn.label(combinedRec, combinedDb), 'Journal Entry');
+  assert.equal(reversalBtn.value(combinedDb, combinedRec), '');
+  assert.equal(originBtn.value(combinedDb, combinedRec), '');
+
+  const { setupDom, find } = await import('./test-support/dom.js');
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { FormView } = await import('./views/FormView.jsx');
+  const { makeEl } = setupDom();
+  await initStore();
+  await React.act(async () => commit(combinedDb));
+
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const consoleErrors = [];
+  const origError = console.error;
+  console.error = (...args) => consoleErrors.push(args.map(String).join(' '));
+  try {
+    await React.act(async () => root.render(React.createElement(FormView, {
+      model: 'account.move',
+      id: transfer.id,
+      leaf: { label: 'Journal Entries', model: 'account.move', domain: (r) => r.move_type === 'entry' },
+      base: '#/accounting/entries',
+      params: new URLSearchParams(),
+    })));
+    const smartWrap = find(host, (n) => n.className === 'smart-buttons');
+    const smartLinks = (smartWrap?.childNodes ?? []).filter((n) => n.tagName === 'A');
+    const jeLinks = smartLinks.filter((n) => n.textContent.includes('Journal Entry'));
+    assert.equal(jeLinks.length, 2);
+    assert.deepEqual(
+      jeLinks.map((n) => n.getAttribute('href')),
+      [`#/accounting/entries/${jeReversedTarget.id}`, `#/accounting/entries/${jeOrigin.id}`],
+    );
+    assert.equal(consoleErrors.some((msg) => /same key|duplicate key/i.test(msg)), false, `unexpected React key error: ${consoleErrors.join('; ')}`);
+  } finally {
+    console.error = origError;
+    await React.act(async () => root.unmount());
+  }
 });

@@ -177,10 +177,11 @@ function SmartButtons({ db, model, rec, smart }) {
           const rawLabel = typeof s.label === 'function' ? s.label(rec, db) : s.label;
           const label = t(rawLabel ?? field?.label);
           const target = typeof s.target === 'function' ? s.target(rec, db) : s.target;
+          const reactKey = s.id ?? rawLabel ?? s.valueField;
           const inner = <>{text !== '' && <b>{text}</b>}<span>{label}</span></>;
           return target
-            ? <a key={rawLabel ?? s.valueField} className="smart" href={`#/${target}`}>{inner}</a>
-            : <div key={rawLabel ?? s.valueField} className="smart">{inner}</div>;
+            ? <a key={reactKey} className="smart" href={`#/${target}`}>{inner}</a>
+            : <div key={reactKey} className="smart">{inner}</div>;
         }
         // `key`: match on one of this record's fields (e.g. same customer) instead of its id.
         const value = rec[s.key ?? 'id'];
@@ -190,7 +191,7 @@ function SmartButtons({ db, model, rec, smart }) {
           : (value == null ? [] : viewRecords(db, s.model).filter((r) => r[s.field] === value));
         const relParam = ids ? ids.join(',') : value;
         return (
-          <a key={s.label} className="smart" href={`#/${s.target}?view=${s.view ?? 'list'}&rel=${s.field}:${relParam}`}>
+          <a key={s.id ?? s.label} className="smart" href={`#/${s.target}?view=${s.view ?? 'list'}&rel=${s.field}:${relParam}`}>
             <b>{s.sum ? (s.format === 'number' ? aggregate(recs, s.sum).toLocaleString('en-US') : money(aggregate(recs, s.sum))) : recs.length}</b>
             <span>{t(s.label)}</span>
           </a>
