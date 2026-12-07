@@ -6,7 +6,7 @@ import fs from 'node:fs';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
-import { applyFilters, create, groupRecords, matches, read, search, unlink, write } from './orm.js';
+import { applyFilters, create, groupRecords, matches, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { models, canEditPropertyDefinitions, writableModelsForApps } from './models/index.js';
 import { accountId, isBalanced, journalId } from './models/ledger.js';
@@ -22,7 +22,6 @@ import {
 import { confirmLoan, postDueLines } from './models/loans.js';
 import { setCompanies } from './models/company.js';
 import { duplicateValues } from './duplicate.js';
-import { cleanRecord } from './validate.js';
 import { applyDiff, assignIds, diffDb } from './sync.js';
 import { checkBackup } from './backup.js';
 import { toCsv, fromCsv } from './csv.js';

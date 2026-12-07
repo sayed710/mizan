@@ -29,7 +29,7 @@ const scoped = new Set(['account.budget', 'account.fiscal.category', 'account.re
 const sharedScoped = new Set(['product', 'account.journal']);
 const companyField = { type: 'many2one', relation: 'res.company', label: 'Company' };
 const record = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
-import { COMPANY_CONFIG, CONFIG_MODELS, GROUP_WIDE_MODELS as GROUP_WIDE, VISIBILITY_SHARED_MODELS as SHARED_MODELS, sharedCompanyValue as shared, visibleTo } from '../company-visibility.js';
+import { COMPANY_CONFIG, CONFIG_MODELS, sharedCompanyValue as shared, visibleTo } from '../company-visibility.js';
 export { visibleTo };
 
 /** Whether `journal` is a valid company journal of `type` (optionally requiring active). */
