@@ -348,6 +348,7 @@ test('compset1: account_return_reminder_day drives tax return deadline & reminde
 // 4. Behavior 2: account_tax_return_journal_id
 test('compset1: account_tax_return_journal_id directs tax closing move when set, falls back to MISC when empty', () => {
   let db = ensureReturnTypes(seed());
+  db = write(db, 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType1 = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.name === 'VAT Return')
     || search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1);
   const partner = search(db, 'res.partner')[0];
@@ -376,7 +377,7 @@ test('compset1: account_tax_return_journal_id directs tax closing move when set,
   assert.equal(closing1.journal_id, miscJournal.id);
 
   // Case B: configured account_tax_return_journal_id on company 2
-  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'TaxJournalCo', currency_id: 1 });
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'TaxJournalCo', currency_id: 1, vat: 'EG-TAX-002', country: 'Egypt' });
   db = withDefaultVat(c2.db, c2.id);
   const taxCloseJ = makeJournal(db, c2.id, 'TXR', 'Tax Return Journal C2', 'general');
   db = write(taxCloseJ.db, 'res.company', c2.id, { account_tax_return_journal_id: taxCloseJ.id });
@@ -792,6 +793,58 @@ test('compset1: batch payment sequence settings number new batches and survive n
   const after3 = postBatch(b3.db, read(b3.db, 'account.batch.payment', b3.id));
   assert.equal(read(after3, 'account.batch.payment', b3.id).name, 'BP-C2/00043');
   assert.equal(read(after3, 'res.company', c2.id).batch_payment_sequence_next_number, 44);
+
+  // Non-admin diff cannot mutate another company field alongside batch_payment_sequence_next_number
+  const extraCompanyFieldDiff = diffDb(
+    serverAfter,
+    patchCompanyInReplica(after3, c2.id, { name: 'Tampered BatchSeqCo' }),
+  );
+  assert.throws(
+    () => applyDiff(serverAfter, extraCompanyFieldDiff, { isAdmin: false }),
+    /Only administrators/i,
+  );
+
+  // Non-admin diff jumping batch_payment_sequence_next_number (e.g. 1 -> 50 with batch ...00049) is rejected
+  const c3 = createCompanyWithDefaultInvoiceJournals(after3, { name: 'BatchJumpCo', currency_id: 1 });
+  const c3WithPrefix = write(c3.db, 'res.company', c3.id, {
+    batch_payment_sequence_prefix: 'BP-JUMP/',
+    batch_payment_sequence_next_number: 1,
+  });
+  const c3BankJ = search(c3WithPrefix, 'account.journal').find((j) => j.company_id === c3.id && j.type === 'bank');
+  const pJump = create(c3WithPrefix, 'account.payment', {
+    state: 'draft',
+    payment_type: 'inbound',
+    partner_type: 'customer',
+    partner_id: partner.id,
+    amount: 150,
+    date: '2026-04-11',
+    journal_id: c3BankJ.id,
+    company_id: c3.id,
+  });
+  const pJumpPosted = postPayment(pJump.db, read(pJump.db, 'account.payment', pJump.id));
+  const bJump = create(pJumpPosted, 'account.batch.payment', {
+    journal_id: c3BankJ.id,
+    batch_type: 'inbound',
+    company_id: c3.id,
+    amount: 150,
+    lines: [{ payment_id: pJump.id, amount: 150 }],
+  });
+  const jumpBase = bJump.db;
+  const bJumpPosted = postBatch(jumpBase, read(jumpBase, 'account.batch.payment', bJump.id));
+  const jumpedCompany = patchCompanyInReplica(bJumpPosted, c3.id, { batch_payment_sequence_next_number: 50 });
+  const jumpedReplica = {
+    ...jumpedCompany,
+    records: {
+      ...jumpedCompany.records,
+      'account.batch.payment': jumpedCompany.records['account.batch.payment'].map((b) => (
+        b.id === bJump.id ? { ...b, name: 'BP-JUMP/00049' } : b
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(jumpBase, diffDb(jumpBase, jumpedReplica), { isAdmin: false }),
+    /Only administrators/i,
+  );
 });
 
 // 10. Behavior 8: default_cash_difference_income_account_id / default_cash_difference_expense_account_id

@@ -1179,9 +1179,11 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     if (model !== 'res.company') continue;
     const oldCompany = stored('res.company', rec.id);
     if (!oldCompany || (!oldCompany.batch_payment_sequence_prefix && oldCompany.batch_payment_sequence_next_number == null)) continue;
+    const companyFields = new Set([...Object.keys(oldCompany), ...Object.keys(rec)]);
+    if ([...companyFields].some((field) => field !== 'batch_payment_sequence_next_number' && same(oldCompany[field]) !== same(rec[field]))) continue;
     const nextNum = rec.batch_payment_sequence_next_number;
     const prevNum = oldCompany.batch_payment_sequence_next_number ?? 1;
-    if (!Number.isSafeInteger(nextNum) || nextNum <= prevNum) continue;
+    if (!Number.isSafeInteger(nextNum) || nextNum !== prevNum + 1) continue;
     const assigned = nextNum - 1;
     const postedBatch = changed.some(([m, b]) => {
       if (m !== 'account.batch.payment' || b.state !== 'posted' || (b.company_id ?? 1) !== rec.id) return false;
