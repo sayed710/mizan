@@ -2,6 +2,7 @@
 // Type checks for untrusted record values, so one bad write can't break rendering for every user.
 import { models } from './registry.js';
 import { messageKind } from './models/auditRules.js';
+import { cleanPropertyDefinitions, cleanPropertyValues } from './properties.js';
 
 export const MAX_BINARY_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT = 20000;
@@ -113,6 +114,10 @@ export function cleanValue(field, value, where) {
       if (text.length > MAX_TEXT * 5) fail(where);
       return JSON.parse(text);
     }
+    case 'properties_definition':
+      return cleanPropertyDefinitions(value, where);
+    case 'properties':
+      return cleanPropertyValues(value, where);
     case 'one2many':
       if (!Array.isArray(value) || value.length > MAX_ITEMS || !value.every(isPlain)) fail(where);
       return value.map((line, i) => Object.fromEntries(

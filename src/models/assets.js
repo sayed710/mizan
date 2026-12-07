@@ -10,6 +10,15 @@ import { configuredAccount } from './configured-account.js';
 import { currentCompany } from './company.js';
 import { t } from '../i18n.js';
 import { assetDraftValues } from './accounting.js';
+import { prunePropertyValues } from '../properties.js';
+
+const copiedAssetProperties = (db, sourceAsset, accountId) => {
+  if (!sourceAsset?.asset_properties || typeof sourceAsset.asset_properties !== 'object') return {};
+  const account = accountId ? read(db, 'account.account', accountId) : null;
+  const defs = Array.isArray(account?.asset_properties_definition) ? account.asset_properties_definition : [];
+  const pruned = prunePropertyValues(defs, structuredClone(sourceAsset.asset_properties));
+  return Object.keys(pruned).length ? { asset_properties: pruned } : {};
+};
 
 /** Depreciation settings of an asset without a model. */
 export const ASSET_DEPRECIATION_DEFAULTS = {
@@ -2010,6 +2019,7 @@ export function modifyAsset(db, asset, { date = today(), value_change = 0, value
       prorata_computation_type: computation,
       prorata_date: childProrataDate,
       analytic_distribution: asset.analytic_distribution,
+      ...copiedAssetProperties(nextDb, asset, assetAcc),
     });
     return confirmAsset(child.db, read(child.db, 'account.asset', child.id));
   }
@@ -2161,6 +2171,7 @@ export function activateDepreciation(db, asset, { date = today(), newAccountAsse
     account_depreciation_expense_id: targetModel?.account_depreciation_expense_id ?? targetAccount?.asset_expense_account_id ?? asset.account_depreciation_expense_id,
     method: targetModel?.method ?? asset.method, method_number: targetModel?.method_number ?? (remaining.length || asset.method_number), method_period: targetModel?.method_period ?? asset.method_period,
     method_progress_factor: targetModel?.method_progress_factor ?? asset.method_progress_factor, prorata: targetModel?.prorata ?? asset.prorata, analytic_distribution: asset.analytic_distribution,
+    ...copiedAssetProperties(next, asset, target),
   });
   const closeUpdates = new Map([[asset.id, { state: 'close', depreciation_ids: (asset.depreciation_ids ?? []).filter((line) => line.posted), cancelled_depreciation_ids: [...(asset.cancelled_depreciation_ids ?? []), ...remaining.map((line) => ({ ...line, cancelled: true }))] }]]);
   const variantMeta = [];
@@ -2471,6 +2482,7 @@ function createLedgerVariantRecord(db, mainAsset, {
     prorata_date: targetProrataDate,
     state: 'draft',
     depreciation_ids: [],
+    ...copiedAssetProperties(db, main, main.account_asset_id),
   });
 }
 
@@ -2651,6 +2663,12 @@ export const assetModels = {
       refund_disposal_move_id: { type: 'many2one', relation: 'account.move', label: 'Refund', readonly: true, hidden: true },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: readonlyWhenNotDraft },
       account_depreciation_expense_id: { type: 'many2one', relation: 'account.account', label: 'Depreciation Expense Account (Override)', readonly: readonlyWhenNotDraft },
+      asset_properties: {
+        type: 'properties',
+        label: 'Properties',
+        definition_record: 'account_asset_id',
+        definition_record_field: 'asset_properties_definition',
+      },
     },
     defaults: () => ({
       acquisition_date: today(),
@@ -3043,7 +3061,7 @@ export const assetModels = {
         { label: 'Cancel', when: (r, db) => r.state === 'draft' && (!r.main_variant_id || !['open', 'paused'].includes(read(db, 'account.asset', r.main_variant_id)?.state)), run: (db, r) => ({ db: cancelDraftAsset(db, r) }) },
       ],
       title: 'name',
-      groups: [['parent_id', 'main_variant_id', 'ledger_group_id', 'ledger_journal_id', 'source_move_id', 'asset_group_id', 'model_id', 'original_value', 'salvage_value', 'already_depreciated', 'book_value', 'acquisition_date', 'partner_id', 'bill_id', 'company_id', 'journal_id', 'account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id', 'account_recovery_id'], ['method', 'method_mode', 'method_rate', 'method_number', 'method_period', 'method_progress_factor', 'prorata_computation_type', 'prorata_date', 'analytic_distribution', 'disposal_date', 'sale_value']],
+      groups: [['parent_id', 'main_variant_id', 'ledger_group_id', 'ledger_journal_id', 'source_move_id', 'asset_group_id', 'model_id', 'original_value', 'salvage_value', 'already_depreciated', 'book_value', 'acquisition_date', 'partner_id', 'bill_id', 'company_id', 'journal_id', 'account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id', 'account_recovery_id'], ['method', 'method_mode', 'method_rate', 'method_number', 'method_period', 'method_progress_factor', 'prorata_computation_type', 'prorata_date', 'analytic_distribution', 'disposal_date', 'sale_value'], ['asset_properties']],
       tabs: [
         { label: 'Depreciation Board', fields: ['depreciation_ids', 'cancelled_depreciation_ids'] },
         { label: 'Value Adjustments', fields: ['revaluation_ids'], when: (r) => (r?.revaluation_ids ?? []).length > 0 },

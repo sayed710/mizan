@@ -21,6 +21,12 @@ import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/payme
 import { bankStatementRewriteAllowed } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
+import {
+  finalizeWriteProperties,
+  propertiesGuard,
+  remapPropertyDefinitions,
+  remapPropertyValues,
+} from './properties.js';
 
 const byId = (list = []) => new Map(list.map((r) => [r.id, r]));
 const same = (v) => JSON.stringify(v ?? null);
@@ -548,7 +554,7 @@ function remapTaxSnapshot(snap, to) {
 }
 
 /** Point many2one, line and res_model/res_id references in a record at remapped ids. */
-function remapRefs(model, rec, remapped) {
+function remapRefs(model, rec, remapped, resolveParentDefs = null) {
   const to = (relation, v) => (Number.isInteger(v) && remapped[relation]?.[v]) || v;
   const out = { ...rec };
   if (model === 'account.analytic.line' && out.plan_accounts && typeof out.plan_accounts === 'object' && !Array.isArray(out.plan_accounts)) {
@@ -556,7 +562,11 @@ function remapRefs(model, rec, remapped) {
   }
   for (const [key, f] of Object.entries(models[model]?.fields ?? {})) {
     if (!(key in out)) continue;
-    if (f.type === 'distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
+    if (f.type === 'properties_definition' && Array.isArray(out[key])) out[key] = remapPropertyDefinitions(out[key], remapped);
+    else if (f.type === 'properties' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key]) && resolveParentDefs) {
+      out[key] = remapPropertyValues(resolveParentDefs(model, key, out, f), out[key], remapped);
+    }
+    else if (f.type === 'distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
     else if (f.type === 'many2one' && f.relation) out[key] = to(f.relation, out[key]);
     else if (f.type === 'many2many' && Array.isArray(out[key])) out[key] = out[key].map((id) => to(f.relation, id));
     else if (f.type === 'one2many' && Array.isArray(out[key])) {
@@ -606,14 +616,22 @@ export function assignIds(db, d) {
       if (next !== id) (remapped[model] ??= {})[id] = next;
     }
   }
-  return { diff: remapDiff(d, remapped), remapped };
+  const resolveParentDefs = (childModel, _propKey, rec, propField) => {
+    const parentRel = models[childModel]?.fields?.[propField.definition_record]?.relation;
+    const parentId = rec?.[propField.definition_record];
+    if (!parentRel || parentId == null) return null;
+    const parentRec = (d.upserts?.[parentRel] ?? []).find((p) => (remapped[parentRel]?.[p.id] ?? p.id) === parentId)
+      ?? (db.records?.[parentRel] ?? []).find((p) => p.id === parentId);
+    return Array.isArray(parentRec?.[propField.definition_record_field]) ? parentRec[propField.definition_record_field] : null;
+  };
+  return { diff: remapDiff(d, remapped, resolveParentDefs), remapped };
 }
 
 /** Rewrite a change set's record ids and references through `remapped` ({ model: { oldId: newId } }). */
-export function remapDiff(d, remapped) {
+export function remapDiff(d, remapped, resolveParentDefs = null) {
   if (!d || typeof d !== 'object' || !Object.keys(remapped ?? {}).length) return d;
   const upserts = Object.fromEntries(Object.entries(d.upserts ?? {}).map(([model, recs]) => [model, !Array.isArray(recs) ? recs
-    : recs.map((r) => (r && typeof r === 'object' ? remapRefs(model, { ...r, id: remapped[model]?.[r.id] ?? r.id }, remapped) : r))]));
+    : recs.map((r) => (r && typeof r === 'object' ? remapRefs(model, { ...r, id: remapped[model]?.[r.id] ?? r.id }, remapped, resolveParentDefs) : r))]));
   const deletes = Object.fromEntries(Object.entries(d.deletes ?? {}).map(([model, ids]) => [model,
     Array.isArray(ids) ? ids.map((id) => remapped[model]?.[id] ?? id) : ids]));
   const messages = Array.isArray(d.messages)
@@ -629,7 +647,7 @@ export function remapDiff(d, remapped) {
     ...(Array.isArray(s.allowed_company_ids) ? { allowed_company_ids: s.allowed_company_ids.map(company) } : {}),
   } : s;
   const bases = Object.fromEntries(Object.entries(d.bases ?? {}).map(([model, rows]) => [model,
-    Object.fromEntries(Object.entries(rows).map(([id, base]) => [remapped[model]?.[id] ?? id, remapRefs(model, base, remapped)]))]));
+    Object.fromEntries(Object.entries(rows).map(([id, base]) => [remapped[model]?.[id] ?? id, remapRefs(model, base, remapped, resolveParentDefs)]))]));
   return { ...d, upserts, deletes, created, bases, messages, settings };
 }
 
@@ -1174,6 +1192,20 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
   }
   const seen = { ...db, records };
+  for (let i = 0; i < changed.length; i += 1) {
+    const [model, rec] = changed[i];
+    const before = stored(model, rec.id);
+    const base = d.bases?.[model]?.[rec.id];
+    if (before && base && typeof base === 'object' && !Array.isArray(base)) {
+      const pruned = finalizeWriteProperties(seen, model, rec, before, base);
+      if (pruned !== rec) {
+        growth += json(pruned) - json(rec);
+        changed[i] = [model, pruned];
+        records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === pruned.id ? pruned : r)) };
+        seen.records = records;
+      }
+    }
+  }
   const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
@@ -1203,7 +1235,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       verifiedBankRewrite = Boolean(checkedLine && !validate('account.bank.statement.line', checkedLine, seen, false, oldLine)
         && !models['account.bank.statement.line'].guard?.(seen, oldLine, checkedLine, { ...baseCtx, ...cashDiffSync.ctx }));
     }
-    const err = validate(model, rec, seen, !before, before) ?? authorityRules[model]?.(seen, before, rec, { isAdmin, login, name: author })
+    const err = validate(model, rec, seen, !before, before) ?? propertiesGuard(seen, model, before, rec, baseCtx)
+      ?? authorityRules[model]?.(seen, before, rec, { isAdmin, login, name: author })
       ?? models[model].guard?.(seen, before, rec, { ...baseCtx, ...cashDiffSync.ctx, settings: isAdmin ? d.settings : null, archivedOriginIds, includeCashBasisTargets, verifiedBankRewrite }, submittedByRecord.get(`${model}:${rec.id}`));
     if (err) throw new Error(err);
     if (model === 'account.journal') {

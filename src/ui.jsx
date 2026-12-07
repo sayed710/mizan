@@ -22,6 +22,15 @@ import {
 } from './analytic_distribution.js';
 import { fieldReadonly, fieldRequired } from './field-metadata.js';
 import { HtmlEditor, SafeHtml, sanitizeHtml } from './HtmlEditor.jsx';
+import {
+  PROPERTY_TYPE_LABELS,
+  cleanPropertyDefinitions,
+  comodelChoices,
+  formatPropertiesSummary,
+  newPropertyKey,
+  propertyFieldDescriptor,
+  prunePropertyValues,
+} from './properties.js';
 
 export { HtmlEditor, SafeHtml, sanitizeHtml } from './HtmlEditor.jsx';
 
@@ -154,6 +163,8 @@ export function display(db, field, value, rec = null) {
     case 'binary': return value?.name ?? '';
     case 'html': return String(value ?? '');
     case 'json': return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    case 'properties': return formatPropertiesSummary(db, field, value, rec);
+    case 'properties_definition': return Array.isArray(value) ? value.map((d) => d?.string ?? d?.name).filter(Boolean).join(', ') : '';
     case 'date': return field.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
     case 'datetime': return new Date(value).toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
     default: return String(value);
@@ -226,20 +237,41 @@ export function Stars({ value = 0, onChange }) {
   );
 }
 
-function TagsInput({ id, value = [], onChange }) {
+function TagsInput({ id, value = [], onChange, options = null, label = null }) {
   const [text, setText] = useState('');
+  const current = Array.isArray(value) ? value : [];
   const add = () => {
     const tag = text.trim();
-    if (tag && !value.includes(tag)) onChange([...value, tag]);
+    if (tag && !current.includes(tag)) onChange([...current, tag]);
     setText('');
   };
+  if (Array.isArray(options) && options.length > 0) {
+    const choices = options.filter((opt) => !current.includes(opt));
+    return (
+      <div className="tags-input">
+        {current.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(current.filter((x) => x !== tag))} />)}
+        <select
+          id={id}
+          aria-label={label ?? t('Tags')}
+          value=""
+          onChange={(e) => {
+            const chosen = e.target.value;
+            if (chosen && !current.includes(chosen)) onChange([...current, chosen]);
+          }}
+        >
+          <option value="">{t('Add')}</option>
+          {choices.map((opt) => <option key={opt} value={opt}>{opt}</option>)}
+        </select>
+      </div>
+    );
+  }
   return (
     <div className="tags-input">
-      {value.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(value.filter((x) => x !== tag))} />)}
+      {current.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(current.filter((x) => x !== tag))} />)}
       <input
         id={id}
         value={text}
-        placeholder={value.length ? '' : t('Add a tag…')}
+        placeholder={current.length ? '' : t('Add a tag…')}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }}
         onBlur={add}
@@ -560,7 +592,7 @@ function NumberInput({ id, value, onChange, integer, ...rest }) {
 /** True when FieldInput renders a single form control that a <label htmlFor> can point at. */
 export const isLabelable = (field, readonly, record, db, fieldCtx = undefined) => {
   const isReadonly = readonly || fieldReadonly(field, record, db, fieldCtx);
-  return !(isReadonly || (field?.compute && !field?.editable)) && !['one2many', 'priority'].includes(field?.type) && field?.widget !== 'radio';
+  return !(isReadonly || (field?.compute && !field?.editable)) && !['one2many', 'priority', 'properties', 'properties_definition'].includes(field?.type) && field?.widget !== 'radio';
 };
 
 export function DistributionInput({ value, onChange, db = null, record = null, field = null, placeholder = null, id = null, disabled = false, ...props }) {
@@ -812,9 +844,368 @@ export function DistributionInput({ value, onChange, db = null, record = null, f
   );
 }
 
-export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null }) {
+function newSelectionOptionKey(existing = [], label = '') {
+  const used = new Set(existing.map((o) => o?.[0]).filter(Boolean));
+  const slug = String(label ?? '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24) || 'opt';
+  if (!used.has(slug)) return slug;
+  let n = 2;
+  while (used.has(`${slug}_${n}`)) n += 1;
+  return `${slug}_${n}`;
+}
+
+/** Editor for a `properties_definition` array (used both on parent forms and inside the child form gear dialog). */
+export function PropertiesDefinitionEditor({ db, value, onChange, readonly = false, record = null, id = null }) {
+  const defs = Array.isArray(value) ? value : [];
+  const [tagDrafts, setTagDrafts] = useState({});
+  const comodels = comodelChoices();
+
+  if (readonly) {
+    if (!defs.length) return <span className="readonly">{t('No properties defined yet.')}</span>;
+    return (
+      <div className="properties-def-readonly" id={id}>
+        {defs.map((def) => {
+          const typeLabel = PROPERTY_TYPE_LABELS.find(([k]) => k === def.type)?.[1] ?? def.type;
+          return (
+            <div key={def.name} className="properties-def-readonly-row">
+              <strong>{def.string}</strong>
+              <span className="muted">({t(typeLabel)})</span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  const updateAt = (idx, patch) => onChange(defs.map((d, i) => (i === idx ? { ...d, ...patch } : d)));
+  const moveAt = (idx, delta) => {
+    const target = idx + delta;
+    if (target < 0 || target >= defs.length) return;
+    const next = [...defs];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    onChange(next);
+  };
+  const removeAt = (idx) => onChange(defs.filter((_, i) => i !== idx));
+  const addProperty = () => {
+    const label = `${t('Property')} ${defs.length + 1}`;
+    onChange([...defs, {
+      name: newPropertyKey(defs, 'property'),
+      string: label,
+      type: 'char',
+      default: null,
+    }]);
+  };
+
+  return (
+    <div className="properties-def-editor" id={id}>
+      {defs.length === 0 && <p className="muted properties-empty">{t('No properties defined yet.')}</p>}
+      {defs.map((def, idx) => {
+        const defaultDescriptor = propertyFieldDescriptor({ ...def, string: t('Default Value') }, record, db);
+        const tagDraft = tagDrafts[def.name] ?? '';
+        return (
+          <div key={def.name} className="properties-def-row" data-property-key={def.name}>
+            <div className="properties-def-main">
+              <div className="properties-def-order">
+                <button type="button" className="btn sm" aria-label={`${t('Move up')}: ${def.string}`} disabled={idx === 0} onClick={() => moveAt(idx, -1)}>↑</button>
+                <button type="button" className="btn sm" aria-label={`${t('Move down')}: ${def.string}`} disabled={idx === defs.length - 1} onClick={() => moveAt(idx, 1)}>↓</button>
+              </div>
+              <input
+                type="text"
+                className="properties-def-label"
+                aria-label={t('Property Name')}
+                placeholder={t('Property Name')}
+                value={def.string ?? ''}
+                onChange={(e) => updateAt(idx, { string: e.target.value })}
+              />
+              <select
+                className="properties-def-type"
+                aria-label={t('Property Type')}
+                value={def.type ?? 'char'}
+                onChange={(e) => {
+                  const nextType = e.target.value;
+                  const next = {
+                    name: def.name,
+                    string: def.string,
+                    type: nextType,
+                    default: null,
+                  };
+                  if (nextType === 'selection') next.selection = [[newSelectionOptionKey([], 'option_1'), `${t('Option')} 1`]];
+                  if (nextType === 'many2one') next.comodel = comodels[0]?.[0] ?? 'res.partner';
+                  if (nextType === 'tags') next.tags = [];
+                  onChange(defs.map((d, i) => (i === idx ? next : d)));
+                }}
+              >
+                {PROPERTY_TYPE_LABELS.map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
+              </select>
+              <button type="button" className="link danger properties-def-remove" aria-label={`${t('Remove')} ${def.string}`} onClick={() => removeAt(idx)}>✕</button>
+            </div>
+
+            {def.type === 'selection' && (
+              <div className="properties-def-extra">
+                <span className="properties-def-sublabel">{t('Options')}</span>
+                <div className="properties-def-options">
+                  {(def.selection ?? []).map(([optKey, optLabel], optIdx) => (
+                    <div key={optKey} className="properties-def-option-row">
+                      <input
+                        type="text"
+                        aria-label={`${t('Option label')} ${optIdx + 1}`}
+                        placeholder={t('Option label')}
+                        value={optLabel ?? ''}
+                        onChange={(e) => {
+                          const nextOpts = (def.selection ?? []).map((o, j) => (j === optIdx ? [o[0], e.target.value] : o));
+                          updateAt(idx, { selection: nextOpts });
+                        }}
+                      />
+                      {(def.selection ?? []).length > 1 && (
+                        <button
+                          type="button"
+                          className="link danger"
+                          aria-label={`${t('Remove')} ${optLabel}`}
+                          onClick={() => {
+                            const nextOpts = (def.selection ?? []).filter((_, j) => j !== optIdx);
+                            const nextDefault = def.default === optKey ? null : def.default;
+                            updateAt(idx, { selection: nextOpts, default: nextDefault });
+                          }}
+                        >×</button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => {
+                      const nextNum = (def.selection ?? []).length + 1;
+                      const label = `${t('Option')} ${nextNum}`;
+                      const key = newSelectionOptionKey(def.selection ?? [], `option_${nextNum}`);
+                      updateAt(idx, { selection: [...(def.selection ?? []), [key, label]] });
+                    }}
+                  >+ {t('Add an option')}</button>
+                </div>
+              </div>
+            )}
+
+            {def.type === 'many2one' && (
+              <div className="properties-def-extra">
+                <label>
+                  <span className="properties-def-sublabel">{t('Related Model')}</span>
+                  <select
+                    aria-label={t('Related Model')}
+                    value={def.comodel ?? ''}
+                    onChange={(e) => updateAt(idx, { comodel: e.target.value, default: null })}
+                  >
+                    <option value="">{t('Select a model…')}</option>
+                    {comodels.map(([mName, mLabel]) => <option key={mName} value={mName}>{t(mLabel)}</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {def.type === 'tags' && (
+              <div className="properties-def-extra">
+                <span className="properties-def-sublabel">{t('Allowed Tags')}</span>
+                <div className="properties-def-tags-config">
+                  <div className="tags-input">
+                    {(def.tags ?? []).map((tag) => (
+                      <Tag
+                        key={tag}
+                        name={tag}
+                        onRemove={() => {
+                          const nextTags = (def.tags ?? []).filter((x) => x !== tag);
+                          const nextDef = Array.isArray(def.default) ? def.default.filter((x) => x !== tag) : def.default;
+                          updateAt(idx, { tags: nextTags, default: nextDef });
+                        }}
+                      />
+                    ))}
+                    <input
+                      type="text"
+                      aria-label={t('Allowed Tags')}
+                      placeholder={t('Add a tag…')}
+                      value={tagDraft}
+                      onChange={(e) => setTagDrafts({ ...tagDrafts, [def.name]: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const trimmed = tagDraft.trim();
+                          if (trimmed && !(def.tags ?? []).includes(trimmed)) {
+                            updateAt(idx, { tags: [...(def.tags ?? []), trimmed] });
+                          }
+                          setTagDrafts({ ...tagDrafts, [def.name]: '' });
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="properties-def-default">
+              <span className="properties-def-sublabel">{t('Default Value')}</span>
+              <div className="field-value">
+                <FieldInput
+                  db={db}
+                  field={defaultDescriptor}
+                  value={def.default ?? null}
+                  onChange={(nextDefVal) => updateAt(idx, { default: nextDefVal })}
+                  label={`${t('Default Value')}: ${def.string}`}
+                  record={record}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      <div className="properties-def-actions">
+        <button type="button" className="btn sm" onClick={addProperty}>+ {t('Add a property')}</button>
+      </div>
+    </div>
+  );
+}
+
+/** Child record properties block rendered from the parent record's `properties_definition`. */
+export function PropertiesField({
+  db,
+  model,
+  fieldName,
+  field,
+  value,
+  onChange,
+  readonly = false,
+  record = null,
+  id = null,
+  canEditParent = false,
+  onSaveDefinitions = null,
+}) {
+  const [editingDefs, setEditingDefs] = useState(null);
+  const [defError, setDefError] = useState(null);
+  const parentFieldName = field?.definition_record;
+  const parentModel = models[model]?.fields?.[parentFieldName]?.relation;
+  const parentId = record?.[parentFieldName];
+  const parentRec = parentId && parentModel ? read(db, parentModel, parentId) : null;
+  const defs = Array.isArray(parentRec?.[field?.definition_record_field]) ? parentRec[field.definition_record_field] : [];
+
+  if (!parentRec) return null;
+  const allowEditDefs = Boolean(canEditParent && !readonly && onSaveDefinitions);
+  if (!defs.length && !allowEditDefs) return null;
+
+  const openEditor = () => {
+    const base = structuredClone(defs);
+    if (!base.length) {
+      base.push({
+        name: newPropertyKey([], 'property'),
+        string: `${t('Property')} 1`,
+        type: 'char',
+        default: null,
+      });
+    }
+    setDefError(null);
+    setEditingDefs(base);
+  };
+
+  const saveDefs = () => {
+    try {
+      const cleaned = cleanPropertyDefinitions(editingDefs, `${parentModel}.${field.definition_record_field}`) ?? [];
+      onSaveDefinitions(parentRec, field.definition_record_field, cleaned);
+      setEditingDefs(null);
+      setDefError(null);
+    } catch (e) {
+      setDefError(e instanceof Error ? t(e.message) : t('Could not save'));
+    }
+  };
+
+  return (
+    <div className="properties-block" id={id}>
+      <div className="properties-header">
+        <h3 className="group-title">{t(field.label)}</h3>
+        {allowEditDefs && (
+          <button
+            type="button"
+            className="btn sm properties-gear-btn"
+            aria-label={t('Add a property')}
+            title={t('Manage properties')}
+            onClick={openEditor}
+          >
+            <span aria-hidden="true">⚙</span> {t('Add a property')}
+          </button>
+        )}
+      </div>
+
+      {defs.length === 0 ? (
+        <p className="muted properties-empty">{t('No properties defined yet.')}</p>
+      ) : (
+        <div className="properties-grid">
+          {defs.map((def) => {
+            const propField = propertyFieldDescriptor(def, record, db);
+            const propVal = value?.[def.name];
+            const propInputId = `${id || `f-${fieldName}`}-${def.name}`;
+            const labelable = isLabelable(propField, readonly, record, db);
+            return (
+              <div key={def.name} className="field property-row" data-property-key={def.name}>
+                {labelable ? <label htmlFor={propInputId}>{def.string}</label> : <span className="field-label">{def.string}</span>}
+                <div className="field-value">
+                  <FieldInput
+                    db={db}
+                    field={propField}
+                    value={propVal}
+                    id={propInputId}
+                    readonly={readonly}
+                    record={record}
+                    label={def.string}
+                    onChange={(nextVal) => {
+                      const next = prunePropertyValues(defs, value);
+                      if (nextVal === null || nextVal === undefined || nextVal === '') {
+                        delete next[def.name];
+                      } else {
+                        next[def.name] = nextVal;
+                      }
+                      onChange(next);
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {editingDefs !== null && (
+        <div className="wizard-backdrop">
+          <div className="wizard properties-modal" role="dialog" aria-modal="true" aria-label={t('Edit Properties')}>
+            <h2>{t('Edit Properties')}</h2>
+            {defError && <div className="alert" role="alert">{defError}</div>}
+            <PropertiesDefinitionEditor db={db} value={editingDefs} onChange={setEditingDefs} record={parentRec} />
+            <div className="row">
+              <button type="button" className="btn primary" onClick={saveDefs}>{t('Save')}</button>
+              <button type="button" className="btn" onClick={() => { setEditingDefs(null); setDefError(null); }}>{t('Cancel')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null }) {
   const isReadonly = readonly || fieldReadonly(field, record, db, { isNew, stored });
   const isRequired = fieldRequired(field, record, db, isNew);
+  if (field.type === 'properties_definition') {
+    return <PropertiesDefinitionEditor db={db} value={value} onChange={onChange} readonly={isReadonly} record={record} id={id} />;
+  }
+  if (field.type === 'properties') {
+    return (
+      <PropertiesField
+        db={db}
+        model={model}
+        fieldName={fieldName}
+        field={field}
+        value={value}
+        onChange={onChange}
+        readonly={isReadonly}
+        record={record}
+        id={id}
+        canEditParent={canEditParent}
+        onSaveDefinitions={onSaveDefinitions}
+      />
+    );
+  }
   if (field.type === 'one2many') return <Lines db={db} model={model} fieldName={fieldName} id={id} field={field} value={value} onChange={onChange} readonly={isReadonly} record={record} />;
   if (field.type === 'many2many' && field.openDirect && (isReadonly || field.compute)) {
     return <span className="readonly">{(Array.isArray(value) ? value : []).map((valId, i) => {
@@ -923,7 +1314,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
     }
     case 'priority': return <Stars value={value} onChange={onChange} />;
     case 'binary': return <FileInput id={id} value={value} onChange={onChange} />;
-    case 'tags': return <TagsInput id={id} value={value} onChange={onChange} />;
+    case 'tags': return <TagsInput id={id} value={value} onChange={onChange} options={field.tags} label={label} />;
     default: return text();
   }
 }

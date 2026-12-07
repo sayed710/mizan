@@ -6,6 +6,15 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
+import {
+  finalizeWriteProperties,
+  onchangePropertiesForParent,
+  prepareCreateProperties,
+  propertiesGuard,
+  propertyListFields,
+  propertyReferencesTarget,
+  propertySearchText,
+} from './properties.js';
 
 export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD', invoice_cash_rounding_enabled: false } });
 
@@ -184,14 +193,14 @@ export function create(db, model, vals, ctx = undefined) {
   const prepared = models[model].prepareCreate?.(db, vals);
   if (prepared) ({ db, vals } = prepared);
   const id = nextId(db, model);
-  const rec = {
+  const rec = prepareCreateProperties(db, model, {
     ...(models[model].defaults?.(id) ?? {}),
     ...(SHARED_MODELS.has(model) ? {} : { company_id: activeCompany ?? 1 }),
     ...(models[model].createDefaults?.(db, vals) ?? {}),
     ...stripComputed(model, vals),
     id,
-  };
-  const err = validate(model, rec, db, true) ?? models[model].guard?.(db, null, rec, ctx, vals);
+  }, vals);
+  const err = validate(model, rec, db, true) ?? propertiesGuard(db, model, null, rec, ctx) ?? models[model].guard?.(db, null, rec, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, rec);
   const res = {
@@ -425,8 +434,11 @@ function writeValues(db, model, before, vals) {
       .flatMap((k) => Object.entries(models[model].onchange?.({ ...before, ...onchangeInput }, k, db, { previous: before }) ?? {}))
       .filter(([k]) => !(k in onchangeInput)),
   );
-  const clean = { ...base, ...stripComputed(model, derived) };
-  const finalClean = models[model].finalizeWrite?.(db, clean, before) ?? clean;
+  const cleanBase = { ...base, ...stripComputed(model, derived) };
+  const propDerived = onchangePropertiesForParent(db, model, before, { ...before, ...cleanBase }, Object.keys(onchangeInput), vals);
+  const clean = { ...cleanBase, ...propDerived };
+  const modelFinalClean = models[model].finalizeWrite?.(db, clean, before) ?? clean;
+  const finalClean = finalizeWriteProperties(db, model, modelFinalClean, before, vals);
   return { after: { ...before, ...finalClean }, clean: finalClean };
 }
 
@@ -435,7 +447,7 @@ function prepareWrite(db, model, before, vals, ctx = undefined) {
   const prepared = models[model].prepareWrite?.(db, vals, before);
   if (prepared) ({ db, vals } = prepared);
   const result = writeValues(db, model, before, vals);
-  const err = validate(model, result.after, db, false, before) ?? models[model].guard?.(db, before, result.after, ctx, vals);
+  const err = validate(model, result.after, db, false, before) ?? propertiesGuard(db, model, before, result.after, ctx) ?? models[model].guard?.(db, before, result.after, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, result.after);
   return { ...result, db, vals };
@@ -471,7 +483,7 @@ export function writeManyAtomic(db, model, updates) {
   }
   let next = { ...db, records: { ...db.records, [model]: list.map((record) => changes.get(record.id)?.after ?? record) } };
   for (const { before, after, vals } of changes.values()) {
-    const error = validate(model, after, next, false, before) ?? models[model].guard?.(next, before, after, undefined, vals);
+    const error = validate(model, after, next, false, before) ?? propertiesGuard(next, model, before, after, undefined) ?? models[model].guard?.(next, before, after, undefined, vals);
     if (error) throw new Error(error);
     checkDeclared(model, after);
   }
@@ -525,6 +537,11 @@ export function referenceTo(db, model, ids) {
     if (line) return `${models['account.analytic.line'].label} ${line.name ?? `#${line.id}`}`;
   }
   for (const [source, def] of Object.entries(models)) {
+    const hasPropRefs = Object.values(def.fields).some((f) => f.type === 'properties' || f.type === 'properties_definition');
+    if (hasPropRefs) {
+      const propHit = (db.records[source] ?? []).find((r) => !(source === model && drop.has(r.id)) && propertyReferencesTarget(db, source, r, model, drop));
+      if (propHit) return `${def.label} ${propHit.name ?? `#${propHit.id}`}`;
+    }
     for (const [key, f] of Object.entries(def.fields)) {
       const direct = f.type === 'many2one' && f.relation === model && !f.compute;
       const multiple = f.type === 'many2many' && f.relation === model && !f.compute;
@@ -641,7 +658,7 @@ export function groupLabel(db, field, key) {
  * @returns {{key: any, label: string, records: object[]}[]}
  */
 export function groupRecords(db, model, records, name, context = {}) {
-  const field = models[model].fields[name] ?? (model === 'account.analytic.line' && analyticPlanField(db, name));
+  const field = models[model].fields[name] ?? (model === 'account.analytic.line' ? analyticPlanField(db, name) : null) ?? propertyListFields(db, model)[name];
   const isStageRel = field.type === 'many2one' && ['crm.stage', 'project.task.type'].includes(field.relation);
   let stageList = isStageRel
     ? (db?.records?.[field.relation] ?? []).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)
@@ -750,6 +767,7 @@ export function matches(db, model, rec, terms, searchFields = null, extraFields 
         return relationText(f.relation, Array.isArray(rec[k]) ? rec[k] : [], true);
       }
       if (f.type === 'tags') return (rec[k] ?? []).join(' ');
+      if (f.type === 'properties') return propertySearchText(db, model, k, rec);
       if (explicitSearch && (f.type === 'date' || f.type === 'datetime')) return String(rec[k] ?? '');
       if (explicitSearch && ['monetary', 'float', 'integer'].includes(f.type)) {
         const val = f.compute ? f.compute(rec, db) : rec[k];
