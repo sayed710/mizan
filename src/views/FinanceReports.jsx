@@ -72,7 +72,7 @@ export function TrialBalance({ db, period, periods, companyId, analyticAccountId
 }
 
 const FISCAL_COLS = ['debit', 'credit', 'balance', 'base', 'rate', 'fiscal_amount'];
-const FISCAL_COL_LABELS = ['Debit', 'Credit', 'Balance', 'Base', 'Rate', 'Fiscal Amount'];
+const FISCAL_COL_LABELS = ['Debit', 'Credit', 'Balance', 'Base', 'Fiscal Rate (%)', 'Fiscal Amount'];
 
 function formatFiscalCell(value, key, fmtMoney) {
   if (key === 'rate') return value?.rate != null ? `${value.rate}%` : '';
@@ -89,7 +89,7 @@ function FiscalCategoryRows({ rows, periods, companyId, money: fmtMoney = money 
     const text = formatFiscalCell(value, key, fmtMoney);
     return (
       <td key={`${index}-${key}`} className="num">
-        {accountId && key !== 'rate'
+        {accountId && key !== 'rate' && key !== 'fiscal_amount'
           ? <a href={reportJournalItemsHref({ accountId, period: periods[index], companyId, column: key })}>{text}</a>
           : text}
       </td>

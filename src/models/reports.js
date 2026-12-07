@@ -1,7 +1,7 @@
 // Pure accounting reports over the posted journal: trial balance, partner ledgers, cash flow, executive KPIs, customer statements.
 import { readAccountInCompany } from './account-company.js';
 import { read, search } from '../orm.js';
-import { companyCurrencyRecord, round, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { deferredSettings, lineCreditAdjustmentAmount, recognitionTargetThroughDate, scheduleAsOf } from './deferred.js';
 import { ACCOUNT_TYPES, balances, balanceSheet, analyticMoveItems, filterByAnalytic, fiscalYearStart, isIncomeOrExpenseAccount, isLiquidityAccount, isLiquidityJournal, journalItems, profitAndLoss, weighted } from './ledger.js';
 import { appliedValue } from './finance.js';
@@ -10,7 +10,7 @@ import { applicationEffectiveDate } from './settlement.js';
 import { currentCompany } from './company.js';
 import { reportingBookedAmount } from './money.js';
 import { configuredEarningsAccount } from './earnings.js';
-import { fiscalRateAt, includeInitialBalance } from './accounting.js';
+import { fiscalRateAt, fiscalRateIndex, includeInitialBalance, lookupFiscalRate } from './accounting.js';
 
 export { fiscalRateAt };
 
@@ -256,12 +256,16 @@ export function generalLedger(db, { from, to, company_id, analyticAccountIds, in
 /** Period movements grouped by the explicit fiscal category on each trial-balance account. */
 export function fiscalReport(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode } = {}) {
   const mode = reportReviewMode({ reviewMode, includeUnposted });
-  const trial = trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode: mode });
+  const trial = trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode: mode, includeZeroRows: true });
+  const targetCompanyId = company_id != null ? Number(company_id) : currentCompany(db);
+  const reportCurrency = findCompanyCurrencyRecord(db, targetCompanyId);
+  const roundAmt = (amount) => roundCurrency(amount, reportCurrency);
   const categories = search(db, 'account.fiscal.category', { includeArchived: true })
     .filter((category) => company_id == null || (category.company_id ?? 1) === company_id);
   const groups = new Map(categories.map((category) => [category.id, { category, accounts: [], debit: 0, credit: 0, base: 0, fiscal_amount: 0 }]));
   const uncategorized = { category: null, accounts: [], debit: 0, credit: 0, base: 0, fiscal_amount: 0 };
   const accountsById = new Map(trial.rows.map((row) => [row.account.id, row.account]));
+  const { finiteByAccount } = fiscalRateIndex(db);
   const statsByAccount = new Map();
   for (const l of filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false }), analyticAccountIds)) {
     const account = accountsById.get(l.account_id);
@@ -270,55 +274,62 @@ export function fiscalReport(db, { from, to, company_id, analyticAccountIds, inc
     const lineCredit = reportingBookedAmount(db, l, l.credit);
     if (!lineDebit && !lineCredit) continue;
     const lineBase = lineDebit - lineCredit;
-    const itemRate = fiscalRateAt(db, account, l.date);
+    const itemRate = lookupFiscalRate(finiteByAccount.get(account.id), l.date);
     const lineFiscal = itemRate != null ? (lineBase * itemRate) / 100 : 0;
     let stats = statsByAccount.get(account.id);
     if (!stats) {
-      stats = { fiscalAmount: 0, rates: new Set() };
+      stats = { debit: 0, credit: 0, fiscalAmount: 0, rates: new Set() };
       statsByAccount.set(account.id, stats);
     }
+    stats.debit += lineDebit;
+    stats.credit += lineCredit;
     stats.fiscalAmount += lineFiscal;
     stats.rates.add(itemRate);
   }
   for (const row of trial.rows) {
-    if (!row.debit && !row.credit) continue;
     const stats = statsByAccount.get(row.account.id);
-    const base = round(row.debit - row.credit);
+    const debit = stats ? roundAmt(stats.debit) : roundAmt(row.debit);
+    const credit = stats ? roundAmt(stats.credit) : roundAmt(row.credit);
+    if (!debit && !credit) continue;
+    const balance = roundAmt(debit - credit);
+    const base = balance;
     const rate = stats && stats.rates.size === 1 ? [...stats.rates][0] : null;
-    const fiscal_amount = round(stats?.fiscalAmount ?? 0);
+    const fiscal_amount = roundAmt(stats?.fiscalAmount ?? 0);
     const group = groups.get(row.account.fiscal_category_id) ?? uncategorized;
     group.accounts.push({
       account: row.account,
-      debit: row.debit,
-      credit: row.credit,
-      balance: round(row.debit - row.credit),
+      debit,
+      credit,
+      balance,
       base,
       rate,
       fiscal_amount,
     });
-    group.debit += row.debit;
-    group.credit += row.credit;
+    group.debit += debit;
+    group.credit += credit;
     group.base += base;
     group.fiscal_amount += fiscal_amount;
   }
   const finish = (group) => ({
     ...group,
-    debit: round(group.debit),
-    credit: round(group.credit),
-    balance: round(group.debit - group.credit),
-    base: round(group.base),
+    debit: roundAmt(group.debit),
+    credit: roundAmt(group.credit),
+    balance: roundAmt(group.debit - group.credit),
+    base: roundAmt(group.base),
     rate: null,
-    fiscal_amount: round(group.fiscal_amount),
+    fiscal_amount: roundAmt(group.fiscal_amount),
   });
   const rows = [...groups.values()].sort((a, b) => a.category.name.localeCompare(b.category.name)).map(finish);
   rows.push(finish(uncategorized));
-  const totalFiscalAmount = round(rows.reduce((sum, r) => sum + r.fiscal_amount, 0));
-  const totalBalance = round(trial.totals.debit - trial.totals.credit);
+  const totalDebit = roundAmt(rows.reduce((sum, r) => sum + r.debit, 0));
+  const totalCredit = roundAmt(rows.reduce((sum, r) => sum + r.credit, 0));
+  const totalBalance = roundAmt(totalDebit - totalCredit);
+  const totalFiscalAmount = roundAmt(rows.reduce((sum, r) => sum + r.fiscal_amount, 0));
   return {
     rows,
     totals: {
-      debit: trial.totals.debit,
-      credit: trial.totals.credit,
+      debit: totalDebit,
+      credit: totalCredit,
       balance: totalBalance,
       base: totalBalance,
       rate: null,
