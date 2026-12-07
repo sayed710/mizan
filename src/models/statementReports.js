@@ -61,6 +61,7 @@ export const STATEMENT_REPORT_SPECS = [
     active: true,
     show_debit: false,
     show_credit: false,
+    allow_account_audit_status_on_lines: true,
     line_ids: STANDARD_BALANCE_LINES,
   },
   {
@@ -80,6 +81,7 @@ export const STATEMENT_REPORT_SPECS = [
     active: true,
     show_debit: false,
     show_credit: false,
+    allow_account_audit_status_on_lines: true,
     line_ids: STANDARD_PNL_LINES,
   },
 ];

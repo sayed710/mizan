@@ -1663,9 +1663,9 @@ export const COMPARABLE_REPORTS = new Set([...PERIODIC_BODY_REPORTS, 'pnl', 'bal
 
 /** Financial reports computed live from posted journal items. */
 export function Reports({ leaf, id, params }) {
-  if (leaf.report === 'configurable') return <ConfigurableReportPage id={id} />;
+  if (leaf.report === 'configurable') return <ConfigurableReportPage id={id} params={params} />;
   if (leaf.report === 'pnl' || leaf.report === 'balance') {
-    return <ConfigurableReportPage key={leaf.report} statementKind={leaf.report} title={REPORTS[leaf.report].title} />;
+    return <ConfigurableReportPage key={leaf.report} statementKind={leaf.report} title={REPORTS[leaf.report].title} params={params} />;
   }
   const component = ['journalItems', 'unreconciledItems'].includes(leaf.report) ? JournalItems
     : leaf.report === 'unrealizedCurrencies' ? UnrealizedCurrencies

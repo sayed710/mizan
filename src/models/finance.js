@@ -1600,11 +1600,20 @@ export function taxUnitMemberTypeValidation(db, unit, mainTypes = [], requiredCo
  */
 const TAX_CLOSING_ROUNDING_MINOR_UNITS = 5;
 
+function resolveEffectiveReturnType(db, ret, companyId) {
+  const mainType = ret?.type_id ? read(db, 'account.return.type', ret.type_id) : null;
+  if (!mainType) return null;
+  if (!ret?.tax_unit_id || companyId === (ret.company_id ?? 1)) return mainType;
+  const unit = read(db, 'account.tax.unit', ret.tax_unit_id);
+  const line = (unit?.member_return_type_ids ?? []).find((l) => l.company_id === companyId);
+  return line?.type_id ? (read(db, 'account.return.type', line.type_id) ?? mainType) : mainType;
+}
+
 /**
  * Shared read-only closable calculation for one company's period: determines per-line closing eligibility,
- * closable ledger balances by account and tax group, and the matching closable report payable.
+ * closable ledger balances by account and tax group, posted advance downpayments, and the matching net payable.
  */
-function closingPeriodCalculation(db, ret, companyId) {
+function closingPeriodCalculation(db, ret, companyId, resolvedType = null) {
   const currency = findCompanyCurrencyRecord(db, companyId);
   const moneyRound = (n) => roundCurrency(n, currency);
   const accounts = taxAccounts(db, companyId);
@@ -1681,7 +1690,7 @@ function closingPeriodCalculation(db, ret, companyId) {
     : { to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true };
   const sourceLines = journalItems(db, itemScope)
     .filter((line) => !line.is_closing && !line.is_tax_closing && !line.is_tax_payment && isItemClosable(line) && available(line));
-  const sourceRefs = [...new Set(sourceLines.map(ref))].sort();
+  const rawRefs = sourceLines.map(ref);
   const balances = new Map();
   const groupNets = new Map();
   for (const line of sourceLines) {
@@ -1701,13 +1710,40 @@ function closingPeriodCalculation(db, ret, companyId) {
   const closableInput = moneyRound(closableItems.filter((l) => l.side === 'purchase').reduce((s, l) => s + l.tax, 0));
   const closablePayable = moneyRound(closableOutput - closableInput);
 
-  return { currency, moneyRound, balances, groupNets, closablePayable, sourceRefs };
+  const effectiveType = resolvedType ?? resolveEffectiveReturnType(db, ret, companyId);
+  const advanceAccountId = effectiveType?.advance_tax_payment_account_id ?? null;
+  const advanceAccount = advanceAccountId ? read(db, 'account.account', advanceAccountId) : null;
+  let advanceBalance = 0;
+  if (advanceAccount && accountInCompany(advanceAccount, companyId)) {
+    const sourceLineSet = new Set(rawRefs);
+    const advanceScope = {
+      ...(ret.date_from ? { from: ret.date_from } : {}),
+      to: ret.date_to,
+      company_id: companyId,
+    };
+    const advanceLines = journalItems(db, advanceScope).filter((line) => (
+      line.account_id === advanceAccount.id
+      && !line.is_closing
+      && !line.is_tax_closing
+      && !line.is_tax_payment
+      && available(line)
+      && !sourceLineSet.has(ref(line))
+    ));
+    for (const line of advanceLines) {
+      advanceBalance = moneyRound(advanceBalance + (Number(line.debit) || 0) - (Number(line.credit) || 0));
+      rawRefs.push(ref(line));
+    }
+  }
+  const sourceRefs = [...new Set(rawRefs)].sort();
+  const netPayable = moneyRound(closablePayable - advanceBalance);
+
+  return { currency, moneyRound, balances, groupNets, closablePayable, advanceBalance, netPayable, sourceRefs };
 }
 
 /** Closable payable/recoverable total for a return (single company or tax unit), without posting a closing entry. */
 export function closableTaxPayable(db, ret) {
   return round(returnCompanies(db, ret).reduce(
-    (sum, companyId) => sum + closingPeriodCalculation(db, ret, companyId).closablePayable,
+    (sum, companyId) => sum + closingPeriodCalculation(db, ret, companyId).netPayable,
     0,
   ));
 }
@@ -1726,7 +1762,10 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
   }
   ret = { ...ret, company_id: companyId, tax_unit_id: null };
   validateTaxReturnPeriod(db, ret);
-  const { currency, moneyRound, balances, groupNets, closablePayable, sourceRefs } = closingPeriodCalculation(db, ret, companyId);
+  const advanceAccount = type?.advance_tax_payment_account_id
+    ? resolveCompanyTaxAccount(db, type, 'advance_tax_payment_account_id', 'Advance Account', companyId)
+    : null;
+  const { currency, moneyRound, balances, groupNets, closablePayable, advanceBalance, netPayable, sourceRefs } = closingPeriodCalculation(db, ret, companyId, type);
   const tolerance = moneyRound(TAX_CLOSING_ROUNDING_MINOR_UNITS * Number(currency?.rounding ?? 0.01));
 
   const lines = [];
@@ -1760,18 +1799,22 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
     )
     : null;
 
-  const obligations = [];
+  // Balance out posted down-payments on the advance account and reduce the tax closing obligation.
+  if (advanceAccount && advanceBalance !== 0) {
+    lines.push(advanceBalance > 0
+      ? { account_id: advanceAccount.id, credit: advanceBalance }
+      : { account_id: advanceAccount.id, debit: -advanceBalance });
+  }
+
+  const accountAmounts = new Map();
+  const resolvedAccounts = new Map();
   let remainingRounding = roundingDiff;
   if (!nonZeroGroups.length && closablePayable) {
     const account = closablePayable > 0 ? payableAccount : receivableAccount;
-    obligations.push({ account_id: account.id, account, amount: closablePayable, partner_id: partner.id });
-    lines.push(closablePayable > 0
-      ? { account_id: account.id, credit: closablePayable, partner_id: partner.id }
-      : { account_id: account.id, debit: -closablePayable, partner_id: partner.id });
+    resolvedAccounts.set(account.id, account);
+    accountAmounts.set(account.id, closablePayable);
   } else {
     // Combine groups that resolve to the exact same payable/receivable account (e.g. default fallback) so one line is posted per account.
-    const accountAmounts = new Map();
-    const resolvedAccounts = new Map();
     for (const groupId of sortedGroupIds) {
       let groupAmount = moneyRound(groupNets.get(groupId) ?? 0);
       if (groupId === largestGroupId && remainingRounding !== 0) {
@@ -1786,14 +1829,58 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
       resolvedAccounts.set(targetAccount.id, targetAccount);
       accountAmounts.set(targetAccount.id, moneyRound((accountAmounts.get(targetAccount.id) ?? 0) + groupAmount));
     }
-    for (const [accountId, amount] of accountAmounts) {
-      if (!amount) continue;
-      const account = resolvedAccounts.get(accountId);
-      obligations.push({ account_id: accountId, account, amount, partner_id: partner.id });
-      lines.push(amount > 0
-        ? { account_id: accountId, credit: amount, partner_id: partner.id }
-        : { account_id: accountId, debit: -amount, partner_id: partner.id });
+  }
+
+  if (advanceBalance !== 0) {
+    if (accountAmounts.size === 0) {
+      if (netPayable !== 0) {
+        const account = netPayable > 0 ? payableAccount : receivableAccount;
+        resolvedAccounts.set(account.id, account);
+        accountAmounts.set(account.id, netPayable);
+      }
+    } else if (accountAmounts.size === 1) {
+      const [[onlyId, onlyAmt]] = [...accountAmounts.entries()];
+      const adjusted = moneyRound(onlyAmt - advanceBalance);
+      accountAmounts.delete(onlyId);
+      if (adjusted !== 0) {
+        const targetAcc = adjusted > 0
+          ? (onlyId === receivableAccount.id ? payableAccount : resolvedAccounts.get(onlyId))
+          : (onlyId === payableAccount.id ? receivableAccount : resolvedAccounts.get(onlyId));
+        resolvedAccounts.set(targetAcc.id, targetAcc);
+        accountAmounts.set(targetAcc.id, adjusted);
+      }
+    } else {
+      let rem = advanceBalance;
+      const sortedAccIds = [...accountAmounts.keys()].sort((a, b) => Math.abs(accountAmounts.get(b)) - Math.abs(accountAmounts.get(a)));
+      for (const accId of sortedAccIds) {
+        if (!rem) break;
+        const cur = accountAmounts.get(accId);
+        if (rem > 0 && cur > 0) {
+          const take = Math.min(cur, rem);
+          accountAmounts.set(accId, moneyRound(cur - take));
+          rem = moneyRound(rem - take);
+        } else if (rem < 0 && cur < 0) {
+          const take = Math.max(cur, rem);
+          accountAmounts.set(accId, moneyRound(cur - take));
+          rem = moneyRound(rem - take);
+        }
+      }
+      if (rem !== 0) {
+        const fallback = rem > 0 ? receivableAccount : payableAccount;
+        resolvedAccounts.set(fallback.id, fallback);
+        accountAmounts.set(fallback.id, moneyRound((accountAmounts.get(fallback.id) ?? 0) - rem));
+      }
     }
+  }
+
+  const obligations = [];
+  for (const [accountId, amount] of accountAmounts) {
+    if (!amount) continue;
+    const account = resolvedAccounts.get(accountId);
+    obligations.push({ account_id: accountId, account, amount, partner_id: partner.id });
+    lines.push(amount > 0
+      ? { account_id: accountId, credit: amount, partner_id: partner.id }
+      : { account_id: accountId, debit: -amount, partner_id: partner.id });
   }
   if (roundingDiff > 0) {
     const account = resolveCompanyTaxAccount(db, type, 'rounding_profit_account_id', 'Rounding Profit Account', companyId);
@@ -1805,7 +1892,7 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
   if (!lines.length) {
     lines.push({ account_id: payableAccount.id, debit: 0, credit: 0 }, { account_id: receivableAccount.id, debit: 0, credit: 0 });
   }
-  return { lines, obligations, payable: closablePayable, payableAccount, receivableAccount, partner: partner.id, sourceRefs };
+  return { lines, obligations, payable: netPayable, payableAccount, receivableAccount, partner: partner.id, sourceRefs };
 }
 
 /** Build the representative company payment summary and per-company inter-company settlement entries for a tax unit return. */

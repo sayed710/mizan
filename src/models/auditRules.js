@@ -6,6 +6,24 @@ export const AUDIT_MODELS = ['account.move', 'account.payment', 'account.account
 /** Lock-date fields tracked on res.company. */
 export const LOCK_DATE_FIELDS = ['lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date'];
 
+/** Status options for per-account audit working file reviews (Odoo 20 parity). */
+export const AUDIT_ACCOUNT_STATUSES = [
+  ['todo', 'To Review'],
+  ['reviewed', 'Reviewed'],
+  ['supervised', 'Supervised'],
+  ['anomaly', 'Anomaly'],
+];
+
+/** Resolve the audit review status of `accountId` for `auditId` ('todo' when no status row exists). */
+export function accountAuditStatus(db, accountId, auditId = null) {
+  const aid = Number(auditId);
+  if (!accountId || !Number.isSafeInteger(aid) || aid <= 0) return 'todo';
+  const row = (db?.records?.['account.audit.account.status'] ?? []).find(
+    (s) => s.audit_id === aid && s.account_id === accountId,
+  );
+  return row?.status || 'todo';
+}
+
 /**
  * Canonical message kind: anything other than `'note'` is treated as `'tracking'`.
  * @param {any} kind

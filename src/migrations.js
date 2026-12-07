@@ -30,7 +30,7 @@ import { defaultCashFlowActivity } from './models/reports.js';
 import { normalizeReconcileRule } from './models/reconcile.js';
 import { ensureStatementReports, migrateStatementGrowthDirections } from './models/statementReports.js';
 import { deferredEntryTypeForKind, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod } from './models/deferred.js';
-import { defaultCheckReviewStatus, formatTaxReturnName } from './models/taxreturn.js';
+import { defaultCheckReviewStatus, ensureAuditCycles, formatTaxReturnName } from './models/taxreturn.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
@@ -2857,6 +2857,46 @@ export function migrateTaxReturnChecksAndTypes(db) {
   return nextDb;
 }
 MIGRATIONS.push({ version: 96, name: 'tax-return-check-review-status', up: migrateTaxReturnChecksAndTypes });
+
+export function migrateAuditAccountStatusAndReturnPaymentFields(db) {
+  let nextDb = ensureAuditCycles(db);
+  if (!Array.isArray(nextDb.records?.['account.audit.account.status'])) {
+    nextDb = { ...nextDb, records: { ...nextDb.records, 'account.audit.account.status': [] } };
+  }
+  if (Array.isArray(nextDb.records?.['account.report'])) {
+    let reportChanged = false;
+    const nextReports = nextDb.records['account.report'].map((r) => {
+      if (r.allow_account_audit_status_on_lines !== undefined) return r;
+      reportChanged = true;
+      return { ...r, allow_account_audit_status_on_lines: ['pnl', 'balance'].includes(r.kind) };
+    });
+    if (reportChanged) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.report': nextReports } };
+  }
+  if (Array.isArray(nextDb.records?.['account.return.type'])) {
+    let typeChanged = false;
+    const nextTypes = nextDb.records['account.return.type'].map((rt) => {
+      const patch = {};
+      let changed = false;
+      if (rt.advance_tax_payment_account_id === undefined) { patch.advance_tax_payment_account_id = null; changed = true; }
+      if (rt.payment_partner_bank_id === undefined) { patch.payment_partner_bank_id = null; changed = true; }
+      if (!changed) return rt;
+      typeChanged = true;
+      return { ...rt, ...patch };
+    });
+    if (typeChanged) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.return.type': nextTypes } };
+  }
+  if (Array.isArray(nextDb.records?.['account.return'])) {
+    let retChanged = false;
+    const nextReturns = nextDb.records['account.return'].map((ret) => {
+      if (Array.isArray(ret.cycle_ids)) return ret;
+      retChanged = true;
+      return { ...ret, cycle_ids: [] };
+    });
+    if (retChanged) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.return': nextReturns } };
+  }
+  return nextDb;
+}
+MIGRATIONS.push({ version: 97, name: 'audit-account-status-and-return-payment-fields', up: migrateAuditAccountStatusAndReturnPaymentFields });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

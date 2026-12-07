@@ -1125,6 +1125,7 @@ export const configurableReportModels = {
       exclude_closing: { type: 'boolean', label: 'Exclude Closing Entries' },
       sequence: { type: 'integer', label: 'Sequence' }, active: { type: 'boolean', label: 'Active' },
       show_debit: { type: 'boolean', label: 'Debit' }, show_credit: { type: 'boolean', label: 'Credit' },
+      allow_account_audit_status_on_lines: { type: 'boolean', label: 'Allow Account Audit Status on Lines' },
       stored_line_ids: { type: 'one2many', label: 'Accounting Report Lines', relation: 'account.report.line', openRelated: true, fields: { name: { type: 'char', label: 'Name' }, code: { type: 'char', label: 'Code' } }, compute: (report, db) => (report?.id == null ? [] : (db.records['account.report.line'] ?? []).filter((line) => line.report_id === report.id)) },
       line_ids: { type: 'one2many', label: 'Report Lines', fields: {
         name: { type: 'char', label: 'Name' }, code: { type: 'char', label: 'Code' }, sequence: { type: 'integer', label: 'Sequence' },
@@ -1201,6 +1202,7 @@ export const configurableReportModels = {
       filter_date_range: true, filter_unfold_all: true, filter_hide_0_lines: 'optional',
       filter_period_comparison: true, filter_growth_comparison: true, filter_line_comparison: true,
       filter_hierarchy: 'optional', exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
+      allow_account_audit_status_on_lines: false,
       line_ids: [], root_report_id: null, section_report_ids: [], use_sections: false,
       availability_condition: 'always', country_id: null, use_fiscal_periods: true, currency_translation: 'cta',
     }),
@@ -1251,7 +1253,7 @@ export const configurableReportModels = {
         ['sequence', 'company_id', 'active'],
         ['root_report_id', 'availability_condition', 'country_id'],
         ['kind', 'date_scope', 'exclude_closing', 'use_fiscal_periods', 'currency_translation'],
-        ['show_debit', 'show_credit'],
+        ['show_debit', 'show_credit', 'allow_account_audit_status_on_lines'],
         ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy'],
       ],
       tabs: [

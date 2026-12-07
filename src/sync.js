@@ -1293,6 +1293,20 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       stagedSeq = nextDb.seq;
       seen.records = records;
     }
+    if (model === 'account.return' && rec.company_id !== before?.company_id && records['account.audit.account.status']) {
+      let statusDelta = 0;
+      const nextStatuses = records['account.audit.account.status'].map((s) => {
+        if (s.audit_id !== rec.id || s.company_id === rec.company_id) return s;
+        const updated = { ...s, company_id: rec.company_id };
+        statusDelta += json(updated) - json(s);
+        return updated;
+      });
+      if (statusDelta !== 0) {
+        growth += statusDelta;
+        records = { ...records, 'account.audit.account.status': nextStatuses };
+        seen.records = records;
+      }
+    }
     if (model === 'account.move') {
       const generated = generatedMoves.has(rec.id);
       if (rec.state === 'posted' && before?.state !== 'posted') {
@@ -1354,6 +1368,17 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         records = {
           ...records,
           'account.account.fiscal.rate': records['account.account.fiscal.rate'].filter((r) => !drop.has(r.account_id)),
+        };
+      }
+    }
+    if ((model === 'account.account' || model === 'account.return') && records['account.audit.account.status']) {
+      const fk = model === 'account.account' ? 'account_id' : 'audit_id';
+      const removedStatuses = records['account.audit.account.status'].filter((r) => drop.has(r[fk]));
+      if (removedStatuses.length) {
+        growth -= removedStatuses.reduce((n, r) => n + json(r) + 1, 0);
+        records = {
+          ...records,
+          'account.audit.account.status': records['account.audit.account.status'].filter((r) => !drop.has(r[fk])),
         };
       }
     }
