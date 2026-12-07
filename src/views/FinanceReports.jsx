@@ -71,13 +71,30 @@ export function TrialBalance({ db, period, periods, companyId, analyticAccountId
   );
 }
 
+const FISCAL_COLS = ['debit', 'credit', 'balance', 'base', 'rate', 'fiscal_amount'];
+const FISCAL_COL_LABELS = ['Debit', 'Credit', 'Balance', 'Base', 'Rate', 'Fiscal Amount'];
+
+function formatFiscalCell(value, key, fmtMoney) {
+  if (key === 'rate') return value?.rate != null ? `${value.rate}%` : '';
+  return fmtMoney(value?.[key] ?? 0);
+}
+
 function FiscalCategoryRows({ rows, periods, companyId, money: fmtMoney = money }) {
   const [open, setOpen] = useState(false);
   const row = rows.find(Boolean);
   const name = row.category ? row.category.name : t('Uncategorized');
   const accounts = new Map(rows.flatMap((group) => (group?.accounts ?? []).map((line) => [line.account.id, line.account])));
   const accountsByPeriod = rows.map((group) => new Map((group?.accounts ?? []).map((line) => [line.account.id, line])));
-  const cells = (values, accountId) => values.flatMap((value, index) => ['debit', 'credit', 'balance'].map((key) => <td key={`${index}-${key}`} className="num">{accountId ? <a href={reportJournalItemsHref({ accountId, period: periods[index], companyId, column: key })}>{fmtMoney(value?.[key] ?? 0)}</a> : fmtMoney(value?.[key] ?? 0)}</td>));
+  const cells = (values, accountId) => values.flatMap((value, index) => FISCAL_COLS.map((key) => {
+    const text = formatFiscalCell(value, key, fmtMoney);
+    return (
+      <td key={`${index}-${key}`} className="num">
+        {accountId && key !== 'rate'
+          ? <a href={reportJournalItemsHref({ accountId, period: periods[index], companyId, column: key })}>{text}</a>
+          : text}
+      </td>
+    );
+  }));
   return <>
     <tr className="rep-section"><td><button type="button" className="btn sm" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '▾' : '▸'} {name}</button></td>{cells(rows)}</tr>
     {open && [...accounts.values()].map((account) => <tr key={account.id} className="rep-detail"><td><a href={`#/open/account.account/${account.id}`}>{account.code} {account.name}</a></td>{cells(accountsByPeriod.map((byAccount) => byAccount.get(account.id)), account.id)}</tr>)}
@@ -92,8 +109,40 @@ export function FiscalReport({ db, period, periods, companyId, analyticAccountId
   const groups = new Map(reports.flatMap((report) => report.rows.map((row) => [row.category?.id ?? 'uncategorized', row])));
   return <tbody>
     {[...groups.keys()].map((id) => <FiscalCategoryRows key={id} rows={rowsByReport.map((byCategory) => byCategory.get(id))} periods={(periods ?? [period]).map((p) => ({ ...p, reviewMode: period.reviewMode, journalIds: period.journalIds, analyticAccountIds }))} companyId={effectiveCompanyId} money={fmtMoney} />)}
-    <tr className="rep-total strong"><td>{t('Total')}</td>{reports.flatMap((report, index) => ['debit', 'credit', 'balance'].map((key) => <td key={`${index}-${key}`} className="num">{fmtMoney(report.totals[key])}</td>))}</tr>
+    <tr className="rep-total strong"><td>{t('Total')}</td>{reports.flatMap((report, index) => FISCAL_COLS.map((key) => <td key={`${index}-${key}`} className="num">{formatFiscalCell(report.totals, key, fmtMoney)}</td>))}</tr>
   </tbody>;
+}
+
+/** Build full unfolded export rows and column types for Fiscal Report CSV/XLSX export. */
+export function fiscalReportExportRows(db, { period, periods, companyId, analyticAccountIds, money: moneyProp } = {}) {
+  const effectiveCompanyId = companyId && companyId !== 'all' ? Number(companyId) : (period?.company_id ?? null);
+  const fmtMoney = moneyProp ?? reportMoney(db, effectiveCompanyId);
+  const periodList = periods ?? [period];
+  const reports = periodList.map((p) => fiscalReport(db, { ...p, reviewMode: period?.reviewMode, company_id: effectiveCompanyId, analyticAccountIds }));
+  const rowsByReport = reports.map((report) => new Map(report.rows.map((row) => [row.category?.id ?? 'uncategorized', row])));
+  const groups = new Map(reports.flatMap((report) => report.rows.map((row) => [row.category?.id ?? 'uncategorized', row])));
+  const headers = [
+    t('Fiscal Category'),
+    ...(periodList.length > 1
+      ? periodList.flatMap((p) => FISCAL_COL_LABELS.map((c) => `${p.label} - ${t(c)}`))
+      : FISCAL_COL_LABELS.map((c) => t(c))),
+  ];
+  const columnTypes = ['text', ...periodList.flatMap(() => ['number', 'number', 'number', 'number', 'text', 'number'])];
+  const rows = [headers];
+  const rowCells = (values) => values.flatMap((value) => FISCAL_COLS.map((key) => formatFiscalCell(value, key, fmtMoney)));
+  for (const id of groups.keys()) {
+    const periodGroups = rowsByReport.map((byCategory) => byCategory.get(id));
+    const sample = periodGroups.find(Boolean);
+    const name = sample?.category ? sample.category.name : t('Uncategorized');
+    rows.push([name, ...rowCells(periodGroups)]);
+    const accounts = new Map(periodGroups.flatMap((group) => (group?.accounts ?? []).map((line) => [line.account.id, line.account])));
+    const accountsByPeriod = periodGroups.map((group) => new Map((group?.accounts ?? []).map((line) => [line.account.id, line])));
+    for (const account of accounts.values()) {
+      rows.push([`${account.code} ${account.name}`, ...rowCells(accountsByPeriod.map((byAccount) => byAccount.get(account.id)))]);
+    }
+  }
+  rows.push([t('Total'), ...rowCells(reports.map((report) => report.totals))]);
+  return { rows, columnTypes };
 }
 
 /** Build full unpaged, unfolded export rows and column types for Partner Ledger CSV/XLSX export. */

@@ -10,7 +10,9 @@ import { applicationEffectiveDate } from './settlement.js';
 import { currentCompany } from './company.js';
 import { reportingBookedAmount } from './money.js';
 import { configuredEarningsAccount } from './earnings.js';
-import { includeInitialBalance } from './accounting.js';
+import { fiscalRateAt, includeInitialBalance } from './accounting.js';
+
+export { fiscalRateAt };
 
 export const reportAmountsVisible = (values, hideZeroLines = false) => !hideZeroLines || values.some((value) => value != null && Number(value) !== 0);
 
@@ -253,21 +255,76 @@ export function generalLedger(db, { from, to, company_id, analyticAccountIds, in
 
 /** Period movements grouped by the explicit fiscal category on each trial-balance account. */
 export function fiscalReport(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode } = {}) {
-  const trial = trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode });
-  const categories = search(db, 'account.fiscal.category', { includeArchived: true });
-  const groups = new Map(categories.map((category) => [category.id, { category, accounts: [], debit: 0, credit: 0 }]));
-  const uncategorized = { category: null, accounts: [], debit: 0, credit: 0 };
+  const mode = reportReviewMode({ reviewMode, includeUnposted });
+  const trial = trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode: mode });
+  const categories = search(db, 'account.fiscal.category', { includeArchived: true })
+    .filter((category) => company_id == null || (category.company_id ?? 1) === company_id);
+  const groups = new Map(categories.map((category) => [category.id, { category, accounts: [], debit: 0, credit: 0, base: 0, fiscal_amount: 0 }]));
+  const uncategorized = { category: null, accounts: [], debit: 0, credit: 0, base: 0, fiscal_amount: 0 };
+  const accountsById = new Map(trial.rows.map((row) => [row.account.id, row.account]));
+  const statsByAccount = new Map();
+  for (const l of filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false }), analyticAccountIds)) {
+    const account = accountsById.get(l.account_id);
+    if (!account) continue;
+    const lineDebit = reportingBookedAmount(db, l, l.debit);
+    const lineCredit = reportingBookedAmount(db, l, l.credit);
+    if (!lineDebit && !lineCredit) continue;
+    const lineBase = lineDebit - lineCredit;
+    const itemRate = fiscalRateAt(db, account, l.date);
+    const lineFiscal = itemRate != null ? (lineBase * itemRate) / 100 : 0;
+    let stats = statsByAccount.get(account.id);
+    if (!stats) {
+      stats = { fiscalAmount: 0, rates: new Set() };
+      statsByAccount.set(account.id, stats);
+    }
+    stats.fiscalAmount += lineFiscal;
+    stats.rates.add(itemRate);
+  }
   for (const row of trial.rows) {
     if (!row.debit && !row.credit) continue;
+    const stats = statsByAccount.get(row.account.id);
+    const base = round(row.debit - row.credit);
+    const rate = stats && stats.rates.size === 1 ? [...stats.rates][0] : null;
+    const fiscal_amount = round(stats?.fiscalAmount ?? 0);
     const group = groups.get(row.account.fiscal_category_id) ?? uncategorized;
-    group.accounts.push({ account: row.account, debit: row.debit, credit: row.credit, balance: round(row.debit - row.credit) });
+    group.accounts.push({
+      account: row.account,
+      debit: row.debit,
+      credit: row.credit,
+      balance: round(row.debit - row.credit),
+      base,
+      rate,
+      fiscal_amount,
+    });
     group.debit += row.debit;
     group.credit += row.credit;
+    group.base += base;
+    group.fiscal_amount += fiscal_amount;
   }
-  const finish = (group) => ({ ...group, debit: round(group.debit), credit: round(group.credit), balance: round(group.debit - group.credit) });
+  const finish = (group) => ({
+    ...group,
+    debit: round(group.debit),
+    credit: round(group.credit),
+    balance: round(group.debit - group.credit),
+    base: round(group.base),
+    rate: null,
+    fiscal_amount: round(group.fiscal_amount),
+  });
   const rows = [...groups.values()].sort((a, b) => a.category.name.localeCompare(b.category.name)).map(finish);
   rows.push(finish(uncategorized));
-  return { rows, totals: { debit: trial.totals.debit, credit: trial.totals.credit, balance: round(trial.totals.debit - trial.totals.credit) } };
+  const totalFiscalAmount = round(rows.reduce((sum, r) => sum + r.fiscal_amount, 0));
+  const totalBalance = round(trial.totals.debit - trial.totals.credit);
+  return {
+    rows,
+    totals: {
+      debit: trial.totals.debit,
+      credit: trial.totals.credit,
+      balance: totalBalance,
+      base: totalBalance,
+      rate: null,
+      fiscal_amount: totalFiscalAmount,
+    },
+  };
 }
 
 /** Aggregate statement-line amounts by month and journal without deriving transactions from the ledger. */

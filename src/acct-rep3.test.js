@@ -35,7 +35,7 @@ test('fiscal and tax render values for each comparison period', async () => {
   const { FiscalReport } = await import('./views/FinanceReports.jsx');
   const { Tax } = await import('./views/Reports.jsx');
   const fiscal = render(React.createElement('table', null, React.createElement(FiscalReport, { db: seed(), period: periods[0], periods, money: String })));
-  assert.equal((fiscal.split('rep-total strong')[1].match(/class="num"/g) ?? []).length, 6);
+  assert.equal((fiscal.split('rep-total strong')[1].match(/class="num"/g) ?? []).length, 12);
   const tax = render(React.createElement('table', null, React.createElement(Tax, { db: seed(), period: periods[0], periods, variant: 'generic', money: String })));
   const payable = tax.split('PAYABLE');
   assert.ok(tax.includes('Tax Payable'));

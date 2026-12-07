@@ -437,14 +437,14 @@ test('Fiscal Report menu groups period movements by category, drills down and fo
     const uncategorized = find(container, (n) => n.tagName === 'TR' && n.textContent.includes('Uncategorized'));
     const total = find(container, (n) => n.tagName === 'TR' && n.textContent.startsWith('Total'));
     assert.ok(categoryRow && uncategorized && total);
-    assert.deepEqual(categoryRow.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [75, 0, 75]);
-    assert.deepEqual(uncategorized.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [0, 75, -75]);
+    assert.deepEqual(categoryRow.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [75, 0, 75, 75, 0, 0]);
+    assert.deepEqual(uncategorized.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [0, 75, -75, -75, 0, 0]);
     assert.ok(!container.textContent.includes('Fiscal Foreign Category'));
     assert.ok(!container.textContent.includes('900.00'));
     assert.ok(!container.textContent.includes('800.00'));
     const trial = trialBalance(companyViewDb(db), { from: '2026-02-01', to: '2026-02-28' });
     const cells = total.childNodes.map((n) => n.textContent);
-    assert.deepEqual(cells.slice(1).map((value) => Number(value.replace(/[^0-9.-]/g, ''))), [trial.totals.debit, trial.totals.credit, trial.totals.debit - trial.totals.credit]);
+    assert.deepEqual(cells.slice(1).map((value) => Number(value.replace(/[^0-9.-]/g, ''))), [trial.totals.debit, trial.totals.credit, trial.totals.debit - trial.totals.credit, trial.totals.debit - trial.totals.credit, 0, 0]);
     const expand = find(categoryRow, (n) => n.tagName === 'BUTTON');
     assert.ok(expand);
     await React.act(async () => props(expand).onClick());
@@ -453,7 +453,7 @@ test('Fiscal Report menu groups period movements by category, drills down and fo
     assert.ok(container.textContent.includes('Fiscal Foreign Category'));
     assert.ok(container.textContent.includes('250.00'));
     const bothTotal = find(container, (n) => n.tagName === 'TR' && n.textContent.startsWith('Total'));
-    assert.deepEqual(bothTotal.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [325, 325, 0]);
+    assert.deepEqual(bothTotal.childNodes.slice(1).map((n) => Number(n.textContent.replace(/[^0-9.-]/g, ''))), [325, 325, 0, 0, 0, 0]);
   } finally { await React.act(async () => root.unmount()); }
 });
 

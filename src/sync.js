@@ -1268,6 +1268,12 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         }
       }
     }
+    if (model === 'account.account' && records['account.account.fiscal.rate']) {
+      records = {
+        ...records,
+        'account.account.fiscal.rate': records['account.account.fiscal.rate'].filter((r) => !drop.has(r.account_id)),
+      };
+    }
     if (model === 'account.report') {
       const droppedLineIds = new Set((records['account.report.line'] ?? []).filter((line) => drop.has(line.report_id)).map((line) => line.id));
       records = {
