@@ -120,6 +120,7 @@ export function display(db, field, value, rec = null) {
     }
     return '';
   }
+  if (typeof field?.format === 'function') return field.format(value, rec, db);
   switch (field.type) {
     case 'monetary': {
       const overrideCurrencyId = field.currencyField ? rec?.[field.currencyField] : null;

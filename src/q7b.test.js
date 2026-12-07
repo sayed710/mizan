@@ -73,8 +73,8 @@ test('grouped balance sheets include prior-period opening balances and sum to th
 });
 
 test('tax-unit returns settle each member company obligation with its own payment and configured accounts', () => {
-  let db = seed();
-  const sub = createCompanyWithDefaultInvoiceJournals(db, { name: 'Subsidiary Co' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-MAIN-001', country: 'Egypt' });
+  const sub = createCompanyWithDefaultInvoiceJournals(db, { name: 'Subsidiary Co', vat: 'EG-SUB-001', country: 'Egypt' });
   db = sub.db;
   db = create(db, 'res.partner.bank', { partner_id: 1, account_number: 'MAIN-TAX-BANK' }).db;
   const subCompany = read(db, 'res.company', sub.id);
@@ -134,6 +134,7 @@ test('tax-unit returns settle each member company obligation with its own paymen
     move_type: 'in_invoice',
     partner_id: 2,
     invoice_date: '2025-05-12',
+    vendor_bill_source_file: { name: 'bill2.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ qty: 1, price_unit: 100, ...taxSnapshot(purchaseTax) }],
   });
   db = postMove(bill2.db, bill2.id);
@@ -197,8 +198,8 @@ test('tax-unit returns settle each member company obligation with its own paymen
 });
 
 test('tax-unit submission fails explicitly when a member company is missing its required tax account configuration', () => {
-  let db = seed();
-  const sub = createCompanyWithDefaultInvoiceJournals(db, { name: 'Unconfigured Sub' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-MAIN-001', country: 'Egypt' });
+  const sub = createCompanyWithDefaultInvoiceJournals(db, { name: 'Unconfigured Sub', vat: 'EG-SUB-002', country: 'Egypt' });
   db = sub.db;
   db = ensureReturnTypes(db);
 

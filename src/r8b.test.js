@@ -39,7 +39,7 @@ test('tax return types need explicit settlement accounts and authority before cl
   assert.notEqual(mainType.payment_partner_id, 1);
 
   const company = read(base, 'res.company', 1);
-  const branch = createCompany(base, { name: 'Unconfigured tax branch', currency_id: company.currency_id });
+  const branch = createCompany(base, { name: 'Unconfigured tax branch', currency_id: company.currency_id, vat: 'EG-BR-001', country: 'Egypt' });
   let db = branch.db;
   const branchType = search(db, 'account.return.type').find((type) => type.company_id === branch.id && type.category === 'account_return');
   assert.ok(branchType.tax_payable_account_id == null);
