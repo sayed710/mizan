@@ -4974,11 +4974,14 @@ export const accountingModels = {
         if (!category) return 'Select an existing fiscal category';
         if (afterIds.length && category.company_id && !accountInCompany(after, category.company_id)) return 'Fiscal category must belong to the account company';
       }
-      const checkInlineRates = vals ? Object.hasOwn(vals, 'rate_ids') : (!before && Array.isArray(after.rate_ids));
-      if (checkInlineRates) {
-        if (!Array.isArray(after.rate_ids)) return 'Fiscal rates must be a list';
+      const hasInlineRates = vals
+        ? Object.hasOwn(vals, 'rate_ids') && vals.rate_ids !== undefined
+        : Object.hasOwn(after ?? {}, 'rate_ids') && after.rate_ids !== undefined;
+      if (hasInlineRates) {
+        const rateList = vals ? vals.rate_ids : after.rate_ids;
+        if (!Array.isArray(rateList)) return 'Fiscal rates must be a list';
         const seenDates = new Set();
-        for (const row of after.rate_ids) {
+        for (const row of rateList) {
           const rateErr = validateFiscalRate(row, seenDates);
           if (rateErr) return rateErr;
         }
@@ -5230,14 +5233,14 @@ export const accountingModels = {
           ],
         },
         {
-          label: 'Fiscal Rates',
-          fields: ['rate_ids'],
-        },
-        {
           name: 'mapping',
           label: 'Consolidation',
           when: (r) => Boolean(r.display_mapping_tab),
           fields: ['code_mapping_ids'],
+        },
+        {
+          label: 'Fiscal Rates',
+          fields: ['rate_ids'],
         },
       ],
     },

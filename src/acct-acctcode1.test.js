@@ -251,7 +251,7 @@ test('Consolidation tab visibility, sorting by sequence/name, new defaults, and 
   );
   try {
     const singleTabs = allFind(ctxSingle.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab').map((b) => b.textContent.trim());
-    assert.deepEqual(singleTabs, ['Accounting']);
+    assert.deepEqual(singleTabs, ['Accounting', 'Fiscal Rates']);
   } finally {
     await ctxSingle.done();
   }
@@ -283,7 +283,7 @@ test('Consolidation tab visibility, sorting by sequence/name, new defaults, and 
   );
   try {
     const tabs = allFind(ctxForm.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab').map((b) => b.textContent.trim());
-    assert.deepEqual(tabs, ['Accounting', 'Consolidation']);
+    assert.deepEqual(tabs, ['Accounting', 'Consolidation', 'Fiscal Rates']);
     const codeInput = find(ctxForm.host, (n) => props(n)?.id === 'f-code');
     assert.ok(codeInput);
     assert.equal(props(codeInput).value, '');
@@ -309,7 +309,7 @@ test('Consolidation tab visibility, sorting by sequence/name, new defaults, and 
   );
   try {
     const newTabs = allFind(ctxNew.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab').map((b) => b.textContent.trim());
-    assert.deepEqual(newTabs, ['Accounting', 'Consolidation']);
+    assert.deepEqual(newTabs, ['Accounting', 'Consolidation', 'Fiscal Rates']);
     const mappingBtn = allFind(ctxNew.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab')
       .find((b) => b.textContent.trim() === 'Consolidation');
     await ctxNew.click(mappingBtn);

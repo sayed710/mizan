@@ -260,6 +260,17 @@ test('guards reject out-of-bounds rate, duplicate (account, date_from), missing 
   assert.equal(fiscalRateAt(roundTripped, acc.id, '2026-01-15'), 80);
   assert.equal(fiscalRateAt(roundTripped, acc.id, '2026-02-15'), 15);
 
+  // Syncing an account record read via read() (which carries computed rate_ids) or without rate_ids succeeds, while non-list rate_ids is rejected
+  const readSynced = applyDiff(roundTripped, {
+    upserts: { 'account.account': [{ ...read(roundTripped, 'account.account', acc.id), name: 'Guarded Expense Renamed' }] },
+  }, { isAdmin: true });
+  assert.equal(read(readSynced, 'account.account', acc.id).name, 'Guarded Expense Renamed');
+  assert.equal(fiscalRateAt(readSynced, acc.id, '2026-01-15'), 80);
+  assert.throws(() => write(readSynced, 'account.account', acc.id, { rate_ids: 'bad' }), /Fiscal rates must be a list/);
+  assert.throws(() => applyDiff(readSynced, {
+    upserts: { 'account.account': [{ ...read(readSynced, 'account.account', acc.id), rate_ids: 'bad' }] },
+  }, { isAdmin: true }), /Fiscal rates must be a list/);
+
   // Fiscal category code unique per company (blank allowed multiple times, same code in other company allowed)
   const cat1 = create(roundTripped, 'account.fiscal.category', { name: 'Cat A', code: 'DUP', company_id: 1 });
   const catBlank1 = create(cat1.db, 'account.fiscal.category', { name: 'Blank 1', company_id: 1 });
