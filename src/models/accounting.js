@@ -22,7 +22,7 @@ import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
-import { create, postNote, read, search, unlink, write } from '../orm.js';
+import { create, postNote, read, readStoredField, search, unlink, write } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
@@ -116,6 +116,28 @@ export {
 /** Document MIME types accepted by the AI bill digitizer (/api/integrations/digitize). */
 export const BILL_DIGITIZE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
 
+/** Move-type selection options and display label map for account.move. */
+const MOVE_TYPE_OPTIONS = [
+  ['out_invoice', 'Customer Invoice'],
+  ['out_refund', 'Credit Note'],
+  ['in_invoice', 'Vendor Bill'],
+  ['in_refund', 'Vendor Refund'],
+  ['out_receipt', 'Sales Receipt'],
+  ['in_receipt', 'Purchase Receipt'],
+  ['entry', 'Journal Entry'],
+];
+const MOVE_TYPE_LABELS = Object.fromEntries(MOVE_TYPE_OPTIONS);
+
+/** Display label of the single origin move when an automatic entry links to exactly one origin. */
+function adjustingEntryOriginLabel(r, db) {
+  const ids = r?.automatic_entry_source_move_ids;
+  if (!db || !Array.isArray(ids) || ids.length !== 1) return '';
+  const moveType = readStoredField(db, 'account.move', ids[0], 'move_type');
+  if (!moveType) return '';
+  const journalId = readStoredField(db, 'account.move', ids[0], 'journal_id');
+  return moveDocumentBaseTitle({ move_type: moveType, journal_id: journalId }, db);
+}
+
 /** Base document title for an account.move, accounting for self-billing purchase journals. */
 export function moveDocumentBaseTitle(move, db = null) {
   if (!move) return '';
@@ -124,12 +146,7 @@ export function moveDocumentBaseTitle(move, db = null) {
     if (move.move_type === 'in_invoice') return 'Self Billing';
     if (move.move_type === 'in_refund') return 'Self Billing Credit Note';
   }
-  return ({
-    in_invoice: 'Vendor Bill',
-    in_refund: 'Vendor Refund',
-    out_refund: 'Credit Note',
-    entry: 'Journal Entry',
-  })[move.move_type] ?? 'Customer Invoice';
+  return MOVE_TYPE_LABELS[move.move_type] ?? 'Customer Invoice';
 }
 
 /** Full print/PDF title prefix (including Draft/Cancelled state) for an account.move. */
@@ -6090,7 +6107,7 @@ export const accountingModels = {
       tax_closing_lines: { type: 'json', label: 'Tax Closing Lines', readonly: true, hidden: true },
       name: { type: 'char', label: 'Number', readonly: true, tracking: true },
       display_name: { type: 'char', label: 'Display Name', compute: (r) => (r.name && r.name !== '/' ? r.name : t('Draft (* {id})', { id: r.id })) },
-      move_type: { type: 'selection', label: 'Type', readonly: true, copy: true, options: [['out_invoice', 'Customer Invoice'], ['out_refund', 'Credit Note'], ['in_invoice', 'Vendor Bill'], ['in_refund', 'Vendor Refund'], ['entry', 'Journal Entry']] },
+      move_type: { type: 'selection', label: 'Type', readonly: true, copy: true, options: MOVE_TYPE_OPTIONS },
       journal_id: {
         type: 'many2one',
         relation: 'account.journal',
@@ -6256,6 +6273,7 @@ export const accountingModels = {
       is_storno: { type: 'boolean', label: 'Storno accounting', readonly: true },
       reversed_entry_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true },
       automatic_entry_source_move_ids: { type: 'many2many', relation: 'account.move', label: 'Origin Entries', readonly: true, hidden: true },
+      adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
@@ -6376,20 +6394,23 @@ export const accountingModels = {
       lockedWhen: (r) => r.state !== 'draft' || Boolean(r.inalterable_hash),
       unlockedFields: ['to_check'],
       smart: [
-        { label: 'Journal Items', when: (r) => r.move_type !== 'entry', value: () => '', target: (r) => `accounting/journal-items?move=${r.id}` },
+        { id: 'journal_items', label: 'Journal Items', when: (r) => r.move_type !== 'entry', value: () => '', target: (r) => `accounting/journal-items?move=${r.id}` },
         {
+          id: 'reversal_entries',
           label: (r) => ({ out_invoice: 'Credit Notes', in_invoice: 'Refunds', entry: 'Reversal Entries' }[r.move_type] ?? 'Reversal Entries'),
           when: (r, db) => moveReversalEntries(db, r).length > 0,
           value: (db, r) => moveReversalEntries(db, r).length,
           target: (r) => `accounting/entries?view=list&rel=reversed_entry_id:${r.id}`,
         },
         {
+          id: 'reversed_entry',
           label: (r) => ({ out_refund: 'Invoice', in_refund: 'Vendor Bill', entry: 'Journal Entry' }[r.move_type] ?? 'Journal Entry'),
           when: (r) => Boolean(r.reversed_entry_id),
           value: () => '',
           target: (r) => `accounting/entries/${r.reversed_entry_id}`,
         },
         {
+          id: 'origin_payment',
           label: 'Payment',
           when: (r, db) => r.move_type === 'entry' && Boolean(r.id && originPayment(db, r)),
           value: () => 1,
@@ -6399,6 +6420,7 @@ export const accountingModels = {
           },
         },
         {
+          id: 'payments',
           label: 'Payments',
           when: (r, db) => movePayments(db, r).length > 0,
           value: (db, r) => movePayments(db, r).length,
@@ -6409,24 +6431,28 @@ export const accountingModels = {
           },
         },
         {
+          id: 'reconciled_items',
           label: 'Reconciled Items',
           when: (r, db) => r.move_type === 'entry' && Boolean(r.id) && r.state === 'posted' && reconciledJournalItems(db, r).some((l) => l.reconciled),
           value: () => '',
           target: (r) => `accounting/journal-items?reconciled_of=${r.id}`,
         },
         {
+          id: 'cash_basis_entries',
           label: 'Cash Basis Entries',
           when: (r, db) => moveCashBasisEntries(db, r).length > 0,
           value: () => '',
           target: (r, db) => `accounting/entries?view=list&rel=id:${moveCashBasisEntries(db, r).map((m) => m.id).join(',')}`,
         },
         {
+          id: 'adjusting_entries',
           label: 'Adjusting Entries',
           when: (r, db) => moveAdjustingEntries(db, r).length > 0,
           value: (db, r) => moveAdjustingEntries(db, r).length,
           target: (r) => `accounting/entries?view=list&rel=deferred_adjustment_of_id:${r.id}`,
         },
         {
+          id: 'automatic_entries',
           label: 'Automatic Entries',
           when: (r, db) => moveAutomaticEntries(db, r).length > 0,
           value: (db, r) => moveAutomaticEntries(db, r).length,
@@ -6436,15 +6462,17 @@ export const accountingModels = {
           },
         },
         {
-          label: 'Origin Entries',
+          id: 'automatic_entry_origins',
+          label: (r, db) => r?.adjusting_entry_origin_label || adjustingEntryOriginLabel(r, db) || 'Invoices',
           when: (r) => Array.isArray(r?.automatic_entry_source_move_ids) && r.automatic_entry_source_move_ids.length > 0,
-          value: (db, r) => r.automatic_entry_source_move_ids.length,
+          value: (db, r) => (r.automatic_entry_source_move_ids.length === 1 ? '' : r.automatic_entry_source_move_ids.length),
           target: (r) => {
             const ids = r.automatic_entry_source_move_ids;
             return ids.length === 1 ? `accounting/entries/${ids[0]}` : `accounting/entries?view=list&rel=id:${ids.join(',')}`;
           },
         },
         {
+          id: 'deferrals',
           label: (r) => (['in_invoice', 'in_refund'].includes(r?.move_type) ? 'Deferred Expenses' : 'Deferrals'),
           when: (r, db) => moveDeferrals(db, r).length > 0,
           value: (db, r) => moveDeferrals(db, r).length,
@@ -6455,18 +6483,21 @@ export const accountingModels = {
           },
         },
         {
+          id: 'tax_return',
           label: 'Tax Return',
           when: (r, db) => r.move_type === 'entry' && Boolean(closingTaxReturn(db, r)),
           value: () => '',
           target: (r, db) => `accounting/tax-returns/${closingTaxReturn(db, r).id}`,
         },
         {
+          id: 'bank_transaction',
           label: 'Bank transaction',
           when: (r, db) => r.move_type === 'entry' && Boolean(bankStatementLineForMove(db, r)),
           value: () => '',
           target: (r, db) => `accounting/bank/${bankStatementLineForMove(db, r).id}`,
         },
         {
+          id: 'assets',
           label: 'Assets',
           when: (r, db) => ['in_invoice', 'in_refund'].includes(r?.move_type) && moveAssets(db, r).length > 0,
           value: (db, r) => moveAssets(db, r).length,
@@ -6476,6 +6507,7 @@ export const accountingModels = {
           },
         },
         {
+          id: 'purchase_orders',
           label: 'Purchase Orders', app: 'purchase',
           when: (r, db) => ['in_invoice', 'in_refund'].includes(r?.move_type) && movePurchaseOrders(db, r).length > 0,
           value: (db, r) => movePurchaseOrders(db, r).length,
