@@ -62,17 +62,31 @@ function generatedAssetMove(seen, original, move, changed) {
   const before = (original.records['account.asset'] ?? []).find((record) => record.id === asset.id);
   if (!before || before.state !== 'open') return false;
 
-  const unchangedFields = new Set(['id', 'state', 'depreciation_ids', 'cancelled_depreciation_ids', 'disposal_date', 'sale_value', 'sale_invoice_id', 'sale_invoice_line', 'disposal_move_id']);
+  const unchangedFields = new Set([
+    'id', 'state', 'depreciation_ids', 'cancelled_depreciation_ids',
+    'disposal_date', 'sale_value', 'sale_invoice_id', 'sale_invoice_line', 'sale_invoice_line_ids',
+    'disposal_move_id', 'refund_disposal_move_id', 'recovery_adjustment_move_id',
+  ]);
   const fields = new Set([...Object.keys(before), ...Object.keys(asset)]);
   if ([...fields].some((field) => !unchangedFields.has(field) && same(before[field]) !== same(asset[field]))) return false;
+  const isDisposal = Boolean(asset.disposal_date && !before.disposal_date && asset.state === 'close');
+  const derivedChild = !isDisposal && !before.disposal_date && !asset.disposal_date && asset.state === 'close'
+    ? (seen.records['account.asset'] ?? []).find((candidate) => candidate.origin_asset_id === (asset.main_variant_id || asset.id) && candidate.state !== 'cancel')
+    : null;
+  const cutoffDate = isDisposal ? asset.disposal_date : (derivedChild?.acquisition_date ?? null);
+  const allowDroppedFuture = Boolean(cutoffDate);
   const beforeLines = linesByDate(before.depreciation_ids ?? []);
   const afterLines = linesByDate(asset.depreciation_ids ?? []);
-  if (!beforeLines || !afterLines || beforeLines.size !== afterLines.size) return false;
+  if (!beforeLines || !afterLines || (!allowDroppedFuture && beforeLines.size !== afterLines.size)) return false;
+  if ([...afterLines.keys()].some((date) => !beforeLines.has(date))) return false;
 
   let linkedMoveCount = 0;
   for (const [date, previous] of beforeLines) {
     const current = afterLines.get(date);
-    if (!current) return false;
+    if (!current) {
+      if (!allowDroppedFuture || previous.posted || previous.move_id || date <= cutoffDate) return false;
+      continue;
+    }
     if (same(previous) === same(current)) continue;
     if (previous.posted || previous.move_id || !current.posted || !current.move_id) return false;
     const expected = { ...previous, posted: true, move_id: current.move_id };
@@ -94,7 +108,8 @@ function generatedAssetCancellationReversal(seen, original, move, changed) {
     .filter((line) => line.posted && line.move_id === source.id).map((line) => ({ asset, line })));
   if (links.length !== 1) return false;
   const { asset, line } = links[0];
-  const validState = asset.state === 'open' || (Boolean(asset.main_variant_id) && ['paused', 'close'].includes(asset.state));
+  const isDisposed = Boolean(asset.disposal_date || asset.disposal_move_id || asset.refund_disposal_move_id || asset.recovery_adjustment_move_id);
+  const validState = !isDisposed && (asset.state === 'open' || (Boolean(asset.main_variant_id) && ['paused', 'close'].includes(asset.state)));
   if (!validState || !depreciationMoveMatches(original, asset, line, source)
     || !changed.some(([model, record]) => model === 'account.asset' && record.id === asset.id && record.state === 'cancel')) return false;
   const signature = (entry, reverse = false) => JSON.stringify([

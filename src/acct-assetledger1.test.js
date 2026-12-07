@@ -7,18 +7,23 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 import { applyFilters, create, read, search, unlink, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './registry.js';
-import { journalId } from './models/ledger.js';
+import { accountId, journalId } from './models/ledger.js';
+import { postMove, reverseDepreciation } from './models/accounting.js';
+import { setCompanies } from './models/company.js';
 import {
+  activateDepreciation,
   assetModels,
   confirmAsset,
   createLedgerVariant,
   cancelAsset,
   depreciationReport,
   disposeAsset,
+  modifyAsset,
   postDepreciation,
 } from './models/assets.js';
 import { assetAccounts } from './test-support/asset-accounts.js';
 import { setupDom, find } from './test-support/dom.js';
+const findAll = (node, pred) => [...(pred(node) ? [node] : []), ...(node?.childNodes ?? []).flatMap((c) => findAll(c, pred))];
 import { applyDiff, diffDb } from './sync.js';
 
 function setupLedgerEnv(base = seed()) {
@@ -562,4 +567,608 @@ test('7. depreciationReport ledger filter and assets list default/Ledger Variant
   } finally {
     await React.act(async () => root.unmount());
   }
+});
+
+test('8. Finding 1: disposing a main asset disposes live variants of gross-increase descendants atomically', () => {
+  const env = setupLedgerEnv();
+  let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 2,
+  });
+  const mainVarId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', mainVarId));
+
+  // Add a gross-increase child asset and attach a live ledger variant to that descendant
+  db = modifyAsset(db, read(db, 'account.asset', env.mainId), {
+    date: '2026-06-01',
+    value_change: 600,
+    accountId: accountId(db, '450300'),
+  });
+  const child = search(db, 'account.asset').find((a) => a.parent_id === env.mainId);
+  assert.ok(child);
+  db = createLedgerVariant(db, child, {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 2,
+  });
+  const childVarId = read(db, 'account.asset', child.id).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', childVarId));
+
+  db = postDepreciation(db, read(db, 'account.asset', env.mainId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', mainVarId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', child.id), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', childVarId), '2026-12-31');
+
+  const disposed = disposeAsset(db, read(db, 'account.asset', env.mainId), { date: '2027-06-30' });
+  const synced = applyDiff(db, diffDb(db, disposed), { isAdmin: false });
+  assert.equal(read(synced, 'account.asset', child.id).state, 'close');
+  assert.equal(read(synced, 'account.asset', child.id).disposal_date, '2027-06-30');
+  assert.equal(read(synced, 'account.asset', childVarId).state, 'close');
+  assert.equal(read(synced, 'account.asset', childVarId).disposal_date, '2027-06-30');
+  assert.ok(read(synced, 'account.asset', childVarId).disposal_move_id);
+
+  // Forging disposal of main+descendant without disposing the descendant's variant must be rejected
+  const forged = structuredClone(disposed);
+  const forgedChildVar = forged.records['account.asset'].find((a) => a.id === childVarId);
+  forgedChildVar.state = 'open';
+  delete forgedChildVar.disposal_date;
+  delete forgedChildVar.disposal_move_id;
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Dispose or cancel all ledger variants/i);
+});
+
+test('9. Finding 2: standalone variant disposal catches up main depreciation; subsequent main disposal reconciles recovery', () => {
+  const env = setupLedgerEnv();
+  let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 2,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', varId));
+
+  // Neither main nor variant has posted 2026-12-31 yet; dispose variant standalone at 2027-06-30
+  const varDisposed = disposeAsset(db, read(db, 'account.asset', varId), { date: '2027-06-30' });
+  const syncedVar = applyDiff(db, diffDb(db, varDisposed), { isAdmin: false });
+  const mainAfterVarDisp = read(syncedVar, 'account.asset', env.mainId);
+  const varAfterDisp = read(syncedVar, 'account.asset', varId);
+
+  // Main caught up 2026-12-31 (200), variant caught up 2026-12-31 (500) -> recovery is 500 - 200 = 300 (not 500)
+  assert.equal(mainAfterVarDisp.depreciation_ids.filter((l) => l.posted).length, 1);
+  assert.equal(varAfterDisp.state, 'close');
+  assert.equal(varAfterDisp.disposal_date, '2027-06-30');
+  const recMove = read(syncedVar, 'account.move', varAfterDisp.disposal_move_id);
+  assert.equal(recMove.line_ids.find((l) => l.account_id === env.varRecAccId).credit, 300);
+
+  // Now main posts another installment in 2027-12-31 (total main = 400), then main is disposed at 2028-01-15
+  const afterMain2027 = postDepreciation(syncedVar, mainAfterVarDisp, '2027-12-31');
+  const mainDisposed = disposeAsset(afterMain2027, read(afterMain2027, 'account.asset', env.mainId), { date: '2028-01-15' });
+  const syncedMain = applyDiff(afterMain2027, diffDb(afterMain2027, mainDisposed), { isAdmin: false });
+  const varFinal = read(syncedMain, 'account.asset', varId);
+  assert.ok(varFinal.recovery_adjustment_move_id, 'main disposal posts recovery adjustment for extra main depreciation');
+  const adjMove = read(syncedMain, 'account.move', varFinal.recovery_adjustment_move_id);
+  assert.equal(adjMove.journal_id, env.ifrsJournalId);
+  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varRecAccId).debit, 200);
+  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varDepAccId).credit, 200);
+
+  // Forged main disposal without reconciling the already-disposed variant recovery is rejected
+  const forged = structuredClone(mainDisposed);
+  const forgedVar = forged.records['account.asset'].find((a) => a.id === varId);
+  delete forgedVar.recovery_adjustment_move_id;
+  assert.throws(() => applyDiff(afterMain2027, diffDb(afterMain2027, forged), { isAdmin: true }), /recovery account/i);
+});
+
+test('10. Finding 3: variant disposal with due + future installments syncs via diffDb+applyDiff', () => {
+  const env = setupLedgerEnv();
+  let db = write(env.db, 'account.asset', env.mainId, { acquisition_date: '2025-01-01' });
+  db = confirmAsset(db, read(db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 3,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', varId));
+
+  // At 2027-06-30, variant has TWO due lines (2025-12-31, 2026-12-31) AND a future line (2027-12-31, dropped on disposal)
+  const disposed = disposeAsset(db, read(db, 'account.asset', env.mainId), { date: '2027-06-30' });
+  const synced = applyDiff(db, diffDb(db, disposed), { isAdmin: false });
+  const varAfter = read(synced, 'account.asset', varId);
+  assert.equal(varAfter.depreciation_ids.length, 2);
+  assert.ok(varAfter.depreciation_ids.every((l) => l.posted));
+  assert.equal(varAfter.cancelled_depreciation_ids.length, 1);
+  assert.equal(read(synced, 'account.move', varAfter.depreciation_ids[0].move_id).system_generated, true);
+
+  // Dropping a due (<= disposal_date) unposted line while another generated depreciation move syncs is rejected
+  const forged = structuredClone(disposed);
+  const forgedVar = forged.records['account.asset'].find((a) => a.id === varId);
+  const droppedDueLine = forgedVar.depreciation_ids[1];
+  forgedVar.depreciation_ids = [forgedVar.depreciation_ids[0]];
+  forged.records['account.move'] = forged.records['account.move'].filter((m) => m.id !== droppedDueLine.move_id);
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forged), { isAdmin: true }),
+    /System-generated status/i,
+  );
+});
+
+test('11. Finding 4: activateDepreciation closes old variants and carries matching variants onto the transferred asset', () => {
+  const env = setupLedgerEnv();
+  const newFixedAcc = create(env.db, 'account.account', {
+    code: '151500',
+    name: 'Active Equipment',
+    account_type: 'asset_fixed',
+    company_id: 1,
+  });
+  let db = confirmAsset(newFixedAcc.db, read(newFixedAcc.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 4,
+  });
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.taxGroupId,
+    ledgerJournalId: env.taxJournalId,
+    methodNumber: 5,
+  });
+  const vars = read(db, 'account.asset', env.mainId).variant_ids;
+  const openVarId = vars.find((v) => v.ledger_group_id === env.ifrsGroupId).id;
+  const draftVarId = vars.find((v) => v.ledger_group_id === env.taxGroupId).id;
+  db = confirmAsset(db, read(db, 'account.asset', openVarId));
+
+  // Transfer at 2027-01-15: catches up 2026-12-31 on main + openVar, closes old openVar, cancels old draftVar, creates replacements on new main
+  const transferred = activateDepreciation(db, read(db, 'account.asset', env.mainId), {
+    date: '2027-01-15',
+    newAccountAssetId: newFixedAcc.id,
+  });
+  const synced = applyDiff(db, diffDb(db, transferred), { isAdmin: false });
+
+  const oldOpenVar = read(synced, 'account.asset', openVarId);
+  const oldDraftVar = read(synced, 'account.asset', draftVarId);
+  assert.equal(oldOpenVar.state, 'close');
+  assert.equal(oldOpenVar.depreciation_ids.length, 1);
+  assert.equal(oldOpenVar.cancelled_depreciation_ids.length, 3);
+  assert.equal(oldDraftVar.state, 'cancel');
+
+  const newMain = search(synced, 'account.asset').find((a) => a.origin_asset_id === env.mainId);
+  assert.ok(newMain);
+  assert.equal(newMain.original_value, 800);
+  assert.equal(newMain.variant_ids.length, 2);
+  const newIfrsVar = read(synced, 'account.asset', newMain.variant_ids.find((v) => v.ledger_group_id === env.ifrsGroupId).id);
+  const newTaxVar = read(synced, 'account.asset', newMain.variant_ids.find((v) => v.ledger_group_id === env.taxGroupId).id);
+  assert.equal(newIfrsVar.state, 'open');
+  assert.equal(newIfrsVar.original_value, 800);
+  assert.equal(newIfrsVar.ledger_journal_id, env.ifrsJournalId);
+  assert.equal(newIfrsVar.account_asset_id, newFixedAcc.id);
+  assert.equal(newIfrsVar.account_depreciation_id, env.varDepAccId);
+  assert.equal(newIfrsVar.account_depreciation_expense_id, env.varExpAccId);
+  assert.equal(newIfrsVar.account_recovery_id, env.varRecAccId);
+  assert.equal(newTaxVar.state, 'draft');
+
+  // Old variant cannot be reopened or posted after transfer
+  assert.throws(() => write(synced, 'account.asset', openVarId, { state: 'open' }), /Close or cancel all ledger variants|transferred/i);
+  const forgedReopen = structuredClone(synced);
+  forgedReopen.records['account.asset'].find((a) => a.id === openVarId).state = 'open';
+  assert.throws(() => applyDiff(synced, diffDb(synced, forgedReopen), { isAdmin: true }), /Close or cancel all ledger variants|transferred/i);
+
+  // Schedule for IFRS ledger shows zero book value on old variant and replacement value on new variant
+  const rep = depreciationReport(synced, { from: '2027-01-01', to: '2027-12-31' }, 1, { ledger: env.ifrsGroupId });
+  const oldRow = rep.rows.find((r) => r.a.id === openVarId);
+  const newRow = rep.rows.find((r) => r.a.id === newIfrsVar.id);
+  assert.equal(oldRow?.book ?? 0, 0);
+  assert.ok(newRow && newRow.assets_additions === 800);
+});
+
+test('12. Finding 5: main original_value/acquisition_date changes propagate to live variants and ignore cancelled ones', () => {
+  const env = setupLedgerEnv();
+  let db = createLedgerVariant(env.db, read(env.db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    methodNumber: 2,
+  });
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.taxGroupId,
+    ledgerJournalId: env.taxJournalId,
+  });
+  const vars = read(db, 'account.asset', env.mainId).variant_ids;
+  const liveVarId = vars.find((v) => v.ledger_group_id === env.ifrsGroupId).id;
+  const cancelledVarId = vars.find((v) => v.ledger_group_id === env.taxGroupId).id;
+  db = write(db, 'account.asset', cancelledVarId, { state: 'cancel' });
+
+  // Draft edit on main propagates to live variant and ignores cancelled variant
+  const draftEdited = write(db, 'account.asset', env.mainId, {
+    original_value: 1500,
+    acquisition_date: '2026-02-01',
+  });
+  db = applyDiff(db, diffDb(db, draftEdited), { isAdmin: false });
+  assert.equal(read(db, 'account.asset', liveVarId).original_value, 1500);
+  assert.equal(read(db, 'account.asset', liveVarId).acquisition_date, '2026-02-01');
+  assert.equal(read(db, 'account.asset', cancelledVarId).original_value, 1000);
+
+  // Forged diff changing main without live variant is rejected
+  const forgedDraft = structuredClone(db);
+  forgedDraft.records['account.asset'].find((a) => a.id === env.mainId).original_value = 1800;
+  assert.throws(() => applyDiff(db, diffDb(db, forgedDraft), { isAdmin: true }), /original value must match/i);
+
+  // Confirm main and live variant, post 2026, then impair main via modifyAsset
+  db = confirmAsset(db, read(db, 'account.asset', env.mainId));
+  db = confirmAsset(db, read(db, 'account.asset', liveVarId));
+  db = postDepreciation(db, read(db, 'account.asset', env.mainId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', liveVarId), '2026-12-31');
+
+  const impaired = modifyAsset(db, read(db, 'account.asset', env.mainId), {
+    date: '2027-06-30',
+    value_change: -300,
+  });
+  const syncedImpaired = applyDiff(db, diffDb(db, impaired), { isAdmin: false });
+  assert.equal(read(syncedImpaired, 'account.asset', env.mainId).original_value, 1200);
+  const liveVarAfter = read(syncedImpaired, 'account.asset', liveVarId);
+  assert.equal(liveVarAfter.original_value, 1200);
+  assert.equal(liveVarAfter.revaluation_ids.length, 1);
+  assert.equal(liveVarAfter.revaluation_ids[0].amount, -300);
+  assert.equal(liveVarAfter.depreciation_ids.reduce((s, l) => s + l.amount, 0), 1200);
+});
+
+test('13. Finding 6: vendor credit notes cancel, dispose, and partially reduce main assets together with live variants', () => {
+  const env = setupLedgerEnv();
+  let db = env.db;
+  const fixedAcc = read(db, 'account.account', assetAccounts(db).account_asset_id);
+  db = write(db, 'account.account', fixedAcc.id, { create_asset: 'draft' });
+
+  const makeBillAndVariant = (startDb, price = 1000) => {
+    const bill = create(startDb, 'account.move', {
+      move_type: 'in_invoice',
+      partner_id: 2,
+      invoice_date: '2026-01-01',
+      invoice_line_ids: [{
+        line_id: `bill_line_${Date.now()}_${Math.random()}`,
+        name: 'Asset Equipment',
+        qty: 1,
+        price_unit: price,
+        tax: 0,
+        account_id: fixedAcc.id,
+      }],
+    });
+    let next = postMove(bill.db, bill.id);
+    const main = search(next, 'account.asset').find((a) => a.bill_id === bill.id);
+    next = write(next, 'account.asset', main.id, {
+      ...assetAccounts(next),
+      method: 'linear',
+      method_number: 5,
+      method_period: '12',
+    });
+    next = createLedgerVariant(next, read(next, 'account.asset', main.id), {
+      ledgerGroupId: env.ifrsGroupId,
+      ledgerJournalId: env.ifrsJournalId,
+      accountDepreciationId: env.varDepAccId,
+      accountExpenseId: env.varExpAccId,
+      accountRecoveryId: env.varRecAccId,
+      methodNumber: 2,
+    });
+    const varId = read(next, 'account.asset', main.id).variant_ids[0].id;
+    return { db: next, billId: bill.id, lineId: read(next, 'account.move', bill.id).invoice_line_ids[0].line_id, mainId: main.id, varId };
+  };
+
+  // 1) Partial refund while open
+  const p = makeBillAndVariant(db, 1000);
+  db = confirmAsset(p.db, read(p.db, 'account.asset', p.mainId));
+  db = confirmAsset(db, read(db, 'account.asset', p.varId));
+  db = postDepreciation(db, read(db, 'account.asset', p.mainId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', p.varId), '2026-12-31');
+  const partRefund = create(db, 'account.move', {
+    move_type: 'in_refund',
+    partner_id: 2,
+    invoice_date: '2027-02-01',
+    reversed_entry_id: p.billId,
+    invoice_line_ids: [{
+      name: 'Partial Refund',
+      qty: 1,
+      price_unit: 600,
+      tax: 0,
+      account_id: fixedAcc.id,
+      source_line_id: p.lineId,
+    }],
+  });
+  const afterPart = postMove(partRefund.db, partRefund.id);
+  const syncedPart = applyDiff(db, diffDb(db, afterPart), { isAdmin: false });
+  assert.equal(read(syncedPart, 'account.asset', p.mainId).original_value, 400);
+  const partVar = read(syncedPart, 'account.asset', p.varId);
+  assert.equal(partVar.original_value, 400);
+  assert.equal(partVar.state, 'close');
+  assert.ok(partVar.depreciation_ids.some((l) => l.amount === -100 && l.posted));
+
+  // 2) Full refund before depreciation -> cancels main and live variant
+  const c = makeBillAndVariant(syncedPart, 1000);
+  db = confirmAsset(c.db, read(c.db, 'account.asset', c.mainId));
+  db = confirmAsset(db, read(db, 'account.asset', c.varId));
+  const cancelRefund = create(db, 'account.move', {
+    move_type: 'in_refund',
+    partner_id: 2,
+    invoice_date: '2026-02-01',
+    reversed_entry_id: c.billId,
+    invoice_line_ids: [{
+      name: 'Full Cancel Refund',
+      qty: 1,
+      price_unit: 1000,
+      tax: 0,
+      account_id: fixedAcc.id,
+      source_line_id: c.lineId,
+    }],
+  });
+  const afterCancel = postMove(cancelRefund.db, cancelRefund.id);
+  const syncedCancel = applyDiff(db, diffDb(db, afterCancel), { isAdmin: false });
+  assert.equal(read(syncedCancel, 'account.asset', c.mainId).state, 'cancel');
+  assert.equal(read(syncedCancel, 'account.asset', c.varId).state, 'cancel');
+
+  // 3) Full refund after depreciation -> disposes main and live variant with recovery
+  const d = makeBillAndVariant(syncedCancel, 1000);
+  db = confirmAsset(d.db, read(d.db, 'account.asset', d.mainId));
+  db = confirmAsset(db, read(db, 'account.asset', d.varId));
+  db = postDepreciation(db, read(db, 'account.asset', d.mainId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', d.varId), '2026-12-31');
+  const dispRefund = create(db, 'account.move', {
+    move_type: 'in_refund',
+    partner_id: 2,
+    invoice_date: '2027-06-30',
+    reversed_entry_id: d.billId,
+    invoice_line_ids: [{
+      name: 'Full Disposal Refund',
+      qty: 1,
+      price_unit: 1000,
+      tax: 0,
+      account_id: fixedAcc.id,
+      source_line_id: d.lineId,
+    }],
+  });
+  const afterDisp = postMove(dispRefund.db, dispRefund.id);
+  const syncedDisp = applyDiff(db, diffDb(db, afterDisp), { isAdmin: false });
+  assert.equal(read(syncedDisp, 'account.asset', d.mainId).state, 'close');
+  assert.equal(read(syncedDisp, 'account.asset', d.mainId).disposal_date, '2027-06-30');
+  assert.equal(read(syncedDisp, 'account.asset', d.varId).state, 'close');
+  assert.equal(read(syncedDisp, 'account.asset', d.varId).disposal_date, '2027-06-30');
+  assert.ok(read(syncedDisp, 'account.asset', d.varId).disposal_move_id);
+});
+
+test('14. Finding 7: Create Ledger Variant wizard opens the newly created variant id even when a cancelled variant exists', () => {
+  const env = setupLedgerEnv();
+  const createBtn = assetModels['account.asset'].form.buttons.find((b) => b.label === 'Create Ledger Variant');
+  const firstRes = createBtn.run(env.db, read(env.db, 'account.asset', env.mainId), {
+    ledger_group_id: env.ifrsGroupId,
+    ledger_journal_id: env.ifrsJournalId,
+  });
+  const firstId = read(firstRes.db, 'account.asset', env.mainId).variant_ids[0].id;
+  const cancelledDb = write(firstRes.db, 'account.asset', firstId, { state: 'cancel' });
+
+  const secondRes = createBtn.run(cancelledDb, read(cancelledDb, 'account.asset', env.mainId), {
+    ledger_group_id: env.ifrsGroupId,
+    ledger_journal_id: env.ifrsJournalId,
+  });
+  const variants = read(secondRes.db, 'account.asset', env.mainId).variant_ids;
+  const newDraft = variants.find((v) => v.state === 'draft');
+  assert.ok(newDraft && newDraft.id !== firstId);
+  assert.equal(secondRes.go, `#/accounting/assets/${newDraft.id}`);
+});
+
+test('15. Finding 8: ledger_journal_id rejects non-miscellaneous journals in ORM and applyDiff', () => {
+  const env = setupLedgerEnv();
+  const saleJournal = create(env.db, 'account.journal', {
+    name: 'IFRS Sales Journal',
+    code: 'IFSL',
+    type: 'sale',
+    company_id: 1,
+    default_account_id: accountId(env.db, '400000'),
+    journal_group_id: env.ifrsGroupId,
+  });
+  let db = saleJournal.db;
+  assert.throws(
+    () => createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+      ledgerGroupId: env.ifrsGroupId,
+      ledgerJournalId: saleJournal.id,
+    }),
+    /miscellaneous journal/i,
+  );
+
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  assert.throws(
+    () => write(db, 'account.asset', varId, { ledger_journal_id: saleJournal.id }),
+    /miscellaneous journal/i,
+  );
+  const forged = structuredClone(db);
+  forged.records['account.asset'].find((a) => a.id === varId).ledger_journal_id = saleJournal.id;
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /miscellaneous journal/i);
+});
+
+test('16. Finding 9: reverseDepreciation requires the variant ledger_journal_id in ORM and applyDiff', () => {
+  const env = setupLedgerEnv();
+  let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    methodNumber: 2,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', varId));
+  db = postDepreciation(db, read(db, 'account.asset', varId), '2026-12-31');
+  const depMoveId = read(db, 'account.asset', varId).depreciation_ids[0].move_id;
+  const depMove = read(db, 'account.move', depMoveId);
+
+  assert.throws(
+    () => reverseDepreciation(db, depMove, { date: '2026-12-31', journal_id: env.taxJournalId }),
+    /ledger journal/i,
+  );
+
+  // Forged diff posting reversal on taxJournalId and reopening variant line is rejected
+  const forged = reverseDepreciation(db, depMove, { date: '2026-12-31' });
+  const revMove = search(forged, 'account.move').find((m) => m.reversed_entry_id === depMoveId);
+  forged.records['account.move'].find((m) => m.id === revMove.id).journal_id = env.taxJournalId;
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forged), { isAdmin: true }),
+    /Posted depreciation lines cannot be modified/i,
+  );
+
+  // Legitimate reversal without journal_id (or matching ledger_journal_id) succeeds and syncs
+  const reversed = reverseDepreciation(db, depMove, { date: '2026-12-31' });
+  const synced = applyDiff(db, diffDb(db, reversed), { isAdmin: false });
+  const finalRev = search(synced, 'account.move').find((m) => m.reversed_entry_id === depMoveId);
+  assert.equal(finalRev.journal_id, env.ifrsJournalId);
+  assert.equal(read(synced, 'account.asset', varId).depreciation_ids[0].posted, false);
+});
+
+test('17. Finding 10: a variant disposed before the reporting period still replaces its main in depreciationReport', () => {
+  const env = setupLedgerEnv();
+  let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 2,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', varId));
+  db = disposeAsset(db, read(db, 'account.asset', varId), { date: '2026-12-31' });
+  db = postDepreciation(db, read(db, 'account.asset', env.mainId), '2027-12-31');
+
+  // Default ledger still shows main asset in 2027
+  const default2027 = depreciationReport(db, { from: '2027-01-01', to: '2027-12-31' }, 1);
+  assert.equal(default2027.rows.some((r) => r.a.id === env.mainId), true);
+
+  // IFRS ledger must NOT fall back to main asset in 2027 because the IFRS variant was disposed in 2026
+  const ifrs2027 = depreciationReport(db, { from: '2027-01-01', to: '2027-12-31' }, 1, { ledger: env.ifrsGroupId });
+  assert.equal(ifrs2027.rows.some((r) => r.a.id === env.mainId), false);
+  assert.equal(ifrs2027.rows.some((r) => r.a.id === varId), false);
+});
+
+test('18. Finding 11: depreciation schedule only offers and accepts ledgers of the report company', async () => {
+  const env = setupLedgerEnv();
+  let db = setCompanies(env.db, { current: 1, allowed: [1, env.comp2Id] });
+  db = confirmAsset(db, read(db, 'account.asset', env.mainId));
+  db = postDepreciation(db, read(db, 'account.asset', env.mainId), '2026-12-31');
+
+  assert.throws(
+    () => depreciationReport(db, { from: '2026-01-01', to: '2026-12-31' }, 1, { ledger: env.otherCoGroupId }),
+    /report company/i,
+  );
+
+  const { makeEl } = setupDom();
+  globalThis.location = { hash: '#/accounting/depreciation-schedule' };
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  await initStore();
+  await React.act(async () => commit(db));
+  const { Reports } = await import('./views/Reports.jsx');
+  const propsOf = (node) => node[Object.keys(node).find((key) => key.startsWith('__reactProps$'))];
+  const textOf = (node) => (node.nodeType === 3 ? node.nodeValue : (node.childNodes ?? []).map(textOf).join(''));
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => root.render(React.createElement(Reports, {
+      leaf: { report: 'depreciation', label: 'Depreciation Schedule' },
+      params: new URLSearchParams('company=1'),
+    })));
+    const companySel = find(host, (node) => node.tagName === 'SELECT' && propsOf(node)?.['aria-label'] === 'Company');
+    const ledgerSel = () => find(host, (node) => node.tagName === 'SELECT' && propsOf(node)?.['aria-label'] === 'Ledger');
+    const optionTexts = (sel) => findAll(sel, (node) => node.tagName === 'OPTION').map(textOf);
+    assert.ok(optionTexts(ledgerSel()).includes('IFRS'));
+    assert.equal(optionTexts(ledgerSel()).includes('Other IFRS'), false);
+
+    // Switching to Company 2 lists only Company 2's ledger and clears any prior ledger selection
+    await React.act(async () => propsOf(ledgerSel()).onChange({ target: { value: String(env.ifrsGroupId) } }));
+    assert.equal(propsOf(ledgerSel()).value, String(env.ifrsGroupId));
+    await React.act(async () => propsOf(companySel).onChange({ target: { value: String(env.comp2Id) } }));
+    assert.equal(propsOf(ledgerSel()).value, '');
+    assert.ok(optionTexts(ledgerSel()).includes('Other IFRS'));
+    assert.equal(optionTexts(ledgerSel()).includes('IFRS'), false);
+  } finally {
+    await React.act(async () => root.unmount());
+  }
+});
+
+test('19. Finding 12: sync rejects close -> cancel and system-generated cancellation reversals for disposed variants', () => {
+  const env = setupLedgerEnv();
+  let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
+  db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
+    ledgerGroupId: env.ifrsGroupId,
+    ledgerJournalId: env.ifrsJournalId,
+    accountDepreciationId: env.varDepAccId,
+    accountExpenseId: env.varExpAccId,
+    accountRecoveryId: env.varRecAccId,
+    methodNumber: 2,
+  });
+  const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
+  db = confirmAsset(db, read(db, 'account.asset', varId));
+  db = postDepreciation(db, read(db, 'account.asset', env.mainId), '2026-12-31');
+  db = postDepreciation(db, read(db, 'account.asset', varId), '2026-12-31');
+  db = disposeAsset(db, read(db, 'account.asset', varId), { date: '2027-06-30' });
+
+  // Main closes normally at end of life while variant is already disposed
+  let closedDb = db;
+  for (const year of ['2027', '2028', '2029', '2030']) {
+    closedDb = postDepreciation(closedDb, read(closedDb, 'account.asset', env.mainId), `${year}-12-31`);
+  }
+  assert.equal(read(closedDb, 'account.asset', env.mainId).state, 'close');
+
+  const varRec = read(closedDb, 'account.asset', varId);
+  const depMoveId = varRec.depreciation_ids[0].move_id;
+  const depMove = read(closedDb, 'account.move', depMoveId);
+
+  // Offline client forges close -> cancel on disposed variant without reversal
+  const forgedNoRev = structuredClone(closedDb);
+  forgedNoRev.records['account.asset'].find((a) => a.id === varId).state = 'cancel';
+  assert.throws(
+    () => applyDiff(closedDb, diffDb(closedDb, forgedNoRev), { isAdmin: true }),
+    /Cannot cancel a disposed asset/i,
+  );
+
+  // Offline client forges close -> cancel WITH a system-generated reversal of the variant's depreciation move
+  const maxMoveId = Math.max(...closedDb.records['account.move'].map((m) => m.id));
+  const forgedWithRev = structuredClone(forgedNoRev);
+  forgedWithRev.records['account.move'].push({
+    id: maxMoveId + 1,
+    name: 'REV/2027/0001',
+    move_type: 'entry',
+    state: 'posted',
+    company_id: 1,
+    journal_id: env.ifrsJournalId,
+    date: '2027-06-30',
+    reversed_entry_id: depMoveId,
+    system_generated: true,
+    line_ids: depMove.line_ids.map((l) => ({
+      account_id: l.account_id,
+      debit: l.credit || 0,
+      credit: l.debit || 0,
+      analytic_distribution: l.analytic_distribution ?? null,
+    })),
+  });
+  assert.throws(
+    () => applyDiff(closedDb, diffDb(closedDb, forgedWithRev), { isAdmin: true }),
+    /System-generated status|Cannot cancel a disposed asset/i,
+  );
 });

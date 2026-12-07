@@ -1699,8 +1699,16 @@ function ReportPage({ leaf, params }) {
       .filter((j) => selectedCompany === 'all' || !j.company_id || j.company_id === Number(selectedCompany));
   }, [companyDb, leaf.report, selectedCompany]);
   const activeInalterabilityJournalId = inalterabilityJournals.some((j) => j.id === Number(inalterabilityJournalId)) ? inalterabilityJournalId : '';
+  const [ledgerCompany, setLedgerCompany] = useState(selectedCompany);
+  if (ledgerCompany !== selectedCompany) {
+    setLedgerCompany(selectedCompany);
+    setLedgerId('');
+    setJournalIds([]);
+  }
   const { ledgers, ledger, availableJournals, selectedJournalIds, targetJournalIds } = useMemo(() => {
-    const allLedgers = search(companyDb, 'account.journal.group').sort((a, b) => (a.sequence ?? 10) - (b.sequence ?? 10));
+    const allLedgers = search(companyDb, 'account.journal.group')
+      .filter((item) => selectedCompany === 'all' || !item.company_id || item.company_id === Number(selectedCompany))
+      .sort((a, b) => (a.sequence ?? 10) - (b.sequence ?? 10));
     const activeLedger = LEDGER_REPORTS.includes(leaf.report) && !isIndirectCashFlow ? allLedgers.find((item) => item.id === Number(ledgerId)) : null;
     const journals = (activeLedger
       ? search(companyDb, 'account.journal', { includeArchived: leaf.report === 'inalterability' }).filter((j) => j.journal_group_id === activeLedger.id || (activeLedger.journal_ids ?? []).includes(j.id))

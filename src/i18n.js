@@ -4857,6 +4857,14 @@ const ar = {
   'Variant disposal without excess depreciation cannot link a disposal entry': 'لا يمكن ربط قيد استبعاد لمتغير دون إهلاك زائد',
   'Ledger variant cannot re-post asset cost': 'لا يمكن لمتغير دفتر الأستاذ إعادة ترحيل تكلفة الأصل',
   'Change asset value on the main asset rather than a ledger variant': 'عدّل قيمة الأصل في الأصل الرئيسي بدلاً من متغير دفتر الأستاذ',
+  'Ledger journal must be a miscellaneous journal': 'يجب أن يكون دفتر يومية الأستاذ دفتر يومية متنوعاً',
+  'Variant depreciation reversal must be posted on its ledger journal': 'يجب ترحيل قيد عكس إهلاك المتغير في دفتر يومية الأستاذ الخاص به',
+  'Close or cancel all ledger variants when transferring the main asset': 'أغلق أو ألغِ جميع متغيرات دفاتر الأستاذ عند نقل الأصل الرئيسي',
+  'Cannot cancel a disposed asset': 'لا يمكن إلغاء أصل مستبعد',
+  'Activate depreciation on the main asset rather than a ledger variant': 'فعّل الإهلاك على الأصل الرئيسي بدلاً من متغير دفتر الأستاذ',
+  'Cannot modify value of an asset with a disposed ledger variant': 'لا يمكن تعديل قيمة أصل يمتلك متغير دفتر أستاذ مستبعداً',
+  'Ledger group must belong to the report company': 'يجب أن تنتمي مجموعة دفاتر الأستاذ إلى شركة التقرير',
+  'Recovery Adjustment Entry': 'قيد تسوية الاسترداد',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
