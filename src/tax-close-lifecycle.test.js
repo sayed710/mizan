@@ -14,7 +14,7 @@ import { journalItems } from './models/ledger.js';
 import { taxReturnBoxes } from './models/taxExport.js';
 
 function setupCompany2(db) {
-  const c2 = createCompany(db, { name: 'Company 2', ...invoiceJournalDefaults(db) });
+  const c2 = createCompany(db, { name: 'Company 2', vat: 'EG-CO2-001', country: 'Egypt', ...invoiceJournalDefaults(db) });
   let next = c2.db;
   const partner = create(next, 'res.partner', { name: 'Tax Auth C2', company_id: c2.id });
   next = partner.db;
@@ -30,7 +30,7 @@ function setupCompany2(db) {
 }
 
 test('behavior 4: resetting a closed return to draft is allowed only while nothing later depends on it, guards through diffDb+applyDiff, and company 2 is untouched', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const { db: withC2, companyId: c2Id } = setupCompany2(db);
   db = withC2;
 
@@ -131,7 +131,7 @@ test('behavior 4: resetting a closed return to draft is allowed only while nothi
 });
 
 test('behavior 1: closing a return posts one closing entry zeroing every tax account balance against tax payable/receivable matching report boxes, company 2 untouched', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const { db: withC2, companyId: c2Id } = setupCompany2(db);
   db = withC2;
 
@@ -154,6 +154,7 @@ test('behavior 1: closing a return posts one closing entry zeroing every tax acc
 
   const billC1 = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: 2, invoice_date: '2026-04-12', company_id: 1,
+    vendor_bill_source_file: { name: 'billC1.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'C1 purchase', qty: 1, price_unit: 40, ...taxSnapshot(purchTaxC1) }],
   });
   db = postMove(billC1.db, billC1.id);
@@ -205,7 +206,7 @@ test('behavior 1: closing a return posts one closing entry zeroing every tax acc
 });
 
 test('behavior 2: closing sets tax lock date; posting/editing taxed entries dated on or before is blocked for company 1 only; later arriving entries belong to next return', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const { db: withC2, companyId: c2Id } = setupCompany2(db);
   db = withC2;
 
@@ -257,7 +258,7 @@ test('behavior 2: closing sets tax lock date; posting/editing taxed entries date
 });
 
 test('behavior 3: paying the return posts payment against tax payable (outbound) or receivable (inbound refund with opposite sign) and return shows paid', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const vatType1 = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.name === 'VAT Return');
   const partner = search(db, 'res.partner')[0];
   db = write(db, 'account.return.type', vatType1.id, { payment_partner_id: partner.id });
@@ -288,6 +289,7 @@ test('behavior 3: paying the return posts payment against tax payable (outbound)
   // Case B: Refund return (negative payable -> inbound receipt)
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice', partner_id: partner.id, invoice_date: '2026-08-10', company_id: 1,
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Item', qty: 10, price_unit: 100, ...taxSnapshot(purchTax) }],
   });
   db = postMove(bill.db, bill.id);

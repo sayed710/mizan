@@ -8,7 +8,7 @@ import { postEntry } from './models/ledger.js';
 import { applyDiff, diffDb } from './sync.js';
 
 test('non-admin accountant syncs return submission and reset without gaining lock setting access', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type').find((item) => item.company_id === 1 && item.category === 'account_return');
   const created = create(initial, 'account.return', {
     name: 'Quarterly return', type_id: type.id, company_id: 1,
@@ -31,7 +31,7 @@ test('non-admin accountant syncs return submission and reset without gaining loc
 });
 
 test('a synced ordinary taxable move cannot evade a submitted return lock with a return link', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type').find((item) => item.company_id === 1 && item.category === 'account_return');
   const created = create(initial, 'account.return', {
     name: 'Quarterly return', type_id: type.id, company_id: 1,
@@ -48,7 +48,7 @@ test('a synced ordinary taxable move cannot evade a submitted return lock with a
 });
 
 test('return workflows never lower a stricter administrator tax lock, and non-admins cannot lower it to the return floor', () => {
-  const initial = seed();
+  const initial = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(initial, 'account.return.type').find((item) => item.company_id === 1 && item.category === 'account_return');
   const created = create(initial, 'account.return', {
     name: 'Quarterly return', type_id: type.id, company_id: 1,

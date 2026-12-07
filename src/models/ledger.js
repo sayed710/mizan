@@ -2055,8 +2055,9 @@ export function analyticMoveItems(items, analyticAccountIds, db = null) {
 const sumTypes = (rows, types, sign = 1) => round(rows.filter((r) => types.includes(r.account.account_type)).reduce((s, r) => s + sign * r.balance, 0));
 
 /** Profit & loss figures (income shown positive); year-end closing entries are left out unless asked for. */
-export function profitAndLoss(db, period, { includeClosing = false, weight, analyticAccountIds } = {}) {
-  const items = filterByAnalytic(journalItems(db, period), analyticAccountIds).filter((l) => includeClosingItem(l, includeClosing));
+export function profitAndLoss(db, period, { includeClosing = false, weight, analyticAccountIds, excludeTaxClosing = false } = {}) {
+  let items = filterByAnalytic(journalItems(db, period), analyticAccountIds).filter((l) => includeClosingItem(l, includeClosing));
+  if (excludeTaxClosing) items = items.filter((l) => !l.is_tax_closing && !l.is_tax_payment);
   const rows = balances(db, weighted(items, weight));
   const revenue = sumTypes(rows, ['income'], -1);
   const cost = sumTypes(rows, ['expense_direct_cost']);

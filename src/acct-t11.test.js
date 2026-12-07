@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from './seed.js';
+import { write } from './orm.js';
 import { postEntry } from './models/ledger.js';
 import { closableTaxPayable, taxReport } from './models/finance.js';
 
@@ -30,7 +31,7 @@ const taxEntry = (db, date, amount) => postEntry(db, { journal: 'MISC', date, co
 ] });
 
 test('a late line closes once and becomes available after reset, with guarded provenance', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   db = taxEntry(db, '2025-01-10', 10).db;
   const first = makeReturn(db, 'January', '2025-01-01', '2025-01-31');
   db = runAction(first.db, first.id, 'Review');
@@ -69,7 +70,7 @@ test('a late line closes once and becomes available after reset, with guarded pr
 });
 
 test('historical posted closing without provenance covers its own period', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   db = taxEntry(db, '2025-01-10', 10).db;
   const first = makeReturn(db, 'January', '2025-01-01', '2025-01-31');
   db = runAction(first.db, first.id, 'Review');
@@ -85,7 +86,7 @@ test('historical posted closing without provenance covers its own period', () =>
 });
 
 test('settlement of legacy submitted return without provenance matches its closing and succeeds despite unclosed earlier line', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   db = taxEntry(db, '2025-01-10', 10).db;
   db = taxEntry(db, '2025-02-05', 14).db;
   const feb = makeReturn(db, 'February', '2025-02-01', '2025-02-28');

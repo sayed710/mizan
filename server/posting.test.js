@@ -105,7 +105,7 @@ test('a payroll-only user confirms a payslip through the posting button', () => 
 });
 
 test('server tax submission sync validates the linked closing against the ledger', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const made = create(db, 'account.return', { name: 'Server VAT', type_id: type.id, company_id: 1, date_from: '2025-03-01', date_to: '2025-03-31' });
   const review = models['account.return'].form.buttons.find((b) => b.label === 'Review');
@@ -123,7 +123,7 @@ test('server tax submission sync validates the linked closing against the ledger
 });
 
 test('server direct-pay workflow syncs its linked closing and payment', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   db = create(db, 'res.partner.bank', { partner_id: type.payment_partner_id, account_number: 'SERVER-TAX-BANK' }).db;
   db = postEntry(db, { journal: 'MISC', date: '2025-03-15', company: 1, lines: [

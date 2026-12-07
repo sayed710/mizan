@@ -15,7 +15,7 @@ import { ensureReturnTypes, payReturn, reviewReturn, submitReturn } from './mode
 
 function setupTaxUnitEnv({ memberCountry = 'Egypt', mainCountry = 'Egypt', memberCurrencyCode = null } = {}) {
   let db = seed();
-  db = write(db, 'res.company', 1, { country: mainCountry });
+  db = write(db, 'res.company', 1, { vat: 'EG-MAIN-001', country: mainCountry });
   const mainCompany = read(db, 'res.company', 1);
   let currencyId = mainCompany.currency_id;
   if (memberCurrencyCode) {
@@ -25,6 +25,7 @@ function setupTaxUnitEnv({ memberCountry = 'Egypt', mainCountry = 'Egypt', membe
   }
   const member = createCompanyWithDefaultInvoiceJournals(db, {
     name: 'Member Co',
+    vat: 'EG-MEM-001',
     country: memberCountry,
     currency_id: currencyId,
   });
@@ -305,6 +306,7 @@ test('tax unit payReturn handles net refund (main payable + member refund) and c
     move_type: 'in_invoice',
     partner_id: 2,
     invoice_date: '2026-02-12',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Member purchase', qty: 1, price_unit: 300, ...taxSnapshot(purchTaxMember) }],
   });
   db = postMove(billMember.db, billMember.id);
@@ -430,6 +432,7 @@ test('tax unit payReturn handles net zero (main payable equals member refund) wi
     move_type: 'in_invoice',
     partner_id: 2,
     invoice_date: '2026-04-12',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Member purchase', qty: 1, price_unit: 100, ...taxSnapshot(purchTaxMember) }],
   });
   db = postMove(billMember.db, billMember.id);
@@ -481,6 +484,7 @@ test('multi-member tax unit settlement creates exactly one payment for net and o
   // Create second member
   const member2 = createCompanyWithDefaultInvoiceJournals(db, {
     name: 'Member Co 2',
+    vat: 'EG-MEM-002',
     country: 'Egypt',
     currency_id: read(db, 'res.company', mainCompanyId).currency_id,
   });
@@ -536,6 +540,7 @@ test('multi-member tax unit settlement creates exactly one payment for net and o
     move_type: 'in_invoice',
     partner_id: 2,
     invoice_date: '2026-05-14',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Member2 purchase', qty: 1, price_unit: 100, ...taxSnapshot(purchTaxMember2) }],
   });
   db = postMove(billMember2.db, billMember2.id);
@@ -622,6 +627,7 @@ test('tax unit payReturn handles mixed signs (main company refund, member larger
     move_type: 'in_invoice',
     partner_id: 2,
     invoice_date: '2026-06-10',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
     invoice_line_ids: [{ name: 'Main purchase', qty: 1, price_unit: 100, ...taxSnapshot(purchTaxMain) }],
   });
   db = postMove(billMain.db, billMain.id);

@@ -200,7 +200,7 @@ test('Finding 13: each kind-filtered deferral menu generates only its own kind',
 test('Finding 14: non-admin cannot change date_deadline or Studio custom field on submitted return', async () => {
   const { installCustomFields } = await import('./models/studio.js');
   const { diffDb } = await import('./sync.js');
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type').find((t) => t.category !== 'audit');
   assert.ok(type, 'tax return type exists');
 

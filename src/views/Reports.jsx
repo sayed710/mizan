@@ -9,7 +9,7 @@ import { deferredReport, generalLedger } from '../models/reports.js';
 import { deferredSettings, generateGroupedEntries } from '../models/deferred.js';
 import { FollowUpBatchResultModal, FollowUpWizard, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { Wizard } from './Wizard.jsx';
-import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpLevel, followUpReportData, followUpText, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
+import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpLevel, followUpReportData, followUpText, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, returnCompanies, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
 import { AgedDetailRow } from './aged-detail-row.js';
 import { budgetReport, filterReportBudgets, groupBudgetReportEntries, rootPlanMap, rootAnalyticPlans } from '../models/analyticplus.js';
 import { addressLines, currentCompany, documentCompany } from '../models/company.js';
@@ -45,7 +45,9 @@ import { LoansAnalysis } from './LoansAnalysis.jsx';
 import { Checks } from './Checks.jsx';
 import { CashflowAnalysis } from './CashflowAnalysis.jsx';
 import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
-import { ConfigurableReportPage } from './ConfigurableReport.jsx';
+import { ConfigurableReportPage, configurableReportExportRows } from './ConfigurableReport.jsx';
+import { formatReportColumnValue, NUMERIC_FIGURE_TYPES } from '../models/configurableReports.js';
+import { evaluateReturnCustomReport, resolveReturnCustomReport, sectionXlsxColumnTypes } from '../models/taxreturn.js';
 
 // Periods are defined in reportNavigation.js and re-exported above.
 
@@ -326,10 +328,82 @@ const exportTaxReturnXml = (db, retOrSpec, baseName = retOrSpec?.name || 'tax-re
 
 export function TaxReportTable({ db, period, returnRecord = null }) {
   const safeBase = String(returnRecord?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
+  const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
+  const customReport = resolveReturnCustomReport(db, returnRecord || { company_id: period?.company_id });
+  if (customReport) {
+    let companyIds = [returnRecord?.company_id ?? period?.company_id ?? 1];
+    try {
+      companyIds = returnCompanies(db, returnRecord || period);
+    } catch { /* fallback */ }
+    const sections = evaluateReturnCustomReport(db, customReport, period, companyIds);
+    const exportRows = [];
+    const exportCellTypes = [];
+    sections.forEach((sec, idx) => {
+      const secRows = configurableReportExportRows(sec.data);
+      const secColTypes = sectionXlsxColumnTypes(sec.data);
+      const head = sections.length === 1
+        ? (secRows[0] ?? [])
+        : [t(sec.section?.name ?? customReport.name), ...(secRows[0]?.slice(1) ?? [])];
+      if (sections.length > 1 && idx > 0) {
+        exportRows.push([]);
+        exportCellTypes.push([]);
+      }
+      exportRows.push(head);
+      exportCellTypes.push(head.map(() => 'text'));
+      for (const dataRow of secRows.slice(1)) {
+        exportRows.push(dataRow);
+        exportCellTypes.push(dataRow.map((_, cIdx) => secColTypes[cIdx] ?? 'text'));
+      }
+    });
+    return (
+      <div className="list-wrap">
+        <div className="row" style={{ marginBottom: 8 }}>
+          <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, exportRows)}>{t('Export CSV')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, cellTypes: exportCellTypes })}>{t('Export XLSX')}</button>
+        </div>
+        {sections.map((sec, sIdx) => {
+          const data = sec.data;
+          const sectionTitle = sec.section?.name ?? customReport.name;
+          return (
+            <div key={sec.section?.id ?? `sec-${sIdx}`} style={sIdx > 0 ? { marginTop: 16 } : undefined}>
+              {sections.length > 1 && <h4>{t(sectionTitle)}</h4>}
+              <table className="list report">
+                <thead>
+                  <tr>
+                    <th>{t(sectionTitle)}</th>
+                    {(data.headers ?? []).map((h, idx) => {
+                      const col = data.columnMeta?.[idx];
+                      const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                      return <th key={idx} className={isNum ? 'num' : undefined}>{t(h)}</th>;
+                    })}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(data.rows ?? []).map((row, idx) => (
+                    <tr key={row.code || row.id || idx} className={row.strong ? 'rep-total strong' : 'rep-detail'}>
+                      <td style={{ paddingInlineStart: `${(Number(row.depth) || 0) * 16 + 8}px` }}>{t(row.name)}</td>
+                      {(row.values ?? []).map((val, vIdx) => {
+                        const col = data.columnMeta?.[vIdx];
+                        const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                        const formatted = formatReportColumnValue(val, col ?? { figure_type: 'monetary' }, {
+                          lang: uiLang,
+                          formatMonetary: fmtMoney,
+                        });
+                        return <td key={vIdx} className={isNum ? 'num' : undefined}>{formatted}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
   const template = returnRecord?.tax_return_template;
   const isStatutory = Boolean(template && Object.hasOwn(TAX_RETURN_TEMPLATES, template) && TAX_RETURN_TEMPLATES[template].mode === 'boxes');
   const variant = isStatutory ? template : 'generic';
-  const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
   return (
     <div className="list-wrap">
       {returnRecord && (
