@@ -1,6 +1,6 @@
 // Batch payments: pay several invoices in one operation; outbound batches also number and print checks.
 import { create, read, search, write } from '../orm.js';
-import { nextName, today, validDate } from './common.js';
+import { today, validDate } from './common.js';
 import { discountAvailable, payMove, payWithDiscount } from './accounting.js';
 import { cents, round, roundCurrency, documentCurrency, companyCurrencyRecord, formatCurrency, checkPaymentCurrency } from '../money.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
