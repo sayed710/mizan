@@ -1,7 +1,6 @@
 import { createElement } from 'react';
 import { read } from '../orm.js';
-import { formatCurrency } from '../money.js';
-import { companyNegativeFormat } from './reportCompany.jsx';
+import { companyNegativeFormat, formatCurrency } from '../money.js';
 
 /** One expanded aged-balance detail row, shared by invoice and unapplied payment entries. */
 export function AgedDetailRow({ db, buckets, detail, money }) {

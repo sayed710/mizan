@@ -99,6 +99,13 @@ export function findCompanyCurrencyRecord(db, companyId = null) {
   return currencyId ? (currencies.find((c) => c.id === currencyId) ?? null) : null;
 }
 
+/** Negative number display format configured on the selected (or active) company. */
+export function companyNegativeFormat(db, companyId = null) {
+  const targetId = companyId && companyId !== 'all' ? Number(companyId) : (db?.settings?.current_company_id ?? 1);
+  const company = (db?.records?.['res.company'] ?? []).find((c) => c.id === targetId);
+  return company?.account_reports_negative_format === 'parentheses' ? 'parentheses' : 'minus';
+}
+
 /** Resolve currencies without requiring callers to materialize computed ORM fields. */
 export function companyCurrencyRecord(db, companyId = null) {
   const currency = findCompanyCurrencyRecord(db, companyId);

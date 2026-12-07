@@ -1,7 +1,7 @@
 // Data-driven tax return box templates and pure CSV / XML export builders.
 import { read } from '../orm.js';
 import { toCsv } from '../csv.js';
-import { formatCurrency, round } from '../money.js';
+import { round } from '../money.js';
 import { taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';

@@ -4955,7 +4955,6 @@ const ar = {
   'Select an existing target route for the report line action': 'اختر مساراً مستهدفاً موجوداً لإجراء سطر التقرير',
   'Select a valid negative number format': 'اختر تنسيقاً صالحاً للأرقام السالبة',
   'Display negative amounts with a minus sign or in parentheses across accounting reports and exports.': 'اعرض المبالغ السالبة بعلامة ناقص أو بين أقواس في جميع التقارير المحاسبية والتصدير.',
-  'Accounting Report': 'التقرير المحاسبي',
   'Report is required for a saved report filter': 'التقرير مطلوب للفلتر المحفوظ للتقرير',
   'Shared saved filters must not target a single user': 'لا يجب أن تستهدف الفلاتر المحفوظة المشتركة مستخدماً واحداً',
   'Only the filter owner can modify this saved filter': 'يمكن لمالك الفلتر فقط تعديل هذا الفلتر المحفوظ',

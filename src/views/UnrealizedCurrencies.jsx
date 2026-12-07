@@ -8,7 +8,7 @@ import { accountInCompany, currentCompany, documentCompany } from '../models/com
 import { rateAt } from '../models/currency.js';
 import { foreignBalanceReport, revalueForeignBalances } from '../models/closing.js';
 import { commit, getDb, useDb } from '../store.js';
-import { display, money } from '../ui.jsx';
+import { display } from '../ui.jsx';
 import { t } from '../i18n.js';
 import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';

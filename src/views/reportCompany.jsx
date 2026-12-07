@@ -1,7 +1,7 @@
 import { companyViewDb } from '../companyView.js';
 import { t } from '../i18n.js';
 import { currentCompany } from '../models/company.js';
-import { findCompanyCurrencyRecord } from '../money.js';
+import { companyNegativeFormat, findCompanyCurrencyRecord } from '../money.js';
 import { companiesOf } from '../store.js';
 import { money, unconfiguredMoney } from '../ui.jsx';
 
@@ -18,12 +18,7 @@ export function reportCompanyScope(sourceDb, companyId, { allowAll = true } = {}
   return { companyDb, availableCompanies, companies, selectedCompany };
 }
 
-/** Negative number display format configured on the selected (or active) company. */
-export function companyNegativeFormat(db, companyId = null) {
-  const targetId = companyId && companyId !== 'all' ? Number(companyId) : currentCompany(db);
-  const company = (db?.records?.['res.company'] ?? []).find((c) => c.id === targetId);
-  return company?.account_reports_negative_format === 'parentheses' ? 'parentheses' : 'minus';
-}
+export { companyNegativeFormat };
 
 /** Return a money formatter bound to the selected (or active) company's currency. */
 export function reportMoney(db, companyId = null) {
