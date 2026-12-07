@@ -1422,9 +1422,9 @@ function formatDepreciationDuration(duration) {
 }
 
 // Per asset: Odoo 20 schedule columns with Assets & Depreciation movement blocks and resulting book value.
-function Depreciation({ db, period, companyId, analyticAccountIds, groupBy = '', includeDraft = false, money: moneyProp }) {
+function Depreciation({ db, period, companyId, analyticAccountIds, groupBy = '', includeDraft = false, ledgerId = null, money: moneyProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, companyId);
-  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft, analyticAccountIds });
+  const { rows, totals, groups } = depreciationReport(db, period, companyId, { groupBy, includeDraft, analyticAccountIds, ledger: ledgerId });
   const renderRow = (row, idx) => (
     <tr key={`${row.analytic_account_id ?? 'all'}-${row.a.id}-${idx}`} className="rep-detail">
       <td><a href={`#/open/account.asset/${row.a.id}`}>{row.a.name}</a></td>
@@ -2827,6 +2827,7 @@ function ReportPage({ leaf, params }) {
                 money={fmtMoney}
                 hideZeroLines={hideZeroLines}
                 includeDraft={leaf.report === 'depreciation' ? includeUnposted : isBudget ? includeDraftBudgets : leaf.report === 'journalAudit' ? auditDraft : false}
+                ledgerId={leaf.report === 'depreciation' ? (ledger ? ledger.id : null) : undefined}
                 accountType={accountType}
                 groupByPartner={groupByPartner}
                 showJournalAccount={showJournalAccount}

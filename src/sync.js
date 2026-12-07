@@ -94,7 +94,8 @@ function generatedAssetCancellationReversal(seen, original, move, changed) {
     .filter((line) => line.posted && line.move_id === source.id).map((line) => ({ asset, line })));
   if (links.length !== 1) return false;
   const { asset, line } = links[0];
-  if (asset.state !== 'open' || !depreciationMoveMatches(original, asset, line, source)
+  const validState = asset.state === 'open' || (Boolean(asset.main_variant_id) && ['paused', 'close'].includes(asset.state));
+  if (!validState || !depreciationMoveMatches(original, asset, line, source)
     || !changed.some(([model, record]) => model === 'account.asset' && record.id === asset.id && record.state === 'cancel')) return false;
   const signature = (entry, reverse = false) => JSON.stringify([
     entry.account_id, Number(reverse ? entry.credit : entry.debit) || 0, Number(reverse ? entry.debit : entry.credit) || 0,
