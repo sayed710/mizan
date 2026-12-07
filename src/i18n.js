@@ -4865,6 +4865,7 @@ const ar = {
   'Data Inalterability': 'عدم قابلية تعديل البيانات',
   'All journal hash chains are valid': 'جميع سلاسل التجزئة لليوميات صالحة',
   'Hash chain issues in {journals}': 'مشاكل في سلسلة التجزئة في {journals}',
+  'Parameters': 'المعاملات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
