@@ -1,6 +1,6 @@
 // Fixed assets: depreciation boards and their posting.
 import { accountInCompany } from './account-company.js';
-import { create, postNote, read, search, write } from '../orm.js';
+import { create, postNote, read, search, write, writeManyAtomic } from '../orm.js';
 import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
 import { journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
@@ -37,6 +37,9 @@ export const IMMUTABLE_ASSET_FIELDS = [
   'account_depreciation_expense_id',
   'journal_id',
   'model_id',
+  'main_variant_id',
+  'ledger_group_id',
+  'ledger_journal_id',
 ];
 
 export const CORE_ASSET_FIELDS = [
@@ -59,7 +62,7 @@ const canResetAsset = (db, asset) => ['open', 'cancel'].includes(asset.state)
   && !(asset.depreciation_ids ?? []).some((line) => line.posted)
   && !(asset.revaluation_ids ?? []).some((entry) => entry.move_id)
   && !asset.origin_asset_id && !asset.parent_id && !asset.bill_id
-  && (!db || !search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id));
+  && (!db || !search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id || (child.main_variant_id === asset.id && !['draft', 'cancel'].includes(child.state))));
 
 const postedCents = (asset) => (asset.depreciation_ids ?? []).filter((l) => l.posted).reduce((s, l) => s + cents(l.amount), 0);
 const remainingUnpostedCount = (asset, upTo = null) => {
@@ -71,8 +74,35 @@ const remainingDepreciableCents = (asset) => cents(asset.original_value)
   - cents(asset.salvage_value)
   - cents(asset.already_depreciated)
   - postedCents(asset);
-const isDisposedAsset = (asset) => Boolean(asset?.disposal_date || asset?.disposal_move_id);
-const hasDerivedAsset = (db, asset) => Boolean(db && search(db, 'account.asset').some((a) => a.origin_asset_id === asset.id));
+const isDisposedAsset = (asset) => Boolean(asset?.disposal_date || asset?.disposal_move_id || asset?.refund_disposal_move_id || asset?.recovery_adjustment_move_id);
+const bookedRecoveryOnMove = (db, variant, moveId) => {
+  if (!moveId || !variant?.account_recovery_id) return 0;
+  const move = read(db, 'account.move', moveId);
+  if (!move) return 0;
+  return (move.line_ids ?? [])
+    .filter((l) => l.account_id === variant.account_recovery_id)
+    .reduce((sum, l) => sum + cents(l.credit) - cents(l.debit), 0);
+};
+const netVariantRecovery = (db, variant) => (
+  bookedRecoveryOnMove(db, variant, variant.disposal_move_id)
+  + bookedRecoveryOnMove(db, variant, variant.recovery_adjustment_move_id)
+);
+const disposalMoveShared = (db, asset, moveId, allowedRootId = null) => (
+  (db.records['account.asset'] ?? []).some(
+    (a) => (a.id !== asset.id
+      && (allowedRootId == null || rootAssetId(db, a) !== allowedRootId)
+      && (a.disposal_move_id === moveId || a.recovery_adjustment_move_id === moveId))
+      || (a.depreciation_ids ?? []).some((l) => l.move_id === moveId)
+      || (a.revaluation_ids ?? []).some((r) => r.move_id === moveId),
+  )
+);
+const hasDerivedAsset = (db, asset) => Boolean(db && (db.records?.['account.asset'] ?? []).some((a) => a.origin_asset_id === asset.id));
+const isTransferredAsset = (db, asset) => Boolean(
+  db && asset && (
+    hasDerivedAsset(db, asset)
+    || (asset.main_variant_id && (db.records?.['account.asset'] ?? []).some((a) => a.origin_asset_id === asset.main_variant_id && a.state !== 'cancel'))
+  ),
+);
 
 /** Follow parent_id up to find the root ancestor asset ID. */
 export function rootAssetId(db, assetOrId) {
@@ -132,7 +162,7 @@ export function pendingScheduleValid(asset, remaining) {
 }
 
 function reopenAssetError(db, before, asset) {
-  if (isDisposedAsset(before) || isDisposedAsset(asset) || hasDerivedAsset(db, before)) {
+  if (isDisposedAsset(before) || isDisposedAsset(asset) || isTransferredAsset(db, before)) {
     return 'Cannot set a disposed or transferred asset to running';
   }
   if (!pendingScheduleValid(asset, remainingDepreciableCents(asset))) {
@@ -146,7 +176,7 @@ function reopenAssetError(db, before, asset) {
 
 /** True when a closed asset is neither disposed nor transferred and still has depreciable value to run. */
 export function canSetAssetRunning(db, asset) {
-  return Boolean(asset && asset.state === 'close' && !isDisposedAsset(asset) && !hasDerivedAsset(db, asset) && remainingDepreciableCents(asset) > 0);
+  return Boolean(asset && asset.state === 'close' && !isDisposedAsset(asset) && !isTransferredAsset(db, asset) && remainingDepreciableCents(asset) > 0);
 }
 
 // A cancellation must carry a complete, posted, line-for-line reversal for each linked entry.
@@ -227,7 +257,7 @@ export function canCreateAssetFromJournalItem(db, line, move = null) {
   return !journalItemHasAsset(db, sourceMove, line);
 }
 
-export const ASSET_ACCOUNT_FIELDS = ['account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id'];
+export const ASSET_ACCOUNT_FIELDS = ['account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id', 'account_recovery_id'];
 
 export function assetAccountGuard(db, _before, asset) {
   for (const field of ASSET_ACCOUNT_FIELDS) {
@@ -290,6 +320,68 @@ export function assetSaleInvoiceLineOptions(db, asset, date) {
 
 export function validateAssetIntegrity(db, before, asset, vals) {
   const company = asset.company_id ?? 1;
+  if (!asset.main_variant_id && (asset.ledger_group_id || asset.ledger_journal_id)) {
+    return 'Select a main asset for this ledger variant';
+  }
+  const mainVariant = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : null;
+  if (asset.main_variant_id) {
+    if (!mainVariant || mainVariant.id === asset.id) return 'Main asset not found';
+    if (mainVariant.main_variant_id || (db.records['account.asset'] ?? []).some((other) => other.id !== asset.id && other.main_variant_id === asset.id)) {
+      return 'A ledger variant cannot be the main asset of another variant';
+    }
+    if (!asset.ledger_group_id) return 'Select a multi-ledger group for the variant';
+    if (!asset.ledger_journal_id) return 'Select a ledger journal for the variant';
+    if (asset.bill_id || asset.source_move_id) return 'Ledger variant cannot re-post asset cost';
+    const ledgerGroup = read(db, 'account.journal.group', asset.ledger_group_id);
+    if (!ledgerGroup || (ledgerGroup.company_id && ledgerGroup.company_id !== company)) {
+      return 'Ledger group must belong to the asset company';
+    }
+    const ledgerJournal = read(db, 'account.journal', asset.ledger_journal_id);
+    if (!ledgerJournal || ledgerJournal.active === false) return 'Ledger journal not found';
+    if (ledgerJournal.type !== 'general') return 'Ledger journal must be a miscellaneous journal';
+    if (ledgerJournal.company_id && ledgerJournal.company_id !== company) {
+      return 'Ledger journal must belong to the asset company';
+    }
+    if (ledgerJournal.journal_group_id !== asset.ledger_group_id) {
+      return 'Ledger journal must belong to the selected multi-ledger';
+    }
+    if (asset.state !== 'cancel') {
+      if ((mainVariant.company_id ?? 1) !== company) return 'Variant company must match the main asset company';
+      if (cents(asset.original_value) !== cents(mainVariant.original_value)) return 'Variant original value must match the main asset';
+      if ((asset.acquisition_date || null) !== (mainVariant.acquisition_date || null)) return 'Variant acquisition date must match the main asset';
+      if (asset.state !== 'close' && hasDerivedAsset(db, mainVariant)) {
+        return 'Close or cancel all ledger variants when transferring the main asset';
+      }
+      if ((db.records['account.asset'] ?? []).some((other) => (
+        other.id !== asset.id && other.state !== 'cancel'
+        && other.main_variant_id === asset.main_variant_id && other.ledger_group_id === asset.ledger_group_id
+      ))) {
+        return 'A ledger variant already exists for this asset and multi-ledger';
+      }
+    }
+    if (!['draft', 'cancel'].includes(asset.state) && (['draft', 'cancel'].includes(mainVariant.state) || (isDisposedAsset(mainVariant) && !isDisposedAsset(asset)))) {
+      return 'Confirm the main asset before confirming its ledger variant';
+    }
+    if (asset.state === 'cancel' && before?.state !== 'cancel' && ['open', 'paused'].includes(mainVariant.state)) {
+      return 'Cannot cancel or delete a ledger variant while its main asset is running';
+    }
+  } else {
+    const liveVariants = (db.records['account.asset'] ?? []).filter((other) => other.id !== asset.id && other.main_variant_id === asset.id && other.state !== 'cancel');
+    for (const variant of liveVariants) {
+      if ((variant.company_id ?? 1) !== company) return 'Variant company must match the main asset company';
+      if (cents(variant.original_value) !== cents(asset.original_value)) return 'Variant original value must match the main asset';
+      if ((variant.acquisition_date || null) !== (asset.acquisition_date || null)) return 'Variant acquisition date must match the main asset';
+    }
+    if (asset.state === 'draft' && liveVariants.some((v) => v.state !== 'draft')) {
+      return 'Confirm the main asset before confirming its ledger variant';
+    }
+    if (asset.state === 'cancel' && liveVariants.length > 0) {
+      return 'Cancel all ledger variants when cancelling the main asset';
+    }
+    if (hasDerivedAsset(db, asset) && liveVariants.some((v) => v.state !== 'close')) {
+      return 'Close or cancel all ledger variants when transferring the main asset';
+    }
+  }
   if (asset.asset_group_id) {
     const group = read(db, 'account.asset.group', asset.asset_group_id);
     if (!group || (group.company_id ?? 1) !== company) return 'Asset group must belong to the asset company';
@@ -338,20 +430,23 @@ export function validateAssetIntegrity(db, before, asset, vals) {
   // Q4: Disposal field rules and move verification
   if (before?.disposal_date && (before.refund_disposal_move_id ?? null) !== (asset.refund_disposal_move_id ?? null)) return 'Disposal fields cannot be modified once set';
   if (asset.refund_disposal_move_id && !asset.disposal_date) return 'Disposal date is required when disposing of an asset';
+  if (!asset.main_variant_id && asset.recovery_adjustment_move_id != null) return 'Disposal fields cannot be modified once set';
   const hasDisposal = asset.disposal_date != null && asset.disposal_date !== '';
   const hasSale = asset.sale_value != null && asset.sale_value !== '';
   const hasDisposalMove = asset.disposal_move_id != null;
+  const hasRecoveryAdjMove = asset.recovery_adjustment_move_id != null;
   const hasSaleInvoice = asset.sale_invoice_id != null;
   const hasSaleLine = asset.sale_invoice_line != null && asset.sale_invoice_line !== '';
   const hasSaleLines = (asset.sale_invoice_line_ids ?? []).length > 0;
-  const hasAnyDisposal = hasDisposal || hasSale || hasDisposalMove || hasSaleInvoice || hasSaleLine || hasSaleLines;
+  const hasAnyDisposal = hasDisposal || hasSale || hasDisposalMove || hasRecoveryAdjMove || hasSaleInvoice || hasSaleLine || hasSaleLines;
 
   const beforeHasDisposal = before?.disposal_date != null && before.disposal_date !== '';
   const beforeHasSale = before?.sale_value != null && before.sale_value !== '';
   const beforeHasDisposalMove = before?.disposal_move_id != null;
+  const beforeHasRecoveryAdjMove = before?.recovery_adjustment_move_id != null;
   const beforeHasSaleInvoice = before?.sale_invoice_id != null;
   const beforeHasSaleLine = before?.sale_invoice_line != null && before.sale_invoice_line !== '';
-  const beforeHadAnyDisposal = beforeHasDisposal || beforeHasSale || beforeHasDisposalMove || beforeHasSaleInvoice || beforeHasSaleLine || (before?.sale_invoice_line_ids ?? []).length > 0;
+  const beforeHadAnyDisposal = beforeHasDisposal || beforeHasSale || beforeHasDisposalMove || beforeHasRecoveryAdjMove || beforeHasSaleInvoice || beforeHasSaleLine || (before?.sale_invoice_line_ids ?? []).length > 0;
 
   if (beforeHadAnyDisposal) {
     // Legacy closed assets or already-disposed assets: disposal fields are immutable once set
@@ -363,6 +458,36 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     if (!sameDate || !sameSale || !sameMove || !sameInvoice || !sameLine || JSON.stringify(asset.sale_invoice_line_ids ?? []) !== JSON.stringify(before.sale_invoice_line_ids ?? [])) {
       return 'Disposal fields cannot be modified once set';
     }
+    if ((asset.recovery_adjustment_move_id ?? null) !== (before.recovery_adjustment_move_id ?? null)) {
+      if (before.recovery_adjustment_move_id != null || !asset.main_variant_id || !mainVariant || !isDisposedAsset(mainVariant)) {
+        return 'Disposal fields cannot be modified once set';
+      }
+      if (!asset.account_recovery_id) {
+        return 'Configure the recovery account for excess variant depreciation';
+      }
+      const adjMove = read(db, 'account.move', asset.recovery_adjustment_move_id);
+      if (!adjMove || adjMove.state !== 'posted' || (adjMove.company_id ?? 1) !== company) {
+        return 'Disposal move must be a posted entry in the asset company';
+      }
+      if (disposalMoveShared(db, asset, asset.recovery_adjustment_move_id)) {
+        return 'Disposal move cannot be shared with another asset';
+      }
+      const expectedExcess = Math.max(0, (postedCents(asset) + cents(asset.already_depreciated)) - (postedCents(mainVariant) + cents(mainVariant.already_depreciated)));
+      const priorBooked = bookedRecoveryOnMove(db, asset, asset.disposal_move_id);
+      const delta = expectedExcess - priorBooked;
+      if (delta === 0) {
+        return 'Variant disposal without excess depreciation cannot link a disposal entry';
+      }
+      const depMatch = (adjMove.line_ids ?? []).some(
+        (l) => l.account_id === asset.account_depreciation_id && (delta > 0 ? cents(l.debit) === delta && !cents(l.credit) : cents(l.credit) === -delta && !cents(l.debit)),
+      );
+      const recMatch = (adjMove.line_ids ?? []).some(
+        (l) => l.account_id === asset.account_recovery_id && (delta > 0 ? cents(l.credit) === delta && !cents(l.debit) : cents(l.debit) === -delta && !cents(l.credit)),
+      );
+      if (!depMatch || !recMatch || adjMove.journal_id !== asset.ledger_journal_id) {
+        return 'Variant disposal move must reverse excess depreciation through the recovery account';
+      }
+    }
   } else if (hasAnyDisposal) {
     // Disposal fields are being first set
     if (asset.state !== 'close' || !before?.state || before.state === 'draft') {
@@ -371,102 +496,146 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     if (!hasDisposal) {
       return 'Disposal date is required when disposing of an asset';
     }
-    if (!asset.disposal_move_id) {
-      return 'Disposal move is required when disposing of an asset';
+    if (asset.recovery_adjustment_move_id != null) {
+      return 'Disposal fields cannot be modified once set';
     }
-    const dispMove = read(db, 'account.move', asset.disposal_move_id);
-    if (!dispMove || dispMove.state !== 'posted' || (dispMove.company_id ?? 1) !== company) {
-      return 'Disposal move must be a posted entry in the asset company';
-    }
-    const origCents = cents(asset.original_value);
-    const accumulated = postedCents(asset) + cents(asset.already_depreciated);
-    const fixedCredit = (dispMove.line_ids ?? []).find(
-      (l) => l.account_id === asset.account_asset_id && cents(l.credit) === origCents && (cents(l.debit) || 0) === 0,
-    );
-    if (!fixedCredit || asset.refund_disposal_move_id) {
-      const refund = read(db, 'account.move', asset.refund_disposal_move_id);
-      const bill = read(db, 'account.move', asset.bill_id);
-      const source = bill?.invoice_line_ids?.[asset.bill_line];
-      const refundAmount = (refund?.invoice_line_ids ?? []).filter((line) => source?.line_id && line.source_line_id === source.line_id)
-        .reduce((sum, line) => sum + cents(moveToCompany(db, { ...refund, company_id: company }, Math.abs(subtotal(line, db)))), 0);
-      const fixedRefund = (refund?.line_ids ?? []).some((line) => line.account_id === asset.account_asset_id && cents(line.credit) >= origCents);
-      const depDebit = (dispMove.line_ids ?? []).some((line) => line.account_id === asset.account_depreciation_id && cents(line.debit) === accumulated);
-      const gainId = read(db, 'res.company', company)?.gain_account_id;
-      const gainCredit = (dispMove.line_ids ?? []).some((line) => line.account_id === gainId && cents(line.credit) === accumulated);
-      if (!refund || refund.state !== 'posted' || refund.move_type !== 'in_refund' || refund.reversed_entry_id !== asset.bill_id || (refund.company_id ?? 1) !== company || refundAmount < origCents || !fixedRefund || !depDebit || !gainCredit) {
-        return 'Disposal move must credit the fixed asset account by the asset original value';
+    if (asset.main_variant_id) {
+      if (cents(asset.sale_value) > 0 || hasSaleInvoice || hasSaleLine || hasSaleLines) {
+        return 'Disposal fields can only be set through Sell or Dispose';
       }
-    }
-    const rootId = rootAssetId(db, asset);
-    const moveUsedElsewhere = (db.records['account.asset'] ?? []).some(
-      (a) => (a.id !== asset.id && rootAssetId(db, a) !== rootId && a.disposal_move_id === asset.disposal_move_id)
-        || (a.depreciation_ids ?? []).some((l) => l.move_id === asset.disposal_move_id)
-        || (a.revaluation_ids ?? []).some((r) => r.move_id === asset.disposal_move_id),
-    );
-    if (moveUsedElsewhere) {
-      return 'Disposal move cannot be shared with another asset';
-    }
-    if (hasSaleLines) {
-      if (hasSaleInvoice || hasSaleLine) return 'Disposal fields can only be set through Sell or Dispose';
-      const seen = new Set();
-      const accounts = new Map();
-      let total = 0;
-      for (const selected of asset.sale_invoice_line_ids) {
-        const key = `${selected.invoice_id}:${selected.line_index}`;
-        if (seen.has(key)) return 'Sale invoice line already used by another asset disposal';
-        seen.add(key);
-        const invoice = read(db, 'account.move', selected.invoice_id);
-        const info = saleInvoiceLineInfo(invoice, selected.line_index);
-        const { error } = saleInvoiceError(db, asset, { invoice, invoiceLine: selected.line_index, date: asset.disposal_date, saleValue: info?.amount / 100 });
-        if (error) return error;
-        total += info.amount;
-        accounts.set(info.accountId, (accounts.get(info.accountId) ?? 0) + info.amount);
-      }
-      if (total !== cents(asset.sale_value)) return 'Sale price must match the invoice line amount';
-      const linkedChildren = (db.records['account.asset'] ?? []).filter((a) => {
-        if (a.id === asset.id || rootAssetId(db, a) !== rootId) return false;
-        return a.disposal_move_id === asset.disposal_move_id;
-      });
-      const totalOrig = origCents + linkedChildren.reduce((sum, c) => sum + cents(c.original_value), 0);
-      const totalAcc = accumulated + linkedChildren.reduce((sum, c) => sum + postedCents(c) + cents(c.already_depreciated), 0);
-      const netLoss = totalOrig - totalAcc - cents(asset.sale_value);
-      for (const [account, amount] of accounts) {
-        let otherDebit = 0;
-        if (asset.account_asset_id === account) otherDebit -= origCents;
-        if (asset.account_depreciation_id === account) otherDebit += accumulated;
-        for (const c of linkedChildren) {
-          if (c.account_asset_id === account) otherDebit -= cents(c.original_value);
-          if (c.account_depreciation_id === account) otherDebit += (postedCents(c) + cents(c.already_depreciated));
+      const variantAccumulated = postedCents(asset) + cents(asset.already_depreciated);
+      const mainAccumulated = mainVariant ? postedCents(mainVariant) + cents(mainVariant.already_depreciated) : 0;
+      const excess = Math.max(0, variantAccumulated - mainAccumulated);
+      if (excess > 0) {
+        if (!asset.account_recovery_id) {
+          return 'Configure the recovery account for excess variant depreciation';
         }
-        if (netLoss !== 0) {
-          const lossLine = (dispMove.line_ids ?? []).find((l) => (
-            netLoss > 0
-              ? (cents(l.debit) === netLoss && (cents(l.credit) || 0) === 0)
-              : (cents(l.credit) === -netLoss && (cents(l.debit) || 0) === 0)
-          ) && l.account_id === account && l.account_id !== asset.account_asset_id && !linkedChildren.some((c) => c.account_asset_id === l.account_id));
-          if (lossLine) otherDebit += netLoss;
+        if (!asset.disposal_move_id) {
+          return 'Disposal move is required when disposing of an asset';
         }
-        const debit = (dispMove.line_ids ?? []).filter((line) => line.account_id === account).reduce((sum, line) => sum + cents(line.debit) - cents(line.credit), 0);
-        if (debit - otherDebit !== amount) return 'Disposal move must book the sale on the sale invoice line account';
-      }
-    } else if (asset.sale_invoice_id != null) {
-      const saleInv = read(db, 'account.move', asset.sale_invoice_id);
-      const { error, lineInfo } = saleInvoiceError(db, asset, { invoice: saleInv, invoiceLine: asset.sale_invoice_line, date: asset.disposal_date, saleValue: asset.sale_value });
-      if (error) return error;
-      if (lineInfo.amount > 0) {
-        const saleDebit = (dispMove.line_ids ?? []).find(
-          (l) => l.account_id === lineInfo.accountId && cents(l.debit) === lineInfo.amount && (cents(l.credit) || 0) === 0,
+        const dispMove = read(db, 'account.move', asset.disposal_move_id);
+        if (!dispMove || dispMove.state !== 'posted' || (dispMove.company_id ?? 1) !== company) {
+          return 'Disposal move must be a posted entry in the asset company';
+        }
+        const depDebit = (dispMove.line_ids ?? []).some(
+          (l) => l.account_id === asset.account_depreciation_id && cents(l.debit) === excess && (cents(l.credit) || 0) === 0,
         );
-        if (!saleDebit) {
-          return 'Disposal move must book the sale on the sale invoice line account';
+        const recCredit = (dispMove.line_ids ?? []).some(
+          (l) => l.account_id === asset.account_recovery_id && cents(l.credit) === excess && (cents(l.debit) || 0) === 0,
+        );
+        if (!depDebit || !recCredit || dispMove.journal_id !== asset.ledger_journal_id) {
+          return 'Variant disposal move must reverse excess depreciation through the recovery account';
         }
+        if (disposalMoveShared(db, asset, asset.disposal_move_id)) {
+          return 'Disposal move cannot be shared with another asset';
+        }
+      } else if (asset.disposal_move_id != null) {
+        return 'Variant disposal without excess depreciation cannot link a disposal entry';
       }
     } else {
-      if (asset.sale_invoice_line != null && asset.sale_invoice_line !== '') {
-        return 'Sale invoice line must be empty without a sale invoice';
+      const variants = (db.records['account.asset'] ?? []).filter((other) => other.id !== asset.id && other.main_variant_id === asset.id);
+      if (variants.some((v) => v.state !== 'cancel' && !v.disposal_date)) {
+        return 'Dispose or cancel all ledger variants when disposing of the main asset';
       }
-      if (cents(asset.sale_value) > 0) {
-        return 'Select the customer invoice for this sale';
+      if (!asset.disposal_move_id) {
+        return 'Disposal move is required when disposing of an asset';
+      }
+      const dispMove = read(db, 'account.move', asset.disposal_move_id);
+      if (!dispMove || dispMove.state !== 'posted' || (dispMove.company_id ?? 1) !== company) {
+        return 'Disposal move must be a posted entry in the asset company';
+      }
+      const origCents = cents(asset.original_value);
+      const accumulated = postedCents(asset) + cents(asset.already_depreciated);
+      for (const variant of variants) {
+        if (variant.state === 'cancel') continue;
+        const vExcess = Math.max(0, postedCents(variant) + cents(variant.already_depreciated) - accumulated);
+        if (netVariantRecovery(db, variant) !== vExcess) {
+          return 'Variant disposal move must reverse excess depreciation through the recovery account';
+        }
+      }
+      const fixedCredit = (dispMove.line_ids ?? []).find(
+        (l) => l.account_id === asset.account_asset_id && cents(l.credit) === origCents && (cents(l.debit) || 0) === 0,
+      );
+      if (!fixedCredit || asset.refund_disposal_move_id) {
+        const refund = read(db, 'account.move', asset.refund_disposal_move_id);
+        const bill = read(db, 'account.move', asset.bill_id);
+        const source = bill?.invoice_line_ids?.[asset.bill_line];
+        const refundAmount = (refund?.invoice_line_ids ?? []).filter((line) => source?.line_id && line.source_line_id === source.line_id)
+          .reduce((sum, line) => sum + cents(moveToCompany(db, { ...refund, company_id: company }, Math.abs(subtotal(line, db)))), 0);
+        const fixedRefund = (refund?.line_ids ?? []).some((line) => line.account_id === asset.account_asset_id && cents(line.credit) >= origCents);
+        const depDebit = (dispMove.line_ids ?? []).some((line) => line.account_id === asset.account_depreciation_id && cents(line.debit) === accumulated);
+        const gainId = read(db, 'res.company', company)?.gain_account_id;
+        const gainCredit = (dispMove.line_ids ?? []).some((line) => line.account_id === gainId && cents(line.credit) === accumulated);
+        if (!refund || refund.state !== 'posted' || refund.move_type !== 'in_refund' || refund.reversed_entry_id !== asset.bill_id || (refund.company_id ?? 1) !== company || refundAmount < origCents || !fixedRefund || !depDebit || !gainCredit) {
+          return 'Disposal move must credit the fixed asset account by the asset original value';
+        }
+      }
+      const rootId = rootAssetId(db, asset);
+      if (disposalMoveShared(db, asset, asset.disposal_move_id, rootId)) {
+        return 'Disposal move cannot be shared with another asset';
+      }
+      if (hasSaleLines) {
+        if (hasSaleInvoice || hasSaleLine) return 'Disposal fields can only be set through Sell or Dispose';
+        const seen = new Set();
+        const accounts = new Map();
+        let total = 0;
+        for (const selected of asset.sale_invoice_line_ids) {
+          const key = `${selected.invoice_id}:${selected.line_index}`;
+          if (seen.has(key)) return 'Sale invoice line already used by another asset disposal';
+          seen.add(key);
+          const invoice = read(db, 'account.move', selected.invoice_id);
+          const info = saleInvoiceLineInfo(invoice, selected.line_index);
+          const { error } = saleInvoiceError(db, asset, { invoice, invoiceLine: selected.line_index, date: asset.disposal_date, saleValue: info?.amount / 100 });
+          if (error) return error;
+          total += info.amount;
+          accounts.set(info.accountId, (accounts.get(info.accountId) ?? 0) + info.amount);
+        }
+        if (total !== cents(asset.sale_value)) return 'Sale price must match the invoice line amount';
+        const linkedChildren = (db.records['account.asset'] ?? []).filter((a) => {
+          if (a.id === asset.id || rootAssetId(db, a) !== rootId) return false;
+          return a.disposal_move_id === asset.disposal_move_id;
+        });
+        const totalOrig = origCents + linkedChildren.reduce((sum, c) => sum + cents(c.original_value), 0);
+        const totalAcc = accumulated + linkedChildren.reduce((sum, c) => sum + postedCents(c) + cents(c.already_depreciated), 0);
+        const netLoss = totalOrig - totalAcc - cents(asset.sale_value);
+        for (const [account, amount] of accounts) {
+          let otherDebit = 0;
+          if (asset.account_asset_id === account) otherDebit -= origCents;
+          if (asset.account_depreciation_id === account) otherDebit += accumulated;
+          for (const c of linkedChildren) {
+            if (c.account_asset_id === account) otherDebit -= cents(c.original_value);
+            if (c.account_depreciation_id === account) otherDebit += (postedCents(c) + cents(c.already_depreciated));
+          }
+          if (netLoss !== 0) {
+            const lossLine = (dispMove.line_ids ?? []).find((l) => (
+              netLoss > 0
+                ? (cents(l.debit) === netLoss && (cents(l.credit) || 0) === 0)
+                : (cents(l.credit) === -netLoss && (cents(l.debit) || 0) === 0)
+            ) && l.account_id === account && l.account_id !== asset.account_asset_id && !linkedChildren.some((c) => c.account_asset_id === l.account_id));
+            if (lossLine) otherDebit += netLoss;
+          }
+          const debit = (dispMove.line_ids ?? []).filter((line) => line.account_id === account).reduce((sum, line) => sum + cents(line.debit) - cents(line.credit), 0);
+          if (debit - otherDebit !== amount) return 'Disposal move must book the sale on the sale invoice line account';
+        }
+      } else if (asset.sale_invoice_id != null) {
+        const saleInv = read(db, 'account.move', asset.sale_invoice_id);
+        const { error, lineInfo } = saleInvoiceError(db, asset, { invoice: saleInv, invoiceLine: asset.sale_invoice_line, date: asset.disposal_date, saleValue: asset.sale_value });
+        if (error) return error;
+        if (lineInfo.amount > 0) {
+          const saleDebit = (dispMove.line_ids ?? []).find(
+            (l) => l.account_id === lineInfo.accountId && cents(l.debit) === lineInfo.amount && (cents(l.credit) || 0) === 0,
+          );
+          if (!saleDebit) {
+            return 'Disposal move must book the sale on the sale invoice line account';
+          }
+        }
+      } else {
+        if (asset.sale_invoice_line != null && asset.sale_invoice_line !== '') {
+          return 'Sale invoice line must be empty without a sale invoice';
+        }
+        if (cents(asset.sale_value) > 0) {
+          return 'Select the customer invoice for this sale';
+        }
       }
     }
   } else if (asset.state !== 'close' && (hasDisposal || hasSale)) {
@@ -482,7 +651,10 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       return 'Cannot reset a confirmed asset to draft';
     }
 
-    if (before.state === 'open' && asset.state === 'cancel' && (before.origin_asset_id || before.parent_id || search(db, 'account.asset').some((child) => child.parent_id === before.id || child.origin_asset_id === before.id) || ((before.depreciation_ids ?? []).some((line) => line.posted) || (before.revaluation_ids ?? []).some((entry) => entry.move_id)) && (asset.depreciation_ids ?? []).some((line) => !line.posted) || [...(before.depreciation_ids ?? []).filter((line) => line.posted).map((line) => line.move_id), ...(before.revaluation_ids ?? []).filter((entry) => entry.move_id).map((entry) => entry.move_id)].some((id) => !hasAssetReversal(db, id)))) {
+    if (isDisposedAsset(before) && asset.state === 'cancel') {
+      return 'Cannot cancel a disposed asset';
+    }
+    if ((before.state === 'open' || (Boolean(before.main_variant_id) && ['paused', 'close'].includes(before.state) && !isDisposedAsset(before))) && asset.state === 'cancel' && (before.origin_asset_id || before.parent_id || isTransferredAsset(db, before) || search(db, 'account.asset').some((child) => child.parent_id === before.id || child.origin_asset_id === before.id) || ((before.depreciation_ids ?? []).some((line) => line.posted) || (before.revaluation_ids ?? []).some((entry) => entry.move_id)) && (asset.depreciation_ids ?? []).some((line) => !line.posted) || [...(before.depreciation_ids ?? []).filter((line) => line.posted).map((line) => line.move_id), ...(before.revaluation_ids ?? []).filter((entry) => entry.move_id).map((entry) => entry.move_id)].some((id) => !hasAssetReversal(db, id)))) {
       return 'Cannot cancel an asset with posted entries or linked assets';
     }
 
@@ -526,7 +698,9 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       // Exception: reverseDepreciation moves line from posted -> unposted when move is reversed by a posted reversal
       if (!ap.posted && ap.move_id === null) {
         const hasReversal = (db.records['account.move'] ?? []).some(
-          (m) => m.state === 'posted' && m.reversed_entry_id === bp.move_id,
+          (m) => m.state === 'posted'
+            && m.reversed_entry_id === bp.move_id
+            && (!asset.main_variant_id || !asset.ledger_journal_id || m.journal_id === asset.ledger_journal_id),
         );
         if (hasReversal) {
           continue;
@@ -653,10 +827,14 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     if (!move || move.state !== 'posted' || (move.company_id ?? 1) !== company) {
       return 'Depreciation move must be a posted entry debiting depreciation expense and crediting depreciation account';
     }
+    if (asset.main_variant_id && asset.ledger_journal_id && move.journal_id !== asset.ledger_journal_id) {
+      return 'Variant depreciation move must be posted on its ledger journal';
+    }
     const lineCents = cents(ap.amount);
     if (lineCents < 0) {
       const additions = (asset.revaluation_ids ?? []).slice((before?.revaluation_ids ?? []).length);
-      const refund = additions.map((entry) => read(db, 'account.move', entry.move_id)).find((entry) => entry?.state === 'posted' && entry.move_type === 'in_refund' && entry.reversed_entry_id === asset.bill_id);
+      const billId = asset.main_variant_id ? mainVariant?.bill_id : asset.bill_id;
+      const refund = additions.map((entry) => read(db, 'account.move', entry.move_id)).find((entry) => entry?.state === 'posted' && entry.move_type === 'in_refund' && billId && entry.reversed_entry_id === billId);
       const excess = Math.max(0, postedCents(before ?? {}) + cents(before?.already_depreciated) - cents(asset.original_value));
       if (!refund || -lineCents !== excess) return 'Depreciation reversal must match the excess from a vendor refund';
     }
@@ -1089,9 +1267,17 @@ const sumReportRows = (items) => Object.fromEntries(
 
 /** Report values as of a cutoff, excluding subsequent recorded adjustments. */
 export function depreciationReport(db, period, companyId = 'all', options = {}) {
-  const { groupBy = null, includeDraft = false, analyticAccountIds = null } = typeof options === 'string'
-    ? { groupBy: options, includeDraft: false, analyticAccountIds: null }
+  const { groupBy = null, includeDraft = false, analyticAccountIds = null, ledger = null, ledgerId = ledger } = typeof options === 'string'
+    ? { groupBy: options, includeDraft: false, analyticAccountIds: null, ledger: null, ledgerId: null }
     : (options ?? {});
+  const activeLedgerId = ledgerId && typeof ledgerId === 'object' ? ledgerId.id : (ledgerId != null && ledgerId !== '' ? Number(ledgerId) : null);
+  const ledgerGroup = activeLedgerId ? read(db, 'account.journal.group', activeLedgerId) : null;
+  if (activeLedgerId && ledgerGroup?.company_id && companyId !== 'all' && ledgerGroup.company_id !== Number(companyId)) {
+    throw new Error('Ledger group must belong to the report company');
+  }
+  const effectiveCompanyId = companyId === 'all'
+    ? (ledgerGroup?.company_id ?? 'all')
+    : Number(companyId);
   const from = period?.from || '';
   const to = period?.to || '9999-12-31';
   const allAssets = search(db, 'account.asset');
@@ -1106,15 +1292,34 @@ export function depreciationReport(db, period, companyId = 'all', options = {}) 
   // An asset disposed inside the period belongs to the schedule even without a posted
   // depreciation line, so its disposal shows up in the movements and the totals.
   const disposedInPeriod = (a) => Boolean(a.disposal_date) && (!from || a.disposal_date >= from) && a.disposal_date <= to;
-  const baseRows = allAssets.filter((a) => (
-    (companyId === 'all' || (a.company_id ?? 1) === Number(companyId))
+  const eligible = allAssets.filter((a) => (
+    (effectiveCompanyId === 'all' || (a.company_id ?? 1) === effectiveCompanyId)
     && a.state !== 'cancel'
     && (includeDraft || a.state !== 'draft')
     && (!a.acquisition_date || a.acquisition_date <= to)
     && (!a.disposal_date || a.disposal_date > to || hasInPeriod(a) || disposedInPeriod(a))
     && (!a.activation_date || a.activation_date > to || hasInPeriod(a))
+  ));
+  const replacedMainIds = new Set(
+    activeLedgerId
+      ? allAssets
+          .filter((a) => (
+            (effectiveCompanyId === 'all' || (a.company_id ?? 1) === effectiveCompanyId)
+            && a.main_variant_id
+            && a.ledger_group_id === activeLedgerId
+            && a.state !== 'cancel'
+            && (includeDraft || a.state !== 'draft')
+            && (!a.acquisition_date || a.acquisition_date <= to)
+          ))
+          .map((a) => a.main_variant_id)
+      : [],
+  );
+  const baseRows = eligible.filter((a) => (
+    activeLedgerId
+      ? (a.main_variant_id ? a.ledger_group_id === activeLedgerId : !replacedMainIds.has(a.id))
+      : !a.main_variant_id
   )).map((a) => {
-    const childActDate = originActivationDate.get(a.id) ?? null;
+    const childActDate = originActivationDate.get(a.main_variant_id ?? a.id) ?? null;
     const effectiveActivationDate = [a.activation_date, childActDate].filter(Boolean).sort()[0] ?? null;
     const activated = Boolean(effectiveActivationDate && effectiveActivationDate <= to);
     const disposed = Boolean(a.disposal_date && a.disposal_date <= to);
@@ -1344,7 +1549,8 @@ export function postDepreciation(db, asset, upTo = today()) {
   }
   if (!hasDueDepreciation(asset, upTo)) return db;
   const company = asset.company_id ?? 1;
-  const journal = asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC';
+  const journal = asset.main_variant_id ? asset.ledger_journal_id : (asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC');
+  if (!journal) throw new Error('Select a ledger journal for the variant');
   const expAcc = asset.account_depreciation_expense_id;
   const depAcc = asset.account_depreciation_id;
   const { db: next, lines } = (asset.depreciation_ids ?? []).reduce((acc, l) => {
@@ -1360,10 +1566,13 @@ export function postDepreciation(db, asset, upTo = today()) {
   return write(next, 'account.asset', asset.id, { depreciation_ids: lines, state: lines.every((l) => l.posted) ? 'close' : 'open' });
 }
 
-/** Reverse linked posted entries and remove the remaining draft schedule on cancellation. */
-export function cancelAsset(db, asset) {
+function prepareCancelReversals(db, asset, { allowVariantCascade = false } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
-  if (asset.state !== 'open' || asset.origin_asset_id || asset.parent_id || search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id)) throw new Error('Cannot cancel an asset with posted entries or linked assets');
+  const validState = asset.state === 'open'
+    || (allowVariantCascade && Boolean(asset.main_variant_id) && ['paused', 'close'].includes(asset.state) && !isDisposedAsset(asset));
+  if (!validState || asset.origin_asset_id || asset.parent_id || search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id)) {
+    throw new Error('Cannot cancel an asset with posted entries or linked assets');
+  }
   let next = db;
   const depreciationMoveIds = new Set((asset.depreciation_ids ?? []).filter((line) => line.posted).map((line) => line.move_id));
   const moveIds = [...new Set([...(asset.depreciation_ids ?? []).filter((line) => line.posted).map((line) => line.move_id), ...(asset.revaluation_ids ?? []).filter((entry) => entry.move_id).map((entry) => entry.move_id)])];
@@ -1375,7 +1584,55 @@ export function cancelAsset(db, asset) {
     const reversal = postEntry(next, { journal: move.journal_id, date, company: move.company_id ?? 1, ref: `Reversal of ${move.name}`, archivedOriginIds: [id], lines: move.line_ids.map(reversalLine), system_generated: depreciationMoveIds.has(id) });
     next = postAnalytic(write(reversal.db, 'account.move', reversal.id, { reversed_entry_id: id }), reversal.id);
   }
-  return write(next, 'account.asset', asset.id, { state: 'cancel', depreciation_ids: (asset.depreciation_ids ?? []).filter((line) => line.posted) });
+  return { db: next, vals: { state: 'cancel', depreciation_ids: (asset.depreciation_ids ?? []).filter((line) => line.posted) } };
+}
+
+/** Reverse linked posted entries and remove the remaining draft schedule on cancellation. */
+export function cancelAsset(db, asset) {
+  asset = read(db, 'account.asset', asset.id) ?? asset;
+  if (asset.main_variant_id) {
+    const main = read(db, 'account.asset', asset.main_variant_id);
+    if (main && ['open', 'paused'].includes(main.state)) {
+      throw new Error('Cannot cancel or delete a ledger variant while its main asset is running');
+    }
+    const { db: next, vals } = prepareCancelReversals(db, asset);
+    return write(next, 'account.asset', asset.id, vals);
+  }
+  const variants = search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
+  if (variants.some((v) => isDisposedAsset(v))) {
+    throw new Error('Cannot cancel an asset with posted entries or linked assets');
+  }
+  const updates = new Map();
+  let next = db;
+  const mainPrepared = prepareCancelReversals(next, asset);
+  next = mainPrepared.db;
+  updates.set(asset.id, mainPrepared.vals);
+  for (const variant of variants) {
+    if (variant.state === 'draft') {
+      updates.set(variant.id, { state: 'cancel', depreciation_ids: [] });
+    } else {
+      const prepared = prepareCancelReversals(next, variant, { allowVariantCascade: true });
+      next = prepared.db;
+      updates.set(variant.id, prepared.vals);
+    }
+  }
+  return writeManyAtomic(next, 'account.asset', updates);
+}
+
+function cancelDraftAsset(db, asset) {
+  asset = read(db, 'account.asset', asset.id) ?? asset;
+  if (asset.main_variant_id) {
+    const main = read(db, 'account.asset', asset.main_variant_id);
+    if (main && ['open', 'paused'].includes(main.state)) {
+      throw new Error('Cannot cancel or delete a ledger variant while its main asset is running');
+    }
+    return write(db, 'account.asset', asset.id, { state: 'cancel' });
+  }
+  const updates = new Map([[asset.id, { state: 'cancel' }]]);
+  for (const variant of search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel')) {
+    updates.set(variant.id, { state: 'cancel' });
+  }
+  return writeManyAtomic(db, 'account.asset', updates);
 }
 
 /** Pause only after all depreciation due before the pause has been posted. */
@@ -1407,6 +1664,116 @@ export function resumeAsset(db, asset, date = today(), note = '') {
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
+function requireVariantRecoveryConfig(db, variant) {
+  const company = variant.company_id ?? 1;
+  if (!variant.account_recovery_id) {
+    throw new Error('Configure the recovery account for excess variant depreciation');
+  }
+  const recovery = read(db, 'account.account', variant.account_recovery_id);
+  if (!recovery || recovery.active === false || !accountInCompany(recovery, company)) {
+    throw new Error('Configure the recovery account for excess variant depreciation');
+  }
+  if (!variant.ledger_journal_id) {
+    throw new Error('Select a ledger journal for the variant');
+  }
+  return company;
+}
+
+function prepareVariantDisposal(db, variant, { date, mainAccumulated }) {
+  let next = postDepreciation(db, variant, date);
+  const current = read(next, 'account.asset', variant.id);
+  const variantAccumulated = postedCents(current) + cents(current.already_depreciated);
+  const excess = Math.max(0, variantAccumulated - mainAccumulated);
+  let dispMoveId = null;
+  if (excess > 0) {
+    const company = requireVariantRecoveryConfig(next, current);
+    const { db: booked, id } = postEntry(next, {
+      journal: current.ledger_journal_id,
+      date,
+      ref: `${current.name} recovery disposal`,
+      company,
+      lines: [
+        { account: current.account_depreciation_id, debit: excess / 100 },
+        { account: current.account_recovery_id, credit: excess / 100, analytic_distribution: current.analytic_distribution },
+      ],
+    });
+    next = postAnalytic(booked, id);
+    dispMoveId = id;
+  }
+  return {
+    db: next,
+    vals: {
+      depreciation_ids: (current.depreciation_ids ?? []).filter((l) => l.posted),
+      cancelled_depreciation_ids: [...(current.cancelled_depreciation_ids ?? []), ...(current.depreciation_ids ?? []).filter((l) => !l.posted).map((l) => ({ ...l, cancelled: true }))],
+      state: 'close',
+      disposal_date: date,
+      sale_value: 0,
+      disposal_move_id: dispMoveId,
+    },
+  };
+}
+
+function reconcileDisposedVariantRecovery(db, variant, { date, mainAccumulated }) {
+  const variantAccumulated = postedCents(variant) + cents(variant.already_depreciated);
+  const expectedExcess = Math.max(0, variantAccumulated - mainAccumulated);
+  const priorBooked = bookedRecoveryOnMove(db, variant, variant.disposal_move_id);
+  const delta = expectedExcess - priorBooked;
+  if (delta === 0) return { db, vals: null };
+  const company = requireVariantRecoveryConfig(db, variant);
+  const lines = delta > 0
+    ? [
+        { account: variant.account_depreciation_id, debit: delta / 100 },
+        { account: variant.account_recovery_id, credit: delta / 100, analytic_distribution: variant.analytic_distribution },
+      ]
+    : [
+        { account: variant.account_recovery_id, debit: -delta / 100, analytic_distribution: variant.analytic_distribution },
+        { account: variant.account_depreciation_id, credit: -delta / 100 },
+      ];
+  const { db: booked, id } = postEntry(db, {
+    journal: variant.ledger_journal_id,
+    date,
+    ref: `${variant.name} recovery adjustment`,
+    company,
+    lines,
+  });
+  return { db: postAnalytic(booked, id), vals: { recovery_adjustment_move_id: id } };
+}
+
+function validateVariantsForDisposal(db, targetIds, date) {
+  const variants = search(db, 'account.asset').filter((a) => targetIds.includes(a.main_variant_id) && a.state !== 'cancel');
+  for (const variant of variants) {
+    if (variant.disposal_date) continue;
+    if ((variant.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
+    if (!['draft', 'open'].includes(variant.state) && (variant.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+    if (variant.state !== 'draft') validate(db, variant);
+  }
+  return variants;
+}
+
+function applyVariantDisposals(db, updates, targetId, variants, { date, mainAccumulated, allowOpenCatchUp = true }) {
+  let next = db;
+  for (const variant of variants) {
+    if (variant.main_variant_id !== targetId) continue;
+    const currentVar = read(next, 'account.asset', variant.id);
+    if (currentVar.disposal_date) {
+      const reconciled = reconcileDisposedVariantRecovery(next, currentVar, { date, mainAccumulated });
+      next = reconciled.db;
+      if (reconciled.vals) updates.set(currentVar.id, reconciled.vals);
+    } else if (currentVar.state === 'draft') {
+      updates.set(currentVar.id, { state: 'cancel', depreciation_ids: [] });
+    } else {
+      const prepared = prepareVariantDisposal(
+        next,
+        allowOpenCatchUp ? currentVar : { ...currentVar, state: currentVar.state === 'open' ? 'open' : currentVar.state },
+        { date, mainAccumulated },
+      );
+      next = prepared.db;
+      updates.set(currentVar.id, prepared.vals);
+    }
+  }
+  return next;
+}
+
 /** Post due depreciation, drop the rest of the board and book the sale or scrapping of the asset. */
 export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, invoiceLine = 0, invoiceLines = [], lossAccountId = null, gainAccountId = null, note = '' }) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
@@ -1416,12 +1783,25 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   if (Number(saleValue) > 0 && !invoiceId && !invoiceLines.length) throw new Error('Select the customer invoice for this sale');
   if ((asset.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
   if (asset.state !== 'open' && (asset.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+  validate(db, asset);
+  if (asset.main_variant_id) {
+    if (invoiceId || invoiceLines.length || Number(saleValue || 0) > 0) {
+      throw new Error('Disposal fields can only be set through Sell or Dispose');
+    }
+    const main = read(db, 'account.asset', asset.main_variant_id);
+    const caughtUp = main ? postDepreciation(db, main, date) : db;
+    const currentMain = main ? read(caughtUp, 'account.asset', main.id) : null;
+    const mainAccumulated = currentMain ? postedCents(currentMain) + cents(currentMain.already_depreciated) : 0;
+    const prepared = prepareVariantDisposal(caughtUp, read(caughtUp, 'account.asset', asset.id), { date, mainAccumulated });
+    const next = write(prepared.db, 'account.asset', asset.id, prepared.vals);
+    return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
+  }
   const children = assetDescendants(db, asset.id);
   for (const child of children) {
     if ((child.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
     if (child.state !== 'open' && (child.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
   }
-  validate(db, asset);
+  const variants = validateVariantsForDisposal(db, [asset.id, ...children.map((c) => c.id)], date);
   if (invoiceId && invoiceLines.length) throw new Error('Select a sale invoice line');
   const seen = new Set();
   const selectedLines = invoiceLines.map((selected) => {
@@ -1480,19 +1860,22 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
     loss < 0 && { account: disposalAccount, credit: -loss / 100, analytic_distribution: asset.analytic_distribution },
   ].filter(Boolean);
   const { db: booked, id } = postEntry(depreciated, { journal, date, ref: `${asset.name} disposal`, lines, company });
-  let result = postAnalytic(booked, id);
+  let next = postAnalytic(booked, id);
+  const updates = new Map();
   for (const c of currentChildren) {
     const cKept = (c.depreciation_ids ?? []).filter((l) => l.posted);
-    result = write(result, 'account.asset', c.id, {
+    const cAccumulated = postedCents(c) + cents(c.already_depreciated);
+    updates.set(c.id, {
       depreciation_ids: cKept,
       cancelled_depreciation_ids: (c.depreciation_ids ?? []).filter((l) => !l.posted).map((l) => ({ ...l, cancelled: true })),
       state: 'close',
       disposal_date: date,
       disposal_move_id: id,
     });
-    if (note?.trim()) result = postNote(result, 'account.asset', c.id, note.trim());
+    next = applyVariantDisposals(next, updates, c.id, variants, { date, mainAccumulated: cAccumulated });
   }
-  result = write(result, 'account.asset', asset.id, {
+  next = applyVariantDisposals(next, updates, asset.id, variants, { date, mainAccumulated: accumulated });
+  updates.set(asset.id, {
     depreciation_ids: kept,
     cancelled_depreciation_ids: (current.depreciation_ids ?? []).filter((l) => !l.posted).map((l) => ({ ...l, cancelled: true })),
     state: 'close',
@@ -1503,7 +1886,13 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
     ...(invoiceLines.length ? { sale_invoice_line_ids: invoiceLines } : {}),
     disposal_move_id: id,
   });
-  return note?.trim() ? postNote(result, 'account.asset', asset.id, note.trim()) : result;
+  let result = writeManyAtomic(next, 'account.asset', updates);
+  if (note?.trim()) {
+    for (const targetId of updates.keys()) {
+      result = postNote(result, 'account.asset', targetId, note.trim());
+    }
+  }
+  return result;
 }
 
 /** Modify a running or paused asset: apply value increase or decrease (impairment/revaluation), post adjusting entry, and recompute remaining board. */
@@ -1524,6 +1913,7 @@ export function modifyAsset(db, asset, { date = today(), value_change = 0, value
 
   if (methodPeriod != null && String(methodPeriod) !== String(asset.method_period) && methodNumber == null) throw new Error('Enter a remaining duration when changing the period');
   const delta = cents(valueChange || 0);
+  if (asset.main_variant_id && delta !== 0) throw new Error('Change asset value on the main asset rather than a ledger variant');
   if (delta > 0 && asset.method !== 'no_depreciation' && ((salvageValue != null && cents(salvageValue) !== cents(asset.salvage_value)) || methodNumber != null || (methodPeriod != null && String(methodPeriod) !== String(asset.method_period)) || (methodMode != null && methodMode !== (asset.method_mode ?? 'duration')) || (methodRate != null && Number(methodRate) !== Number(asset.method_rate)))) throw new Error('Change depreciation settings separately from a gross increase');
   if ((delta <= 0 || asset.method === 'no_depreciation') && ((depreciationAccountId && depreciationAccountId !== asset.account_depreciation_id) || (delta === 0 && expenseAccountId && expenseAccountId !== asset.account_depreciation_expense_id))) throw new Error('Change depreciation accounts only on a gross increase');
   const currentOriginal = cents(asset.original_value);
@@ -1537,8 +1927,36 @@ export function modifyAsset(db, asset, { date = today(), value_change = 0, value
   const postedAmount = postedCents(asset) + cents(asset.already_depreciated);
   if (newOriginal < postedAmount + currentSalvage) throw new Error('The new value cannot be lower than the already depreciated amount');
 
+  const propagatesValueToVariants = !asset.main_variant_id && delta !== 0 && (delta < 0 || asset.method === 'no_depreciation');
+  let liveVariants = [];
+  if (propagatesValueToVariants) {
+    liveVariants = search(nextDb, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
+    if (liveVariants.some((v) => isDisposedAsset(v))) {
+      throw new Error('Cannot modify value of an asset with a disposed ledger variant');
+    }
+    for (const v of liveVariants) {
+      if ((v.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Modification date cannot precede posted depreciation');
+      if ((v.revaluation_ids ?? []).some((entry) => entry.date > date)) throw new Error('Modification date cannot precede an existing revaluation');
+      if (v.state === 'open' && v.method !== 'no_depreciation') {
+        nextDb = postDepreciation(nextDb, v, date);
+      }
+      const currentVar = read(nextDb, 'account.asset', v.id);
+      if (currentVar.state !== 'draft') {
+        if ((currentVar.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before modifying the asset');
+        const vPostedAmount = postedCents(currentVar) + cents(currentVar.already_depreciated);
+        const vSalvage = cents(currentVar.salvage_value || 0);
+        if (newOriginal < vPostedAmount + vSalvage) throw new Error('The new value cannot be lower than the already depreciated amount');
+        const vUnposted = (currentVar.depreciation_ids ?? []).filter((l) => !l.posted);
+        if (currentVar.method !== 'no_depreciation' && vUnposted.length < 1 && newOriginal > vPostedAmount + vSalvage) {
+          throw new Error('Remaining duration must be at least 1 period');
+        }
+      }
+    }
+    liveVariants = liveVariants.map((v) => read(nextDb, 'account.asset', v.id));
+  }
+
   const company = asset.company_id ?? 1;
-  const journal = asset.journal_id ?? journalId(nextDb, 'MISC', company) ?? 'MISC';
+  const journal = asset.main_variant_id ? asset.ledger_journal_id : (asset.journal_id ?? journalId(nextDb, 'MISC', company) ?? 'MISC');
   const assetAcc = delta > 0 && increaseAccountId ? configuredAccount(nextDb, increaseAccountId, company, 'fixed asset', asset.name || 'the asset', { rejectDeprecated: increaseAccountId !== asset.account_asset_id }) : asset.account_asset_id;
   const childDepAcc = delta > 0 && asset.method !== 'no_depreciation'
     ? (depreciationAccountId ? configuredAccount(nextDb, depreciationAccountId, company, 'depreciation', asset.name || 'the asset', { rejectDeprecated: depreciationAccountId !== asset.account_depreciation_id }) : asset.account_depreciation_id)
@@ -1615,7 +2033,7 @@ export function modifyAsset(db, asset, { date = today(), value_change = 0, value
     : [];
 
   const updatedDepreciationIds = [...postedLines, ...newUnpostedLines];
-  return write(nextDb, 'account.asset', asset.id, {
+  const mainUpdate = {
     original_value: newOriginal / 100,
     revaluation_ids: delta ? [...(asset.revaluation_ids ?? []), { date, amount: delta / 100, move_id: adjustmentMoveId }] : (asset.revaluation_ids ?? []),
     salvage_value: currentSalvage / 100,
@@ -1625,7 +2043,48 @@ export function modifyAsset(db, asset, { date = today(), value_change = 0, value
     ...(methodRate != null ? { method_rate: methodRate } : {}),
     depreciation_ids: updatedDepreciationIds,
     state: asset.method !== 'no_depreciation' && (newOriginal === postedAmount + currentSalvage || (updatedDepreciationIds.length && updatedDepreciationIds.every((l) => l.posted))) ? 'close' : asset.state,
-  });
+  };
+  if (!liveVariants.length) {
+    return write(nextDb, 'account.asset', asset.id, mainUpdate);
+  }
+  const updates = new Map([[asset.id, mainUpdate]]);
+  for (const v of liveVariants) {
+    if (v.state === 'draft') {
+      updates.set(v.id, {
+        original_value: newOriginal / 100,
+        ...(v.depreciation_ids?.length
+          ? { depreciation_ids: depreciationBoard({ ...v, original_value: newOriginal / 100 }).map((l) => ({ ...l, posted: false, move_id: null })) }
+          : {}),
+      });
+    } else {
+      const vPosted = (v.depreciation_ids ?? []).filter((l) => l.posted);
+      const vUnposted = (v.depreciation_ids ?? []).filter((l) => !l.posted);
+      const vPostedAmount = postedCents(v) + cents(v.already_depreciated);
+      const vSalvage = cents(v.salvage_value || 0);
+      const vLastDate = vPosted.length ? vPosted.at(-1).date : null;
+      const vNewUnposted = v.method !== 'no_depreciation' && vUnposted.length > 0
+        ? depreciationBoard(
+            { ...v, original_value: newOriginal / 100, salvage_value: vSalvage / 100 },
+            {
+              periods: vUnposted.length,
+              dates: vUnposted.map((l) => l.date),
+              startDate: vLastDate,
+              remainingBase: newOriginal - vSalvage - vPostedAmount,
+              initialCumulated: vPostedAmount,
+            },
+          ).map((l) => ({ ...l, posted: false, move_id: null }))
+        : [];
+      const vUpdatedDepIds = [...vPosted, ...vNewUnposted];
+      const vClosed = v.method !== 'no_depreciation' && (newOriginal === vPostedAmount + vSalvage || (vUpdatedDepIds.length && vUpdatedDepIds.every((l) => l.posted)));
+      updates.set(v.id, {
+        original_value: newOriginal / 100,
+        revaluation_ids: [...(v.revaluation_ids ?? []), { date, amount: delta / 100, move_id: adjustmentMoveId }],
+        depreciation_ids: vUpdatedDepIds,
+        ...(vClosed ? { state: 'close' } : {}),
+      });
+    }
+  }
+  return writeManyAtomic(nextDb, 'account.asset', updates);
 }
 
 export function createAssetsFromJournalItems(db, selections) {
@@ -1654,6 +2113,7 @@ export function createAssetsFromJournalItems(db, selections) {
 /** Transfer the remaining book value into a new asset. */
 export function activateDepreciation(db, asset, { date = today(), newAccountAssetId, note = '' } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
+  if (asset.main_variant_id) throw new Error('Activate depreciation on the main asset rather than a ledger variant');
   if (asset.state !== 'open' || asset.disposal_date) throw new Error('Only running assets can activate depreciation');
   if (!date) throw new Error('Set an activation date');
   if (asset.acquisition_date && date < asset.acquisition_date) throw new Error('Invalid activation date');
@@ -1662,12 +2122,25 @@ export function activateDepreciation(db, asset, { date = today(), newAccountAsse
   const company = asset.company_id ?? 1;
   if (!isValidFixedAssetAccount(read(db, 'account.account', newAccountAssetId), company)) throw new Error('Select a valid fixed asset account');
   const target = configuredAccount(db, newAccountAssetId, company, 'fixed asset', asset.name || 'the asset', { rejectDeprecated: true });
+  const initialVariants = search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
+  for (const variant of initialVariants) {
+    if ((variant.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Modification date cannot precede posted depreciation');
+  }
   let next = postDepreciation(db, asset, date);
+  for (const variant of initialVariants) {
+    if (variant.state === 'open') {
+      next = postDepreciation(next, read(next, 'account.asset', variant.id), date);
+    }
+  }
   asset = read(next, 'account.asset', asset.id);
+  const liveVariants = initialVariants.map((v) => read(next, 'account.asset', v.id));
   const value = cents(asset.original_value) - cents(asset.already_depreciated) - postedCents(asset);
   if (value <= 0) throw new Error('The asset book value must be positive');
   if (cents(asset.already_depreciated) + postedCents(asset) > 0) requireAssetAccount(next, asset, 'account_depreciation_id', 'depreciation');
   if (cents(asset.salvage_value) >= value) throw new Error('The not depreciable value must be lower than the transferred value');
+  for (const variant of liveVariants) {
+    if (cents(variant.salvage_value ?? 0) >= value) throw new Error('The not depreciable value must be lower than the transferred value');
+  }
   let transferMoveId = null;
   if (target !== asset.account_asset_id) {
     const entry = postEntry(next, { journal: asset.journal_id ?? journalId(next, 'MISC', company), date, ref: `${asset.name} transfer`, company, lines: [
@@ -1689,17 +2162,81 @@ export function activateDepreciation(db, asset, { date = today(), newAccountAsse
     method: targetModel?.method ?? asset.method, method_number: targetModel?.method_number ?? (remaining.length || asset.method_number), method_period: targetModel?.method_period ?? asset.method_period,
     method_progress_factor: targetModel?.method_progress_factor ?? asset.method_progress_factor, prorata: targetModel?.prorata ?? asset.prorata, analytic_distribution: asset.analytic_distribution,
   });
-  next = write(child.db, 'account.asset', asset.id, { state: 'close', depreciation_ids: (asset.depreciation_ids ?? []).filter((line) => line.posted), cancelled_depreciation_ids: [...(asset.cancelled_depreciation_ids ?? []), ...remaining.map((line) => ({ ...line, cancelled: true }))] });
+  const closeUpdates = new Map([[asset.id, { state: 'close', depreciation_ids: (asset.depreciation_ids ?? []).filter((line) => line.posted), cancelled_depreciation_ids: [...(asset.cancelled_depreciation_ids ?? []), ...remaining.map((line) => ({ ...line, cancelled: true }))] }]]);
+  const variantMeta = [];
+  for (const variant of liveVariants) {
+    const vRemaining = (variant.depreciation_ids ?? []).filter((line) => !line.posted);
+    variantMeta.push({ variant, remainingCount: vRemaining.length });
+    if (variant.state === 'draft') {
+      closeUpdates.set(variant.id, { state: 'cancel', depreciation_ids: [] });
+    } else {
+      closeUpdates.set(variant.id, {
+        state: 'close',
+        depreciation_ids: (variant.depreciation_ids ?? []).filter((line) => line.posted),
+        cancelled_depreciation_ids: [...(variant.cancelled_depreciation_ids ?? []), ...vRemaining.map((line) => ({ ...line, cancelled: true }))],
+      });
+    }
+  }
+  next = writeManyAtomic(child.db, 'account.asset', closeUpdates);
   next = confirmAsset(next, read(next, 'account.asset', child.id));
+  const newMain = read(next, 'account.asset', child.id);
+  for (const { variant, remainingCount } of variantMeta) {
+    const computation = variant.prorata_computation_type ?? assetProrataComputation(variant);
+    const period = variant.method_period ?? newMain.method_period ?? '12';
+    const createdVar = createLedgerVariantRecord(next, newMain, {
+      ledgerGroupId: variant.ledger_group_id,
+      ledgerJournalId: variant.ledger_journal_id,
+      accountDepreciationId: variant.account_depreciation_id,
+      accountExpenseId: variant.account_depreciation_expense_id,
+      accountRecoveryId: variant.account_recovery_id ?? null,
+      method: variant.method,
+      methodNumber: remainingCount || variant.method_number,
+      methodPeriod: period,
+      methodMode: variant.method_mode,
+      methodRate: variant.method_rate,
+      methodProgressFactor: variant.method_progress_factor,
+      prorata: variant.prorata,
+      prorataComputationType: computation,
+      prorataDate: defaultProrataDate(date, period, computation),
+      salvageValue: variant.salvage_value ?? 0,
+      analyticDistribution: variant.analytic_distribution ?? newMain.analytic_distribution ?? null,
+    });
+    next = createdVar.db;
+    if (variant.state !== 'draft') {
+      next = confirmAsset(next, read(next, 'account.asset', createdVar.id));
+    }
+  }
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
 function cancelRefundedAsset(db, asset) {
   const unposted = (asset.depreciation_ids ?? []).filter((l) => !l.posted);
-  return write(db, 'account.asset', asset.id, {
+  const variants = search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
+  if (variants.some((v) => isDisposedAsset(v))) {
+    throw new Error('Cannot cancel an asset with posted entries or linked assets');
+  }
+  let next = db;
+  const updates = new Map([[asset.id, {
     state: 'cancel', depreciation_ids: [],
     cancelled_depreciation_ids: [...(asset.cancelled_depreciation_ids ?? []), ...unposted.map((l) => ({ ...l, cancelled: true }))],
-  });
+  }]]);
+  for (const variant of variants) {
+    const vUnposted = (variant.depreciation_ids ?? []).filter((l) => !l.posted);
+    if (variant.state === 'draft' || !(variant.depreciation_ids ?? []).some((l) => l.posted)) {
+      updates.set(variant.id, {
+        state: 'cancel', depreciation_ids: [],
+        cancelled_depreciation_ids: [...(variant.cancelled_depreciation_ids ?? []), ...vUnposted.map((l) => ({ ...l, cancelled: true }))],
+      });
+    } else {
+      const prepared = prepareCancelReversals(next, variant, { allowVariantCascade: true });
+      next = prepared.db;
+      updates.set(variant.id, {
+        ...prepared.vals,
+        cancelled_depreciation_ids: [...(variant.cancelled_depreciation_ids ?? []), ...vUnposted.map((l) => ({ ...l, cancelled: true }))],
+      });
+    }
+  }
+  return writeManyAtomic(next, 'account.asset', updates);
 }
 
 function disposeRefundedAsset(db, asset, refundMove) {
@@ -1711,6 +2248,12 @@ function disposeRefundedAsset(db, asset, refundMove) {
   const current = read(depreciated, 'account.asset', asset.id);
   const accumulated = postedCents(current) + cents(current.already_depreciated);
   if (!accumulated) return cancelRefundedAsset(depreciated, current);
+  const variants = search(depreciated, 'account.asset').filter((a) => a.main_variant_id === current.id && a.state !== 'cancel');
+  for (const variant of variants) {
+    if (variant.disposal_date) continue;
+    if ((variant.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
+    if (variant.state !== 'draft') validate(depreciated, variant);
+  }
   const company = current.company_id ?? 1;
   const companyRecord = read(depreciated, 'res.company', company);
   const gain = configuredAccount(depreciated, companyRecord?.gain_account_id, company, 'gain', current.name || 'the asset');
@@ -1720,78 +2263,103 @@ function disposeRefundedAsset(db, asset, refundMove) {
     { account: current.account_depreciation_id, debit: accumulated / 100 },
     { account: gain, credit: accumulated / 100, analytic_distribution: current.analytic_distribution },
   ] });
-  return write(postAnalytic(booked, id), 'account.asset', current.id, {
+  let next = postAnalytic(booked, id);
+  const updates = new Map([[current.id, {
     depreciation_ids: (current.depreciation_ids ?? []).filter((line) => line.posted),
     cancelled_depreciation_ids: [...(current.cancelled_depreciation_ids ?? []), ...(current.depreciation_ids ?? []).filter((line) => !line.posted).map((line) => ({ ...line, cancelled: true }))],
     state: 'close', disposal_date: date, sale_value: 0, disposal_move_id: id, refund_disposal_move_id: refundMove.id,
-  });
+  }]]);
+  next = applyVariantDisposals(next, updates, current.id, variants, { date, mainAccumulated: accumulated });
+  return writeManyAtomic(next, 'account.asset', updates);
+}
+
+function buildReducedAssetUpdate(db, target, refundMove, refundAmount, newOriginal) {
+  if (target.state === 'draft') {
+    return {
+      db,
+      vals: {
+        original_value: newOriginal,
+        depreciation_ids: target.depreciation_ids?.length
+          ? depreciationBoard({ ...target, original_value: newOriginal }).map((l) => ({ ...l, posted: false, move_id: null }))
+          : [],
+      },
+    };
+  }
+  const postedLines = (target.depreciation_ids ?? []).filter((l) => l.posted);
+  const postedAmount = postedCents(target) + cents(target.already_depreciated);
+  const unpostedLines = (target.depreciation_ids ?? []).filter((l) => !l.posted);
+  const currentSalvage = cents(target.salvage_value || 0);
+  const revalEntry = { date: refundMove.date || refundMove.invoice_date || today(), amount: -refundAmount, move_id: refundMove.id };
+
+  if (cents(newOriginal) <= postedAmount + currentSalvage) {
+    const excess = Math.max(0, postedAmount - cents(newOriginal));
+    let adjustment = null;
+    if (excess) {
+      const company = target.company_id ?? 1;
+      const journal = target.main_variant_id ? target.ledger_journal_id : (target.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC');
+      const expense = configuredAccount(db, target.account_depreciation_expense_id, company, 'depreciation expense', target.name || 'the asset');
+      const date = refundMove.invoice_date ?? refundMove.date ?? today();
+      if (postedLines.some((line) => line.date > date)) throw new Error('Modification date cannot precede posted depreciation');
+      const booked = postEntry(db, { journal, date, ref: `${target.name} refund depreciation adjustment`, company, lines: [
+        { account: target.account_depreciation_id, debit: excess / 100 },
+        { account: expense, credit: excess / 100, analytic_distribution: target.analytic_distribution },
+      ] });
+      db = postAnalytic(booked.db, booked.id);
+      adjustment = { date, amount: -excess / 100, posted: true, move_id: booked.id };
+    }
+    return {
+      db,
+      vals: {
+        original_value: newOriginal,
+        salvage_value: Math.max(0, Math.min(currentSalvage, cents(newOriginal) - postedAmount + excess)) / 100,
+        revaluation_ids: [...(target.revaluation_ids ?? []), revalEntry],
+        state: 'close',
+        depreciation_ids: adjustment ? [...postedLines, adjustment] : postedLines,
+        cancelled_depreciation_ids: [
+          ...(target.cancelled_depreciation_ids ?? []),
+          ...unpostedLines.map((l) => ({ ...l, cancelled: true })),
+        ],
+      },
+    };
+  }
+  const remainingPeriods = unpostedLines.length;
+  const lastDate = postedLines.length ? postedLines.at(-1).date : null;
+  const newUnpostedLines = remainingPeriods > 0
+    ? depreciationBoard(
+        { ...target, original_value: newOriginal, salvage_value: currentSalvage / 100 },
+        {
+          periods: remainingPeriods,
+          dates: unpostedLines.map((l) => l.date),
+          startDate: lastDate,
+          remainingBase: cents(newOriginal) - currentSalvage - postedAmount,
+          initialCumulated: postedAmount,
+        },
+      ).map((l) => ({ ...l, posted: false, move_id: null }))
+    : [];
+  return {
+    db,
+    vals: {
+      original_value: newOriginal,
+      revaluation_ids: [...(target.revaluation_ids ?? []), revalEntry],
+      depreciation_ids: [...postedLines, ...newUnpostedLines],
+    },
+  };
 }
 
 function reduceRefundedAsset(db, asset, refundMove, refundAmount) {
   const newOriginal = (cents(asset.original_value) - cents(refundAmount)) / 100;
-  if (asset.state === 'draft') {
-    db = write(db, 'account.asset', asset.id, {
-      original_value: newOriginal,
-      depreciation_ids: asset.depreciation_ids?.length
-        ? depreciationBoard({ ...asset, original_value: newOriginal }).map((l) => ({ ...l, posted: false, move_id: null }))
-        : [],
-    });
-  } else {
-    const postedLines = (asset.depreciation_ids ?? []).filter((l) => l.posted);
-    const postedAmount = postedCents(asset) + cents(asset.already_depreciated);
-    const unpostedLines = (asset.depreciation_ids ?? []).filter((l) => !l.posted);
-    const currentSalvage = cents(asset.salvage_value || 0);
-
-    if (cents(newOriginal) <= postedAmount + currentSalvage) {
-      const excess = Math.max(0, postedAmount - cents(newOriginal));
-      let adjustment = null;
-      if (excess) {
-        const company = asset.company_id ?? 1;
-        const journal = asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC';
-        const expense = configuredAccount(db, asset.account_depreciation_expense_id, company, 'depreciation expense', asset.name || 'the asset');
-        const date = refundMove.invoice_date ?? refundMove.date ?? today();
-        if (postedLines.some((line) => line.date > date)) throw new Error('Modification date cannot precede posted depreciation');
-        const booked = postEntry(db, { journal, date, ref: `${asset.name} refund depreciation adjustment`, company, lines: [
-          { account: asset.account_depreciation_id, debit: excess / 100 },
-          { account: expense, credit: excess / 100, analytic_distribution: asset.analytic_distribution },
-        ] });
-        db = postAnalytic(booked.db, booked.id);
-        adjustment = { date, amount: -excess / 100, posted: true, move_id: booked.id };
-      }
-      db = write(db, 'account.asset', asset.id, {
-        original_value: newOriginal,
-        salvage_value: Math.max(0, Math.min(currentSalvage, cents(newOriginal) - postedAmount + excess)) / 100,
-        revaluation_ids: [...(asset.revaluation_ids ?? []), { date: refundMove.date || refundMove.invoice_date || today(), amount: -refundAmount, move_id: refundMove.id }],
-        state: 'close',
-        depreciation_ids: adjustment ? [...postedLines, adjustment] : postedLines,
-        cancelled_depreciation_ids: [
-          ...(asset.cancelled_depreciation_ids ?? []),
-          ...unpostedLines.map((l) => ({ ...l, cancelled: true })),
-        ],
-      });
-    } else {
-      const remainingPeriods = unpostedLines.length;
-      const lastDate = postedLines.length ? postedLines.at(-1).date : null;
-      const newUnpostedLines = remainingPeriods > 0
-        ? depreciationBoard(
-            { ...asset, original_value: newOriginal, salvage_value: currentSalvage / 100 },
-            {
-              periods: remainingPeriods,
-              dates: unpostedLines.map((l) => l.date),
-              startDate: lastDate,
-              remainingBase: cents(newOriginal) - currentSalvage - postedAmount,
-              initialCumulated: postedAmount,
-            },
-          ).map((l) => ({ ...l, posted: false, move_id: null }))
-        : [];
-      db = write(db, 'account.asset', asset.id, {
-        original_value: newOriginal,
-        revaluation_ids: [...(asset.revaluation_ids ?? []), { date: refundMove.date || refundMove.invoice_date || today(), amount: -refundAmount, move_id: refundMove.id }],
-        depreciation_ids: [...postedLines, ...newUnpostedLines],
-      });
-    }
+  const variants = search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
+  if (variants.some((v) => isDisposedAsset(v))) {
+    throw new Error('Cannot modify value of an asset with a disposed ledger variant');
   }
-  return db;
+  const updates = new Map();
+  let next = db;
+  for (const target of [asset, ...variants]) {
+    const res = buildReducedAssetUpdate(next, target, refundMove, refundAmount, newOriginal);
+    next = res.db;
+    updates.set(target.id, res.vals);
+  }
+  return writeManyAtomic(next, 'account.asset', updates);
 }
 
 /** Adjust assets only when the refund identifies their original bill line. */
@@ -1827,11 +2395,88 @@ export function assetMoveKinds(db) {
         saleMoveIds.add(asset.disposal_move_id);
       }
     }
+    if (asset.recovery_adjustment_move_id != null) {
+      disposalMoveIds.add(asset.recovery_adjustment_move_id);
+    }
     for (const line of asset.depreciation_ids ?? []) {
       if (line?.posted && line.move_id != null) depreciationMoveIds.add(line.move_id);
     }
   }
   return { saleMoveIds, disposalMoveIds, depreciationMoveIds };
+}
+
+function createLedgerVariantRecord(db, mainAsset, {
+  ledgerGroupId = null,
+  ledger_group_id = ledgerGroupId,
+  ledgerJournalId = null,
+  ledger_journal_id = ledgerJournalId,
+  accountDepreciationId = null,
+  accountExpenseId = null,
+  accountRecoveryId = null,
+  method = null,
+  methodNumber = null,
+  methodPeriod = null,
+  methodMode = null,
+  methodRate = null,
+  methodProgressFactor = null,
+  prorata = null,
+  prorataComputationType = null,
+  prorataDate = null,
+  salvageValue = null,
+  analyticDistribution = undefined,
+} = {}) {
+  const main = read(db, 'account.asset', mainAsset?.id ?? mainAsset);
+  if (!main) throw new Error('Asset not found');
+  if (main.main_variant_id) throw new Error('A ledger variant cannot have its own ledger variants');
+  if (!['draft', 'open'].includes(main.state) || main.disposal_date) {
+    throw new Error('Ledger variants can only be created from a draft or running main asset');
+  }
+  const groupId = ledger_group_id ?? null;
+  const targetJournalId = ledger_journal_id ?? null;
+  if (!groupId) throw new Error('Select a multi-ledger group');
+  if (!targetJournalId) throw new Error('Select a ledger journal');
+  const ledgerJournal = read(db, 'account.journal', targetJournalId);
+  const company = main.company_id ?? 1;
+  const targetMethodPeriod = methodPeriod ?? main.method_period ?? '12';
+  const targetComputation = prorataComputationType ?? main.prorata_computation_type ?? assetProrataComputation(main);
+  const targetProrata = prorata ?? (targetComputation !== 'none');
+  const targetProrataDate = prorataDate ?? main.prorata_date ?? defaultProrataDate(main.acquisition_date, targetMethodPeriod, targetComputation);
+  return create(db, 'account.asset', {
+    name: main.name,
+    main_variant_id: main.id,
+    ledger_group_id: groupId,
+    ledger_journal_id: targetJournalId,
+    company_id: company,
+    original_value: main.original_value,
+    salvage_value: salvageValue ?? main.salvage_value ?? 0,
+    already_depreciated: main.already_depreciated ?? 0,
+    acquisition_date: main.acquisition_date,
+    partner_id: main.partner_id ?? null,
+    asset_group_id: main.asset_group_id ?? null,
+    model_id: null,
+    journal_id: ledgerJournal?.type === 'general' ? ledgerJournal.id : (main.journal_id ?? journalId(db, 'MISC', company) ?? null),
+    account_asset_id: main.account_asset_id ?? null,
+    account_depreciation_id: accountDepreciationId ?? main.account_depreciation_id ?? null,
+    account_depreciation_expense_id: accountExpenseId ?? main.account_depreciation_expense_id ?? main.account_expense_id ?? null,
+    account_recovery_id: accountRecoveryId ?? null,
+    analytic_distribution: analyticDistribution !== undefined ? analyticDistribution : (main.analytic_distribution ?? null),
+    method: method ?? main.method ?? ASSET_DEPRECIATION_DEFAULTS.method,
+    method_mode: methodMode ?? main.method_mode ?? ASSET_DEPRECIATION_DEFAULTS.method_mode,
+    method_rate: methodRate ?? main.method_rate ?? ASSET_DEPRECIATION_DEFAULTS.method_rate,
+    method_number: methodNumber ?? main.method_number ?? ASSET_DEPRECIATION_DEFAULTS.method_number,
+    method_period: targetMethodPeriod,
+    method_progress_factor: methodProgressFactor ?? main.method_progress_factor ?? ASSET_DEPRECIATION_DEFAULTS.method_progress_factor,
+    prorata: targetProrata,
+    prorata_computation_type: targetComputation,
+    prorata_date: targetProrataDate,
+    state: 'draft',
+    depreciation_ids: [],
+  });
+}
+
+/** Create a multi-ledger variant asset linked to a draft or running main asset. */
+export function createLedgerVariant(db, mainAsset, options = {}) {
+  return createLedgerVariantRecord(db, mainAsset, options).db;
 }
 
 export const assetModels = {
@@ -1855,9 +2500,68 @@ export const assetModels = {
   'account.asset': {
     label: 'Assets',
     guardLast: true,
-    actions: { dispose: disposeAsset, modify: modifyAsset, activate: activateDepreciation, adjustForCreditNote: adjustAssetsForCreditNote },
+    actions: { dispose: disposeAsset, modify: modifyAsset, activate: activateDepreciation, adjustForCreditNote: adjustAssetsForCreditNote, createVariant: createLedgerVariant },
+    protectDelete: (db, asset, staged) => {
+      if (asset.main_variant_id) {
+        const main = (staged?.records?.['account.asset'] ?? db.records['account.asset'] ?? []).find((a) => a.id === asset.main_variant_id);
+        if (main && ['open', 'paused'].includes(main.state)) {
+          return 'Cannot cancel or delete a ledger variant while its main asset is running';
+        }
+      }
+      return null;
+    },
     fields: {
       name: { type: 'char', label: 'Asset Name', required: true },
+      main_variant_id: {
+        type: 'many2one',
+        relation: 'account.asset',
+        label: 'Main Asset',
+        readonly: readonlyWhenNotDraft,
+        domain: (a, r) => !a.main_variant_id && a.id !== r?.id && (a.company_id ?? 1) === (r?.company_id ?? 1),
+        hideWhen: (r) => !r?.main_variant_id,
+      },
+      ledger_group_id: {
+        type: 'many2one',
+        relation: 'account.journal.group',
+        label: 'Multi-Ledgers',
+        readonly: readonlyWhenNotDraft,
+        domain: (g, r) => !g.company_id || g.company_id === (r?.company_id ?? 1),
+        hideWhen: (r) => !r?.main_variant_id,
+      },
+      ledger_journal_id: {
+        type: 'many2one',
+        relation: 'account.journal',
+        label: 'Ledger Journal',
+        readonly: readonlyWhenNotDraft,
+        domain: (j, r) => j.type === 'general' && (!j.company_id || j.company_id === (r?.company_id ?? 1)) && (!r?.ledger_group_id || j.journal_group_id === r.ledger_group_id),
+        hideWhen: (r) => !r?.main_variant_id,
+      },
+      account_recovery_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Recovery Account',
+        domain: (account, r) => isActiveCompanyAccount(account, r?.company_id ?? 1),
+        hideWhen: (r) => !r?.main_variant_id,
+      },
+      variant_ids: {
+        type: 'one2many',
+        label: 'Ledger Variants',
+        relation: 'account.asset',
+        openRelated: true,
+        readonly: true,
+        fields: {
+          name: { type: 'char', label: 'Asset Name' },
+          ledger_group_id: { type: 'many2one', relation: 'account.journal.group', label: 'Multi-Ledgers' },
+          ledger_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Ledger Journal' },
+          account_depreciation_id: { type: 'many2one', relation: 'account.account', label: 'Accumulated Account' },
+          account_depreciation_expense_id: { type: 'many2one', relation: 'account.account', label: 'Expense Account' },
+          account_recovery_id: { type: 'many2one', relation: 'account.account', label: 'Recovery Account' },
+          method: { type: 'selection', label: 'Method', options: [['linear', 'Straight Line'], ['degressive', 'Declining'], ['degressive_then_linear', 'Declining then Straight Line'], ['no_depreciation', 'No Depreciation']] },
+          method_number: { type: 'float', label: 'Duration' },
+          state: { type: 'selection', label: 'Status', options: [['draft', 'Draft'], ['open', 'Running'], ['paused', 'Paused'], ['close', 'Closed'], ['cancel', 'Cancelled']] },
+        },
+        compute: (r, db) => (r?.id == null ? [] : (db?.records['account.asset'] ?? []).filter((a) => a.main_variant_id === r.id)),
+      },
       parent_id: { type: 'many2one', relation: 'account.asset', label: 'Parent Asset', readonly: true },
       gross_increase_move_id: { type: 'many2one', relation: 'account.move', label: 'Gross Increase Entry', readonly: true, hidden: true },
       origin_asset_id: { type: 'many2one', relation: 'account.asset', label: 'Original Asset', readonly: true },
@@ -1916,7 +2620,7 @@ export const assetModels = {
       },
       bill_line: { type: 'integer', label: 'Bill Line', readonly: true },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['open', 'Running'], ['paused', 'Paused'], ['close', 'Closed'], ['cancel', 'Cancelled']], badge: { draft: 'info', open: 'success', paused: 'warning', close: 'muted', cancel: 'muted' } },
-      book_value: { type: 'monetary', label: 'Book Value', readonly: true, compute: (r, db) => r.disposal_date || (db && (db.records['account.asset'] ?? []).some((a) => a.origin_asset_id === r.id)) ? 0 : (cents(r.original_value) - cents(r.already_depreciated) - postedCents(r)) / 100 },
+      book_value: { type: 'monetary', label: 'Book Value', readonly: true, compute: (r, db) => r.disposal_date || isTransferredAsset(db, r) ? 0 : (cents(r.original_value) - cents(r.already_depreciated) - postedCents(r)) / 100 },
       depreciation_ids: {
         type: 'one2many',
         label: 'Depreciation Board',
@@ -1943,6 +2647,7 @@ export const assetModels = {
       sale_invoice_line: { type: 'integer', label: 'Sale Invoice Line', readonly: true },
       sale_invoice_line_ids: { type: 'one2many', label: 'Invoice Lines', readonly: true, fields: { invoice_id: { type: 'many2one', relation: 'account.move', label: 'Customer Invoice' }, line_index: { type: 'integer', label: 'Invoice Line' } } },
       disposal_move_id: { type: 'many2one', relation: 'account.move', label: 'Disposal Entry', readonly: true },
+      recovery_adjustment_move_id: { type: 'many2one', relation: 'account.move', label: 'Recovery Adjustment Entry', readonly: true, hidden: true },
       refund_disposal_move_id: { type: 'many2one', relation: 'account.move', label: 'Refund', readonly: true, hidden: true },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: readonlyWhenNotDraft },
       account_depreciation_expense_id: { type: 'many2one', relation: 'account.account', label: 'Depreciation Expense Account (Override)', readonly: readonlyWhenNotDraft },
@@ -1954,8 +2659,62 @@ export const assetModels = {
       depreciation_ids: [],
     }),
     guard: assetGuard,
+    prepareWrite: (db, vals, before) => {
+      if (!db || !before || before.main_variant_id || before.state !== 'draft' || (vals.state && vals.state !== 'draft')) {
+        return { db, vals };
+      }
+      if (!('original_value' in vals) && !('acquisition_date' in vals)) {
+        return { db, vals };
+      }
+      const nextOrig = 'original_value' in vals ? vals.original_value : before.original_value;
+      const nextDate = 'acquisition_date' in vals ? vals.acquisition_date : before.acquisition_date;
+      const origChanged = cents(nextOrig) !== cents(before.original_value);
+      const dateChanged = (nextDate || null) !== (before.acquisition_date || null);
+      if (!origChanged && !dateChanged) return { db, vals };
+      const liveVariants = (db.records['account.asset'] ?? []).filter((v) => v.main_variant_id === before.id && v.state !== 'cancel');
+      if (!liveVariants.length || liveVariants.some((v) => v.state !== 'draft')) {
+        return { db, vals };
+      }
+      const updatedMap = new Map();
+      for (const v of liveVariants) {
+        const computation = assetProrataComputation(v);
+        const prevDefaultProrata = before.acquisition_date
+          ? defaultProrataDate(before.acquisition_date, v.method_period ?? '12', computation)
+          : null;
+        const nextProrataDate = dateChanged && nextDate && v.prorata_date === prevDefaultProrata
+          ? defaultProrataDate(nextDate, v.method_period ?? '12', computation)
+          : v.prorata_date;
+        updatedMap.set(v.id, {
+          ...v,
+          original_value: nextOrig,
+          acquisition_date: nextDate,
+          prorata_date: nextProrataDate,
+          ...(v.depreciation_ids?.length
+            ? {
+                depreciation_ids: depreciationBoard({
+                  ...v,
+                  original_value: nextOrig,
+                  acquisition_date: nextDate,
+                  prorata_date: nextProrataDate,
+                }).map((l) => ({ ...l, posted: false, move_id: null })),
+              }
+            : {}),
+        });
+      }
+      return {
+        db: {
+          ...db,
+          records: {
+            ...db.records,
+            'account.asset': (db.records['account.asset'] ?? []).map((a) => updatedMap.get(a.id) ?? a),
+          },
+        },
+        vals,
+      };
+    },
     createDefaults: (db, vals) => {
-      const company = vals?.company_id ?? (db ? currentCompany(db) : 1);
+      const mainVariant = vals?.main_variant_id && db ? read(db, 'account.asset', vals.main_variant_id) : null;
+      const company = vals?.company_id ?? mainVariant?.company_id ?? (db ? currentCompany(db) : 1);
       const rawModel = vals?.model_id && read(db, 'account.asset.model', vals.model_id);
       const model = rawModel && (!rawModel.company_id || rawModel.company_id === company) ? rawModel : null;
       const assetAccount = !model && vals?.account_asset_id && db ? read(db, 'account.account', vals.account_asset_id) : null;
@@ -1982,6 +2741,13 @@ export const assetModels = {
       const modelDate = model && computation === assetProrataComputation(model) ? modelDefaults.prorata_date : null;
       return {
         company_id: company,
+        ...(mainVariant ? {
+          original_value: mainVariant.original_value,
+          acquisition_date: mainVariant.acquisition_date,
+          ...(mainVariant.account_asset_id ? { account_asset_id: mainVariant.account_asset_id } : {}),
+          ...(mainVariant.account_depreciation_id ? { account_depreciation_id: mainVariant.account_depreciation_id } : {}),
+          ...(mainVariant.account_depreciation_expense_id ? { account_depreciation_expense_id: mainVariant.account_depreciation_expense_id } : {}),
+        } : {}),
         ...(defaultJournal ? { journal_id: defaultJournal } : {}),
         ...accountDefaults,
         ...modelDefaults,
@@ -2000,6 +2766,17 @@ export const assetModels = {
       }
       if (['method_number', 'method_rate', 'method_mode'].includes(key) && (!r.state || r.state === 'draft')) {
         return syncMethodRateAndDuration(r, key);
+      }
+      if (key === 'ledger_group_id') {
+        const company = r.company_id ?? 1;
+        if (!r.ledger_group_id) return { ledger_journal_id: null };
+        const currentJournal = r.ledger_journal_id ? read(db, 'account.journal', r.ledger_journal_id) : null;
+        if (!currentJournal || currentJournal.journal_group_id !== r.ledger_group_id || (currentJournal.company_id && currentJournal.company_id !== company)) {
+          const matches = (db?.records?.['account.journal'] ?? []).filter((j) => (
+            j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === company) && j.journal_group_id === r.ledger_group_id
+          ));
+          return { ledger_journal_id: matches.length === 1 ? matches[0].id : null };
+        }
       }
       if (key === 'company_id') {
         const company = r.company_id ?? 1;
@@ -2070,10 +2847,16 @@ export const assetModels = {
       }
       return {};
     },
-    groupBys: ['state', 'method', 'asset_group_id'],
-    filters: [[{ id: 'has_asset_group', label: 'Asset Group', fn: (r) => Boolean(r.asset_group_id) }], [{ id: 'running', label: 'Running', fn: (r) => r.state === 'open' }, { id: 'closed', label: 'Closed', fn: (r) => r.state === 'close' }]],
+    groupBys: ['state', 'method', 'asset_group_id', 'ledger_group_id'],
+    defaultFilters: ['main_assets'],
+    filters: [
+      [{ id: 'main_assets', label: 'Main Assets', fn: (r) => !r.main_variant_id }, { id: 'ledger_variants', label: 'Ledger Variants', fn: (r) => Boolean(r.main_variant_id) }],
+      [{ id: 'has_asset_group', label: 'Asset Group', fn: (r) => Boolean(r.asset_group_id) }],
+      [{ id: 'running', label: 'Running', fn: (r) => r.state === 'open' }, { id: 'closed', label: 'Closed', fn: (r) => r.state === 'close' }],
+    ],
     kanban: { title: 'name', lines: ['original_value', 'book_value', 'method'], badge: 'state' },
     list: ['acquisition_date', 'name', 'partner_id', 'model_id', 'original_value', 'book_value', 'method', 'state'],
+    optionalList: ['ledger_group_id', 'main_variant_id'],
     listDecoration: (r) => (r.state === 'draft' ? 'info' : ['close', 'cancel'].includes(r.state) ? 'muted' : null),
     form: {
       statusbar: 'state',
@@ -2082,6 +2865,8 @@ export const assetModels = {
         { label: 'Original Asset', model: 'account.asset', field: 'id', key: 'origin_asset_id', target: 'accounting/assets', when: (r) => !!r.origin_asset_id },
         { label: 'Active Asset', model: 'account.asset', field: 'origin_asset_id', target: 'accounting/assets', when: (r, db) => search(db, 'account.asset').some((a) => a.origin_asset_id === r.id) },
         { label: 'Parent Asset', model: 'account.asset', field: 'id', key: 'parent_id', target: 'accounting/assets', when: (r) => !!r.parent_id },
+        { label: 'Ledger Variants', model: 'account.asset', field: 'main_variant_id', target: 'accounting/assets', filter: 'ledger_variants', when: (r, db) => !r.main_variant_id && search(db, 'account.asset').some((a) => a.main_variant_id === r.id) },
+        { label: 'Main Asset', model: 'account.asset', field: 'id', key: 'main_variant_id', target: 'accounting/assets', when: (r) => !!r.main_variant_id },
       ],
       lockedWhen: (r) => ['close', 'cancel'].includes(r.state),
       buttons: [
@@ -2100,7 +2885,7 @@ export const assetModels = {
         { label: 'Resume', primary: true, when: (r) => r.state === 'paused', wizard: () => ({ title: 'Resume', fields: [{ name: 'date', type: 'date', label: 'Date', required: true, default: today() }, { name: 'note', type: 'text', label: 'Note' }] }), run: (db, r, values = {}) => ({ db: resumeAsset(db, r, values.date ?? today(), values.note) }) },
         { label: 'Modify Depreciation', when: (r) => ['open', 'paused'].includes(r.state) && !r.disposal_date,
           wizard: (db, r = {}) => ({ title: 'Modify Depreciation', fields: [
-            { name: 'modify_action', type: 'selection', label: 'Action', required: true, default: 'modify', options: [['dispose', 'Dispose'], ['sell', 'Sell'], ['modify', 'Re-evaluate'], ['pause', 'Pause'], ['activate_depreciation', 'Activate Depreciation']] },
+            { name: 'modify_action', type: 'selection', label: 'Action', required: true, default: 'modify', options: [['dispose', 'Dispose'], ['sell', 'Sell'], ['modify', 'Re-evaluate'], ['pause', 'Pause'], ...(!r?.main_variant_id ? [['activate_depreciation', 'Activate Depreciation']] : [])] },
             { name: 'date', type: 'date', label: 'Date', required: true, default: today() },
             { name: 'name', type: 'text', label: 'Note' },
             { name: 'value_residual', type: 'monetary', label: 'Depreciable Amount', default: (cents(r?.original_value || 0) - cents(r?.already_depreciated || 0) - postedCents(r) - cents(r?.salvage_value || 0)) / 100, invisible: (v) => v.modify_action !== 'modify' },
@@ -2213,15 +2998,56 @@ export const assetModels = {
             if (values.sale_value != null && values.sale_value !== '' && (!Number.isFinite(Number(values.sale_value)) || Number(values.sale_value) < 0)) throw new Error('The sale price cannot be negative');
             return { db: disposeAsset(db, r, { date: values.date ?? today(), saleValue: values.sale_value == null || values.sale_value === '' ? undefined : Number(values.sale_value), invoiceId: values.invoice_id || null, invoiceLine: Number(values.invoice_line ?? 0), lossAccountId: values.loss_account_id || null, gainAccountId: values.gain_account_id || null, note: values.note }) };
           } },
-        { label: 'Cancel Asset', when: (r) => r.state === 'open', run: (db, r) => ({ db: cancelAsset(db, r) }) },
+        { label: 'Create Ledger Variant', when: (r) => ['draft', 'open'].includes(r.state) && !r.main_variant_id && !r.disposal_date,
+          wizard: (db, r) => ({
+            title: 'Create Ledger Variant',
+            fields: [
+              {
+                name: 'ledger_group_id',
+                type: 'many2one',
+                relation: 'account.journal.group',
+                label: 'Multi-Ledgers',
+                required: true,
+                domain: (g) => !g.company_id || g.company_id === (r.company_id ?? 1),
+              },
+              {
+                name: 'ledger_journal_id',
+                type: 'many2one',
+                relation: 'account.journal',
+                label: 'Ledger Journal',
+                required: true,
+                dependsOn: 'ledger_group_id',
+                domain: (j, values) => j.active !== false
+                  && j.type === 'general'
+                  && (!j.company_id || j.company_id === (r.company_id ?? 1))
+                  && (!values?.ledger_group_id || j.journal_group_id === values.ledger_group_id),
+              },
+            ],
+            onchange: (values, key, currentDb) => {
+              if (key === 'ledger_group_id') {
+                const company = r.company_id ?? 1;
+                const matches = search(currentDb, 'account.journal').filter((j) => (
+                  j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === company) && j.journal_group_id === values.ledger_group_id
+                ));
+                return { ledger_journal_id: matches.length === 1 ? matches[0].id : null };
+              }
+              return {};
+            },
+          }),
+          run: (db, r, values = {}) => {
+            const { db: next, id } = createLedgerVariantRecord(db, r, { ledgerGroupId: values.ledger_group_id, ledgerJournalId: values.ledger_journal_id });
+            return { db: next, go: `#/accounting/assets/${id}` };
+          } },
+        { label: 'Cancel Asset', when: (r, db) => r.state === 'open' && (!r.main_variant_id || !['open', 'paused'].includes(read(db, 'account.asset', r.main_variant_id)?.state)), run: (db, r) => ({ db: cancelAsset(db, r) }) },
         { label: 'Set to Running', when: (r, db) => canSetAssetRunning(db, r), run: (db, r) => ({ db: setAssetRunning(db, r) }) },
-        { label: 'Cancel', when: (r) => r.state === 'draft', vals: { state: 'cancel' } },
+        { label: 'Cancel', when: (r, db) => r.state === 'draft' && (!r.main_variant_id || !['open', 'paused'].includes(read(db, 'account.asset', r.main_variant_id)?.state)), run: (db, r) => ({ db: cancelDraftAsset(db, r) }) },
       ],
       title: 'name',
-      groups: [['parent_id', 'source_move_id', 'asset_group_id', 'model_id', 'original_value', 'salvage_value', 'already_depreciated', 'book_value', 'acquisition_date', 'partner_id', 'bill_id', 'company_id', 'journal_id', 'account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id'], ['method', 'method_mode', 'method_rate', 'method_number', 'method_period', 'method_progress_factor', 'prorata_computation_type', 'prorata_date', 'analytic_distribution', 'disposal_date', 'sale_value']],
+      groups: [['parent_id', 'main_variant_id', 'ledger_group_id', 'ledger_journal_id', 'source_move_id', 'asset_group_id', 'model_id', 'original_value', 'salvage_value', 'already_depreciated', 'book_value', 'acquisition_date', 'partner_id', 'bill_id', 'company_id', 'journal_id', 'account_asset_id', 'account_depreciation_id', 'account_depreciation_expense_id', 'account_recovery_id'], ['method', 'method_mode', 'method_rate', 'method_number', 'method_period', 'method_progress_factor', 'prorata_computation_type', 'prorata_date', 'analytic_distribution', 'disposal_date', 'sale_value']],
       tabs: [
         { label: 'Depreciation Board', fields: ['depreciation_ids', 'cancelled_depreciation_ids'] },
         { label: 'Value Adjustments', fields: ['revaluation_ids'], when: (r) => (r?.revaluation_ids ?? []).length > 0 },
+        { label: 'Multi-Ledgers', fields: ['variant_ids'], when: (r) => !r?.main_variant_id },
       ],
       chatter: true,
     },
