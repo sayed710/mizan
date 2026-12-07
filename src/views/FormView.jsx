@@ -234,8 +234,9 @@ function SmartButtons({ db, model, rec, smart }) {
           ? (ids.length ? viewRecords(db, s.model).filter((r) => ids.includes(r[s.field])) : [])
           : (value == null ? [] : viewRecords(db, s.model).filter((r) => r[s.field] === value));
         const relParam = ids ? ids.join(',') : value;
+        const filterQ = s.filter ? `&filter=${encodeURIComponent(s.filter)}` : '';
         return (
-          <a key={s.label} className="smart" href={`#/${s.target}?view=${s.view ?? 'list'}&rel=${s.field}:${relParam}`}>
+          <a key={s.label} className="smart" href={`#/${s.target}?view=${s.view ?? 'list'}&rel=${s.field}:${relParam}${filterQ}`}>
             <b>{s.sum ? (s.format === 'number' ? aggregate(recs, s.sum).toLocaleString('en-US') : money(aggregate(recs, s.sum))) : recs.length}</b>
             <span>{t(s.label)}</span>
           </a>

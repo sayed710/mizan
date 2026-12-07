@@ -1284,7 +1284,10 @@ export function reverseDepreciation(db, move, options = {}) {
   const revDate = opts.date ?? today();
   // A reversal cannot be booked before the depreciation it reverses (Qodo 52).
   if (!validDate(revDate) || revDate < (move.date ?? move.invoice_date)) throw new Error('The reversal date cannot be before the depreciation entry date');
-  const revJournal = opts.journal_id ?? move.journal_id;
+  if (asset.main_variant_id && asset.ledger_journal_id && opts.journal_id != null && opts.journal_id !== asset.ledger_journal_id) {
+    throw new Error('Variant depreciation reversal must be posted on its ledger journal');
+  }
+  const revJournal = opts.journal_id ?? (asset.main_variant_id ? asset.ledger_journal_id : null) ?? move.journal_id;
   const reason = String(opts.reason ?? '').trim();
   const ref = reason ? `Reversal of ${move.name}, ${reason}` : `Reversal of ${move.name}`;
   const reversed = postEntry(db, { journal: revJournal, company: move.company_id ?? 1, date: revDate, ref, archivedOriginIds: [move.id], lines: move.line_ids.map(reversalLine) });
