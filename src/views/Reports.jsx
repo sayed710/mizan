@@ -9,7 +9,7 @@ import { deferredReport, generalLedger } from '../models/reports.js';
 import { deferredSettings, generateGroupedEntries } from '../models/deferred.js';
 import { FollowUpBatchResultModal, FollowUpWizard, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { Wizard } from './Wizard.jsx';
-import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpLevel, followUpReportData, followUpText, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
+import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpLevel, followUpReportData, followUpText, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, returnCompanies, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
 import { AgedDetailRow } from './aged-detail-row.js';
 import { budgetReport, filterReportBudgets, groupBudgetReportEntries, rootPlanMap, rootAnalyticPlans } from '../models/analyticplus.js';
 import { addressLines, currentCompany, documentCompany } from '../models/company.js';
@@ -45,7 +45,8 @@ import { LoansAnalysis } from './LoansAnalysis.jsx';
 import { Checks } from './Checks.jsx';
 import { CashflowAnalysis } from './CashflowAnalysis.jsx';
 import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
-import { ConfigurableReportPage } from './ConfigurableReport.jsx';
+import { ConfigurableReportPage, configurableReportExportRows } from './ConfigurableReport.jsx';
+import { compareConfigurableReport } from '../models/configurableReports.js';
 
 // Periods are defined in reportNavigation.js and re-exported above.
 
@@ -326,10 +327,53 @@ const exportTaxReturnXml = (db, retOrSpec, baseName = retOrSpec?.name || 'tax-re
 
 export function TaxReportTable({ db, period, returnRecord = null }) {
   const safeBase = String(returnRecord?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
+  const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
+  const returnType = returnRecord?.type_id ? read(db, 'account.return.type', returnRecord.type_id) : null;
+  const customReport = returnType?.report_id ? read(db, 'account.report', returnType.report_id) : null;
+  if (customReport && customReport.active !== false) {
+    let companyIds = [returnRecord?.company_id ?? period?.company_id ?? 1];
+    try {
+      companyIds = returnCompanies(db, returnRecord || period);
+    } catch { /* fallback */ }
+    const data = compareConfigurableReport(
+      db,
+      customReport,
+      [{ from: period.from, to: period.to, label: customReport.name }],
+      period,
+      null,
+      { companyIds },
+    );
+    const exportRows = configurableReportExportRows(data);
+    return (
+      <div className="list-wrap">
+        <div className="row" style={{ marginBottom: 8 }}>
+          <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, exportRows)}>{t('Export CSV')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, columnTypes: ['text', ...(data.headers ?? []).map(() => 'number')] })}>{t('Export XLSX')}</button>
+        </div>
+        <table className="list report">
+          <thead>
+            <tr>
+              <th>{t(customReport.name)}</th>
+              {(data.headers ?? []).map((h, idx) => <th key={idx} className="num">{t(h)}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {(data.rows ?? []).map((row, idx) => (
+              <tr key={row.code || row.id || idx} className={row.strong ? 'rep-total strong' : 'rep-detail'}>
+                <td style={{ paddingInlineStart: `${(Number(row.depth) || 0) * 16 + 8}px` }}>{t(row.name)}</td>
+                {(row.values ?? []).map((val, vIdx) => (
+                  <td key={vIdx} className="num">{val == null ? '' : fmtMoney(val)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
   const template = returnRecord?.tax_return_template;
   const isStatutory = Boolean(template && Object.hasOwn(TAX_RETURN_TEMPLATES, template) && TAX_RETURN_TEMPLATES[template].mode === 'boxes');
   const variant = isStatutory ? template : 'generic';
-  const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
   return (
     <div className="list-wrap">
       {returnRecord && (

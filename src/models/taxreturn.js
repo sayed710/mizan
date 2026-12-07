@@ -4,9 +4,16 @@ import { round } from '../money.js';
 import { addDays, today } from './common.js';
 import { postPayment } from './pay.js';
 import { postEntry, resolveDocumentJournal } from './ledger.js';
-import { closableTaxPayable, moveDate, postTaxReturnClosing, returnCompanies, returnTaxLock, taxClosingMatchesReturn, taxClosingSpec, taxReport, taxUnitMemberTypeValidation, taxUnitPaymentEntryError, taxUnitSettlementSpec, validateTaxReturnPeriod } from './finance.js';
+import { closableTaxPayable, moveDate, postTaxReturnClosing, returnCompanies, returnTaxLock, taxClosingMatchesReturn, taxClosingSpec, taxItems, taxReport, taxUnitMemberTypeValidation, taxUnitPaymentEntryError, taxUnitSettlementSpec, validateTaxReturnPeriod } from './finance.js';
 import { checkInalterability } from './hash_chain.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
+import { countryIdFor, countryReferenceError } from './country.js';
+import { isAccountingManager } from './lockexception.js';
+import { lineTaxIds } from './taxes.js';
+import { taxReturnBoxes } from './taxExport.js';
+import { compareConfigurableReport } from './configurableReports.js';
+import { downloadXlsx } from '../xlsx.js';
+import { t } from '../i18n.js';
 
 /**
  * Submitting a return raises the company tax lock to its period end; resetting it lowers the lock only when that return set it.
@@ -46,54 +53,316 @@ const isReturnNameRequired = (r, db, ctx = {}) => Boolean(
 const auditForm = (r, db, context) => isAuditReturn(r, db)
   || (!!context?.isNew && context.leaf?.key === 'working-files' && !r?.type_id);
 
-/** Compute audit verification checks for an audit return. */
-export function computeAuditChecks(db, ret) {
-  const companyId = ret?.company_id ?? 1;
+export const CHECK_REVIEW_STATUSES = [
+  ['todo', 'To review'],
+  ['reviewed', 'Reviewed'],
+  ['supervised', 'Supervised'],
+  ['anomaly', 'Anomaly'],
+];
+
+/** Map automatic check result (`passed` / `failed` / `warning` / `pending`) to initial review status. */
+export function defaultCheckReviewStatus(status) {
+  if (status === 'passed') return 'reviewed';
+  if (status === 'failed' || status === 'warning') return 'anomaly';
+  return 'todo';
+}
+
+function safeReturnCompanies(db, ret) {
+  if (!ret) return [1];
+  if (!db || !ret.tax_unit_id) return [ret.company_id ?? 1];
+  try {
+    return returnCompanies(db, ret);
+  } catch {
+    return [ret.company_id ?? 1];
+  }
+}
+
+function hasMoveAttachment(db, move) {
+  if (!move) return false;
+  if (move.vendor_bill_source_file) return true;
+  if (Array.isArray(move.attachment_ids) && move.attachment_ids.length > 0) return true;
+  if ((db.records?.['documents.document'] ?? []).some((doc) => doc.active !== false && doc.res_model === 'account.move' && doc.res_id === move.id)) {
+    return true;
+  }
+  return (db.messages ?? []).some(
+    (msg) => msg.model === 'account.move' && msg.res_id === move.id && Array.isArray(msg.attachments) && msg.attachments.length > 0,
+  );
+}
+
+function companyFiscalCountryId(db, company) {
+  if (!company) return null;
+  if (company.country_id) return company.country_id;
+  const fromName = countryIdFor(db, company.country);
+  if (fromName) return fromName;
+  if (company.domestic_fiscal_position_id) {
+    const fp = read(db, 'account.fiscal.position', company.domestic_fiscal_position_id);
+    if (fp) return fp.country_id || countryIdFor(db, fp.country);
+  }
+  return null;
+}
+
+const normalizeCheckLines = (checks) => (Array.isArray(checks)
+  ? checks.map((c) => (c && typeof c === 'object' && c.review_status == null
+    ? { ...c, review_status: defaultCheckReviewStatus(c.status) }
+    : c))
+  : checks);
+
+/** Compute standard automatic verification checks for a tax or audit return across all covered companies. */
+export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
+  const isAudit = forceAudit || isAuditReturn(ret, db);
+  const companyIds = safeReturnCompanies(db, ret);
+  const companySet = new Set(companyIds);
   const from = ret?.date_from;
   const to = ret?.date_to;
+  const type = ret?.type_id ? read(db, 'account.return.type', ret.type_id) : null;
   const checks = [];
 
-  // 1. Draft entries check
-  const drafts = search(db, 'account.move').filter(
-    (m) => m.state === 'draft'
+  // 1. Bank Matching
+  const unreconciledBank = search(db, 'account.bank.statement.line').filter(
+    (l) => l.active !== false
+      && l.state !== 'reconciled'
+      && l.is_reconciled !== true
+      && companySet.has(l.company_id ?? 1)
+      && (!from || (l.date && l.date >= from))
+      && (!to || (l.date && l.date <= to)),
+  );
+  checks.push({
+    name: 'Bank Matching',
+    status: unreconciledBank.length === 0 ? 'passed' : (isAudit ? 'failed' : 'warning'),
+    message: unreconciledBank.length === 0
+      ? 'All bank statement lines are matched'
+      : t('{count} unreconciled bank statement line(s) found', { count: unreconciledBank.length }),
+  });
+
+  // 2. Bill attachments
+  const billsWithoutAttachment = search(db, 'account.move').filter(
+    (m) => m.state === 'posted'
+      && m.active !== false
+      && m.move_type === 'in_invoice'
+      && companySet.has(m.company_id ?? 1)
       && (!from || moveDate(m) >= from)
       && (!to || moveDate(m) <= to)
-      && (!companyId || (m.company_id ?? 1) === companyId),
+      && !hasMoveAttachment(db, m),
   );
+  checks.push({
+    name: 'Bill attachments',
+    status: billsWithoutAttachment.length === 0 ? 'passed' : 'failed',
+    message: billsWithoutAttachment.length === 0
+      ? 'All posted vendor bills have attachments'
+      : t('{count} posted vendor bill(s) without attachment', { count: billsWithoutAttachment.length }),
+  });
+
+  // 3. Company data (company VAT and country set)
+  const missingCompanyData = companyIds.filter((cid) => {
+    const comp = read(db, 'res.company', cid);
+    const hasVat = Boolean(String(comp?.vat ?? '').trim());
+    const hasCountry = Boolean(comp?.country_id || String(comp?.country ?? '').trim());
+    return !comp || !hasVat || !hasCountry;
+  });
+  checks.push({
+    name: 'Company data',
+    status: missingCompanyData.length === 0 ? 'passed' : 'failed',
+    message: missingCompanyData.length === 0
+      ? 'Company VAT and country are set'
+      : t('{count} company(ies) missing VAT or country', { count: missingCompanyData.length }),
+  });
+
+  // 4. Draft entries check
+  const drafts = search(db, 'account.move').filter((m) => {
+    if (m.state !== 'draft' || m.active === false) return false;
+    if (!companySet.has(m.company_id ?? 1)) return false;
+    const d = !isAudit ? (m.taxable_supply_date || moveDate(m)) : moveDate(m);
+    return (!from || d >= from) && (!to || d <= to);
+  });
   checks.push({
     name: 'Draft Entries',
     status: drafts.length === 0 ? 'passed' : 'warning',
-    message: drafts.length === 0 ? 'No draft entries in the period' : `${drafts.length} draft entries found`,
+    message: drafts.length === 0 ? 'No draft entries in the period' : t('{count} draft entries found', { count: drafts.length }),
   });
 
-  // 2. Balanced journal entries check
-  const postedMoves = search(db, 'account.move').filter(
-    (m) => m.state === 'posted'
-      && (!from || moveDate(m) >= from)
-      && (!to || moveDate(m) <= to)
-      && (!companyId || (m.company_id ?? 1) === companyId),
-  );
-  const unbalanced = postedMoves.filter((m) => {
-    const sumDebit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
-    const sumCredit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.credit) || 0), 0);
-    return round(sumDebit - sumCredit) !== 0;
-  });
+  // 5. No negative amount in VAT report (for VAT returns)
+  if (!isAudit) {
+    let negCount;
+    const customReport = type?.report_id ? read(db, 'account.report', type.report_id) : null;
+    if (customReport && customReport.active !== false) {
+      const period = { from, to };
+      const data = compareConfigurableReport(db, customReport, [{ from, to, label: customReport.name }], period, null, { companyIds });
+      negCount = (data.rows ?? []).filter((row) => (row.values ?? []).some((v) => Number(v) < 0)).length;
+    } else {
+      const { boxes } = taxReturnBoxes(db, ret);
+      negCount = boxes.filter((b) => b.kind !== 'total' && (Number(b.base) < 0 || Number(b.tax) < 0)).length;
+    }
+    checks.push({
+      name: 'No negative amount in VAT report',
+      status: negCount === 0 ? 'passed' : 'failed',
+      message: negCount === 0
+        ? 'No negative amounts in VAT report'
+        : t('{count} negative amount line(s) in VAT report', { count: negCount }),
+    });
+  }
+
+  // 6. Taxes and countries matching
+  const mismatchedTaxes = new Set();
+  for (const cid of companyIds) {
+    const comp = read(db, 'res.company', cid);
+    const fiscalCountryId = companyFiscalCountryId(db, comp);
+    if (!fiscalCountryId) continue;
+    const usedTaxIds = new Set();
+    for (const item of taxItems(db, { from, to, company_id: cid })) {
+      if (item.tax_id) usedTaxIds.add(Number(item.tax_id));
+    }
+    for (const m of search(db, 'account.move')) {
+      if (m.state !== 'posted' || m.active === false || (m.company_id ?? 1) !== cid) continue;
+      const d = !isAudit ? (m.taxable_supply_date || moveDate(m)) : moveDate(m);
+      if ((from && d < from) || (to && d > to)) continue;
+      for (const l of [...(m.invoice_line_ids ?? []), ...(m.line_ids ?? [])]) {
+        for (const tid of lineTaxIds(l)) usedTaxIds.add(tid);
+      }
+    }
+    for (const taxId of usedTaxIds) {
+      const tax = read(db, 'account.tax', taxId);
+      if (!tax) continue;
+      const taxCountryId = tax.country_id || countryIdFor(db, tax.country);
+      if (taxCountryId && taxCountryId !== fiscalCountryId) {
+        mismatchedTaxes.add(`${cid}:${taxId}`);
+      }
+    }
+  }
   checks.push({
-    name: 'Balanced Entries',
-    status: unbalanced.length === 0 ? 'passed' : 'failed',
-    message: unbalanced.length === 0 ? 'All journal entries are balanced' : `${unbalanced.length} unbalanced entries found`,
+    name: 'Taxes and countries matching',
+    status: mismatchedTaxes.size === 0 ? 'passed' : 'failed',
+    message: mismatchedTaxes.size === 0
+      ? 'All taxes used match the company fiscal country'
+      : t('{count} tax(es) used with a different country than the company fiscal country', { count: mismatchedTaxes.size }),
   });
 
-  // 3. Inalterability hash chain check
-  const inalt = checkInalterability(db, { companyId });
-  const corrupted = inalt.filter((r) => r.status !== 'ok');
-  checks.push({
-    name: 'Data Inalterability',
-    status: corrupted.length === 0 ? 'passed' : 'failed',
-    message: corrupted.length === 0 ? 'All journal hash chains are valid' : `Hash chain issues in ${corrupted.map((c) => c.journal_name).join(', ')}`,
-  });
+  if (isAudit) {
+    // Balanced journal entries check
+    const postedMoves = search(db, 'account.move').filter(
+      (m) => m.state === 'posted'
+        && (!from || moveDate(m) >= from)
+        && (!to || moveDate(m) <= to)
+        && companySet.has(m.company_id ?? 1),
+    );
+    const unbalanced = postedMoves.filter((m) => {
+      const sumDebit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
+      const sumCredit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.credit) || 0), 0);
+      return round(sumDebit - sumCredit) !== 0;
+    });
+    checks.push({
+      name: 'Balanced Entries',
+      status: unbalanced.length === 0 ? 'passed' : 'failed',
+      message: unbalanced.length === 0 ? 'All journal entries are balanced' : `${unbalanced.length} unbalanced entries found`,
+    });
 
-  return checks;
+    // Inalterability hash chain check
+    const corrupted = companyIds.flatMap((cid) => checkInalterability(db, { companyId: cid })).filter((r) => r.status !== 'ok');
+    checks.push({
+      name: 'Data Inalterability',
+      status: corrupted.length === 0 ? 'passed' : 'failed',
+      message: corrupted.length === 0 ? 'All journal hash chains are valid' : `Hash chain issues in ${corrupted.map((c) => c.journal_name).join(', ')}`,
+    });
+  }
+
+  return checks.map((c) => ({ ...c, review_status: defaultCheckReviewStatus(c.status) }));
+}
+
+/** Compute audit verification checks for an audit return. */
+export function computeAuditChecks(db, ret) {
+  return computeReturnChecks(db, ret, { forceAudit: true });
+}
+
+/** Recompute and store checks on an account.return record. */
+export function refreshReturnChecks(db, returnId) {
+  const ret = read(db, 'account.return', returnId);
+  if (!ret) throw new Error('Tax return not found');
+  return write(db, 'account.return', ret.id, { checks: computeReturnChecks(db, ret) });
+}
+
+/** Set review_status ('reviewed' or 'supervised') on a single check line of a return. */
+export function setReturnCheckReviewStatus(db, returnId, checkIndex, reviewStatus, ctx = undefined) {
+  const ret = read(db, 'account.return', returnId);
+  if (!ret) throw new Error('Tax return not found');
+  if (!['reviewed', 'supervised'].includes(reviewStatus)) {
+    throw new Error('Invalid check review status');
+  }
+  if (reviewStatus === 'supervised' && !isAccountingManager(ctx)) {
+    throw new Error('Only accounting managers can supervise checks');
+  }
+  const checks = Array.isArray(ret.checks) ? ret.checks : [];
+  if (!Number.isInteger(checkIndex) || checkIndex < 0 || checkIndex >= checks.length) {
+    throw new Error('Check line not found');
+  }
+  const nextChecks = checks.map((c, idx) => (idx === checkIndex ? { ...c, review_status: reviewStatus } : c));
+  return write(db, 'account.return', ret.id, { checks: nextChecks }, ctx);
+}
+
+/** Mark a submitted tax return in the payment step as completed without a payment (paid externally). */
+export function markReturnAsCompleted(db, returnId) {
+  const ret = read(db, 'account.return', returnId);
+  if (!ret) throw new Error('Tax return not found');
+  if (isAuditReturn(ret, db)) throw new Error('Only tax returns can be marked as completed');
+  if (ret.state !== 'submitted') {
+    throw new Error('Only submitted tax returns in the payment step can be marked as completed');
+  }
+  return write(db, 'account.return', ret.id, { is_completed: true });
+}
+
+/** Build 2D rows for "Export All" XLSX (report lines + checks). */
+export function buildReturnAllXlsxRows(db, ret) {
+  const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
+  const type = current?.type_id ? read(db, 'account.return.type', current.type_id) : null;
+  const isAudit = isAuditReturn(current, db);
+  const rows = [];
+  let columnTypes = ['text', 'text', 'text', 'text'];
+
+  if (!isAudit && current?.date_from && current?.date_to) {
+    const customReport = type?.report_id ? read(db, 'account.report', type.report_id) : null;
+    if (customReport && customReport.active !== false) {
+      const companyIds = safeReturnCompanies(db, current);
+      const period = { from: current.date_from, to: current.date_to };
+      const data = compareConfigurableReport(db, customReport, [{ from: current.date_from, to: current.date_to, label: customReport.name }], period, null, { companyIds });
+      rows.push([t('Report Lines'), ...(data.headers ?? []).map((h) => t(h))]);
+      for (const line of data.rows ?? []) {
+        const indent = '  '.repeat(Math.max(0, Number(line.depth) || 0));
+        rows.push([
+          `${indent}${t(line.name)}`,
+          ...(line.values ?? []).map((v) => (v == null ? '' : round(v).toFixed(2))),
+        ]);
+      }
+      columnTypes = ['text', ...(data.headers ?? []).map(() => 'number')];
+    } else {
+      const { boxes } = taxReturnBoxes(db, current);
+      rows.push([t('Box Code'), t('Label'), t('Base'), t('Tax')]);
+      for (const b of boxes) {
+        rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2)]);
+      }
+      columnTypes = ['text', 'text', 'number', 'number'];
+    }
+    rows.push([]);
+  }
+
+  rows.push([t('Check'), t('Status'), t('Review Status'), t('Details')]);
+  const statusLabels = { passed: 'Passed', failed: 'Failed', warning: 'Warning', pending: 'Pending' };
+  const reviewLabels = Object.fromEntries(CHECK_REVIEW_STATUSES);
+  for (const chk of current?.checks ?? []) {
+    const rev = chk.review_status ?? defaultCheckReviewStatus(chk.status);
+    rows.push([
+      t(chk.name ?? ''),
+      t(statusLabels[chk.status] ?? chk.status ?? ''),
+      t(reviewLabels[rev] ?? rev ?? ''),
+      t(chk.message ?? ''),
+    ]);
+  }
+  return { rows, columnTypes };
+}
+
+/** Export a tax or audit return's report lines and checks as an XLSX download. */
+export function exportReturnAllXlsx(db, ret) {
+  const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
+  const safeBase = String(current?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
+  const { rows, columnTypes } = buildReturnAllXlsxRows(db, current);
+  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, columnTypes });
 }
 
 /** Ensure a VAT return type exists for each company, matching its periodicity setting. */
@@ -293,6 +562,9 @@ export function reviewReturn(db, returnId) {
   if (ret.state !== 'new') {
     throw new Error(`Cannot review a tax return in state ${ret.state}`);
   }
+  if ((ret.checks ?? []).some((c) => (c.review_status ?? defaultCheckReviewStatus(c.status)) === 'anomaly')) {
+    throw new Error('Resolve or approve all anomaly checks before validating the return');
+  }
 
   validateTaxReturnPeriod(db, ret);
   return write(db, 'account.return', ret.id, {
@@ -368,6 +640,9 @@ export function payReturn(db, returnId) {
     }
   }
 
+  if (ret.is_completed) {
+    throw new Error('Tax return is already completed');
+  }
   let nextDb = db;
   const paymentIds = [];
 
@@ -554,10 +829,26 @@ function taxPaymentsMatchReturn(db, after) {
   return ids.length === required;
 }
 
-function returnGuard(db, before, after) {
+function returnGuard(db, before, after, ctx) {
   const isAudit = isAuditReturn(after, db);
   if (before && isAuditReturn(before, db) !== isAudit) return 'Cannot change a return between tax and audit workflows';
   if (!isAudit && after.audit_status != null) return 'Audit status requires an audit return type';
+  if (after.checks != null) {
+    if (!Array.isArray(after.checks)) return 'Invalid checks list';
+    for (const [idx, chk] of after.checks.entries()) {
+      if (!chk || typeof chk !== 'object') return 'Invalid check entry';
+      if (chk.status != null && !['passed', 'failed', 'warning', 'pending'].includes(chk.status)) {
+        return 'Invalid check status';
+      }
+      if (chk.review_status != null && !['todo', 'reviewed', 'supervised', 'anomaly'].includes(chk.review_status)) {
+        return 'Invalid check review status';
+      }
+      const beforeCheck = before?.checks?.[idx];
+      if (chk.review_status === 'supervised' && (!before || beforeCheck?.review_status !== 'supervised' || beforeCheck?.name !== chk.name)) {
+        if (!isAccountingManager(ctx)) return 'Only accounting managers can supervise checks';
+      }
+    }
+  }
   if (!isAudit && after.tax_unit_id) {
     const unit = read(db, 'account.tax.unit', after.tax_unit_id);
     if (!unit) return 'Tax unit not found';
@@ -591,6 +882,16 @@ function returnGuard(db, before, after) {
   if (before && before.state !== after.state && !transitions[before.state]?.includes(after.state) && !directPay) {
     return 'Tax return transition is not allowed';
   }
+  if ((!before && after.state === 'reviewed')
+    || (before?.state === 'new' && after.state === 'reviewed')
+    || (before?.state === 'new' && ['submitted', 'paid'].includes(after.state))) {
+    if ((after.checks ?? []).some((c) => (c.review_status ?? defaultCheckReviewStatus(c.status)) === 'anomaly')) {
+      return 'Resolve or approve all anomaly checks before validating the return';
+    }
+  }
+  if (after.is_completed && !['submitted', 'paid'].includes(after.state)) {
+    return 'Only submitted or paid tax returns can be marked as completed';
+  }
   if ((before?.state === 'reviewed' && after.state === 'submitted') || directPay) {
     if (!taxClosingMatchesReturn(db, after, true) || after.date_lock !== after.date_to || !after.date_submission) {
       return 'Tax return submission requires a posted linked closing move with matching amounts';
@@ -600,8 +901,14 @@ function returnGuard(db, before, after) {
     return 'Tax return payment requires a posted payment';
   }
   if (before && ['submitted', 'paid'].includes(before.state)) {
-    const LOCKED = ['type_id', 'date_from', 'date_to', 'company_id', 'tax_unit_id', 'total_amount_to_pay', ...(before.state === 'paid' ? ['payment_id', 'payment_ids'] : [])];
+    const LOCKED = [
+      'type_id', 'date_from', 'date_to', 'company_id', 'tax_unit_id', 'total_amount_to_pay', 'checks',
+      ...(before.state === 'paid' ? ['payment_id', 'payment_ids', 'is_completed'] : []),
+    ];
     if (LOCKED.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) {
+      return 'Submitted or paid tax returns cannot be modified';
+    }
+    if (before.state === 'submitted' && after.state === 'submitted' && before.is_completed && !after.is_completed) {
       return 'Submitted or paid tax returns cannot be modified';
     }
     if (JSON.stringify(before.closing_move_ids ?? []) !== JSON.stringify(after.closing_move_ids ?? [])) {
@@ -655,10 +962,22 @@ export const taxReturnModels = {
   'account.return.type': {
     label: 'Return Types',
     // The tax/audit category decides which workflow and guards a return follows, so it is fixed once returns use the type.
-    guard: (db, before, after) => (before && before.category !== after.category
-      && (db.records['account.return'] ?? []).some((r) => r.type_id === after.id)
-      ? 'Cannot change the category of a return type that has returns'
-      : null),
+    guard: (db, before, after) => {
+      if (before && before.category !== after.category
+        && (db.records['account.return'] ?? []).some((r) => r.type_id === after.id)) {
+        return 'Cannot change the category of a return type that has returns';
+      }
+      const countryErr = countryReferenceError(db, after);
+      if (countryErr) return countryErr;
+      if (after.report_id) {
+        const rep = read(db, 'account.report', after.report_id);
+        if (!rep) return 'Select an existing report';
+        if (after.company_id && rep.company_id && rep.company_id !== after.company_id) {
+          return 'Report must belong to the return type company';
+        }
+      }
+      return null;
+    },
     fields: {
       name: { type: 'char', label: 'Return Type', required: true },
       category: {
@@ -677,6 +996,13 @@ export const taxReturnModels = {
           ['generic_state_only_pay', 'Direct Pay'],
         ],
       },
+      report_id: {
+        type: 'many2one',
+        relation: 'account.report',
+        label: 'Report',
+        domain: (rep, rt) => rep.active !== false && (!rt?.company_id || !rep.company_id || rep.company_id === rt.company_id),
+      },
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
       deadline_periodicity: {
         type: 'selection',
         label: 'Periodicity',
@@ -709,7 +1035,7 @@ export const taxReturnModels = {
     form: {
       title: 'name',
       groups: [
-        ['category', 'states_workflow', 'deadline_periodicity', 'deadline_start_date', 'deadline_days_delay', 'auto_generate'],
+        ['category', 'states_workflow', 'report_id', 'country_id', 'deadline_periodicity', 'deadline_start_date', 'deadline_days_delay', 'auto_generate'],
         ['payment_partner_id', 'tax_payable_account_id', 'tax_receivable_account_id', 'rounding_profit_account_id', 'rounding_loss_account_id', 'company_id'],
       ],
       buttons: [
@@ -789,6 +1115,7 @@ export const taxReturnModels = {
     guard: returnGuard,
     prepareCreate: (db, vals) => {
       const companyId = returnCompany(db, vals);
+      if (Array.isArray(vals?.checks)) vals = { ...vals, checks: normalizeCheckLines(vals.checks) };
       if (isAuditReturn(vals, db)) vals = { ...vals, audit_status: vals?.audit_status || 'ongoing', company_id: companyId };
       const hasText = Boolean(vals?.name && String(vals.name).trim());
       if (!isNewAudit(db, vals)) {
@@ -806,6 +1133,7 @@ export const taxReturnModels = {
       return { db: ensured.db, vals: { ...vals, company_id: companyId, type_id: ensured.typeId } };
     },
     prepareWrite: (db, vals, before) => {
+      if (Array.isArray(vals?.checks)) vals = { ...vals, checks: normalizeCheckLines(vals.checks) };
       const combined = { ...before, ...vals };
       if (!isNewAudit(db, combined)) {
         if (vals.name !== undefined) {
@@ -855,6 +1183,14 @@ export const taxReturnModels = {
       date_from: { type: 'date', label: 'Start Date', required: true },
       date_to: { type: 'date', label: 'End Date', required: true },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', required: true },
+      company_ids: {
+        type: 'many2many',
+        relation: 'res.company',
+        label: 'Companies',
+        readonly: true,
+        multiCompanyOnly: true,
+        compute: (r, db) => safeReturnCompanies(db, r),
+      },
       tax_unit_id: { type: 'many2one', relation: 'account.tax.unit', label: 'Tax Unit', domain: (unit, ret) => (unit.company_ids ?? []).includes(ret?.company_id ?? 1) },
       state: {
         type: 'selection',
@@ -894,12 +1230,13 @@ export const taxReturnModels = {
         fields: {
           name: { type: 'char', label: 'Check' },
           status: { type: 'selection', label: 'Status', options: [['passed', 'Passed'], ['failed', 'Failed'], ['warning', 'Warning'], ['pending', 'Pending']] },
+          review_status: { type: 'selection', label: 'Review Status', options: CHECK_REVIEW_STATUSES },
           message: { type: 'char', label: 'Details' },
         },
-        newLine: () => ({ name: '', status: 'pending', message: '' }),
+        newLine: () => ({ name: '', status: 'pending', review_status: 'todo', message: '' }),
       },
     },
-    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], payment_ids: [], attachment_ids: [] }),
+    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], payment_ids: [], attachment_ids: [], checks: [] }),
     createDefaults: (db, vals) => {
       const companyId = returnCompany(db, vals);
       if (isNewAudit(db, vals)) {
@@ -946,7 +1283,7 @@ export const taxReturnModels = {
         const isAudit = isAuditReturn(r, db);
         return { ...next, ...(isAudit ? { audit_status: r.audit_status || 'ongoing' } : { audit_status: null }) };
       }
-      const auditUpdates = ['date_from', 'date_to', 'company_id'].includes(key) && isNewAudit(db, r) ? { checks: computeAuditChecks(db, r) } : {};
+      const auditUpdates = ['date_from', 'date_to', 'company_id', 'tax_unit_id'].includes(key) && isNewAudit(db, r) ? { checks: computeAuditChecks(db, r) } : {};
       Object.assign(next, auditUpdates);
       if (key === 'company_id' && r.tax_unit_id && (!r.id || read(db, 'res.company', r.company_id))) {
         const unit = read(db, 'account.tax.unit', r.tax_unit_id);
@@ -977,10 +1314,10 @@ export const taxReturnModels = {
       lockedWhen: (r, db) => (isAuditReturn(r, db) ? r?.audit_status === 'done' : ['submitted', 'paid'].includes(r?.state)),
       title: 'name',
       groups: (r, db, context) => (auditForm(r, db, context) ? [
-        ['type_id', 'date_from', 'date_to', 'company_id'],
+        ['type_id', 'date_from', 'date_to', 'company_id', 'company_ids'],
         ['audit_status', 'date_deadline'],
       ] : [
-        ['type_id', 'date_from', 'date_to', 'company_id', 'tax_unit_id', 'tax_return_template'],
+        ['type_id', 'date_from', 'date_to', 'company_id', 'company_ids', 'tax_unit_id', 'tax_return_template'],
         ['date_deadline', 'date_lock', 'date_submission', 'total_amount_to_pay', 'is_completed'],
       ]),
       tabs: (r, db, context) => (auditForm(r, db, context) ? [
@@ -998,6 +1335,10 @@ export const taxReturnModels = {
           fields: [],
         },
         {
+          label: 'Checks',
+          fields: ['checks'],
+        },
+        {
           label: 'Closing Moves',
           fields: ['closing_move_ids', 'attachment_ids'],
         },
@@ -1005,8 +1346,8 @@ export const taxReturnModels = {
       buttons: [
         {
           label: 'Refresh Checks',
-          when: (r, db) => isAuditReturn(r, db) && r.audit_status !== 'done',
-          run: (db, r) => ({ db: write(db, 'account.return', r.id, { checks: computeAuditChecks(db, r) }) }),
+          when: (r, db) => (isAuditReturn(r, db) ? r.audit_status !== 'done' : !['submitted', 'paid'].includes(r.state)),
+          run: (db, r) => ({ db: write(db, 'account.return', r.id, { checks: computeReturnChecks(db, r) }) }),
         },
         {
           label: 'Pause',
@@ -1041,8 +1382,21 @@ export const taxReturnModels = {
           label: 'Pay',
           primary: true,
           posts: true,
-          when: (r, db) => !isAuditReturn(r, db) && (r.state === 'submitted' || (['new', 'reviewed'].includes(r.state) && read(db, 'account.return.type', r.type_id)?.states_workflow === 'generic_state_only_pay')),
+          when: (r, db) => !isAuditReturn(r, db) && ((r.state === 'submitted' && !r.is_completed) || (['new', 'reviewed'].includes(r.state) && read(db, 'account.return.type', r.type_id)?.states_workflow === 'generic_state_only_pay')),
           run: (db, r) => ({ db: payReturn(db, r.id) }),
+        },
+        {
+          label: 'Mark as Completed',
+          when: (r, db) => !isAuditReturn(r, db) && r.state === 'submitted' && !r.is_completed,
+          run: (db, r) => ({ db: markReturnAsCompleted(db, r.id) }),
+        },
+        {
+          label: 'Export All',
+          when: (r) => Boolean(r?.id),
+          run: (db, r) => {
+            exportReturnAllXlsx(db, r);
+            return { db };
+          },
         },
         {
           label: 'Reset to Draft',

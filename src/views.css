@@ -711,3 +711,14 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 .journal-card.journal-color-9 { border-inline-start: 4px solid #d6145f; }
 .journal-card.journal-color-10 { border-inline-start: 4px solid #30c381; }
 .journal-card.journal-color-11 { border-inline-start: 4px solid #9365b8; }
+
+.return-checks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.return-check-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); border-inline-start-width: 4px; background: var(--surface, #fff); }
+.return-check-card.check-card-todo { background: #f3f4f6; border-color: #d1d5db; border-inline-start-color: #6b7280; }
+.return-check-card.check-card-reviewed,
+.return-check-card.check-card-supervised { background: #f0fdf4; border-color: #bbf7d0; border-inline-start-color: #16a34a; }
+.return-check-card.check-card-anomaly { background: #fef2f2; border-color: #fecaca; border-inline-start-color: #dc2626; }
+.return-check-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.return-check-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.return-check-message { margin: 0; font-size: 13px; color: var(--muted); }
+.return-check-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; }

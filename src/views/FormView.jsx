@@ -22,6 +22,51 @@ import { RecordAnalysis } from './Analysis.jsx';
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
 import { Wizard } from './Wizard.jsx';
 import { TaxReportTable } from './Reports.jsx';
+import { CHECK_REVIEW_STATUSES, defaultCheckReviewStatus, setReturnCheckReviewStatus } from '../models/taxreturn.js';
+import { isAccountingManager } from '../models/lockexception.js';
+
+const CHECK_STATUS_LABELS = { passed: 'Passed', failed: 'Failed', warning: 'Warning', pending: 'Pending' };
+const CHECK_STATUS_BADGE = { passed: 'badge-success', failed: 'badge-danger', warning: 'badge-warning', pending: 'badge-muted' };
+const CHECK_REVIEW_LABELS = Object.fromEntries(CHECK_REVIEW_STATUSES);
+const CHECK_REVIEW_BADGE = { todo: 'badge-muted', reviewed: 'badge-success', supervised: 'badge-success', anomaly: 'badge-danger' };
+
+function ReturnChecksPanel({ checks = [], readonly, canSupervise, onApprove }) {
+  if (!checks.length) {
+    return <p className="muted empty-state">{t('No checks run yet. Click Refresh Checks to run automatic checks.')}</p>;
+  }
+  return (
+    <div className="return-checks-grid">
+      {checks.map((chk, idx) => {
+        const reviewStatus = chk.review_status ?? defaultCheckReviewStatus(chk.status);
+        return (
+          <div
+            key={`${chk.name ?? 'check'}-${idx}`}
+            className={`return-check-card check-card-${reviewStatus}`}
+            data-check-name={chk.name ?? ''}
+            data-review-status={reviewStatus}
+          >
+            <div className="return-check-head">
+              <strong>{t(chk.name ?? '')}</strong>
+              <div className="return-check-badges">
+                <span className={`badge ${CHECK_STATUS_BADGE[chk.status] ?? 'badge-muted'}`}>{t(CHECK_STATUS_LABELS[chk.status] ?? chk.status ?? '')}</span>
+                <span className={`badge ${CHECK_REVIEW_BADGE[reviewStatus] ?? 'badge-muted'}`}>{t(CHECK_REVIEW_LABELS[reviewStatus] ?? reviewStatus ?? '')}</span>
+              </div>
+            </div>
+            {chk.message && <p className="return-check-message">{t(chk.message)}</p>}
+            {reviewStatus === 'anomaly' && !readonly && (
+              <div className="return-check-actions">
+                <button type="button" className="btn sm" onClick={() => onApprove(idx, 'reviewed')}>{t('Reviewed')}</button>
+                {canSupervise && (
+                  <button type="button" className="btn sm" onClick={() => onApprove(idx, 'supervised')}>{t('Supervised')}</button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 function PortalLink({ model, id }) {
   const [url, setUrl] = useState('');
@@ -905,6 +950,28 @@ export function FormView({ leaf, id, base, params }) {
                               }}
                             />
                           )
+                        ) : model === 'account.return' && activeTab.label === 'Checks' ? (
+                          <ReturnChecksPanel
+                            checks={current.checks ?? []}
+                            readonly={tabReadonly}
+                            canSupervise={(!isServer() || Boolean(getUser())) && isAccountingManager(getUser())}
+                            onApprove={(idx, nextStatus) => {
+                              if (!current.id) {
+                                const nextChecks = (current.checks ?? []).map((c, i) => (i === idx ? { ...c, review_status: nextStatus } : c));
+                                set('checks')(nextChecks);
+                                return;
+                              }
+                              const savedId = current.id && !dirty ? current.id : save();
+                              if (savedId == null) return;
+                              try {
+                                const user = getUser();
+                                const ctx = user ? { isAdmin: Boolean(user.isAdmin), login: user.login } : undefined;
+                                const nextDb = setReturnCheckReviewStatus(getDb(), savedId, idx, nextStatus, ctx);
+                                commit(nextDb);
+                                setError(null);
+                              } catch (e) { fail(e); }
+                            }}
+                          />
                         ) : (
                           <>
                             {activeTab.help && <p className="field-help">{t(activeTab.help)}</p>}

@@ -440,7 +440,7 @@ test('Finding 8: migration versions are strictly consecutive with no skipped ver
   MIGRATIONS.forEach((m, i) => {
     assert.equal(m.version, i + 1, `migration ${m.name} should have consecutive version ${i + 1}`);
   });
-  assert.equal(SCHEMA_VERSION, 95);
+  assert.equal(SCHEMA_VERSION, 96);
 });
 
 test('Qodo: combined chart_template and tax_return_template update uses the installed localization values', () => {
