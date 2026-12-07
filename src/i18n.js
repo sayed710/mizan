@@ -4866,6 +4866,7 @@ const ar = {
   'All journal hash chains are valid': 'جميع سلاسل التجزئة لليوميات صالحة',
   'Hash chain issues in {journals}': 'مشاكل في سلسلة التجزئة في {journals}',
   'Parameters': 'المعاملات',
+  'Evidence Key': 'مفتاح الدليل',
   'Multi-Ledgers': 'دفاتر الأستاذ المتعددة',
   'Main Asset': 'الأصل الرئيسي',
   'Main Assets': 'الأصول الرئيسية',

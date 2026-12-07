@@ -478,9 +478,11 @@ function addEarningsAccounts(target, detail) {
 }
 
 /** Collect weighted analytic P&L offset lines for a single fiscal earnings filter window. */
-function pnlOffsetsForFilter(db, filter, { includeClosing, weight, analyticAccountIds }) {
+function pnlOffsetsForFilter(db, filter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing = false }) {
   if (!analyticAccountIds?.length) return [];
-  const items = analyticMoveItems(journalItems(db, { ...filter, includeClosing }), analyticAccountIds, db);
+  let rawItems = journalItems(db, { ...filter, includeClosing });
+  if (excludeTaxClosing) rawItems = rawItems.filter(isNonTaxSettlementItem);
+  const items = analyticMoveItems(rawItems, analyticAccountIds, db);
   return weighted(items, weight).filter(
     (item) => item.analytic_offset && isIncomeOrExpenseAccount(read(db, 'account.account', item.account_id)),
   );
@@ -500,22 +502,24 @@ function applyEarningsOffsets(db, offsets, net, targetAccounts) {
   return net;
 }
 
-function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode } = {}) {
+function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode, excludeTaxClosing = false, useTaxableSupplyDate = false } = {}) {
   const effective = effectiveReportPeriod(report, period);
   const reportDate = effective.to || today();
   const includeClosing = !report.exclude_closing;
   const modeFilter = reviewMode ? { reviewMode } : {};
+  const dateFilter = (useTaxableSupplyDate || period?.useTaxableSupplyDate) ? { useTaxableSupplyDate: true } : {};
+  const excludeTax = Boolean(excludeTaxClosing || period?.excludeTaxClosing);
   let currentYear = 0;
   let priorYears = 0;
   const currentAccounts = new Map();
   const priorAccounts = new Map();
-  const offsetOpts = { includeClosing, weight, analyticAccountIds };
+  const offsetOpts = { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax };
   for (const cId of companies) {
     const yearStart = fiscalYearStart(db, reportDate, cId);
-    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter };
-    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter };
-    const current = profitAndLoss(db, currentFilter, { includeClosing, weight, analyticAccountIds });
-    const prior = profitAndLoss(db, priorFilter, { includeClosing, weight, analyticAccountIds });
+    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter, ...dateFilter };
+    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter, ...dateFilter };
+    const current = profitAndLoss(db, currentFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
+    const prior = profitAndLoss(db, priorFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
     addEarningsAccounts(currentAccounts, current.detail);
     addEarningsAccounts(priorAccounts, prior.detail);
     currentYear = applyEarningsOffsets(db, pnlOffsetsForFilter(db, currentFilter, offsetOpts), round(currentYear + current.net), currentAccounts);
@@ -607,7 +611,7 @@ export function configurableReportLegacy(db, report, period, group = null, optio
       bucket,
       accountRows: balances(evalDb, weightedItems),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode }) : null,
+      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate }) : null,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));

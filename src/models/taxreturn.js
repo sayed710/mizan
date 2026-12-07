@@ -136,12 +136,16 @@ export function formatCheckMessage(check, langCode = null) {
   return langCode != null ? translate(check.message, langCode, params) : t(check.message, params);
 }
 
-function sameCheckResult(a, b) {
+function sameCheckResult(a, b, { requireEvidenceKey = false } = {}) {
   if (!a || !b) return false;
+  const evidenceMatches = requireEvidenceKey
+    ? Boolean(a.evidence_key && b.evidence_key && a.evidence_key === b.evidence_key)
+    : (a.evidence_key ?? null) === (b.evidence_key ?? null);
   return (a.name ?? '') === (b.name ?? '')
     && (a.status ?? '') === (b.status ?? '')
     && (a.message ?? '') === (b.message ?? '')
-    && JSON.stringify(a.params ?? null) === JSON.stringify(b.params ?? null);
+    && JSON.stringify(a.params ?? null) === JSON.stringify(b.params ?? null)
+    && evidenceMatches;
 }
 
 function matchPreviousCheck(previousChecks, chk, idx, used) {
@@ -163,7 +167,7 @@ function mergeCheckReviewStatuses(computedChecks, existingChecks = []) {
   const used = new Set();
   return computedChecks.map((chk, idx) => {
     const prev = matchPreviousCheck(existing, chk, idx, used);
-    if (prev && sameCheckResult(prev, chk) && ['reviewed', 'supervised'].includes(prev.review_status)) {
+    if (prev && sameCheckResult(prev, chk, { requireEvidenceKey: true }) && ['reviewed', 'supervised'].includes(prev.review_status)) {
       return { ...chk, review_status: prev.review_status };
     }
     return { ...chk, review_status: defaultCheckReviewStatus(chk.status) };
@@ -230,6 +234,8 @@ export function evaluateReturnCustomReport(db, report, period, companyIds) {
   });
 }
 
+const checkEvidenceKey = (scope, checkName, details) => JSON.stringify({ scope, check: checkName, details });
+
 /** Compute standard automatic verification checks for a tax or audit return across all covered companies. */
 export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   const isAudit = forceAudit || isAuditReturn(ret, db);
@@ -237,6 +243,13 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   const companySet = new Set(companyIds);
   const from = ret?.date_from;
   const to = ret?.date_to;
+  const scope = {
+    isAudit,
+    companyIds: [...companyIds].map(Number).sort((a, b) => a - b),
+    taxUnitId: ret?.tax_unit_id ?? null,
+    from: from ?? '',
+    to: to ?? '',
+  };
   const checks = [];
 
   // 1. Bank Matching
@@ -251,6 +264,11 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   checks.push({
     name: 'Bank Matching',
     status: unreconciledBank.length === 0 ? 'passed' : (isAudit ? 'failed' : 'warning'),
+    evidence_key: checkEvidenceKey(scope, 'Bank Matching', {
+      lines: unreconciledBank
+        .map((l) => [l.id, round(Number(l.amount) || 0)])
+        .sort((a, b) => a[0] - b[0]),
+    }),
     ...(unreconciledBank.length === 0
       ? { message: 'All bank statement lines are matched' }
       : { message: '{count} unreconciled bank statement line(s) found', params: { count: unreconciledBank.length } }),
@@ -269,20 +287,32 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   checks.push({
     name: 'Bill attachments',
     status: billsWithoutAttachment.length === 0 ? 'passed' : 'failed',
+    evidence_key: checkEvidenceKey(scope, 'Bill attachments', {
+      ids: billsWithoutAttachment.map((m) => m.id).sort((a, b) => a - b),
+    }),
     ...(billsWithoutAttachment.length === 0
       ? { message: 'All posted vendor bills have attachments' }
       : { message: '{count} posted vendor bill(s) without attachment', params: { count: billsWithoutAttachment.length } }),
   });
 
   // 3. Company data (company VAT and country resolved to a real res.country)
+  const missingCompanyDetails = [];
   const missingCompanyData = companyIds.filter((cid) => {
     const comp = read(db, 'res.company', cid);
     const hasVat = Boolean(String(comp?.vat ?? '').trim());
-    return !comp || !hasVat || !companyFiscalCountryId(db, comp);
+    const hasCountry = Boolean(companyFiscalCountryId(db, comp));
+    if (!comp || !hasVat || !hasCountry) {
+      missingCompanyDetails.push([cid, Boolean(comp), hasVat, hasCountry]);
+      return true;
+    }
+    return false;
   });
   checks.push({
     name: 'Company data',
     status: missingCompanyData.length === 0 ? 'passed' : 'failed',
+    evidence_key: checkEvidenceKey(scope, 'Company data', {
+      missing: missingCompanyDetails.sort((a, b) => a[0] - b[0]),
+    }),
     ...(missingCompanyData.length === 0
       ? { message: 'Company VAT and country are set' }
       : { message: '{count} company(ies) missing VAT or country', params: { count: missingCompanyData.length } }),
@@ -298,6 +328,9 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   checks.push({
     name: 'Draft Entries',
     status: drafts.length === 0 ? 'passed' : 'warning',
+    evidence_key: checkEvidenceKey(scope, 'Draft Entries', {
+      ids: drafts.map((m) => m.id).sort((a, b) => a - b),
+    }),
     ...(drafts.length === 0
       ? { message: 'No draft entries in the period' }
       : { message: '{count} draft entries found', params: { count: drafts.length } }),
@@ -306,22 +339,43 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
   // 5. No negative amount in VAT report (for VAT returns, monetary columns only)
   if (!isAudit) {
     let negCount = 0;
+    let negEvidence;
     const customReport = resolveReturnCustomReport(db, ret);
     if (customReport) {
       const sections = evaluateReturnCustomReport(db, customReport, { from, to }, companyIds);
+      const negativeLines = [];
       for (const sec of sections) {
-        negCount += (sec.data.rows ?? []).filter((row) => (row.values ?? []).some((v, idx) => {
-          const figureType = sec.data.columnMeta?.[idx]?.figure_type ?? 'monetary';
-          return figureType === 'monetary' && v != null && v !== '' && Number.isFinite(Number(v)) && Number(v) < 0;
-        })).length;
+        const secId = sec.effectiveReport?.id ?? sec.section?.id ?? customReport.id;
+        for (const row of sec.data.rows ?? []) {
+          const rowNegs = [];
+          (row.values ?? []).forEach((v, idx) => {
+            const figureType = sec.data.columnMeta?.[idx]?.figure_type ?? 'monetary';
+            if (figureType === 'monetary' && v != null && v !== '' && Number.isFinite(Number(v)) && Number(v) < 0) {
+              rowNegs.push([idx, round(Number(v))]);
+            }
+          });
+          if (rowNegs.length) {
+            negCount += 1;
+            negativeLines.push([secId, row.id ?? row.code ?? row.name ?? '', rowNegs]);
+          }
+        }
       }
+      negEvidence = { reportId: customReport.id, negativeLines };
     } else {
       const { boxes } = taxReturnBoxes(db, ret);
-      negCount = boxes.filter((b) => b.kind !== 'total' && (Number(b.base) < 0 || Number(b.tax) < 0)).length;
+      const negBoxes = boxes.filter((b) => b.kind !== 'total' && (Number(b.base) < 0 || Number(b.tax) < 0));
+      negCount = negBoxes.length;
+      negEvidence = {
+        template: ret?.tax_return_template ?? 'generic',
+        boxes: negBoxes
+          .map((b) => [b.code ?? b.label ?? '', round(Number(b.base) || 0), round(Number(b.tax) || 0)])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      };
     }
     checks.push({
       name: 'No negative amount in VAT report',
       status: negCount === 0 ? 'passed' : 'failed',
+      evidence_key: checkEvidenceKey(scope, 'No negative amount in VAT report', negEvidence),
       ...(negCount === 0
         ? { message: 'No negative amounts in VAT report' }
         : { message: '{count} negative amount line(s) in VAT report', params: { count: negCount } }),
@@ -330,6 +384,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
 
   // 6. Taxes and countries matching
   const mismatchedTaxes = new Set();
+  const mismatchedDetails = [];
   for (const cid of companyIds) {
     const comp = read(db, 'res.company', cid);
     const fiscalCountryId = companyFiscalCountryId(db, comp);
@@ -353,13 +408,20 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
         ? countryIdFor(db, tax.country_id)
         : countryIdFor(db, tax.country);
       if (taxCountryId && taxCountryId !== fiscalCountryId) {
-        mismatchedTaxes.add(`${cid}:${taxId}`);
+        const key = `${cid}:${taxId}`;
+        if (!mismatchedTaxes.has(key)) {
+          mismatchedTaxes.add(key);
+          mismatchedDetails.push([cid, taxId, taxCountryId, fiscalCountryId]);
+        }
       }
     }
   }
   checks.push({
     name: 'Taxes and countries matching',
     status: mismatchedTaxes.size === 0 ? 'passed' : 'failed',
+    evidence_key: checkEvidenceKey(scope, 'Taxes and countries matching', {
+      mismatches: mismatchedDetails.sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+    }),
     ...(mismatchedTaxes.size === 0
       ? { message: 'All taxes used match the company fiscal country' }
       : { message: '{count} tax(es) used with a different country than the company fiscal country', params: { count: mismatchedTaxes.size } }),
@@ -373,14 +435,23 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
         && (!to || moveDate(m) <= to)
         && companySet.has(m.company_id ?? 1),
     );
+    const unbalancedEvidence = [];
     const unbalanced = postedMoves.filter((m) => {
       const sumDebit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
       const sumCredit = (m.line_ids ?? []).reduce((s, l) => s + (Number(l.credit) || 0), 0);
-      return round(sumDebit - sumCredit) !== 0;
+      const diff = round(sumDebit - sumCredit);
+      if (diff !== 0) {
+        unbalancedEvidence.push([m.id, diff]);
+        return true;
+      }
+      return false;
     });
     checks.push({
       name: 'Balanced Entries',
       status: unbalanced.length === 0 ? 'passed' : 'failed',
+      evidence_key: checkEvidenceKey(scope, 'Balanced Entries', {
+        entries: unbalancedEvidence.sort((a, b) => a[0] - b[0]),
+      }),
       ...(unbalanced.length === 0
         ? { message: 'All journal entries are balanced' }
         : { message: '{count} unbalanced entries found', params: { count: unbalanced.length } }),
@@ -391,6 +462,11 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     checks.push({
       name: 'Data Inalterability',
       status: corrupted.length === 0 ? 'passed' : 'failed',
+      evidence_key: checkEvidenceKey(scope, 'Data Inalterability', {
+        issues: corrupted
+          .map((c) => [c.company_id ?? 1, c.journal_id, c.status, c.corrupted_move?.id ?? null, c.last_move ?? null])
+          .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+      }),
       ...(corrupted.length === 0
         ? { message: 'All journal hash chains are valid' }
         : { message: 'Hash chain issues in {journals}', params: { journals: corrupted.map((c) => c.journal_name).join(', ') } }),
@@ -464,16 +540,27 @@ function formatExportCellValue(value, col) {
   });
 }
 
-function xlsxColumnTypeFor(col) {
+export function xlsxColumnTypeFor(col) {
   const figureType = col?.figure_type ?? 'monetary';
   return ['monetary', 'integer', 'float'].includes(figureType) ? 'number' : 'text';
 }
 
-/** Build 2D rows for "Export All" XLSX (report lines + checks). */
+/** Return XLSX column types for one evaluated custom report section (`['text', ...columns]`). */
+export function sectionXlsxColumnTypes(data) {
+  return [
+    'text',
+    ...(data?.columnMeta
+      ? data.columnMeta.map(xlsxColumnTypeFor)
+      : (data?.headers ?? []).map(() => 'number')),
+  ];
+}
+
+/** Build 2D rows and per-cell types for "Export All" XLSX (report lines + checks). */
 export function buildReturnAllXlsxRows(db, ret) {
   const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
   const isAudit = isAuditReturn(current, db);
   const rows = [];
+  const cellTypes = [];
   let columnTypes = ['text', 'text', 'text', 'text'];
 
   if (!isAudit && current?.date_from && current?.date_to) {
@@ -482,36 +569,44 @@ export function buildReturnAllXlsxRows(db, ret) {
       const companyIds = safeReturnCompanies(db, current);
       const sections = evaluateReturnCustomReport(db, customReport, { from: current.date_from, to: current.date_to }, companyIds);
       sections.forEach((sec, secIdx) => {
-        if (secIdx > 0) rows.push([]);
+        if (secIdx > 0) {
+          rows.push([]);
+          cellTypes.push([]);
+        }
         const headerLabel = sections.length > 1 ? (sec.section?.name ?? customReport.name) : 'Report Lines';
-        rows.push([t(headerLabel), ...(sec.data.headers ?? []).map((h) => t(h))]);
+        const headerRow = [t(headerLabel), ...(sec.data.headers ?? []).map((h) => t(h))];
+        const secColTypes = sectionXlsxColumnTypes(sec.data);
+        rows.push(headerRow);
+        cellTypes.push(headerRow.map(() => 'text'));
         for (const line of sec.data.rows ?? []) {
           const indent = '  '.repeat(Math.max(0, Number(line.depth) || 0));
-          rows.push([
+          const dataRow = [
             `${indent}${t(line.name)}`,
             ...(line.values ?? []).map((v, vIdx) => formatExportCellValue(v, sec.data.columnMeta?.[vIdx])),
-          ]);
+          ];
+          rows.push(dataRow);
+          cellTypes.push(dataRow.map((_, cIdx) => secColTypes[cIdx] ?? 'text'));
         }
       });
-      const firstData = sections[0]?.data;
-      columnTypes = [
-        'text',
-        ...(firstData?.columnMeta
-          ? firstData.columnMeta.map(xlsxColumnTypeFor)
-          : (firstData?.headers ?? []).map(() => 'number')),
-      ];
+      columnTypes = sectionXlsxColumnTypes(sections[0]?.data);
     } else {
       const { boxes } = taxReturnBoxes(db, current);
-      rows.push([t('Box Code'), t('Label'), t('Base'), t('Tax')]);
+      const boxHeader = [t('Box Code'), t('Label'), t('Base'), t('Tax')];
+      rows.push(boxHeader);
+      cellTypes.push(boxHeader.map(() => 'text'));
       for (const b of boxes) {
         rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2)]);
+        cellTypes.push(['text', 'text', 'number', 'number']);
       }
       columnTypes = ['text', 'text', 'number', 'number'];
     }
     rows.push([]);
+    cellTypes.push([]);
   }
 
-  rows.push([t('Check'), t('Status'), t('Review Status'), t('Details')]);
+  const checkHeader = [t('Check'), t('Status'), t('Review Status'), t('Details')];
+  rows.push(checkHeader);
+  cellTypes.push(checkHeader.map(() => 'text'));
   const statusLabels = { passed: 'Passed', failed: 'Failed', warning: 'Warning', pending: 'Pending' };
   const reviewLabels = Object.fromEntries(CHECK_REVIEW_STATUSES);
   for (const chk of current?.checks ?? []) {
@@ -522,16 +617,17 @@ export function buildReturnAllXlsxRows(db, ret) {
       t(reviewLabels[rev] ?? rev ?? ''),
       formatCheckMessage(chk),
     ]);
+    cellTypes.push(['text', 'text', 'text', 'text']);
   }
-  return { rows, columnTypes };
+  return { rows, cellTypes, columnTypes };
 }
 
 /** Export a tax or audit return's report lines and checks as an XLSX download. */
 export function exportReturnAllXlsx(db, ret) {
   const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
   const safeBase = String(current?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
-  const { rows, columnTypes } = buildReturnAllXlsxRows(db, current);
-  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, columnTypes });
+  const { rows, cellTypes } = buildReturnAllXlsxRows(db, current);
+  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, cellTypes });
 }
 
 /** Ensure a VAT return type exists for each company, matching its periodicity setting. */
@@ -1070,7 +1166,7 @@ function returnGuard(db, before, after, ctx) {
     return 'Tax return transition is not allowed';
   }
   if ((!before && after.state !== 'new')
-    || (before && ['new', 'reviewed'].includes(before.state) && after.state !== 'new')) {
+    || (before && ['new', 'reviewed'].includes(before.state) && after.state !== before.state && after.state !== 'new')) {
     const stagedForChecks = before
       ? { ...db, records: { ...db.records, 'account.return': (db.records['account.return'] ?? []).map((r) => (r.id === after.id ? after : r)) } }
       : { ...db, records: { ...db.records, 'account.return': [...(db.records['account.return'] ?? []), after] } };
@@ -1428,6 +1524,7 @@ export const taxReturnModels = {
           review_status: { type: 'selection', label: 'Review Status', options: CHECK_REVIEW_STATUSES },
           message: { type: 'char', label: 'Details', format: (_v, rec) => formatCheckMessage(rec) },
           params: { type: 'json', label: 'Parameters', hidden: true },
+          evidence_key: { type: 'char', label: 'Evidence Key', hidden: true },
         },
         newLine: () => ({ name: '', status: 'pending', review_status: 'todo', message: '' }),
       },

@@ -13,7 +13,7 @@ import { matchPayment } from './models/bank.js';
 import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
 import { accountId, postEntry } from './models/ledger.js';
 import { taxSnapshot } from './models/taxes.js';
-import { readXlsx } from './xlsx.js';
+import { parseZip, readXlsx } from './xlsx.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { translate } from './i18n.js';
 import { formatReportColumnValue, isReportAvailable, NUMERIC_FIGURE_TYPES } from './models/configurableReports.js';
@@ -1521,4 +1521,604 @@ test('Fix 13 & Fix 14: checks store English templates + params, translate at dis
   assert.match(css, /:root\[data-theme='dark'\]\s+\.return-check-card\.check-card-reviewed/);
   assert.match(css, /\.return-check-head\s*\{[^}]*color:\s*var\(--text\)/);
   assert.match(css, /\.return-check-message\s*\{[^}]*color:\s*var\(--muted\)/);
+});
+
+test('Finding 1: reviewed returns can refresh checks, approve anomalies individually, enforce manager supervise, and submit only after all cleared', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const directType = create(db, 'account.return.type', {
+    name: 'Direct Pay Reviewed Refresh',
+    category: 'account_return',
+    company_id: 1,
+    states_workflow: 'generic_state_only_pay',
+    payment_partner_id: vatType.payment_partner_id,
+    tax_payable_account_id: vatType.tax_payable_account_id,
+    tax_receivable_account_id: vatType.tax_receivable_account_id,
+  });
+  db = directType.db;
+
+  const ret = create(db, 'account.return', {
+    name: 'Reviewed Refresh Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-10-01',
+    date_to: '2029-10-31',
+  });
+  db = reviewReturn(ret.db, ret.id);
+  assert.equal(read(db, 'account.return', ret.id).state, 'reviewed');
+
+  // Introduce two anomalies after review: an unattached posted bill and an unreconciled bank statement line
+  const bill = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-10-10',
+    invoice_line_ids: [{ qty: 1, price_unit: 100 }],
+  });
+  db = postMove(bill.db, bill.id);
+  const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = create(db, 'account.bank.statement.line', {
+    journal_id: bankJournal.id,
+    date: '2029-10-12',
+    payment_ref: 'Unmatched Bank Line',
+    amount: 50,
+    company_id: 1,
+  }).db;
+
+  // Refreshing checks on a reviewed return succeeds via both ORM and diffDb+applyDiff
+  const refreshedDb = refreshReturnChecks(db, ret.id);
+  db = applyDiff(db, diffDb(db, refreshedDb), { isAdmin: false });
+  const afterRefresh = read(db, 'account.return', ret.id);
+  assert.equal(afterRefresh.state, 'reviewed');
+  const billIdx = afterRefresh.checks.findIndex((c) => c.name === 'Bill attachments');
+  const bankIdx = afterRefresh.checks.findIndex((c) => c.name === 'Bank Matching');
+  assert.equal(afterRefresh.checks[billIdx].review_status, 'anomaly');
+  assert.equal(afterRefresh.checks[bankIdx].review_status, 'anomaly');
+
+  // Submission blocked while anomalies remain
+  assert.throws(() => submitReturn(db, ret.id), /anomaly/i);
+
+  // Approve first anomaly individually while second anomaly is still unapproved
+  const approvedFirstDb = setReturnCheckReviewStatus(db, ret.id, billIdx, 'reviewed', { isAdmin: false });
+  db = applyDiff(db, diffDb(db, approvedFirstDb), { isAdmin: false });
+  assert.equal(read(db, 'account.return', ret.id).checks[billIdx].review_status, 'reviewed');
+  assert.equal(read(db, 'account.return', ret.id).checks[bankIdx].review_status, 'anomaly');
+
+  // Submission still blocked until second anomaly is also cleared
+  assert.throws(() => submitReturn(db, ret.id), /anomaly/i);
+  const forgedSubmitHalfCleared = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === ret.id ? { ...r, state: 'submitted' } : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedSubmitHalfCleared), { isAdmin: true }), /anomaly/i);
+
+  // Non-manager cannot supervise on same-state write (both ORM and diffDb+applyDiff)
+  assert.throws(
+    () => setReturnCheckReviewStatus(db, ret.id, bankIdx, 'supervised', { isAdmin: false }),
+    /Only accounting managers can supervise checks/,
+  );
+  const forgedSupervise = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === ret.id
+          ? { ...r, checks: r.checks.map((c, i) => (i === bankIdx ? { ...c, review_status: 'supervised' } : c)) }
+          : r
+      )),
+    },
+  };
+  assert.throws(
+    () => applyDiff(db, diffDb(db, forgedSupervise), { isAdmin: false }),
+    /Only accounting managers can supervise checks/,
+  );
+
+  // Manager approves second anomaly -> submit succeeds via ORM and diffDb+applyDiff
+  const approvedSecondDb = setReturnCheckReviewStatus(db, ret.id, bankIdx, 'supervised', { isAdmin: true });
+  db = applyDiff(db, diffDb(db, approvedSecondDb), { isAdmin: true });
+  const submittedDb = submitReturn(db, ret.id);
+  db = applyDiff(db, diffDb(db, submittedDb), { isAdmin: true });
+  assert.equal(read(db, 'account.return', ret.id).state, 'submitted');
+
+  // Direct-pay workflow on reviewed return also allows refresh/approve and blocks payReturn until cleared
+  const directRet = create(db, 'account.return', {
+    name: 'Direct Reviewed Return',
+    type_id: directType.id,
+    company_id: 1,
+    date_from: '2029-11-01',
+    date_to: '2029-11-30',
+  });
+  db = reviewReturn(directRet.db, directRet.id);
+  db = create(db, 'account.bank.statement.line', {
+    journal_id: bankJournal.id,
+    date: '2029-11-05',
+    payment_ref: 'Direct Unmatched Bank Line',
+    amount: 40,
+    company_id: 1,
+  }).db;
+  db = refreshReturnChecks(db, directRet.id);
+  const dIdx = read(db, 'account.return', directRet.id).checks.findIndex((c) => c.name === 'Bank Matching');
+  assert.throws(() => payReturn(db, directRet.id), /anomaly/i);
+  db = setReturnCheckReviewStatus(db, directRet.id, dIdx, 'reviewed', { isAdmin: false });
+  db = payReturn(db, directRet.id);
+  assert.equal(read(db, 'account.return', directRet.id).state, 'paid');
+});
+
+test('Finding 2: legacy earnings lines exclude tax-closing/settlement moves on custom returns while keeping ordinary reports unchanged', async () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const profitAcc = search(db, 'account.account').find((a) => (a.company_id ?? 1) === 1 && a.code === '450000')
+    ?? create(db, 'account.account', { code: '450992', name: 'Tax Rounding Profit', account_type: 'income_other', company_id: 1 });
+  if (profitAcc.db) db = profitAcc.db;
+  const lossAcc = search(db, 'account.account').find((a) => (a.company_id ?? 1) === 1 && a.code === '690000')
+    ?? create(db, 'account.account', { code: '690992', name: 'Tax Rounding Loss', account_type: 'expense', company_id: 1 });
+  if (lossAcc.db) db = lossAcc.db;
+
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const legacyReport = create(db, 'account.report', {
+    name: 'Legacy Earnings Return Report',
+    availability_condition: 'always',
+    date_scope: 'cumulative',
+    company_id: 1,
+    line_ids: [
+      { name: 'Current Year Earnings', code: 'CURR_EARN', sequence: 10, formula: 'earnings:current_year', sign: -1 },
+      { name: 'Prior Years Earnings', code: 'PRIOR_EARN', sequence: 20, formula: 'earnings:prior_years', sign: -1 },
+    ],
+  });
+  db = legacyReport.db;
+
+  const rt = create(db, 'account.return.type', {
+    name: 'Legacy Earnings Return Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: legacyReport.id,
+    payment_partner_id: vatType.payment_partner_id,
+    tax_payable_account_id: vatType.tax_payable_account_id,
+    tax_receivable_account_id: vatType.tax_receivable_account_id,
+    rounding_profit_account_id: profitAcc.id,
+    rounding_loss_account_id: lossAcc.id,
+  });
+  db = rt.db;
+
+  const saleTax = search(db, 'account.tax').find((t) => (t.company_id ?? 1) === 1 && t.type_tax_use === 'sale' && Number(t.amount) > 0);
+  const purchTax = search(db, 'account.tax').find((t) => (t.company_id ?? 1) === 1 && t.type_tax_use === 'purchase' && Number(t.amount) > 0);
+  const vatOutAccId = saleTax.invoice_repartition_line_ids.find((l) => l.repartition_type === 'tax').account_id;
+
+  let plan = search(db, 'account.analytic.plan').find((p) => (p.company_id ?? 1) === 1);
+  if (!plan) {
+    const createdPlan = create(db, 'account.analytic.plan', { name: 'Tax Plan', company_id: 1 });
+    db = createdPlan.db;
+    plan = read(db, 'account.analytic.plan', createdPlan.id);
+  }
+  const ana = create(db, 'account.analytic.account', { name: 'Tax Dept', plan_id: plan.id, company_id: 1 });
+  db = ana.db;
+
+  // Post 1000 sale (+140 VAT) and 500 purchase (+70 VAT) in 2026-03 with analytic allocation
+  const inv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2026-03-10',
+    invoice_line_ids: [{ name: 'Sale', qty: 1, price_unit: 1000, analytic_distribution: { [ana.id]: 100 }, ...taxSnapshot(saleTax) }],
+  });
+  db = postMove(inv.db, inv.id);
+
+  const bill = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2026-03-12',
+    vendor_bill_source_file: { name: 'bill.pdf', type: 'application/pdf', size: 9, data: 'data:application/pdf;base64,JVBERi0xLjQK' },
+    invoice_line_ids: [{ name: 'Expense', qty: 1, price_unit: 500, analytic_distribution: { [ana.id]: 100 }, ...taxSnapshot(purchTax) }],
+  });
+  db = postMove(bill.db, bill.id);
+
+  // Add 0.03 minor rounding discrepancy on output VAT (tax_zero keeps payable at 70.00 while ledger is 70.03 -> 0.03 rounding profit on filing)
+  db = postEntry(db, {
+    journal: 'MISC',
+    date: '2026-03-15',
+    company: 1,
+    ref: 'Rounding discrepancy',
+    lines: [
+      { account_id: vatOutAccId, credit: 0.03, tax_name: saleTax.name, tax_zero: true },
+      { account: '101401', debit: 0.03 },
+    ],
+  }).db;
+
+  const ret = create(db, 'account.return', {
+    name: 'Legacy Earnings Mar 2026',
+    type_id: rt.id,
+    company_id: 1,
+    date_from: '2026-03-01',
+    date_to: '2026-03-31',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+
+  const { configurableReport } = await import('./models/configurableReports.js');
+  const repObj = read(db, 'account.report', legacyReport.id);
+  const customBefore = evaluateReturnCustomReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' }, [1]);
+  const nextYearBefore = evaluateReturnCustomReport(db, repObj, { from: '2027-01-01', to: '2027-01-31' }, [1]);
+  const ordinaryBefore = configurableReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' });
+  const analyticBefore = configurableReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' }, null, {
+    analyticAccountIds: [ana.id],
+    excludeTaxClosing: true,
+  });
+
+  // File & pay return -> posts closing move with 0.03 rounding profit on profitAcc (income_other)
+  db = reviewReturn(db, ret.id);
+  db = submitReturn(db, ret.id);
+  db = payReturn(db, ret.id);
+
+  const closingMove = read(db, 'account.move', read(db, 'account.return', ret.id).closing_move_ids[0]);
+  assert.ok(closingMove.line_ids.some((l) => l.account_id === profitAcc.id && l.credit === 0.03));
+
+  const customAfter = evaluateReturnCustomReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' }, [1]);
+  const nextYearAfter = evaluateReturnCustomReport(db, repObj, { from: '2027-01-01', to: '2027-01-31' }, [1]);
+  const ordinaryAfter = configurableReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' });
+  const analyticAfter = configurableReport(db, repObj, { from: '2026-03-01', to: '2026-03-31' }, null, {
+    analyticAccountIds: [ana.id],
+    excludeTaxClosing: true,
+  });
+
+  // Custom return legacy earnings (current-year, prior-year, and analytic-filtered) stay unchanged after filing
+  assert.equal(customAfter[0].data.rows[0].values[0], customBefore[0].data.rows[0].values[0]);
+  assert.equal(nextYearAfter[0].data.rows[1].values[0], nextYearBefore[0].data.rows[1].values[0]);
+  assert.equal(analyticAfter.rows[0].values[0], analyticBefore.rows[0].values[0]);
+  // Ordinary financial report (without excludeTaxClosing) reflects the posted 0.03 rounding profit
+  assert.notEqual(ordinaryAfter.rows[0].values[0], ordinaryBefore.rows[0].values[0]);
+});
+
+test('Finding 3: automatic checks require matching evidence_key; replacing offending bill (same count) resets approval and blocks submit; migration 96 resets unkeyed anomalies', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+
+  const bill1 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-12-05',
+    invoice_line_ids: [{ qty: 1, price_unit: 100 }],
+  });
+  db = postMove(bill1.db, bill1.id);
+
+  const ret = create(db, 'account.return', {
+    name: 'Evidence Key Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2029-12-01',
+    date_to: '2029-12-31',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+  const initialBillCheck = read(db, 'account.return', ret.id).checks.find((c) => c.name === 'Bill attachments');
+  assert.ok(initialBillCheck.evidence_key, 'Automatic check stores deterministic evidence_key');
+  assert.equal(initialBillCheck.params.count, 1);
+
+  const billIdx = read(db, 'account.return', ret.id).checks.findIndex((c) => c.name === 'Bill attachments');
+  db = setReturnCheckReviewStatus(db, ret.id, billIdx, 'reviewed', { isAdmin: false });
+  db = reviewReturn(db, ret.id);
+  assert.equal(read(db, 'account.return', ret.id).state, 'reviewed');
+
+  // Refresh while evidence unchanged keeps approval
+  db = refreshReturnChecks(db, ret.id);
+  assert.equal(read(db, 'account.return', ret.id).checks[billIdx].review_status, 'reviewed');
+
+  // Attach file to bill1 and post unattached bill2 -> count is still 1, message identical, but evidence_key changes!
+  db = create(db, 'documents.document', {
+    name: 'Bill 1 Scan',
+    folder: 'finance',
+    company_id: 1,
+    res_model: 'account.move',
+    res_id: bill1.id,
+    file: 'JVBERi0xLjQK',
+  }).db;
+  const bill2 = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2029-12-10',
+    invoice_line_ids: [{ qty: 1, price_unit: 200 }],
+  });
+  db = postMove(bill2.db, bill2.id);
+
+  // Submission must be blocked even without refreshing first (both ORM and diffDb+applyDiff)
+  assert.throws(() => submitReturn(db, ret.id), /anomaly/i);
+  const forgedSubmit = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.return': db.records['account.return'].map((r) => (
+        r.id === ret.id ? { ...r, state: 'submitted' } : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedSubmit), { isAdmin: true }), /anomaly/i);
+
+  // Refreshing resets status to anomaly with new evidence_key; re-approving allows submission
+  db = refreshReturnChecks(db, ret.id);
+  const refreshedBillCheck = read(db, 'account.return', ret.id).checks.find((c) => c.name === 'Bill attachments');
+  assert.equal(refreshedBillCheck.params.count, 1);
+  assert.notEqual(refreshedBillCheck.evidence_key, initialBillCheck.evidence_key);
+  assert.equal(refreshedBillCheck.review_status, 'anomaly');
+
+  db = setReturnCheckReviewStatus(db, ret.id, billIdx, 'reviewed', { isAdmin: false });
+  db = submitReturn(db, ret.id);
+  assert.equal(read(db, 'account.return', ret.id).state, 'submitted');
+
+  // Multi-company return scope is part of evidence_key
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'Evidence Co 2', country: 'Egypt', vat: 'EG-CO2' });
+  db = c2.db;
+  const egypt = search(db, 'res.country').find((c) => c.name === 'Egypt');
+  const vatType2 = search(db, 'account.return.type').find((t) => t.company_id === c2.id && t.category === 'account_return');
+  const unit = create(db, 'account.tax.unit', {
+    name: 'Evidence Unit',
+    country_id: egypt.id,
+    vat: 'EG-UNIT-EV',
+    company_ids: [1, c2.id],
+    main_company_id: 1,
+    member_return_type_ids: [{ company_id: c2.id, type_id: vatType2.id }],
+  });
+  db = unit.db;
+  const singleScopeChecks = computeReturnChecks(db, { type_id: vatType.id, company_id: 1, date_from: '2029-12-01', date_to: '2029-12-31' });
+  const unitScopeChecks = computeReturnChecks(db, { type_id: vatType.id, company_id: 1, tax_unit_id: unit.id, date_from: '2029-12-01', date_to: '2029-12-31' });
+  assert.notEqual(
+    singleScopeChecks.find((c) => c.name === 'Company data').evidence_key,
+    unitScopeChecks.find((c) => c.name === 'Company data').evidence_key,
+  );
+
+  // Migration 96 / legacy data without evidence_key behaves safely: unkeyed anomaly approval does not carry over
+  const legacyDb = {
+    ...db,
+    schema_version: 95,
+    records: {
+      ...db.records,
+      'account.return': [
+        ...(db.records['account.return'] ?? []),
+        {
+          id: 9876,
+          name: 'Migrated Legacy Return',
+          type_id: vatType.id,
+          company_id: 1,
+          date_from: '2029-12-01',
+          date_to: '2029-12-31',
+          state: 'reviewed',
+          checks: [
+            {
+              name: 'Bill attachments',
+              status: 'failed',
+              review_status: 'reviewed',
+              message: '{count} posted vendor bill(s) without attachment',
+              params: { count: 1 },
+            },
+            {
+              name: 'Draft Entries',
+              status: 'warning',
+              message: '{count} draft entries found',
+              params: { count: 1 },
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const migrated = migrate(legacyDb, SCHEMA_VERSION);
+  const migRet = read(migrated, 'account.return', 9876);
+  assert.equal(migRet.checks[1].review_status, 'anomaly');
+  // Unkeyed 'reviewed' on Bill attachments does not match computed check -> submission blocked and refresh resets to anomaly
+  assert.throws(() => submitReturn(migrated, 9876), /anomaly/i);
+  const migRefreshed = refreshReturnChecks(migrated, 9876);
+  assert.equal(
+    read(migRefreshed, 'account.return', 9876).checks.find((c) => c.name === 'Bill attachments').review_status,
+    'anomaly',
+  );
+});
+
+test('Finding 4: both custom-return XLSX exports use per-section cellTypes and keep headings and checks as explicit text in worksheet XML', async () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2030-01-10',
+    lines: [
+      { account: '101401', debit: 250 },
+      { account: '400000', credit: 250 },
+    ],
+  }).db;
+  // Draft entry so Checks table has numeric-looking count in details
+  db = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2030-01-12',
+    invoice_line_ids: [{ qty: 1, price_unit: 99 }],
+  }).db;
+
+  const createSec = (name, columns, code, formula) => {
+    const rep = create(db, 'account.report', {
+      name,
+      availability_condition: 'always',
+      column_ids: columns,
+    });
+    db = rep.db;
+    const line = create(db, 'account.report.line', {
+      report_id: rep.id,
+      name: `${name} Line`,
+      code,
+      company_id: 1,
+    });
+    db = line.db;
+    db = create(db, 'account.report.expression', {
+      report_line_id: line.id,
+      label: 'c1',
+      engine: 'account_codes',
+      formula,
+      company_id: 1,
+    }).db;
+    db = create(db, 'account.report.expression', {
+      report_line_id: line.id,
+      label: 'c2',
+      engine: 'account_codes',
+      formula,
+      company_id: 1,
+    }).db;
+    return rep.id;
+  };
+
+  // Section 1: col1 is string (text), col2 is monetary (number)
+  const sec1Id = createSec(
+    'Section One Text First',
+    [
+      { name: 'Code Col', expression_label: 'c1', figure_type: 'string', sequence: 10 },
+      { name: 'Amount Col', expression_label: 'c2', figure_type: 'monetary', sequence: 20 },
+    ],
+    'S1L1',
+    '101401',
+  );
+  // Section 2: col1 is monetary (number), col2 is string (text) - opposite types in same positions!
+  const sec2Id = createSec(
+    'Section Two Money First',
+    [
+      { name: 'Amount Col 2', expression_label: 'c1', figure_type: 'monetary', sequence: 10 },
+      { name: 'Code Col 2', expression_label: 'c2', figure_type: 'string', sequence: 20 },
+    ],
+    'S2L1',
+    '101401',
+  );
+
+  const compRep = create(db, 'account.report', {
+    name: 'Mixed Types Composite',
+    availability_condition: 'always',
+    use_sections: true,
+    section_report_ids: [sec1Id, sec2Id],
+  });
+  db = compRep.db;
+  const rt = create(db, 'account.return.type', {
+    name: 'Mixed Types Return Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: compRep.id,
+  });
+  db = rt.db;
+  const ret = create(db, 'account.return', {
+    name: 'Mixed Types Jan 2030',
+    type_id: rt.id,
+    company_id: 1,
+    date_from: '2030-01-01',
+    date_to: '2030-01-31',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+  const retRec = read(db, 'account.return', ret.id);
+
+  const extractCellMap = (xlsxBytes) => {
+    const { files } = parseZip(xlsxBytes);
+    const xml = new TextDecoder().decode(files['xl/worksheets/sheet1.xml'].data);
+    const cells = new Map();
+    const cellRegex = /<c\b([^/>]*)\/>|<c\b([^>]*)>([\s\S]*?)<\/c>/gi;
+    let m;
+    while ((m = cellRegex.exec(xml)) !== null) {
+      const attrs = m[1] ?? m[2] ?? '';
+      const body = m[3] ?? '';
+      const ref = attrs.match(/\br="([A-Z]+\d+)"/i)?.[1];
+      const isStr = /\bt="inlineStr"/.test(attrs);
+      const tVal = body.match(/<is><t>([\s\S]*?)<\/t><\/is>/)?.[1] ?? null;
+      const vVal = body.match(/<v>([\s\S]*?)<\/v>/)?.[1] ?? null;
+      if (ref) cells.set(ref, { isStr, tVal, vVal, attrs });
+    }
+    return cells;
+  };
+
+  // 1. Export All XLSX (exportReturnAllXlsx)
+  const allBytes = exportReturnAllXlsx(db, retRec);
+  const allCells = extractCellMap(allBytes);
+  // Row 1: Sec 1 header, Row 2: Sec 1 data ('250' text in B2, 250 numeric in C2)
+  assert.equal(allCells.get('A1').isStr, true);
+  assert.equal(allCells.get('B1').isStr, true);
+  assert.equal(allCells.get('C1').isStr, true);
+  assert.equal(allCells.get('B2').isStr, true);
+  assert.equal(allCells.get('B2').tVal, '250');
+  assert.equal(allCells.get('C2').isStr, false);
+  assert.equal(allCells.get('C2').vVal, '250');
+  // Row 4: Sec 2 heading (all text), Row 5: Sec 2 data (250 numeric in B5, '250' text in C5)
+  assert.equal(allCells.get('A4').isStr, true);
+  assert.equal(allCells.get('B4').isStr, true);
+  assert.equal(allCells.get('C4').isStr, true);
+  assert.equal(allCells.get('B5').isStr, false);
+  assert.equal(allCells.get('B5').vVal, '250');
+  assert.equal(allCells.get('C5').isStr, true);
+  assert.equal(allCells.get('C5').tVal, '250');
+  // Row 7: Checks heading, Rows 8+: Checks rows (all explicit text)
+  assert.equal(allCells.get('A7').isStr, true);
+  assert.equal(allCells.get('B7').isStr, true);
+  assert.equal(allCells.get('C7').isStr, true);
+  assert.equal(allCells.get('D7').isStr, true);
+  for (let r = 8; r <= 13; r += 1) {
+    for (const col of ['A', 'B', 'C', 'D']) {
+      assert.equal(allCells.get(`${col}${r}`).isStr, true, `Check cell ${col}${r} must be text`);
+    }
+  }
+
+  // 2. TaxReportTable Export XLSX button
+  const { makeEl } = setupDom();
+  const origCreateEl = globalThis.document.createElement;
+  const origCreateNs = globalThis.document.createElementNS;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+  let capturedBlob = null;
+  globalThis.document.createElementNS = (_ns, tag) => makeEl(tag);
+  globalThis.document.createElement = (tag) => {
+    const el = makeEl(tag);
+    el.click = () => {};
+    return el;
+  };
+  URL.createObjectURL = (blob) => {
+    capturedBlob = blob;
+    return 'blob:tax-report-export';
+  };
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const { TaxReportTable } = await import('./views/Reports.jsx');
+    const React = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const host = makeEl('div');
+    host.ownerDocument = globalThis.document;
+    const root = createRoot(host);
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(TaxReportTable, {
+          db,
+          period: { from: '2030-01-01', to: '2030-01-31', company_id: 1 },
+          returnRecord: retRec,
+        }));
+      });
+      const exportBtn = find(host, (n) => n.tagName === 'BUTTON' && textOf(n).trim() === 'Export XLSX');
+      assert.ok(exportBtn);
+      await React.act(async () => props(exportBtn).onClick());
+      assert.ok(capturedBlob, 'Export XLSX clicked and generated a Blob');
+      const reportBytes = new Uint8Array(await capturedBlob.arrayBuffer());
+      const reportCells = extractCellMap(reportBytes);
+
+      assert.equal(reportCells.get('B2').isStr, true);
+      assert.equal(reportCells.get('B2').tVal, '250');
+      assert.equal(reportCells.get('C2').isStr, false);
+      assert.equal(reportCells.get('C2').vVal, '250');
+      assert.equal(reportCells.get('A4').isStr, true);
+      assert.equal(reportCells.get('B4').isStr, true);
+      assert.equal(reportCells.get('C4').isStr, true);
+      assert.equal(reportCells.get('B5').isStr, false);
+      assert.equal(reportCells.get('B5').vVal, '250');
+      assert.equal(reportCells.get('C5').isStr, true);
+      assert.equal(reportCells.get('C5').tVal, '250');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  } finally {
+    globalThis.document.createElement = origCreateEl;
+    globalThis.document.createElementNS = origCreateNs;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
 });

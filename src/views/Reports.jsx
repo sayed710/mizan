@@ -47,7 +47,7 @@ import { CashflowAnalysis } from './CashflowAnalysis.jsx';
 import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 import { ConfigurableReportPage, configurableReportExportRows } from './ConfigurableReport.jsx';
 import { formatReportColumnValue, NUMERIC_FIGURE_TYPES } from '../models/configurableReports.js';
-import { evaluateReturnCustomReport, resolveReturnCustomReport } from '../models/taxreturn.js';
+import { evaluateReturnCustomReport, resolveReturnCustomReport, sectionXlsxColumnTypes } from '../models/taxreturn.js';
 
 // Periods are defined in reportNavigation.js and re-exported above.
 
@@ -336,24 +336,30 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
       companyIds = returnCompanies(db, returnRecord || period);
     } catch { /* fallback */ }
     const sections = evaluateReturnCustomReport(db, customReport, period, companyIds);
-    const exportRows = sections.flatMap((sec, idx) => {
+    const exportRows = [];
+    const exportCellTypes = [];
+    sections.forEach((sec, idx) => {
       const secRows = configurableReportExportRows(sec.data);
-      if (sections.length === 1) return secRows;
-      const head = [t(sec.section?.name ?? customReport.name), ...(secRows[0]?.slice(1) ?? [])];
-      return [...(idx > 0 ? [[]] : []), head, ...secRows.slice(1)];
+      const secColTypes = sectionXlsxColumnTypes(sec.data);
+      const head = sections.length === 1
+        ? (secRows[0] ?? [])
+        : [t(sec.section?.name ?? customReport.name), ...(secRows[0]?.slice(1) ?? [])];
+      if (sections.length > 1 && idx > 0) {
+        exportRows.push([]);
+        exportCellTypes.push([]);
+      }
+      exportRows.push(head);
+      exportCellTypes.push(head.map(() => 'text'));
+      for (const dataRow of secRows.slice(1)) {
+        exportRows.push(dataRow);
+        exportCellTypes.push(dataRow.map((_, cIdx) => secColTypes[cIdx] ?? 'text'));
+      }
     });
-    const firstData = sections[0]?.data;
-    const xlsxColTypes = [
-      'text',
-      ...(firstData?.columnMeta
-        ? firstData.columnMeta.map((col) => (['monetary', 'integer', 'float'].includes(col.figure_type ?? 'monetary') ? 'number' : 'text'))
-        : (firstData?.headers ?? []).map(() => 'number')),
-    ];
     return (
       <div className="list-wrap">
         <div className="row" style={{ marginBottom: 8 }}>
           <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, exportRows)}>{t('Export CSV')}</button>
-          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, columnTypes: xlsxColTypes })}>{t('Export XLSX')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, cellTypes: exportCellTypes })}>{t('Export XLSX')}</button>
         </div>
         {sections.map((sec, sIdx) => {
           const data = sec.data;
