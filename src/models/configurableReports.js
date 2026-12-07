@@ -17,6 +17,7 @@ import {
   weighted,
 } from './ledger.js';
 import { addDays, today } from './common.js';
+import { isNonTaxSettlementItem } from './finance.js';
 import { reportingBookedAmount } from './money.js';
 import { distributionOfLine, normalizeDistribution } from './analyticplus.js';
 import { companyFilter } from './company.js';
@@ -450,11 +451,13 @@ export function targetCompanyIds(db, report, group, options) {
   return [report.company_id];
 }
 
-function resolveReportItems(db, report, period, companies, { analyticAccountIds, reviewMode } = {}) {
+function resolveReportItems(db, report, period, companies, { analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing } = {}) {
   const effective = effectiveReportPeriod(report, period);
   const modeFilter = reviewMode ? { reviewMode } : {};
-  const raw = companies.flatMap((companyId) => journalItems(db, { ...effective, company_id: companyId, ...modeFilter }));
-  const scoped = report.exclude_closing ? raw.filter((item) => !item.is_closing) : raw;
+  const dateFilter = (useTaxableSupplyDate || period?.useTaxableSupplyDate) ? { useTaxableSupplyDate: true } : {};
+  const raw = companies.flatMap((companyId) => journalItems(db, { ...effective, company_id: companyId, ...modeFilter, ...dateFilter }));
+  let scoped = report.exclude_closing ? raw.filter((item) => !item.is_closing) : raw;
+  if (excludeTaxClosing || period?.excludeTaxClosing) scoped = scoped.filter(isNonTaxSettlementItem);
   if (!analyticAccountIds?.length) return scoped;
   return report.date_scope === 'cumulative'
     ? analyticMoveItems(scoped, analyticAccountIds, db)
@@ -475,9 +478,11 @@ function addEarningsAccounts(target, detail) {
 }
 
 /** Collect weighted analytic P&L offset lines for a single fiscal earnings filter window. */
-function pnlOffsetsForFilter(db, filter, { includeClosing, weight, analyticAccountIds }) {
+function pnlOffsetsForFilter(db, filter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing = false }) {
   if (!analyticAccountIds?.length) return [];
-  const items = analyticMoveItems(journalItems(db, { ...filter, includeClosing }), analyticAccountIds, db);
+  let rawItems = journalItems(db, { ...filter, includeClosing });
+  if (excludeTaxClosing) rawItems = rawItems.filter(isNonTaxSettlementItem);
+  const items = analyticMoveItems(rawItems, analyticAccountIds, db);
   return weighted(items, weight).filter(
     (item) => item.analytic_offset && isIncomeOrExpenseAccount(read(db, 'account.account', item.account_id)),
   );
@@ -497,22 +502,24 @@ function applyEarningsOffsets(db, offsets, net, targetAccounts) {
   return net;
 }
 
-function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode } = {}) {
+function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode, excludeTaxClosing = false, useTaxableSupplyDate = false } = {}) {
   const effective = effectiveReportPeriod(report, period);
   const reportDate = effective.to || today();
   const includeClosing = !report.exclude_closing;
   const modeFilter = reviewMode ? { reviewMode } : {};
+  const dateFilter = (useTaxableSupplyDate || period?.useTaxableSupplyDate) ? { useTaxableSupplyDate: true } : {};
+  const excludeTax = Boolean(excludeTaxClosing || period?.excludeTaxClosing);
   let currentYear = 0;
   let priorYears = 0;
   const currentAccounts = new Map();
   const priorAccounts = new Map();
-  const offsetOpts = { includeClosing, weight, analyticAccountIds };
+  const offsetOpts = { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax };
   for (const cId of companies) {
     const yearStart = fiscalYearStart(db, reportDate, cId);
-    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter };
-    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter };
-    const current = profitAndLoss(db, currentFilter, { includeClosing, weight, analyticAccountIds });
-    const prior = profitAndLoss(db, priorFilter, { includeClosing, weight, analyticAccountIds });
+    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter, ...dateFilter };
+    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter, ...dateFilter };
+    const current = profitAndLoss(db, currentFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
+    const prior = profitAndLoss(db, priorFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
     addEarningsAccounts(currentAccounts, current.detail);
     addEarningsAccounts(priorAccounts, prior.detail);
     currentYear = applyEarningsOffsets(db, pnlOffsetsForFilter(db, currentFilter, offsetOpts), round(currentYear + current.net), currentAccounts);
@@ -577,7 +584,9 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     : db;
   const analyticIds = options?.analyticAccountIds;
   const reviewMode = reportReviewMode(period, options);
-  const items = resolveReportItems(evalDb, report, period, companies, { analyticAccountIds: analyticIds, reviewMode });
+  const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
+  const excludeTaxClosing = Boolean(options.excludeTaxClosing || period?.excludeTaxClosing);
+  const items = resolveReportItems(evalDb, report, period, companies, { analyticAccountIds: analyticIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing });
   const reportColumns = options.reportColumns ?? (report.id != null ? reportColumnsFor(db, report.id) : []);
   const hasReportColumns = reportColumns.length > 0;
   const columns = hasReportColumns
@@ -602,7 +611,7 @@ export function configurableReportLegacy(db, report, period, group = null, optio
       bucket,
       accountRows: balances(evalDb, weightedItems),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode }) : null,
+      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate }) : null,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));
@@ -717,13 +726,15 @@ export function configurableReport(db, report, period, group = null, options = {
   }
   const companies = targetCompanyIds(db, report, group, options);
   const reviewMode = reportReviewMode(period, options);
-  const items = resolveReportItems(db, report, period, companies, { analyticAccountIds: options.analyticAccountIds, reviewMode });
+  const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
+  const excludeTaxClosing = Boolean(options.excludeTaxClosing || period?.excludeTaxClosing);
+  const items = resolveReportItems(db, report, period, companies, { analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing });
   const columns = hasReportColumns
     ? reportColumns.map((col) => col.expression_label)
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const evalColumns = hasReportColumns ? ['balance'] : columns;
   const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: options.analyticAccountIds }) : [{ key: 'all', label: '', weight: () => 1 }];
-  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, deferHideIfZero: true, includeAccountBreakdown: true };
+  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, deferHideIfZero: true, includeAccountBreakdown: true };
   const caches = buckets.map(() => new Map());
   const evaluated = buckets.map((bucket, index) => evalColumns.map((column, colIdx) => evaluateStoredReport(db, report, period, { ...evalOptions, column, itemCache: caches[index], weight: group ? bucket.weight : null, skipValidation: index > 0 || colIdx > 0 })));
   const rawLines = evaluated[0]?.[0] ?? evaluateStoredReport(db, report, period, evalOptions);

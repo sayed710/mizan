@@ -30,7 +30,7 @@ import { defaultCashFlowActivity } from './models/reports.js';
 import { normalizeReconcileRule } from './models/reconcile.js';
 import { ensureStatementReports, migrateStatementGrowthDirections } from './models/statementReports.js';
 import { deferredEntryTypeForKind, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod } from './models/deferred.js';
-import { formatTaxReturnName } from './models/taxreturn.js';
+import { defaultCheckReviewStatus, formatTaxReturnName } from './models/taxreturn.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
@@ -2808,6 +2808,55 @@ function migrateAccountReportStructureDefaults(db) {
   return changed ? { ...db, records: { ...db.records, 'account.report': nextReports } } : db;
 }
 MIGRATIONS.push({ version: 95, name: 'accounting-report-structure-defaults', up: migrateAccountReportStructureDefaults });
+export function migrateTaxReturnChecksAndTypes(db) {
+  let nextDb = db;
+  const types = db?.records?.['account.return.type'];
+  if (Array.isArray(types)) {
+    let typeChanged = false;
+    const nextTypes = types.map((t) => {
+      if (!t || (t.report_id !== undefined && t.country_id !== undefined)) return t;
+      typeChanged = true;
+      return {
+        ...t,
+        report_id: t.report_id ?? null,
+        country_id: t.country_id ?? null,
+      };
+    });
+    if (typeChanged) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.return.type': nextTypes } };
+  }
+
+  const returns = db?.records?.['account.return'];
+  if (Array.isArray(returns)) {
+    let retChanged = false;
+    const nextReturns = returns.map((ret) => {
+      if (!ret) return ret;
+      let changed = false;
+      const patch = {};
+      if (ret.is_completed === undefined) {
+        patch.is_completed = false;
+        changed = true;
+      }
+      if (Array.isArray(ret.checks)) {
+        let checkChanged = false;
+        const nextChecks = ret.checks.map((c) => {
+          if (!c || typeof c !== 'object' || c.review_status != null) return c;
+          checkChanged = true;
+          return { ...c, review_status: defaultCheckReviewStatus(c.status) };
+        });
+        if (checkChanged) {
+          patch.checks = nextChecks;
+          changed = true;
+        }
+      }
+      if (!changed) return ret;
+      retChanged = true;
+      return { ...ret, ...patch };
+    });
+    if (retChanged) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.return': nextReturns } };
+  }
+  return nextDb;
+}
+MIGRATIONS.push({ version: 96, name: 'tax-return-check-review-status', up: migrateTaxReturnChecksAndTypes });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

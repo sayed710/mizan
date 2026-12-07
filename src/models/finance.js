@@ -1437,11 +1437,14 @@ function selectedTaxIdSet(db, period) {
 }
 
 /** Enable draft-invoice line calculation when a tax report includes draft moves, and select by Taxable Supply Date when set. */
-const taxPeriodWithDrafts = (period = {}) => ({
+export const taxPeriodWithDrafts = (period = {}) => ({
   ...period,
   useTaxableSupplyDate: true,
   includeDraftInvoices: period?.includeDraftInvoices ?? ['all', 'draft'].includes(period?.reviewMode),
 });
+
+/** Whether a journal item is regular activity rather than a tax return closing or tax settlement entry. */
+export const isNonTaxSettlementItem = (line) => Boolean(line && !line.is_tax_closing && !line.is_tax_payment);
 
 /** Posted journal items on tax accounts in the period, with their side and signed tax (output credit / input debit positive). */
 export function taxItems(db, period) {
@@ -1453,7 +1456,7 @@ export function taxItems(db, period) {
   const selectedTaxes = selectedTaxIdSet(db, period);
   const whTaxIds = new Set((db.records['account.tax'] ?? []).filter((t) => t.is_withholding_tax).map((t) => Number(t.id)));
   return journalItems(db, taxPeriodWithDrafts(period)).flatMap((l) => {
-    if (l.is_closing || l.is_tax_closing || l.is_tax_payment || isNonZeroBaseGridLine(l)) return [];
+    if (l.is_closing || !isNonTaxSettlementItem(l) || isNonZeroBaseGridLine(l)) return [];
     if (l.tax_id != null && l.tax_id !== '' && whTaxIds.has(Number(l.tax_id))) return [];
     if (selectedTaxes && (l.tax_id == null || !selectedTaxes.has(Number(l.tax_id)))) return [];
     const move = l.tax_name && moves.get(l.move_id);

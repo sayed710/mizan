@@ -250,8 +250,9 @@ test('global locks block forged entries and tax submission until unlocked', asyn
     const admin = client(url);
     assert.equal((await admin('POST', '/api/login', { login: 'admin', password: PASSWORD })).status, 200);
     let db = (await admin('GET', '/api/db')).body;
-    const type = search(db, 'account.return.type')[0];
-    const ret = create(db, 'account.return', { name: 'HTTP VAT', type_id: type.id, company_id: 1, date_from: '2020-03-01', date_to: '2020-03-31' });
+    const prepped = write(db, 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
+    const type = search(prepped, 'account.return.type')[0];
+    const ret = create(prepped, 'account.return', { name: 'HTTP VAT', type_id: type.id, company_id: 1, date_from: '2020-03-01', date_to: '2020-03-31' });
     const review = models['account.return'].form.buttons.find((b) => b.label === 'Review');
     const reviewed = review.run(ret.db, read(ret.db, 'account.return', ret.id)).db;
     const setup = write(reviewed, 'res.company', 1, { lock_date: '2020-03-31' });

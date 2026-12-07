@@ -155,7 +155,7 @@ test('pcl: tax_lock_date isolates per company and guards only taxable moves', ()
 });
 
 test('pcl: tax return submit and reset update tax_lock_date on res.company', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const made = create(db, 'account.return', {
     name: 'Q1 Return',
@@ -290,7 +290,7 @@ test('pcl: migration 35 migrates legacy global settings to res.company with unpl
 
   const migrated = migrate(legacyDb);
   assert.equal(migrated.schema_version, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 95);
+  assert.equal(migrated.schema_version, 96);
 
   // Company 1 has migrated values
   const comp1 = read(migrated, 'res.company', 1);
@@ -328,14 +328,14 @@ test('pcl: migration 35 migrates legacy global settings to res.company with unpl
 
   // Migration is idempotent
   const twice = migrate(migrated);
-  assert.equal(twice.schema_version, 95);
+  assert.equal(twice.schema_version, 96);
   assert.equal(read(twice, 'res.company', 1).lock_date, '2025-06-30');
   assert.equal(read(twice, 'res.company', 1).tax_lock_date, '2025-02-28');
 });
 
 test('pcl: tax unit return submit updates tax_lock_date across all member companies', () => {
-  let db = seed();
-  const c2 = createCompany(db, { name: 'Unit Member Two' });
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
+  const c2 = createCompany(db, { name: 'Unit Member Two', vat: 'EG-TAX-002', country: 'Egypt' });
   db = c2.db;
   const type = search(db, 'account.return.type')[0];
   const c2Type = create(db, 'account.return.type', {
@@ -395,7 +395,7 @@ test('pcl: settings UI company resolution and writing per-company lock dates and
 });
 
 test('pcl: lowering the company tax lock below a submitted return keeps that period locked for taxed entries', () => {
-  let db = seed();
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TAX-001', country: 'Egypt' });
   const type = search(db, 'account.return.type')[0];
   const made = create(db, 'account.return', { name: 'Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
   db = submitReturn(reviewReturn(made.db, made.id), made.id);
