@@ -284,8 +284,35 @@ export function postBatch(db, batch) {
     const createdPayment = search(next, 'account.payment').find((p) => p.move_id === entryId);
     return { ...line, check_number: isCheck ? (line.check_number ?? createdPayment?.check_number ?? null) : null, payment_id: createdPayment?.id, cancelled: false };
   });
-  const prefix = batch.batch_type === 'inbound' ? 'BATCH-IN/' : 'BATCH-OUT/';
-  const name = batch.name && batch.name !== 'New' ? batch.name : nextName(next, 'account.batch.payment', prefix);
+  const companyRec = read(next, 'res.company', company);
+  const useCompanyBatchSeq = Boolean(companyRec?.batch_payment_sequence_prefix || companyRec?.batch_payment_sequence_next_number != null);
+  const prefix = useCompanyBatchSeq && companyRec?.batch_payment_sequence_prefix
+    ? companyRec.batch_payment_sequence_prefix
+    : (batch.batch_type === 'inbound' ? 'BATCH-IN/' : 'BATCH-OUT/');
+  let name;
+  if (batch.name && batch.name !== 'New') {
+    name = batch.name;
+  } else if (useCompanyBatchSeq) {
+    const minNext = Number.isSafeInteger(Number(companyRec?.batch_payment_sequence_next_number)) && Number(companyRec.batch_payment_sequence_next_number) >= 1
+      ? Number(companyRec.batch_payment_sequence_next_number)
+      : 1;
+    const allBatches = next.records['account.batch.payment'] ?? [];
+    const existingNames = new Set(allBatches.map((b) => b.name).filter(Boolean));
+    const usedMax = allBatches
+      .filter((b) => (b.company_id ?? 1) === company && b.name?.startsWith(prefix))
+      .map((b) => Number(b.name.slice(prefix.length)))
+      .filter(Number.isSafeInteger)
+      .reduce((m, n) => Math.max(m, n), 0);
+    let seqNum = Math.max(minNext, usedMax + 1);
+    name = `${prefix}${String(seqNum).padStart(5, '0')}`;
+    while (existingNames.has(name)) {
+      seqNum += 1;
+      name = `${prefix}${String(seqNum).padStart(5, '0')}`;
+    }
+    next = write(next, 'res.company', company, { batch_payment_sequence_next_number: seqNum + 1 });
+  } else {
+    name = nextName(next, 'account.batch.payment', prefix);
+  }
   const sepaFile = sepa ? generateSepaFile(next, { ...batch, name, company_id: company, lines: linked }).content : null;
   return write(next, 'account.batch.payment', batch.id, {
     ...(sepa ? { sepa_file: sepaFile } : {}),

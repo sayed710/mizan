@@ -1967,7 +1967,12 @@ export function postTaxReturnClosing(db, returnId) {
   let next = db;
   const ids = [];
   for (const { company, lines, sourceRefs } of specs) {
-    const entry = postEntry(next, { journal: 'MISC', date: ret.date_to, ref: `Tax Closing: ${ret.name}`, lines, company, tax_return_id: ret.id });
+    const comp = read(next, 'res.company', company);
+    const customJournal = comp?.account_tax_return_journal_id ? read(next, 'account.journal', comp.account_tax_return_journal_id) : null;
+    const journalArg = customJournal && customJournal.active !== false && customJournal.type === 'general' && (!customJournal.company_id || customJournal.company_id === company)
+      ? { journal_id: customJournal.id }
+      : { journal: 'MISC' };
+    const entry = postEntry(next, { ...journalArg, date: ret.date_to, ref: `Tax Closing: ${ret.name}`, lines, company, tax_return_id: ret.id });
     next = { ...entry.db, records: { ...entry.db.records, 'account.move': entry.db.records['account.move'].map((move) =>
       move.id === entry.id ? { ...move, tax_closing_lines: sourceRefs } : move) } };
     ids.push(entry.id);

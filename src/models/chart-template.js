@@ -1,6 +1,6 @@
 import { accountCode, accountInCompany, codeForUniqueness } from './account-company.js';
 import { create, read, write } from '../orm.js';
-import { CHART, JOURNALS, isLiquidityJournal } from './ledger.js';
+import { CHART, JOURNALS, isLiquidityJournal, nextPrefixedAccountCode } from './ledger.js';
 import { defaultCashFlowActivity } from './reports.js';
 import { ensurePaymentMethods } from './paymentmethod.js';
 import { countryIdFor } from './country.js';
@@ -124,7 +124,7 @@ const INDIRECT_CHART_TAGS = {
  * fiscal positions, and payment terms) on `companyId`.
  * When `legacy` is true, reproduces the exact initial seed data for company 1.
  */
-export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true, template = 'eg', previousTemplate = undefined } = {}) {
+export function installChartTemplate(db, companyId = 1, { legacy = false, includeChart = true, includeTerms = true, template = 'eg', previousTemplate = undefined, bankCodePrefix = null, cashCodePrefix = null } = {}) {
   if (!isValidChartTemplate(template)) throw new Error('Select a valid fiscal localization package');
   const cfg = CHART_TEMPLATE_CONFIG[template];
   const scopedModels = new Set(['account.account', 'account.journal', 'account.tax', 'account.tax.group', 'account.fiscal.position', 'account.payment.term']);
@@ -160,10 +160,16 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
     // The demo chart tags loans payable as financing explicitly; every other account follows its type.
     const chartActivity = { '260000': 'financing' };
     CHART.forEach(([code, name, account_type, key]) => {
+      const customPrefix = !legacy && key === 'liquidity_bank' && bankCodePrefix
+        ? String(bankCodePrefix).trim()
+        : !legacy && key === 'liquidity_cash' && cashCodePrefix
+          ? String(cashCodePrefix).trim()
+          : '';
       const existing = !legacy && (db.records['account.account'] ?? []).find((a) => (codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)) === code && accountInCompany(a, companyId, { allowShared: false }));
+      const resolvedCode = customPrefix && !existing ? nextPrefixedAccountCode(db, companyId, customPrefix) : code;
       const indirectIds = (INDIRECT_CHART_TAGS[code] ?? []).flatMap((tagName) => indirectTagsByName.get(tagName) ?? []);
       const id = existing ? existing.id : add('account.account', {
-        code, name, account_type,
+        code: resolvedCode, name, account_type,
         ...(account_type === 'asset_fixed' ? { create_asset: 'draft' } : {}),
         // The outstanding receipts/payments accounts back the company control fields that must be reconcilable;
         // a company created from the template also gets a reconcilable bank suspense account.

@@ -71,6 +71,7 @@ export function canChangePeriod(lines = [], db = null) {
 export function defaultAutomaticJournalId(db, companyId, kind = 'general') {
   const company = read(db, 'res.company', companyId ?? 1);
   const candidates = [
+    company?.automatic_entry_default_journal_id,
     kind === 'expense' ? company?.deferred_expense_journal_id : kind === 'income' ? company?.deferred_revenue_journal_id : null,
     company?.default_general_journal_id,
     ...search(db, 'account.journal')
@@ -84,18 +85,36 @@ export function defaultAutomaticJournalId(db, companyId, kind = 'general') {
   return null;
 }
 
+const itemDateOf = (it) => it?.moveDate ?? it?.move?.date ?? it?.move?.invoice_date ?? it?.date ?? null;
+
+/** Resolve the default deferral or accrual balance-sheet account for Change Period (`mode` or date < source date). */
+export function defaultChangePeriodAccountId(db, companyId, side, { date = null, lines = [], mode = null } = {}) {
+  if (side !== 'income' && side !== 'expense') return null;
+  const company = read(db, 'res.company', companyId ?? 1);
+  const isAccrual = mode === 'accrual'
+    || (mode !== 'deferral' && Boolean(date) && lines.some((it) => {
+      const srcDate = itemDateOf(it);
+      return Boolean(srcDate) && date < srcDate;
+    }));
+  if (isAccrual) {
+    const accrualId = company?.[side === 'income' ? 'revenue_accrual_account_id' : 'expense_accrual_account_id'];
+    if (accrualId) return accrualId;
+  }
+  return company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'] ?? null;
+}
+
 /** Compute default wizard values (`date`, `journalId`, `accountId`, `percentage`) for the current selection. */
-export function automaticEntryDefaults(db, lines = [], action = '') {
+export function automaticEntryDefaults(db, lines = [], action = '', options = {}) {
   const companyId = lines.length ? itemCompanyId(lines[0]) : (db?.settings?.current_company_id ?? 1);
-  const company = read(db, 'res.company', companyId);
+  const targetDate = options.date ?? today();
   const side = action === 'Change Period' && lines.length && isIncomeOrExpenseAccount(itemAccount(lines[0], db))
     ? accountSide(itemAccount(lines[0], db))
     : 'general';
   const accountId = action === 'Change Period' && (side === 'income' || side === 'expense')
-    ? (company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'] ?? '')
+    ? (defaultChangePeriodAccountId(db, companyId, side, { date: targetDate, lines, mode: options.mode ?? null }) ?? '')
     : '';
   return {
-    date: today(),
+    date: targetDate,
     journalId: defaultAutomaticJournalId(db, companyId, side) ?? '',
     accountId: accountId ? String(accountId) : '',
     percentage: '100',
@@ -317,7 +336,7 @@ export function moveToAccount(db, selections, { destinationAccountId, date = tod
  * Creates the adjusting entry on each source date and its reversal/recognition entry on `date`,
  * using `percentage` (0 < percentage <= 100) and `accountId` (accrual/deferral account).
  */
-export function changePeriod(db, selections, { date = today(), percentage = 100, accountId = null, journalId = null } = {}) {
+export function changePeriod(db, selections, { date = today(), percentage = 100, accountId = null, journalId = null, mode = null } = {}) {
   const { items, companyId } = resolvePostedSingleCompanyItems(db, selections);
   if (items.some((it) => !isIncomeOrExpenseAccount(it.account))) {
     throw new Error('This wizard is only meant for income and expense accounts.');
@@ -332,8 +351,7 @@ export function changePeriod(db, selections, { date = today(), percentage = 100,
   if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
     throw new Error('Percentage must be greater than 0 and at most 100');
   }
-  const company = read(db, 'res.company', companyId);
-  const resolvedAccountId = accountId || company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'];
+  const resolvedAccountId = accountId || defaultChangePeriodAccountId(db, companyId, side, { date, lines: items, mode });
   if (!resolvedAccountId) throw new Error('Select an accrual account');
   const accrualAcc = resolveCompanyTargetAccount(
     db,

@@ -236,12 +236,26 @@ export function formatTaxReturnName(typeName, dateFrom, dateTo) {
   return typeName || '';
 }
 
+/** Compute the tax-return reminder due date in the month following `dateTo` using `reminderDay` (1-28). */
+export function taxReturnReminderDeadline(dateTo, reminderDay) {
+  const [year, month] = String(dateTo).split('-').map(Number);
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-${String(reminderDay).padStart(2, '0')}`;
+}
+
 /** Create missing returns for each period up to today for return type `typeId`. */
 export function generateReturns(db, typeId) {
   let nextDb = ensureReturnTypes(db);
   const type = read(nextDb, 'account.return.type', typeId);
   if (!type) throw new Error('Return type not found');
   const companyId = type.company_id ?? 1;
+  const company = read(nextDb, 'res.company', companyId);
+  const reminderDay = Number.isInteger(company?.account_return_reminder_day)
+    && company.account_return_reminder_day >= 1
+    && company.account_return_reminder_day <= 28
+    ? company.account_return_reminder_day
+    : null;
   const periodicity = type.deadline_periodicity || 'monthly';
   const atDate = today();
   const start = type.deadline_start_date || historicalStart(nextDb, companyId, periodicity, atDate);
@@ -258,7 +272,9 @@ export function generateReturns(db, typeId) {
     const isAudit = type.category === 'audit';
     const rep = isAudit ? { payable: 0 } : taxReport(nextDb, { from: p.from, to: p.to, company_id: companyId });
     const toPay = rep.payable;
-    const deadline = addDays(p.to, type.deadline_days_delay ?? 0);
+    const deadline = !isAudit && reminderDay
+      ? taxReturnReminderDeadline(p.to, reminderDay)
+      : addDays(p.to, type.deadline_days_delay ?? 0);
     const name = formatTaxReturnName(type.name, p.from, p.to);
 
     const res = create(nextDb, 'account.return', {
@@ -280,6 +296,21 @@ export function generateReturns(db, typeId) {
       ...(isAudit ? { checks: computeAuditChecks(nextDb, { date_from: p.from, date_to: p.to, company_id: companyId }) } : {}),
     });
     nextDb = res.db;
+    if (!isAudit && reminderDay) {
+      const assignee = (nextDb.records?.['hr.employee'] ?? []).find((e) => e.active !== false && (!e.company_id || e.company_id === companyId))?.id
+        ?? (nextDb.records?.['hr.employee'] ?? []).find((e) => e.active !== false)?.id
+        ?? null;
+      nextDb = create(nextDb, 'mail.activity', {
+        res_model: 'account.return',
+        res_id: res.id,
+        res_name: name,
+        activity_type: 'todo',
+        summary: `Tax Return: ${name}`,
+        date_deadline: deadline,
+        user_id: assignee,
+        company_id: companyId,
+      }).db;
+    }
     created.push(read(nextDb, 'account.return', res.id));
   }
 

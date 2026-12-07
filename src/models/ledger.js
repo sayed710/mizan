@@ -1047,6 +1047,51 @@ export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, a
   });
 }
 
+/** Return the next free account code in `companyId` starting with `prefix`. */
+export function nextPrefixedAccountCode(db, companyId, prefix) {
+  const cleanPrefix = String(prefix ?? '').trim();
+  const taken = new Set(
+    (db.records['account.account'] ?? [])
+      .filter((a) => accountInCompany(a, companyId))
+      .map((a) => codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId))
+      .filter(Boolean),
+  );
+  const padLen = cleanPrefix.length === 5 ? 1 : Math.max(2, 6 - cleanPrefix.length);
+  for (let i = 1; ; i += 1) {
+    const candidate = `${cleanPrefix}${String(i).padStart(padLen, '0')}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/** Resolve or create the company's internal transfer account using `transfer_account_code_prefix` when set. */
+export function ensureTransferAccount(db, companyId = 1) {
+  const compId = companyId ?? 1;
+  const company = read(db, 'res.company', compId);
+  if (company?.transfer_account_id) {
+    const existing = read(db, 'account.account', company.transfer_account_id);
+    if (existing && existing.active !== false && existing.account_type === 'asset_current' && existing.reconcile === true && accountInCompany(existing, compId)) {
+      return { db, id: existing.id };
+    }
+  }
+  const prefix = String(company?.transfer_account_code_prefix ?? '').trim();
+  const created = prefix
+    ? create(db, 'account.account', {
+        name: 'Internal Transfers',
+        code: nextPrefixedAccountCode(db, compId, prefix),
+        account_type: 'asset_current',
+        reconcile: true,
+        company_id: compId,
+      })
+    : createCompanyFreeCodeAccount(db, compId, {
+        startCode: 101405,
+        name: 'Internal Transfers',
+        account_type: 'asset_current',
+        reconcile: true,
+      });
+  const nextDb = write(created.db, 'res.company', compId, { transfer_account_id: created.id });
+  return { db: nextDb, id: created.id };
+}
+
 /**
  * Whether the company's stored bank suspense account can still be used for `journal`: it must exist,
  * be active, belong to the company (a shared account is allowed) and not be the journal's default account.
