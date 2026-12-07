@@ -9,6 +9,7 @@ import { seed } from './seed.js';
 import { models } from './registry.js';
 import { diffDb, applyDiff } from './sync.js';
 import { journalItems, postEntry } from './models/ledger.js';
+import { postMove } from './models/accounting.js';
 import { canChangePeriod, canMoveToAccount, canPostJournalItems, changePeriod, moveToAccount, postJournalItems } from './models/automaticEntry.js';
 
 function optionalAccount(db, filter) {
@@ -228,10 +229,13 @@ test('ji3 item 2: moveToAccount groups by (account, partner, currency), reconcil
   );
 
   // Smart buttons + chatter notes link both directions.
+  const smartLabel = (b, rec) => (typeof b.label === 'function' ? b.label(rec, applied) : b.label);
   const smartSrc = models['account.move'].form.smart.filter((b) => b.when(read(applied, 'account.move', e1.id), applied)).map((b) => b.label);
-  const smartTrf = models['account.move'].form.smart.filter((b) => b.when(transfer, applied)).map((b) => b.label);
+  const transferRec = read(applied, 'account.move', transfer.id);
+  const smartTrf = models['account.move'].form.smart.filter((b) => b.when(transferRec, applied)).map((b) => smartLabel(b, transferRec));
   assert.ok(smartSrc.includes('Automatic Entries'));
-  assert.ok(smartTrf.includes('Origin Entries'));
+  assert.equal(transferRec.adjusting_entry_origin_label, 'Journal Entry');
+  assert.ok(smartTrf.includes('Journal Entry'));
   assert.ok(applied.messages.some((m) => m.res_id === e1.id && /transferred/i.test(m.body)));
   assert.ok(applied.messages.some((m) => m.res_id === transfer.id && /Transfer entry created/i.test(m.body)));
 
@@ -506,7 +510,8 @@ test('ji3 UI + i18n: JournalItems shows Post, Move to Account, and Change Period
     const { t: tAr } = await import('./i18n.js?lang=ar-ji3');
     for (const label of [
       'Post', 'Move to Account', 'Change Period', 'Destination Account', 'Accrual Account', 'Percentage',
-      'Automatic Entries', 'Origin Entries', 'Only draft entries can be posted',
+      'Automatic Entries', 'Origin Entries', 'Adjusting Entry Origin Label', 'Invoices', 'Customer Invoice', 'Vendor Bill', 'Journal Entry',
+      'Only draft entries can be posted',
       'You can only use this wizard on posted journal items.',
       'You cannot create automatic entries for items from different companies.',
       'You cannot use this wizard on reconciled journal items.',
@@ -791,4 +796,92 @@ test('ji3 Qodo: a paired Change Period must keep the foreign amounts of its arch
   const deflated = { ...diff, upserts: { ...diff.upserts, 'account.move': diff.upserts['account.move'].map(scaleForeign(0.1)) } };
   assert.ok(deflated.upserts['account.move'].some((m) => m.line_ids.some((l) => Math.abs(l.amount_currency) === 9)));
   assert.throws(() => applyDiff(db, deflated, { isAdmin: true }), /Archived accounts cannot be selected/);
+});
+
+test('adjusting_entry_origin_label and Origin smart button show move-type label for one origin and Invoices with count for two origins', () => {
+  const originLabelField = models['account.move'].fields.adjusting_entry_origin_label;
+  assert.equal(originLabelField.type, 'char');
+  assert.equal(originLabelField.readonly, true);
+  assert.equal(originLabelField.hidden, true);
+  assert.equal(typeof originLabelField.compute, 'function');
+
+  let db = seed();
+  const partner = search(db, 'res.partner')[0];
+  const saleJournal = findJournal(db, 1, 'sale');
+  const income = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'income');
+  const expense = findAccount(db, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'expense');
+  const prepaid = findAccount(db, (a) => (a.company_id ?? 1) === 1 && ['asset_prepayments', 'asset_current'].includes(a.account_type));
+  const originBtn = models['account.move'].form.smart.find((b) => (
+    typeof b.label === 'function' && b.label({ automatic_entry_source_move_ids: [] }, db) === 'Invoices'
+  ));
+  assert.ok(originBtn, 'Origin smart button exists');
+
+  // 1) Change period on a single Customer Invoice -> created entries get adjusting_entry_origin_label "Customer Invoice"
+  const inv1Created = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    company_id: 1,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{ name: 'Consulting', account_id: income.id, qty: 1, price_unit: 300, tax: 0 }],
+  });
+  db = syncDb(db, postMove(inv1Created.db, inv1Created.id));
+
+  const inv1Sel = itemsOf(db, inv1Created.id, income.id);
+  const singleChanged = syncDb(db, changePeriod(db, inv1Sel, { date: '2026-02-01', percentage: 50 }));
+  const singleCreated = (singleChanged.records['account.move'] ?? []).filter((m) => !db.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(singleCreated.length, 2);
+  for (const created of singleCreated) {
+    const rec = read(singleChanged, 'account.move', created.id);
+    assert.equal(rec.adjusting_entry_origin_label, 'Customer Invoice');
+    assert.equal(originBtn.when(rec, singleChanged), true);
+    assert.equal(originBtn.label(rec, singleChanged), 'Customer Invoice');
+    assert.equal(originBtn.value(singleChanged, rec), '');
+    assert.equal(originBtn.target(rec), `accounting/entries/${inv1Created.id}`);
+  }
+  assert.equal(read(singleChanged, 'account.move', inv1Created.id).adjusting_entry_origin_label, '');
+
+  // 2) Two origins on different dates -> creates 3 entries; recognition entry has 2 origin ids -> "Invoices" with count 2
+  const inv2Created = create(singleChanged, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    company_id: 1,
+    invoice_date: '2026-01-15',
+    invoice_line_ids: [{ name: 'Support', account_id: income.id, qty: 1, price_unit: 200, tax: 0 }],
+  });
+  const withTwoInvs = syncDb(singleChanged, postMove(inv2Created.db, inv2Created.id));
+  const twoSel = [...itemsOf(withTwoInvs, inv1Created.id, income.id), ...itemsOf(withTwoInvs, inv2Created.id, income.id)];
+  const multiChanged = syncDb(withTwoInvs, changePeriod(withTwoInvs, twoSel, { date: '2026-03-01', percentage: 100 }));
+  const multiCreated = (multiChanged.records['account.move'] ?? []).filter((m) => !withTwoInvs.records['account.move'].some((o) => o.id === m.id));
+  assert.equal(multiCreated.length, 3);
+  const recMove = multiCreated.find((m) => m.date === '2026-03-01');
+  const recRead = read(multiChanged, 'account.move', recMove.id);
+  assert.deepEqual(recRead.automatic_entry_source_move_ids, [inv1Created.id, inv2Created.id]);
+  assert.equal(recRead.adjusting_entry_origin_label, '');
+  assert.equal(originBtn.when(recRead, multiChanged), true);
+  assert.equal(originBtn.label(recRead, multiChanged), 'Invoices');
+  assert.equal(originBtn.value(multiChanged, recRead), 2);
+  assert.equal(originBtn.target(recRead), `accounting/entries?view=list&rel=id:${inv1Created.id},${inv2Created.id}`);
+
+  // 3) moveToAccount behavior unchanged: single journal-entry origin still links, reconciles, and opens the origin entry
+  const cash = findAccount(withTwoInvs, (a) => (a.company_id ?? 1) === 1 && a.account_type === 'asset_cash');
+  const je = postEntry(withTwoInvs, {
+    journal: 'MISC',
+    company: 1,
+    date: '2026-01-20',
+    ref: 'JE-SRC',
+    lines: [
+      { account_id: expense.id, debit: 75, name: 'Temp Expense' },
+      { account_id: cash.id, credit: 75, name: 'Cash' },
+    ],
+  });
+  const afterJe = syncDb(withTwoInvs, je.db);
+  const moved = syncDb(afterJe, moveToAccount(afterJe, itemsOf(afterJe, je.id, expense.id), { destinationAccountId: prepaid.id, date: '2026-01-25' }));
+  const transfer = (moved.records['account.move'] ?? []).find((m) => !afterJe.records['account.move'].some((o) => o.id === m.id));
+  const transferRead = read(moved, 'account.move', transfer.id);
+  assert.deepEqual(transferRead.automatic_entry_source_move_ids, [je.id]);
+  assert.equal(transferRead.adjusting_entry_origin_label, 'Journal Entry');
+  assert.equal(originBtn.label(transferRead, moved), 'Journal Entry');
+  assert.equal(originBtn.target(transferRead), `accounting/entries/${je.id}`);
 });

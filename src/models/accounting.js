@@ -22,7 +22,7 @@ import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
-import { create, postNote, read, search, unlink, write } from '../orm.js';
+import { create, postNote, read, readStoredField, search, unlink, write } from '../orm.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
@@ -116,6 +116,24 @@ export {
 /** Document MIME types accepted by the AI bill digitizer (/api/integrations/digitize). */
 export const BILL_DIGITIZE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
 
+/** Move-type selection options and display label map for account.move. */
+const MOVE_TYPE_OPTIONS = [
+  ['out_invoice', 'Customer Invoice'],
+  ['out_refund', 'Credit Note'],
+  ['in_invoice', 'Vendor Bill'],
+  ['in_refund', 'Vendor Refund'],
+  ['entry', 'Journal Entry'],
+];
+const MOVE_TYPE_LABELS = Object.fromEntries(MOVE_TYPE_OPTIONS);
+
+/** Display label of the single origin move when an automatic entry links to exactly one origin. */
+function adjustingEntryOriginLabel(r, db) {
+  const ids = r?.automatic_entry_source_move_ids;
+  if (!db || !Array.isArray(ids) || ids.length !== 1) return '';
+  const originType = readStoredField(db, 'account.move', ids[0], 'move_type');
+  return MOVE_TYPE_LABELS[originType] ?? '';
+}
+
 /** Base document title for an account.move, accounting for self-billing purchase journals. */
 export function moveDocumentBaseTitle(move, db = null) {
   if (!move) return '';
@@ -124,12 +142,7 @@ export function moveDocumentBaseTitle(move, db = null) {
     if (move.move_type === 'in_invoice') return 'Self Billing';
     if (move.move_type === 'in_refund') return 'Self Billing Credit Note';
   }
-  return ({
-    in_invoice: 'Vendor Bill',
-    in_refund: 'Vendor Refund',
-    out_refund: 'Credit Note',
-    entry: 'Journal Entry',
-  })[move.move_type] ?? 'Customer Invoice';
+  return MOVE_TYPE_LABELS[move.move_type] ?? 'Customer Invoice';
 }
 
 /** Full print/PDF title prefix (including Draft/Cancelled state) for an account.move. */
@@ -6087,7 +6100,7 @@ export const accountingModels = {
       tax_closing_lines: { type: 'json', label: 'Tax Closing Lines', readonly: true, hidden: true },
       name: { type: 'char', label: 'Number', readonly: true, tracking: true },
       display_name: { type: 'char', label: 'Display Name', compute: (r) => (r.name && r.name !== '/' ? r.name : t('Draft (* {id})', { id: r.id })) },
-      move_type: { type: 'selection', label: 'Type', readonly: true, copy: true, options: [['out_invoice', 'Customer Invoice'], ['out_refund', 'Credit Note'], ['in_invoice', 'Vendor Bill'], ['in_refund', 'Vendor Refund'], ['entry', 'Journal Entry']] },
+      move_type: { type: 'selection', label: 'Type', readonly: true, copy: true, options: MOVE_TYPE_OPTIONS },
       journal_id: {
         type: 'many2one',
         relation: 'account.journal',
@@ -6253,6 +6266,7 @@ export const accountingModels = {
       is_storno: { type: 'boolean', label: 'Storno accounting', readonly: true },
       reversed_entry_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true },
       automatic_entry_source_move_ids: { type: 'many2many', relation: 'account.move', label: 'Origin Entries', readonly: true, hidden: true },
+      adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
@@ -6433,9 +6447,9 @@ export const accountingModels = {
           },
         },
         {
-          label: 'Origin Entries',
+          label: (r, db) => r?.adjusting_entry_origin_label || adjustingEntryOriginLabel(r, db) || 'Invoices',
           when: (r) => Array.isArray(r?.automatic_entry_source_move_ids) && r.automatic_entry_source_move_ids.length > 0,
-          value: (db, r) => r.automatic_entry_source_move_ids.length,
+          value: (db, r) => (r.automatic_entry_source_move_ids.length === 1 ? '' : r.automatic_entry_source_move_ids.length),
           target: (r) => {
             const ids = r.automatic_entry_source_move_ids;
             return ids.length === 1 ? `accounting/entries/${ids[0]}` : `accounting/entries?view=list&rel=id:${ids.join(',')}`;
