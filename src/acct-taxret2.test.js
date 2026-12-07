@@ -15,6 +15,8 @@ import { accountId, postEntry } from './models/ledger.js';
 import { taxSnapshot } from './models/taxes.js';
 import { parseZip, readXlsx } from './xlsx.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
+import { restrictRecords } from './models/company.js';
+import { round } from './money.js';
 import { translate } from './i18n.js';
 import { formatReportColumnValue, isReportAvailable, NUMERIC_FIGURE_TYPES } from './models/configurableReports.js';
 import {
@@ -2121,4 +2123,284 @@ test('Finding 4: both custom-return XLSX exports use per-section cellTypes and k
     URL.createObjectURL = origCreateUrl;
     URL.revokeObjectURL = origRevokeUrl;
   }
+});
+
+test('evidence_key privacy: tax-unit return checks store only opaque v1 sha256 digest and no member-company ids or amounts', () => {
+  let db = setupCleanCompanyEnv(seed(), { countryName: 'Egypt', vat: 'EG-MAIN' }).db;
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'Member Co 2', country: 'Egypt', vat: 'EG-MEM2' });
+  db = c2.db;
+
+  const egypt = search(db, 'res.country').find((c) => c.name === 'Egypt');
+  const ksa = search(db, 'res.country').find((c) => c.code === 'SA' || c.name === 'Saudi Arabia');
+  const vatType1 = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const vatType2 = search(db, 'account.return.type').find((t) => t.company_id === c2.id && t.category === 'account_return');
+  const unit = create(db, 'account.tax.unit', {
+    name: 'Privacy Unit',
+    country_id: egypt.id,
+    vat: 'EG-UNIT-PRIV',
+    company_ids: [1, c2.id],
+    main_company_id: 1,
+    member_return_type_ids: [{ company_id: c2.id, type_id: vatType2.id }],
+  });
+  db = unit.db;
+
+  // Create anomalies exclusively in member company 2 with distinctive amounts
+  const bankJournal2 = search(db, 'account.journal').find((j) => j.company_id === c2.id && j.type === 'bank');
+  db = create(db, 'account.bank.statement.line', {
+    journal_id: bankJournal2.id,
+    company_id: c2.id,
+    date: '2030-02-10',
+    payment_ref: 'Member Unmatched',
+    amount: 9876.54,
+  }).db;
+
+  const bill2 = create(db, 'account.move', {
+    company_id: c2.id,
+    move_type: 'in_invoice',
+    partner_id: 2,
+    invoice_date: '2030-02-11',
+    invoice_line_ids: [{ qty: 1, price_unit: 5432.11 }],
+  });
+  db = postMove(bill2.db, bill2.id);
+
+  db = create(db, 'account.move', {
+    company_id: c2.id,
+    move_type: 'entry',
+    state: 'draft',
+    date: '2030-02-12',
+    line_ids: [
+      { account_id: accountId(db, '101401', c2.id), debit: 333.33, credit: 0 },
+      { account_id: accountId(db, '400000', c2.id), debit: 0, credit: 333.33 },
+    ],
+  }).db;
+
+  const ksaTax = create(db, 'account.tax', {
+    name: 'KSA Foreign 15%',
+    type_tax_use: 'sale',
+    amount: 15,
+    country_id: ksa.id,
+    company_id: c2.id,
+  });
+  db = ksaTax.db;
+  const credit2 = create(db, 'account.move', {
+    company_id: c2.id,
+    move_type: 'out_refund',
+    partner_id: 1,
+    invoice_date: '2030-02-13',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 4321.12, ...taxSnapshot(read(db, 'account.tax', ksaTax.id)) }],
+  });
+  db = postMove(credit2.db, credit2.id);
+
+  const ret = create(db, 'account.return', {
+    name: 'Unit Privacy Return',
+    type_id: vatType1.id,
+    company_id: 1,
+    tax_unit_id: unit.id,
+    date_from: '2030-02-01',
+    date_to: '2030-02-28',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+
+  // Restrict DB to user who can only read company 1 (not member company 2)
+  const restrictedDb = restrictRecords(db, new Set([1]));
+  assert.equal(read(restrictedDb, 'account.move', bill2.id), undefined, 'Member company bill is hidden from company 1 user');
+  const visibleRet = read(restrictedDb, 'account.return', ret.id);
+  assert.ok(visibleRet, 'Tax-unit return on main company 1 is readable');
+  assert.equal(visibleRet.checks.length, 6);
+
+  for (const chk of visibleRet.checks) {
+    assert.match(chk.evidence_key, /^v1:[0-9a-f]{64}$/, `${chk.name} stores only v1 SHA-256 hex digest`);
+    assert.deepEqual(Object.keys(chk.params ?? {}), chk.params ? ['count'] : [], `${chk.name} params expose nothing beyond count`);
+  }
+
+  const serialized = JSON.stringify(visibleRet.checks);
+  for (const secret of ['9876.54', '5432.11', '4321.12', '333.33', 'Member Unmatched', 'KSA Foreign']) {
+    assert.ok(!serialized.includes(secret), `Stored checks must not leak member-company detail "${secret}"`);
+  }
+});
+
+test('evidence_key sync path (diffDb + applyDiff): >1000-char canonical evidence refreshes, approves, submits, and detects tail-item mutation', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const vatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const saleTax = search(db, 'account.tax').find((t) => (t.company_id ?? 1) === 1 && t.type_tax_use === 'sale' && Number(t.amount) > 0);
+  const bankJournal = search(db, 'account.journal').find((j) => (j.company_id ?? 1) === 1 && j.type === 'bank');
+
+  const inv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2030-03-05',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 1000, ...taxSnapshot(saleTax) }],
+  });
+  db = postMove(inv.db, inv.id);
+
+  // Create 150 unreconciled bank statement lines so canonical evidence easily exceeds 1000 chars
+  const stmtIds = [];
+  for (let i = 0; i < 150; i += 1) {
+    const res = create(db, 'account.bank.statement.line', {
+      journal_id: bankJournal.id,
+      company_id: 1,
+      date: '2030-03-10',
+      payment_ref: `Unreconciled ${i}`,
+      amount: round(100 + i * 0.01),
+    });
+    db = res.db;
+    stmtIds.push(res.id);
+  }
+  const rawCanonicalSize = JSON.stringify({
+    lines: stmtIds.map((id, i) => [id, round(100 + i * 0.01)]),
+  }).length;
+  assert.ok(rawCanonicalSize > 1000, `Canonical evidence size (${rawCanonicalSize}) exceeds 1000 chars`);
+
+  const ret = create(db, 'account.return', {
+    name: 'Long Evidence Sync Return',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2030-03-01',
+    date_to: '2030-03-31',
+  });
+  let serverDb = ret.db;
+
+  // Refresh via sync
+  const refreshedClient = refreshReturnChecks(serverDb, ret.id);
+  serverDb = applyDiff(serverDb, diffDb(serverDb, refreshedClient), { isAdmin: true });
+  const bankIdx = read(serverDb, 'account.return', ret.id).checks.findIndex((c) => c.name === 'Bank Matching');
+  const bankChk = read(serverDb, 'account.return', ret.id).checks[bankIdx];
+  assert.match(bankChk.evidence_key, /^v1:[0-9a-f]{64}$/);
+  assert.equal(bankChk.params.count, 150);
+  assert.equal(bankChk.review_status, 'anomaly');
+
+  // Approve and review via sync
+  let clientDb = setReturnCheckReviewStatus(serverDb, ret.id, bankIdx, 'reviewed', { isAdmin: false });
+  clientDb = reviewReturn(clientDb, ret.id);
+  const reviewedServerDb = applyDiff(serverDb, diffDb(serverDb, clientDb), { isAdmin: true });
+  assert.equal(read(reviewedServerDb, 'account.return', ret.id).state, 'reviewed');
+
+  // Submit via sync succeeds even though canonical evidence > 1000 chars
+  const submitClientDb = submitReturn(reviewedServerDb, ret.id);
+  const submittedServerDb = applyDiff(reviewedServerDb, diffDb(reviewedServerDb, submitClientDb), { isAdmin: true });
+  assert.equal(read(submittedServerDb, 'account.return', ret.id).state, 'submitted');
+
+  // Changing one item near the end of the >1000-char list invalidates approval
+  const mutatedServerDb = write(reviewedServerDb, 'account.bank.statement.line', stmtIds.at(-2), { amount: 9999.99 });
+  assert.throws(
+    () => applyDiff(mutatedServerDb, diffDb(reviewedServerDb, submitClientDb), { isAdmin: true }),
+    /anomaly/i,
+  );
+  const refreshedAfterMutation = refreshReturnChecks(mutatedServerDb, ret.id);
+  const mutatedBankChk = read(refreshedAfterMutation, 'account.return', ret.id).checks[bankIdx];
+  assert.equal(mutatedBankChk.review_status, 'anomaly');
+  assert.notEqual(mutatedBankChk.evidence_key, bankChk.evidence_key);
+});
+
+test('evidence_key canonical order: swapping display sequence of two negative rows in a custom VAT report keeps approval', () => {
+  let db = setupCleanCompanyEnv(seed()).db;
+  const saleTax = search(db, 'account.tax').find((t) => (t.company_id ?? 1) === 1 && t.type_tax_use === 'sale' && Number(t.amount) > 0);
+
+  db = postEntry(db, {
+    journal: 'MISC',
+    company: 1,
+    date: '2030-04-10',
+    lines: [
+      { account: '101401', debit: 250 },
+      { account: '400000', credit: 250 },
+    ],
+  }).db;
+  const inv = create(db, 'account.move', {
+    company_id: 1,
+    move_type: 'out_invoice',
+    partner_id: 1,
+    invoice_date: '2030-04-12',
+    invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 1000, ...taxSnapshot(saleTax) }],
+  });
+  db = postMove(inv.db, inv.id);
+
+  const rep = create(db, 'account.report', {
+    name: 'Reorderable Custom VAT Report',
+    availability_condition: 'always',
+    column_ids: [{ name: 'Tax Amount', expression_label: 'tax_amt', figure_type: 'monetary' }],
+  });
+  db = rep.db;
+
+  const lineA = create(db, 'account.report.line', {
+    report_id: rep.id,
+    name: 'Negative Line A',
+    code: 'NEG_A',
+    sequence: 10,
+    company_id: 1,
+  });
+  db = lineA.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: lineA.id,
+    company_id: 1,
+    label: 'tax_amt',
+    engine: 'account_codes',
+    formula: '400000',
+  }).db;
+
+  const lineB = create(db, 'account.report.line', {
+    report_id: rep.id,
+    name: 'Negative Line B',
+    code: 'NEG_B',
+    sequence: 20,
+    company_id: 1,
+  });
+  db = lineB.db;
+  db = create(db, 'account.report.expression', {
+    report_line_id: lineB.id,
+    company_id: 1,
+    label: 'tax_amt',
+    engine: 'aggregation',
+    formula: 'NEG_A.tax_amt * 2',
+  }).db;
+
+  const baseVatType = search(db, 'account.return.type').find((t) => (t.company_id ?? 1) === 1 && t.category === 'account_return');
+  const rt = create(db, 'account.return.type', {
+    name: 'Custom VAT Reorder Type',
+    category: 'account_return',
+    company_id: 1,
+    report_id: rep.id,
+    payment_partner_id: baseVatType.payment_partner_id,
+    tax_payable_account_id: baseVatType.tax_payable_account_id,
+    tax_receivable_account_id: baseVatType.tax_receivable_account_id,
+  });
+  db = rt.db;
+
+  const ret = create(db, 'account.return', {
+    name: 'Custom VAT Reorder Return',
+    type_id: rt.id,
+    company_id: 1,
+    date_from: '2030-04-01',
+    date_to: '2030-04-30',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+
+  const negIdx = read(db, 'account.return', ret.id).checks.findIndex((c) => c.name === 'No negative amount in VAT report');
+  const negCheckBefore = read(db, 'account.return', ret.id).checks[negIdx];
+  assert.equal(negCheckBefore.status, 'failed');
+  assert.equal(negCheckBefore.params.count, 2);
+
+  // Confirm initial presentation order is [NEG_A, NEG_B]
+  const evalBefore = evaluateReturnCustomReport(db, read(db, 'account.report', rep.id), { from: '2030-04-01', to: '2030-04-30' }, [1]);
+  assert.deepEqual(evalBefore[0].data.rows.map((r) => r.code), ['NEG_A', 'NEG_B']);
+
+  db = setReturnCheckReviewStatus(db, ret.id, negIdx, 'reviewed', { isAdmin: false });
+  db = reviewReturn(db, ret.id);
+  assert.equal(read(db, 'account.return', ret.id).state, 'reviewed');
+
+  // Swap display sequence of the two negative rows without changing values
+  db = write(db, 'account.report.line', lineA.id, { sequence: 20 });
+  db = write(db, 'account.report.line', lineB.id, { sequence: 10 });
+  const evalAfter = evaluateReturnCustomReport(db, read(db, 'account.report', rep.id), { from: '2030-04-01', to: '2030-04-30' }, [1]);
+  assert.deepEqual(evalAfter[0].data.rows.map((r) => r.code), ['NEG_B', 'NEG_A']);
+
+  // Refresh and submit via diffDb + applyDiff: approval and evidence_key are preserved
+  db = refreshReturnChecks(db, ret.id);
+  const negCheckAfter = read(db, 'account.return', ret.id).checks[negIdx];
+  assert.equal(negCheckAfter.evidence_key, negCheckBefore.evidence_key);
+  assert.equal(negCheckAfter.review_status, 'reviewed');
+
+  const submitted = submitReturn(db, ret.id);
+  const synced = applyDiff(db, diffDb(db, submitted), { isAdmin: true });
+  assert.equal(read(synced, 'account.return', ret.id).state, 'submitted');
 });

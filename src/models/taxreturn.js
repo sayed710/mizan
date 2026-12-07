@@ -5,7 +5,7 @@ import { addDays, today } from './common.js';
 import { postPayment } from './pay.js';
 import { postEntry, resolveDocumentJournal } from './ledger.js';
 import { closableTaxPayable, moveDate, postTaxReturnClosing, returnCompanies, returnTaxLock, taxClosingMatchesReturn, taxClosingSpec, taxItems, taxPeriodWithDrafts, taxReport, taxUnitMemberTypeValidation, taxUnitPaymentEntryError, taxUnitSettlementSpec, validateTaxReturnPeriod } from './finance.js';
-import { checkInalterability } from './hash_chain.js';
+import { checkInalterability, sha256 } from './hash_chain.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { countryIdFor, countryReferenceError } from './country.js';
 import { isAccountingManager } from './lockexception.js';
@@ -234,7 +234,25 @@ export function evaluateReturnCustomReport(db, report, period, companyIds) {
   });
 }
 
-const checkEvidenceKey = (scope, checkName, details) => JSON.stringify({ scope, check: checkName, details });
+const compareStable = (a, b) => {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a !== typeof b) return typeof a === 'number' ? -1 : 1;
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+};
+
+const canonicalEvidence = (v) => (
+  Array.isArray(v)
+    ? v.map(canonicalEvidence)
+    : v && typeof v === 'object'
+      ? Object.fromEntries(Object.keys(v).sort(compareStable).map((k) => [k, canonicalEvidence(v[k])]))
+      : v ?? null
+);
+
+const checkEvidenceKey = (scope, checkName, details) => (
+  `v1:${sha256(JSON.stringify(canonicalEvidence({ scope, check: checkName, details })))}`
+);
 
 /** Compute standard automatic verification checks for a tax or audit return across all covered companies. */
 export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
@@ -267,7 +285,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     evidence_key: checkEvidenceKey(scope, 'Bank Matching', {
       lines: unreconciledBank
         .map((l) => [l.id, round(Number(l.amount) || 0)])
-        .sort((a, b) => a[0] - b[0]),
+        .sort((a, b) => compareStable(a[0], b[0])),
     }),
     ...(unreconciledBank.length === 0
       ? { message: 'All bank statement lines are matched' }
@@ -288,7 +306,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     name: 'Bill attachments',
     status: billsWithoutAttachment.length === 0 ? 'passed' : 'failed',
     evidence_key: checkEvidenceKey(scope, 'Bill attachments', {
-      ids: billsWithoutAttachment.map((m) => m.id).sort((a, b) => a - b),
+      ids: billsWithoutAttachment.map((m) => m.id).sort(compareStable),
     }),
     ...(billsWithoutAttachment.length === 0
       ? { message: 'All posted vendor bills have attachments' }
@@ -311,7 +329,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     name: 'Company data',
     status: missingCompanyData.length === 0 ? 'passed' : 'failed',
     evidence_key: checkEvidenceKey(scope, 'Company data', {
-      missing: missingCompanyDetails.sort((a, b) => a[0] - b[0]),
+      missing: missingCompanyDetails.sort((a, b) => compareStable(a[0], b[0])),
     }),
     ...(missingCompanyData.length === 0
       ? { message: 'Company VAT and country are set' }
@@ -329,7 +347,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     name: 'Draft Entries',
     status: drafts.length === 0 ? 'passed' : 'warning',
     evidence_key: checkEvidenceKey(scope, 'Draft Entries', {
-      ids: drafts.map((m) => m.id).sort((a, b) => a - b),
+      ids: drafts.map((m) => m.id).sort(compareStable),
     }),
     ...(drafts.length === 0
       ? { message: 'No draft entries in the period' }
@@ -360,6 +378,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
           }
         }
       }
+      negativeLines.sort((a, b) => compareStable(a[0], b[0]) || compareStable(a[1], b[1]));
       negEvidence = { reportId: customReport.id, negativeLines };
     } else {
       const { boxes } = taxReturnBoxes(db, ret);
@@ -369,7 +388,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
         template: ret?.tax_return_template ?? 'generic',
         boxes: negBoxes
           .map((b) => [b.code ?? b.label ?? '', round(Number(b.base) || 0), round(Number(b.tax) || 0)])
-          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+          .sort((a, b) => compareStable(a[0], b[0])),
       };
     }
     checks.push({
@@ -420,7 +439,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
     name: 'Taxes and countries matching',
     status: mismatchedTaxes.size === 0 ? 'passed' : 'failed',
     evidence_key: checkEvidenceKey(scope, 'Taxes and countries matching', {
-      mismatches: mismatchedDetails.sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+      mismatches: mismatchedDetails.sort((a, b) => compareStable(a[0], b[0]) || compareStable(a[1], b[1])),
     }),
     ...(mismatchedTaxes.size === 0
       ? { message: 'All taxes used match the company fiscal country' }
@@ -450,7 +469,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
       name: 'Balanced Entries',
       status: unbalanced.length === 0 ? 'passed' : 'failed',
       evidence_key: checkEvidenceKey(scope, 'Balanced Entries', {
-        entries: unbalancedEvidence.sort((a, b) => a[0] - b[0]),
+        entries: unbalancedEvidence.sort((a, b) => compareStable(a[0], b[0])),
       }),
       ...(unbalanced.length === 0
         ? { message: 'All journal entries are balanced' }
@@ -465,7 +484,7 @@ export function computeReturnChecks(db, ret, { forceAudit = false } = {}) {
       evidence_key: checkEvidenceKey(scope, 'Data Inalterability', {
         issues: corrupted
           .map((c) => [c.company_id ?? 1, c.journal_id, c.status, c.corrupted_move?.id ?? null, c.last_move ?? null])
-          .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+          .sort((a, b) => compareStable(a[0], b[0]) || compareStable(a[1], b[1])),
       }),
       ...(corrupted.length === 0
         ? { message: 'All journal hash chains are valid' }
