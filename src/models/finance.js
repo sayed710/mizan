@@ -12,7 +12,8 @@ import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
 import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
-import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
+import { cashBasisTransitionAccounts, isDomesticTax, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
+import { countryIdFor } from './country.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
 import { companySum, reportingBookedAmount, unratedCount } from './money.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, round, roundCurrency } from '../money.js';
@@ -1430,10 +1431,94 @@ function expandTaxIdSet(db, ids) {
   return expanded;
 }
 
-/** Expand selected `account.tax` IDs (including group children), or null when unfiltered. */
-function selectedTaxIdSet(db, period) {
+/** Active fiscal positions carrying a foreign VAT registration for `companyId` (or all companies when null). */
+export function foreignVatFiscalPositions(db, companyId = null) {
+  return search(db, 'account.fiscal.position')
+    .filter((fp) => Boolean(String(fp.foreign_vat ?? '').trim()) && (!companyId || !fp.company_id || fp.company_id === companyId))
+    .sort((a, b) => (Number(a.sequence) || 10) - (Number(b.sequence) || 10) || (a.id ?? 0) - (b.id ?? 0));
+}
+
+function taxBelongsToFiscalPosition(db, tax, fp) {
+  if (!tax || !fp) return false;
+  if ((tax.fiscal_position_ids ?? []).includes(fp.id)) return true;
+  if ((tax.fiscal_position_mapping_ids ?? []).some((m) => m.fiscal_position_id === fp.id)) return true;
+  if (!(tax.fiscal_position_ids ?? []).length && !(tax.fiscal_position_mapping_ids ?? []).length && fp.country_id && tax.country_id === fp.country_id) {
+    const companyId = tax.company_id ?? fp.company_id ?? db?.settings?.current_company_id ?? 1;
+    const company = read(db, 'res.company', companyId);
+    const companyCountryId = company?.country_id || countryIdFor(db, company?.country);
+    if (!companyCountryId || companyCountryId !== fp.country_id) return true;
+  }
+  return false;
+}
+
+/** Expand selected `account.tax` IDs (including group children and optional fiscalPositionId), or null when unfiltered. */
+export function selectedTaxIdSet(db, period) {
   const raw = normalizeTaxIds(period?.taxIds);
-  return raw.length ? expandTaxIdSet(db, raw) : null;
+  const explicit = raw.length ? expandTaxIdSet(db, raw) : null;
+  const fpFilter = period?.fiscalPositionId;
+  if (!fpFilter || fpFilter === 'all') return explicit;
+  const companyId = period?.company_id ?? period?.company ?? null;
+  const foreignFps = foreignVatFiscalPositions(db, companyId);
+  const allTaxes = (db?.records?.['account.tax'] ?? []).filter((t) => !companyId || !t.company_id || t.company_id === companyId);
+  if (fpFilter === 'domestic') {
+    if (!foreignFps.length) return explicit;
+    const allowed = new Set(
+      allTaxes
+        .filter((t) => !foreignFps.some((fp) => taxBelongsToFiscalPosition(db, t, fp)) || isDomesticTax(t, db))
+        .map((t) => Number(t.id)),
+    );
+    const expanded = expandTaxIdSet(db, [...allowed]);
+    return explicit ? new Set([...explicit].filter((id) => expanded.has(id))) : expanded;
+  }
+  const fpId = Number(fpFilter);
+  const fp = read(db, 'account.fiscal.position', fpId);
+  if (!fp) return new Set();
+  const allowed = new Set(
+    allTaxes
+      .filter((t) => taxBelongsToFiscalPosition(db, t, fp))
+      .map((t) => Number(t.id)),
+  );
+  const expanded = expandTaxIdSet(db, [...allowed]);
+  return explicit ? new Set([...explicit].filter((id) => expanded.has(id))) : expanded;
+}
+
+/** Filter journal items on `account.move` (`line_ids`) and `account.move.line` by fiscal position when `fiscalPositionId` is active. */
+export function filterDbByFiscalPosition(db, { company_id: companyId = null, fiscalPositionId = null } = {}) {
+  if (!db || !fiscalPositionId || fiscalPositionId === 'all') return db;
+  if (!foreignVatFiscalPositions(db, companyId).length) return db;
+  const allowedTaxIds = selectedTaxIdSet(db, { company_id: companyId, fiscalPositionId });
+  if (!allowedTaxIds) return db;
+  const lineAllowed = (line, move = null) => {
+    if (line.tax_line_id != null || line.tax_id != null) {
+      return allowedTaxIds.has(Number(line.tax_line_id ?? line.tax_id));
+    }
+    if (Array.isArray(line.tax_ids) && line.tax_ids.length) {
+      return line.tax_ids.some((tid) => allowedTaxIds.has(Number(tid)));
+    }
+    if (line.tax_grid_base && move && Array.isArray(move.line_ids)) {
+      const siblingTaxIds = move.line_ids
+        .filter((l) => !l.tax_grid_base && (l.tax_line_id != null || l.tax_id != null) && (!line.tax_base_line_key || !l.tax_base_line_key || l.tax_base_line_key === line.tax_base_line_key))
+        .map((l) => Number(l.tax_line_id ?? l.tax_id));
+      if (siblingTaxIds.length) return siblingTaxIds.some((tid) => allowedTaxIds.has(tid));
+    }
+    return true;
+  };
+  return {
+    ...db,
+    records: {
+      ...db.records,
+      ...(db.records?.['account.move'] ? {
+        'account.move': db.records['account.move'].map((move) => (
+          Array.isArray(move.line_ids)
+            ? { ...move, line_ids: move.line_ids.filter((line) => lineAllowed(line, move)) }
+            : move
+        )),
+      } : {}),
+      ...(db.records?.['account.move.line'] ? {
+        'account.move.line': db.records['account.move.line'].filter((line) => lineAllowed(line)),
+      } : {}),
+    },
+  };
 }
 
 /** Enable draft-invoice line calculation when a tax report includes draft moves, and select by Taxable Supply Date when set. */
@@ -1458,7 +1543,22 @@ export function taxItems(db, period) {
   return journalItems(db, taxPeriodWithDrafts(period)).flatMap((l) => {
     if (l.is_closing || !isNonTaxSettlementItem(l) || isNonZeroBaseGridLine(l)) return [];
     if (l.tax_id != null && l.tax_id !== '' && whTaxIds.has(Number(l.tax_id))) return [];
-    if (selectedTaxes && (l.tax_id == null || !selectedTaxes.has(Number(l.tax_id)))) return [];
+    if (selectedTaxes) {
+      if (l.tax_id != null && l.tax_id !== '') {
+        if (!selectedTaxes.has(Number(l.tax_id))) return [];
+      } else {
+        const fpFilter = period?.fiscalPositionId;
+        if (!fpFilter || fpFilter === 'all') return [];
+        const moveRec = moves.get(l.move_id);
+        const foreignFps = foreignVatFiscalPositions(db, companyId);
+        const foreignFpIds = new Set(foreignFps.map((fp) => fp.id));
+        if (fpFilter === 'domestic') {
+          if (moveRec?.fiscal_position_id && foreignFpIds.has(moveRec.fiscal_position_id)) return [];
+        } else if (moveRec?.fiscal_position_id !== Number(fpFilter)) {
+          return [];
+        }
+      }
+    }
     const move = l.tax_name && moves.get(l.move_id);
     const documentSide = ['out_invoice', 'out_refund'].includes(move?.move_type) ? 'sale' : ['in_invoice', 'in_refund'].includes(move?.move_type) ? 'purchase' : null;
     const sale = accounts.sale.has(l.account_id), purchase = accounts.purchase.has(l.account_id);

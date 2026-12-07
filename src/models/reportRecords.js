@@ -1,5 +1,29 @@
 import { REPORT_DATE_SCOPES, REPORT_ENGINES, validateReportExpressions } from './reportEngine.js';
 
+export const REPORT_LINE_SPLIT_SIDES = [
+  ['left', 'Left'],
+  ['right', 'Right'],
+];
+const SPLIT_SIDE_VALUES = new Set(REPORT_LINE_SPLIT_SIDES.map(([code]) => code));
+
+export const REPORT_LINE_ACTION_OPTIONS = [];
+const VALID_REPORT_LINE_ACTIONS = new Set();
+
+/** Populate allowed report-line navigation targets from the registered application menus. */
+export function setReportLineActionOptions(options = [], allRoutes = null) {
+  REPORT_LINE_ACTION_OPTIONS.splice(0, REPORT_LINE_ACTION_OPTIONS.length, ...options);
+  VALID_REPORT_LINE_ACTIONS.clear();
+  for (const route of allRoutes ?? options.map(([value]) => value)) {
+    if (route) VALID_REPORT_LINE_ACTIONS.add(route);
+  }
+}
+
+export function isValidReportLineAction(route) {
+  if (route == null || route === '') return true;
+  if (!VALID_REPORT_LINE_ACTIONS.size) return typeof route === 'string' && /^#\/[a-z0-9-]+\/[a-z0-9-]+$/i.test(route);
+  return VALID_REPORT_LINE_ACTIONS.has(route);
+}
+
 export const FIGURE_TYPE_OPTIONS = [
   ['monetary', 'Monetary'],
   ['percentage', 'Percentage'],
@@ -51,6 +75,40 @@ function lineGuard(db, before, line) {
     if (!row) return 'Parent line must belong to the same report';
     parent = row.parent_id;
   }
+  if (line.horizontal_split_side != null && line.horizontal_split_side !== '' && !SPLIT_SIDE_VALUES.has(line.horizontal_split_side)) {
+    return 'Select a valid horizontal split side';
+  }
+  if (!isValidReportLineAction(line.action_id)) {
+    return 'Select an existing target route for the report line action';
+  }
+  return null;
+}
+
+function normalizeFilterOptions(val) {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return {};
+    try { return JSON.parse(trimmed); } catch { return val; }
+  }
+  return val;
+}
+
+function filterGuard(db, _before, filter) {
+  if (!String(filter?.name ?? '').trim()) return 'Name is required';
+  if (!filter.report_id && !String(filter.report_key ?? '').trim()) {
+    return 'Select a report for the saved filter';
+  }
+  if (filter.report_id != null && filter.report_id !== '') {
+    const report = (db.records?.['account.report'] ?? []).find((item) => item.id === filter.report_id);
+    if (!report) return 'Select an existing report';
+    if ((report.company_id ?? 1) !== (filter.company_id ?? 1)) return 'Saved filter company must match the report';
+  }
+  const opts = normalizeFilterOptions(filter.options_json);
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+    return 'Saved filter options must be an object';
+  }
+  if (filter.is_shared && filter.user_login) return 'Shared filters cannot specify a user';
+  if (!filter.is_shared && !String(filter.user_login ?? '').trim()) return 'Private filters must specify a user';
   return null;
 }
 
@@ -84,6 +142,8 @@ export const reportRecordModels = {
       inline_code: label('char', 'Inline Code', { readonly: true }),
       hierarchy_level: label('integer', 'Level'), strong: label('boolean', 'Emphasized'), foldable: label('boolean', 'Foldable'), hide_if_zero: label('boolean', 'Hide if Zero'),
       print_on_new_page: label('boolean', 'Print on New Page'), groupby: label('char', 'Group By'),
+      action_id: label('selection', 'Action', { options: REPORT_LINE_ACTION_OPTIONS }),
+      horizontal_split_side: label('selection', 'Horizontal Split Side', { options: REPORT_LINE_SPLIT_SIDES }),
       expression_ids: label('one2many', 'Expressions', {
         relation: 'account.report.expression',
         openRelated: true,
@@ -97,7 +157,7 @@ export const reportRecordModels = {
         compute: (line, db) => related('account.report.expression', 'report_line_id', line.id, db),
       }),
     },
-    defaults: () => ({ sequence: 10, hierarchy_level: 0, foldable: false, hide_if_zero: false, print_on_new_page: false }),
+    defaults: () => ({ sequence: 10, hierarchy_level: 0, foldable: false, hide_if_zero: false, print_on_new_page: false, action_id: null, horizontal_split_side: null }),
     guard: lineGuard,
     finalizeWrite: (db, values, before) => {
       if (!before) return values;
@@ -110,7 +170,7 @@ export const reportRecordModels = {
       return { ...db, records: { ...db.records, 'account.report.expression': (db.records['account.report.expression'] ?? []).map((expr) => lineIds.has(expr.report_line_id) && expr.engine === 'aggregation' ? { ...expr, formula: String(expr.formula).replace(/\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b/g, (match, code, label) => code === before.code ? `${after.code}.${label}` : match) } : expr) } };
     },
     list: ['name', 'code', 'report_id', 'sequence'],
-    form: { title: 'name', groups: [['report_id', 'parent_id', 'sequence'], ['code', 'hierarchy_level', 'groupby'], ['foldable', 'hide_if_zero', 'print_on_new_page']], tabs: [{ label: 'Expressions', fields: ['expression_ids'] }, { label: 'Child Lines', fields: ['children_ids'] }] },
+    form: { title: 'name', groups: [['report_id', 'parent_id', 'sequence'], ['code', 'hierarchy_level', 'groupby'], ['action_id', 'horizontal_split_side'], ['foldable', 'hide_if_zero', 'print_on_new_page']], tabs: [{ label: 'Expressions', fields: ['expression_ids'] }, { label: 'Child Lines', fields: ['children_ids'] }] },
   },
   'account.report.expression': {
     label: 'Accounting Report Expressions',
@@ -147,5 +207,26 @@ export const reportRecordModels = {
     sort: (a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0) || (a.id ?? 0) - (b.id ?? 0),
     list: ['sequence', 'name', 'expression_label', 'report_id', 'figure_type', 'sortable', 'blank_if_zero'],
     form: { title: 'name', groups: [['report_id', 'sequence'], ['name', 'expression_label'], ['figure_type', 'sortable', 'blank_if_zero']] },
+  },
+  'account.report.filter': {
+    label: 'Saved Report Filters',
+    fields: {
+      name: label('char', 'Name', { required: true }),
+      report_id: label('many2one', 'Report', { relation: 'account.report' }),
+      report_key: label('char', 'Report Key'),
+      user_login: label('char', 'User'),
+      is_shared: label('boolean', 'Shared'),
+      options_json: label('json', 'Options', { required: true }),
+      active: label('boolean', 'Active'),
+    },
+    defaults: () => ({ is_shared: false, active: true, options_json: {}, user_login: null, report_id: null, report_key: '' }),
+    createDefaults: (db, vals) => ({
+      company_id: vals?.report_id
+        ? ((db?.records?.['account.report'] ?? []).find((item) => item.id === vals.report_id)?.company_id ?? vals?.company_id ?? 1)
+        : (vals?.company_id ?? db?.settings?.current_company_id ?? 1),
+    }),
+    guard: filterGuard,
+    list: ['name', 'report_id', 'report_key', 'is_shared', 'user_login', 'company_id'],
+    form: { title: 'name', groups: [['name', 'report_id', 'report_key'], ['is_shared', 'user_login', 'company_id', 'active']] },
   },
 };

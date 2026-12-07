@@ -18,12 +18,28 @@ export function reportCompanyScope(sourceDb, companyId, { allowAll = true } = {}
   return { companyDb, availableCompanies, companies, selectedCompany };
 }
 
+/** Negative number display format configured on the selected (or active) company. */
+export function companyNegativeFormat(db, companyId = null) {
+  const targetId = companyId && companyId !== 'all' ? Number(companyId) : currentCompany(db);
+  const company = (db?.records?.['res.company'] ?? []).find((c) => c.id === targetId);
+  return company?.account_reports_negative_format === 'parentheses' ? 'parentheses' : 'minus';
+}
+
 /** Return a money formatter bound to the selected (or active) company's currency. */
 export function reportMoney(db, companyId = null) {
   const targetId = companyId && companyId !== 'all' ? Number(companyId) : currentCompany(db);
+  const negativeFormat = companyNegativeFormat(db, targetId);
   const currency = findCompanyCurrencyRecord(db, targetId);
-  if (currency) return (amount) => money(amount, currency.name ?? null, currency);
-  return (db?.records?.['res.company'] ?? []).some((c) => c.id === targetId) ? unconfiguredMoney : money;
+  const wrap = (defaultFmt) => (amount, overrideName = null, overrideCurrency = null) => {
+    if (overrideCurrency || overrideName) {
+      return money(amount, overrideName ?? overrideCurrency?.name ?? null, overrideCurrency ?? null, { negativeFormat });
+    }
+    return defaultFmt(amount);
+  };
+  if (currency) return wrap((amount) => money(amount, currency.name ?? null, currency, { negativeFormat }));
+  return (db?.records?.['res.company'] ?? []).some((c) => c.id === targetId)
+    ? wrap((amount) => unconfiguredMoney(amount, { negativeFormat }))
+    : wrap((amount) => money(amount, null, null, { negativeFormat }));
 }
 
 /** Shared company filter dropdown for multi-company accounting reports. */

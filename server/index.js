@@ -1013,6 +1013,8 @@ async function api(req, res, path) {
         hideZeroLines: Boolean(body.hideZeroLines),
         includeZeroRows: Boolean(body.includeZeroRows),
         groupByPartner: Boolean(body.groupByPartner),
+        cashBasis: Boolean(body.cashBasis),
+        fiscalPositionId: body.fiscalPositionId ? String(body.fiscalPositionId) : null,
         ledgerCompanyId: body.ledgerCompanyId == null ? null : Number(body.ledgerCompanyId),
         periods: Array.isArray(body.periods)
           ? body.periods
@@ -1028,6 +1030,7 @@ async function api(req, res, path) {
         filters: table.filters,
         columns: table.columns,
         rows: table.rows,
+        ...(table.split ? { split: table.split } : {}),
         company: table.company,
         lang: body.lang === 'ar' ? 'ar' : 'en',
       });

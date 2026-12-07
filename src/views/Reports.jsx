@@ -44,7 +44,9 @@ import { JournalItems } from './JournalItems.jsx';
 import { LoansAnalysis } from './LoansAnalysis.jsx';
 import { Checks } from './Checks.jsx';
 import { CashflowAnalysis } from './CashflowAnalysis.jsx';
-import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
+import { foreignVatFiscalPositions } from '../models/finance.js';
+import { SavedReportFilters } from './reportSavedFilters.jsx';
 import { ConfigurableReportPage, configurableReportExportRows } from './ConfigurableReport.jsx';
 import { formatReportColumnValue, NUMERIC_FIGURE_TYPES } from '../models/configurableReports.js';
 import { evaluateReturnCustomReport, resolveReturnCustomReport, sectionXlsxColumnTypes } from '../models/taxreturn.js';
@@ -163,6 +165,7 @@ function Comparison({ data, report, money: fmtMoney = money }) {
 export function generalLedgerExportRows(db, { period, companyId, analyticAccountIds, groupByPartner = false, hideZeroLines = false, money: moneyProp } = {}) {
   const targetCompanyId = companyId && companyId !== 'all' ? Number(companyId) : null;
   const fmtMoney = moneyProp ?? reportMoney(db, targetCompanyId ?? period?.company_id);
+  const negativeFormat = companyNegativeFormat(db, targetCompanyId ?? period?.company_id);
   const report = generalLedger(db, {
     ...period,
     company_id: targetCompanyId,
@@ -178,7 +181,7 @@ export function generalLedgerExportRows(db, { period, companyId, analyticAccount
   const lineRow = (l) => {
     const linePartner = l.partner_id ? (read(db, 'res.partner', l.partner_id)?.name ?? '') : '';
     const lineCurrency = l.currency_id && l.amount_currency != null
-      ? formatCurrency(l.amount_currency, read(db, 'res.currency', l.currency_id))
+      ? formatCurrency(l.amount_currency, read(db, 'res.currency', l.currency_id), null, { negativeFormat })
       : '';
     return ['', l.date, l.move_name, l.ref || '', l.name || '', linePartner, lineCurrency, '', l.debit ? fmtMoney(l.debit) : '', l.credit ? fmtMoney(l.credit) : '', fmtMoney(l.balance)];
   };
@@ -329,6 +332,7 @@ const exportTaxReturnXml = (db, retOrSpec, baseName = retOrSpec?.name || 'tax-re
 export function TaxReportTable({ db, period, returnRecord = null }) {
   const safeBase = String(returnRecord?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
   const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
+  const negativeFormat = companyNegativeFormat(db, returnRecord?.company_id ?? period?.company_id);
   const customReport = resolveReturnCustomReport(db, returnRecord || { company_id: period?.company_id });
   if (customReport) {
     let companyIds = [returnRecord?.company_id ?? period?.company_id ?? 1];
@@ -336,20 +340,25 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
       companyIds = returnCompanies(db, returnRecord || period);
     } catch { /* fallback */ }
     const sections = evaluateReturnCustomReport(db, customReport, period, companyIds);
+    const csvRows = [];
     const exportRows = [];
     const exportCellTypes = [];
     sections.forEach((sec, idx) => {
-      const secRows = configurableReportExportRows(sec.data);
+      const secCsvRows = configurableReportExportRows(sec.data, undefined, 'decimals', { negativeFormat, formatCsvNegatives: true });
+      const secRows = configurableReportExportRows(sec.data, undefined, 'decimals', { negativeFormat });
       const secColTypes = sectionXlsxColumnTypes(sec.data);
       const head = sections.length === 1
         ? (secRows[0] ?? [])
         : [t(sec.section?.name ?? customReport.name), ...(secRows[0]?.slice(1) ?? [])];
       if (sections.length > 1 && idx > 0) {
+        csvRows.push([]);
         exportRows.push([]);
         exportCellTypes.push([]);
       }
+      csvRows.push(head);
       exportRows.push(head);
       exportCellTypes.push(head.map(() => 'text'));
+      for (const dataRow of secCsvRows.slice(1)) csvRows.push(dataRow);
       for (const dataRow of secRows.slice(1)) {
         exportRows.push(dataRow);
         exportCellTypes.push(dataRow.map((_, cIdx) => secColTypes[cIdx] ?? 'text'));
@@ -358,8 +367,8 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
     return (
       <div className="list-wrap">
         <div className="row" style={{ marginBottom: 8 }}>
-          <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, exportRows)}>{t('Export CSV')}</button>
-          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, cellTypes: exportCellTypes })}>{t('Export XLSX')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, csvRows)}>{t('Export CSV')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, exportRows, { sheetName: safeBase, cellTypes: exportCellTypes, negativeFormat })}>{t('Export XLSX')}</button>
         </div>
         {sections.map((sec, sIdx) => {
           const data = sec.data;
@@ -388,6 +397,7 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
                         const formatted = formatReportColumnValue(val, col ?? { figure_type: 'monetary' }, {
                           lang: uiLang,
                           formatMonetary: fmtMoney,
+                          negativeFormat,
                         });
                         return <td key={vIdx} className={isNum ? 'num' : undefined}>{formatted}</td>;
                       })}
@@ -409,7 +419,7 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
       {returnRecord && (
         <div className="row" style={{ marginBottom: 8 }}>
           <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, taxReturnToCsv(db, returnRecord))}>{t('Export CSV')}</button>
-          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, taxReturnToCsv(db, returnRecord), { sheetName: safeBase, columnTypes: ['text', 'text', 'number', 'number'] })}>{t('Export XLSX')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, taxReturnToCsv(db, returnRecord), { sheetName: safeBase, columnTypes: ['text', 'text', 'number', 'number'], negativeFormat })}>{t('Export XLSX')}</button>
           <button type="button" className="btn sm" onClick={() => exportTaxReturnXml(db, returnRecord, safeBase)}>{t('Export XML')}</button>
         </div>
       )}
@@ -1555,7 +1565,7 @@ function JournalAudit({ db, period, companyId, sort = 'date', includeDraft = fal
     return <Fragment key={groupKey}>
     <tr className="rep-section"><td><button type="button" aria-expanded={expanded[groupKey] !== false} onClick={() => setExpanded((old) => ({ ...old, [groupKey]: old[groupKey] === false }))}>{groupTitle}</button></td>{summary(g, groupMoney, groupMixed)}</tr>
     {(isPrinting || expanded[groupKey] !== false) && <tr><td colSpan={6}><table><thead><tr>{['Date', 'Number', 'Partner', 'Account', 'Label', 'Debit', 'Credit', ...(multiCurrency ? ['Currency'] : [])].map((label) => <th key={label}>{t(label)}</th>)}</tr></thead><tbody>
-      {g.items.map(({ move, line, date }, i) => { const account = read(db, 'account.account', line.account_id); const foreign = line.currency_id && line.currency_id !== read(db, 'res.company', move.company_id ?? 1)?.currency_id; const lineMoney = multipleCurrencies ? reportMoney(db, move.company_id ?? groupCompanyId ?? 1) : groupMoney; return <tr key={`${move.id}-${i}`} className="rep-detail"><td>{date}</td><td><a href={`#/open/account.move/${move.id}`}>{move.name}</a></td><td>{read(db, 'res.partner', line.partner_id ?? move.partner_id)?.name ?? ''}</td><td>{account ? `${account.code} ${account.name}` : ''}</td><td>{line.name}</td><td className="num">{line.debit ? lineMoney(line.debit) : ''}</td><td className="num">{line.credit ? lineMoney(line.credit) : ''}</td>{multiCurrency && <td className="num">{foreign && line.amount_currency != null ? formatCurrency(line.amount_currency, read(db, 'res.currency', line.currency_id)) : ''}</td>}</tr>; })}
+      {g.items.map(({ move, line, date }, i) => { const account = read(db, 'account.account', line.account_id); const moveCompanyId = move.company_id ?? groupCompanyId ?? 1; const foreign = line.currency_id && line.currency_id !== read(db, 'res.company', moveCompanyId)?.currency_id; const lineMoney = multipleCurrencies ? reportMoney(db, moveCompanyId) : groupMoney; const lineNegFmt = companyNegativeFormat(db, moveCompanyId); return <tr key={`${move.id}-${i}`} className="rep-detail"><td>{date}</td><td><a href={`#/open/account.move/${move.id}`}>{move.name}</a></td><td>{read(db, 'res.partner', line.partner_id ?? move.partner_id)?.name ?? ''}</td><td>{account ? `${account.code} ${account.name}` : ''}</td><td>{line.name}</td><td className="num">{line.debit ? lineMoney(line.debit) : ''}</td><td className="num">{line.credit ? lineMoney(line.credit) : ''}</td>{multiCurrency && <td className="num">{foreign && line.amount_currency != null ? formatCurrency(line.amount_currency, read(db, 'res.currency', line.currency_id), null, { negativeFormat: lineNegFmt }) : ''}</td>}</tr>; })}
       {(g.incomplete_moves ?? []).map(({ move, date, error }) => (
         <tr key={`incomplete-${move.id}`} className="rep-detail">
           <td>{date}</td>
@@ -1615,9 +1625,10 @@ function InalterabilityCheck({ db, companyId, journalId }) {
 export function DeferredBody({ db, period, companyId, kind }) {
   const rows = deferredReport(db, { ...period, company_id: Number(companyId) }, kind);
   const currency = findCompanyCurrencyRecord(db, Number(companyId)) ?? companyCurrencyRecord(db, Number(companyId));
+  const fmtMoney = reportMoney(db, Number(companyId));
   return <tbody>{rows.map((row) => {
     const account = read(db, 'account.account', row.account_id);
-    return <tr key={row.account_id}><td><a href={`#/accounting/journal-items?account=${row.account_id}${companyId ? `&company=${companyId}` : ''}`}>{account ? `${account.code} ${account.name}` : row.account_id} - {t('Journal Items')}</a></td>{['total', 'not_started', 'before', 'current', 'recognized', 'within_year', 'after_year'].map((key) => <td className="num" key={key}>{money(row[key], currency?.name, currency)}</td>)}</tr>;
+    return <tr key={row.account_id}><td><a href={`#/accounting/journal-items?account=${row.account_id}${companyId ? `&company=${companyId}` : ''}`}>{account ? `${account.code} ${account.name}` : row.account_id} - {t('Journal Items')}</a></td>{['total', 'not_started', 'before', 'current', 'recognized', 'within_year', 'after_year'].map((key) => <td className="num" key={key}>{fmtMoney(row[key], currency?.name, currency)}</td>)}</tr>;
   })}</tbody>;
 }
 
@@ -1736,6 +1747,9 @@ function ReportPage({ leaf, params }) {
   const [ledgerId, setLedgerId] = useState('');
   const [journalIds, setJournalIds] = useState([]);
   const [includeUnposted, setIncludeUnposted] = useState(false);
+  const [cashBasis, setCashBasis] = useState(false);
+  const [fiscalPositionId, setFiscalPositionId] = useState('all');
+  const [selectedFilterId, setSelectedFilterId] = useState('');
   const [hideZeroLines, setHideZeroLines] = useState(false);
   const [horizontalGroupId, setHorizontalGroupId] = useState('');
   const [analyticAccountIds, setAnalyticAccountIds] = useState([]);
@@ -1828,6 +1842,16 @@ function ReportPage({ leaf, params }) {
   const activeValuationWarehouseId = !companyChanged && valuationWarehouses.some((w) => w.id === Number(valuationWarehouseId)) ? valuationWarehouseId : '';
   const activeValuationLocationId = !companyChanged && valuationLocations.some((l) => l.id === Number(valuationLocationId)) ? valuationLocationId : '';
   const fmtMoney = useMemo(() => reportMoney(scopedCompanyDb, selectedCompany), [scopedCompanyDb, selectedCompany]);
+  const negativeFormat = companyNegativeFormat(scopedCompanyDb, selectedCompany);
+  const isCashBasisReport = ['ledger', 'trial'].includes(leaf.report);
+  const isSavedFilterReport = ['ledger', 'trial', 'partnerReceivable', 'partnerPayable', 'tax'].includes(leaf.report);
+  const foreignVatFps = useMemo(
+    () => (leaf.report === 'tax' ? foreignVatFiscalPositions(scopedCompanyDb, selectedCompanyId) : []),
+    [leaf.report, scopedCompanyDb, selectedCompanyId],
+  );
+  const activeFiscalPositionId = foreignVatFps.some((fp) => String(fp.id) === String(fiscalPositionId)) || fiscalPositionId === 'domestic'
+    ? String(fiscalPositionId)
+    : 'all';
   const db = useMemo(() => (
     targetJournalIds && leaf.report !== 'journalAudit'
       ? {
@@ -1967,11 +1991,13 @@ function ReportPage({ leaf, params }) {
     () => ({
       ...period,
       ...(showUnpostedOption && includeUnposted ? { reviewMode: 'all' } : {}),
+      ...(isCashBasisReport && cashBasis ? { cashBasis: true } : {}),
       ...(targetJournalIds ? { journalIds: targetJournalIds } : {}),
       ...(leaf.report === 'journalAudit' && ledger ? { ledgerCompanyId: ledger.company_id ?? 1 } : {}),
       ...(leaf.report === 'tax' && selectedTaxIds.length > 0 ? { taxIds: selectedTaxIds } : {}),
+      ...(leaf.report === 'tax' && foreignVatFps.length > 0 && activeFiscalPositionId ? { fiscalPositionId: activeFiscalPositionId } : {}),
     }),
-    [showUnpostedOption, includeUnposted, period, leaf.report, selectedTaxIds, targetJournalIds, ledger]
+    [showUnpostedOption, includeUnposted, isCashBasisReport, cashBasis, period, leaf.report, selectedTaxIds, foreignVatFps.length, activeFiscalPositionId, targetJournalIds, ledger]
   );
   const rootPlans = useMemo(() => {
     if (leaf.report !== 'analytic') return [];
@@ -2253,7 +2279,7 @@ function ReportPage({ leaf, params }) {
     if (periodError) return;
     if (leaf.report === 'journalAudit') {
       const { rows, columnTypes } = auditExport();
-      downloadXlsx('journalAudit.xlsx', rows, { sheetName: t(title), headerRowCount: 1, columnTypes });
+      downloadXlsx('journalAudit.xlsx', rows, { sheetName: t(title), headerRowCount: 1, columnTypes, negativeFormat });
       return;
     }
     if (isAudit) {
@@ -2261,22 +2287,23 @@ function ReportPage({ leaf, params }) {
       downloadXlsx('audit.xlsx', auditTrailToCsv(auditAllRows), {
         sheetName: 'Audit Trail',
         columnTypes: groupedAudit ? ['text', 'integer', ...Array(8).fill('text')] : Array(8).fill('text'),
+        negativeFormat,
       });
       return;
     }
     if (isFollowUps) {
       const { rows, headerRowCount, columnTypes } = followUpReportExportRows(db, sourceDb, { allowed: followupAllowed, statusFilter: followupStatusFilter, at: period.to });
-      downloadXlsx('followups.xlsx', rows, { sheetName: t(title), headerRowCount, columnTypes });
+      downloadXlsx('followups.xlsx', rows, { sheetName: t(title), headerRowCount, columnTypes, negativeFormat });
       return;
     }
     const name = leaf.report || 'report';
     const sheetName = reportTitle || name;
     const fullExport = ledgerExport();
     if (fullExport) {
-      downloadXlsx(`${name}.xlsx`, fullExport.rows, { sheetName, headerRowCount: 1, columnTypes: fullExport.columnTypes });
+      downloadXlsx(`${name}.xlsx`, fullExport.rows, { sheetName, headerRowCount: 1, columnTypes: fullExport.columnTypes, negativeFormat });
       return;
     }
-    downloadXlsx(`${name}.xlsx`, tableRef.current, { sheetName });
+    downloadXlsx(`${name}.xlsx`, tableRef.current, { sheetName, negativeFormat });
   };
   const activeCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
   // The PDF covers the companies the screen aggregates: every allowed company for the "All companies" selection.
@@ -2297,6 +2324,8 @@ function ReportPage({ leaf, params }) {
         analyticAccountIds,
         includeUnposted,
         reviewMode: includeUnposted ? 'all' : undefined,
+        cashBasis: Boolean(isCashBasisReport && cashBasis),
+        fiscalPositionId: leaf.report === 'tax' && foreignVatFps.length > 0 ? activeFiscalPositionId : null,
         partnerIds: partnerFilterIds,
         unreconciledOnly,
         partnerKind: accountType,
@@ -2604,6 +2633,16 @@ function ReportPage({ leaf, params }) {
           </select>
         </label>
       )}
+      {leaf.report === 'tax' && foreignVatFps.length > 0 && (
+        <label className="inline-select">
+          {t('Fiscal Position')}
+          <select aria-label={t('Fiscal Position')} value={activeFiscalPositionId} onChange={(e) => setFiscalPositionId(e.target.value)}>
+            <option value="all">{t('All')}</option>
+            <option value="domestic">{t('Domestic')}</option>
+            {foreignVatFps.map((fp) => <option key={fp.id} value={fp.id}>{fp.name} ({fp.foreign_vat})</option>)}
+          </select>
+        </label>
+      )}
       {showAnalyticFilter && analyticAccounts.length > 0 && (
         <label className="inline-select">
           {t('Analytic Accounts')}
@@ -2711,6 +2750,49 @@ function ReportPage({ leaf, params }) {
       {showUnpostedOption && <label className="inline-select">
         <input type="checkbox" aria-label={t(leaf.report === 'depreciation' ? 'Include Draft Assets' : 'Include Unposted Entries')} checked={includeUnposted} onChange={(e) => setIncludeUnposted(e.target.checked)} /> {t(leaf.report === 'depreciation' ? 'Include Draft Assets' : 'Include Unposted Entries')}
       </label>}
+      {isCashBasisReport && (
+        <label className="inline-select">
+          <input type="checkbox" checked={cashBasis} onChange={(e) => setCashBasis(e.target.checked)} /> {t('Cash Basis')}
+        </label>
+      )}
+      {isSavedFilterReport && (
+        <SavedReportFilters
+          db={sourceDb}
+          reportKey={leaf.report}
+          companyId={selectedCompany}
+          selectedFilterId={selectedFilterId}
+          onSelectedChange={setSelectedFilterId}
+          currentOptions={{
+            periodKey,
+            customPeriod,
+            includeUnposted,
+            hideZeroLines,
+            cashBasis,
+            groupByPartner,
+            unreconciledOnly,
+            showJournalAccount,
+            showInitialBalance,
+            showEndBalance,
+            trialGroupBy,
+            fiscalPositionId: activeFiscalPositionId,
+          }}
+          onApply={(opts) => {
+            if (!opts || typeof opts !== 'object') return;
+            if (opts.periodKey) setPeriodKey(opts.periodKey);
+            if (opts.customPeriod) setCustomPeriod(opts.customPeriod);
+            if (opts.includeUnposted != null) setIncludeUnposted(Boolean(opts.includeUnposted));
+            if (opts.hideZeroLines != null) setHideZeroLines(Boolean(opts.hideZeroLines));
+            if (opts.cashBasis != null) setCashBasis(Boolean(opts.cashBasis));
+            if (opts.groupByPartner != null) setGroupByPartner(Boolean(opts.groupByPartner));
+            if (opts.unreconciledOnly != null) setUnreconciledOnly(Boolean(opts.unreconciledOnly));
+            if (opts.showJournalAccount != null) setShowJournalAccount(Boolean(opts.showJournalAccount));
+            if (opts.showInitialBalance != null) setShowInitialBalance(Boolean(opts.showInitialBalance));
+            if (opts.showEndBalance != null) setShowEndBalance(Boolean(opts.showEndBalance));
+            if (opts.trialGroupBy != null) setTrialGroupBy(String(opts.trialGroupBy));
+            if (opts.fiscalPositionId) setFiscalPositionId(String(opts.fiscalPositionId));
+          }}
+        />
+      )}
       {isFollowUps && (
         <label className="inline-select">
           {t('Follow-up Status')}

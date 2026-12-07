@@ -228,6 +228,7 @@ export function evaluateReturnCustomReport(db, report, period, companyIds) {
         parentKind: report.kind,
         useTaxableSupplyDate: true,
         excludeTaxClosing: true,
+        cashBasis: Boolean(period?.cashBasis),
       },
     );
     return { section, effectiveReport, effectiveColumns, data };

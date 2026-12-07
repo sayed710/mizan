@@ -295,11 +295,17 @@ const WORKBOOK_RELS_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`;
 
-const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+function buildStylesXml(negativeFormat = 'parentheses') {
+  const isParen = negativeFormat !== 'minus';
+  const fmt2 = isParen ? '#,##0.00;(#,##0.00);&quot;-&quot;' : '#,##0.00;-#,##0.00;&quot;-&quot;';
+  const fmt6 = isParen ? '#,##0.000000;(#,##0.000000);&quot;-&quot;' : '#,##0.000000;-#,##0.000000;&quot;-&quot;';
+  const fmtInt = isParen ? '#,##0;(#,##0);0' : '#,##0;-#,##0;0';
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="2">
-    <numFmt numFmtId="164" formatCode="#,##0.00;(#,##0.00);&quot;-&quot;"/>
-    <numFmt numFmtId="165" formatCode="#,##0.000000;(#,##0.000000);&quot;-&quot;"/>
+  <numFmts count="3">
+    <numFmt numFmtId="164" formatCode="${fmt2}"/>
+    <numFmt numFmtId="165" formatCode="${fmt6}"/>
+    <numFmt numFmtId="166" formatCode="${fmtInt}"/>
   </numFmts>
   <fonts count="2">
     <font><sz val="11"/><name val="Calibri"/></font>
@@ -315,20 +321,23 @@ const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="8">
+  <cellXfs count="10">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
     <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
     <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="165" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
+    <xf numFmtId="${isParen ? '164' : '0'}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+    <xf numFmtId="${isParen ? '164' : '0'}" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
+    <xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+    <xf numFmtId="166" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
   </cellXfs>
   <cellStyles count="1">
     <cellStyle name="Normal" xfId="0" builtinId="0"/>
   </cellStyles>
 </styleSheet>`;
+}
 
 function buildWorkbookXml(sheetName) {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -427,7 +436,9 @@ function buildSheetXml(rows, { headerRowCount = 1, merges = [], columnTypes, cel
         let styleId;
         if (colType === 'rate' || colType === 'exchange_rate') {
           styleId = isHeader ? 5 : 4;
-        } else if (colType === 'quantity' || colType === 'qty' || colType === 'float' || colType === 'integer') {
+        } else if (colType === 'integer') {
+          styleId = isHeader ? 9 : 8;
+        } else if (colType === 'quantity' || colType === 'qty' || colType === 'float') {
           styleId = isHeader ? 7 : 6;
         } else {
           styleId = isHeader ? 3 : 2;
@@ -497,7 +508,7 @@ export function buildXlsx(data, options = {}) {
     '_rels/.rels': RELS_XML,
     'xl/_rels/workbook.xml.rels': WORKBOOK_RELS_XML,
     'xl/workbook.xml': buildWorkbookXml(sheetName),
-    'xl/styles.xml': STYLES_XML,
+    'xl/styles.xml': buildStylesXml(options.negativeFormat),
     'xl/worksheets/sheet1.xml': buildSheetXml(rows, { headerRowCount, merges, columnTypes, cellTypes }),
   };
 
@@ -556,10 +567,17 @@ export function readXlsx(bytes) {
       rowCells[colIdx] = val;
       rowStyles[colIdx] = styleId;
       let formatted = val;
+      const parenFmt = /\(#,##0/.test(stylesXml);
       if (typeof val === 'number') {
-        if (styleId === 2 || styleId === 3) formatted = val.toFixed(2);
-        else if (styleId === 4 || styleId === 5) formatted = val.toFixed(6);
-        else formatted = String(val);
+        if (styleId === 2 || styleId === 3 || (parenFmt && (styleId === 6 || styleId === 7))) {
+          formatted = parenFmt && val < 0 ? `(${Math.abs(val).toFixed(2)})` : val.toFixed(2);
+        } else if (styleId === 4 || styleId === 5) {
+          formatted = parenFmt && val < 0 ? `(${Math.abs(val).toFixed(6)})` : val.toFixed(6);
+        } else if (styleId === 8 || styleId === 9) {
+          formatted = parenFmt && val < 0 ? `(${Math.round(Math.abs(val))})` : String(Math.round(val));
+        } else {
+          formatted = String(val);
+        }
       }
       rowFormatted[colIdx] = formatted;
     }

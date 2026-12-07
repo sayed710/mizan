@@ -16,6 +16,7 @@ import { models } from '../registry.js';
 import { normalizeDistribution } from '../analytic_distribution.js';
 import { findAnalyticDistribution } from './analytic-distribution-models.js';
 import { buildMatchingNumbers, entryMatchedAmounts, indexGlMatchings, lineKey } from './glMatchIndex.js';
+import { applicationEffectiveDate, settlementCompanyAllocations } from './settlement.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './sepa.js';
 export { accountInCompany };
 export { STOCK_CHART_ROLES } from './stock-accounts.js';
@@ -1837,20 +1838,184 @@ export function draftInvoiceLines(db, move, { name = move?.name } = {}) {
   return invoiceLines(db, name == null ? move : { ...move, name });
 }
 
+/** Build proportional cash-basis slices of an invoice/bill/refund aligned to its payment dates. */
+function cashBasisInvoiceSlices(db, reportMove, baseLines, mappedLines, { from, to }) {
+  if (!baseLines.length || reportMove.state !== 'posted') return [];
+  const ownCurrency = findCompanyCurrencyRecord(db, reportMove.company_id ?? 1);
+  const roundOwn = (v) => (ownCurrency ? roundCurrency(v, ownCurrency) : round(v));
+  const isArAp = (line) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', line.account_id)?.account_type);
+  const booked = roundOwn(
+    baseLines
+      .filter((l) => isArAp(l))
+      .reduce((sum, l) => sum + Math.abs((Number(l.debit) || 0) - (Number(l.credit) || 0)), 0),
+  );
+  if (!(booked > 0)) return [];
+
+  let allocations = (reportMove.payments ?? []).length
+    ? settlementCompanyAllocations(db, reportMove).filter(({ row, value }) => !row.unapplied && Number(value) > 0)
+    : [];
+  if (!allocations.length && (Number(reportMove.amount_paid) || 0) > 0 && reportMove.payment_date) {
+    const total = Number(reportMove.amount_total) || 0;
+    const paidRatio = total > 0 ? Math.min(1, Number(reportMove.amount_paid) / total) : 1;
+    allocations = [{ row: { id: 1, date: reportMove.payment_date, amount: reportMove.amount_paid }, value: roundOwn(booked * paidRatio) }];
+  }
+  if (!allocations.length) return [];
+
+  const lineCurrencies = baseLines.map((l) => (l.currency_id && ownCurrency && l.currency_id !== ownCurrency.id ? read(db, 'res.currency', l.currency_id) : ownCurrency));
+  const roundLine = (i, v) => (lineCurrencies[i] ? roundCurrency(v, lineCurrencies[i]) : round(v));
+
+  const activeRows = allocations
+    .filter(({ row }) => !row.reversed)
+    .map(({ row, value }, idx) => ({ row, value, idx, date: applicationEffectiveDate(row, reportMove) }))
+    .filter(({ date }) => Boolean(date))
+    .sort((a, b) => a.date.localeCompare(b.date) || (Number(a.row.id) || a.idx) - (Number(b.row.id) || b.idx));
+
+  const reversedRows = allocations
+    .filter(({ row }) => row.reversed)
+    .map(({ row, value }) => {
+      const effDate = applicationEffectiveDate(row, reportMove);
+      const revDate = (row.reversal_move_id ? read(db, 'account.move', row.reversal_move_id)?.invoice_date : null) ?? row.reversal_date ?? null;
+      return { row, value, effDate, revDate };
+    })
+    .filter(({ effDate, revDate }) => Boolean(effDate && revDate));
+
+  const balanceSlice = (debits, credits, cumDebits = null, cumCredits = null) => {
+    const diff = roundOwn(debits.reduce((s, d) => s + d, 0) - credits.reduce((s, c) => s + c, 0));
+    if (Math.abs(diff) <= 1e-9) return;
+    const candidates = baseLines.map((l, i) => ({ i, arAp: isArAp(l), mag: debits[i] + credits[i] }))
+      .filter((c) => c.mag > 0)
+      .sort((a, b) => Number(a.arAp) - Number(b.arAp) || b.mag - a.mag || a.i - b.i);
+    const pick = candidates[0]?.i;
+    if (pick == null) return;
+    if (diff > 0) {
+      if (credits[pick] > 0 || debits[pick] < diff) {
+        credits[pick] = roundOwn(credits[pick] + diff);
+        if (cumCredits) cumCredits[pick] = roundOwn(cumCredits[pick] + diff);
+      } else {
+        debits[pick] = roundOwn(debits[pick] - diff);
+        if (cumDebits) cumDebits[pick] = roundOwn(cumDebits[pick] - diff);
+      }
+    } else {
+      const need = -diff;
+      if (debits[pick] > 0 || credits[pick] < need) {
+        debits[pick] = roundOwn(debits[pick] + need);
+        if (cumDebits) cumDebits[pick] = roundOwn(cumDebits[pick] + need);
+      } else {
+        credits[pick] = roundOwn(credits[pick] - need);
+        if (cumCredits) cumCredits[pick] = roundOwn(cumCredits[pick] - need);
+      }
+    }
+  };
+
+  const out = [];
+  const cumDebit = baseLines.map(() => 0);
+  const cumCredit = baseLines.map(() => 0);
+  const cumAmtCurr = baseLines.map(() => 0);
+  const cumTaxBase = baseLines.map(() => 0);
+  let cumValue = 0;
+
+  for (const { value, date: effDate } of activeRows) {
+    cumValue = Math.min(booked, roundOwn(cumValue + value));
+    const ratio = cumValue / booked;
+    const debits = baseLines.map((l, i) => {
+      const target = roundOwn((Number(l.debit) || 0) * ratio);
+      const slice = roundOwn(target - cumDebit[i]);
+      cumDebit[i] = target;
+      return Math.max(0, slice);
+    });
+    const credits = baseLines.map((l, i) => {
+      const target = roundOwn((Number(l.credit) || 0) * ratio);
+      const slice = roundOwn(target - cumCredit[i]);
+      cumCredit[i] = target;
+      return Math.max(0, slice);
+    });
+    balanceSlice(debits, credits, cumDebit, cumCredit);
+    const amtCurrs = baseLines.map((l, i) => {
+      if (l.amount_currency == null) return null;
+      const target = roundLine(i, (Number(l.amount_currency) || 0) * ratio);
+      const slice = roundLine(i, target - cumAmtCurr[i]);
+      cumAmtCurr[i] = target;
+      return slice;
+    });
+    const taxBases = baseLines.map((l, i) => {
+      if (l.tax_base == null) return null;
+      const target = roundOwn((Number(l.tax_base) || 0) * ratio);
+      const slice = roundOwn(target - cumTaxBase[i]);
+      cumTaxBase[i] = target;
+      return slice;
+    });
+    if ((!from || effDate >= from) && (!to || effDate <= to)) {
+      for (let i = 0; i < mappedLines.length; i += 1) {
+        const l = baseLines[i];
+        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
+        out.push({
+          ...mappedLines[i],
+          debit: debits[i],
+          credit: credits[i],
+          ...(amtCurrs[i] != null ? { amount_currency: amtCurrs[i] } : {}),
+          ...(taxBases[i] != null ? { tax_base: taxBases[i] } : {}),
+          date: effDate,
+          cash_basis_slice: true,
+        });
+      }
+    }
+  }
+
+  for (const { value, effDate, revDate } of reversedRows) {
+    const ratio = Math.min(1, value / booked);
+    const debits = baseLines.map((l) => Math.max(0, roundOwn((Number(l.debit) || 0) * ratio)));
+    const credits = baseLines.map((l) => Math.max(0, roundOwn((Number(l.credit) || 0) * ratio)));
+    balanceSlice(debits, credits);
+    const amtCurrs = baseLines.map((l, i) => (l.amount_currency != null ? roundLine(i, (Number(l.amount_currency) || 0) * ratio) : null));
+    const taxBases = baseLines.map((l) => (l.tax_base != null ? roundOwn((Number(l.tax_base) || 0) * ratio) : null));
+    if ((!from || effDate >= from) && (!to || effDate <= to)) {
+      for (let i = 0; i < mappedLines.length; i += 1) {
+        const l = baseLines[i];
+        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
+        out.push({
+          ...mappedLines[i],
+          debit: debits[i],
+          credit: credits[i],
+          ...(amtCurrs[i] != null ? { amount_currency: amtCurrs[i] } : {}),
+          ...(taxBases[i] != null ? { tax_base: taxBases[i] } : {}),
+          date: effDate,
+          cash_basis_slice: true,
+        });
+      }
+    }
+    if ((!from || revDate >= from) && (!to || revDate <= to)) {
+      for (let i = 0; i < mappedLines.length; i += 1) {
+        const l = baseLines[i];
+        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
+        out.push({
+          ...mappedLines[i],
+          debit: credits[i],
+          credit: debits[i],
+          ...(amtCurrs[i] != null ? { amount_currency: -amtCurrs[i] } : {}),
+          ...(taxBases[i] != null ? { tax_base: -taxBases[i] } : {}),
+          date: revDate,
+          cash_basis_slice: true,
+        });
+      }
+    }
+  }
+  return out;
+}
+
 /** Journal items with their move date, optionally limited by review status, date, company, and closing flag. */
-export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false, useTaxableSupplyDate = false } = {}) {
+export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false, useTaxableSupplyDate = false, cashBasis = false } = {}) {
   const targetCompany = company_id ?? company;
   const wantedState = reviewMode === 'draft' ? 'draft' : 'posted';
   const returns = new Map((db.records?.['account.return'] ?? []).map((r) => [r.id, r]));
   const settlementMoves = new Set((db.records?.['account.payment'] ?? []).filter((p) => p.is_tax_payment || p.return_id).map((p) => p.move_id).filter(Boolean));
   const rows = search(db, 'account.move')
     .filter((m) => {
+      const isDoc = INVOICE_MOVE_TYPES.includes(m.move_type);
       const date = useTaxableSupplyDate ? (m.taxable_supply_date || m.date || m.invoice_date) : (m.date ?? m.invoice_date);
       const stateOk = reviewMode === 'all_with_cancel' ? ['draft', 'posted', 'cancel'].includes(m.state) : reviewMode === 'all' ? (m.state === 'draft' || m.state === 'posted') : m.state === wantedState;
       return stateOk
       && includeClosingItem(m, includeClosing)
-      && (!from || date >= from)
-      && (!to || date <= to)
+      && (cashBasis && isDoc ? true : ((!from || date >= from) && (!to || date <= to)))
       && (!targetCompany || (m.company_id ?? 1) === targetCompany);
     })
     .flatMap((m) => {
@@ -1861,7 +2026,8 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         try { reportMove = { ...m, line_ids: draftInvoiceLines(db, m) }; }
         catch { /* An incomplete draft has no calculable journal items yet. */ }
       }
-      return reconciledJournalItems(db, reportMove, { partialMatching: true }).map((l, line_index) => ({
+      const baseLines = reconciledJournalItems(db, reportMove, { partialMatching: true });
+      const mappedLines = baseLines.map((l, line_index) => ({
         ...l,
         line_identity: journalItemIdentity(l),
         line_index,
@@ -1879,6 +2045,10 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         is_tax_closing: isTaxClosing,
         is_tax_payment: isTaxSettlement,
       }));
+      if (cashBasis && INVOICE_MOVE_TYPES.includes(m.move_type)) {
+        return cashBasisInvoiceSlices(db, reportMove, baseLines, mappedLines, { from, to });
+      }
+      return mappedLines;
     });
   if (reviewMode !== 'unreconciled') return rows;
   return rows.filter((line) => isReconcilableAccount(read(db, 'account.account', line.account_id)) && (line.amount_residual == null || Math.abs(line.amount_residual) > 1e-9));

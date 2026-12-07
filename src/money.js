@@ -42,11 +42,18 @@ export function currencyDecimalPlaces(currency) {
 }
 
 /** Format using the configured increment's decimal places, and honour symbol position when given. */
-export function formatCurrency(amount, currency, code = currency?.name) {
+export function formatCurrency(amount, currency, code = currency?.name, { negativeFormat = 'minus' } = {}) {
   const digits = currencyDecimalPlaces(currency);
   const precision = { minimumFractionDigits: digits, maximumFractionDigits: digits };
   const value = Number(amount);
-  const safe = Number.isFinite(value) ? value : 0;
+  const rawSafe = Number.isFinite(value) ? value : 0;
+  const safe = Object.is(rawSafe, -0) ? 0 : rawSafe;
+  if (negativeFormat === 'parentheses' && Math.abs(safe) >= (0.5 * (10 ** -digits)) && safe < 0) {
+    return `(${formatCurrency(Math.abs(safe), currency, code, { negativeFormat: 'minus' })})`;
+  }
+  if (negativeFormat === 'parentheses' && Math.abs(safe) < (0.5 * (10 ** -digits)) && safe < 0) {
+    return formatCurrency(0, currency, code, { negativeFormat: 'minus' });
+  }
   if (code === '') return new Intl.NumberFormat('en-US', precision).format(safe);
 
   const isoCode = /^[A-Za-z]{3}$/.test(String(code ?? '')) ? code : null;
