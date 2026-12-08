@@ -945,7 +945,7 @@ export function FormView({ leaf, id, base, params }) {
                   }
                   setChanges((c) => {
                     if (!Object.hasOwn(c, propFieldName)) return c;
-                    return { ...c, [propFieldName]: prunePropertyValues(nextDefs, c[propFieldName], getDb(), current.company_id ?? 1) };
+                    return { ...c, [propFieldName]: prunePropertyValues(nextDefs, c[propFieldName]) };
                   });
                   setError(null);
                   return { ok: true };

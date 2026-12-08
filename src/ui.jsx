@@ -1181,7 +1181,7 @@ export function PropertiesField({
                     record={record}
                     label={def.string}
                     onChange={(nextVal) => {
-                      const next = prunePropertyValues(defs, value, db, record?.company_id ?? 1);
+                      const next = prunePropertyValues(defs, value); // keep links to records this user cannot see
                       if (nextVal === null || nextVal === undefined || nextVal === '') {
                         next[def.name] = def.type === 'boolean' ? false : null;
                       } else {

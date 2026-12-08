@@ -361,10 +361,10 @@ export function onchangePropertiesForParent(db, model, before, nextRec, changedK
 }
 
 /**
- * Drop stale property keys (deleted from parent or incompatible with current type/selection/tags/comodel) when a write leaves `propField` untouched.
+ * Drop stale property keys (deleted from parent or incompatible with current type/selection/tags/comodel; with `checkTargets`, also targets missing from `db`) when a write leaves `propField` untouched.
  * Explicit writes to `propField` are left intact so the guard rejects invalid keys.
  */
-export function finalizeWriteProperties(db, model, recordOrClean, before, explicitVals = null) {
+export function finalizeWriteProperties(db, model, recordOrClean, before, explicitVals = null, { checkTargets = false } = {}) {
   const propFields = propertyFieldsOf(model);
   if (!propFields.length || !before || !db) return recordOrClean;
   let out = recordOrClean;
@@ -375,10 +375,66 @@ export function finalizeWriteProperties(db, model, recordOrClean, before, explic
     if (!isPlain(currentProps) || !Object.keys(currentProps).length) continue;
     const mergedRec = { ...before, ...out, [f.definition_record]: mergedParent };
     const defs = parentPropertyDefinitions(db, model, propField, mergedRec);
-    const pruned = prunePropertyValues(defs, currentProps, db, mergedRec.company_id ?? 1);
+    // Only the server (full database) may judge a target missing; a caller's filtered snapshot must not erase links it cannot see.
+    const pruned = checkTargets ? prunePropertyValues(defs, currentProps, db, mergedRec.company_id ?? 1) : prunePropertyValues(defs, currentProps);
     if (JSON.stringify(pruned) === JSON.stringify(currentProps)) continue;
     out = out === recordOrClean ? { ...recordOrClean } : out;
     out[propField] = pruned;
+  }
+  return out;
+}
+
+/**
+ * Server side: when an incoming record omits a stored many2one property key (or clears the map to null) whose
+ * target the caller cannot read, keep the stored value so routine edits or filtered clients cannot erase hidden links.
+ * Explicit clears (`{ [key]: null }`) or changes to that key are preserved as submitted.
+ */
+export function keepOmittedPropertyValues(db, model, before, rec, ctx = null) {
+  if (!before || !db) return rec;
+  let out = rec;
+  for (const [propField, field] of propertyFieldsOf(model)) {
+    const stored = before[propField];
+    const incoming = out[propField];
+    if (!isPlain(stored)) continue;
+    if (incoming !== null && incoming !== undefined && !isPlain(incoming)) continue;
+    const mergedRec = { ...before, ...out };
+    if ((before[field.definition_record] ?? null) !== (mergedRec[field.definition_record] ?? null)) continue;
+    const defs = new Map(parentPropertyDefinitions(db, model, propField, mergedRec).map((d) => [d.name, d]));
+    const incomingMap = isPlain(incoming) ? incoming : {};
+    const kept = {};
+    for (const [k, v] of Object.entries(stored)) {
+      if (Object.hasOwn(incomingMap, k) || !defs.has(k)) continue;
+      const def = defs.get(k);
+      if (def.type !== 'many2one') continue;
+      const valid = compatiblePropertyValue(def, v, db, mergedRec.company_id ?? 1);
+      if (valid === null) continue;
+      const target = findRec(db, def.comodel, valid);
+      if (ctx && recordReadableBy(ctx, def.comodel, target, db)) continue;
+      kept[k] = valid;
+    }
+    if (!Object.keys(kept).length) continue;
+    out = out === rec ? { ...rec } : out;
+    out[propField] = { ...incomingMap, ...kept };
+  }
+  return out;
+}
+
+/** Server side: drop stored many2one links whose target no longer exists in the full database (never judged on a caller's filtered view). */
+export function dropMissingStoredLinks(db, model, before, rec) {
+  if (!before || !db) return rec;
+  let out = rec;
+  for (const [propField] of propertyFieldsOf(model)) {
+    const stored = before[propField];
+    const incoming = out[propField];
+    if (!isPlain(stored) || !isPlain(incoming)) continue;
+    const defs = new Map(parentPropertyDefinitions(db, model, propField, { ...before, ...out }).map((d) => [d.name, d]));
+    const missing = Object.keys(incoming).filter((k) => {
+      const def = defs.get(k);
+      return def?.type === 'many2one' && incoming[k] === stored[k] && incoming[k] != null && !findRec(db, def.comodel, incoming[k]);
+    });
+    if (!missing.length) continue;
+    out = out === rec ? { ...rec } : out;
+    out[propField] = Object.fromEntries(Object.entries(incoming).filter(([k]) => !missing.includes(k)));
   }
   return out;
 }
@@ -473,7 +529,9 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
       } catch (e) {
         return e.message;
       }
-      if (def.type === 'many2one') {
+      // A link kept from before may point at a record this caller cannot see; only changed links are checked.
+      const unchangedLink = !parentChanged && before && JSON.stringify(before[fieldName]?.[k] ?? null) === JSON.stringify(v);
+      if (def.type === 'many2one' && !unchangedLink) {
         const target = findRec(db, def.comodel, v);
         if (!recordReadableBy(ctx, def.comodel, target, db)) {
           return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${v} does not exist`;

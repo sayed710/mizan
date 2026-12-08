@@ -23,7 +23,9 @@ import { bankStatementRewriteAllowed } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import {
+  dropMissingStoredLinks,
   finalizeWriteProperties,
+  keepOmittedPropertyValues,
   propertiesGuard,
   remapPropertyDefinitions,
   remapPropertyValues,
@@ -78,7 +80,7 @@ function generatedAssetMove(seen, original, move, changed) {
   for (const field of fields) {
     if (unchangedFields.has(field) || same(before[field]) === same(asset[field])) continue;
     if (field === 'asset_properties') {
-      const prunedBefore = finalizeWriteProperties(seen, 'account.asset', { ...before }, before, {});
+      const prunedBefore = finalizeWriteProperties(seen, 'account.asset', { ...before }, before, {}, { checkTargets: true });
       if (same(prunedBefore.asset_properties) === same(asset.asset_properties)) continue;
     }
     return false;
@@ -703,6 +705,18 @@ export function queuedRemap(diffs, remapped) {
   return map;
 }
 
+/** `db` with the records upserted by `d` laid over it (a pending save's view of the data). */
+export function overlayUpserts(db, d) {
+  const records = { ...db.records };
+  for (const [model, recs] of Object.entries(d?.upserts ?? {})) {
+    if (!Array.isArray(recs)) continue;
+    const byId = new Map((records[model] ?? []).map((r) => [r.id, r]));
+    for (const r of recs) if (r && r.id != null) byId.set(r.id, { ...byId.get(r.id), ...r });
+    records[model] = [...byId.values()];
+  }
+  return { ...db, records };
+}
+
 export function rebaseDiff(d, remapped, db = null) {
   if (!d || !Object.keys(remapped ?? {}).length) return d;
   const map = Object.fromEntries(Object.entries(remapped).map(([model, m]) => [model, { ...m }]));
@@ -1120,6 +1134,32 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     for (let i = 0; i < changed.length; i++) if (changed[i][0] === 'account.move' && provenance.has(changed[i][1].id)) changed[i] = ['account.move', records['account.move'].find((m) => m.id === changed[i][1].id)];
   }
   const stored = (model, id) => (db.records[model] ?? []).find((r) => r.id === id) ?? null;
+  const effectiveReadable = readable ?? allowed ?? null;
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db };
+  const preSeen = { ...db, records };
+  for (let i = 0; i < changed.length; i += 1) {
+    const [model] = changed[i];
+    let rec = changed[i][1];
+    const before = stored(model, rec.id);
+    const base = d.bases?.[model]?.[rec.id];
+    const kept = dropMissingStoredLinks(preSeen, model, before, keepOmittedPropertyValues(preSeen, model, before, rec, baseCtx));
+    if (kept !== rec) {
+      growth += json(kept) - json(rec);
+      changed[i] = [model, kept];
+      records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === kept.id ? kept : r)) };
+      preSeen.records = records;
+      rec = kept;
+    }
+    if (before && base && typeof base === 'object' && !Array.isArray(base)) {
+      const pruned = finalizeWriteProperties(preSeen, model, rec, before, base, { checkTargets: true });
+      if (pruned !== rec) {
+        growth += json(pruned) - json(rec);
+        changed[i] = [model, pruned];
+        records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === pruned.id ? pruned : r)) };
+        preSeen.records = records;
+      }
+    }
+  }
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
   const staged = { ...db, records, seq: stagedSeq };
@@ -1282,22 +1322,6 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     snapshotForBatch.records = records;
   }
   const seen = { ...db, records };
-  for (let i = 0; i < changed.length; i += 1) {
-    const [model, rec] = changed[i];
-    const before = stored(model, rec.id);
-    const base = d.bases?.[model]?.[rec.id];
-    if (before && base && typeof base === 'object' && !Array.isArray(base)) {
-      const pruned = finalizeWriteProperties(seen, model, rec, before, base);
-      if (pruned !== rec) {
-        growth += json(pruned) - json(rec);
-        changed[i] = [model, pruned];
-        records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === pruned.id ? pruned : r)) };
-        seen.records = records;
-      }
-    }
-  }
-  const effectiveReadable = readable ?? allowed ?? null;
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange

@@ -1305,7 +1305,8 @@ test('Qodo 4: editing property definitions does not lock children on depreciatio
   assert.deepEqual(grossChild.asset_properties ?? {}, {});
   db = modifyAsset(db, read(db, 'account.asset', a3.id), { date: '2027-01-10', value_change: -4000, accountId: env.acc1Id });
   assert.equal(read(db, 'account.asset', a3.id).state, 'close');
-  assert.deepEqual(read(db, 'account.asset', a3.id).asset_properties, {});
+  // The client cannot tell a deleted target from one it may not see, so only the server drops the stale link.
+  assert.deepEqual(Object.keys(read(db, 'account.asset', a3.id).asset_properties ?? {}).filter((k) => k !== kRel), []);
 
   // 4) Activate depreciation (uses writeManyAtomic) must succeed
   db = activateDepreciation(db, read(db, 'account.asset', a4.id), { date: '2027-01-10', newAccountAssetId: env.acc2Id });
@@ -1900,4 +1901,158 @@ test('loan compute, two-user offline sync, and Arabic i18n work cleanly with pro
   assert.ok(i18nSrc.includes("'Asset Properties'"));
   assert.ok(i18nSrc.includes("'Loan Properties'"));
   assert.ok(i18nSrc.includes("'Properties definition was modified by another user; reopen the editor to see the latest changes.'"));
+});
+
+// ---------------------------------------------------------------------------
+// 11. Review: queued saves resolve definitions added by earlier pending saves
+// ---------------------------------------------------------------------------
+test('queued commit remaps a property link through a definition added by an earlier pending save', async () => {
+  const env = assetEnv();
+  const kOwner = newPropertyKey('Owner');
+  const baseDb = env.db;
+  const serverAfterRival = create(baseDb, 'res.partner', { name: 'Rival Partner', company_id: 1 }).db;
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  const origSetInterval = globalThis.setInterval;
+  try {
+    globalThis.setInterval = () => 0;
+    globalThis.window = globalThis.window ?? { dispatchEvent: () => {} };
+    let serverSnapshot = structuredClone(serverAfterRival);
+    let release;
+    let reqCount = 0;
+    const json = (body) => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => body });
+    globalThis.fetch = async (path, opts) => {
+      if (path === '/api/session') return json({ id: 1, login: 'admin', name: 'Admin', isAdmin: true });
+      if (path === '/api/db') return json(structuredClone(baseDb));
+      if (path === '/api/diff') {
+        reqCount += 1;
+        const body = JSON.parse(opts.body);
+        if (reqCount === 1) await new Promise((r) => { release = r; });
+        const { diff, remapped } = assignIds(serverSnapshot, body);
+        serverSnapshot = applyDiff(serverSnapshot, diff, { isAdmin: true });
+        return json({ ...structuredClone(serverSnapshot), remapped });
+      }
+      throw new Error(`Unexpected fetch ${path}`);
+    };
+    const { initStore, commit, getDb } = await import('./store.js');
+    await initStore();
+    const partner = create(getDb(), 'res.partner', { name: 'Pending Custodian', company_id: 1 });
+    const p1 = commit(partner.db);
+    const withDef = write(getDb(), 'account.account', env.acc1Id, {
+      asset_properties_definition: [{ name: kOwner, string: 'Owner Contact', type: 'many2one', comodel: 'res.partner' }],
+    });
+    const p2 = commit(withDef);
+    const asset = create(getDb(), 'account.asset', {
+      name: 'Definition Queued Asset',
+      company_id: 1,
+      account_asset_id: env.acc1Id,
+      account_depreciation_id: env.accDepId,
+      account_depreciation_expense_id: env.accDepExpId,
+      journal_id: journalId(getDb(), 'MISC', 1),
+      acquisition_date: '2026-01-10',
+      original_value: 2000,
+      method_number: 2,
+      method_period: '12',
+      asset_properties: { [kOwner]: partner.id },
+    });
+    const p3 = commit(asset.db);
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.deepEqual([r1.ok, r2.ok, r3.ok], [true, true, true]);
+    const moved = r1.remapped['res.partner'][partner.id];
+    assert.ok(moved && moved !== partner.id);
+    const saved = search(serverSnapshot, 'account.asset').find((a) => a.name === 'Definition Queued Asset');
+    assert.equal(saved.asset_properties[kOwner], moved);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+    globalThis.setInterval = origSetInterval;
+    setActor(null);
+    const { initStore } = await import('./store.js');
+    await initStore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Review: routine edits keep property links the caller cannot see
+// ---------------------------------------------------------------------------
+test('accounting-only rename keeps a property link to a non-followup sms campaign, also when a forged diff omits it', async () => {
+  const { redactForApps } = await import('./models/index.js');
+  const env = assetEnv();
+  const kCampaign = newPropertyKey('Campaign');
+  const kNote = newPropertyKey('Note');
+  let db = write(env.db, 'account.account', env.acc1Id, {
+    asset_properties_definition: [
+      { name: kCampaign, string: 'Campaign', type: 'many2one', comodel: 'sms.campaign' },
+      { name: kNote, string: 'Note', type: 'char' },
+    ],
+  });
+  const campaign = create(db, 'sms.campaign', { name: 'Promo', mailing_model: 'res.partner', body: 'Hello', company_id: 1 });
+  const otherCampaign = create(campaign.db, 'sms.campaign', { name: 'Promo 2', mailing_model: 'res.partner', body: 'Hi', company_id: 1 });
+  const asset = create(otherCampaign.db, 'account.asset', {
+    name: 'Linked Asset',
+    company_id: 1,
+    account_asset_id: env.acc1Id,
+    account_depreciation_id: env.accDepId,
+    account_depreciation_expense_id: env.accDepExpId,
+    journal_id: journalId(otherCampaign.db, 'MISC', 1),
+    acquisition_date: '2026-01-10',
+    original_value: 3000,
+    method_number: 3,
+    method_period: '12',
+    asset_properties: { [kCampaign]: campaign.id, [kNote]: 'keep me' },
+  });
+  const serverDb = asset.db;
+  const opts = { isAdmin: false, companies: new Set([1]), allowed: writableModelsForApps(['accounting']), readable: modelsForApps(['accounting']), apps: ['accounting'] };
+  const clientDb = redactForApps(serverDb, ['accounting']);
+  assert.equal(search(clientDb, 'sms.campaign').some((c) => c.id === campaign.id), false);
+
+  // Honest client: the rename leaves the hidden link in place.
+  const local = write(clientDb, 'account.asset', asset.id, { name: 'Renamed Asset' });
+  const diff = diffDb(clientDb, local);
+  const saved = applyDiff(serverDb, diff, opts);
+  const after = search(saved, 'account.asset').find((a) => a.id === asset.id);
+  assert.equal(after.name, 'Renamed Asset');
+  assert.equal(after.asset_properties[kCampaign], campaign.id);
+
+  // Editing another property as accounting-only user also keeps the hidden link.
+  const editedNote = write(clientDb, 'account.asset', asset.id, {
+    asset_properties: { [kCampaign]: campaign.id, [kNote]: 'updated' },
+  });
+  const savedNote = applyDiff(serverDb, diffDb(clientDb, editedNote), opts);
+  const afterNote = search(savedNote, 'account.asset').find((a) => a.id === asset.id);
+  assert.equal(afterNote.asset_properties[kCampaign], campaign.id);
+  assert.equal(afterNote.asset_properties[kNote], 'updated');
+
+  // Older client that already dropped the key: the server keeps the stored value.
+  const forged = structuredClone(diff);
+  forged.bases['account.asset'][asset.id].asset_properties = { [kCampaign]: campaign.id, [kNote]: 'keep me' };
+  forged.upserts['account.asset'][0].asset_properties = {};
+  const savedForged = applyDiff(serverDb, forged, opts);
+  assert.equal(search(savedForged, 'account.asset').find((a) => a.id === asset.id).asset_properties[kCampaign], campaign.id);
+
+  // Forged diff setting asset_properties: null without explicitly clearing the hidden key also keeps the hidden link.
+  const forgedNull = structuredClone(diff);
+  forgedNull.bases['account.asset'][asset.id].asset_properties = { [kCampaign]: campaign.id, [kNote]: 'keep me' };
+  forgedNull.upserts['account.asset'][0].asset_properties = null;
+  const savedNull = applyDiff(serverDb, forgedNull, opts);
+  assert.equal(search(savedNull, 'account.asset').find((a) => a.id === asset.id).asset_properties[kCampaign], campaign.id);
+
+  // Changing the hidden key to another unreadable campaign is refused.
+  const swapped = structuredClone(diff);
+  swapped.bases['account.asset'][asset.id].asset_properties = { [kCampaign]: campaign.id, [kNote]: 'keep me' };
+  swapped.upserts['account.asset'][0].asset_properties = { [kCampaign]: otherCampaign.id, [kNote]: 'keep me' };
+  assert.throws(() => applyDiff(serverDb, swapped, opts), /does not exist/);
+
+  // An explicit clear still removes it.
+  const cleared = structuredClone(diff);
+  cleared.bases['account.asset'][asset.id].asset_properties = { [kCampaign]: campaign.id, [kNote]: 'keep me' };
+  cleared.upserts['account.asset'][0].asset_properties = { [kCampaign]: null, [kNote]: 'keep me' };
+  const savedCleared = applyDiff(serverDb, cleared, opts);
+  assert.equal(search(savedCleared, 'account.asset').find((a) => a.id === asset.id).asset_properties[kCampaign] ?? null, null);
+
+  // A caller who CAN read the target (admin) can remove it by omitting the key.
+  const adminRemoved = applyDiff(serverDb, forged, { isAdmin: true });
+  assert.equal(search(adminRemoved, 'account.asset').find((a) => a.id === asset.id).asset_properties[kCampaign] ?? null, null);
 });
