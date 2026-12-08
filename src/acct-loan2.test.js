@@ -149,7 +149,7 @@ test('migration preserves old loan lines and entry references', () => {
     { id: id + 1, name: 'Old Cancelled', state: 'cancel', principal_account_id: 42, line_ids: [] },
   ] } };
   const result = migrate(legacy);
-  assert.equal(result.schema_version, 96);
+  assert.equal(result.schema_version, 97);
   assert.deepEqual(result.records['account.loan'][0].line_ids[0], { date: '2020-01-31', principal: 10, posted: true, move_id: 77, generated_move_ids: [77] });
   assert.equal(result.records['account.loan'][1].state, 'cancelled');
 });

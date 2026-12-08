@@ -348,7 +348,9 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
     const diff = model === 'res.bank' ? bankDiffOnly(rawDiff) : rawDiff;
     return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null }) };
   };
-  const visible = (r) => r && visibleTo(companies, model, r, db);
+  const visible = (r) => r
+    && visibleTo(companies, model, r, db)
+    && (model !== 'account.report.filter' || Boolean(r.is_shared) || !user?.login || r.user_login === user.login);
   // Search terms are matched against what this user can see, so a hidden company's names cannot be probed.
   const vals = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
   // Reads compute fields (balances, totals) over the companies this user can see only.

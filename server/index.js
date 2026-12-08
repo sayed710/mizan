@@ -477,7 +477,11 @@ const visibleDb = (u, { models = true } = {}) => {
   const allowed = models ? readableFor(u) : null;
   const companies = companiesFor(u);
   const { records: inCompanies } = restrictRecords(db, companies);
-  const visibleRecords = { ...inCompanies, 'ir.exports': (inCompanies['ir.exports'] ?? []).filter((record) => record.owner_login === u.login) };
+  const visibleRecords = {
+    ...inCompanies,
+    'ir.exports': (inCompanies['ir.exports'] ?? []).filter((record) => record.owner_login === u.login),
+    'account.report.filter': (inCompanies['account.report.filter'] ?? []).filter((record) => Boolean(record.is_shared) || record.user_login === u.login),
+  };
   const records = allowed ? Object.fromEntries(Object.entries(visibleRecords).filter(([model]) => allowed.has(model))) : visibleRecords;
   const selection = selectionFor(u);
   // A user limited to some companies gets those companies' identity, not the group-wide VAT number and bank account.
@@ -1013,6 +1017,8 @@ async function api(req, res, path) {
         hideZeroLines: Boolean(body.hideZeroLines),
         includeZeroRows: Boolean(body.includeZeroRows),
         groupByPartner: Boolean(body.groupByPartner),
+        cashBasis: Boolean(body.cashBasis),
+        fiscalPositionId: body.fiscalPositionId ? String(body.fiscalPositionId) : null,
         ledgerCompanyId: body.ledgerCompanyId == null ? null : Number(body.ledgerCompanyId),
         periods: Array.isArray(body.periods)
           ? body.periods
@@ -1028,6 +1034,7 @@ async function api(req, res, path) {
         filters: table.filters,
         columns: table.columns,
         rows: table.rows,
+        ...(table.split ? { split: table.split } : {}),
         company: table.company,
         lang: body.lang === 'ar' ? 'ar' : 'en',
       });

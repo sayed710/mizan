@@ -1,5 +1,5 @@
 import { viewRecords } from '../companyView.js';
-import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
 import { documentCompany } from '../models/company.js';
 import { downloadCsv, tableToRows } from '../csv.js';
@@ -73,7 +73,7 @@ export function LoansAnalysis() {
   const printCompanies = (selectedCompany === 'all' ? companies : companies.filter((company) => company.id === Number(selectedCompany))).map((company) => documentCompany(sourceDb, { company_id: company.id })).filter(Boolean);
   const exportXlsx = () => {
     if (!tableRef.current) return;
-    downloadXlsx('loans_analysis.xlsx', tableRef.current, { sheetName: t('Loans Analysis') });
+    downloadXlsx('loans_analysis.xlsx', tableRef.current, { sheetName: t('Loans Analysis'), negativeFormat: companyNegativeFormat(db, selectedCompany) });
   };
   const controls = <div className="control-panel"><h1 className="cp-title">{t('Loans Analysis')}</h1>
       <label>{t('As of')} <input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>

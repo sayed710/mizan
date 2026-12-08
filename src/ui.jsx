@@ -58,23 +58,30 @@ const docFmts = new Map();
 // number and the run does not reorder the surrounding right-to-left text.
 const ltr = (s) => (lang === 'ar' ? `⁦${s}⁩` : s);
 /** An amount whose currency is not configured: the number, marked as such, never a borrowed currency symbol. */
-export function unconfiguredMoney(n) {
+export function unconfiguredMoney(n, { negativeFormat = 'minus' } = {}) {
   const val = Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n);
-  return `${ltr(val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))} (${t('currency not configured')})`;
+  const numText = negativeFormat === 'parentheses' && val < 0
+    ? `(${Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+    : val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${ltr(numText)} (${t('currency not configured')})`;
 }
 /** Format an amount in the company currency, or in `code` (a document's own currency) when given. */
-export const money = (n, code = null, currency = null) => {
+export const money = (n, code = null, currency = null, { negativeFormat = 'minus' } = {}) => {
   const activeCurrencyCode = activeCode || (moneyFmt ? moneyFmt.resolvedOptions().currency : null);
   const formatCode = code === '' ? '' : (code || currency?.name || activeCurrencyCode || undefined);
-  if (currency) return ltr(formatCurrency(n, currency, formatCode));
+  if (currency) return ltr(formatCurrency(n, currency, formatCode, { negativeFormat }));
+  const val = Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n);
+  const formatWith = (fmt) => (negativeFormat === 'parentheses' && val < 0
+    ? ltr(`(${fmt.format(Math.abs(val))})`)
+    : ltr(fmt.format(val)));
   if (code) {
     const fmt = docFmts.get(code) ?? docFmts.set(code, safeFormat(code)).get(code);
-    return ltr(fmt.format(Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n)));
+    return formatWith(fmt);
   }
-  if (!currencyConfigured) return unconfiguredMoney(n);
-  if (activeCurrency) return ltr(formatCurrency(n, activeCurrency));
+  if (!currencyConfigured) return unconfiguredMoney(n, { negativeFormat });
+  if (activeCurrency) return ltr(formatCurrency(n, activeCurrency, undefined, { negativeFormat }));
   const fmt = moneyFmt ?? safeFormat('USD');
-  return ltr(fmt.format(Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n)));
+  return formatWith(fmt);
 };
 function safeFormat(code) {
   try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }); } catch { return new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }

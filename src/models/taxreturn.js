@@ -228,6 +228,7 @@ export function evaluateReturnCustomReport(db, report, period, companyIds) {
         parentKind: report.kind,
         useTaxableSupplyDate: true,
         excludeTaxClosing: true,
+        cashBasis: Boolean(period?.cashBasis),
       },
     );
     return { section, effectiveReport, effectiveColumns, data };
@@ -646,7 +647,9 @@ export function exportReturnAllXlsx(db, ret) {
   const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
   const safeBase = String(current?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
   const { rows, cellTypes } = buildReturnAllXlsxRows(db, current);
-  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, cellTypes });
+  const company = current?.company_id != null ? read(db, 'res.company', current.company_id) : null;
+  const negativeFormat = company?.account_reports_negative_format === 'parentheses' ? 'parentheses' : 'minus';
+  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, cellTypes, negativeFormat });
 }
 
 /** Ensure a VAT return type exists for each company, matching its periodicity setting. */
@@ -789,12 +792,40 @@ export function formatTaxReturnName(typeName, dateFrom, dateTo) {
   return typeName || '';
 }
 
+/** Compute the tax-return reminder due date in the month following `dateTo` using `reminderDay` (1-28). */
+export function taxReturnReminderDeadline(dateTo, reminderDay) {
+  const [year, month] = String(dateTo).split('-').map(Number);
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-${String(reminderDay).padStart(2, '0')}`;
+}
+
+function taxReturnReminderAssignee(db, companyId) {
+  const cid = companyId ?? 1;
+  const employees = (db.records?.['hr.employee'] ?? []).filter((e) => e.active !== false && (e.company_id ?? 1) === cid);
+  if (!employees.length) return null;
+  const deptName = (e) => (e.department_id ? read(db, 'hr.department', e.department_id)?.name ?? '' : '');
+  const isAccountingOwner = (e) => /account|finance|tax|audit|bookkeep/i.test(`${e.job_title ?? ''} ${deptName(e)}`);
+  return (
+    employees.find((e) => isAccountingOwner(e) && e.user_login)
+    ?? employees.find(isAccountingOwner)
+    ?? employees.find((e) => e.user_login)
+    ?? employees[0]
+  ).id;
+}
+
 /** Create missing returns for each period up to today for return type `typeId`. */
 export function generateReturns(db, typeId) {
   let nextDb = ensureReturnTypes(db);
   const type = read(nextDb, 'account.return.type', typeId);
   if (!type) throw new Error('Return type not found');
   const companyId = type.company_id ?? 1;
+  const company = read(nextDb, 'res.company', companyId);
+  const reminderDay = Number.isInteger(company?.account_return_reminder_day)
+    && company.account_return_reminder_day >= 1
+    && company.account_return_reminder_day <= 28
+    ? company.account_return_reminder_day
+    : null;
   const periodicity = type.deadline_periodicity || 'monthly';
   const atDate = today();
   const start = type.deadline_start_date || historicalStart(nextDb, companyId, periodicity, atDate);
@@ -811,7 +842,9 @@ export function generateReturns(db, typeId) {
     const isAudit = type.category === 'audit';
     const rep = isAudit ? { payable: 0 } : taxReport(nextDb, { from: p.from, to: p.to, company_id: companyId });
     const toPay = rep.payable;
-    const deadline = addDays(p.to, type.deadline_days_delay ?? 0);
+    const deadline = !isAudit && reminderDay
+      ? taxReturnReminderDeadline(p.to, reminderDay)
+      : addDays(p.to, type.deadline_days_delay ?? 0);
     const name = formatTaxReturnName(type.name, p.from, p.to);
 
     const res = create(nextDb, 'account.return', {
@@ -833,6 +866,20 @@ export function generateReturns(db, typeId) {
       ...(isAudit ? { checks: computeAuditChecks(nextDb, { date_from: p.from, date_to: p.to, company_id: companyId }) } : {}),
     });
     nextDb = res.db;
+    if (!isAudit && reminderDay) {
+      const assignee = taxReturnReminderAssignee(nextDb, companyId);
+      nextDb = create(nextDb, 'mail.activity', {
+        res_model: 'account.return',
+        res_id: res.id,
+        res_name: name,
+        activity_type: 'todo',
+        summary: `Tax Return: ${name}`,
+        date_deadline: deadline,
+        user_id: assignee,
+        company_id: companyId,
+        is_tax_return_reminder: true,
+      }).db;
+    }
     created.push(read(nextDb, 'account.return', res.id));
   }
 
@@ -900,6 +947,12 @@ export function submitReturn(db, returnId) {
     closing_move_ids: moveIds,
     is_completed: false,
   });
+
+  for (const act of nextDb.records?.['mail.activity'] ?? []) {
+    if (act.res_model === 'account.return' && act.res_id === currentRet.id && act.is_tax_return_reminder === true && !act.done) {
+      nextDb = write(nextDb, 'mail.activity', act.id, { done: true, date_done: today() });
+    }
+  }
 
   return syncTaxLockDate(nextDb, currentRet);
 }
@@ -1057,6 +1110,12 @@ export function resetReturnToDraft(db, returnId) {
     date_submission: null,
     is_completed: false,
   });
+
+  for (const act of nextDb.records?.['mail.activity'] ?? []) {
+    if (act.res_model === 'account.return' && act.res_id === ret.id && act.is_tax_return_reminder === true && act.done) {
+      nextDb = write(nextDb, 'mail.activity', act.id, { done: false, date_done: null });
+    }
+  }
 
   return syncTaxLockDate(nextDb, ret);
 }

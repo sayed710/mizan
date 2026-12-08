@@ -1,7 +1,7 @@
 import { visibleAccountingMenus } from './models/analytic-setting.js';
 import { useEffect, useRef, useState } from 'react';
 import { companiesOf, currentCompany, getUser, isServer, logout, switchCompany, useDb } from './store.js';
-import { myEmployeeId } from './access.js';
+import { appOpen, myEmployeeId } from './access.js';
 import { viewRecords as search } from './companyView.js';
 import { activityState } from './models/mail.js';
 import { t } from './i18n.js';
@@ -69,9 +69,14 @@ export function UserMenu() {
 }
 
 function ActivityCounter({ db }) {
-  // Only the signed-in user's activities once their login is linked to an employee; everyone's otherwise.
-  const mine = myEmployeeId(db, getUser());
-  const due = search(db, 'mail.activity').filter((a) => (!mine || a.user_id === mine) && ['overdue', 'today'].includes(activityState(a))).length;
+  // Only the signed-in user's activities once their login is linked to an employee (plus unassigned company-level reminders); everyone's otherwise.
+  const user = getUser();
+  const mine = myEmployeeId(db, user);
+  const canAccount = appOpen(db, user, 'accounting');
+  const due = search(db, 'mail.activity').filter((a) => (
+    (!mine || a.user_id === mine || (a.user_id == null && (a.res_model !== 'account.return' || canAccount)))
+    && ['overdue', 'today'].includes(activityState(a))
+  )).length;
   return (
     <a className="systray" href="#/discuss/activities" aria-label={`${t('Activities')}: ${due}`} title={t('Activities')}>
       <Icon name="timesheets" size={18} />

@@ -8,7 +8,7 @@ import { lineUntaxed } from '../models/taxes.js';
 import { invoiceSelectedSalesOrders, qtyToInvoice } from '../models/sales.js';
 import { today } from '../models/common.js';
 import { currentCompany, documentCompany } from '../models/company.js';
-import { CompanySelect, reportCompanyScope, reportMoney } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 import { DEFAULT_REPORT_PERIOD, reportPeriodRange } from './reportNavigation.js';
 import { downloadCsv, tableToRows } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -102,10 +102,11 @@ export function SalesReview({ leaf }) {
     downloadCsv(`${leaf.report || 'sales_review'}.csv`, csvRows);
   };
 
+  const negativeFormat = companyNegativeFormat(companyDb, selectedCompany);
   const exportXlsx = () => {
     if (!tableRef.current) return;
     const columnTypes = ['text', 'text', 'text', 'text', 'quantity', 'quantity', 'quantity', 'number', 'number'];
-    downloadXlsx(`${leaf.report || 'sales_review'}.xlsx`, tableRef.current, { sheetName: t(leaf.label), columnTypes });
+    downloadXlsx(`${leaf.report || 'sales_review'}.xlsx`, tableRef.current, { sheetName: t(leaf.label), columnTypes, negativeFormat });
   };
 
   const activeCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);

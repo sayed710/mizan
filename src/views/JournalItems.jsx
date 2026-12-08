@@ -7,7 +7,7 @@ import { companyViewDb } from '../companyView.js';
 import { trialOpeningItems } from '../models/reports.js';
 import { cashFlowDirectDrill, cashFlowIndirectDrill } from '../models/reportDrills.js';
 import { agedBalance, agedReportDate, BUCKETS, openInstallments, taxItems } from '../models/finance.js';
-import { analyticEligibleAccount, analyticMoveItems, filterByAnalytic, isLiquidityJournal, isReconcilableAccount, journalItems, reconciledItemFilter } from '../models/ledger.js';
+import { analyticEligibleAccount, analyticMoveItems, filterByAnalytic, isLiquidityJournal, isReconcilableAccount, isValidAccrualAccount, journalItems, reconciledItemFilter } from '../models/ledger.js';
 import { resolveLineTaxes } from '../models/taxes.js';
 import { hasMultiCurrency, reportingBookedOrNull } from '../models/money.js';
 import { RateNote } from './RateNote.jsx';
@@ -19,11 +19,11 @@ import { reconcileLedgerItems, unreconcileLedgerItems } from '../models/glReconc
 import { monthFilters, parseAmount, today } from '../models/common.js';
 import { money, OptionalColsMenu, useOptionalColumns } from '../ui.jsx';
 import { dateLocale, t } from '../i18n.js';
-import { companyCurrencyRecord, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, companyNegativeFormat, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { downloadXlsx } from '../xlsx.js';
 import { downloadCsv } from '../csv.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
-import { accountInCompany, currentCompany, documentCompany } from '../models/company.js';
+import { accountInCompany, currentCompany, documentCompany, isValidCompanyJournal } from '../models/company.js';
 import { markAsReviewed } from '../models/accounting.js';
 import { automaticEntryDefaults, canChangePeriod, canMoveToAccount, canPostJournalItems, changePeriod, moveToAccount, postJournalItems } from '../models/automaticEntry.js';
 
@@ -284,6 +284,7 @@ export function JournalItems({ leaf = {} } = {}) {
   const [percentage, setPercentage] = useState('100');
   const [journalId, setJournalId] = useState('');
   const [accountId, setAccountId] = useState('');
+  const [accountEdited, setAccountEdited] = useState(false);
   const [label, setLabel] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -408,8 +409,10 @@ export function JournalItems({ leaf = {} } = {}) {
   const stateField = models['account.move'].fields.state;
   const reportDb = reportJournalIds.length ? { ...db, unfilteredDb: db, records: { ...db.records, 'account.move': (db.records['account.move'] ?? []).filter((move) => reportJournalIds.includes(move.journal_id)) } } : db;
   const reportMode = hashParams.get('reviewMode') === 'all' ? 'all' : 'posted';
+  const reportCashBasis = hashParams.get('cashBasis') === '1';
   const analyticAccountIds = (hashParams.get('analytics') ?? '').split(',').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
   const sumCurrency = companyCurrencyRecord(db, db.settings?.current_company_id);
+  const sumNegativeFormat = companyNegativeFormat(db, filterCompany ?? db.settings?.current_company_id);
   // Cash flow drill-downs: the direct method drills the cash legs of the source moves, the indirect
   // method drills the journal items behind a report line; both carry the amount each item contributes.
   const directDrill = (cashFlowAccount || cashFlowSection)
@@ -471,7 +474,7 @@ export function JournalItems({ leaf = {} } = {}) {
     const days = Math.floor((new Date(agedCutoff) - new Date(date)) / 864e5);
     return days >= ageRange[2] && days <= ageRange[3];
   };
-  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: hasDrill ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), useTaxableSupplyDate: Boolean(reportTaxId), ...(filterCompany ? { company_id: filterCompany } : {}) });
+  const rawItems = journalItems(db, { ...(matchingGroup ? {} : { from: hasDrill ? undefined : from, to: agedCutoff ?? to }), reviewMode: !matchingGroup && moveFilter ? 'all_with_cancel' : 'all', includeDraftInvoices: Boolean(ageRange || (reportTaxId && reportMode === 'all')), useTaxableSupplyDate: Boolean(reportTaxId), ...(reportCashBasis ? { cashBasis: true } : {}), ...(filterCompany ? { company_id: filterCompany } : {}) });
   const sourceItems = !matchingGroup && analyticAccountIds.length
     ? ((cashFlowAccount || cashFlowSection || cashFlowLine) ? analyticMoveItems(rawItems, analyticAccountIds, db) : filterByAnalytic(rawItems, analyticAccountIds))
     : rawItems;
@@ -599,6 +602,7 @@ export function JournalItems({ leaf = {} } = {}) {
       setDate(defaults.date);
       setJournalId(defaults.journalId ? String(defaults.journalId) : '');
       setAccountId(defaults.accountId ? String(defaults.accountId) : '');
+      setAccountEdited(false);
       setPercentage(defaults.percentage);
     }
     setAction(btn);
@@ -643,20 +647,22 @@ export function JournalItems({ leaf = {} } = {}) {
   };
 
   const renderCell = (line, col) => {
+    const lineNegFmt = companyNegativeFormat(db, line.company_id);
+    const fmt = { negativeFormat: lineNegFmt };
     switch (col.key) {
       case 'matching': return matchingGroupKey(line)
         ? <a href="#" onClick={(event) => { event.preventDefault(); setMatchingGroup(matchingGroupKey(line)); setSelected([]); }}>{line.matchingText}</a>
         : line.matchingText;
       case 'move_id': return line.move_id ? <a href={`#/accounting/entries/${line.move_id}`}>{line.move_name}</a> : line.move_name;
       case 'status': return line.status ? <span className={`badge badge-${stateField.badge[line.move_state] ?? 'info'}`}>{t(line.status)}</span> : '';
-      case 'amount_currency': return line._isForeign && line.amount_currency != null ? money(line.amount_currency, null, line._currency) : '';
-      case 'debit': return money(line.debit || 0, null, line._companyCurrency);
-      case 'credit': return money(line.credit || 0, null, line._companyCurrency);
-      case 'discount_amount_currency': return line.discount_amount_currency != null ? money(line.discount_amount_currency, null, line._isForeign ? line._currency : line._companyCurrency) : '';
-      case 'balance': return money(line.balance, null, line._companyCurrency);
-      case 'drill_amount': return money(line.drill_amount ?? 0, null, sumCurrency);
-      case 'amount_residual': return line.amount_residual != null ? money(line.amount_residual, null, line._companyCurrency) : '';
-      case 'amount_residual_currency': return line._isForeign && line.amount_residual_currency != null ? money(line.amount_residual_currency, null, line._currency) : '';
+      case 'amount_currency': return line._isForeign && line.amount_currency != null ? money(line.amount_currency, null, line._currency, fmt) : '';
+      case 'debit': return money(line.debit || 0, null, line._companyCurrency, fmt);
+      case 'credit': return money(line.credit || 0, null, line._companyCurrency, fmt);
+      case 'discount_amount_currency': return line.discount_amount_currency != null ? money(line.discount_amount_currency, null, line._isForeign ? line._currency : line._companyCurrency, fmt) : '';
+      case 'balance': return money(line.balance, null, line._companyCurrency, fmt);
+      case 'drill_amount': return money(line.drill_amount ?? 0, null, sumCurrency, { negativeFormat: sumNegativeFormat });
+      case 'amount_residual': return line.amount_residual != null ? money(line.amount_residual, null, line._companyCurrency, fmt) : '';
+      case 'amount_residual_currency': return line._isForeign && line.amount_residual_currency != null ? money(line.amount_residual_currency, null, line._currency, fmt) : '';
       default: return cellValue(line, col);
     }
   };
@@ -713,6 +719,7 @@ export function JournalItems({ leaf = {} } = {}) {
       {
         sheetName: t(title),
         columnTypes: exportCols.map((col) => (col.numeric ? 'number' : 'text')),
+        negativeFormat: sumNegativeFormat,
       },
     );
   };
@@ -774,12 +781,19 @@ export function JournalItems({ leaf = {} } = {}) {
       {action && <form onSubmit={run} className="control-panel" aria-label={t(action)}>
         <h2>{t(action)}</h2>
         {action === 'Unreconcile' && <p>{t('This removes the matching: payments stay posted with their credit available again, and GL entries (including write-offs created by Reconcile with write-off) stay posted with their open balance restored. Standalone Write Off entries and direct bank matches are reversed on the selected date.')}</p>}
-        {action !== 'Create Asset' && <label>{t('Date')} <input required type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>}
+        {action !== 'Create Asset' && <label>{t('Date')} <input required type="date" value={date} onChange={(e) => {
+          const nextDate = e.target.value;
+          setDate(nextDate);
+          if (action === 'Change Period' && !accountEdited) {
+            const nextDefault = automaticEntryDefaults(db, selectedRows, 'Change Period', { date: nextDate }).accountId;
+            setAccountId(nextDefault ? String(nextDefault) : '');
+          }
+        }} /></label>}
         {action === 'Change Period' && <label>{t('Percentage')} <input required type="number" step="any" min="0.01" max="100" value={percentage} onChange={(e) => setPercentage(e.target.value)} /></label>}
         {(action === 'Reconcile' || action === 'Write Off') && <label>{t('Amount in Invoice Currency')} <input required={action === 'Write Off'} type="number" step="any" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder={t('Available balance')} /></label>}
         {['Move to Account', 'Change Period'].includes(action) && <>
-          <label>{t(action === 'Move to Account' ? 'Destination Account' : 'Accrual Account')} <select required value={accountId} onChange={(e) => setAccountId(e.target.value)}><option value="">{t('Select an account')}</option>{(db.records['account.account'] ?? []).filter((a) => a.active !== false && !a.deprecated && accountInCompany(a, wizardCompanyId) && (action === 'Move to Account' || !['asset_receivable', 'liability_payable', 'off_balance'].includes(a.account_type))).map((a) => <option key={a.id} value={a.id}>{a.code ? `${a.code} ${a.name}` : a.name}</option>)}</select></label>
-          <label>{t('Journal')} <select required value={journalId} onChange={(e) => setJournalId(e.target.value)}><option value="">{t('Select a journal')}</option>{(db.records['account.journal'] ?? []).filter((j) => j.active !== false && j.type === 'general' && (j.company_id ?? 1) === wizardCompanyId).map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
+          <label>{t(action === 'Move to Account' ? 'Destination Account' : 'Accrual Account')} <select required value={accountId} onChange={(e) => { setAccountId(e.target.value); setAccountEdited(true); }}><option value="">{t('Select an account')}</option>{(db.records['account.account'] ?? []).filter((a) => a.active !== false && !a.deprecated && accountInCompany(a, wizardCompanyId) && (action === 'Move to Account' || isValidAccrualAccount(a))).map((a) => <option key={a.id} value={a.id}>{a.code ? `${a.code} ${a.name}` : a.name}</option>)}</select></label>
+          <label>{t('Journal')} <select required value={journalId} onChange={(e) => setJournalId(e.target.value)}><option value="">{t('Select a journal')}</option>{(db.records['account.journal'] ?? []).filter((j) => isValidCompanyJournal(j, wizardCompanyId, 'general')).map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
         </>}
         {(action === 'Write Off' || action === 'Reconcile with write-off') && <>
           <label>{t('Journal')} <select required value={journalId} onChange={(e) => setJournalId(e.target.value)}><option value="">{t('Select a journal')}</option>{(db.records['account.journal'] ?? []).filter((j) => action === 'Write Off' ? isLiquidityJournal(j) : (j.active !== false && ['general', 'bank', 'cash', 'credit'].includes(j.type))).map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
@@ -828,7 +842,7 @@ export function JournalItems({ leaf = {} } = {}) {
             const sumValue = col.key === 'debit' ? totalDebit : col.key === 'credit' ? totalCredit : col.key === 'balance' ? totalBalance : col.key === 'amount_residual' ? totalResidual : col.key === 'drill_amount' ? totalDrill : null;
             const tip = col.numeric && unratedLines ? t('Excludes {n} documents in a currency with no exchange rate', { n: unratedLines }) : (col.sum ? t(col.sum) : undefined);
             return <td key={col.key} className={col.numeric ? 'num' : undefined} title={tip} aria-label={col.sum ? t(col.sum) : undefined}>
-              {sumValue != null ? money(sumValue, null, sumCurrency) : ''}
+              {sumValue != null ? money(sumValue, null, sumCurrency, { negativeFormat: sumNegativeFormat }) : ''}
               {col.key === 'debit' && <RateNote count={unratedLines} />}
             </td>;
           })}
