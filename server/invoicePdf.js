@@ -181,7 +181,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
   };
   const singlePageLinesCap = PAGE_H - MARGIN_BOTTOM - (MARGIN_TOP + 34);
   const fullRowX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
-  const preparedLines = preparePrintInvoiceLines(lines);
+  const preparedLines = preparePrintInvoiceLines(lines, { db, move });
   for (const item of preparedLines) {
     if (!item.visible) continue;
     const l = item.line;
@@ -229,7 +229,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
           if (hasDiscount) {
             pdf.drawText(cols[3].x, pdf.y, `${Number(l.discount) || 0}%`, { size: 9, color: dark, align: numAlign });
           }
-          pdf.drawText(cols.at(-1).x, pdf.y, money(subtotal(l)), { size: 9, color: dark, align: numAlign });
+          pdf.drawText(cols.at(-1).x, pdf.y, money(item.lineAmount ?? subtotal(l)), { size: 9, color: dark, align: numAlign });
         }
       }
       if (i < descWrapped.length) {

@@ -10,13 +10,13 @@ const MAX_FILE = 3 * 1024 * 1024; // data URL of a ≤ 2 MB file
 const utf8Encoder = new TextEncoder();
 
 /** Decoded byte length of a validated `{ blob }` or `{ data }` binary payload, or null when invalid. */
-export function binaryByteLength(value) {
+export function binaryByteLength(value, maxFile = MAX_FILE) {
   if (!isPlain(value)) return null;
   const declared = Number(value.size);
   if (typeof value.blob === 'string' && /^[0-9a-f]{32}$/.test(value.blob)) {
     return Number.isFinite(declared) && declared >= 0 ? declared : 0;
   }
-  if (typeof value.data !== 'string' || !value.data.startsWith('data:') || value.data.length > MAX_FILE) return null;
+  if (typeof value.data !== 'string' || !value.data.startsWith('data:') || value.data.length > maxFile) return null;
   const comma = value.data.indexOf(',');
   if (comma < 0) return null;
   const header = value.data.slice(0, comma);
@@ -92,9 +92,10 @@ export function cleanValue(field, value, where) {
       return value.map((x) => x.slice(0, 50));
     case 'binary': {
       // Inline upload (data URL) or a file the server already stored ({ blob: id }).
-      const bytes = binaryByteLength(value);
+      const maxBytes = field.maxBytes ?? MAX_BINARY_BYTES;
+      const bytes = binaryByteLength(value, Math.max(MAX_FILE, Math.ceil(maxBytes / 3) * 4 + 128));
       if (bytes === null) fail(where);
-      if (bytes > MAX_BINARY_BYTES) throw new Error(`Invalid value for ${where}: file exceeds 2 MiB`);
+      if (bytes > maxBytes) throw new Error(maxBytes === MAX_BINARY_BYTES ? `Invalid value for ${where}: file exceeds 2 MiB` : `Invalid value for ${where}: file exceeds size limit`);
       if (typeof value.blob === 'string' && /^[0-9a-f]{32}$/.test(value.blob)) return { name: String(value.name ?? 'file').slice(0, 200), type: String(value.type ?? '').slice(0, 100), size: Number(value.size) || 0, blob: value.blob };
       return { name: String(value.name ?? 'file').slice(0, 200), type: String(value.type ?? '').slice(0, 100), size: Number(value.size) || 0, data: value.data };
     }

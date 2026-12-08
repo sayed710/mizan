@@ -20,6 +20,8 @@ const { applyDiff, diffDb } = await import('./sync.js');
 const {
   postMove,
   resetMove,
+  resequenceMoves,
+  invoicePdfRewriteToken,
   payMove,
   creditNote,
   salesInvoiceView,
@@ -38,14 +40,19 @@ const {
   invoiceCompanyCurrencyTaxes,
 } = await import('./models/invoicePrint.js');
 const { runSendMoves, sendMovesWizard, invoicePdfAttachment } = await import('./models/invoiceSend.js');
+const { safeInvoicePdfFilename } = await import('./models/vendorBillMail.js');
 const { openBlobs } = await import('../server/blobs.js');
-const { sendDocument, recordSent } = await import('../server/mail.js');
+const { sendDocument, recordSent, withDocumentSendLock } = await import('../server/mail.js');
 const { generateInvoicePdf } = await import('../server/invoicePdf.js');
+const { openInstallments } = await import('./models/finance.js');
+const downloadMoves = salesInvoiceView.listActions.find((a) => a.label === 'Download').run;
+const reactProps = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
 const { translate, setLang } = await import('./i18n.js');
 const { toCsv } = await import('./csv.js');
 const { buildXlsx, readXlsx } = await import('./xlsx.js');
 const { PrintDoc } = await import('./views/PrintDoc.jsx');
 const { FormView } = await import('./views/FormView.jsx');
+const { changeFormValue } = await import('./views/formDefaults.js');
 const { visibleListColumns } = await import('./views/List.jsx');
 const { Pivot } = await import('./views/Pivot.jsx');
 const { Graph, measuresOf, formatMeasure } = await import('./views/Graph.jsx');
@@ -681,11 +688,18 @@ test('INVPRINT1-5: invoice_pdf_report_file stored on Send, reused across re-send
     assert.equal(sent1.status, 200);
     db = sent1.db;
 
-    const readFileBytes = (f) => (f?.blob ? blobs.get(f.blob) : Buffer.from(String(f?.data ?? '').split(',')[1] ?? '', 'base64'));
+    const readFileBytes = (f) => {
+      if (f?.blob) {
+        const stored = blobs.get(f.blob);
+        return stored ? Buffer.from(stored.data) : null;
+      }
+      return f?.data ? Buffer.from(String(f.data).split(',')[1] ?? '', 'base64') : null;
+    };
     const afterSend1 = read(db, 'account.move', inv.id);
     assert.ok(afterSend1.invoice_pdf_report_file, 'invoice_pdf_report_file must be populated after Send');
     assert.equal(afterSend1.invoice_pdf_report_file.type, 'application/pdf');
-    assert.ok(afterSend1.invoice_pdf_report_file.blob || afterSend1.invoice_pdf_report_file.data, 'Stored PDF file must include content or blob');
+    assert.ok(afterSend1.invoice_pdf_report_file.blob, 'Stored PDF file must store a blob id');
+    assert.equal(afterSend1.invoice_pdf_report_file.data, undefined, 'Stored PDF must never store inline base64 data');
 
     const storedBytes1 = readFileBytes(afterSend1.invoice_pdf_report_file);
     assert.ok(storedBytes1 && storedBytes1.subarray(0, 4).toString('latin1') === '%PDF');
@@ -734,7 +748,7 @@ test('INVPRINT1-5: invoice_pdf_report_file stored on Send, reused across re-send
     assert.ok(Buffer.compare(readFileBytes(runDownload.download), storedBytes1) === 0);
 
     const htmlWithStored = await renderPrintHtml(db, 'account.move', inv.id, 'en');
-    assert.ok(htmlWithStored.includes('Download Stored PDF') && (htmlWithStored.includes('data:application/pdf') || htmlWithStored.includes('/api/blobs/')));
+    assert.ok(htmlWithStored.includes('Download Stored PDF') && htmlWithStored.includes('/api/blob/'));
 
     // Reset to Draft -> discards invoice_pdf_report_file
     const resetRes = resetMove(db, inv.id);
@@ -778,27 +792,19 @@ test('INVPRINT1-5: invoice_pdf_report_file stored on Send, reused across re-send
     assert.equal(cancelled.state, 'cancel');
     assert.equal(cancelled.invoice_pdf_report_file, null);
 
-    // Offline diffDb + applyDiff (no ctx.internal) for invoice_pdf_report_file
+    // Offline diffDb + applyDiff (no ctx.internal) for invoice_pdf_report_file:
+    // Only the server send path (invoicePdfRewriteToken) may set invoice_pdf_report_file; ordinary client/sync writes are rejected.
     let syncBase = seed();
     const sInv = createOutInvoice(syncBase, { companyId: 1 });
     syncBase = postMove(sInv.db, sInv.id);
     const validPdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'latin1');
-    const validFile = {
+    const storedValidBlob = blobs.put('application/pdf', validPdfBytes);
+    const validBlobFile = {
       name: 'INV-2026-00001.pdf',
       type: 'application/pdf',
-      size: validPdfBytes.length,
-      data: `data:application/pdf;base64,${validPdfBytes.toString('base64')}`,
+      size: storedValidBlob.size,
+      blob: storedValidBlob.id,
     };
-    const clientAttach = write(syncBase, 'account.move', sInv.record.id, { invoice_pdf_report_file: validFile });
-    const syncedPosted = applyDiff(syncBase, diffDb(syncBase, clientAttach), { user: read(syncBase, 'res.users', 1) });
-    assert.equal(read(syncedPosted, 'account.move', sInv.record.id).invoice_pdf_report_file.name, 'INV-2026-00001.pdf');
-
-    // Sync reset-to-draft clearing PDF passes guard
-    const clientReset = resetMove(syncedPosted, sInv.record.id).db;
-    const syncedReset = applyDiff(syncedPosted, diffDb(syncedPosted, clientReset), { user: read(syncedPosted, 'res.users', 1) });
-    assert.equal(read(syncedReset, 'account.move', sInv.record.id).invoice_pdf_report_file, null);
-
-    // Tampered sync diffs without ctx.internal are rejected:
     const forgeMoveDiff = (baseDb, id, patch) => {
       const forged = structuredClone(baseDb);
       const row = forged.records['account.move'].find((r) => r.id === id);
@@ -806,45 +812,108 @@ test('INVPRINT1-5: invoice_pdf_report_file stored on Send, reused across re-send
       return diffDb(baseDb, forged);
     };
 
-    // 1) Non-PDF magic bytes
+    // 1) Client/sync write attempting to plant a blob-backed invoice_pdf_report_file without server token is rejected
     assert.throws(() => {
-      const fakeBytes = Buffer.from('NOT-A-PDF-HEADER', 'latin1');
+      applyDiff(syncBase, forgeMoveDiff(syncBase, sInv.record.id, { invoice_pdf_report_file: validBlobFile }), {
+        user: read(syncBase, 'res.users', 1),
+      });
+    }, /only be generated by the server/);
+
+    // 2) Client/sync write attempting to store inline base64 data URL is rejected
+    assert.throws(() => {
       applyDiff(syncBase, forgeMoveDiff(syncBase, sInv.record.id, {
-        invoice_pdf_report_file: { name: 'bad.pdf', type: 'application/pdf', size: fakeBytes.length, data: `data:application/pdf;base64,${fakeBytes.toString('base64')}` },
+        invoice_pdf_report_file: {
+          name: 'inline.pdf',
+          type: 'application/pdf',
+          size: validPdfBytes.length,
+          data: `data:application/pdf;base64,${validPdfBytes.toString('base64')}`,
+        },
       }), { user: read(syncBase, 'res.users', 1) });
     }, /valid PDF/);
 
-    // 2) Wrong MIME type
+    // 3) Server-authorized send path (invoicePdfRewriteToken) persists { name, type, size, blob }
+    const serverWritten = write(syncBase, 'account.move', sInv.record.id, {
+      invoice_pdf_report_file: validBlobFile,
+    }, { invoicePdfToken: invoicePdfRewriteToken });
+    const syncedPosted = applyDiff(syncBase, diffDb(syncBase, serverWritten), {
+      user: read(syncBase, 'res.users', 1),
+      invoicePdfToken: invoicePdfRewriteToken,
+    });
+    assert.equal(read(syncedPosted, 'account.move', sInv.record.id).invoice_pdf_report_file.blob, storedValidBlob.id);
+
+    // Sync reset-to-draft clearing PDF passes guard without server token
+    const clientReset = resetMove(syncedPosted, sInv.record.id).db;
+    const syncedReset = applyDiff(syncedPosted, diffDb(syncedPosted, clientReset), { user: read(syncedPosted, 'res.users', 1) });
+    assert.equal(read(syncedReset, 'account.move', sInv.record.id).invoice_pdf_report_file, null);
+
+    // 4) Wrong MIME type
     assert.throws(() => {
       applyDiff(syncBase, forgeMoveDiff(syncBase, sInv.record.id, {
-        invoice_pdf_report_file: { ...validFile, type: 'text/plain' },
+        invoice_pdf_report_file: { ...validBlobFile, type: 'text/plain' },
       }), { user: read(syncBase, 'res.users', 1) });
     }, /application\/pdf/);
 
-    // 3) Storing PDF on draft move
+    // 5) Storing PDF on draft move
     assert.throws(() => {
       const dRes = createOutInvoice(syncBase, { companyId: 1 });
-      applyDiff(dRes.db, forgeMoveDiff(dRes.db, dRes.id, { invoice_pdf_report_file: validFile }), { user: read(dRes.db, 'res.users', 1) });
+      applyDiff(dRes.db, forgeMoveDiff(dRes.db, dRes.id, { invoice_pdf_report_file: validBlobFile }), {
+        user: read(dRes.db, 'res.users', 1),
+        invoicePdfToken: invoicePdfRewriteToken,
+      });
     }, /only valid on posted/);
 
-    // 4) Replacing stored PDF while posted
+    // 6) Replacing stored PDF while posted (even with forged blob id)
     assert.throws(() => {
       applyDiff(syncedPosted, forgeMoveDiff(syncedPosted, sInv.record.id, {
-        invoice_pdf_report_file: { ...validFile, name: 'REPLACED.pdf' },
+        invoice_pdf_report_file: { ...validBlobFile, name: 'REPLACED.pdf' },
       }), { user: read(syncedPosted, 'res.users', 1) });
     }, /cannot be replaced while the invoice is posted/);
 
-    // 5) Resetting posted->draft without discarding stored PDF
+    // 7) Resetting posted->draft without discarding stored PDF
     assert.throws(() => {
       applyDiff(syncedPosted, forgeMoveDiff(syncedPosted, sInv.record.id, { state: 'draft' }), { user: read(syncedPosted, 'res.users', 1) });
     }, /only valid on posted/);
 
-    // 6) Forged byte size mismatch rejected by validateInvoicePdfFile guard
+    // 8) Forged bad blob id / invalid size rejected by cleanValue / validateInvoicePdfFile guard
     assert.throws(() => {
       applyDiff(syncBase, forgeMoveDiff(syncBase, sInv.record.id, {
-        invoice_pdf_report_file: { ...validFile, size: validFile.size + 10 },
-      }), { user: read(syncBase, 'res.users', 1) });
-    }, /size does not match/);
+        invoice_pdf_report_file: { ...validBlobFile, blob: 'not-a-32-hex-id' },
+      }), { user: read(syncBase, 'res.users', 1), invoicePdfToken: invoicePdfRewriteToken });
+    }, /Invalid value for account\.move\.invoice_pdf_report_file|valid PDF/);
+
+    // 8b) Removing stored PDF while posted without renumbering is rejected, and direct write() without token is rejected
+    assert.throws(() => {
+      applyDiff(syncedPosted, forgeMoveDiff(syncedPosted, sInv.record.id, {
+        invoice_pdf_report_file: null,
+      }), { user: read(syncedPosted, 'res.users', 1) });
+    }, /cannot be removed while the invoice is posted/);
+    assert.throws(() => {
+      write(syncBase, 'account.move', sInv.record.id, { invoice_pdf_report_file: validBlobFile });
+    }, /only be generated by the server/);
+
+    // 9) If stored blob is missing, wrong MIME, or lacks %PDF magic bytes, sendDocument regenerates the PDF
+    const nonPdfBlob = blobs.put('application/pdf', Buffer.from('NOT-A-PDF-HEADER', 'latin1'));
+    const wrongMimeBlob = blobs.put('text/plain', validPdfBytes);
+    for (const badFile of [
+      { name: 'missing.pdf', type: 'application/pdf', size: 100, blob: 'f'.repeat(32) },
+      { name: 'badmagic.pdf', type: 'application/pdf', size: nonPdfBlob.size, blob: nonPdfBlob.id },
+      { name: 'wrongmime.pdf', type: 'application/pdf', size: wrongMimeBlob.size, blob: wrongMimeBlob.id },
+    ]) {
+      let regenDb = write(syncBase, 'res.partner', read(syncBase, 'account.move', sInv.record.id).partner_id, { email: 'regen@example.com' });
+      regenDb = write(regenDb, 'account.move', sInv.record.id, { invoice_pdf_report_file: badFile }, { invoicePdfToken: invoicePdfRewriteToken });
+      const wizRegen = sendMovesWizard(regenDb, read(regenDb, 'account.move', sInv.record.id));
+      const runRegen = runSendMoves(regenDb, read(regenDb, 'account.move', sInv.record.id), { ...wizardDefaults(wizRegen), download: false });
+      const regenOut = await sendDocument(cfg, runRegen.db, { name: 'Admin', isAdmin: true }, {
+        model: 'account.move',
+        id: sInv.record.id,
+        send: runRegen.emailPayloads[sInv.record.id],
+      }, { blobs, writeOptions: { company_id: 1 } });
+      assert.equal(regenOut.status, 200);
+      const healed = read(regenOut.db, 'account.move', sInv.record.id).invoice_pdf_report_file;
+      assert.notEqual(healed.blob, badFile.blob, 'Corrupt or missing blob must be regenerated on send');
+      const healedBytes = readFileBytes(healed);
+      assert.ok(healedBytes && healedBytes.subarray(0, 4).toString('latin1') === '%PDF');
+    }
   } finally {
     sql.close();
     await smtp.close();
@@ -1044,4 +1113,582 @@ test('INVPRINT1-7: Arabic i18n translations cover all new UI labels & dark mode 
   const sectionBlock = viewsCss.slice(viewsCss.indexOf('.o2m-section-opts'));
   assert.ok(sectionBlock.includes('var(--muted)'), 'Section toggle uses CSS variable');
   assert.ok(!/#[0-9a-f]{3,8}|rgb\(/i.test(sectionBlock.split('\n')[0]), 'No hardcoded hex/rgb in section toggle rule');
+});
+
+test('INVPRINT1-8 (Finding 2): signedCompanyResidual matches ledger booked residual across FX partial payment, rounding boundary, and 3-decimal company currency', () => {
+  let db = seed();
+  const c1 = read(db, 'res.company', 1);
+  const compCur = read(db, 'res.currency', c1.currency_id);
+  const foreignCur = search(db, 'res.currency').find((c) => c.id !== compCur.id && c.id !== db.settings?.base_currency_id && c.active !== false);
+  // Rate 2.0 on invoice date (100 FX = 50 compCur), then rate 4.0 on payment date (50 FX paid)
+  db = upsertCurrencyRate(db, foreignCur.id, { date: '2026-06-01', rate: 2.0 });
+  db = upsertCurrencyRate(db, foreignCur.id, { date: '2026-06-20', rate: 4.0 });
+  const { revAcc } = findFixtures(db, 1);
+
+  const fxInvRes = createOutInvoice(db, {
+    companyId: 1,
+    currencyId: foreignCur.id,
+    date: '2026-06-10',
+    lines: [{ name: 'FX Service', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(fxInvRes.db, fxInvRes.id);
+  // Partial payment at different exchange rate (2026-06-20, rate=4.0)
+  db = payMove(db, fxInvRes.id, 50, '2026-06-20');
+  const afterPartial = read(db, 'account.move', fxInvRes.id);
+  const ledgerOpen = openInstallments(db, afterPartial, 'receivable', '2026-12-31').reduce((s, d) => s + d.amount, 0);
+  assert.equal(afterPartial.amount_residual_signed, ledgerOpen, 'FX partial payment at different rate matches openInstallments');
+  assert.equal(afterPartial.amount_residual_signed, 25);
+
+  // Fractional allocation at rounding boundary (100.00 / 3 = 33.33 booked, 33.34 paid -> 66.66 residual, not 66.67)
+  const fracInvRes = createOutInvoice(db, {
+    companyId: 1,
+    currencyId: foreignCur.id,
+    rateOverride: 3.0,
+    date: '2026-06-10',
+    lines: [{ name: 'Boundary', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 0 }],
+  });
+  db = postMove(fracInvRes.db, fracInvRes.id);
+  // Invoice booked = round(100 / 3) = 33.33; pay 33.34 FX -> allocated round(33.34 * 33.33 / 100) = 11.11 -> residual 22.22
+  db = payMove(db, fracInvRes.id, 33.34, '2026-06-10');
+  const fracAfter = read(db, 'account.move', fracInvRes.id);
+  const fracLedgerOpen = openInstallments(db, fracAfter, 'receivable', '2026-12-31').reduce((s, d) => s + d.amount, 0);
+  assert.equal(fracAfter.amount_residual_signed, fracLedgerOpen);
+  assert.equal(fracAfter.amount_residual_signed, 22.22);
+
+  // Unpaid invoice in 3-decimal company currency preserves 3 decimals (not rounded to 2 decimals)
+  const kwdRes = create(db, 'res.currency', { name: 'KWD', symbol: 'KD', rounding: 0.001, active: true, rate_ids: [{ date: '0001-01-01', rate: 1 }] });
+  db = kwdRes.db;
+  const kwdCo = createCompany(db, { name: 'Kuwait Co', currency_id: kwdRes.id });
+  db = kwdCo.db;
+  const kwdCoId = kwdCo.record?.id ?? search(db, 'res.company').find((c) => c.name === 'Kuwait Co').id;
+  db = write(db, 'res.company', kwdCoId, { currency_id: kwdRes.id });
+  const kwdFix = findFixtures(db, kwdCoId);
+  const kwdInvRes = createOutInvoice(db, {
+    companyId: kwdCoId,
+    currencyId: kwdRes.id,
+    lines: [{ name: 'KWD Line', account_id: kwdFix.revAcc.id, qty: 1, price_unit: 10.125, tax: 0 }],
+  });
+  db = postMove(kwdInvRes.db, kwdInvRes.id);
+  const kwdInv = read(db, 'account.move', kwdInvRes.id);
+  assert.equal(kwdInv.amount_residual_signed, 10.125, 'Unpaid 3-decimal company currency keeps 3 decimals');
+
+  // Inbound credit note in 3-decimal currency keeps negative sign and 3 decimals
+  const kwdCn = create(db, 'account.move', {
+    move_type: 'out_refund',
+    company_id: kwdCoId,
+    partner_id: kwdFix.partner.id,
+    journal_id: kwdFix.saleJournal.id,
+    currency_id: kwdRes.id,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_line_ids: [{ name: 'KWD Credit', account_id: kwdFix.revAcc.id, qty: 1, price_unit: 4.375, tax: 0 }],
+  }, { company_id: kwdCoId });
+  db = postMove(kwdCn.db, kwdCn.id);
+  assert.equal(read(db, 'account.move', kwdCn.id).amount_residual_signed, -4.375);
+
+  // FX partial payment on a vendor bill (payable) at different rate matches -openInstallments
+  const { partner, purchJournal, expAcc } = findFixtures(db, 1);
+  const fxBillRes = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: purchJournal.id,
+    currency_id: foreignCur.id,
+    invoice_date: '2026-06-10',
+    accounting_date: '2026-06-10',
+    invoice_line_ids: [{ name: 'FX Bill', account_id: expAcc.id, qty: 1, price_unit: 100, tax: 0 }],
+  }, { company_id: 1 });
+  db = postMove(fxBillRes.db, fxBillRes.id);
+  db = payMove(db, fxBillRes.id, 50, '2026-06-20');
+  const billAfter = read(db, 'account.move', fxBillRes.id);
+  const payableOpen = openInstallments(db, billAfter, 'payable', '2026-12-31').reduce((s, d) => s + d.amount, 0);
+  assert.equal(billAfter.amount_residual_signed, -payableOpen);
+  assert.equal(billAfter.amount_residual_signed, -25);
+});
+
+test('INVPRINT1-9 (Findings 3 & 15): amountInWords uses document currency decimals (0/3 decimals) and correct Arabic thousands grammar', async () => {
+  let db = seed();
+  const kwdRes = create(db, 'res.currency', { name: 'KWD', symbol: 'KD', rounding: 0.001, currency_unit_label: 'Dinars', active: true });
+  db = kwdRes.db;
+  const jpyRes = create(db, 'res.currency', { name: 'JPY', symbol: '¥', rounding: 1, currency_unit_label: 'Yen', active: true });
+  db = jpyRes.db;
+  const kwdCur = read(db, 'res.currency', kwdRes.id);
+  const jpyCur = read(db, 'res.currency', jpyRes.id);
+
+  // 3-decimal currency (KWD) preserves 10.125 -> 125/1000
+  assert.equal(amountInWords(10.125, kwdCur, { lang: 'en' }), 'Ten Dinars and 125/1000');
+  assert.equal(amountInWords(10.125, kwdCur, { lang: 'ar' }), 'عشرة دينار و125/1000');
+  // 0-decimal currency (JPY) omits fraction
+  assert.equal(amountInWords(1250, jpyCur, { lang: 'en' }), 'One Thousand Two Hundred Fifty Yen');
+  assert.equal(amountInWords(1250, jpyCur, { lang: 'ar' }), 'ألف ومائتان وخمسون Yen');
+  // Legacy cheque string call still uses 2 decimals
+  assert.equal(amountInWords(1234.5, 'Dollars'), 'One Thousand Two Hundred Thirty-Four Dollars and 50/100');
+
+  // Arabic grammar for thousands: 1000, 2000, 3000-10000, 11000, 15000, 100000, 200000, 2500000
+  assert.equal(amountInWords(1000, 'Dollars', { lang: 'ar' }), 'ألف دولار و00/100');
+  assert.equal(amountInWords(2000, 'Dollars', { lang: 'ar' }), 'ألفان دولار و00/100');
+  assert.equal(amountInWords(3000, 'Dollars', { lang: 'ar' }), 'ثلاثة آلاف دولار و00/100');
+  assert.equal(amountInWords(5000, 'Dollars', { lang: 'ar' }), 'خمسة آلاف دولار و00/100');
+  assert.equal(amountInWords(10000, 'Dollars', { lang: 'ar' }), 'عشرة آلاف دولار و00/100');
+  assert.equal(amountInWords(11000, 'Dollars', { lang: 'ar' }), 'أحد عشر ألفاً دولار و00/100');
+  assert.equal(amountInWords(15000, 'Dollars', { lang: 'ar' }), 'خمسة عشر ألفاً دولار و00/100');
+  assert.equal(amountInWords(100000, 'Dollars', { lang: 'ar' }), 'مائة ألف دولار و00/100');
+  assert.equal(amountInWords(103000, 'Dollars', { lang: 'ar' }), 'مائة وثلاثة آلاف دولار و00/100');
+  assert.equal(amountInWords(111000, 'Dollars', { lang: 'ar' }), 'مائة وأحد عشر ألفاً دولار و00/100');
+  assert.equal(amountInWords(200000, 'Dollars', { lang: 'ar' }), 'مائتا ألف دولار و00/100');
+  assert.equal(amountInWords(2500000, 'Dollars', { lang: 'ar' }), 'مليونان وخمسمائة ألف دولار و00/100');
+
+  // Invoice print helper & PDF/PrintDoc render 3-decimal KWD and 0-decimal JPY totals accurately
+  db = write(db, 'res.company', 1, { display_invoice_amount_total_words: true });
+  const { revAcc } = findFixtures(db, 1);
+  const kwdInvRes = createOutInvoice(db, {
+    companyId: 1,
+    currencyId: kwdRes.id,
+    rateOverride: 0.3,
+    lines: [{ name: 'KWD Item', account_id: revAcc.id, qty: 1, price_unit: 10.125, tax: 0 }],
+  });
+  db = postMove(kwdInvRes.db, kwdInvRes.id);
+  const kwdInv = read(db, 'account.move', kwdInvRes.id);
+  const company = read(db, 'res.company', 1);
+  assert.equal(invoiceTotalInWords(db, kwdInv, company, 'en'), 'Ten Dinars and 125/1000');
+  const kwdPdf = await generateInvoicePdf(db, kwdInv, { lang: 'en' });
+  assert.ok(extractPdfActualTexts(kwdPdf).includes('Ten Dinars and 125/1000'));
+  const kwdHtml = await renderPrintHtml(db, 'account.move', kwdInv.id, 'en');
+  assert.ok(kwdHtml.includes('Ten Dinars and 125/1000'));
+
+  const jpyInvRes = createOutInvoice(db, {
+    companyId: 1,
+    currencyId: jpyRes.id,
+    rateOverride: 150,
+    lines: [{ name: 'JPY Item', account_id: revAcc.id, qty: 1, price_unit: 1250, tax: 0 }],
+  });
+  db = postMove(jpyInvRes.db, jpyInvRes.id);
+  const jpyInv = read(db, 'account.move', jpyInvRes.id);
+  assert.equal(invoiceTotalInWords(db, jpyInv, company, 'en'), 'One Thousand Two Hundred Fifty Yen');
+});
+
+test('INVPRINT1-10 (Findings 4 & 11): company tax rows reconcile with booked/draft totals across tax groups, mixed discount, biggest_tax, and refund repartitions', async () => {
+  let db = seed();
+  const c1 = read(db, 'res.company', 1);
+  const compCur = read(db, 'res.currency', c1.currency_id);
+  const foreignCur = search(db, 'res.currency').find((c) => c.id !== compCur.id && c.id !== db.settings?.base_currency_id && c.active !== false);
+  db = write(db, 'res.company', 1, {
+    display_invoice_tax_company_currency: true,
+    invoice_cash_rounding_enabled: true,
+  });
+
+  const { partner, saleJournal, revAcc, saleTax } = findFixtures(db, 1);
+  const taxAccId = saleTax?.invoice_repartition_line_ids?.find((r) => r.repartition_type === 'tax')?.account_id
+    ?? search(db, 'account.account').find((a) => a.account_type === 'liability_current' && (!a.company_id || a.company_id === 1))?.id;
+  const tagA = create(db, 'account.account.tag', { name: 'Ref Tax Tag A', applicability: 'taxes' });
+  db = tagA.db;
+  const tagB = create(db, 'account.account.tag', { name: 'Ref Tax Tag B', applicability: 'taxes' });
+  db = tagB.db;
+  const tags = search(db, 'account.account.tag').filter((tg) => tg.applicability === 'taxes');
+  const invTag = tags[0]?.id;
+  const refTagA = tagA.id;
+  const refTagB = tagB.id;
+
+  // Two distinct taxes with different invoice (single 100% split) vs refund (60%/40% split) repartitions
+  const t1Res = create(db, 'account.tax', {
+    name: 'Tax Alpha 10%',
+    amount: 10,
+    type_tax_use: 'sale',
+    company_id: 1,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 100, account_id: taxAccId, ...(invTag ? { tag_ids: [invTag] } : {}) },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 60, account_id: taxAccId, ...(refTagA ? { tag_ids: [refTagA] } : {}) },
+      { repartition_type: 'tax', factor_percent: 40, account_id: taxAccId, ...(refTagB ? { tag_ids: [refTagB] } : {}) },
+    ],
+  });
+  db = t1Res.db;
+  const t2Res = create(db, 'account.tax', {
+    name: 'Tax Beta 5%',
+    amount: 5,
+    type_tax_use: 'sale',
+    company_id: 1,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 100, account_id: taxAccId },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 100, account_id: taxAccId },
+    ],
+  });
+  db = t2Res.db;
+  const tax1 = read(db, 'account.tax', t1Res.id);
+  const tax2 = read(db, 'account.tax', t2Res.id);
+
+  // Mixed early-payment discount term (2% discount, discount_tax_computation='mixed')
+  const mixedTerm = create(db, 'account.payment.term', {
+    name: 'Mixed 2%',
+    early_discount: true,
+    discount_percent: 2,
+    discount_days: 10,
+    discount_tax_computation: 'mixed',
+    line_ids: [{ value_type: 'percent', value: 100, nb_days: 30 }],
+  });
+  db = mixedTerm.db;
+
+  // Biggest-tax cash rounding (step 0.05)
+  const bigRound = create(db, 'account.cash.rounding', {
+    name: 'Biggest 0.05',
+    rounding: 0.05,
+    rounding_method: 'HALF-UP',
+    strategy: 'biggest_tax',
+  });
+  db = bigRound.db;
+
+  // 1) Two independently rounded tax groups + mixed discount + biggest_tax cash rounding (draft & posted)
+  const fxInvRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    currency_id: foreignCur.id,
+    invoice_currency_rate: 3.0,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_payment_term_id: mixedTerm.id,
+    invoice_cash_rounding_id: bigRound.id,
+    invoice_line_ids: [
+      { name: 'Item 1', account_id: revAcc.id, qty: 1, price_unit: 10.17, ...taxSnapshot(tax1, db) },
+      { name: 'Item 2', account_id: revAcc.id, qty: 1, price_unit: 10.33, ...taxSnapshot(tax2, db) },
+    ],
+  }, { company_id: 1 });
+  db = fxInvRes.db;
+  const draftInv = read(db, 'account.move', fxInvRes.id);
+  const company = read(db, 'res.company', 1);
+  const draftBd = documentTaxBreakdown(db, draftInv, draftInv.invoice_line_ids);
+  const draftInfo = invoiceCompanyCurrencyTaxes(db, draftInv, company, draftBd);
+  assert.equal(
+    +(draftInfo.breakdownCompany.reduce((s, r) => s + r.companyAmount, 0)).toFixed(2),
+    draftInfo.totalTaxCompany,
+    'Draft company tax rows must sum exactly to totalTaxCompany',
+  );
+
+  db = postMove(db, fxInvRes.id);
+  const postedInv = read(db, 'account.move', fxInvRes.id);
+  const postedBd = documentTaxBreakdown(db, postedInv, postedInv.invoice_line_ids);
+  const postedInfo = invoiceCompanyCurrencyTaxes(db, postedInv, company, postedBd);
+  const bookedTaxTotal = +(postedInv.line_ids ?? [])
+    .filter((l) => (l.tax_name || l.tax_id != null) && !l.tax_zero && !l.tax_grid_base && l.display_type !== 'rounding')
+    .reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0)
+    .toFixed(2);
+  assert.equal(postedInfo.totalTaxCompany, bookedTaxTotal, 'Posted company tax summary matches booked tax lines');
+  assert.equal(
+    +(postedInfo.breakdownCompany.reduce((s, r) => s + r.companyAmount, 0)).toFixed(2),
+    postedInfo.totalTaxCompany,
+    'Posted company tax rows add up to booked tax total',
+  );
+  // Both PrintDoc & PDF display the reconciled rows and summary
+  const htmlInv = await renderPrintHtml(db, 'account.move', postedInv.id, 'en');
+  for (const r of postedInfo.breakdownCompany) {
+    assert.ok(htmlInv.includes(r.companyAmount.toFixed(2)));
+  }
+  const pdfInv = await generateInvoicePdf(db, postedInv, { lang: 'en' });
+  const pdfInvText = extractPdfActualTexts(pdfInv);
+  assert.ok(pdfInvText.includes(postedInfo.totalTaxCompany.toFixed(2)));
+
+  // 2) Finding 11: Foreign-currency credit note uses refund repartition (60%/40% split = 6.00 + 4.00 FX, not single 10.00 FX)
+  const cnRes = create(db, 'account.move', {
+    move_type: 'out_refund',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    currency_id: foreignCur.id,
+    invoice_currency_rate: 2.0,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_line_ids: [
+      { name: 'Refund Line', account_id: revAcc.id, qty: 1, price_unit: 100, ...taxSnapshot(tax1, db) },
+    ],
+  }, { company_id: 1 });
+  db = postMove(cnRes.db, cnRes.id);
+  const postedCn = read(db, 'account.move', cnRes.id);
+  const cnBd = documentTaxBreakdown(db, postedCn, postedCn.invoice_line_ids);
+  assert.deepEqual(cnBd.map((r) => r.amount), [6, 4], 'Credit note documentTaxBreakdown uses refund 60%/40% repartition');
+  const cnInfo = invoiceCompanyCurrencyTaxes(db, postedCn, company, cnBd);
+  assert.equal(cnInfo.totalTaxCompany, 5, 'Credit note company tax totals 10 / 2 = 5.00');
+  assert.deepEqual(cnInfo.breakdownCompany.map((r) => r.companyAmount), [3, 2], 'Credit note company tax uses refund 60%/40% repartition (3.00 + 2.00)');
+});
+
+test('INVPRINT1-11 (Findings 5 & 13): credit note ZATCA QR support/EPC guard & dropdown, plus saved draft company switches refresh inherited QR', async () => {
+  let db = seed();
+  const c2 = createCompany(db, { name: 'Co2 EPC' });
+  db = c2.db;
+  const c2Id = c2.record?.id ?? search(db, 'res.company').find((c) => c.name === 'Co2 EPC').id;
+  const c3 = createCompany(db, { name: 'Co3 Off' });
+  db = c3.db;
+  const c3Id = c3.record?.id ?? search(db, 'res.company').find((c) => c.name === 'Co3 Off').id;
+
+  db = write(db, 'res.company', 1, { invoice_qr: 'zatca', vat: '300000000000003', company_iban: 'SA0380000000608010167519' });
+  db = write(db, 'res.company', c2Id, { invoice_qr: 'epc', company_iban: 'DE89370400440532013000' });
+  db = write(db, 'res.company', c3Id, { invoice_qr: null });
+
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+
+  // Finding 5: Credit note inherits company 'zatca', renders ZATCA QR in PDF & PrintDoc, rejects 'epc' in guard & FormView
+  const cnRes = create(db, 'account.move', {
+    move_type: 'out_refund',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_line_ids: [{ name: 'CN Item', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 0 }],
+  }, { company_id: 1 });
+  db = cnRes.db;
+  assert.equal(read(db, 'account.move', cnRes.id).qr_code_method, 'zatca');
+
+  // FormView on draft credit note omits EPC / SEPA option
+  const cnLeaf = { key: 'credit-notes', model: 'account.move', ...creditNoteView };
+  await mountComponent(db, React.createElement(FormView, {
+    leaf: cnLeaf,
+    id: cnRes.id,
+    base: '#/accounting/credit-notes',
+    params: new URLSearchParams('view=form'),
+  }), async ({ host }) => {
+    const otherInfoTab = find(host, (n) => n.tagName === 'BUTTON' && reactProps(n)?.role === 'tab' && n.textContent.trim() === 'Other Info');
+    assert.ok(otherInfoTab, 'Credit note form renders Other Info tab');
+    await act(async () => reactProps(otherInfoTab).onClick());
+    const sel = find(host, (n) => n.tagName === 'SELECT' && reactProps(n)?.id === 'f-qr_code_method');
+    assert.ok(sel, 'Credit note form renders qr_code_method select');
+    const optionValues = (sel.childNodes ?? []).map((o) => reactProps(o)?.value ?? o.value);
+    assert.ok(optionValues.includes('zatca'));
+    assert.ok(!optionValues.includes('epc'), 'Credit note dropdown must not offer EPC payment QR');
+  });
+
+  // Guard rejects epc on out_refund via diffDb + applyDiff
+  assert.throws(() => {
+    const forged = structuredClone(db);
+    forged.records['account.move'].find((r) => r.id === cnRes.id).qr_code_method = 'epc';
+    applyDiff(db, diffDb(db, forged), { user: read(db, 'res.users', 1) });
+  }, /only valid on customer invoices/);
+
+  db = postMove(db, cnRes.id);
+  const postedCn = read(db, 'account.move', cnRes.id);
+  const cnQrPayload = invoiceQrPayload(invoiceQrSettingsForCompany(db, read(db, 'res.company', 1), postedCn), read(db, 'res.company', 1), postedCn, 'USD', db);
+  assert.ok(cnQrPayload, 'Posted credit note generates ZATCA QR payload');
+  const cnPdf = await generateInvoicePdf(db, postedCn, { lang: 'en' });
+  assert.ok(extractPdfActualTexts(cnPdf).includes('ZATCA') || extractPdfActualTexts(cnPdf).includes('Scan to verify'));
+  const cnHtml = await renderPrintHtml(db, 'account.move', postedCn.id, 'en');
+  assert.ok(cnHtml.includes('paper-qr') && cnHtml.includes('Scan to verify this invoice'));
+
+  // Finding 13: Saved draft invoice moving between companies refreshes inherited QR, preserves explicit choices & explicit off
+  const inheritedDraft = createOutInvoice(db, { companyId: 1 });
+  db = inheritedDraft.db;
+  assert.equal(inheritedDraft.record.qr_code_method, 'zatca');
+
+  // 1) Programmatic/server write moving saved draft C1(zatca) -> C2(epc) -> C3(null) -> C1(zatca)
+  let moved = write(db, 'account.move', inheritedDraft.id, { company_id: c2Id });
+  assert.equal(read(moved, 'account.move', inheritedDraft.id).qr_code_method, 'epc');
+  moved = write(moved, 'account.move', inheritedDraft.id, { company_id: c3Id });
+  assert.equal(read(moved, 'account.move', inheritedDraft.id).qr_code_method, null);
+  moved = write(moved, 'account.move', inheritedDraft.id, { company_id: 1 });
+  assert.equal(read(moved, 'account.move', inheritedDraft.id).qr_code_method, 'zatca');
+
+  // 2) Form onchange moving a saved draft preserves explicit override and explicit off
+  const explicitOn = createOutInvoice(db, { companyId: 1, qrCodeMethod: 'epc' });
+  const explicitOff = createOutInvoice(explicitOn.db, { companyId: 1, qrCodeMethod: null });
+  db = explicitOff.db;
+  const switchedOn = write(db, 'account.move', explicitOn.id, { company_id: c3Id });
+  assert.equal(read(switchedOn, 'account.move', explicitOn.id).qr_code_method, 'epc', 'Explicit override preserved on company change');
+  const switchedOff = write(db, 'account.move', explicitOff.id, { company_id: c2Id });
+  assert.equal(read(switchedOff, 'account.move', explicitOff.id).qr_code_method, null, 'Explicit off preserved on company change');
+
+  // FormView changeFormValue on saved draft
+  const savedRec = read(db, 'account.move', inheritedDraft.id);
+  const editedSet = new Set();
+  const formChg = changeFormValue('account.move', savedRec, {}, 'company_id', c2Id, db, undefined, editedSet);
+  assert.equal(formChg.qr_code_method, 'epc');
+
+  // Saved draft credit note moving from C2 (epc -> ineligible, so null) to C1 (zatca) picks up zatca
+  const cnC2 = create(db, 'account.move', {
+    move_type: 'out_refund',
+    company_id: c2Id,
+    partner_id: partner.id,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_line_ids: [{ name: 'CN C2', account_id: revAcc.id, qty: 1, price_unit: 50, tax: 0 }],
+  }, { company_id: c2Id });
+  assert.equal(read(cnC2.db, 'account.move', cnC2.id).qr_code_method, undefined);
+  const cnMovedToC1 = write(cnC2.db, 'account.move', cnC2.id, { company_id: 1 });
+  assert.equal(read(cnMovedToC1, 'account.move', cnC2.id).qr_code_method, 'zatca');
+});
+
+test('INVPRINT1-12 (Findings 6, 7, 8, 9, 10): 2-3 MiB archival, concurrent sends keep first version, renumbering discards PDF, filename sanitization, batch downloads', async () => {
+  const smtp = fakeSmtp();
+  const port = await smtp.listen();
+  const sql = new DatabaseSync(':memory:');
+  const blobs = openBlobs(sql);
+  const cfg = { host: '127.0.0.1', port, secure: false, user: 'mailer@example.com', pass: 'secret', from: 'mailer@example.com' };
+
+  try {
+    let db = seed();
+    const { partner } = findFixtures(db, 1);
+    db = write(db, 'res.partner', partner.id, { email: 'batch@example.com' });
+    db = write(db, 'res.company', 1, { invoice_qr: 'zatca', vat: '300000000000003' });
+
+    // Finding 6: PDF > 2 MiB and < 3 MiB (2.4 MiB) is archived in blobs and passes applyDiff
+    const invLargeRes = createOutInvoice(db, { companyId: 1 });
+    db = postMove(invLargeRes.db, invLargeRes.id);
+    const largePdfBytes = Buffer.concat([
+      Buffer.from('%PDF-1.4\n%', 'latin1'),
+      Buffer.alloc(2.4 * 1024 * 1024, 65),
+      Buffer.from('\n%%EOF\n', 'latin1'),
+    ]);
+    const wizLarge = sendMovesWizard(db, read(db, 'account.move', invLargeRes.id));
+    const runLarge = runSendMoves(db, read(db, 'account.move', invLargeRes.id), { ...wizardDefaults(wizLarge), download: false });
+    const sentLarge = await sendDocument(cfg, runLarge.db, { name: 'Admin', isAdmin: true }, {
+      model: 'account.move',
+      id: invLargeRes.id,
+      send: runLarge.emailPayloads[invLargeRes.id],
+    }, { blobs, writeOptions: { company_id: 1 }, generatePdf: async () => largePdfBytes });
+    assert.equal(sentLarge.status, 200);
+    db = sentLarge.db;
+    const storedLarge = read(db, 'account.move', invLargeRes.id).invoice_pdf_report_file;
+    assert.ok(storedLarge && storedLarge.blob && storedLarge.size === largePdfBytes.length);
+    assert.equal(Buffer.compare(Buffer.from(blobs.get(storedLarge.blob).data), largePdfBytes), 0);
+
+    // Finding 7: Concurrent first sends with different report choices keep the first version and deliver identical bytes
+    const invConcRes = createOutInvoice(db, { companyId: 1 });
+    db = postMove(invConcRes.db, invConcRes.id);
+    let liveDb = db;
+    const adminUser = { ...read(db, 'res.users', 1), name: 'Admin', isAdmin: true };
+    const runConc1 = runSendMoves(liveDb, read(liveDb, 'account.move', invConcRes.id), {
+      ...wizardDefaults(sendMovesWizard(liveDb, read(liveDb, 'account.move', invConcRes.id))),
+      pdf_report_id: 'invoices',
+      download: false,
+    });
+    const runConc2 = runSendMoves(liveDb, read(liveDb, 'account.move', invConcRes.id), {
+      ...wizardDefaults(sendMovesWizard(liveDb, read(liveDb, 'account.move', invConcRes.id))),
+      pdf_report_id: 'invoices_without_payment',
+      download: false,
+    });
+    const seenBeforeConc = smtp.seen.length;
+    const lockedSend = (payload) => withDocumentSendLock('account.move', invConcRes.id, async () => {
+      const snap = liveDb;
+      const out = await sendDocument(cfg, snap, adminUser, {
+        model: 'account.move',
+        id: invConcRes.id,
+        send: payload,
+      }, { blobs, writeOptions: { isAdmin: true, author: 'Admin' } });
+      assert.equal(out.status, 200);
+      liveDb = recordSent(liveDb, snap, out.db, { isAdmin: true, author: 'Admin' }, { document: { model: 'account.move', id: invConcRes.id } }).db;
+      return out;
+    });
+    await Promise.all([
+      lockedSend(runConc1.emailPayloads[invConcRes.id]),
+      lockedSend(runConc2.emailPayloads[invConcRes.id]),
+    ]);
+    db = liveDb;
+    const concPdf1 = extractSmtpAttachments(smtp.seen[seenBeforeConc]).find((a) => a.filename.endsWith('.pdf'));
+    const concPdf2 = extractSmtpAttachments(smtp.seen[seenBeforeConc + 1]).find((a) => a.filename.endsWith('.pdf'));
+    assert.equal(Buffer.compare(concPdf1.content, concPdf2.content), 0, 'Concurrent sends must deliver the exact first-issued PDF');
+    assert.ok(extractPdfActualTexts(concPdf1.content).includes('Scan to verify'), 'First send (with QR) won');
+
+    // Finding 8: Renumbering discards stored PDF; sync applyDiff allows clearing on renumber and rejects keeping stale PDF
+    const beforeRenumber = read(db, 'account.move', invConcRes.id);
+    assert.ok(beforeRenumber.invoice_pdf_report_file);
+    assert.throws(() => {
+      const stale = structuredClone(db);
+      stale.records['account.move'].find((r) => r.id === invConcRes.id).name = 'INV/2026/99990';
+      applyDiff(db, diffDb(db, stale), { user: adminUser, isAdmin: true });
+    }, /Renumbering a posted invoice must discard its stored invoice PDF/);
+
+    const reseq = resequenceMoves(db, [invConcRes.id], { first_name: 'INV/2026/99991', ordering: 'keep' }, adminUser);
+    const syncedReseq = applyDiff(db, diffDb(db, reseq.db), { user: adminUser, isAdmin: true });
+    assert.equal(read(syncedReseq, 'account.move', invConcRes.id).name, 'INV/2026/99991');
+    assert.equal(read(syncedReseq, 'account.move', invConcRes.id).invoice_pdf_report_file, null);
+    db = syncedReseq;
+
+    // Finding 9: Consecutive dots and long invoice names sanitize safely and retain .pdf extension
+    assert.equal(safeInvoicePdfFilename('INV..2026..0001'), 'INV.2026.0001.pdf');
+    const longSanitized = safeInvoicePdfFilename(`INV-${'X'.repeat(240)}`, 7);
+    assert.ok(longSanitized.endsWith('.pdf') && longSanitized.length <= 200);
+
+    const dotInvRes = createOutInvoice(db, { companyId: 1 });
+    let dotDb = write(dotInvRes.db, 'account.move', dotInvRes.id, { name: 'INV..2026..0009' });
+    dotDb = postMove(dotDb, dotInvRes.id);
+    const dotMove = write(dotDb, 'account.move', dotInvRes.id, {}); // keep posted
+    const wizDot = sendMovesWizard(dotMove, read(dotMove, 'account.move', dotInvRes.id));
+    const runDot = runSendMoves(dotMove, read(dotMove, 'account.move', dotInvRes.id), { ...wizardDefaults(wizDot), download: false });
+    const sentDot = await sendDocument(cfg, runDot.db, adminUser, {
+      model: 'account.move',
+      id: dotInvRes.id,
+      send: {
+        ...runDot.emailPayloads[dotInvRes.id],
+        attachments: [{ id: 'pdf', kind: 'invoice_pdf', name: 'INV..2026..0009', type: 'application/pdf', pdf_report_id: 'invoices' }],
+      },
+    }, { blobs, writeOptions: { isAdmin: true, author: 'Admin' } });
+    assert.equal(sentDot.status, 200);
+    assert.ok(!read(sentDot.db, 'account.move', dotInvRes.id).invoice_pdf_report_file.name.includes('..'));
+    db = sentDot.db;
+
+    // Finding 10: Batch download with BOTH stored-PDF and unstored invoices returns stored downloads + print route only for unstored
+    const unstoredRes = createOutInvoice(db, { companyId: 1 });
+    db = postMove(unstoredRes.db, unstoredRes.id);
+    const storedMoves = [read(db, 'account.move', invLargeRes.id), read(db, 'account.move', dotInvRes.id)];
+    const unstoredMove = read(db, 'account.move', unstoredRes.id);
+
+    const mixedBatch = downloadMoves(db, [storedMoves[0].id, unstoredMove.id]);
+    assert.equal(mixedBatch.download.blob, storedMoves[0].invoice_pdf_report_file.blob);
+    assert.equal(mixedBatch.go, `#/print/account.move/${unstoredMove.id}`);
+
+    const allStoredBatch = downloadMoves(db, [storedMoves[0].id, storedMoves[1].id]);
+    assert.equal(allStoredBatch.downloads.length, 2);
+    assert.equal(allStoredBatch.go, undefined);
+
+    const sendBatchDown = runSendMoves(db, [storedMoves[0].id, unstoredMove.id], { email: false, download: true });
+    assert.equal(sendBatchDown.download.blob, storedMoves[0].invoice_pdf_report_file.blob);
+    assert.equal(sendBatchDown.go, `#/print/account.move/${unstoredMove.id}`);
+
+    const batchPrintHtml = await renderPrintHtml(db, 'account.move', `${storedMoves[0].id},${unstoredMove.id}`, 'en');
+    assert.ok(batchPrintHtml.includes(`/api/blob/${storedMoves[0].invoice_pdf_report_file.blob}`));
+  } finally {
+    sql.close();
+    await smtp.close();
+  }
+});
+
+test('INVPRINT1-13 (Finding 12): collapsed section and subsection subtotals use currency precision and company rounding method in both PrintDoc and PDF', async () => {
+  let db = seed();
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  // Three fractional lines (qty=1, price_unit=10.005 each -> 10.01 each rounded per line = 30.03 untaxed)
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_line_ids: [
+      { display_type: 'line_section', name: 'Fractional Section', collapse_composition: true, collapse_prices: false },
+      { display_type: 'line_subsection', name: 'Fractional Sub', collapse_composition: false, collapse_prices: false },
+      { name: 'Frac 1', account_id: revAcc.id, qty: 1, price_unit: 10.005, tax: 0 },
+      { name: 'Frac 2', account_id: revAcc.id, qty: 1, price_unit: 10.005, tax: 0 },
+      { name: 'Frac 3', account_id: revAcc.id, qty: 1, price_unit: 10.005, tax: 0 },
+    ],
+  }, { company_id: 1 });
+  db = postMove(invRes.db, invRes.id);
+  const inv = read(db, 'account.move', invRes.id);
+  assert.equal(inv.amount_untaxed, 30.03);
+
+  const prepared = preparePrintInvoiceLines(inv.invoice_line_ids, { db, move: inv });
+  const sec = prepared.find((item) => item.line.name === 'Fractional Section');
+  const sub = prepared.find((item) => item.line.name === 'Fractional Sub');
+  assert.equal(sec.subtotalAmount, 30.03, 'Section subtotal matches per-line rounded untaxed total');
+  assert.equal(sub.subtotalAmount, 30.03, 'Subsection subtotal matches per-line rounded untaxed total');
+
+  const html = await renderPrintHtml(db, 'account.move', inv.id, 'en');
+  assert.ok(html.includes('30.03'), 'PrintDoc renders rounded section subtotal 30.03');
+  const pdf = await generateInvoicePdf(db, inv, { lang: 'en' });
+  assert.ok(extractPdfActualTexts(pdf).includes('30.03'), 'PDF renders rounded section subtotal 30.03');
 });

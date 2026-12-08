@@ -198,7 +198,8 @@ export function ActionView({ leaf, base, params }) {
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
     .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
   const applyActionResult = (res) => {
-    if (res?.download) triggerFileDownload(res.download);
+    if (res?.downloads) triggerFileDownload(res.downloads);
+    else if (res?.download) triggerFileDownload(res.download);
     if (res?.go) {
       if (res.db) commit(res.db);
       setSelected(new Set());
@@ -289,7 +290,8 @@ export function ActionView({ leaf, base, params }) {
       setSelected(new Set());
       if (res?.results && res?.summary) setBatchReport(res);
       if (res?.message) alert(t(res.message));
-      if (res?.download) triggerFileDownload(res.download);
+      if (res?.downloads) triggerFileDownload(res.downloads);
+      else if (res?.download) triggerFileDownload(res.download);
       if (go) location.hash = go;
     } catch (e) {
       setWizard((w) => (w ? { ...w, error: t(e.message) } : null));

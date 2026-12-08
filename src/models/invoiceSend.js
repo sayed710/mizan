@@ -4,6 +4,7 @@ import { currentCompany, documentCompany, effectiveInvoicePdfReportId, INVOICE_P
 import { renderTemplate } from './mailing.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../money.js';
 import { LANGUAGES, lang as currentUiLang } from '../i18n.js';
+import { safeInvoicePdfFilename } from './vendorBillMail.js';
 
 export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
 const EMAIL_ADDRESS_RE = /^[^@\s<>,;"]{1,64}@[^@\s<>,;"]{1,190}$/;
@@ -292,16 +293,15 @@ export function renderInvoiceMailTemplate(db, template, move, langCode = 'en') {
 
 /** Build the default generated invoice document attachment descriptor for the Send wizard. */
 export function invoicePdfAttachment(move, pdfReportId = 'invoices') {
-  const safeName = String(move?.name || `invoice-${move?.id ?? 'doc'}`).replace(/[^A-Za-z0-9._-]+/g, '_');
   const stored = move?.invoice_pdf_report_file;
+  const fallbackName = safeInvoicePdfFilename(move?.name || `invoice-${move?.id ?? 'doc'}`, move?.id ?? 'doc');
   return {
     id: `invoice_pdf_${move?.id ?? 'doc'}`,
     kind: 'invoice_pdf',
-    name: stored?.name || `${safeName}.pdf`,
+    name: stored?.name ? safeInvoicePdfFilename(stored.name, move?.id ?? 'doc') : fallbackName,
     type: 'application/pdf',
     ...(stored?.size ? { size: stored.size } : {}),
     ...(stored?.blob ? { blob: stored.blob } : {}),
-    ...(stored?.data ? { data: stored.data } : {}),
     ...(stored ? { stored: true } : {}),
     pdf_report_id: pdfReportId || 'invoices',
   };
@@ -644,7 +644,6 @@ export function runSendMoves(db, moveOrIds, values = {}) {
 
   const emailSet = new Set(emailMoves.map((m) => m.id));
   const toMarkSent = values.live ? downloadMovesList.filter((m) => !emailSet.has(m.id)) : downloadMovesList;
-  const storedDownload = downloadMovesList.length === 1 ? downloadMovesList[0].invoice_pdf_report_file : null;
   const defaultSingleReport = moves.length === 1 ? effectiveInvoicePdfReportId(db, moves[0]) : 'invoices';
   const reportQuery = moves.length === 1 && values.pdf_report_id
     && (values.pdf_report_id !== 'invoices' || defaultSingleReport !== 'invoices')
@@ -655,10 +654,17 @@ export function runSendMoves(db, moveOrIds, values = {}) {
     db: toMarkSent.reduce((acc, m) => write(acc, 'account.move', m.id, { is_move_sent: true }), db),
     emailIds: emailMoves.map((m) => m.id),
     emailPayloads,
-    ...(storedDownload
-      ? { download: storedDownload }
-      : downloadMovesList.length
-        ? { go: `#/print/account.move/${downloadMovesList.map((m) => m.id).join(',')}${reportQuery}` }
-        : {}),
+    ...resolveStoredInvoiceDownloads(downloadMovesList, reportQuery),
+  };
+}
+
+/** Partition download moves into exact stored PDF attachments and fresh print route targets. */
+export function resolveStoredInvoiceDownloads(moves, reportQuery = '') {
+  const list = Array.isArray(moves) ? moves : [];
+  const stored = list.map((m) => m.invoice_pdf_report_file).filter(Boolean);
+  const unstored = list.filter((m) => !m.invoice_pdf_report_file);
+  return {
+    ...(stored.length === 1 ? { download: stored[0] } : stored.length > 1 ? { downloads: stored } : {}),
+    ...(unstored.length ? { go: `#/print/account.move/${unstored.map((m) => m.id).join(',')}${reportQuery}` } : {}),
   };
 }

@@ -257,6 +257,10 @@ export const fileUrl = (v) => (/^data:/.test(v?.data ?? '') ? v.data : /^[0-9a-f
 /** Trigger a browser download for a binary attachment (`{ data | blob }`) or generated text/XML payload (`{ content }`). */
 export function triggerFileDownload(file) {
   if (!file) return;
+  if (Array.isArray(file)) {
+    for (const item of file) triggerFileDownload(item);
+    return;
+  }
   const direct = fileUrl(file);
   if (direct) {
     const link = document.createElement('a');
@@ -944,7 +948,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       return (
         <select {...a11y} value={value ?? ''} onChange={(e) => onChange(e.target.value)}>
           {!isRequired && <option value="" />}
-          {field.options.filter(([k]) => !field.legacyOptions?.includes(k) || k === value).map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
+          {field.options.filter(([k]) => (!field.legacyOptions?.includes(k) && (!field.filterOptions || field.filterOptions(k, record, db))) || k === value).map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
         </select>
       );
     case 'many2one': {

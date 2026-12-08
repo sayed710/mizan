@@ -301,8 +301,8 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
   const priced = 'price_unit' in lineDef.fields;
   const rawLines = rec[layout.lines] ?? [];
   const preparedLines = model === 'account.move'
-    ? preparePrintInvoiceLines(rawLines)
-    : rawLines.map((line, index) => ({ line, index, visible: true, hidePrices: false, isSection: false, isSubsection: false, isNote: false, showSubtotal: false, subtotalAmount: 0 }));
+    ? preparePrintInvoiceLines(rawLines, { db, move: rec })
+    : rawLines.map((line, index) => ({ line, index, visible: true, hidePrices: false, isSection: false, isSubsection: false, isNote: false, showSubtotal: false, subtotalAmount: 0, lineAmount: subtotal(line) }));
   const PRICE_HIDDEN_KEYS = new Set(['price_unit', 'discount', 'tax_id', 'tax_ids']);
   return (
     <article className="paper paper-doc">
@@ -358,7 +358,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
                     {hidePrices && PRICE_HIDDEN_KEYS.has(k) ? '' : printCell(db, model, k, f, l, rec)}
                   </td>
                 ))}
-                {priced && <td className="num">{hidePrices ? '' : display(db, { type: 'monetary' }, subtotal(l), rec)}</td>}
+                {priced && <td className="num">{hidePrices ? '' : display(db, { type: 'monetary' }, item.lineAmount ?? subtotal(l), rec)}</td>}
               </tr>
             );
           })}
@@ -656,9 +656,11 @@ export function PrintDoc({ model, id, proforma = false, report = null, preview =
     <main className="print-page">
       <div className="no-print print-toolbar">
         <button type="button" className="btn primary" onClick={() => window.print()}>{t('Print')}</button>
-        {model === 'account.move' && docs.length === 1 && docs[0].invoice_pdf_report_file && fileUrl(docs[0].invoice_pdf_report_file) && (
-          <a className="btn" href={fileUrl(docs[0].invoice_pdf_report_file)} download={docs[0].invoice_pdf_report_file.name}>{t('Download Stored PDF')}</a>
-        )}
+        {model === 'account.move' && docs.filter((doc) => doc.invoice_pdf_report_file && fileUrl(doc.invoice_pdf_report_file)).map((doc) => (
+          <a key={`stored-pdf-${doc.id}`} className="btn" href={fileUrl(doc.invoice_pdf_report_file)} download={doc.invoice_pdf_report_file.name}>
+            {docs.length === 1 ? t('Download Stored PDF') : `${t('Download Stored PDF')}: ${doc.invoice_pdf_report_file.name}`}
+          </a>
+        ))}
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
       {docs.map((doc) => (

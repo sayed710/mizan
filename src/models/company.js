@@ -3,8 +3,9 @@ import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, 
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
-import { companyRoundingMethod, today, validDate } from './common.js';
-import { companyCurrencyRecord, documentCurrency } from '../money.js';
+import { companyRoundingMethod, invoiceTaxAmount, today, validDate } from './common.js';
+import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
+import { mixedDiscountFactor } from './terms.js';
 import { ensureReturnTypes } from './taxreturn.js';
 import { ensureStatementReports } from './statementReports.js';
 import { defaultPayrollRules } from './payroll.js';
@@ -91,8 +92,34 @@ export function addressLines(record, taxIdLabel = 'Tax ID') {
  */
 export function documentTaxBreakdown(db, record, lines = []) {
   const currency = documentCurrency(db, record);
-  return taxGroups(lines, () => null, 1, currency, currency, { roundingMethod: companyRoundingMethod(db, record?.company_id) })
+  const roundingMethod = companyRoundingMethod(db, record?.company_id);
+  const side = ['out_refund', 'in_refund'].includes(record?.move_type) ? 'refund' : 'invoice';
+  let rows = taxGroups(lines, () => null, 1, currency, currency, { roundingMethod, side })
     .map(({ invoice_label, tax_name, base, amount }) => ({ label: invoice_label || tax_name, base, amount }));
+  if (db && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(record?.move_type)) {
+    const term = record.invoice_payment_term_id && read(db, 'account.payment.term', record.invoice_payment_term_id);
+    const discountFactor = mixedDiscountFactor(term);
+    if (discountFactor !== 1) {
+      rows = rows.map((row) => ({
+        ...row,
+        base: roundCurrency(row.base * discountFactor, currency),
+        amount: roundCurrency(row.amount * discountFactor, currency),
+      }));
+    }
+    const rounding = record.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', record.invoice_cash_rounding_id) : null;
+    if (rounding?.strategy === 'biggest_tax' && rows.length) {
+      const sumTax = roundCurrency(rows.reduce((s, r) => s + r.amount, 0), currency);
+      const targetTax = invoiceTaxAmount(record, db, roundingMethod);
+      if (targetTax != null && sumTax !== 0) {
+        const diff = roundCurrency(targetTax - sumTax, currency);
+        if (diff !== 0) {
+          const largestIdx = rows.reduce((best, r, i) => (Math.abs(r.amount) > Math.abs(rows[best].amount) ? i : best), 0);
+          rows[largestIdx] = { ...rows[largestIdx], amount: roundCurrency(rows[largestIdx].amount + diff, currency) };
+        }
+      }
+    }
+  }
+  return rows;
 }
 
 /** Select active companies without changing the caller's database or selection. */

@@ -64,5 +64,13 @@ export function openBlobs(sql, { beforeWrite = () => {} } = {}) {
     }
     return { ...db, records };
   };
-  return { externalize, inline, get: (id) => (/^[0-9a-f]{32}$/.test(id) ? select.get(id) : undefined) };
+  const put = (type, bytes) => {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    const id = randomBytes(16).toString('hex');
+    beforeWrite();
+    insert.run(id, type || 'application/octet-stream', buf);
+    return { id, type: type || 'application/octet-stream', size: buf.length };
+  };
+
+  return { externalize, inline, get: (id) => (/^[0-9a-f]{32}$/.test(id) ? select.get(id) : undefined), put };
 }

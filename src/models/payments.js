@@ -2,7 +2,7 @@
 import { create, read, search, write } from '../orm.js';
 import { nextName, today, validDate } from './common.js';
 import { discountAvailable, payMove, payWithDiscount } from './accounting.js';
-import { cents, round, roundCurrency, documentCurrency, companyCurrencyRecord, formatCurrency, checkPaymentCurrency } from '../money.js';
+import { cents, currencyDecimalPlaces, round, roundCurrency, documentCurrency, companyCurrencyRecord, formatCurrency, checkPaymentCurrency } from '../money.js';
 import { translate } from '../i18n.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
 import { defaultPaymentJournalId, isLiquidityJournal, paymentJournal } from './ledger.js';
@@ -514,47 +514,68 @@ const arUnderThousand = (n) => {
   return parts.join(' و');
 };
 
-const arScale = (val, singular, dual, plural3to10, singularAfter10) => {
+const arScale = (val, singular, dual, plural3to10, singularAfter10, accusativeAfter10 = singularAfter10) => {
   if (val === 1) return singular;
   if (val === 2) return dual;
   if (val >= 3 && val <= 10) return `${AR_ONES[val]} ${plural3to10}`;
-  return `${arUnderThousand(val)} ${singularAfter10}`;
+  if (val === 200) return `مائتا ${singularAfter10}`;
+  const lastTwo = val % 100;
+  const unit = lastTwo >= 11 && lastTwo <= 99
+    ? accusativeAfter10
+    : (lastTwo >= 3 && lastTwo <= 10 ? plural3to10 : singularAfter10);
+  return `${arUnderThousand(val)} ${unit}`;
 };
 
-/** Cheque-style amount in words: 1234.5 → 'One Thousand Two Hundred Thirty-Four Dollars and 50/100' (0 to 999,999,999.99). */
+/**
+ * Amount spelled out in words using the currency's decimal places (or 2 decimals for legacy string labels),
+ * e.g. 1234.5 → 'One Thousand Two Hundred Thirty-Four Dollars and 50/100' (0 to 999,999,999.99+).
+ */
 export function amountInWords(amount, currency, options = {}) {
-  if (typeof currency !== 'string' || !currency.trim()) throw new Error('Configure the currency unit name before spelling an amount');
-  const totalCents = cents(amount);
-  if (!(totalCents >= 0) || totalCents > 99999999999) throw new Error('Check amounts must be between 0 and 999,999,999.99');
-  const langCode = typeof options === 'string' ? options : (options?.lang ?? 'en');
-  const value = Math.floor(totalCents / 100);
-  const centsText = String(totalCents % 100).padStart(2, '0');
-  const unitName = currency.trim();
+  const opts = typeof options === 'string' ? { lang: options } : (options ?? {});
+  const currencyObj = currency && typeof currency === 'object' ? currency : (opts.currency && typeof opts.currency === 'object' ? opts.currency : null);
+  const rawLabel = typeof currency === 'string'
+    ? currency
+    : (currencyObj?.currency_unit_label || currencyObj?.unit_name || currencyObj?.full_name || currencyObj?.name || '');
+  if (typeof rawLabel !== 'string' || !rawLabel.trim()) throw new Error('Configure the currency unit name before spelling an amount');
+  const decimals = opts.decimals != null
+    ? opts.decimals
+    : (currencyObj ? currencyDecimalPlaces(currencyObj) : 2);
+  const scale = 10 ** decimals;
+  const rounded = currencyObj ? roundCurrency(amount, currencyObj) : round(amount, decimals);
+  const totalUnits = Math.round(Number(rounded) * scale);
+  if (!Number.isFinite(totalUnits) || totalUnits < 0 || Number(rounded) >= 1000000000) {
+    throw new Error('Check amounts must be between 0 and 999,999,999.99');
+  }
+  const langCode = opts.lang ?? 'en';
+  const value = Math.floor(totalUnits / scale);
+  const fracUnits = totalUnits % scale;
+  const fracText = decimals > 0 ? String(fracUnits).padStart(decimals, '0') : '';
+  const unitName = rawLabel.trim();
   if (langCode === 'ar') {
     const parts = [];
     const millions = Math.floor(value / 1000000);
     const thousands = Math.floor(value / 1000) % 1000;
     const rem = value % 1000;
-    if (millions) parts.push(arScale(millions, 'مليون', 'مليونان', 'ملايين', 'مليون'));
-    if (thousands) parts.push(arScale(thousands, 'ألف', 'ألفان', 'آلاف', 'ألف'));
+    if (millions) parts.push(arScale(millions, 'مليون', 'مليونان', 'ملايين', 'مليون', 'مليوناً'));
+    if (thousands) parts.push(arScale(thousands, 'ألف', 'ألفان', 'آلاف', 'ألف', 'ألفاً'));
     if (rem) parts.push(arUnderThousand(rem));
     const integerWords = parts.length ? parts.join(' و') : AR_ONES[0];
     const arUnit = translate(unitName, 'ar');
-    return `${integerWords} ${arUnit} و${centsText}/100`;
+    return decimals > 0 ? `${integerWords} ${arUnit} و${fracText}/${scale}` : `${integerWords} ${arUnit}`;
   }
   const words = [];
   if (value >= 1000000) words.push(`${underThousand(Math.floor(value / 1000000))} Million`);
   if (Math.floor(value / 1000) % 1000) words.push(`${underThousand(Math.floor(value / 1000) % 1000)} Thousand`);
   if (value % 1000) words.push(underThousand(value % 1000));
   const dollars = words.length ? words.join(' ') : 'Zero';
-  return `${dollars} ${unitName} and ${centsText}/100`;
+  return decimals > 0 ? `${dollars} ${unitName} and ${fracText}/${scale}` : `${dollars} ${unitName}`;
 }
 
 /** Numeric and written check amounts use the posted payment's currency, then its invoice currency. */
 export function checkAmountDisplay(db, payment, invoice, amount) {
   const currency = checkPaymentCurrency(db, payment, invoice);
   if (!currency) throw new Error('Configure the payment currency before printing this check');
-  return { currency, numeric: formatCurrency(amount, currency), words: amountInWords(amount, currency.currency_unit_label ?? currency.unit_name) };
+  return { currency, numeric: formatCurrency(amount, currency), words: amountInWords(amount, currency) };
 }
 
 /** Check whether all active payment lines in a batch are matched in bank reconciliation. */

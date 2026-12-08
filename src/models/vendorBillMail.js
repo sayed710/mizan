@@ -148,13 +148,35 @@ export function validateVendorBillSourceFile(value, { fromAdapter = false } = {}
   };
 }
 
-const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+export const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+export const INVOICE_PDF_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Normalize an invoice/attachment name into a valid `.pdf` basename accepted by `validateInvoicePdfFile`
+ * and SMTP attachments (no path separators, no `..`, stem truncated before appending `.pdf`).
+ * @param {unknown} rawName
+ * @param {string | number} [fallbackId]
+ * @returns {string}
+ */
+export function safeInvoicePdfFilename(rawName, fallbackId = 'doc') {
+  const withoutExt = String(rawName || '')
+    .trim()
+    .replace(/\.(html?|pdf)$/i, '');
+  const cleanStem = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 196)
+    .replace(/\.+$/g, '');
+  const fallbackStem = `invoice-${String(fallbackId ?? 'doc').replace(/[^A-Za-z0-9_-]+/g, '_') || 'doc'}`.slice(0, 196);
+  return `${cleanStem || fallbackStem}.pdf`;
+}
 
 /**
  * Validate a stored/submitted `account.move.invoice_pdf_report_file`
- * (`{ name, type: 'application/pdf', size, data }` or `{ name, type: 'application/pdf', size, blob }`).
+ * (`{ name, type: 'application/pdf', size, blob }`). Inline base64 `data` is rejected.
  * @param {any} value
- * @returns {{ ok: true, file: { name: string, type: string, size: number, data?: string, blob?: string } } | { ok: false, error: string }}
+ * @returns {{ ok: true, file: { name: string, type: string, size: number, blob: string } } | { ok: false, error: string }}
  */
 export function validateInvoicePdfFile(value) {
   if (!isPlainObject(value)) {
@@ -169,29 +191,15 @@ export function validateInvoicePdfFile(value) {
     return { ok: false, error: 'Stored invoice PDF must have application/pdf MIME type' };
   }
   const keys = Object.keys(value);
-  if (keys.length !== 4 || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'type') || !Object.hasOwn(value, 'size')) {
+  if (keys.length !== 4 || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'type')
+    || !Object.hasOwn(value, 'size') || !Object.hasOwn(value, 'blob')) {
     return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
   }
-  if (Object.hasOwn(value, 'blob')) {
-    if (typeof value.blob !== 'string' || !BLOB_ID_RE.test(value.blob)
-      || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > VENDOR_BILL_MAX_FILE_BYTES) {
-      return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
-    }
-    return { ok: true, file: { name: value.name, type: value.type, size: value.size, blob: value.blob } };
-  }
-  if (!Object.hasOwn(value, 'data') || typeof value.data !== 'string') {
+  if (typeof value.blob !== 'string' || !BLOB_ID_RE.test(value.blob)
+    || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > INVOICE_PDF_MAX_BYTES) {
     return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
   }
-  const match = DATA_URL_RE.exec(value.data);
-  if (!match || match[1] !== value.type) {
-    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
-  }
-  const core = validateAttachmentCore({ name: value.name, type: value.type, base64: match[2] });
-  if ('error' in core) return { ok: false, error: core.error };
-  if (!Number.isSafeInteger(value.size) || value.size !== core.size) {
-    return { ok: false, error: 'Stored invoice PDF size does not match file content' };
-  }
-  return { ok: true, file: { name: value.name, type: value.type, size: core.size, data: value.data } };
+  return { ok: true, file: { name: value.name, type: value.type, size: value.size, blob: value.blob } };
 }
 
 /**

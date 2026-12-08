@@ -952,9 +952,9 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
  * `author` (their name) by the approval rules in authority.js.
  * @param {object} db
  * @param {any} d
- * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null }} [options]
+ * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null, invoicePdfToken?: symbol | null }} [options]
  */
-export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null } = {}) {
+export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, invoicePdfToken = null } = {}) {
   isAdmin = isAdmin === true;
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
@@ -1174,7 +1174,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
   }
   const seen = { ...db, records };
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db };
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange

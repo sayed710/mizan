@@ -669,7 +669,8 @@ export function FormView({ leaf, id, base, params }) {
       commit(res.db);
       noteUnsent(finalId);
       if (res.message) alert(res.message);
-      if (res.download) triggerFileDownload(res.download);
+      if (res.downloads) triggerFileDownload(res.downloads);
+      else if (res.download) triggerFileDownload(res.download);
       if (res.go) location.hash = res.go;
     } catch (e) {
       fail(e);
@@ -704,7 +705,7 @@ export function FormView({ leaf, id, base, params }) {
             setWizard(null);
             setError(null);
             if (out?.message) alert(t(out.message));
-            if (out?.download || res.download) triggerFileDownload(out?.download ?? res.download);
+            if (out?.downloads || out?.download || res.downloads || res.download) triggerFileDownload(out?.downloads ?? out?.download ?? res.downloads ?? res.download);
             if (out?.go) location.hash = out.go;
             else if (res.go) location.hash = res.go;
             return;
@@ -723,7 +724,8 @@ export function FormView({ leaf, id, base, params }) {
       setError(null);
 
       if (res.message) alert(res.message);
-      if (res.download) triggerFileDownload(res.download);
+      if (res.downloads) triggerFileDownload(res.downloads);
+      else if (res.download) triggerFileDownload(res.download);
       if (res.go) location.hash = res.go;
     } catch (e) {
       setWizard((w) => ({ ...w, error: t(e.message) }));
