@@ -212,7 +212,7 @@ export function syncInlineStatementLines(db, before, after) {
     const old = counterpart(line.code);
     const prior = oldInline.get(line.code);
     if (old && JSON.stringify(prior) === JSON.stringify(line)) return old;
-    return { ...(old ?? {}), id: ids.get(line.code), report_id: after.id, company_id: after.company_id ?? 1, name: line.name, code: old?.code ?? line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, foldable: !!line.foldable, strong: !!line.strong, action_id: line.action_id ?? old?.action_id ?? null, horizontal_split_side: line.horizontal_split_side ?? old?.horizontal_split_side ?? null };
+    return { ...(old ?? {}), id: ids.get(line.code), report_id: after.id, company_id: after.company_id ?? 1, name: line.name, code: old?.code ?? line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, foldable: !!line.foldable, strong: !!line.strong, action_id: 'action_id' in line ? (line.action_id || null) : (old?.action_id ?? null), horizontal_split_side: 'horizontal_split_side' in line ? (line.horizontal_split_side || null) : (old?.horizontal_split_side ?? null) };
   });
   const removedIds = new Set(oldLines.filter((line) => oldInline.has(line.inline_code ?? line.code) && !ids.has(line.inline_code ?? line.code)).map((line) => line.id));
   const oldById = new Map(oldLines.map((line) => [line.id, line]));

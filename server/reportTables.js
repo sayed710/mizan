@@ -4,7 +4,7 @@ import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
 import { translate } from '../src/i18n.js';
 import { documentCompany } from '../src/models/company.js';
 import { annualReportSections } from '../src/models/auditreport.js';
-import { agedBalance, filterDbByFiscalPosition } from '../src/models/finance.js';
+import { agedBalance, filterDbByFiscalPosition, isSelectableFiscalPosition } from '../src/models/finance.js';
 import { cashFlow, generalLedger, partnerLedger, trialBalance } from '../src/models/reports.js';
 import {
   NUMERIC_FIGURE_TYPES,
@@ -394,6 +394,11 @@ export function buildReportTable(db, options = {}) {
   let title = TITLES[report];
   let subtitle = periodLabel(from, to);
   const resolvedCompanyId = companyId ?? scopeCompanies?.[0] ?? 1;
+  // The selector only offers the eligible foreign positions of the report's company; a request cannot widen that.
+  const fpScopeCompanies = scopeCompanies ?? (companyId != null ? [companyId] : (db.records?.['res.company'] ?? []).map((c) => c.id));
+  if (fiscalPositionId && !fpScopeCompanies.every((id) => isSelectableFiscalPosition(db, id, fiscalPositionId))) {
+    throw new Error('Fiscal position is not available for this report');
+  }
   const companyRecord = read(db, 'res.company', resolvedCompanyId);
   const negativeFormat = companyRecord?.account_reports_negative_format ?? 'minus';
   let company = companyId ? documentCompany(db, { company_id: companyId }) : documentCompany(db);

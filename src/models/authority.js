@@ -6,6 +6,7 @@ import { paymentJournal, partnerAccount } from './ledger.js';
 import { expenseDebits, expenseReportJournal } from './expense-accounts.js';
 
 import { employeeFor } from './actor.js';
+import { reportFilterAccessError } from './reportRecords.js';
 
 export { setActor, currentActor, employeeFor } from './actor.js';
 
@@ -226,16 +227,7 @@ const countryWriteRule = (_db, before, after, ctx) => deciding(ctx) && (!before 
   ? 'Only administrators can change countries and states'
   : null;
 
-function reportFilterRule(_db, before, r, ctx) {
-  if (!deciding(ctx)) return null;
-  if (!before) {
-    if (!r.is_shared && r.user_login !== ctx.login) return 'You can only save private filters for your own user';
-    return null;
-  }
-  if (before.is_shared || before.user_login !== ctx.login) return 'You can only modify your own saved filters';
-  if (!r.is_shared && r.user_login !== ctx.login) return 'You can only save private filters for your own user';
-  return null;
-}
+const reportFilterRule = (_db, before, r, ctx) => reportFilterAccessError(before, r, ctx);
 
 /** Server-side authorization rules per model: (db, stored, after, { isAdmin, login, name }) => error or null. */
 export const authorityRules = {
@@ -258,5 +250,5 @@ export const authorityDeleteRules = {
   'hr.leave': leaveDeleteRule,
   'hr.leave.allocation': leaveDeleteRule,
   'approval.request': (_db, stored, ctx) => deciding(ctx) && requestStatus(stored) !== 'new' ? 'Submitted or decided approval requests cannot be deleted' : null,
-  'account.report.filter': (_db, stored, ctx) => deciding(ctx) && (stored.is_shared || stored.user_login !== ctx.login) ? 'You can only delete your own saved filters' : null,
+  'account.report.filter': (_db, stored, ctx) => reportFilterAccessError(stored, null, ctx, { deleting: true }),
 };

@@ -452,7 +452,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const activeCashBasis = Boolean(report.filter_cash_basis && cashBasis);
   const negativeFormat = companyNegativeFormat(companyDb, statementKind ? selectedCompany : reportCompany);
   const fmtMoney = (v) => money(v, null, null, { negativeFormat });
-  const foreignVatFps = report.allow_foreign_vat ? foreignVatFiscalPositions(companyDb, periodCompanyId) : [];
+  const foreignVatFps = report.allow_foreign_vat
+    ? (statementKind && selectedCompany === 'all'
+        ? foreignVatFiscalPositions(companyDb).filter((fp) => companyIds.every((cId) => !fp.company_id || fp.company_id === cId))
+        : foreignVatFiscalPositions(companyDb, periodCompanyId))
+    : [];
   const activeFiscalPositionId = foreignVatFps.some((fp) => String(fp.id) === String(fiscalPositionId)) || fiscalPositionId === 'domestic'
     ? String(fiscalPositionId)
     : 'all';
@@ -669,6 +673,39 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     ? (activeSort ? sortReportRows(data.rows, activeSort.canonicalIndex, activeSort.dir) : data.rows)
     : [];
   const displayedRows = report.search_bar ? filterReportLinesBySearch(sortedRows, searchQuery, t) : sortedRows;
+  const searchOpenCodes = (() => {
+    const q = report.search_bar ? String(searchQuery ?? '').trim().toLowerCase() : '';
+    if (!q || !data) return new Set();
+    const matched = new Set();
+    const matchesAccount = (acc) => `${acc.account?.code ?? ''} ${acc.account?.name ?? ''}`.toLowerCase().includes(q);
+    for (const line of displayedRows) {
+      if (!isExpandableLine(line)) continue;
+      const lineKey = reportLineKey(line);
+      if ((line.accountRows ?? []).some(matchesAccount)) {
+        matched.add(lineKey);
+        if (data.hierarchyDb) {
+          const visit = (nodes) => {
+            let hasMatch = false;
+            for (const node of nodes) {
+              if (node.group) {
+                const groupMatch = visit(node.children);
+                if (groupMatch || `${node.group.code_prefix_start ?? ''} ${node.group.name ?? ''}`.toLowerCase().includes(q)) {
+                  matched.add(`${lineKey}:group:${node.group.id}`);
+                  hasMatch = true;
+                }
+              } else if (matchesAccount(node)) {
+                hasMatch = true;
+              }
+            }
+            return hasMatch;
+          };
+          visit(reportAccountHierarchy(data.hierarchyDb, line.accountRows));
+        }
+      }
+    }
+    return matched;
+  })();
+  const effectiveOpenCodes = searchOpenCodes.size ? new Set([...openCodes, ...searchOpenCodes]) : openCodes;
   const splitRowsResult = splitReportRows(displayedRows);
   const toggleSort = (index) => {
     setSortState((prev) => {
@@ -681,7 +718,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const exportCsv = () => {
     if (!data) return;
     const baseName = statementKind || report.code || report.name || 'report';
-    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit, { negativeFormat, formatCsvNegatives: true }));
+    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, formatCsvNegatives: true }));
   };
 
   const exportXlsx = () => {
@@ -699,7 +736,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     ];
     downloadXlsx(
       `${String(baseName).toLowerCase().replace(/\s+/g, '_')}.xlsx`,
-      configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit, { negativeFormat }),
+      configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat }),
       { sheetName, columnTypes, negativeFormat },
     );
   };
@@ -966,7 +1003,29 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
             companyId={statementKind ? selectedCompany : reportCompany}
             selectedFilterId={selectedFilterId}
             onSelectedChange={setSelectedFilterId}
-            currentOptions={{ periodKey, from, to, includeUnposted, hideZeroLines, hierarchy, cashBasis, roundingUnit, comparison, growthDisplay, fiscalPositionId: activeFiscalPositionId }}
+            currentOptions={{
+              periodKey,
+              from,
+              to,
+              includeUnposted,
+              hideZeroLines,
+              hierarchy,
+              cashBasis,
+              roundingUnit,
+              comparison,
+              previousPeriods,
+              periodOrder,
+              growthDisplay,
+              baseLine,
+              ledgerId,
+              journalIds,
+              analyticAccountIds,
+              groupId,
+              budgetIds,
+              selectedReportId,
+              selectedSectionId,
+              fiscalPositionId: activeFiscalPositionId,
+            }}
             onApply={(opts) => {
               if (!opts || typeof opts !== 'object') return;
               if (opts.periodKey) setPeriodKey(opts.periodKey);
@@ -978,7 +1037,17 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
               if (opts.cashBasis != null) setCashBasis(Boolean(opts.cashBasis));
               if (opts.roundingUnit) setRoundingUnit(opts.roundingUnit);
               if (opts.comparison) setComparison(opts.comparison);
+              if (opts.previousPeriods != null) setPreviousPeriods(String(opts.previousPeriods));
+              if (opts.periodOrder) setPeriodOrder(opts.periodOrder);
               if (opts.growthDisplay) setGrowthDisplay(opts.growthDisplay);
+              if (opts.baseLine != null) setBaseLine(String(opts.baseLine));
+              if (opts.ledgerId != null) setLedgerId(String(opts.ledgerId));
+              if (Array.isArray(opts.journalIds)) setJournalIds(opts.journalIds);
+              if (Array.isArray(opts.analyticAccountIds)) setAnalyticAccountIds(opts.analyticAccountIds);
+              if (opts.groupId != null) setGroupId(String(opts.groupId));
+              if (Array.isArray(opts.budgetIds)) setBudgetIds(opts.budgetIds);
+              if ('selectedReportId' in opts) setSelectedReportId(opts.selectedReportId ?? null);
+              if ('selectedSectionId' in opts) setSelectedSectionId(opts.selectedSectionId ?? null);
               if (opts.fiscalPositionId) setFiscalPositionId(String(opts.fiscalPositionId));
             }}
           />
@@ -1064,7 +1133,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 {tableRows.map((line) => {
                   const lineKey = reportLineKey(line);
                   const canExpand = isExpandableLine(line);
-                  const isOpen = canExpand && openCodes.has(lineKey);
+                  const isOpen = canExpand && effectiveOpenCodes.has(lineKey);
                   const hasAction = Boolean(line.action_id);
                   const rowClass = [line.strong ? 'rep-total strong' : canExpand ? 'rep-section' : '', hasAction ? 'rep-action' : ''].filter(Boolean).join(' ');
                   const handleRowClick = !isPrinting
@@ -1075,10 +1144,12 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                       <tr
                         className={rowClass || undefined}
                         onClick={handleRowClick}
-                        aria-expanded={canExpand && !hasAction && !isPrinting ? isOpen : undefined}
+                        aria-expanded={canExpand && !isPrinting ? isOpen : undefined}
                       >
                         <td style={{ paddingInlineStart: `${line.depth * 1.5 + 0.75}rem` }}>
-                          {canExpand && !hasAction && !isPrinting && <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />}
+                          {canExpand && !isPrinting && (hasAction
+                            ? <button type="button" className={isOpen ? 'caret fold-caret fold-caret-btn no-export open' : 'caret fold-caret fold-caret-btn no-export'} aria-label={t(isOpen ? 'Collapse' : 'Expand')} aria-expanded={isOpen} onClick={(e) => { e.stopPropagation(); toggle(lineKey); }} />
+                            : <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />)}
                           {hasAction && !isPrinting
                             ? <a href={line.action_id} onClick={(e) => e.stopPropagation()}>{t(line.name)}</a>
                             : t(line.name)}
@@ -1095,8 +1166,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                           );
                         })}
                       </tr>
-                      {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
-                        <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
+                      {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, effectiveOpenCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
+                        <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={effectiveOpenCodes.has(acc.key)}>
                           <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
                           <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
                           {budgetColumns.map((budget) => {
@@ -1140,7 +1211,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                     </Fragment>
                   );
                 })}
-                {budgetColumns.some((budget) => budget.unmatched) && (
+                {tableKey !== 'left' && budgetColumns.some((budget) => budget.unmatched) && (
                   <tr className="rep-detail">
                     <td>{t('Plans without a profit and loss account')}</td>
                     {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}

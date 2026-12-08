@@ -1864,140 +1864,77 @@ function cashBasisInvoiceSlices(db, reportMove, baseLines, mappedLines, { from, 
   const lineCurrencies = baseLines.map((l) => (l.currency_id && ownCurrency && l.currency_id !== ownCurrency.id ? read(db, 'res.currency', l.currency_id) : ownCurrency));
   const roundLine = (i, v) => (lineCurrencies[i] ? roundCurrency(v, lineCurrencies[i]) : round(v));
 
-  const activeRows = allocations
-    .filter(({ row }) => !row.reversed)
-    .map(({ row, value }, idx) => ({ row, value, idx, date: applicationEffectiveDate(row, reportMove) }))
-    .filter(({ date }) => Boolean(date))
-    .sort((a, b) => a.date.localeCompare(b.date) || (Number(a.row.id) || a.idx) - (Number(b.row.id) || b.idx));
+  // Every application is a signed event on the cumulative paid ratio: a reversal is a negative application dated on
+  // the reversal date, so it can never alter slices dated before it.
+  const events = [];
+  allocations.forEach(({ row, value }, idx) => {
+    const effDate = applicationEffectiveDate(row, reportMove);
+    if (!effDate) return;
+    const seq = Number(row.id) || idx;
+    if (!row.reversed) { events.push({ date: effDate, kind: 0, seq, delta: value }); return; }
+    const revDate = (row.reversal_move_id ? read(db, 'account.move', row.reversal_move_id)?.invoice_date : null) ?? row.reversal_date ?? null;
+    if (!revDate) return;
+    events.push({ date: effDate, kind: 0, seq, delta: value });
+    events.push({ date: revDate, kind: 1, seq, delta: -value });
+  });
+  events.sort((a, b) => a.date.localeCompare(b.date) || a.kind - b.kind || a.seq - b.seq);
 
-  const reversedRows = allocations
-    .filter(({ row }) => row.reversed)
-    .map(({ row, value }) => {
-      const effDate = applicationEffectiveDate(row, reportMove);
-      const revDate = (row.reversal_move_id ? read(db, 'account.move', row.reversal_move_id)?.invoice_date : null) ?? row.reversal_date ?? null;
-      return { row, value, effDate, revDate };
-    })
-    .filter(({ effDate, revDate }) => Boolean(effDate && revDate));
-
-  const balanceSlice = (debits, credits, cumDebits = null, cumCredits = null) => {
-    const diff = roundOwn(debits.reduce((s, d) => s + d, 0) - credits.reduce((s, c) => s + c, 0));
-    if (Math.abs(diff) <= 1e-9) return;
-    const candidates = baseLines.map((l, i) => ({ i, arAp: isArAp(l), mag: debits[i] + credits[i] }))
-      .filter((c) => c.mag > 0)
-      .sort((a, b) => Number(a.arAp) - Number(b.arAp) || b.mag - a.mag || a.i - b.i);
-    const pick = candidates[0]?.i;
-    if (pick == null) return;
-    if (diff > 0) {
-      if (credits[pick] > 0 || debits[pick] < diff) {
-        credits[pick] = roundOwn(credits[pick] + diff);
-        if (cumCredits) cumCredits[pick] = roundOwn(cumCredits[pick] + diff);
-      } else {
-        debits[pick] = roundOwn(debits[pick] - diff);
-        if (cumDebits) cumDebits[pick] = roundOwn(cumDebits[pick] - diff);
-      }
-    } else {
-      const need = -diff;
-      if (debits[pick] > 0 || credits[pick] < need) {
-        debits[pick] = roundOwn(debits[pick] + need);
-        if (cumDebits) cumDebits[pick] = roundOwn(cumDebits[pick] + need);
-      } else {
-        credits[pick] = roundOwn(credits[pick] - need);
-        if (cumCredits) cumCredits[pick] = roundOwn(cumCredits[pick] - need);
-      }
-    }
+  const step = Number(ownCurrency?.rounding ?? 0.01) || 0.01;
+  const toUnits = (v) => Math.round((Number(v) || 0) / step);
+  const fromUnits = (u) => Number((u * step).toPrecision(15)) || 0;
+  const bookedUnits = toUnits(booked);
+  if (!bookedUnits) return [];
+  const netUnits = baseLines.map((l) => toUnits(l.debit) - toUnits(l.credit));
+  const columns = baseLines.map((l, i) => ((Number(l.credit) || 0) !== 0 && ((Number(l.debit) || 0) === 0 || netUnits[i] < 0) ? 'credit' : 'debit'));
+  // Cumulative target per line for a cumulative paid amount: floor each exact share, then hand the remaining units
+  // (so the move stays balanced at every step) to the largest remainders, ties by line order.
+  const targetNets = (cumUnits) => {
+    const exact = netUnits.map((n) => (n * cumUnits) / bookedUnits);
+    const floors = exact.map((x) => Math.floor(x + 1e-9));
+    let missing = Math.round(exact.reduce((s, x) => s + x, 0)) - floors.reduce((s, x) => s + x, 0);
+    const order = exact.map((x, i) => ({ i, rem: x - floors[i] }))
+      .sort((a, b) => (missing >= 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+    for (let k = 0; missing !== 0 && k < order.length * 2; k += 1, missing -= Math.sign(missing)) floors[order[k % order.length].i] += Math.sign(missing);
+    return floors;
   };
 
   const out = [];
-  const cumDebit = baseLines.map(() => 0);
-  const cumCredit = baseLines.map(() => 0);
-  const cumAmtCurr = baseLines.map(() => 0);
-  const cumTaxBase = baseLines.map(() => 0);
-  let cumValue = 0;
-
-  for (const { value, date: effDate } of activeRows) {
-    cumValue = Math.min(booked, roundOwn(cumValue + value));
-    const ratio = cumValue / booked;
-    const debits = baseLines.map((l, i) => {
-      const target = roundOwn((Number(l.debit) || 0) * ratio);
-      const slice = roundOwn(target - cumDebit[i]);
-      cumDebit[i] = target;
-      return Math.max(0, slice);
-    });
-    const credits = baseLines.map((l, i) => {
-      const target = roundOwn((Number(l.credit) || 0) * ratio);
-      const slice = roundOwn(target - cumCredit[i]);
-      cumCredit[i] = target;
-      return Math.max(0, slice);
-    });
-    balanceSlice(debits, credits, cumDebit, cumCredit);
-    const amtCurrs = baseLines.map((l, i) => {
-      if (l.amount_currency == null) return null;
-      const target = roundLine(i, (Number(l.amount_currency) || 0) * ratio);
-      const slice = roundLine(i, target - cumAmtCurr[i]);
-      cumAmtCurr[i] = target;
-      return slice;
-    });
-    const taxBases = baseLines.map((l, i) => {
-      if (l.tax_base == null) return null;
-      const target = roundOwn((Number(l.tax_base) || 0) * ratio);
-      const slice = roundOwn(target - cumTaxBase[i]);
-      cumTaxBase[i] = target;
-      return slice;
-    });
-    if ((!from || effDate >= from) && (!to || effDate <= to)) {
-      for (let i = 0; i < mappedLines.length; i += 1) {
-        const l = baseLines[i];
-        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
-        out.push({
-          ...mappedLines[i],
-          debit: debits[i],
-          credit: credits[i],
-          ...(amtCurrs[i] != null ? { amount_currency: amtCurrs[i] } : {}),
-          ...(taxBases[i] != null ? { tax_base: taxBases[i] } : {}),
-          date: effDate,
-          cash_basis_slice: true,
-        });
+  let cumUnits = 0;
+  let prevTargets = baseLines.map(() => 0);
+  let prevRatio = 0;
+  let prevAmtCurr = baseLines.map(() => 0);
+  let prevTaxBase = baseLines.map(() => 0);
+  for (const { date: effDate, delta } of events) {
+    cumUnits = Math.min(bookedUnits, Math.max(0, cumUnits + toUnits(delta)));
+    const ratio = cumUnits / bookedUnits;
+    const targets = targetNets(cumUnits);
+    const amtTargets = baseLines.map((l, i) => (l.amount_currency == null ? null : roundLine(i, (Number(l.amount_currency) || 0) * ratio)));
+    const taxTargets = baseLines.map((l) => (l.tax_base == null ? null : roundOwn((Number(l.tax_base) || 0) * ratio)));
+    const inRange = (!from || effDate >= from) && (!to || effDate <= to);
+    if (ratio !== prevRatio || targets.some((t, i) => t !== prevTargets[i])) {
+      if (inRange) {
+        for (let i = 0; i < mappedLines.length; i += 1) {
+          const l = baseLines[i];
+          const sliceNet = targets[i] - prevTargets[i];
+          const debit = columns[i] === 'debit' ? fromUnits(sliceNet) : 0;
+          const credit = columns[i] === 'credit' ? fromUnits(-sliceNet) : 0;
+          if (debit === 0 && credit === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
+          out.push({
+            ...mappedLines[i],
+            debit,
+            credit,
+            ...(amtTargets[i] != null ? { amount_currency: roundLine(i, amtTargets[i] - prevAmtCurr[i]) } : {}),
+            ...(taxTargets[i] != null ? { tax_base: roundOwn(taxTargets[i] - prevTaxBase[i]) } : {}),
+            date: effDate,
+            cash_basis_slice: true,
+          });
+        }
       }
     }
-  }
-
-  for (const { value, effDate, revDate } of reversedRows) {
-    const ratio = Math.min(1, value / booked);
-    const debits = baseLines.map((l) => Math.max(0, roundOwn((Number(l.debit) || 0) * ratio)));
-    const credits = baseLines.map((l) => Math.max(0, roundOwn((Number(l.credit) || 0) * ratio)));
-    balanceSlice(debits, credits);
-    const amtCurrs = baseLines.map((l, i) => (l.amount_currency != null ? roundLine(i, (Number(l.amount_currency) || 0) * ratio) : null));
-    const taxBases = baseLines.map((l) => (l.tax_base != null ? roundOwn((Number(l.tax_base) || 0) * ratio) : null));
-    if ((!from || effDate >= from) && (!to || effDate <= to)) {
-      for (let i = 0; i < mappedLines.length; i += 1) {
-        const l = baseLines[i];
-        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
-        out.push({
-          ...mappedLines[i],
-          debit: debits[i],
-          credit: credits[i],
-          ...(amtCurrs[i] != null ? { amount_currency: amtCurrs[i] } : {}),
-          ...(taxBases[i] != null ? { tax_base: taxBases[i] } : {}),
-          date: effDate,
-          cash_basis_slice: true,
-        });
-      }
-    }
-    if ((!from || revDate >= from) && (!to || revDate <= to)) {
-      for (let i = 0; i < mappedLines.length; i += 1) {
-        const l = baseLines[i];
-        if (debits[i] === 0 && credits[i] === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
-        out.push({
-          ...mappedLines[i],
-          debit: credits[i],
-          credit: debits[i],
-          ...(amtCurrs[i] != null ? { amount_currency: -amtCurrs[i] } : {}),
-          ...(taxBases[i] != null ? { tax_base: -taxBases[i] } : {}),
-          date: revDate,
-          cash_basis_slice: true,
-        });
-      }
-    }
+    prevTargets = targets;
+    prevRatio = ratio;
+    prevAmtCurr = amtTargets.map((v) => v ?? 0);
+    prevTaxBase = taxTargets.map((v) => v ?? 0);
   }
   return out;
 }

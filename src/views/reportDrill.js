@@ -25,6 +25,7 @@ export function reportJournalItemsHref({ accountId, accountIds, partnerId, perio
     ...(period.analyticAccountIds?.length ? { analytics: period.analyticAccountIds.join(',') } : {}),
     ...(column !== 'initial' && column !== 'end' ? { from: period.from } : {}),
     to: column === 'initial' ? before?.toISOString().slice(0, 10) : period.to,
+    ...(period.cashBasis ? { cashBasis: '1' } : {}),
     reviewMode: period.reviewMode === 'all' ? 'all' : 'posted',
   });
 }

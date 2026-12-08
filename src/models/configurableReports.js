@@ -1047,8 +1047,17 @@ export function splitReportRows(rows) {
 
 /** Saved report filters visible to `userLogin` for a report within `companyId`. */
 export function savedReportFiltersFor(db, { reportId = null, reportKey = '', companyId = 1, userLogin = null } = {}) {
+  const allCompanies = companyId === 'all' || companyId == null;
+  const allowedCompanies = allCompanies && Array.isArray(db?.settings?.allowed_company_ids) && db.settings.allowed_company_ids.length
+    ? new Set(db.settings.allowed_company_ids.map(Number))
+    : null;
+  const targetCompany = allCompanies ? null : Number(companyId);
   return (db?.records?.['account.report.filter'] ?? [])
-    .filter((f) => f && f.active !== false && (f.company_id ?? 1) === companyId)
+    .filter((f) => {
+      if (!f || f.active === false) return false;
+      const rowCompany = f.company_id ?? 1;
+      return allCompanies ? (!allowedCompanies || allowedCompanies.has(rowCompany)) : rowCompany === targetCompany;
+    })
     .filter((f) => (reportId != null && f.report_id === reportId) || (reportKey && f.report_key === reportKey))
     .filter((f) => Boolean(f.is_shared) || !userLogin || f.user_login === userLogin)
     .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')) || (a.id ?? 0) - (b.id ?? 0));

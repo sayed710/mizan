@@ -232,59 +232,108 @@ export async function renderReportPdf(spec) {
   pdf.y = y + 6;
 
   // ---- Two-column split layout (e.g. balance sheet Assets | Liabilities) ----
-  if (split && (split.leftRows?.length || split.rightRows?.length)) {
-    const gutter = 12;
-    const halfW = (CONTENT_W - gutter) / 2;
+  const gutter = 12;
+  const halfW = (CONTENT_W - gutter) / 2;
+  const splitMinLabelW = 75;
+  const splitValCols = columns.slice(1);
+  const splitRoom = halfW - splitMinLabelW;
+  const splitWanted = splitValCols.map((col) => Math.min(col.width ?? AMOUNT_W, 92));
+  const splitMins = splitValCols.map((col, idx) => Math.max(MIN_AMOUNT_W, col.minWidth ?? minWidths[idx] ?? MIN_AMOUNT_W));
+  const splitFits = Boolean(split && (split.leftRows?.length || split.rightRows?.length))
+    && (!splitValCols.length || splitMins.reduce((sum, w) => sum + w, 0) <= splitRoom);
+  if (splitFits) {
     const leftBoxLeft = isRtl ? MARGIN_X + halfW + gutter : MARGIN_X;
     const rightBoxLeft = isRtl ? MARGIN_X : MARGIN_X + halfW + gutter;
-    const valCols = columns.slice(1);
-    const valCount = Math.max(1, valCols.length);
-    const valW = valCols.length ? Math.min(62, Math.floor((halfW * 0.45) / valCount)) : 0;
-    const labelW = Math.max(60, halfW - valW * valCols.length);
+    const valWidths = splitValCols.length ? fitColumnSlice(splitWanted, splitMins, splitRoom) : [];
+    const usedValW = valWidths.reduce((sum, w) => sum + w, 0);
+    const labelW = halfW - usedValW;
     const halfSlots = (boxLeft) => [
       isRtl
         ? { x: boxLeft + halfW - 4, align: 'right', width: labelW }
         : { x: boxLeft + 4, align: 'left', width: labelW },
-      ...valCols.map((_, idx) => (isRtl
-        ? { x: boxLeft + valW * (valCols.length - idx - 1) + 4, align: 'left', width: valW }
-        : { x: boxLeft + labelW + valW * (idx + 1) - 4, align: 'right', width: valW })),
+      ...valWidths.map((w, idx) => {
+        if (!isRtl) {
+          const offset = valWidths.slice(0, idx).reduce((sum, v) => sum + v, 0);
+          return { x: boxLeft + labelW + offset + w - 4, align: 'right', width: w };
+        }
+        const offset = valWidths.slice(idx + 1).reduce((sum, v) => sum + v, 0);
+        return { x: boxLeft + offset + 4, align: 'left', width: w };
+      }),
     ];
     const leftSlots = halfSlots(leftBoxLeft);
     const rightSlots = halfSlots(rightBoxLeft);
     const drawSplitHeaders = () => {
-      pdf.ensureSpace(HEADER_H + ROW_H);
-      for (const [boxLeft, boxSlots] of [[leftBoxLeft, leftSlots], [rightBoxLeft, rightSlots]]) {
-        pdf.fillRect(boxLeft, pdf.y - 4, halfW, HEADER_H - 2, HEADER_BG);
-        columns.forEach((col, cIdx) => {
+      const headerCellLines = (boxSlots) => columns.map((col, cIdx) => {
+        const slot = boxSlots[cIdx];
+        if (!slot) return [];
+        return pdf.wrapText(tr(col.label ?? ''), Math.max(20, slot.width - CELL_PAD_X), 8, true);
+      });
+      const leftHeaderLines = headerCellLines(leftSlots);
+      const rightHeaderLines = headerCellLines(rightSlots);
+      const maxLines = Math.max(1, ...leftHeaderLines.map((l) => l.length), ...rightHeaderLines.map((l) => l.length));
+      const bandH = Math.max(HEADER_H - 2, maxLines * 9 + 8);
+      pdf.ensureSpace(bandH + ROW_H);
+      for (const [boxLeft, boxSlots, headerLines] of [[leftBoxLeft, leftSlots, leftHeaderLines], [rightBoxLeft, rightSlots, rightHeaderLines]]) {
+        pdf.fillRect(boxLeft, pdf.y - 4, halfW, bandH, HEADER_BG);
+        columns.forEach((_, cIdx) => {
           const slot = boxSlots[cIdx];
           if (!slot) return;
-          const lines = pdf.wrapText(tr(col.label ?? ''), Math.max(20, slot.width - CELL_PAD_X), 8, true);
-          pdf.drawText(slot.x, pdf.y + 4, lines[0] ?? '', { size: 8, bold: true, color: DARK, align: slot.align });
+          headerLines[cIdx].forEach((lineText, lIdx) => {
+            pdf.drawText(slot.x, pdf.y + 4 + lIdx * 9, lineText, { size: 8, bold: true, color: DARK, align: slot.align });
+          });
         });
-        pdf.drawLine(boxLeft, pdf.y + HEADER_H - 7, boxLeft + halfW, pdf.y + HEADER_H - 7, { width: 1, color: RULE });
+        pdf.drawLine(boxLeft, pdf.y + bandH - 5, boxLeft + halfW, pdf.y + bandH - 5, { width: 1, color: RULE });
       }
-      pdf.y += HEADER_H + 2;
+      pdf.y += bandH + 2;
     };
-    const drawHalfRow = (row, boxLeft, boxSlots, rowY) => {
-      if (!row) return;
+    const prepareHalfRow = (row, boxSlots) => {
+      if (!row) return null;
       const kind = row.kind ?? 'detail';
       const bold = kind === 'section' || kind === 'total';
       const indent = Math.min(20, row.indent ?? (kind === 'detail' ? 6 : 0));
       const labelSlot = boxSlots[0];
       const labelX = isRtl ? labelSlot.x - indent : labelSlot.x + indent;
       const labelLines = pdf.wrapText(String(row.cells?.[0] ?? ''), Math.max(20, labelW - indent - 4), 8.5, bold);
-      if (kind === 'section') pdf.fillRect(boxLeft, rowY - 3, halfW, ROW_H - 2, SECTION_BG);
-      if (kind === 'total') pdf.drawLine(boxLeft, rowY - 3, boxLeft + halfW, rowY - 3, { width: 0.75, color: RULE });
-      pdf.drawText(labelX, rowY, labelLines[0] ?? '', {
-        size: 8.5,
-        bold,
-        color: bold ? DARK : (row.muted ? MUTED : DARK),
-        align: labelSlot.align,
+      const textWraps = columns.map((col, vIdx) => {
+        if (vIdx === 0 || !col.text) return null;
+        const value = row.cells?.[vIdx];
+        if (value == null || value === '') return null;
+        const text = String(value);
+        const maxTextW = Math.max(14, boxSlots[vIdx].width - CELL_PAD_X);
+        const measured = pdf.measureText(text, 8.5, bold);
+        if (measured <= maxTextW) return { lines: [text], size: 8.5 };
+        const fitted = (8.5 * maxTextW) / measured;
+        if (fitted >= 6) return { lines: [text], size: fitted };
+        return { lines: pdf.wrapText(text, maxTextW, 7.5, bold), size: 7.5 };
       });
+      const lineCount = Math.max(1, labelLines.length, ...textWraps.map((w) => w?.lines.length ?? 0));
+      return { row, kind, bold, labelSlot, labelX, labelLines, textWraps, lineCount };
+    };
+    const drawHalfRowLine = (info, boxLeft, boxSlots, rowY, lineIdx) => {
+      if (!info) return;
+      const { row, kind, bold, labelSlot, labelX, labelLines, textWraps } = info;
+      if (kind === 'section') pdf.fillRect(boxLeft, rowY - 3, halfW, ROW_H - 2, SECTION_BG);
+      if (kind === 'total' && lineIdx === 0) pdf.drawLine(boxLeft, rowY - 3, boxLeft + halfW, rowY - 3, { width: 0.75, color: RULE });
+      if (lineIdx < labelLines.length) {
+        pdf.drawText(labelX, rowY, labelLines[lineIdx], {
+          size: 8.5,
+          bold,
+          color: bold ? DARK : (row.muted ? MUTED : DARK),
+          align: labelSlot.align,
+        });
+      }
       for (let vIdx = 1; vIdx < boxSlots.length; vIdx += 1) {
+        const wrapped = textWraps[vIdx];
+        const slot = boxSlots[vIdx];
+        if (wrapped) {
+          if (lineIdx < wrapped.lines.length) {
+            pdf.drawText(slot.x, rowY, wrapped.lines[lineIdx], { size: wrapped.size, bold, color: DARK, align: slot.align });
+          }
+          continue;
+        }
+        if (lineIdx !== 0) continue;
         const value = row.cells?.[vIdx];
         if (value == null || value === '') continue;
-        const slot = boxSlots[vIdx];
         const text = String(value);
         const maxTextW = Math.max(14, slot.width - CELL_PAD_X);
         const measured = pdf.measureText(text, 8.5, bold);
@@ -297,11 +346,17 @@ export async function renderReportPdf(spec) {
     const rightRows = split.rightRows ?? [];
     const count = Math.max(leftRows.length, rightRows.length);
     for (let i = 0; i < count; i += 1) {
-      pdf.ensureSpace(ROW_H, drawSplitHeaders);
-      const rowY = pdf.y;
-      drawHalfRow(leftRows[i], leftBoxLeft, leftSlots, rowY);
-      drawHalfRow(rightRows[i], rightBoxLeft, rightSlots, rowY);
-      pdf.y = rowY + ROW_H + ROW_GAP;
+      const leftInfo = prepareHalfRow(leftRows[i], leftSlots);
+      const rightInfo = prepareHalfRow(rightRows[i], rightSlots);
+      const pairLines = Math.max(1, leftInfo?.lineCount ?? 0, rightInfo?.lineCount ?? 0);
+      for (let lineIdx = 0; lineIdx < pairLines; lineIdx += 1) {
+        pdf.ensureSpace(ROW_H, drawSplitHeaders);
+        const rowY = pdf.y;
+        drawHalfRowLine(leftInfo, leftBoxLeft, leftSlots, rowY, lineIdx);
+        drawHalfRowLine(rightInfo, rightBoxLeft, rightSlots, rowY, lineIdx);
+        pdf.y = rowY + ROW_H;
+      }
+      pdf.y += ROW_GAP;
     }
     return pdf.finish();
   }

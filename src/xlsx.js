@@ -295,8 +295,8 @@ const WORKBOOK_RELS_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`;
 
-function buildStylesXml(negativeFormat = 'parentheses') {
-  const isParen = negativeFormat !== 'minus';
+function buildStylesXml(negativeFormat = 'minus') {
+  const isParen = negativeFormat === 'parentheses';
   const fmt2 = isParen ? '#,##0.00;(#,##0.00);&quot;-&quot;' : '#,##0.00;-#,##0.00;&quot;-&quot;';
   const fmt6 = isParen ? '#,##0.000000;(#,##0.000000);&quot;-&quot;' : '#,##0.000000;-#,##0.000000;&quot;-&quot;';
   const fmtInt = isParen ? '#,##0;(#,##0);0' : '#,##0;-#,##0;0';
@@ -328,8 +328,8 @@ function buildStylesXml(negativeFormat = 'parentheses') {
     <xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
     <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="165" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
-    <xf numFmtId="${isParen ? '164' : '0'}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="${isParen ? '164' : '0'}" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
     <xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="166" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
   </cellXfs>
@@ -569,7 +569,7 @@ export function readXlsx(bytes) {
       let formatted = val;
       const parenFmt = /\(#,##0/.test(stylesXml);
       if (typeof val === 'number') {
-        if (styleId === 2 || styleId === 3 || (parenFmt && (styleId === 6 || styleId === 7))) {
+        if (styleId === 2 || styleId === 3) {
           formatted = parenFmt && val < 0 ? `(${Math.abs(val).toFixed(2)})` : val.toFixed(2);
         } else if (styleId === 4 || styleId === 5) {
           formatted = parenFmt && val < 0 ? `(${Math.abs(val).toFixed(6)})` : val.toFixed(6);

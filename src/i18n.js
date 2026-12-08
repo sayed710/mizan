@@ -4959,6 +4959,11 @@ const ar = {
   'Shared saved filters must not target a single user': 'لا يجب أن تستهدف الفلاتر المحفوظة المشتركة مستخدماً واحداً',
   'Only the filter owner can modify this saved filter': 'يمكن لمالك الفلتر فقط تعديل هذا الفلتر المحفوظ',
   'Only administrators or the filter owner can delete a saved filter': 'يمكن للمسؤولين أو مالك الفلتر فقط حذف الفلتر المحفوظ',
+  'Shared By': 'تمت المشاركة بواسطة',
+  'Fiscal position is not available for this report': 'الوضع الضريبي غير متاح لهذا التقرير',
+  'You can only save private filters for your own user': 'يمكنك حفظ الفلاتر الخاصة لمستخدمك فقط',
+  'You can only modify your own saved filters': 'يمكنك تعديل الفلاتر المحفوظة الخاصة بك فقط',
+  'You can only delete your own saved filters': 'يمكنك حذف الفلاتر المحفوظة الخاصة بك فقط',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

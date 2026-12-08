@@ -93,7 +93,29 @@ function normalizeFilterOptions(val) {
   return val;
 }
 
-function filterGuard(db, _before, filter) {
+/**
+ * Who may create, edit or delete a saved filter, judged on the stored record and the acting login (never on client
+ * intent). A private filter belongs to its user alone; a shared filter is changed by an administrator or the user who
+ * shared it (`owner_login`). Without an actor (trusted server jobs, local use) nothing is restricted.
+ */
+export function reportFilterAccessError(before, after, ctx, { deleting = false } = {}) {
+  if (!ctx || (ctx.isAdmin !== false && ctx.login == null)) return null;
+  const login = ctx.login ?? null;
+  const admin = ctx.isAdmin === true;
+  const denied = deleting ? 'You can only delete your own saved filters' : 'You can only modify your own saved filters';
+  if (before) {
+    const mine = before.is_shared ? (admin || (before.owner_login ?? null) === login) : before.user_login === login;
+    if (!mine) return denied;
+  }
+  if (deleting) return null;
+  if (!after.is_shared && after.user_login !== login) return 'You can only save private filters for your own user';
+  if ((after.owner_login ?? null) !== (before?.owner_login ?? null) && !admin && (after.owner_login ?? null) !== login) return 'You can only save private filters for your own user';
+  return null;
+}
+
+function filterGuard(db, before, filter, ctx) {
+  const denied = reportFilterAccessError(before, filter, ctx);
+  if (denied) return denied;
   if (!String(filter?.name ?? '').trim()) return 'Name is required';
   if (!filter.report_id && !String(filter.report_key ?? '').trim()) {
     return 'Select a report for the saved filter';
@@ -215,6 +237,7 @@ export const reportRecordModels = {
       report_id: label('many2one', 'Report', { relation: 'account.report' }),
       report_key: label('char', 'Report Key'),
       user_login: label('char', 'User'),
+      owner_login: label('char', 'Shared By', { readonly: true }),
       is_shared: label('boolean', 'Shared'),
       options_json: label('json', 'Options', { required: true }),
       active: label('boolean', 'Active'),
@@ -226,6 +249,7 @@ export const reportRecordModels = {
         : (vals?.company_id ?? db?.settings?.current_company_id ?? 1),
     }),
     guard: filterGuard,
+    protectDelete: (_db, stored, _finalDb, ctx) => reportFilterAccessError(stored, null, ctx, { deleting: true }),
     list: ['name', 'report_id', 'report_key', 'is_shared', 'user_login', 'company_id'],
     form: { title: 'name', groups: [['name', 'report_id', 'report_key'], ['is_shared', 'user_login', 'company_id', 'active']] },
   },

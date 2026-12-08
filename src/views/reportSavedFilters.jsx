@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { create, unlink } from '../orm.js';
+import { create, read, unlink } from '../orm.js';
 import { commit, getDb, getUser } from '../store.js';
 import { currentCompany } from '../models/company.js';
 import { savedReportFiltersFor } from '../models/configurableReports.js';
@@ -38,8 +38,9 @@ export function SavedReportFilters({
   });
 
   const selected = filters.find((f) => String(f.id) === String(selectedFilterId)) ?? null;
+  const isAdmin = Boolean(user?.isAdmin);
   const canDelete = Boolean(
-    selected && (user?.role === 'admin' || !user || (!selected.is_shared && selected.user_login === login)),
+    selected && (!user || (selected.is_shared ? (isAdmin || (selected.owner_login ?? null) === login) : selected.user_login === login)),
   );
 
   const handleSelect = (e) => {
@@ -65,23 +66,27 @@ export function SavedReportFilters({
       setError(t('Enter a filter name'));
       return;
     }
-    if (!resolvedCompanyId) {
+    const source = getDb();
+    const saveCompanyId = reportId != null
+      ? (read(source, 'account.report', reportId)?.company_id ?? resolvedCompanyId)
+      : resolvedCompanyId;
+    if (!saveCompanyId) {
       setError(t('Select a company before saving a filter'));
       return;
     }
     setSaving(true);
     setError('');
     try {
-      const source = getDb();
       const targetLogin = shared ? null : login;
       const { db: next, id: createdId } = create(source, 'account.report.filter', {
         name: trimmed,
         report_id: reportId ?? null,
         report_key: reportKey ?? null,
         user_login: targetLogin,
+        owner_login: shared ? login : null,
         is_shared: shared,
         options_json: { ...(currentOptions ?? {}) },
-        company_id: resolvedCompanyId,
+        company_id: saveCompanyId,
         active: true,
       });
       const res = await commit(next);

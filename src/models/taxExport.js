@@ -2,7 +2,7 @@
 import { read } from '../orm.js';
 import { toCsv } from '../csv.js';
 import { round } from '../money.js';
-import { taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
+import { isSelectableFiscalPosition, taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';
 
@@ -232,6 +232,9 @@ export function taxReturnToXml(db, ret) {
   const { template, period, company_id: companyId, boxes, totals } = taxReturnBoxes(db, ret);
   if (companyId == null) {
     throw new Error('Select a single company before exporting a tax return XML');
+  }
+  if (period.fiscalPositionId && !isSelectableFiscalPosition(db, companyId, period.fiscalPositionId)) {
+    throw new Error('Fiscal position is not available for this report');
   }
   if (period.taxIds?.length) {
     throw new Error('Clear the tax filter before exporting a statutory tax return XML');

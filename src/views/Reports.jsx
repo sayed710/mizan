@@ -516,7 +516,10 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
   });
 
   if (periods) {
-    const taxFilter = period?.taxIds?.length ? { taxIds: period.taxIds } : {};
+    const taxFilter = {
+      ...(period?.taxIds?.length ? { taxIds: period.taxIds } : {}),
+      ...(period?.fiscalPositionId && period.fiscalPositionId !== 'all' ? { fiscalPositionId: period.fiscalPositionId } : {}),
+    };
     const specs = periods.map((p) => ({ ...p, reviewMode: period?.reviewMode, journalIds: period?.journalIds, ...(effectiveCompanyId ? { company_id: effectiveCompanyId } : {}), ...taxFilter, tax_return_template: activeVariant }));
     const reports = specs.map((spec) => activeVariant === 'generic' ? genericTaxRows(taxesByTax(db, spec)) : taxReturnBoxes(db, spec).boxes);
     const rowKey = (row) => activeVariant === 'generic' ? taxItemKey({ ...row, tax_name: row.name }) : row.code;
@@ -620,7 +623,7 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
   );
 }
 
-function DetailComparison({ db, data, report, companyId, variant, taxIds, money: fmtMoney = money }) {
+function DetailComparison({ db, data, report, companyId, variant, taxIds, fiscalPositionId = null, money: fmtMoney = money }) {
   const [open, setOpen] = useState(null);
   const isStatutoryTax = report === 'tax' && variant !== 'generic';
   const width = (isStatutoryTax ? 2 : 1) + data.periods.length * (report === 'tax' ? 2 : 3);
@@ -642,7 +645,7 @@ function DetailComparison({ db, data, report, companyId, variant, taxIds, money:
       )}
     </tr>
     {report === 'tax' && row.columns.map((column, index) => column?.code && open === `${row.id}:${index}` ? (
-      <TaxBoxDetailRow key={index} db={db} returnOrPeriod={{ ...data.periods[index], company_id: companyId === 'all' ? null : Number(companyId), tax_return_template: variant, ...(taxIds?.length ? { taxIds } : {}) }} code={column.code} colSpan={width} money={fmtMoney} />
+      <TaxBoxDetailRow key={index} db={db} returnOrPeriod={{ ...data.periods[index], company_id: companyId === 'all' ? null : Number(companyId), tax_return_template: variant, ...(taxIds?.length ? { taxIds } : {}), ...(fiscalPositionId && fiscalPositionId !== 'all' ? { fiscalPositionId } : {}) }} code={column.code} colSpan={width} money={fmtMoney} />
     ) : null)}
   </Fragment>)}</tbody>;
 }
@@ -1846,8 +1849,12 @@ function ReportPage({ leaf, params }) {
   const isCashBasisReport = ['ledger', 'trial'].includes(leaf.report);
   const isSavedFilterReport = ['ledger', 'trial', 'partnerReceivable', 'partnerPayable', 'tax'].includes(leaf.report);
   const foreignVatFps = useMemo(
-    () => (leaf.report === 'tax' ? foreignVatFiscalPositions(scopedCompanyDb, selectedCompanyId) : []),
-    [leaf.report, scopedCompanyDb, selectedCompanyId],
+    () => (leaf.report === 'tax'
+      ? (selectedCompanyId != null
+          ? foreignVatFiscalPositions(scopedCompanyDb, selectedCompanyId)
+          : foreignVatFiscalPositions(scopedCompanyDb).filter((fp) => companies.every((c) => !fp.company_id || fp.company_id === c.id)))
+      : []),
+    [leaf.report, scopedCompanyDb, selectedCompanyId, companies],
   );
   const activeFiscalPositionId = foreignVatFps.some((fp) => String(fp.id) === String(fiscalPositionId)) || fiscalPositionId === 'domestic'
     ? String(fiscalPositionId)
@@ -2066,7 +2073,7 @@ function ReportPage({ leaf, params }) {
           : null
   );
   const detailComparison = !periodError && periods && leaf.report === 'tax'
-    ? detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds }) : null;
+    ? detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds, fiscalPositionId: foreignVatFps.length > 0 ? activeFiscalPositionId : null }) : null;
   const tableRef = useRef(null);
   const isAudit = leaf.report === 'audit';
   const [auditUser, setAuditUser] = useState('');
@@ -2765,9 +2772,17 @@ function ReportPage({ leaf, params }) {
           currentOptions={{
             periodKey,
             customPeriod,
+            comparison,
             includeUnposted,
             hideZeroLines,
             cashBasis,
+            ledgerId,
+            journalIds,
+            analyticAccountIds,
+            partnerFilterIds,
+            accountType,
+            taxIds,
+            taxVariant,
             groupByPartner,
             unreconciledOnly,
             showJournalAccount,
@@ -2780,9 +2795,17 @@ function ReportPage({ leaf, params }) {
             if (!opts || typeof opts !== 'object') return;
             if (opts.periodKey) setPeriodKey(opts.periodKey);
             if (opts.customPeriod) setCustomPeriod(opts.customPeriod);
+            if (opts.comparison != null) setComparison(String(opts.comparison));
             if (opts.includeUnposted != null) setIncludeUnposted(Boolean(opts.includeUnposted));
             if (opts.hideZeroLines != null) setHideZeroLines(Boolean(opts.hideZeroLines));
             if (opts.cashBasis != null) setCashBasis(Boolean(opts.cashBasis));
+            if (opts.ledgerId != null) setLedgerId(String(opts.ledgerId));
+            if (Array.isArray(opts.journalIds)) setJournalIds(opts.journalIds);
+            if (Array.isArray(opts.analyticAccountIds)) setAnalyticAccountIds(opts.analyticAccountIds);
+            if (Array.isArray(opts.partnerFilterIds)) setPartnerFilterIds(opts.partnerFilterIds);
+            if (opts.accountType != null) setAccountType(String(opts.accountType));
+            if (Array.isArray(opts.taxIds)) setTaxIds(opts.taxIds);
+            if ('taxVariant' in opts) setTaxVariant(opts.taxVariant ?? null);
             if (opts.groupByPartner != null) setGroupByPartner(Boolean(opts.groupByPartner));
             if (opts.unreconciledOnly != null) setUnreconciledOnly(Boolean(opts.unreconciledOnly));
             if (opts.showJournalAccount != null) setShowJournalAccount(Boolean(opts.showJournalAccount));
@@ -2857,6 +2880,7 @@ function ReportPage({ leaf, params }) {
             exportTaxReturnXml(db, {
               ...period,
               company_id: xmlCompanyId,
+              ...(foreignVatFps.length > 0 && activeFiscalPositionId !== 'all' ? { fiscalPositionId: activeFiscalPositionId } : {}),
               tax_return_template: activeTaxVariant,
               name: TAX_RETURN_TEMPLATES[activeTaxVariant].label,
             }, `tax-return-${activeTaxVariant}`);
@@ -2949,7 +2973,7 @@ function ReportPage({ leaf, params }) {
               )}
             </thead>
             {detailComparison ? (
-              <DetailComparison db={db} data={detailComparison} report={leaf.report} companyId={selectedCompany} variant={activeTaxVariant} taxIds={selectedTaxIds} money={fmtMoney} />
+              <DetailComparison db={db} data={detailComparison} report={leaf.report} companyId={selectedCompany} variant={activeTaxVariant} taxIds={selectedTaxIds} fiscalPositionId={foreignVatFps.length > 0 ? activeFiscalPositionId : null} money={fmtMoney} />
             ) : periods && PERIODIC_BODY_REPORTS.has(leaf.report) ? (
               <Body db={db} period={effectivePeriod} periods={periods} companyId={selectedCompany} analyticAccountIds={analyticAccountIds} variant={activeTaxVariant} groupBy={isTrial ? trialGroupBy : isBudget ? budgetGroupBy : undefined} budgetId={isBudget ? activeBudgetId : undefined} includeDraft={isBudget ? includeDraftBudgets : undefined} showInitialBalance={showInitialBalance} showEndBalance={showEndBalance} hideZeroLines={hideZeroLines} money={fmtMoney} />
             ) : data ? (
