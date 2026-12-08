@@ -1,6 +1,6 @@
 // Generic Odoo-style Properties / PropertiesDefinition support.
 import { models } from './registry.js';
-import { visibleTo } from './company-visibility.js';
+import { recordReadableBy, visibleTo } from './company-visibility.js';
 import { accountCompanyIds } from './models/account-company.js';
 
 export const PROPERTY_TYPES = [
@@ -392,23 +392,6 @@ function parentCompanySet(model, rec) {
   return null;
 }
 
-function isCallerReadableTarget(db, comodel, target, ctx) {
-  if (!target) return false;
-  const readable = ctx?.readable ?? (ctx?.allowed ?? null);
-  if (readable && !readable.has(comodel)) return false;
-  if (ctx?.uninstalled?.has(comodel)) return false;
-  if (ctx?.companies && !visibleTo(ctx.companies, comodel, target, db)) return false;
-  if (comodel === 'ir.exports' && ctx?.login && !ctx?.isAdmin && target.owner_login !== ctx.login) return false;
-  if (ctx?.apps && !ctx.isAdmin && !ctx.apps.includes('sms') && ctx.apps.includes('accounting')) {
-    if (comodel === 'sms.campaign' && !target.followup_sms) return false;
-    if (comodel === 'sms.trace') {
-      const camp = findRec(db, 'sms.campaign', target.campaign_id);
-      if (!camp?.followup_sms) return false;
-    }
-  }
-  return true;
-}
-
 /** Guard validation for `properties_definition` and `properties` fields on `model`. */
 export function propertiesGuard(db, model, before, after, ctx = null) {
   const readableModels = ctx?.readable ?? (ctx?.allowed ?? null);
@@ -435,7 +418,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
         }
         if (def.default != null) {
           const target = findRec(db, def.comodel, def.default);
-          if (!target || !isCallerReadableTarget(db, def.comodel, target, ctx)) {
+          if (!recordReadableBy(ctx, def.comodel, target, db)) {
             return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${def.default} does not exist`;
           }
           if (parentCompanies && !parentCompanies.every((cid) => visibleTo(new Set([cid]), def.comodel, target, db))) {
@@ -470,7 +453,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
       return `Invalid properties on ${field.label ?? fieldName}: no parent record selected`;
     }
     const parent = parentField?.relation ? findRec(db, parentField.relation, parentId) : null;
-    if (!parent || !isCallerReadableTarget(db, parentField.relation, parent, ctx)) {
+    if (!recordReadableBy(ctx, parentField.relation, parent, db)) {
       return `${parentField?.label ?? field.definition_record}: ${models[parentField?.relation]?.label ?? parentField?.relation} #${parentId} does not exist`;
     }
     const defs = Array.isArray(parent[field.definition_record_field])
@@ -492,7 +475,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
       }
       if (def.type === 'many2one') {
         const target = findRec(db, def.comodel, v);
-        if (!target || !isCallerReadableTarget(db, def.comodel, target, ctx)) {
+        if (!recordReadableBy(ctx, def.comodel, target, db)) {
           return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${v} does not exist`;
         }
         if (!visibleTo(new Set([childCompany]), def.comodel, target, db)) {

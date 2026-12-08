@@ -3,7 +3,6 @@ import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from 
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
 // to different records don't overwrite each other.
 import { models } from './registry.js';
-import { modelsForApps, uninstalledModels } from './models/index.js';
 import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED_MODELS } from './orm.js';
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
@@ -993,9 +992,9 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
  * `author` (their name) by the approval rules in authority.js.
  * @param {object} db
  * @param {any} d
- * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null }} [options]
+ * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null, readable?: Set<string> | null, apps?: string[] | null, uninstalled?: Set<string> | null }} [options]
  */
-export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, readable = null, apps = null } = {}) {
+export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, readable = null, apps = null, uninstalled = null } = {}) {
   isAdmin = isAdmin === true;
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
@@ -1297,8 +1296,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       }
     }
   }
-  const effectiveReadable = readable ?? (apps?.length && !isAdmin ? modelsForApps(apps) : allowed ?? null);
-  const uninstalled = uninstalledModels(db.settings?.uninstalled);
+  const effectiveReadable = readable ?? allowed ?? null;
   const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);

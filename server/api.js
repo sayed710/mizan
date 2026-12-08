@@ -346,7 +346,7 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
   const commit = (next) => {
     const rawDiff = diffDb(db, next);
     const diff = model === 'res.bank' ? bankDiffOnly(rawDiff) : rawDiff;
-    return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null }) };
+    return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null, uninstalled: unavailable }) };
   };
   const visible = (r) => r
     && visibleTo(companies, model, r, db)

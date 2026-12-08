@@ -75,7 +75,7 @@ const ACTIONS = {
 };
 
 const SMTP = smtpConfig();
-import { menuModelsForApps, models, modelsForApps, redactForApps, writableModelsForApps, readOnlyForApps, scopedWritableModels } from '../src/models/index.js';
+import { menuModelsForApps, models, modelsForApps, redactForApps, writableModelsForApps, readOnlyForApps, scopedWritableModels, uninstalledModels } from '../src/models/index.js';
 const MAX_AUDIT_MODELS = 20;
 
 function parseAuditDateBound(raw) {
@@ -502,7 +502,7 @@ const visibleDb = (u, { models = true } = {}) => {
 /** The database as a user may read it for server-side work: other companies' records are left out. */
 const scopeFor = (u) => (companiesFor(u) ? visibleDb(u, { models: false }) : db);
 /** Write options for a user: who they are, what they may change, and in which companies. */
-const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u), readable: readableFor(u), apps: u.apps ?? null });
+const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u), readable: readableFor(u), apps: u.apps ?? null, uninstalled: uninstalledModels(db.settings?.uninstalled) });
 
 // ---- rate limit: 10 failures per key (ip+login, or ip for API keys) per 15 minutes ----
 // Stored in SQLite so a restart does not reset an attacker's counter.

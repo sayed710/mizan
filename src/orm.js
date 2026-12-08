@@ -6,7 +6,7 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
-import { visibleTo } from './company-visibility.js';
+import { recordReadableBy, visibleTo } from './company-visibility.js';
 import {
   finalizeWriteProperties,
   onchangePropertiesForParent,
@@ -534,7 +534,6 @@ export const postNotes = (db, notes) => (notes.length
  */
 export function referenceTo(db, model, ids, ctx = null) {
   const drop = new Set(ids);
-  const readableModels = ctx?.readable ?? ctx?.allowed ?? null;
   let hiddenCompany = false;
   let hiddenModel = false;
   const formatHit = (source, rec) => {
@@ -542,11 +541,7 @@ export function referenceTo(db, model, ids, ctx = null) {
       hiddenCompany = true;
       return null;
     }
-    if ((readableModels && !readableModels.has(source))
-      || (source === 'ir.exports' && ctx?.login && !ctx?.isAdmin && rec.owner_login !== ctx.login)
-      || (ctx?.apps && !ctx.isAdmin && !ctx.apps.includes('sms') && ctx.apps.includes('accounting')
-        && ((source === 'sms.campaign' && !rec.followup_sms)
-          || (source === 'sms.trace' && !(db.records?.['sms.campaign'] ?? []).find((c) => c.id === rec.campaign_id)?.followup_sms)))) {
+    if (!recordReadableBy(ctx, source, rec, db)) {
       hiddenModel = true;
       return null;
     }

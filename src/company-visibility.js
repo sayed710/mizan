@@ -1,6 +1,6 @@
 import { accountCompanyIds } from './models/account-company.js';
 
-const record = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
+const record = (db, model, id) => (db?.records?.[model] ?? []).find((r) => r.id === id);
 export const sharedCompanyValue = (id) => id == null || id === false || id === '';
 
 // Configuration is shared even when older ORM versions stamped it with company 1.
@@ -38,4 +38,23 @@ export function visibleTo(companies, model, r, db = null) {
   }
   if (sharedCompanyValue(r?.company_id)) return VISIBILITY_SHARED_MODELS.has(model) || companies.has(1);
   return companies.has(r.company_id);
+}
+
+/**
+ * Whether a caller described by `ctx` may read `rec` of `model`: checks readable/allowed models,
+ * uninstalled models, company visibility, and per-record ownership/app visibility
+ * (`ir.exports` owner_login, follow-up `sms.campaign`/`sms.trace` for accounting users without `sms`).
+ */
+export function recordReadableBy(ctx, model, rec, db = null) {
+  if (!rec) return false;
+  const readable = ctx?.readable ?? ctx?.allowed ?? null;
+  if (readable && !readable.has(model)) return false;
+  if (ctx?.uninstalled?.has(model)) return false;
+  if (ctx?.companies && !visibleTo(ctx.companies, model, rec, db)) return false;
+  if (model === 'ir.exports' && ctx?.login && !ctx?.isAdmin && rec.owner_login !== ctx.login) return false;
+  if (ctx?.apps && !ctx.isAdmin && !ctx.apps.includes('sms') && ctx.apps.includes('accounting')) {
+    if (model === 'sms.campaign' && !rec.followup_sms) return false;
+    if (model === 'sms.trace' && !record(db, 'sms.campaign', rec.campaign_id)?.followup_sms) return false;
+  }
+  return true;
 }
