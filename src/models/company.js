@@ -13,7 +13,7 @@ import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { createCompanyFreeCodeAccount, fiscalYearStart, journalBooksCompanySuspense, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
+import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 
@@ -315,17 +315,18 @@ export function withCompany(models) {
 // Accounting settings shown in General Settings are company controls and can only be changed by administrators over sync.
 const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
-  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'company_iban', 'tax_periodicity', 'tax_start_date', 'tax_return_template',
+  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
   'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
-  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id',
-  'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id',
+  'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id', 'account_purchase_receipt_fiscal_position_id',
+  'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'automatic_entry_default_journal_id',
   'currency_exchange_journal_id', 'intercompany_journal_id', 'intercompany_rule',
   'account_revaluation_journal_id',
   'account_revaluation_expense_provision_account_id',
   'account_revaluation_income_provision_account_id',
   'deferred_revenue_journal_id', 'deferred_expense_journal_id',
   'deferred_revenue_account_id', 'deferred_expense_account_id',
+  'expense_accrual_account_id', 'revenue_accrual_account_id',
   'generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method',
   'deferred_revenue_amount_computation_method', 'deferred_expense_amount_computation_method',
   'deferred_revenue_periodicity', 'deferred_expense_periodicity',
@@ -333,8 +334,12 @@ const CONTROL_FIELDS = [
   'account_default_receivable_id', 'account_default_payable_id',
   'outstanding_receipts_account_id', 'outstanding_payments_account_id',
   'account_journal_suspense_account_id', 'transfer_account_id',
+  'bank_account_code_prefix', 'cash_account_code_prefix', 'transfer_account_code_prefix',
+  'batch_payment_sequence_prefix',
   'income_currency_exchange_account_id', 'expense_currency_exchange_account_id',
   'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id',
+  'account_discount_income_allocation_id', 'account_discount_expense_allocation_id',
+  'default_cash_difference_income_account_id', 'default_cash_difference_expense_account_id',
   'withholding_tax_base_account_id',
   'current_year_earnings_account_id', 'opening_equity_account_id',
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
@@ -435,6 +440,27 @@ function companyGuard(db, before, r, ctx) {
     if (r[field] != null && r[field] !== '' && !validDate(r[field])) return `${companyModels['res.company'].fields[field].label} must be a valid date`;
   }
   if (r.tax_start_date != null && r.tax_start_date !== '' && !validDate(r.tax_start_date)) return 'Tax Period Start must be a valid date';
+  if (r.account_return_reminder_day != null && r.account_return_reminder_day !== '') {
+    const day = typeof r.account_return_reminder_day === 'boolean' ? NaN : Number(r.account_return_reminder_day);
+    if (!Number.isInteger(day) || day < 1 || day > 28) {
+      return 'Tax Return Reminder Day must be an integer between 1 and 28';
+    }
+  }
+  for (const field of ['bank_account_code_prefix', 'cash_account_code_prefix', 'transfer_account_code_prefix']) {
+    const val = r[field];
+    if (val == null || val === '') continue;
+    if (typeof val !== 'string' || !val.trim() || val.trim() !== val || /[^A-Za-z0-9.-]/.test(val)) {
+      return 'Account code prefix can only contain alphanumeric characters, dots, and dashes';
+    }
+  }
+  if (r.batch_payment_sequence_prefix != null && r.batch_payment_sequence_prefix !== '') {
+    if (typeof r.batch_payment_sequence_prefix !== 'string' || !r.batch_payment_sequence_prefix.trim() || r.batch_payment_sequence_prefix.trim() !== r.batch_payment_sequence_prefix) {
+      return 'Batch payment sequence prefix cannot be empty or start or end with spaces';
+    }
+    if (r.batch_payment_sequence_prefix.length > 30) {
+      return 'Batch payment sequence prefix cannot exceed 30 characters';
+    }
+  }
   if (r.tax_periodicity != null && r.tax_periodicity !== '' && !['monthly', 'trimester', 'semester', 'year'].includes(r.tax_periodicity)) return 'Select a valid tax periodicity';
   if (r.tax_calculation_rounding_method != null && r.tax_calculation_rounding_method !== '' && !['round_per_line', 'round_globally'].includes(r.tax_calculation_rounding_method)) return 'Select a valid tax rounding method';
   if (r.account_price_include != null && r.account_price_include !== '' && !['tax_included', 'tax_excluded'].includes(r.account_price_include)) return 'Select a valid default sales price include setting';
@@ -551,6 +577,8 @@ function companyGuard(db, before, r, ctx) {
     ['default_sale_journal_id', 'sale', 'Default Sales Journal'],
     ['default_purchase_journal_id', 'purchase', 'Default Purchase Journal'],
     ['default_general_journal_id', 'general', 'Default General Journal'],
+    ['automatic_entry_default_journal_id', 'general', 'Automatic Entry Journal'],
+    ['account_tax_return_journal_id', 'general', 'Tax Return Journal'],
     ['currency_exchange_journal_id', 'general', 'Exchange Difference Journal'],
     ['account_revaluation_journal_id', 'general', 'Revaluation Journal'],
     ['deferred_revenue_journal_id', 'general', 'Deferred Revenue Journal'],
@@ -559,7 +587,7 @@ function companyGuard(db, before, r, ctx) {
   ]) {
     if (!r[field]) continue;
     const journal = record(db, 'account.journal', r[field]);
-    const requireActive = field.startsWith('deferred_') || field === 'tax_cash_basis_journal_id' || field === 'currency_exchange_journal_id' || field === 'account_revaluation_journal_id';
+    const requireActive = field.startsWith('deferred_') || field === 'tax_cash_basis_journal_id' || field === 'currency_exchange_journal_id' || field === 'account_revaluation_journal_id' || field === 'account_tax_return_journal_id' || field === 'automatic_entry_default_journal_id';
     if (!isValidCompanyJournal(journal, r.id, type, { requireActive })) {
       return `${label} must be ${requireActive ? 'an active ' : 'a '}${type} journal shared with or belonging to this company`;
     }
@@ -617,9 +645,31 @@ function companyGuard(db, before, r, ctx) {
     const err = companyAccountError(db, r.down_payment_account_id, r.id, 'Select an active down payment account for this company');
     if (err) return err;
   }
-  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
+  const receiptFpChanged = !before || (before.account_purchase_receipt_fiscal_position_id ?? null) !== (r.account_purchase_receipt_fiscal_position_id ?? null);
+  if (r.account_purchase_receipt_fiscal_position_id && receiptFpChanged) {
+    const fp = record(db, 'account.fiscal.position', r.account_purchase_receipt_fiscal_position_id);
+    if (!fp || fp.active === false || (!shared(fp.company_id) && fp.company_id !== r.id)) {
+      return 'Purchase Receipt Fiscal Position must be an active fiscal position shared with or belonging to this company';
+    }
+  }
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
+    if (err) return err;
+  }
+  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+    if (!r[field]) continue;
+    const acc = record(db, 'account.account', r[field]);
+    if (!isValidAccrualAccount(acc) || !accountInCompany(acc, r.id)) {
+      return `Select an active balance sheet ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`;
+    }
+  }
+  if (r.default_cash_difference_income_account_id) {
+    const err = companyAccountError(db, r.default_cash_difference_income_account_id, r.id, 'Cash Difference Gain Account must be an active income account belonging to this company', { types: CASH_DIFF_INCOME_TYPES });
+    if (err) return err;
+  }
+  if (r.default_cash_difference_expense_account_id) {
+    const err = companyAccountError(db, r.default_cash_difference_expense_account_id, r.id, 'Cash Difference Loss Account must be an active expense account belonging to this company', { types: CASH_DIFF_EXPENSE_TYPES });
     if (err) return err;
   }
   if (r.current_year_earnings_account_id) {
@@ -761,7 +811,11 @@ export function createCompany(db, vals, legacyMain = false) {
   next = res.db;
   if (!legacyMain) {
     const chartTemplate = vals.chart_template ?? 'eg';
-    const chart = installChartTemplate(next, res.id, { template: chartTemplate });
+    const chart = installChartTemplate(next, res.id, {
+      template: chartTemplate,
+      bankCodePrefix: values.bank_account_code_prefix,
+      cashCodePrefix: values.cash_account_code_prefix,
+    });
     next = chart.db;
     const byCode = chart.installedByCode;
     const ensureAccount = (code, vals) => {
@@ -772,7 +826,10 @@ export function createCompany(db, vals, legacyMain = false) {
       return created.id;
     };
     const earningsId = ensureAccount('302000', { name: 'Retained Earnings', account_type: 'equity' });
-    const transferId = ensureAccount('101405', { name: 'Internal Transfers', account_type: 'asset_current', reconcile: true });
+    const transferCode = values.transfer_account_code_prefix
+      ? nextPrefixedAccountCode(next, res.id, values.transfer_account_code_prefix, new Set(['302000']))
+      : '101405';
+    const transferId = ensureAccount(transferCode, { name: 'Internal Transfers', account_type: 'asset_current', reconcile: true });
     const existingPayroll = (next.records['hr.payroll.structure'] ?? []).find((s) => s.name === 'Employees' && s.company_id === res.id);
     const payrollId = values.default_payroll_structure_id ?? (existingPayroll ? existingPayroll.id : (() => {
       const salJournal = (next.records['account.journal'] ?? []).find((j) => j.company_id === res.id && j.code === 'SAL');
@@ -971,10 +1028,13 @@ export const companyModels = {
       ...Object.fromEntries(Object.entries({ account_stock_valuation_id: 'Stock Valuation Account', account_stock_input_id: 'Stock Input Account', account_stock_output_id: 'Stock Output Account', account_cogs_id: 'Cost of Goods Sold Account', account_price_difference_id: 'Price Difference Account', account_production_id: 'Production Cost Account' }).map(([field, label]) => [field, { type: 'many2one', relation: 'account.account', label }])),
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
       domestic_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Domestic Fiscal Position' },
+      account_purchase_receipt_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Purchase Receipt Fiscal Position' },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency' },
       default_sale_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default Sales Journal' },
       default_purchase_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default Purchase Journal' },
       default_general_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default General Journal' },
+      automatic_entry_default_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Automatic Entry Journal' },
+      account_tax_return_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Tax Return Journal' },
       currency_exchange_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Exchange Difference Journal' },
       account_revaluation_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Revaluation Journal' },
       account_revaluation_expense_provision_account_id: { type: 'many2one', relation: 'account.account', label: 'Expense Provision Account' },
@@ -987,6 +1047,10 @@ export const companyModels = {
       outstanding_receipts_account_id: { type: 'many2one', relation: 'account.account', label: 'Outstanding Receipts' },
       outstanding_payments_account_id: { type: 'many2one', relation: 'account.account', label: 'Outstanding Payments' },
       account_journal_suspense_account_id: { type: 'many2one', relation: 'account.account', label: 'Bank Suspense Account' },
+      bank_account_code_prefix: { type: 'char', label: 'Bank Account Code Prefix' },
+      cash_account_code_prefix: { type: 'char', label: 'Cash Account Code Prefix' },
+      transfer_account_code_prefix: { type: 'char', label: 'Transfer Account Code Prefix' },
+      batch_payment_sequence_prefix: { type: 'char', label: 'Batch Payment Sequence Prefix' },
       company_iban: { type: 'char', label: 'Company IBAN for Payment QR' },
       use_invoice_terms: { type: 'boolean', label: 'Default Terms & Conditions' },
       invoice_terms: { type: 'text', label: 'Terms and Conditions' },
@@ -1024,6 +1088,8 @@ export const companyModels = {
       deferred_expense_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Deferred Expense Journal' },
       deferred_revenue_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Revenue Account' },
       deferred_expense_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Expense Account' },
+      expense_accrual_account_id: { type: 'many2one', relation: 'account.account', label: 'Expense Accrual Account' },
+      revenue_accrual_account_id: { type: 'many2one', relation: 'account.account', label: 'Revenue Accrual Account' },
       generate_deferred_revenue_entries_method: { type: 'selection', label: 'Generate Revenue Entries', options: DEFERRED_REVENUE_GENERATION_OPTIONS },
       generate_deferred_expense_entries_method: { type: 'selection', label: 'Generate Expense Entries', options: DEFERRED_EXPENSE_GENERATION_OPTIONS },
       deferred_revenue_amount_computation_method: { type: 'selection', label: 'Revenue Amount Computation', options: DEFERRED_COMPUTATION_OPTIONS },
@@ -1036,6 +1102,10 @@ export const companyModels = {
       expense_currency_exchange_account_id: { type: 'many2one', relation: 'account.account', label: 'Currency Exchange Loss Account' },
       expense_early_payment_discount_account_id: { type: 'many2one', relation: 'account.account', label: 'Early Payment Discount Expense Account' },
       income_early_payment_discount_account_id: { type: 'many2one', relation: 'account.account', label: 'Early Payment Discount Income Account' },
+      account_discount_income_allocation_id: { type: 'many2one', relation: 'account.account', label: 'Discount Income Account' },
+      account_discount_expense_allocation_id: { type: 'many2one', relation: 'account.account', label: 'Discount Expense Account' },
+      default_cash_difference_income_account_id: { type: 'many2one', relation: 'account.account', label: 'Cash Difference Gain Account' },
+      default_cash_difference_expense_account_id: { type: 'many2one', relation: 'account.account', label: 'Cash Difference Loss Account' },
       withholding_tax_base_account_id: {
         type: 'many2one',
         relation: 'account.account',
@@ -1058,6 +1128,7 @@ export const companyModels = {
       tax_calculation_rounding_method: { type: 'selection', label: 'Tax Calculation Rounding Method', options: [['round_per_line', 'Round per Line'], ['round_globally', 'Round Globally']] },
       tax_periodicity: { type: 'selection', label: 'Tax Periodicity', options: [['monthly', 'Monthly'], ['trimester', 'Trimester'], ['semester', 'Semester'], ['year', 'Year']] },
       tax_start_date: { type: 'date', label: 'Tax Period Start' },
+      account_return_reminder_day: { type: 'integer', label: 'Tax Return Reminder Day' },
       tax_return_template: { type: 'selection', label: 'Tax Return Template', options: TAX_RETURN_TEMPLATE_OPTIONS },
       account_sale_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Default Sales Tax' },
       account_purchase_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Default Purchase Tax' },

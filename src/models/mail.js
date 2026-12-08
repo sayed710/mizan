@@ -43,6 +43,7 @@ export const mailModels = {
       note: { type: 'text', label: 'Note' },
       done: { type: 'boolean', label: 'Done', readonly: true },
       date_done: { type: 'date', label: 'Done on', readonly: true },
+      is_tax_return_reminder: { type: 'boolean', label: 'Tax Return Reminder', hidden: true, readonly: true },
       state: {
         type: 'selection',
         label: 'State',
