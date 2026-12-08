@@ -4948,6 +4948,8 @@ const ar = {
   'Edit Properties': 'تعديل الخصائص',
   'Date & Time': 'التاريخ والوقت',
   'Many2One': 'ارتباط بسجل (Many2One)',
+  'Record no longer exists; reload and try again.': 'لم يعد السجل موجوداً؛ أعد التحميل وحاول مجدداً.',
+  'Properties definition was modified by another user; reopen the editor to see the latest changes.': 'تم تعديل تعريف الخصائص بواسطة مستخدم آخر؛ أعد فتح المحرر للاطلاع على أحدث التغييرات.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

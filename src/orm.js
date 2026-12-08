@@ -6,6 +6,7 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
+import { visibleTo } from './company-visibility.js';
 import {
   finalizeWriteProperties,
   onchangePropertiesForParent,
@@ -529,33 +530,67 @@ export const postNotes = (db, notes) => (notes.length
 /**
  * The first record that still points at one of `ids` of `model` (a many2one, or a many2one inside one2many lines),
  * described for an error message, or null. Records being deleted themselves don't count.
+ * When `ctx` restricts companies or readable models, hidden references never disclose record names.
  */
-export function referenceTo(db, model, ids) {
+export function referenceTo(db, model, ids, ctx = null) {
   const drop = new Set(ids);
+  const readableModels = ctx?.readable ?? ctx?.allowed ?? null;
+  let hiddenCompany = false;
+  let hiddenModel = false;
+  const formatHit = (source, rec) => {
+    if (ctx?.companies && !visibleTo(ctx.companies, source, rec, db)) {
+      hiddenCompany = true;
+      return null;
+    }
+    if ((readableModels && !readableModels.has(source))
+      || (source === 'ir.exports' && ctx?.login && !ctx?.isAdmin && rec.owner_login !== ctx.login)
+      || (ctx?.apps && !ctx.isAdmin && !ctx.apps.includes('sms') && ctx.apps.includes('accounting')
+        && ((source === 'sms.campaign' && !rec.followup_sms)
+          || (source === 'sms.trace' && !(db.records?.['sms.campaign'] ?? []).find((c) => c.id === rec.campaign_id)?.followup_sms)))) {
+      hiddenModel = true;
+      return null;
+    }
+    return `${models[source].label} ${rec.name ?? `#${rec.id}`}`;
+  };
   if (model === 'account.analytic.account') {
-    const line = (db.records['account.analytic.line'] ?? []).find((item) => Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id)));
-    if (line) return `${models['account.analytic.line'].label} ${line.name ?? `#${line.id}`}`;
+    for (const item of db.records['account.analytic.line'] ?? []) {
+      if (Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id))) {
+        const shown = formatHit('account.analytic.line', item);
+        if (shown) return shown;
+      }
+    }
   }
   for (const [source, def] of Object.entries(models)) {
     const hasPropRefs = Object.values(def.fields).some((f) => f.type === 'properties' || f.type === 'properties_definition');
     if (hasPropRefs) {
-      const propHit = (db.records[source] ?? []).find((r) => !(source === model && drop.has(r.id)) && propertyReferencesTarget(db, source, r, model, drop));
-      if (propHit) return `${def.label} ${propHit.name ?? `#${propHit.id}`}`;
+      for (const r of db.records[source] ?? []) {
+        if (!(source === model && drop.has(r.id)) && propertyReferencesTarget(db, source, r, model, drop)) {
+          const shown = formatHit(source, r);
+          if (shown) return shown;
+        }
+      }
     }
     for (const [key, f] of Object.entries(def.fields)) {
       const direct = f.type === 'many2one' && f.relation === model && !f.compute;
       const multiple = f.type === 'many2many' && f.relation === model && !f.compute;
       const sub = f.type === 'one2many' && f.fields ? Object.keys(f.fields).filter((k) => ['many2one', 'many2many'].includes(f.fields[k].type) && f.fields[k].relation === model) : [];
       if (!direct && !multiple && !sub.length) continue;
-      const hit = (db.records[source] ?? []).find((r) => !(source === model && drop.has(r.id))
-        && (direct ? drop.has(r[key]) : multiple ? (r[key] ?? []).some((id) => drop.has(id)) : Array.isArray(r[key]) && r[key].some((l) => sub.some((k) => Array.isArray(l?.[k]) ? l[k].some((id) => drop.has(id)) : drop.has(l?.[k])))));
-      if (hit) return `${def.label} ${hit.name ?? `#${hit.id}`}`;
+      for (const r of db.records[source] ?? []) {
+        if (source === model && drop.has(r.id)) continue;
+        const matched = direct ? drop.has(r[key]) : multiple ? (r[key] ?? []).some((id) => drop.has(id)) : Array.isArray(r[key]) && r[key].some((l) => sub.some((k) => Array.isArray(l?.[k]) ? l[k].some((id) => drop.has(id)) : drop.has(l?.[k])));
+        if (matched) {
+          const shown = formatHit(source, r);
+          if (shown) return shown;
+        }
+      }
     }
   }
+  if (hiddenCompany) return 'a record in another company';
+  if (hiddenModel) return 'another record';
   return null;
 }
 
-export function unlink(db, model, ids) {
+export function unlink(db, model, ids, ctx = null) {
   assertWritable(model);
   const drop = new Set(ids);
   const afterDeleteDb = model === 'account.account'
@@ -580,7 +615,7 @@ export function unlink(db, model, ids) {
   };
   const result = removed.reduce((acc, r) => models[model].onUnlink?.(acc, r) ?? acc, next);
   // Checked after onUnlink, so records it removes along with these don't block the delete.
-  const used = referenceTo(result, model, ids);
+  const used = referenceTo(result, model, ids, ctx);
   if (used) throw new Error(`This record is still used by ${used}; archive it instead`);
   return result;
 }
@@ -659,6 +694,7 @@ export function groupLabel(db, field, key) {
  */
 export function groupRecords(db, model, records, name, context = {}) {
   const field = models[model].fields[name] ?? (model === 'account.analytic.line' ? analyticPlanField(db, name) : null) ?? propertyListFields(db, model)[name];
+  if (!field) return records.length ? [{ key: false, label: 'None', records: [...records] }] : [];
   const isStageRel = field.type === 'many2one' && ['crm.stage', 'project.task.type'].includes(field.relation);
   let stageList = isStageRel
     ? (db?.records?.[field.relation] ?? []).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)

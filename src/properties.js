@@ -32,13 +32,15 @@ const realDay = (day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && new Date(`${day}T00:
 const fail = (where) => { throw new Error(`Invalid value for ${where}`); };
 const cloneVal = (v) => (Array.isArray(v) ? [...v] : v);
 
+const hasModel = (model) => typeof model === 'string' && Object.hasOwn(models, model);
+
 const findRec = (db, model, id) => {
-  if (!db?.records || id == null || id === '' || id === false) return null;
-  const list = models[model]?.records ? models[model].records(db) : (db.records[model] ?? []);
+  if (!db?.records || !hasModel(model) || id == null || id === '' || id === false) return null;
+  const list = models[model].records ? models[model].records(db) : (db.records[model] ?? []);
   return list.find((r) => r.id === id) ?? null;
 };
 
-const allModelRecs = (db, model) => (models[model]?.records ? models[model].records(db) : (db?.records?.[model] ?? []));
+const allModelRecs = (db, model) => (hasModel(model) && models[model].records ? models[model].records(db) : (db?.records?.[model] ?? []));
 
 /** Generate a stable unique property key from an optional label and existing definitions. */
 export function newPropertyKey(existingDefs = [], label = '') {
@@ -160,7 +162,7 @@ export function cleanPropertyDefinitions(value, where = 'properties_definition')
 
     let comodel;
     if (type === 'many2one') {
-      if (typeof raw.comodel !== 'string' || !models[raw.comodel] || models[raw.comodel].readonly) {
+      if (typeof raw.comodel !== 'string' || !hasModel(raw.comodel) || models[raw.comodel].readonly) {
         fail(`${itemWhere}.comodel`);
       }
       comodel = raw.comodel;
@@ -231,14 +233,14 @@ export function cleanPropertyValues(value, where = 'properties') {
 }
 
 /** Declared `properties` fields on `model`. */
-export const propertyFieldsOf = (model) => Object.entries(models[model]?.fields ?? {}).filter(([, f]) => f?.type === 'properties');
+export const propertyFieldsOf = (model) => (hasModel(model) ? Object.entries(models[model].fields ?? {}).filter(([, f]) => f?.type === 'properties') : []);
 
 /** Declared `properties_definition` fields on `model`. */
-export const propertyDefFieldsOf = (model) => Object.entries(models[model]?.fields ?? {}).filter(([, f]) => f?.type === 'properties_definition');
+export const propertyDefFieldsOf = (model) => (hasModel(model) ? Object.entries(models[model].fields ?? {}).filter(([, f]) => f?.type === 'properties_definition') : []);
 
 /** Definitions array from the parent record referenced by `rec[field.definition_record]`. */
 export function parentPropertyDefinitions(db, model, fieldName, rec) {
-  const fields = models[model]?.fields;
+  const fields = hasModel(model) ? models[model].fields : null;
   const field = fields?.[fieldName];
   if (!field || field.type !== 'properties' || !rec || !db) return [];
   const parentField = fields[field.definition_record];
@@ -247,23 +249,46 @@ export function parentPropertyDefinitions(db, model, fieldName, rec) {
   if (parentId == null || parentId === '' || parentId === false) return [];
   const parent = findRec(db, parentField.relation, parentId);
   const defs = parent?.[field.definition_record_field];
-  return Array.isArray(defs) ? defs : [];
+  return Array.isArray(defs) ? defs.filter((d) => isPlain(d) && typeof d.name === 'string' && typeof d.type === 'string') : [];
 }
 
-/** Keep only keys defined in `defs` whose values pass validation for their definition. */
-export function prunePropertyValues(defs, values) {
+/** Validate one property value against its current definition (and comodel existence/company visibility when `db` is given); returns null when empty or incompatible. */
+export function compatiblePropertyValue(def, value, db = null, companyId = null) {
+  if (!isPlain(def) || value === null || value === undefined || value === '') return null;
+  if (def.type === 'boolean') return typeof value === 'boolean' ? value : null;
+  let cleaned;
+  try {
+    cleaned = cleanPropertySingleValue(def, value);
+  } catch {
+    return null;
+  }
+  if (cleaned === null || cleaned === undefined || cleaned === '') return null;
+  if (def.type === 'many2one' && db) {
+    const target = findRec(db, def.comodel, cleaned);
+    if (!target) return null;
+    if (companyId != null && !visibleTo(new Set([companyId]), def.comodel, target, db)) return null;
+  }
+  return cleaned;
+}
+
+/** Keep only keys defined in `defs` whose values are explicitly cleared (`null`/`false`) or pass validation for their definition. */
+export function prunePropertyValues(defs, values, db = null, companyId = null) {
   if (!isPlain(values)) return {};
-  const byName = new Map((Array.isArray(defs) ? defs : []).map((d) => [d.name, d]));
+  const byName = new Map((Array.isArray(defs) ? defs : []).filter((d) => isPlain(d) && typeof d.name === 'string').map((d) => [d.name, d]));
   const out = {};
   for (const [k, v] of Object.entries(values)) {
     const def = byName.get(k);
-    if (!def || v === null || v === undefined) continue;
-    try {
-      const cleaned = cleanPropertySingleValue(def, v);
-      if (cleaned !== null && cleaned !== undefined) out[k] = cleaned;
-    } catch {
-      // Drop values incompatible with the new parent's definition.
+    if (!def || v === undefined) continue;
+    if (v === null) {
+      out[k] = null;
+      continue;
     }
+    if (def.type === 'boolean' && v === false) {
+      out[k] = false;
+      continue;
+    }
+    const compatible = compatiblePropertyValue(def, v, db, companyId);
+    if (compatible !== null) out[k] = compatible;
   }
   return out;
 }
@@ -285,7 +310,7 @@ export function propertyDefaultValues(db, model, fieldName, rec) {
   return out;
 }
 
-/** Populate missing property defaults when creating a record with a parent. */
+/** Populate missing property defaults when creating a record with a parent; explicitly cleared keys (`null`/`false`) stay cleared. */
 export function prepareCreateProperties(db, model, rec, rawVals = null) {
   const propFields = propertyFieldsOf(model);
   if (!propFields.length || !db) return rec;
@@ -298,8 +323,15 @@ export function prepareCreateProperties(db, model, rec, rawVals = null) {
       out = out === rec ? { ...rec } : out;
       out[fieldName] = defaults;
     } else if (isPlain(existing) && Object.keys(defaults).length > 0) {
-      const merged = { ...defaults, ...existing };
-      if (JSON.stringify(merged) !== JSON.stringify(existing)) {
+      const merged = { ...existing };
+      let changed = false;
+      for (const [k, v] of Object.entries(defaults)) {
+        if (!Object.hasOwn(merged, k) || merged[k] === undefined) {
+          merged[k] = v;
+          changed = true;
+        }
+      }
+      if (changed) {
         out = out === rec ? { ...rec } : out;
         out[fieldName] = merged;
       }
@@ -308,7 +340,7 @@ export function prepareCreateProperties(db, model, rec, rawVals = null) {
   return out;
 }
 
-/** Update properties when a parent link changes via onchange (dropping undefined keys and applying new defaults). */
+/** Update properties when a parent link changes via onchange (dropping undefined/incompatible keys and applying new defaults). */
 export function onchangePropertiesForParent(db, model, before, nextRec, changedKeys = [], explicitVals = {}) {
   const propFields = propertyFieldsOf(model);
   if (!propFields.length || !db) return {};
@@ -320,7 +352,7 @@ export function onchangePropertiesForParent(db, model, before, nextRec, changedK
       || changedKeys.includes(parentKey);
     if (!parentChanged) continue;
     const defs = parentPropertyDefinitions(db, model, propField, nextRec);
-    const kept = prunePropertyValues(defs, nextRec?.[propField]);
+    const kept = prunePropertyValues(defs, nextRec?.[propField], db, nextRec?.company_id ?? 1);
     const defaults = propertyDefaultValues(db, model, propField, nextRec);
     const merged = { ...defaults, ...kept };
     out[propField] = merged;
@@ -329,7 +361,7 @@ export function onchangePropertiesForParent(db, model, before, nextRec, changedK
 }
 
 /**
- * Drop stale property keys whose definitions were removed from the parent when a write leaves `propField` untouched.
+ * Drop stale property keys (deleted from parent or incompatible with current type/selection/tags/comodel) when a write leaves `propField` untouched.
  * Explicit writes to `propField` are left intact so the guard rejects invalid keys.
  */
 export function finalizeWriteProperties(db, model, recordOrClean, before, explicitVals = null) {
@@ -341,11 +373,10 @@ export function finalizeWriteProperties(db, model, recordOrClean, before, explic
     const mergedParent = out[f.definition_record] !== undefined ? out[f.definition_record] : before[f.definition_record];
     const currentProps = propField in out ? out[propField] : before[propField];
     if (!isPlain(currentProps) || !Object.keys(currentProps).length) continue;
-    const defs = parentPropertyDefinitions(db, model, propField, { ...before, ...out, [f.definition_record]: mergedParent });
-    const defNames = new Set(defs.map((d) => d.name));
-    const hasStale = Object.keys(currentProps).some((k) => !defNames.has(k));
-    if (!hasStale) continue;
-    const pruned = Object.fromEntries(Object.entries(currentProps).filter(([k]) => defNames.has(k)));
+    const mergedRec = { ...before, ...out, [f.definition_record]: mergedParent };
+    const defs = parentPropertyDefinitions(db, model, propField, mergedRec);
+    const pruned = prunePropertyValues(defs, currentProps, db, mergedRec.company_id ?? 1);
+    if (JSON.stringify(pruned) === JSON.stringify(currentProps)) continue;
     out = out === recordOrClean ? { ...recordOrClean } : out;
     out[propField] = pruned;
   }
@@ -361,8 +392,26 @@ function parentCompanySet(model, rec) {
   return null;
 }
 
+function isCallerReadableTarget(db, comodel, target, ctx) {
+  if (!target) return false;
+  const readable = ctx?.readable ?? (ctx?.allowed ?? null);
+  if (readable && !readable.has(comodel)) return false;
+  if (ctx?.uninstalled?.has(comodel)) return false;
+  if (ctx?.companies && !visibleTo(ctx.companies, comodel, target, db)) return false;
+  if (comodel === 'ir.exports' && ctx?.login && !ctx?.isAdmin && target.owner_login !== ctx.login) return false;
+  if (ctx?.apps && !ctx.isAdmin && !ctx.apps.includes('sms') && ctx.apps.includes('accounting')) {
+    if (comodel === 'sms.campaign' && !target.followup_sms) return false;
+    if (comodel === 'sms.trace') {
+      const camp = findRec(db, 'sms.campaign', target.campaign_id);
+      if (!camp?.followup_sms) return false;
+    }
+  }
+  return true;
+}
+
 /** Guard validation for `properties_definition` and `properties` fields on `model`. */
 export function propertiesGuard(db, model, before, after, ctx = null) {
+  const readableModels = ctx?.readable ?? (ctx?.allowed ?? null);
   for (const [fieldName, field] of propertyDefFieldsOf(model)) {
     const raw = after?.[fieldName];
     if (raw === null || raw === undefined) continue;
@@ -372,20 +421,29 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
     } catch (e) {
       return e.message;
     }
+    const defsChanged = !before || JSON.stringify(before[fieldName] ?? null) !== JSON.stringify(raw ?? null);
     const parentCompanies = parentCompanySet(model, after);
+    const companiesChanged = !before || JSON.stringify(parentCompanySet(model, before)) !== JSON.stringify(parentCompanies);
+    if (!defsChanged && !companiesChanged) {
+      void field;
+      continue;
+    }
     for (const def of defs ?? []) {
-      if (def.type === 'many2one' && def.default != null) {
-        const target = findRec(db, def.comodel, def.default);
-        if (!target) return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${def.default} does not exist`;
-        if (parentCompanies && !parentCompanies.every((cid) => visibleTo(new Set([cid]), def.comodel, target, db))) {
-          return `${def.string}: default record belongs to another company`;
+      if (def.type === 'many2one') {
+        if (defsChanged && ((readableModels && !readableModels.has(def.comodel)) || ctx?.uninstalled?.has(def.comodel))) {
+          return `${def.string}: no access to model ${models[def.comodel]?.label ?? def.comodel}`;
         }
-        if (ctx?.companies && !visibleTo(ctx.companies, def.comodel, target, db)) {
-          return `${def.string}: no access to this company's record`;
+        if (def.default != null) {
+          const target = findRec(db, def.comodel, def.default);
+          if (!target || !isCallerReadableTarget(db, def.comodel, target, ctx)) {
+            return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${def.default} does not exist`;
+          }
+          if (parentCompanies && !parentCompanies.every((cid) => visibleTo(new Set([cid]), def.comodel, target, db))) {
+            return `${def.string}: default record belongs to another company`;
+          }
         }
       }
     }
-    // Reference check: ensure comodel exists (already verified in cleanPropertyDefinitions).
     void field;
   }
 
@@ -393,6 +451,11 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
     const raw = after?.[fieldName];
     if (raw === null || raw === undefined) continue;
     if (!isPlain(raw)) return `Invalid value for ${field.label ?? fieldName}`;
+    // Validate untouched children only when the properties field or its parent link changes in this write.
+    const propsChanged = !before || JSON.stringify(before[fieldName] ?? null) !== JSON.stringify(raw ?? null);
+    const parentChanged = !before || (before[field.definition_record] ?? null) !== (after[field.definition_record] ?? null);
+    if (!propsChanged && !parentChanged) continue;
+
     try {
       cleanPropertyValues(raw, `${model}.${fieldName}`);
     } catch (e) {
@@ -401,16 +464,18 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
     const entries = Object.entries(raw);
     if (!entries.length) continue;
 
-    const parentField = models[model]?.fields?.[field.definition_record];
+    const parentField = hasModel(model) ? models[model].fields?.[field.definition_record] : null;
     const parentId = after[field.definition_record];
     if (parentId == null || parentId === '' || parentId === false) {
       return `Invalid properties on ${field.label ?? fieldName}: no parent record selected`;
     }
     const parent = parentField?.relation ? findRec(db, parentField.relation, parentId) : null;
-    if (!parent) {
+    if (!parent || !isCallerReadableTarget(db, parentField.relation, parent, ctx)) {
       return `${parentField?.label ?? field.definition_record}: ${models[parentField?.relation]?.label ?? parentField?.relation} #${parentId} does not exist`;
     }
-    const defs = Array.isArray(parent[field.definition_record_field]) ? parent[field.definition_record_field] : [];
+    const defs = Array.isArray(parent[field.definition_record_field])
+      ? parent[field.definition_record_field].filter((d) => isPlain(d) && typeof d.name === 'string')
+      : [];
     const byName = new Map(defs.map((d) => [d.name, d]));
     const childCompany = after.company_id ?? 1;
 
@@ -427,14 +492,11 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
       }
       if (def.type === 'many2one') {
         const target = findRec(db, def.comodel, v);
-        if (!target) {
+        if (!target || !isCallerReadableTarget(db, def.comodel, target, ctx)) {
           return `${def.string}: ${models[def.comodel]?.label ?? def.comodel} #${v} does not exist`;
         }
         if (!visibleTo(new Set([childCompany]), def.comodel, target, db)) {
           return `${def.string}: selected record belongs to another company`;
-        }
-        if (ctx?.companies && !visibleTo(ctx.companies, def.comodel, target, db)) {
-          return `${def.string}: no access to this company's record`;
         }
       }
     }
@@ -443,7 +505,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
 }
 
 /** Build a synthetic field descriptor from a property definition for rendering, sorting, grouping, and exporting. */
-export function propertyFieldDescriptor(def, childRec = null, db = null) {
+export function propertyFieldDescriptor(def, childRec = null, db = null, recordModel = null) {
   const base = {
     type: def.type,
     label: def.string,
@@ -454,6 +516,14 @@ export function propertyFieldDescriptor(def, childRec = null, db = null) {
   if (def.type === 'many2one') {
     base.relation = def.comodel;
     base.domain = (candidate, rec = childRec, currentDb = db) => {
+      const isAccount = recordModel === 'account.account'
+        || (rec && !('company_id' in rec) && ('company_ids' in rec || 'code_by_company' in rec));
+      if (isAccount) {
+        const ids = accountCompanyIds(rec);
+        if (!ids.length) return true;
+        return ids.every((cid) => visibleTo(new Set([cid]), def.comodel, candidate, currentDb));
+      }
+      if (recordModel === 'account.journal' && rec && (rec.company_id == null || rec.company_id === false)) return true;
       const company = rec?.company_id ?? currentDb?.settings?.current_company_id ?? 1;
       return visibleTo(new Set([company]), def.comodel, candidate, currentDb);
     };
@@ -461,15 +531,42 @@ export function propertyFieldDescriptor(def, childRec = null, db = null) {
   return base;
 }
 
-/** Value of a synthetic property list column for `rec` (null when not defined by `rec`'s current parent). */
-export function propertyColumnValue(db, model, propFieldName, propKey, rec) {
-  const defs = parentPropertyDefinitions(db, model, propFieldName, rec);
-  if (!defs.some((d) => d.name === propKey)) return null;
-  const val = rec?.[propFieldName]?.[propKey];
-  return val === undefined ? null : val;
+/** Canonical column key for a property definition (`<propField>.<key>:<type>[:<comodel>]`). */
+export function propertyColumnKey(propFieldName, def) {
+  return def?.type === 'many2one'
+    ? `${propFieldName}.${def.name}:${def.type}:${def.comodel}`
+    : `${propFieldName}.${def.name}:${def.type}`;
 }
 
-/** Build virtual list/export field descriptors (`<propField>.<key>`) for all properties defined across parent records. */
+/** True when `key` is a valid synthetic property column/group-by key for `model`. */
+export function isValidPropertyColumnKey(model, key) {
+  if (typeof key !== 'string') return false;
+  for (const [propFieldName] of propertyFieldsOf(model)) {
+    const prefix = `${propFieldName}.`;
+    if (!key.startsWith(prefix)) continue;
+    const parts = key.slice(prefix.length).split(':');
+    if (parts.length < 1 || parts.length > 3) return false;
+    const [propKey, type, comodel] = parts;
+    if (!PROPERTY_KEY_RE.test(propKey)) return false;
+    if (type === undefined) return true;
+    if (!PROPERTY_TYPES.includes(type)) return false;
+    if (type === 'many2one') return Boolean(comodel && hasModel(comodel));
+    return comodel === undefined;
+  }
+  return false;
+}
+
+/** Value of a synthetic property list column for `rec` (null when not defined or incompatible on `rec`'s current parent). */
+export function propertyColumnValue(db, model, propFieldName, propKey, rec, expectedType = null, expectedComodel = null) {
+  const defs = parentPropertyDefinitions(db, model, propFieldName, rec);
+  const def = defs.find((d) => d.name === propKey);
+  if (!def) return null;
+  if (expectedType && def.type !== expectedType) return null;
+  if (expectedComodel && def.comodel !== expectedComodel) return null;
+  return compatiblePropertyValue(def, rec?.[propFieldName]?.[propKey], db, rec?.company_id ?? 1);
+}
+
+/** Build virtual list/export field descriptors (`<propField>.<key>:<type>[:<comodel>]`) for all properties defined across parent records. */
 export function propertyListFields(db, model) {
   const propFields = propertyFieldsOf(model);
   if (!propFields.length || !db) return {};
@@ -478,21 +575,43 @@ export function propertyListFields(db, model) {
     : null;
   const out = {};
   for (const [propFieldName, f] of propFields) {
-    const parentModel = models[model]?.fields?.[f.definition_record]?.relation;
+    const parentModel = hasModel(model) ? models[model].fields?.[f.definition_record]?.relation : null;
     if (!parentModel) continue;
     const parents = allModelRecs(db, parentModel)
-      .filter((p) => p.active !== false && (!allowedCompanies || visibleTo(allowedCompanies, parentModel, p, db)));
+      .filter((p) => p && p.active !== false && (!allowedCompanies || visibleTo(allowedCompanies, parentModel, p, db)));
     for (const parent of parents) {
       const defs = Array.isArray(parent[f.definition_record_field]) ? parent[f.definition_record_field] : [];
       for (const def of defs) {
-        const colKey = `${propFieldName}.${def.name}`;
-        if (out[colKey]) continue;
+        if (!isPlain(def) || typeof def.name !== 'string' || !PROPERTY_TYPES.includes(def.type)) continue;
+        if (def.type === 'many2one' && !hasModel(def.comodel)) continue;
+        const colKey = propertyColumnKey(propFieldName, def);
+        if (out[colKey]) {
+          if (def.type === 'selection' && Array.isArray(def.selection)) {
+            const seenOpts = new Set((out[colKey].options ?? []).map((o) => o[0]));
+            const extraOpts = def.selection.filter((o) => Array.isArray(o) && !seenOpts.has(o[0]));
+            if (extraOpts.length) out[colKey] = { ...out[colKey], options: [...(out[colKey].options ?? []), ...extraOpts] };
+          } else if (def.type === 'tags' && Array.isArray(def.tags)) {
+            out[colKey] = { ...out[colKey], tags: [...new Set([...(out[colKey].tags ?? []), ...def.tags])] };
+          }
+          continue;
+        }
         out[colKey] = {
-          ...propertyFieldDescriptor(def, null, db),
+          ...propertyFieldDescriptor(def, null, db, model),
           optional: 'hide',
+          model,
           propertyField: propFieldName,
           propertyKey: def.name,
-          compute: (rec, currentDb) => propertyColumnValue(currentDb, model, propFieldName, def.name, rec),
+          expectedType: def.type,
+          ...(def.type === 'many2one' ? { expectedComodel: def.comodel } : {}),
+          compute: (rec, currentDb) => propertyColumnValue(
+            currentDb,
+            model,
+            propFieldName,
+            def.name,
+            rec,
+            def.type,
+            def.type === 'many2one' ? def.comodel : null,
+          ),
         };
       }
     }
@@ -525,14 +644,14 @@ export function propertyFilters(db, model) {
   return groups;
 }
 
-/** Searchable text for all currently defined properties on `rec`. */
+/** Searchable text for all currently defined compatible properties on `rec`. */
 export function propertySearchText(db, model, fieldName, rec) {
   const defs = parentPropertyDefinitions(db, model, fieldName, rec);
   const props = rec?.[fieldName];
   if (!defs.length || !isPlain(props)) return '';
   const parts = [];
   for (const def of defs) {
-    const val = props[def.name];
+    const val = compatiblePropertyValue(def, props[def.name], db, rec?.company_id ?? 1);
     if (val === null || val === undefined || val === '') continue;
     if (def.type === 'boolean') {
       if (val === true) parts.push(def.string);
@@ -568,7 +687,7 @@ export function formatPropertiesSummary(db, field, value, rec) {
   if (!defs.length) return '';
   const parts = [];
   for (const def of defs) {
-    const v = value[def.name];
+    const v = compatiblePropertyValue(def, value[def.name], db, rec?.company_id ?? 1);
     if (v === null || v === undefined || v === '') continue;
     let shown;
     if (def.type === 'boolean') shown = v ? 'Yes' : 'No';
@@ -603,7 +722,7 @@ export function propertyReferencesTarget(db, sourceModel, rec, targetModel, drop
     const defs = rec?.[fieldName];
     if (!Array.isArray(defs)) continue;
     for (const def of defs) {
-      if (def?.type === 'many2one' && def.comodel === targetModel && dropIds.has(def.default)) {
+      if (isPlain(def) && def.type === 'many2one' && def.comodel === targetModel && dropIds.has(def.default)) {
         return true;
       }
     }
@@ -615,7 +734,7 @@ export function propertyReferencesTarget(db, sourceModel, rec, targetModel, drop
 export function remapPropertyDefinitions(defs, remapped) {
   if (!Array.isArray(defs)) return defs;
   return defs.map((def) => {
-    if (def?.type === 'many2one' && Number.isInteger(def.default) && remapped?.[def.comodel]?.[def.default]) {
+    if (isPlain(def) && def.type === 'many2one' && Number.isInteger(def.default) && remapped?.[def.comodel]?.[def.default]) {
       return { ...def, default: remapped[def.comodel][def.default] };
     }
     return def;
@@ -625,7 +744,7 @@ export function remapPropertyDefinitions(defs, remapped) {
 /** Remap many2one property values using the resolved parent's definitions. */
 export function remapPropertyValues(defs, values, remapped) {
   if (!isPlain(values) || !Array.isArray(defs)) return values;
-  const byName = new Map(defs.map((d) => [d.name, d]));
+  const byName = new Map(defs.filter((d) => isPlain(d) && typeof d.name === 'string').map((d) => [d.name, d]));
   let changed = false;
   const out = { ...values };
   for (const [k, v] of Object.entries(values)) {
@@ -639,9 +758,9 @@ export function remapPropertyValues(defs, values, remapped) {
 }
 
 /** Non-readonly registered models available as many2one targets in property definitions. */
-export function comodelChoices() {
+export function comodelChoices(readable = null, uninstalled = null) {
   return Object.entries(models)
-    .filter(([, def]) => def && !def.readonly && def.label)
+    .filter(([name, def]) => def && !def.readonly && def.label && (!readable || readable.has(name)) && (!uninstalled || !uninstalled.has(name)))
     .map(([name, def]) => [name, def.label])
     .sort((a, b) => a[1].localeCompare(b[1]));
 }

@@ -205,7 +205,7 @@ export function commit(next, { quiet = false } = {}) {
       if (remapped) {
         const identities = queuedRemap([...pending].map((p) => p.diff), remapped);
         for (const queued of pending) {
-          queued.diff = remapDiff(queued.diff, identities);
+          queued.diff = remapDiff(queued.diff, identities, saved);
           for (const [model, ids] of Object.entries(queued.ids)) for (const original of Object.keys(ids)) ids[original] = identities[model]?.[ids[original]] ?? ids[original];
         }
         remaps.push(identities);

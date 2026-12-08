@@ -189,9 +189,11 @@ export function ActionView({ leaf, base, params }) {
   };
   const importCsv = (file) => importModelFile(model, importDefaults, file, listLabels);
   const allowedGroupBys = new Set(groupBys);
+  const propPrefixes = Object.keys(def.fields).filter((k) => def.fields[k]?.type === 'properties').map((k) => `${k}.`);
+  const isDynamicPropKey = (key) => propPrefixes.some((p) => key.startsWith(p));
   const groupBy = leaf.key === 'analytic-items'
     ? search.groupBy.filter((key) => allowedGroupBys.has(key))
-    : search.groupBy.filter((key) => !/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key]));
+    : search.groupBy.filter((key) => (!/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key])) && (!isDynamicPropKey(key) || allowedGroupBys.has(key)));
   const kanbanGroup = groupBy[0] ?? def.kanban?.groupBy;
   const win = pageWindow(records.length, offset);
   const paged = (view === 'list' && !groupBy.length) || (view === 'kanban' && !kanbanGroup);
@@ -400,7 +402,7 @@ export function ActionView({ leaf, base, params }) {
   return (
     <main className="action" onDragOver={(e) => { if (canUpload && e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={(e) => { if (canUpload && e.dataTransfer.files.length) { e.preventDefault(); moveUpload.upload(e.dataTransfer.files); } }}>
       <ControlPanel model={model} title={leaf.label} newHref={newHref} base={`${base}?${relQ.slice(1)}`.replace(/\?$/, '')}
-        view={view} search={leaf.key === 'analytic-items' ? { ...search, groupBy } : search} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
+        view={view} search={{ ...search, groupBy }} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}

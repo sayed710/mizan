@@ -1,6 +1,6 @@
 // Shared widgets: field display/input, icons, avatar, tags.
 import { Component, useEffect, useRef, useState } from 'react';
-import { models, targetOf } from './models/index.js';
+import { models, targetOf, uninstalledModels } from './models/index.js';
 import { isMultiCompany, read } from './orm.js';
 import { relationCandidates } from './companyView.js';
 import { LANGUAGES, dateLocale, lang, setLang, t } from './i18n.js';
@@ -26,8 +26,10 @@ import {
   PROPERTY_TYPE_LABELS,
   cleanPropertyDefinitions,
   comodelChoices,
+  compatiblePropertyValue,
   formatPropertiesSummary,
   newPropertyKey,
+  parentPropertyDefinitions,
   propertyFieldDescriptor,
   prunePropertyValues,
 } from './properties.js';
@@ -118,21 +120,29 @@ function formatDistributionEntries(db, entries) {
 
 /** Display text of a field value; `rec` (or its parent document) gives monetary amounts their own currency. */
 export function display(db, field, value, rec = null) {
-  if (rec && field.hideWhen?.(rec, db)) return '';
+  const ownDef = field?.propertyField && field?.propertyKey && field?.model && rec && db
+    ? parentPropertyDefinitions(db, field.model, field.propertyField, rec).find((d) => d.name === field.propertyKey)
+    : null;
+  if (field?.propertyField && field?.propertyKey && rec && db) {
+    if (!ownDef || ownDef.type !== field.type || (field.relation && ownDef.comodel !== field.relation)) return '';
+    value = compatiblePropertyValue(ownDef, value, db, rec?.company_id ?? 1);
+  }
+  const activeField = ownDef ? propertyFieldDescriptor(ownDef, rec, db, field.model) : field;
+  if (rec && activeField.hideWhen?.(rec, db)) return '';
   if (value == null || value === '') {
     // A line with only a legacy analytic account shows it as the 100% allocation the ledger books.
-    if (field?.type === 'distribution' && rec) return formatDistribution(db, storedLineDistribution(rec), field);
-    if (field?.type === 'many2one' && field?.emptyAsCompanyCurrency && rec) {
+    if (activeField?.type === 'distribution' && rec) return formatDistribution(db, storedLineDistribution(rec), activeField);
+    if (activeField?.type === 'many2one' && activeField?.emptyAsCompanyCurrency && rec) {
       const compId = rec?.company_id ?? currentCompany(db);
       const compCurr = findCompanyCurrencyRecord(db, compId);
       return compCurr?.display_name ?? compCurr?.name ?? '';
     }
     return '';
   }
-  if (typeof field?.format === 'function') return field.format(value, rec, db);
-  switch (field.type) {
+  if (typeof activeField?.format === 'function') return activeField.format(value, rec, db);
+  switch (activeField.type) {
     case 'monetary': {
-      const overrideCurrencyId = field.currencyField ? rec?.[field.currencyField] : null;
+      const overrideCurrencyId = activeField.currencyField ? rec?.[activeField.currencyField] : null;
       const context = {
         ...rec,
         company_id: rec?.company_id ?? db?.settings?.current_company_id ?? 1,
@@ -140,32 +150,32 @@ export function display(db, field, value, rec = null) {
       };
       let currency;
       try {
-        currency = field.currency === 'company' ? companyCurrencyRecord(db, context.company_id) : documentCurrency(db, context);
+        currency = activeField.currency === 'company' ? companyCurrencyRecord(db, context.company_id) : documentCurrency(db, context);
       } catch {
         // Company amounts never borrow the record's own currency: an unresolved company currency is shown as such.
-        if (field.currency === 'company') return unconfiguredMoney(value);
+        if (activeField.currency === 'company') return unconfiguredMoney(value);
         currency = null;
       }
       return money(value, currency?.name ?? currencyCode(db, context), currency);
     }
     case 'float': {
-      const min = Array.isArray(field.digits) ? field.digits[0] : (field.digits == null ? 2 : 0);
-      const max = Array.isArray(field.digits) ? field.digits[1] : (field.digits ?? 2);
+      const min = Array.isArray(activeField.digits) ? activeField.digits[0] : (activeField.digits == null ? 2 : 0);
+      const max = Array.isArray(activeField.digits) ? activeField.digits[1] : (activeField.digits ?? 2);
       return ltr(Number(value).toLocaleString('en-US', { minimumFractionDigits: min, maximumFractionDigits: max }));
     }
-    case 'selection': return t(field.options.find((o) => o[0] === value)?.[1] ?? value);
-    case 'many2one': { const r = read(db, field.relation, Number(value)); return r?.display_name ?? r?.name ?? ''; }
-    case 'many2many': return (Array.isArray(value) ? value : []).map((id) => { const r = read(db, field.relation, Number(id)); return r?.display_name ?? r?.name ?? ''; }).filter(Boolean).join(', ');
+    case 'selection': return t(activeField.options.find((o) => o[0] === value)?.[1] ?? value);
+    case 'many2one': { const r = read(db, activeField.relation, Number(value)); return r?.display_name ?? r?.name ?? ''; }
+    case 'many2many': return (Array.isArray(value) ? value : []).map((id) => { const r = read(db, activeField.relation, Number(id)); return r?.display_name ?? r?.name ?? ''; }).filter(Boolean).join(', ');
     case 'boolean': return value ? t('Yes') : '';
     case 'tags': return value.join(', ');
     // Validated exactly as on save (per-plan totals need the db); a value outside that contract still shows as written rather than breaking the view.
-    case 'distribution': return formatDistribution(db, value, field);
+    case 'distribution': return formatDistribution(db, value, activeField);
     case 'binary': return value?.name ?? '';
     case 'html': return String(value ?? '');
     case 'json': return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    case 'properties': return formatPropertiesSummary(db, field, value, rec);
+    case 'properties': return formatPropertiesSummary(db, activeField, value, rec);
     case 'properties_definition': return Array.isArray(value) ? value.map((d) => d?.string ?? d?.name).filter(Boolean).join(', ') : '';
-    case 'date': return field.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
+    case 'date': return activeField.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
     case 'datetime': return new Date(value).toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
     default: return String(value);
   }
@@ -854,10 +864,10 @@ function newSelectionOptionKey(existing = [], label = '') {
 }
 
 /** Editor for a `properties_definition` array (used both on parent forms and inside the child form gear dialog). */
-export function PropertiesDefinitionEditor({ db, value, onChange, readonly = false, record = null, id = null }) {
+export function PropertiesDefinitionEditor({ db, value, onChange, readonly = false, record = null, id = null, model = null, readableModels = null }) {
   const defs = Array.isArray(value) ? value : [];
   const [tagDrafts, setTagDrafts] = useState({});
-  const comodels = comodelChoices();
+  const comodels = comodelChoices(readableModels, db?.settings?.uninstalled?.length ? uninstalledModels(db.settings.uninstalled) : null);
 
   if (readonly) {
     if (!defs.length) return <span className="readonly">{t('No properties defined yet.')}</span>;
@@ -899,7 +909,7 @@ export function PropertiesDefinitionEditor({ db, value, onChange, readonly = fal
     <div className="properties-def-editor" id={id}>
       {defs.length === 0 && <p className="muted properties-empty">{t('No properties defined yet.')}</p>}
       {defs.map((def, idx) => {
-        const defaultDescriptor = propertyFieldDescriptor({ ...def, string: t('Default Value') }, record, db);
+        const defaultDescriptor = propertyFieldDescriptor({ ...def, string: t('Default Value') }, record, db, model);
         const tagDraft = tagDrafts[def.name] ?? '';
         return (
           <div key={def.name} className="properties-def-row" data-property-key={def.name}>
@@ -1073,8 +1083,11 @@ export function PropertiesField({
   id = null,
   canEditParent = false,
   onSaveDefinitions = null,
+  readableModels = null,
 }) {
   const [editingDefs, setEditingDefs] = useState(null);
+  const [openingDefs, setOpeningDefs] = useState(null);
+  const [savingDefs, setSavingDefs] = useState(false);
   const [defError, setDefError] = useState(null);
   const parentFieldName = field?.definition_record;
   const parentModel = models[model]?.fields?.[parentFieldName]?.relation;
@@ -1088,6 +1101,7 @@ export function PropertiesField({
 
   const openEditor = () => {
     const base = structuredClone(defs);
+    setOpeningDefs(structuredClone(parentRec?.[field?.definition_record_field] ?? null));
     if (!base.length) {
       base.push({
         name: newPropertyKey([], 'property'),
@@ -1100,14 +1114,24 @@ export function PropertiesField({
     setEditingDefs(base);
   };
 
-  const saveDefs = () => {
+  const saveDefs = async () => {
+    if (savingDefs) return;
+    setSavingDefs(true);
+    setDefError(null);
     try {
       const cleaned = cleanPropertyDefinitions(editingDefs, `${parentModel}.${field.definition_record_field}`) ?? [];
-      onSaveDefinitions(parentRec, field.definition_record_field, cleaned);
+      const res = await onSaveDefinitions(parentRec, field.definition_record_field, cleaned, openingDefs);
+      if (res && res.ok === false) {
+        setDefError(res.error || t('Could not save'));
+        return;
+      }
       setEditingDefs(null);
+      setOpeningDefs(null);
       setDefError(null);
     } catch (e) {
       setDefError(e instanceof Error ? t(e.message) : t('Could not save'));
+    } finally {
+      setSavingDefs(false);
     }
   };
 
@@ -1133,8 +1157,8 @@ export function PropertiesField({
       ) : (
         <div className="properties-grid">
           {defs.map((def) => {
-            const propField = propertyFieldDescriptor(def, record, db);
-            const propVal = value?.[def.name];
+            const propField = propertyFieldDescriptor(def, record, db, model);
+            const propVal = compatiblePropertyValue(def, value?.[def.name], db, record?.company_id ?? 1);
             const propInputId = `${id || `f-${fieldName}`}-${def.name}`;
             const labelable = isLabelable(propField, readonly, record, db);
             return (
@@ -1150,9 +1174,9 @@ export function PropertiesField({
                     record={record}
                     label={def.string}
                     onChange={(nextVal) => {
-                      const next = prunePropertyValues(defs, value);
+                      const next = prunePropertyValues(defs, value, db, record?.company_id ?? 1);
                       if (nextVal === null || nextVal === undefined || nextVal === '') {
-                        delete next[def.name];
+                        next[def.name] = def.type === 'boolean' ? false : null;
                       } else {
                         next[def.name] = nextVal;
                       }
@@ -1171,10 +1195,10 @@ export function PropertiesField({
           <div className="wizard properties-modal" role="dialog" aria-modal="true" aria-label={t('Edit Properties')}>
             <h2>{t('Edit Properties')}</h2>
             {defError && <div className="alert" role="alert">{defError}</div>}
-            <PropertiesDefinitionEditor db={db} value={editingDefs} onChange={setEditingDefs} record={parentRec} />
+            <PropertiesDefinitionEditor db={db} value={editingDefs} onChange={setEditingDefs} record={parentRec} model={parentModel} readableModels={readableModels} />
             <div className="row">
-              <button type="button" className="btn primary" onClick={saveDefs}>{t('Save')}</button>
-              <button type="button" className="btn" onClick={() => { setEditingDefs(null); setDefError(null); }}>{t('Cancel')}</button>
+              <button type="button" className="btn primary" disabled={savingDefs} onClick={saveDefs}>{t('Save')}</button>
+              <button type="button" className="btn" disabled={savingDefs} onClick={() => { setEditingDefs(null); setOpeningDefs(null); setDefError(null); }}>{t('Cancel')}</button>
             </div>
           </div>
         </div>
@@ -1183,11 +1207,11 @@ export function PropertiesField({
   );
 }
 
-export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null }) {
+export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null }) {
   const isReadonly = readonly || fieldReadonly(field, record, db, { isNew, stored });
   const isRequired = fieldRequired(field, record, db, isNew);
   if (field.type === 'properties_definition') {
-    return <PropertiesDefinitionEditor db={db} value={value} onChange={onChange} readonly={isReadonly} record={record} id={id} />;
+    return <PropertiesDefinitionEditor db={db} value={value} onChange={onChange} readonly={isReadonly} record={record} id={id} model={model} readableModels={readableModels} />;
   }
   if (field.type === 'properties') {
     return (
@@ -1203,6 +1227,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
         id={id}
         canEditParent={canEditParent}
         onSaveDefinitions={onSaveDefinitions}
+        readableModels={readableModels}
       />
     );
   }

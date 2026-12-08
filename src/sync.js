@@ -3,6 +3,7 @@ import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from 
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
 // to different records don't overwrite each other.
 import { models } from './registry.js';
+import { modelsForApps, uninstalledModels } from './models/index.js';
 import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED_MODELS } from './orm.js';
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
@@ -74,7 +75,14 @@ function generatedAssetMove(seen, original, move, changed) {
     'disposal_move_id', 'refund_disposal_move_id', 'recovery_adjustment_move_id',
   ]);
   const fields = new Set([...Object.keys(before), ...Object.keys(asset)]);
-  if ([...fields].some((field) => !unchangedFields.has(field) && same(before[field]) !== same(asset[field]))) return false;
+  for (const field of fields) {
+    if (unchangedFields.has(field) || same(before[field]) === same(asset[field])) continue;
+    if (field === 'asset_properties') {
+      const prunedBefore = finalizeWriteProperties(seen, 'account.asset', { ...before }, before, {});
+      if (same(prunedBefore.asset_properties) === same(asset.asset_properties)) continue;
+    }
+    return false;
+  }
   const isDisposal = Boolean(asset.disposal_date && !before.disposal_date && asset.state === 'close');
   const derivedChild = !isDisposal && !before.disposal_date && !asset.disposal_date && asset.state === 'close'
     ? (seen.records['account.asset'] ?? []).find((candidate) => candidate.origin_asset_id === (asset.main_variant_id || asset.id) && candidate.state !== 'cancel')
@@ -554,7 +562,7 @@ function remapTaxSnapshot(snap, to) {
 }
 
 /** Point many2one, line and res_model/res_id references in a record at remapped ids. */
-function remapRefs(model, rec, remapped, resolveParentDefs = null) {
+function remapRefs(model, rec, remapped, resolveParentDefs = null, recId = rec?.id) {
   const to = (relation, v) => (Number.isInteger(v) && remapped[relation]?.[v]) || v;
   const out = { ...rec };
   if (model === 'account.analytic.line' && out.plan_accounts && typeof out.plan_accounts === 'object' && !Array.isArray(out.plan_accounts)) {
@@ -564,7 +572,7 @@ function remapRefs(model, rec, remapped, resolveParentDefs = null) {
     if (!(key in out)) continue;
     if (f.type === 'properties_definition' && Array.isArray(out[key])) out[key] = remapPropertyDefinitions(out[key], remapped);
     else if (f.type === 'properties' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key]) && resolveParentDefs) {
-      out[key] = remapPropertyValues(resolveParentDefs(model, key, out, f), out[key], remapped);
+      out[key] = remapPropertyValues(resolveParentDefs(model, key, rec, f, recId), out[key], remapped);
     }
     else if (f.type === 'distribution' && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = remapDistribution(out[key], remapped);
     else if (f.type === 'many2one' && f.relation) out[key] = to(f.relation, out[key]);
@@ -616,22 +624,41 @@ export function assignIds(db, d) {
       if (next !== id) (remapped[model] ??= {})[id] = next;
     }
   }
-  const resolveParentDefs = (childModel, _propKey, rec, propField) => {
-    const parentRel = models[childModel]?.fields?.[propField.definition_record]?.relation;
-    const parentId = rec?.[propField.definition_record];
-    if (!parentRel || parentId == null) return null;
-    const parentRec = (d.upserts?.[parentRel] ?? []).find((p) => (remapped[parentRel]?.[p.id] ?? p.id) === parentId)
-      ?? (db.records?.[parentRel] ?? []).find((p) => p.id === parentId);
-    return Array.isArray(parentRec?.[propField.definition_record_field]) ? parentRec[propField.definition_record_field] : null;
-  };
-  return { diff: remapDiff(d, remapped, resolveParentDefs), remapped };
+  return { diff: remapDiff(d, remapped, db), remapped };
 }
 
 /** Rewrite a change set's record ids and references through `remapped` ({ model: { oldId: newId } }). */
-export function remapDiff(d, remapped, resolveParentDefs = null) {
+export function remapDiff(d, remapped, dbOrResolver = null) {
   if (!d || typeof d !== 'object' || !Object.keys(remapped ?? {}).length) return d;
+  const db = typeof dbOrResolver === 'function' ? null : dbOrResolver;
+  const resolveParentDefs = typeof dbOrResolver === 'function'
+    ? dbOrResolver
+    : (childModel, _propKey, rec, propField, recId = null) => {
+        const parentKey = propField.definition_record;
+        const parentRel = models[childModel]?.fields?.[parentKey]?.relation;
+        if (!parentRel) return null;
+        const hasOwnParent = rec?.[parentKey] != null && rec[parentKey] !== false && rec[parentKey] !== '';
+        const upsertChild = !hasOwnParent && recId != null
+          ? (d.upserts?.[childModel] ?? []).find((u) => u && String(u.id) === String(recId))
+          : null;
+        const rawParentId = hasOwnParent ? rec[parentKey] : upsertChild?.[parentKey];
+        let parentId = rawParentId != null && rawParentId !== false && rawParentId !== ''
+          ? (remapped?.[parentRel]?.[rawParentId] ?? rawParentId)
+          : null;
+        if (parentId == null && recId != null && db?.records?.[childModel]) {
+          const newChildId = remapped?.[childModel]?.[recId] ?? Number(recId);
+          const storedChild = db.records[childModel].find((r) => r.id === newChildId);
+          if (storedChild?.[parentKey] != null && storedChild[parentKey] !== false && storedChild[parentKey] !== '') {
+            parentId = storedChild[parentKey];
+          }
+        }
+        if (parentId == null) return null;
+        const parentRec = (d.upserts?.[parentRel] ?? []).find((p) => p && (remapped?.[parentRel]?.[p.id] ?? p.id) === parentId)
+          ?? (db?.records?.[parentRel] ?? []).find((p) => p.id === parentId);
+        return Array.isArray(parentRec?.[propField.definition_record_field]) ? parentRec[propField.definition_record_field] : null;
+      };
   const upserts = Object.fromEntries(Object.entries(d.upserts ?? {}).map(([model, recs]) => [model, !Array.isArray(recs) ? recs
-    : recs.map((r) => (r && typeof r === 'object' ? remapRefs(model, { ...r, id: remapped[model]?.[r.id] ?? r.id }, remapped, resolveParentDefs) : r))]));
+    : recs.map((r) => (r && typeof r === 'object' ? remapRefs(model, { ...r, id: remapped[model]?.[r.id] ?? r.id }, remapped, resolveParentDefs, r.id) : r))]));
   const deletes = Object.fromEntries(Object.entries(d.deletes ?? {}).map(([model, ids]) => [model,
     Array.isArray(ids) ? ids.map((id) => remapped[model]?.[id] ?? id) : ids]));
   const messages = Array.isArray(d.messages)
@@ -647,7 +674,7 @@ export function remapDiff(d, remapped, resolveParentDefs = null) {
     ...(Array.isArray(s.allowed_company_ids) ? { allowed_company_ids: s.allowed_company_ids.map(company) } : {}),
   } : s;
   const bases = Object.fromEntries(Object.entries(d.bases ?? {}).map(([model, rows]) => [model,
-    Object.fromEntries(Object.entries(rows).map(([id, base]) => [remapped[model]?.[id] ?? id, remapRefs(model, base, remapped, resolveParentDefs)]))]));
+    Object.fromEntries(Object.entries(rows).map(([id, base]) => [remapped[model]?.[id] ?? id, remapRefs(model, base, remapped, resolveParentDefs, Number(id))]))]));
   return { ...d, upserts, deletes, created, bases, messages, settings };
 }
 
@@ -673,7 +700,7 @@ export function queuedRemap(diffs, remapped) {
   return map;
 }
 
-export function rebaseDiff(d, remapped) {
+export function rebaseDiff(d, remapped, db = null) {
   if (!d || !Object.keys(remapped ?? {}).length) return d;
   const map = Object.fromEntries(Object.entries(remapped).map(([model, m]) => [model, { ...m }]));
   for (const [model, ids] of Object.entries(d.created ?? {})) {
@@ -682,7 +709,7 @@ export function rebaseDiff(d, remapped) {
     let free = Math.max(0, ...taken, ...ids);
     for (const id of ids) if (taken.has(id)) map[model] = { ...map[model], [id]: ++free };
   }
-  return remapDiff(d, map);
+  return remapDiff(d, map, db);
 }
 
 const MAX_DB_CHARS =200 * 1024 * 1024; // ponytail: whole-db size cap for the single JSON blob; move to per-model tables beyond this
@@ -972,7 +999,7 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
  * @param {any} d
  * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null }} [options]
  */
-export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null } = {}) {
+export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, readable = null, apps = null } = {}) {
   isAdmin = isAdmin === true;
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
@@ -1206,7 +1233,9 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       }
     }
   }
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, originalDb: db };
+  const effectiveReadable = readable ?? (apps?.length && !isAdmin ? modelsForApps(apps) : allowed ?? null);
+  const uninstalled = uninstalledModels(db.settings?.uninstalled);
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db };
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange
@@ -1356,7 +1385,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   // Referential integrity, on the result: nothing may still point at a deleted record, and changed links must
   // point at records that exist.
   for (const [model, ids] of Object.entries(d.deletes ?? {})) {
-    const used = referenceTo({ records }, model, ids);
+    const used = referenceTo({ records }, model, ids, baseCtx);
     if (used) throw new Error(`Cannot delete ${models[model].label}: still used by ${used}`);
   }
   const missing = danglingLink(records, d.upserts ?? {}, db.records);

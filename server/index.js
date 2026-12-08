@@ -498,7 +498,7 @@ const visibleDb = (u, { models = true } = {}) => {
 /** The database as a user may read it for server-side work: other companies' records are left out. */
 const scopeFor = (u) => (companiesFor(u) ? visibleDb(u, { models: false }) : db);
 /** Write options for a user: who they are, what they may change, and in which companies. */
-const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u) });
+const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u), readable: readableFor(u), apps: u.apps ?? null });
 
 // ---- rate limit: 10 failures per key (ip+login, or ip for API keys) per 15 minutes ----
 // Stored in SQLite so a restart does not reset an attacker's counter.
@@ -859,7 +859,7 @@ async function api(req, res, path) {
     }
     // Reads see what the web client sees; writes are checked against the stricter write set.
     const reading = req.method === 'GET';
-    const out = handleApi({ method: req.method, path, query: new URL(req.url, 'http://x').searchParams, body, db: reading ? visibleDb(keyUser) : db, user: keyUser, allowed: reading ? readableFor(keyUser) : allowedFor(keyUser), readOnly: readOnlyFor(keyUser), companies: companiesFor(keyUser), company: selectionFor(keyUser).current_company_id });
+    const out = handleApi({ method: req.method, path, query: new URL(req.url, 'http://x').searchParams, body, db: reading ? visibleDb(keyUser) : db, user: keyUser, allowed: reading ? readableFor(keyUser) : allowedFor(keyUser), readOnly: readOnlyFor(keyUser), companies: companiesFor(keyUser), company: selectionFor(keyUser).current_company_id, readable: readableFor(keyUser) });
     if (out.db) commitDb(out.db, { actor: `api:${keyUser.login}`, alongside: () => {
       if (idemKey && out.status === 201) writeSql('INSERT INTO idempotency (user_id, key, model, record_id, created, response) VALUES (?, ?, ?, ?, ?, ?)', keyUser.id, idemKey, path.split('/')[3], out.body.id, Date.now(), JSON.stringify(out.body));
     } });

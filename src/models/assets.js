@@ -16,7 +16,7 @@ const copiedAssetProperties = (db, sourceAsset, accountId) => {
   if (!sourceAsset?.asset_properties || typeof sourceAsset.asset_properties !== 'object') return {};
   const account = accountId ? read(db, 'account.account', accountId) : null;
   const defs = Array.isArray(account?.asset_properties_definition) ? account.asset_properties_definition : [];
-  const pruned = prunePropertyValues(defs, structuredClone(sourceAsset.asset_properties));
+  const pruned = prunePropertyValues(defs, structuredClone(sourceAsset.asset_properties), db, sourceAsset.company_id ?? 1);
   return Object.keys(pruned).length ? { asset_properties: pruned } : {};
 };
 

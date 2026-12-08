@@ -2,7 +2,7 @@
 // Type checks for untrusted record values, so one bad write can't break rendering for every user.
 import { models } from './registry.js';
 import { messageKind } from './models/auditRules.js';
-import { cleanPropertyDefinitions, cleanPropertyValues } from './properties.js';
+import { cleanPropertyDefinitions, cleanPropertyValues, isValidPropertyColumnKey } from './properties.js';
 
 export const MAX_BINARY_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT = 20000;
@@ -192,7 +192,7 @@ export function cleanFavorites(v, fallback) {
       search: {
         terms: (Array.isArray(f.search.terms) ? f.search.terms : []).filter((x) => typeof x === 'string').slice(0, 20),
         filters: (Array.isArray(f.search.filters) ? f.search.filters : []).filter((x) => typeof x === 'string').slice(0, 20),
-        groupBy: (Array.isArray(f.search.groupBy) ? f.search.groupBy : []).filter((x) => typeof x === 'string' && (models[model].fields[x] || (model === 'account.analytic.line' && /^(analytic_line_account|analytic_plan_[1-9]\d*)$/.test(x)))).slice(0, 5),
+        groupBy: (Array.isArray(f.search.groupBy) ? f.search.groupBy : []).filter((x) => typeof x === 'string' && (models[model].fields[x] || isValidPropertyColumnKey(model, x) || (model === 'account.analytic.line' && /^(analytic_line_account|analytic_plan_[1-9]\d*)$/.test(x)))).slice(0, 5),
         archived: !!f.search.archived,
         rel: null,
       },
