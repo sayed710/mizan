@@ -56,6 +56,8 @@ export const STATEMENT_REPORT_SPECS = [
     filter_growth_comparison: true,
     filter_line_comparison: true,
     filter_hierarchy: 'optional',
+    filter_cash_basis: true,
+    search_bar: true,
     exclude_closing: false,
     sequence: 1,
     active: true,
@@ -76,6 +78,8 @@ export const STATEMENT_REPORT_SPECS = [
     filter_growth_comparison: true,
     filter_line_comparison: true,
     filter_hierarchy: 'optional',
+    filter_cash_basis: true,
+    search_bar: true,
     exclude_closing: true,
     sequence: 2,
     active: true,
@@ -167,7 +171,7 @@ export function ensureStoredStatementLines(db, companyId = null) {
     const converted = inline.map((line) => storedExpression(line, report));
     if (!inline.length || converted.some((item) => !item)) continue;
     const ids = new Map(inline.map((line) => [line.code, ++lineId]));
-    const createdLines = inline.map((line) => ({ id: ids.get(line.code), report_id: report.id, company_id: report.company_id ?? 1, name: line.name, code: line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, hierarchy_level: 0, foldable: !!line.foldable, hide_if_zero: false, print_on_new_page: false, strong: !!line.strong }));
+    const createdLines = inline.map((line) => ({ id: ids.get(line.code), report_id: report.id, company_id: report.company_id ?? 1, name: line.name, code: line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, hierarchy_level: 0, foldable: !!line.foldable, hide_if_zero: false, print_on_new_page: false, strong: !!line.strong, action_id: line.action_id || null, horizontal_split_side: line.horizontal_split_side || null }));
     const createdExpressions = inline.map((line, index) => ({ id: ++expressionId, report_line_id: ids.get(line.code), company_id: report.company_id ?? 1, ...converted[index] }));
     nextLines = [...nextLines, ...createdLines];
     nextExpressions = [...nextExpressions, ...createdExpressions];
@@ -210,7 +214,7 @@ export function syncInlineStatementLines(db, before, after) {
     const old = counterpart(line.code);
     const prior = oldInline.get(line.code);
     if (old && JSON.stringify(prior) === JSON.stringify(line)) return old;
-    return { ...(old ?? {}), id: ids.get(line.code), report_id: after.id, company_id: after.company_id ?? 1, name: line.name, code: old?.code ?? line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, foldable: !!line.foldable, strong: !!line.strong };
+    return { ...(old ?? {}), id: ids.get(line.code), report_id: after.id, company_id: after.company_id ?? 1, name: line.name, code: old?.code ?? line.code, inline_code: line.code, sequence: line.sequence, parent_id: line.parent_code ? ids.get(line.parent_code) : null, foldable: !!line.foldable, strong: !!line.strong, action_id: 'action_id' in line ? (line.action_id || null) : (old?.action_id ?? null), horizontal_split_side: 'horizontal_split_side' in line ? (line.horizontal_split_side || null) : (old?.horizontal_split_side ?? null) };
   });
   const removedIds = new Set(oldLines.filter((line) => oldInline.has(line.inline_code ?? line.code) && !ids.has(line.inline_code ?? line.code)).map((line) => line.id));
   const oldById = new Map(oldLines.map((line) => [line.id, line]));

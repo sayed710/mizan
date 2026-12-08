@@ -251,7 +251,7 @@ export function accountCodePredicate(formula) {
 }
 
 /** Resolve scoped journal items for one company and expression date scope. */
-function scopedExpressionItems(db, report, period, companyId, { dateScope = 'strict_range', reviewMode = 'posted', analyticAccountIds = null, useTaxableSupplyDate = false, excludeTaxClosing = false } = {}) {
+function scopedExpressionItems(db, report, period, companyId, { dateScope = 'strict_range', reviewMode = 'posted', analyticAccountIds = null, useTaxableSupplyDate = false, excludeTaxClosing = false, cashBasis = false } = {}) {
   const range = expressionPeriod(db, dateScope, period, companyId);
   let items = journalItems(db, {
     ...range,
@@ -259,6 +259,7 @@ function scopedExpressionItems(db, report, period, companyId, { dateScope = 'str
     reviewMode,
     includeClosing: !report.exclude_closing,
     ...(useTaxableSupplyDate ? { useTaxableSupplyDate: true } : {}),
+    ...(cashBasis ? { cashBasis: true } : {}),
   });
   if (excludeTaxClosing) items = items.filter(isNonTaxSettlementItem);
   if (!analyticAccountIds?.length) return items;
@@ -268,13 +269,13 @@ function scopedExpressionItems(db, report, period, companyId, { dateScope = 'str
 }
 
 /** Compute raw ledger balances (debit minus credit) per account ID for a report period and date scope. */
-export function periodAccountBalances(db, report, period, { companyIds, analyticAccountIds, reviewMode = 'posted', dateScope = 'strict_range' } = {}) {
+export function periodAccountBalances(db, report, period, { companyIds, analyticAccountIds, reviewMode = 'posted', dateScope = 'strict_range', cashBasis = false } = {}) {
   const result = new Map();
   for (const companyId of companyIds ?? [report.company_id ?? 1]) {
     const scopedDb = db?.settings?.current_company_id === companyId
       ? db
       : { ...db, settings: { ...db.settings, current_company_id: companyId } };
-    const items = scopedExpressionItems(scopedDb, report, period, companyId, { dateScope, reviewMode, analyticAccountIds });
+    const items = scopedExpressionItems(scopedDb, report, period, companyId, { dateScope, reviewMode, analyticAccountIds, cashBasis });
     for (const row of balances(scopedDb, items)) {
       result.set(row.account.id, round((result.get(row.account.id) ?? 0) + row.balance));
     }
@@ -373,6 +374,7 @@ export function evaluateStoredReport(db, report, period, options = {}) {
             analyticAccountIds: options.analyticAccountIds,
             useTaxableSupplyDate: Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate),
             excludeTaxClosing: Boolean(options.excludeTaxClosing || period?.excludeTaxClosing),
+            cashBasis: Boolean(options.cashBasis || period?.cashBasis),
           });
           if (options.weight) items = weighted(items, options.weight);
           if (expr.engine === 'domain') items = items.filter(domainPredicate(scopedDb, expr.formula, companyId));

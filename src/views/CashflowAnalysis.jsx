@@ -7,9 +7,8 @@ import { t } from '../i18n.js';
 import { isoDate, today } from '../models/common.js';
 import { cashflowAnalysis } from '../models/reports.js';
 import { useDb } from '../store.js';
-import { money } from '../ui.jsx';
 import { downloadXlsx } from '../xlsx.js';
-import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 
 const measures = ['Inflow', 'Outflow', 'Net'];
 const measureKeys = ['inflow', 'outflow', 'net'];
@@ -20,6 +19,8 @@ export function CashflowAnalysis() {
   const tableRef = useRef(null);
   const [companyId, setCompanyId] = useState('all');
   const { companyDb: db, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId);
+  const fmtMoney = reportMoney(db, selectedCompany);
+  const negativeFormat = companyNegativeFormat(db, selectedCompany);
   const [to, setTo] = useState(today);
   const [from, setFrom] = useState(() => {
     const date = new Date();
@@ -50,7 +51,7 @@ export function CashflowAnalysis() {
   const printCompanies = (selectedCompany === 'all' ? companies : companies.filter ( (company) => company.id === Number(selectedCompany))).map((company) => documentCompany(sourceDb, { company_id: company.id })).filter(Boolean);
   const exportXlsx = () => {
     if (!tableRef.current) return;
-    downloadXlsx('cashflow_analysis.xlsx', tableRef.current, { sheetName: t('Cashflow Analysis') });
+    downloadXlsx('cashflow_analysis.xlsx', tableRef.current, { sheetName: t('Cashflow Analysis'), negativeFormat });
   };
   const controls = <div className="control-panel"><h1 className="cp-title">{t('Cashflow Analysis')}</h1>
       <label>{t('From')} <input type="date" value={from} onChange={(event) => { setFrom(event.target.value); setDrillSel(null); }} /></label>
@@ -80,7 +81,7 @@ export function CashflowAnalysis() {
           {cells.map(({ amount, journalId, measure, hasSums, sums }) => {
             const isSelected = drillSel?.month === row.month && drillSel?.journalId === journalId && drillSel?.measure === measure;
             const cellKey = `${journalId ?? 'all'}-${measure}`;
-            const text = money(amount);
+            const text = fmtMoney(amount);
             const hasDrill = hasSums && (amount !== 0 || (measure === 'net' && (sums.inflow !== 0 || sums.outflow !== 0)));
             return <td key={cellKey} className="num">
               {!isPrinting && hasDrill
@@ -120,7 +121,7 @@ export function CashflowAnalysis() {
                   <td>{line.date}</td>
                   <td>{read(db, 'account.journal', line.journal_id)?.name}</td>
                   <td><a href={`#/accounting/bank/${id}`}>{line.payment_ref}</a></td>
-                  <td className="num">{money(amount)}</td>
+                  <td className="num">{fmtMoney(amount)}</td>
                 </tr>
               );
             })}

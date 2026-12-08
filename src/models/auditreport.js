@@ -4,14 +4,17 @@ import { today } from './common.js';
 import { configurableReport, findStatementReport } from './configurableReports.js';
 import { currentCompany, documentCompany } from './company.js';
 import { LANGUAGES, lang as currentUiLang, t } from '../i18n.js';
-import { round } from '../money.js';
+import { companyNegativeFormat, round } from '../money.js';
 import { downloadCsv, htmlToText } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { renderTemplate } from './mailing.js';
 import { isValidEmailAddress } from './invoiceSend.js';
 
-function formatMoney(n) {
-  return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function formatMoney(n, negativeFormat = 'minus') {
+  const num = Number(n || 0);
+  const formatted = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (num < 0) return negativeFormat === 'parentheses' ? `(${formatted})` : `-${formatted}`;
+  return formatted;
 }
 
 /** Render HTML tables for Balance Sheet and Profit and Loss scoped to the given period and company. */
@@ -71,12 +74,12 @@ function residualAccountRows(rows, index, columns) {
     .filter((acc) => acc.values.some((v) => v !== 0));
 }
 
-function renderReportTable(title, reportData, tableClass, valueHeader) {
+function renderReportTable(title, reportData, tableClass, valueHeader, negativeFormat = 'minus') {
   const columns = reportData.columns?.length ? reportData.columns : ['balance'];
   const headers = columns.map((col) => (columns.length === 1 && col === 'balance' ? valueHeader : COLUMN_LABELS[col] ?? col));
   const colCount = 1 + columns.length;
   const valueCells = (values) => columns
-    .map((_, idx) => `<td class="text-right">${formatMoney(values?.[idx] ?? 0)}</td>`)
+    .map((_, idx) => `<td class="text-right">${formatMoney(values?.[idx] ?? 0, negativeFormat)}</td>`)
     .join('');
 
   const rows = reportData.rows || [];
@@ -161,10 +164,12 @@ function annualReportExportData(db, r) {
 }
 
 export function exportAnnualReportXlsx(db, r) {
+  const current = read(db, 'audit.report', r.id) ?? r;
+  const negativeFormat = companyNegativeFormat(db, current?.company_id ?? (db ? currentCompany(db) : 1));
   const { rows, baseName } = annualReportExportData(db, r);
   const maxCols = rows.reduce((m, row) => Math.max(m, row.length), 1);
   const columnTypes = ['text', ...Array(Math.max(0, maxCols - 1)).fill('number')];
-  return downloadXlsx(`${baseName}.xlsx`, rows, { sheetName: 'Annual Report', columnTypes });
+  return downloadXlsx(`${baseName}.xlsx`, rows, { sheetName: 'Annual Report', columnTypes, negativeFormat });
 }
 
 export function exportAnnualReportCsv(db, r) {
@@ -213,10 +218,11 @@ export function annualReportSections(db, { start_date, end_date, company_id, sec
 }
 
 export function renderAnnualReportHtml(db, { start_date, end_date, company_id, section_ids }) {
+  const negativeFormat = companyNegativeFormat(db, company_id ?? (db ? currentCompany(db) : 1));
   const content = annualReportSections(db, { start_date, end_date, company_id, section_ids }).map((section) => {
     if (section.type === 'note') return `<table class="report-table"><tbody><tr><td>${escapeHtml(section.note ?? '').replace(/\n/g, '<br>')}</td></tr></tbody></table>`;
     const tableClass = section.kind === 'balance' ? 'balance-sheet-table' : section.kind === 'pnl' ? 'pnl-table' : '';
-    return renderReportTable(section.name, section.data, tableClass, section.kind === 'balance' ? 'Balance' : 'Total');
+    return renderReportTable(section.name, section.data, tableClass, section.kind === 'balance' ? 'Balance' : 'Total', negativeFormat);
   }).join('\n\n');
   return `<div class="annual-report-body">\n${content}\n</div>`;
 }

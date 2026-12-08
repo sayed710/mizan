@@ -35,6 +35,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.invoice_pdf_report_id, 'invoices');
   assert.equal(company.invoice_mail_template_id, null);
   assert.equal(company.extract_in_invoice_digitalization_mode, 'auto_send');
+  assert.equal(company.account_reports_negative_format, 'minus');
   const whPayableAcc = db.records['account.account'].find((a) => a.code === '251200');
   assert.ok(whPayableAcc);
   assert.equal(whPayableAcc.name, 'Withholding Tax Payable');
@@ -78,6 +79,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 invoice_pdf_report_id: _pr,
                 invoice_mail_template_id: _mt,
                 extract_in_invoice_digitalization_mode: _dm,
+                account_reports_negative_format: _nf,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
               : db.records[key],

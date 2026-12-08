@@ -6,6 +6,7 @@ import { paymentJournal, partnerAccount } from './ledger.js';
 import { expenseDebits, expenseReportJournal } from './expense-accounts.js';
 
 import { employeeFor } from './actor.js';
+import { reportFilterAccessError } from './reportRecords.js';
 
 export { setActor, currentActor, employeeFor } from './actor.js';
 
@@ -226,6 +227,8 @@ const countryWriteRule = (_db, before, after, ctx) => deciding(ctx) && (!before 
   ? 'Only administrators can change countries and states'
   : null;
 
+const reportFilterRule = (_db, before, r, ctx) => reportFilterAccessError(before, r, ctx);
+
 /** Server-side authorization rules per model: (db, stored, after, { isAdmin, login, name }) => error or null. */
 export const authorityRules = {
   'res.country': countryWriteRule,
@@ -237,6 +240,7 @@ export const authorityRules = {
   'account.analytic.line': timesheetRule,
   'approval.request': requestRule,
   'hr.employee': employeeRule,
+  'account.report.filter': reportFilterRule,
 };
 
 /** Rules for deleting a stored record: (db, stored, { isAdmin, login, name }) => error or null. */
@@ -246,4 +250,5 @@ export const authorityDeleteRules = {
   'hr.leave': leaveDeleteRule,
   'hr.leave.allocation': leaveDeleteRule,
   'approval.request': (_db, stored, ctx) => deciding(ctx) && requestStatus(stored) !== 'new' ? 'Submitted or decided approval requests cannot be deleted' : null,
+  'account.report.filter': (_db, stored, ctx) => reportFilterAccessError(stored, null, ctx, { deleting: true }),
 };

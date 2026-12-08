@@ -1,4 +1,4 @@
-import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
 import { downloadCsv, tableToRows } from '../csv.js';
 import { useRef, useState } from 'react';
 import { read } from '../orm.js';
@@ -8,7 +8,7 @@ import { accountInCompany, currentCompany, documentCompany } from '../models/com
 import { rateAt } from '../models/currency.js';
 import { foreignBalanceReport, revalueForeignBalances } from '../models/closing.js';
 import { commit, getDb, useDb } from '../store.js';
-import { display, money } from '../ui.jsx';
+import { display } from '../ui.jsx';
 import { t } from '../i18n.js';
 import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
@@ -72,10 +72,12 @@ export function UnrealizedCurrencies() {
       setPosting(false);
     }
   };
+  const negativeFormat = companyNegativeFormat(db, selectedCompany);
+  const fmtMoney = reportMoney(db, selectedCompany);
   const exportXlsx = () => {
     if (!tableRef.current) return;
     const columnTypes = ['text', 'text', 'text', 'text', 'text', 'number', 'rate', 'number', 'number', 'number'];
-    downloadXlsx('unrealized_currencies.xlsx', tableRef.current, { sheetName: t('Unrealized Currencies'), columnTypes });
+    downloadXlsx('unrealized_currencies.xlsx', tableRef.current, { sheetName: t('Unrealized Currencies'), columnTypes, negativeFormat });
   };
   const controls = (
     <div className="control-panel">
@@ -122,7 +124,7 @@ export function UnrealizedCurrencies() {
         </select></label>)}
         <h3>{t('Preview')}</h3>{previewError && <p role="alert">{t(previewError)}</p>}
         {!previewError && !preview.length && <p className="muted">{t('No adjustment lines to post.')}</p>}
-        {preview.length > 0 && <table className="list"><thead><tr><th>{t('Account')}</th><th className="num">{t('Debit')}</th><th className="num">{t('Credit')}</th></tr></thead><tbody>{preview.flatMap((move) => move.line_ids.map((line, i) => { const acc = read(db, 'account.account', line.account_id); return <tr key={`${move.id}-${i}`}><td>{acc?.code ? `${acc.code} ${acc.name}` : acc?.name}</td><td className="num">{money(line.debit, wizardCurrency?.name, wizardCurrency)}</td><td className="num">{money(line.credit, wizardCurrency?.name, wizardCurrency)}</td></tr>; }))}</tbody></table>}
+        {preview.length > 0 && <table className="list"><thead><tr><th>{t('Account')}</th><th className="num">{t('Debit')}</th><th className="num">{t('Credit')}</th></tr></thead><tbody>{preview.flatMap((move) => move.line_ids.map((line, i) => { const acc = read(db, 'account.account', line.account_id); return <tr key={`${move.id}-${i}`}><td>{acc?.code ? `${acc.code} ${acc.name}` : acc?.name}</td><td className="num">{fmtMoney(line.debit, wizardCurrency?.name, wizardCurrency)}</td><td className="num">{fmtMoney(line.credit, wizardCurrency?.name, wizardCurrency)}</td></tr>; }))}</tbody></table>}
         <button type="button" className="btn primary" disabled={!!previewError || !preview.length || posting} onClick={post}>{t('Post')}</button> <button type="button" className="btn" onClick={() => setWizard(null)}>{t('Cancel')}</button>
       </div></div>}
       {!error && (
@@ -137,11 +139,11 @@ export function UnrealizedCurrencies() {
               <td>{read(db, 'res.partner', row.partner_id)?.name ?? '—'}</td>
               <td>{read(db, 'account.account', row.account_id)?.name ?? row.account}{!isPrinting && <> <button type="button" className="link no-export" onClick={() => setExcluded((prev) => (prev.includes(row.account_id) ? prev : [...prev, row.account_id]))}>{t('Exclude Account')}</button></>}</td>
               <td>{currency?.name}</td>
-              <td className="num">{money(row.residual ?? row.foreign, currency?.name ?? null, currency ?? null)}</td>
+              <td className="num">{fmtMoney(row.residual ?? row.foreign, currency?.name ?? null, currency ?? null)}</td>
               <td className="num rate">{display(db, RATE_FIELD, rate)}</td>
-              <td className="num">{money(row.booked)}</td>
-              <td className="num">{money(row.value ?? row.booked + row.difference)}</td>
-              <td className="num">{money(row.difference)}</td>
+              <td className="num">{fmtMoney(row.booked)}</td>
+              <td className="num">{fmtMoney(row.value ?? row.booked + row.difference)}</td>
+              <td className="num">{fmtMoney(row.difference)}</td>
             </tr>;
           })}</tbody>
         </table></div>

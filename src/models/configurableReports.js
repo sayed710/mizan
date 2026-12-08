@@ -1,6 +1,6 @@
 import { accountInCompany } from './account-company.js';
 import { evaluateStoredReport, matchesReportAccount } from './reportEngine.js';
-import { FIGURE_TYPE_OPTIONS, reportRecordModels, validateReportColumn } from './reportRecords.js';
+import { FIGURE_TYPE_OPTIONS, isValidReportLineAction, REPORT_LINE_ACTION_OPTIONS, REPORT_LINE_SPLIT_SIDES, reportRecordModels, validateReportColumn } from './reportRecords.js';
 import { create, read, unlink, write } from '../orm.js';
 import { translate } from '../i18n.js';
 import { countryIdFor, countryReferenceError } from './country.js';
@@ -234,6 +234,12 @@ function reportError(db, before, report, _ctx, vals) {
     for (const line of report.line_ids) {
       if (!String(line.name ?? '').trim() || !codePattern.test(line.code ?? '')) throw new Error('Each report line needs a name and a valid code');
       if (lines.has(line.code)) throw new Error(`Duplicate report line code: ${line.code}`);
+      if (line.horizontal_split_side != null && line.horizontal_split_side !== '' && !['left', 'right'].includes(line.horizontal_split_side)) {
+        throw new Error('Select a valid horizontal split side');
+      }
+      if (!isValidReportLineAction(line.action_id)) {
+        throw new Error('Select an existing target route for the report line action');
+      }
       lines.set(line.code, { ...line, parsed: parseFormula(line.formula) });
     }
     for (const line of lines.values()) {
@@ -451,11 +457,12 @@ export function targetCompanyIds(db, report, group, options) {
   return [report.company_id];
 }
 
-function resolveReportItems(db, report, period, companies, { analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing } = {}) {
+function resolveReportItems(db, report, period, companies, { analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis } = {}) {
   const effective = effectiveReportPeriod(report, period);
   const modeFilter = reviewMode ? { reviewMode } : {};
   const dateFilter = (useTaxableSupplyDate || period?.useTaxableSupplyDate) ? { useTaxableSupplyDate: true } : {};
-  const raw = companies.flatMap((companyId) => journalItems(db, { ...effective, company_id: companyId, ...modeFilter, ...dateFilter }));
+  const cashFilter = (cashBasis || period?.cashBasis) ? { cashBasis: true } : {};
+  const raw = companies.flatMap((companyId) => journalItems(db, { ...effective, company_id: companyId, ...modeFilter, ...dateFilter, ...cashFilter }));
   let scoped = report.exclude_closing ? raw.filter((item) => !item.is_closing) : raw;
   if (excludeTaxClosing || period?.excludeTaxClosing) scoped = scoped.filter(isNonTaxSettlementItem);
   if (!analyticAccountIds?.length) return scoped;
@@ -502,12 +509,13 @@ function applyEarningsOffsets(db, offsets, net, targetAccounts) {
   return net;
 }
 
-function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode, excludeTaxClosing = false, useTaxableSupplyDate = false } = {}) {
+function computeEarningsSummary(db, report, period, weight, companies, { analyticAccountIds, reviewMode, excludeTaxClosing = false, useTaxableSupplyDate = false, cashBasis = false } = {}) {
   const effective = effectiveReportPeriod(report, period);
   const reportDate = effective.to || today();
   const includeClosing = !report.exclude_closing;
   const modeFilter = reviewMode ? { reviewMode } : {};
   const dateFilter = (useTaxableSupplyDate || period?.useTaxableSupplyDate) ? { useTaxableSupplyDate: true } : {};
+  const cashFilter = (cashBasis || period?.cashBasis) ? { cashBasis: true } : {};
   const excludeTax = Boolean(excludeTaxClosing || period?.excludeTaxClosing);
   let currentYear = 0;
   let priorYears = 0;
@@ -516,8 +524,8 @@ function computeEarningsSummary(db, report, period, weight, companies, { analyti
   const offsetOpts = { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax };
   for (const cId of companies) {
     const yearStart = fiscalYearStart(db, reportDate, cId);
-    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter, ...dateFilter };
-    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter, ...dateFilter };
+    const currentFilter = { ...effective, company_id: cId, from: yearStart, to: reportDate, ...modeFilter, ...dateFilter, ...cashFilter };
+    const priorFilter = { ...effective, company_id: cId, from: '', to: addDays(yearStart, -1), ...modeFilter, ...dateFilter, ...cashFilter };
     const current = profitAndLoss(db, currentFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
     const prior = profitAndLoss(db, priorFilter, { includeClosing, weight, analyticAccountIds, excludeTaxClosing: excludeTax });
     addEarningsAccounts(currentAccounts, current.detail);
@@ -586,7 +594,8 @@ export function configurableReportLegacy(db, report, period, group = null, optio
   const reviewMode = reportReviewMode(period, options);
   const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
   const excludeTaxClosing = Boolean(options.excludeTaxClosing || period?.excludeTaxClosing);
-  const items = resolveReportItems(evalDb, report, period, companies, { analyticAccountIds: analyticIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing });
+  const cashBasis = Boolean(options.cashBasis || period?.cashBasis);
+  const items = resolveReportItems(evalDb, report, period, companies, { analyticAccountIds: analyticIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis });
   const reportColumns = options.reportColumns ?? (report.id != null ? reportColumnsFor(db, report.id) : []);
   const hasReportColumns = reportColumns.length > 0;
   const columns = hasReportColumns
@@ -611,7 +620,7 @@ export function configurableReportLegacy(db, report, period, group = null, optio
       bucket,
       accountRows: balances(evalDb, weightedItems),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate }) : null,
+      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate, cashBasis }) : null,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));
@@ -728,13 +737,14 @@ export function configurableReport(db, report, period, group = null, options = {
   const reviewMode = reportReviewMode(period, options);
   const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
   const excludeTaxClosing = Boolean(options.excludeTaxClosing || period?.excludeTaxClosing);
-  const items = resolveReportItems(db, report, period, companies, { analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing });
+  const cashBasis = Boolean(options.cashBasis || period?.cashBasis);
+  const items = resolveReportItems(db, report, period, companies, { analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis });
   const columns = hasReportColumns
     ? reportColumns.map((col) => col.expression_label)
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const evalColumns = hasReportColumns ? ['balance'] : columns;
   const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: options.analyticAccountIds }) : [{ key: 'all', label: '', weight: () => 1 }];
-  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, deferHideIfZero: true, includeAccountBreakdown: true };
+  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true };
   const caches = buckets.map(() => new Map());
   const evaluated = buckets.map((bucket, index) => evalColumns.map((column, colIdx) => evaluateStoredReport(db, report, period, { ...evalOptions, column, itemCache: caches[index], weight: group ? bucket.weight : null, skipValidation: index > 0 || colIdx > 0 })));
   const rawLines = evaluated[0]?.[0] ?? evaluateStoredReport(db, report, period, evalOptions);
@@ -845,7 +855,7 @@ export function scaledReportAmount(value, unit = 'decimals') {
 }
 
 /** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
-export function formatReportColumnValue(value, column = {}, { unit = 'decimals', currency = null, currencyCode = null, lang = 'en', formatMonetary = null } = {}) {
+export function formatReportColumnValue(value, column = {}, { unit = 'decimals', currency = null, currencyCode = null, lang = 'en', formatMonetary = null, negativeFormat = 'minus' } = {}) {
   if (value == null || value === '') return '';
   const figureType = column?.figure_type ?? 'monetary';
   if (column?.blank_if_zero) {
@@ -854,26 +864,37 @@ export function formatReportColumnValue(value, column = {}, { unit = 'decimals',
   }
   const tr = (label) => translate(label, lang);
   const locale = lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US';
+  const formatNegative = (positiveText) => (negativeFormat === 'parentheses' ? `(${positiveText})` : `-${positiveText}`);
   switch (figureType) {
     case 'monetary': {
       const num = Number(value);
       if (!Number.isFinite(num)) return String(value);
-      if (unit !== 'decimals') return scaledReportAmount(num, unit).toLocaleString();
-      return formatMonetary ? formatMonetary(num, currencyCode, currency) : formatCurrency(num, currency, currencyCode ?? currency?.name);
+      if (unit !== 'decimals') {
+        const scaled = scaledReportAmount(num, unit);
+        const absText = Math.abs(scaled).toLocaleString();
+        return scaled < 0 ? formatNegative(absText) : absText;
+      }
+      return formatMonetary ? formatMonetary(num, currencyCode, currency) : formatCurrency(num, currency, currencyCode ?? currency?.name, { negativeFormat });
     }
     case 'percentage': {
       const num = Number(value);
       if (!Number.isFinite(num)) return String(value);
       const pct = Math.round(num * 100) / 100;
-      return `${pct.toLocaleString('en-US', { maximumFractionDigits: 2 })}${tr('%')}`;
+      const absText = `${Math.abs(pct).toLocaleString('en-US', { maximumFractionDigits: 2 })}${tr('%')}`;
+      return pct < 0 ? formatNegative(absText) : absText;
     }
     case 'integer': {
       const num = Number(value);
-      return Number.isFinite(num) ? Math.round(num).toLocaleString('en-US') : String(value);
+      if (!Number.isFinite(num)) return String(value);
+      const rounded = Math.round(num);
+      const absText = Math.abs(rounded).toLocaleString('en-US');
+      return rounded < 0 ? formatNegative(absText) : absText;
     }
     case 'float': {
       const num = Number(value);
-      return Number.isFinite(num) ? num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(value);
+      if (!Number.isFinite(num)) return String(value);
+      const absText = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return num < 0 ? formatNegative(absText) : absText;
     }
     case 'date': {
       const iso = String(value).slice(0, 10);
@@ -944,9 +965,102 @@ export function resolveCompositeSectionTarget(db, report, activeSection = null) 
     filter_growth_comparison: report.filter_growth_comparison,
     filter_line_comparison: report.filter_line_comparison,
     filter_hierarchy: report.filter_hierarchy,
+    filter_cash_basis: report.filter_cash_basis,
+    search_bar: report.search_bar,
+    filter_aml_ir_filters: report.filter_aml_ir_filters,
+    allow_foreign_vat: report.allow_foreign_vat,
     use_fiscal_periods: report.use_fiscal_periods,
   };
   return { effectiveReport, effectiveColumns };
+}
+
+/** Filter displayed report lines by name/code (and account rows), keeping ancestor parents of matching lines visible. */
+export function filterReportLinesBySearch(rows, query, translateFn = (s) => s) {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q || !Array.isArray(rows)) return rows ?? [];
+  const byId = new Map(rows.filter((r) => r.id != null).map((r) => [r.id, r]));
+  const byCode = new Map(rows.filter((r) => r.code).map((r) => [r.code, r]));
+  const kept = new Set();
+  const matchedLineKeys = new Set();
+  const markWithParents = (row) => {
+    let cur = row;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      kept.add(cur);
+      cur = cur.id != null && cur.parent_id != null
+        ? byId.get(cur.parent_id)
+        : (cur.parent_code ? byCode.get(cur.parent_code) : null);
+    }
+  };
+  for (const row of rows) {
+    const lineMatch = [row.name, translateFn(row.name ?? ''), row.code, row.inline_code]
+      .some((v) => String(v ?? '').toLowerCase().includes(q));
+    const accountMatches = (row.accountRows ?? []).some((acc) => (
+      `${acc.account?.code ?? ''} ${acc.account?.name ?? ''}`.toLowerCase().includes(q)
+    ));
+    if (lineMatch || accountMatches) {
+      if (lineMatch) matchedLineKeys.add(row.code || `line:${row.id}`);
+      markWithParents(row);
+    }
+  }
+  return rows
+    .filter((row) => kept.has(row))
+    .map((row) => {
+      const key = row.code || `line:${row.id}`;
+      if (matchedLineKeys.has(key) || !(row.accountRows ?? []).length) return row;
+      return {
+        ...row,
+        accountRows: row.accountRows.filter((acc) => `${acc.account?.code ?? ''} ${acc.account?.name ?? ''}`.toLowerCase().includes(q)),
+      };
+    });
+}
+
+/** Group report rows into left/right horizontal split columns (inheriting parent split side when unset). */
+export function splitReportRows(rows) {
+  if (!Array.isArray(rows) || !rows.length) return { hasSplit: false, left: [], right: [], unsplit: [] };
+  const byId = new Map(rows.filter((r) => r.id != null).map((r) => [r.id, r]));
+  const byCode = new Map(rows.filter((r) => r.code).map((r) => [r.code, r]));
+  const sideOf = (row) => {
+    let cur = row;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (cur.horizontal_split_side === 'left' || cur.horizontal_split_side === 'right') return cur.horizontal_split_side;
+      cur = cur.id != null && cur.parent_id != null
+        ? byId.get(cur.parent_id)
+        : (cur.parent_code ? byCode.get(cur.parent_code) : null);
+    }
+    return null;
+  };
+  const left = [];
+  const right = [];
+  const unsplit = [];
+  for (const row of rows) {
+    const side = sideOf(row);
+    if (side === 'left') left.push(row);
+    else if (side === 'right') right.push(row);
+    else unsplit.push(row);
+  }
+  return { hasSplit: left.length > 0 || right.length > 0, left, right, unsplit };
+}
+
+/** Saved report filters visible to `userLogin` for a report within `companyId`. */
+export function savedReportFiltersFor(db, { reportId = null, reportKey = '', companyId = 1, userLogin = null } = {}) {
+  const allCompanies = companyId === 'all' || companyId == null;
+  const allowedCompanies = allCompanies && Array.isArray(db?.settings?.allowed_company_ids) && db.settings.allowed_company_ids.length
+    ? new Set(db.settings.allowed_company_ids.map(Number))
+    : null;
+  const targetCompany = allCompanies ? null : Number(companyId);
+  return (db?.records?.['account.report.filter'] ?? [])
+    .filter((f) => {
+      if (!f || f.active === false) return false;
+      const rowCompany = f.company_id ?? 1;
+      return allCompanies ? (!allowedCompanies || allowedCompanies.has(rowCompany)) : rowCompany === targetCompany;
+    })
+    .filter((f) => (reportId != null && f.report_id === reportId) || (reportKey && f.report_key === reportKey))
+    .filter((f) => Boolean(f.is_shared) || !userLogin || f.user_login === userLogin)
+    .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')) || (a.id ?? 0) - (b.id ?? 0));
 }
 
 /** Compute period comparison columns, variances, and merged account drilldown rows for a configurable report. */
@@ -1122,6 +1236,10 @@ export const configurableReportModels = {
       filter_growth_comparison: { type: 'boolean', label: 'Growth Comparison' },
       filter_line_comparison: { type: 'boolean', label: 'Line Comparison' },
       filter_hierarchy: { type: 'selection', label: 'Account Parents', options: [['by_default', 'By Default'], ['optional', 'Optional'], ['never', 'Never']] },
+      filter_cash_basis: { type: 'boolean', label: 'Cash Basis' },
+      search_bar: { type: 'boolean', label: 'Search Bar' },
+      filter_aml_ir_filters: { type: 'boolean', label: 'Saved Filters' },
+      allow_foreign_vat: { type: 'boolean', label: 'Allow Foreign VAT' },
       exclude_closing: { type: 'boolean', label: 'Exclude Closing Entries' },
       sequence: { type: 'integer', label: 'Sequence' }, active: { type: 'boolean', label: 'Active' },
       show_debit: { type: 'boolean', label: 'Debit' }, show_credit: { type: 'boolean', label: 'Credit' },
@@ -1131,7 +1249,9 @@ export const configurableReportModels = {
         name: { type: 'char', label: 'Name' }, code: { type: 'char', label: 'Code' }, sequence: { type: 'integer', label: 'Sequence' },
         green_on_positive: { type: 'boolean', label: 'Is Growth Good when Positive' }, parent_code: { type: 'char', label: 'Parent Code' }, formula: { type: 'char', label: 'Formula' },
         sign: { type: 'integer', label: 'Sign' }, foldable: { type: 'boolean', label: 'Foldable' }, strong: { type: 'boolean', label: 'Emphasized' },
-      }, newLine: () => ({ name: '', code: '', sequence: 10, parent_code: '', formula: '', sign: 1, foldable: false, strong: false }) },
+        action_id: { type: 'selection', label: 'Action', options: REPORT_LINE_ACTION_OPTIONS },
+        horizontal_split_side: { type: 'selection', label: 'Horizontal Split Side', options: REPORT_LINE_SPLIT_SIDES },
+      }, newLine: () => ({ name: '', code: '', sequence: 10, parent_code: '', formula: '', sign: 1, foldable: false, strong: false, action_id: null, horizontal_split_side: null }) },
       root_report_id: {
         type: 'many2one',
         relation: 'account.report',
@@ -1201,7 +1321,7 @@ export const configurableReportModels = {
       active: true, kind: '', date_scope: 'range', default_opening_date_filter: 'this_year',
       filter_date_range: true, filter_unfold_all: true, filter_hide_0_lines: 'optional',
       filter_period_comparison: true, filter_growth_comparison: true, filter_line_comparison: true,
-      filter_hierarchy: 'optional', exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
+      filter_hierarchy: 'optional', filter_cash_basis: false, search_bar: false, filter_aml_ir_filters: false, allow_foreign_vat: false, exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
       allow_account_audit_status_on_lines: false,
       line_ids: [], root_report_id: null, section_report_ids: [], use_sections: false,
       availability_condition: 'always', country_id: null, use_fiscal_periods: true, currency_translation: 'cta',
@@ -1244,6 +1364,7 @@ export const configurableReportModels = {
         'account.report.line': (db.records['account.report.line'] ?? []).filter((line) => !ids.has(line.id)),
         'account.report.expression': (db.records['account.report.expression'] ?? []).filter((expr) => !ids.has(expr.report_line_id)),
         'account.report.column': (db.records['account.report.column'] ?? []).filter((col) => col.report_id !== report.id),
+        'account.report.filter': (db.records['account.report.filter'] ?? []).filter((flt) => flt.report_id !== report.id),
       } };
     },
     list: ['name', 'sequence', 'company_id'],
@@ -1254,7 +1375,7 @@ export const configurableReportModels = {
         ['root_report_id', 'availability_condition', 'country_id'],
         ['kind', 'date_scope', 'exclude_closing', 'use_fiscal_periods', 'currency_translation'],
         ['show_debit', 'show_credit', 'allow_account_audit_status_on_lines'],
-        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy'],
+        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy', 'filter_cash_basis', 'search_bar', 'filter_aml_ir_filters', 'allow_foreign_vat'],
       ],
       tabs: [
         { label: 'Report Lines', fields: ['line_ids'] },

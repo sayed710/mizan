@@ -17,7 +17,7 @@ const pct = (v) => (v == null ? '—' : `${v}%`);
 export function TrialBalance({ db, period, periods, companyId, analyticAccountIds, showInitialBalance = true, showEndBalance = true, hideZeroLines = false, groupBy = '', money: moneyProp }) {
   const fmtMoney = moneyProp ?? reportMoney(db, companyId);
   const company_id = companyId && companyId !== 'all' ? Number(companyId) : null;
-  const reports = (periods ?? [period]).map((p) => trialBalance(db, { ...p, reviewMode: period.reviewMode, company_id, analyticAccountIds, includeZeroRows: true }));
+  const reports = (periods ?? [period]).map((p) => trialBalance(db, { ...p, reviewMode: period.reviewMode, ...(period.cashBasis ? { cashBasis: true } : {}), company_id, analyticAccountIds, includeZeroRows: true }));
   const rowsByReport = reports.map((report) => new Map(report.rows.map((row) => [row.account.id, row])));
   const accounts = new Map(reports.flatMap((report) => report.rows.map((row) => [row.account.id, row.account])));
   const rows = [...accounts.values()].sort((a, b) => a.code.localeCompare(b.code));
@@ -42,7 +42,7 @@ export function TrialBalance({ db, period, periods, companyId, analyticAccountId
       </td>
       {rowsByReport.flatMap((byAccount, index) => {
         const row = byAccount.get(r.id);
-        return keys.map((key) => <td key={`${index}-${key}`} className="num"><a href={reportJournalItemsHref({ accountId: r.id, period: { ...(periods ?? [period])[index], reviewMode: period.reviewMode, journalIds: period.journalIds, analyticAccountIds }, companyId, column: key, trialOpening: key === 'initial' || key === 'end' })}>{fmtMoney(row?.[key] ?? 0)}</a></td>);
+        return keys.map((key) => <td key={`${index}-${key}`} className="num"><a href={reportJournalItemsHref({ accountId: r.id, period: { ...(periods ?? [period])[index], reviewMode: period.reviewMode, journalIds: period.journalIds, ...(period.cashBasis ? { cashBasis: true } : {}), analyticAccountIds }, companyId, column: key, trialOpening: key === 'initial' || key === 'end' })}>{fmtMoney(row?.[key] ?? 0)}</a></td>);
       })}
     </tr>
   );

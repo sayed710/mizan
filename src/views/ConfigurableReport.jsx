@@ -4,6 +4,7 @@ import {
   NUMERIC_FIGURE_TYPES,
   accountJournalItemsHref,
   compareConfigurableReport,
+  filterReportLinesBySearch,
   findStatementReport,
   formatReportColumnValue as formatColumnValue,
   isExpandableLine,
@@ -13,18 +14,20 @@ import {
   reportReviewMode,
   resolveCompositeSectionTarget,
   scaledReportAmount,
+  splitReportRows,
   targetCompanyIds,
 } from '../models/configurableReports.js';
+import { filterDbByFiscalPosition, foreignVatFiscalPositions } from '../models/finance.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
-import { commit, useDb } from '../store.js';
-import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus, isAuditReturn, setAccountAuditStatus } from '../models/taxreturn.js';
+import { useDb } from '../store.js';
 import { lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
 import { money } from '../ui.jsx';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
-import { CompanySelect, reportCompanyScope } from './reportCompany.jsx';
+import { CompanySelect, companyNegativeFormat, reportCompanyScope } from './reportCompany.jsx';
+import { SavedReportFilters } from './reportSavedFilters.jsx';
 import { MAX_PREVIOUS_PERIODS, periodsFor, selectedOptionIds } from './reportCompare.js';
 import { customPeriodError, reportPeriodRange } from './reportNavigation.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
@@ -102,27 +105,40 @@ export function linePercentage(value, base) {
   return value == null || base == null || base === 0 ? null : Math.round(value / base * 10000) / 100;
 }
 
-/** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
-export function formatReportColumnValue(value, column = {}, options = {}) {
-  return formatColumnValue(value, column, { lang: uiLang, formatMonetary: money, ...options });
+/** Format a scaled numeric cell value honoring negative number formatting. */
+function formatScaledNumber(value, negativeFormat = 'minus') {
+  if (value == null) return '';
+  const n = Number(value);
+  if (negativeFormat === 'parentheses' && Number.isFinite(n) && n < 0) {
+    return `(${Math.abs(n).toLocaleString()})`;
+  }
+  return n.toLocaleString();
 }
 
-function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive }) {
+/** Format a report cell value according to its account.report.column figure_type and blank_if_zero setting. */
+export function formatReportColumnValue(value, column = {}, options = {}) {
+  const negativeFormat = options.negativeFormat ?? 'minus';
+  const formatMonetary = options.formatMonetary ?? ((v, code, curr) => money(v, code, curr, { negativeFormat }));
+  return formatColumnValue(value, column, { lang: uiLang, ...options, negativeFormat, formatMonetary });
+}
+
+function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive, negativeFormat = 'minus' }) {
+  const fmtMoney = (v) => money(v, null, null, { negativeFormat });
   return (
     <>
       {values.map((value, index) => {
         const col = columnMeta?.[index];
         const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
         const text = col
-          ? formatReportColumnValue(value, col, { unit })
-          : (value == null ? '' : unit === 'decimals' ? money(value) : scaledReportAmount(value, unit).toLocaleString());
+          ? formatReportColumnValue(value, col, { unit, negativeFormat })
+          : (value == null ? '' : unit === 'decimals' ? fmtMoney(value) : formatScaledNumber(scaledReportAmount(value, unit), negativeFormat));
         return <td className={isNum ? 'num' : undefined} key={index}>{text}</td>;
       })}
       {lineComparison && <td className="num">{linePercentage(values[0], baseValue) == null ? '' : `${linePercentage(values[0], baseValue)}${t('%')}`}</td>}
       {showVariance && (
         <>
-          <td className="num">{variance?.amount == null ? '' : unit === 'decimals' ? money(variance.amount) : scaledReportAmount(variance.amount, unit).toLocaleString()}</td>
-          {showGrowth && <td className="num" style={variance?.amount == null || greenOnPositive == null ? undefined : { color: (variance.amount >= 0) === greenOnPositive ? 'green' : 'red' }}>{growthDisplay === 'amount' ? (variance?.amount == null ? '' : unit === 'decimals' ? money(variance.amount) : scaledReportAmount(variance.amount, unit).toLocaleString()) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)}</td>}
+          <td className="num">{variance?.amount == null ? '' : unit === 'decimals' ? fmtMoney(variance.amount) : formatScaledNumber(scaledReportAmount(variance.amount, unit), negativeFormat)}</td>
+          {showGrowth && <td className="num" style={variance?.amount == null || greenOnPositive == null ? undefined : { color: (variance.amount >= 0) === greenOnPositive ? 'green' : 'red' }}>{growthDisplay === 'amount' ? (variance?.amount == null ? '' : unit === 'decimals' ? fmtMoney(variance.amount) : formatScaledNumber(scaledReportAmount(variance.amount, unit), negativeFormat)) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)}</td>}
         </>
       )}
     </>
@@ -217,8 +233,16 @@ function sortReportRows(rows, colIdx, dir) {
 }
 
 /** Build structured CSV/XLSX rows from computed report data (preserving hierarchy indentation and numeric values). */
-export function configurableReportExportRows(data, openCodes = new Set(), unit = 'decimals') {
+export function configurableReportExportRows(data, openCodes = new Set(), unit = 'decimals', options = {}) {
   if (!data) return [];
+  const negativeFormat = options.negativeFormat ?? 'minus';
+  const formatCsvNegatives = Boolean(options.formatCsvNegatives);
+  const formatCsvNumber = (num, hasDecimals = true) => {
+    if (formatCsvNegatives && negativeFormat === 'parentheses' && Number.isFinite(num) && num < 0) {
+      return hasDecimals ? `(${Math.abs(num).toFixed(2)})` : `(${Math.abs(num)})`;
+    }
+    return num;
+  };
   const reversePeriods = Boolean(data.reversePeriods);
   const chunkSize = data.reportColumns?.length > 1 ? data.reportColumns.length : 1;
   const headers = displayPeriodChunks(data.headers, reversePeriods, chunkSize);
@@ -235,7 +259,7 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
     const col = columnMeta?.[index];
     if (!col) {
       const num = Number(v);
-      return Number.isFinite(num) ? scaledReportAmount(num, unit) : String(v);
+      return Number.isFinite(num) ? formatCsvNumber(scaledReportAmount(num, unit), unit === 'decimals') : String(v);
     }
     const figureType = col.figure_type ?? 'monetary';
     if (col.blank_if_zero) {
@@ -244,21 +268,24 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
     }
     if (figureType === 'monetary') {
       const num = Number(v);
-      return Number.isFinite(num) ? scaledReportAmount(num, unit) : String(v);
+      return Number.isFinite(num) ? formatCsvNumber(scaledReportAmount(num, unit), unit === 'decimals') : String(v);
     }
     if (figureType === 'integer') {
       const num = Number(v);
-      return Number.isFinite(num) ? Math.round(num) : String(v);
+      return Number.isFinite(num) ? formatCsvNumber(Math.round(num), false) : String(v);
     }
     if (figureType === 'float') {
       const num = Number(v);
-      return Number.isFinite(num) ? num : String(v);
+      return Number.isFinite(num) ? formatCsvNumber(num, true) : String(v);
     }
-    return formatReportColumnValue(v, col, { unit });
+    return formatReportColumnValue(v, col, { unit, negativeFormat });
   };
   const formatVariance = (variance) => (
     data.showVariance
-      ? [variance?.amount == null ? '' : scaledReportAmount(variance.amount, unit), ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? (variance?.amount == null ? '' : scaledReportAmount(variance.amount, unit)) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)] : [])]
+      ? [
+          variance?.amount == null ? '' : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals'),
+          ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? (variance?.amount == null ? '' : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals')) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)] : []),
+        ]
       : []
   );
   const indent = (depth, label) => `${'  '.repeat(Math.max(0, Number(depth) || 0))}${label}`;
@@ -287,19 +314,16 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
 }
 
 /** Render an editable account.report either by record ID or by standard statement kind ('pnl' / 'balance'). */
-export function ConfigurableReportPage({ id, statementKind = null, title = null, params = null, auditId = null }) {
+export function ConfigurableReportPage({ id, statementKind = null, title = null }) {
   const sourceDb = useDb();
-  const requestedAuditId = Number(auditId ?? params?.get?.('audit_id') ?? 0) || null;
-  const candidateAudit = requestedAuditId ? read(sourceDb, 'account.return', requestedAuditId) : null;
-  const auditRecord = candidateAudit && isAuditReturn(candidateAudit, sourceDb) ? candidateAudit : null;
   const initialReport = statementKind ? findStatementReport(sourceDb, statementKind) : (sourceDb.records['account.report'] ?? []).find((item) => item.id === Number(id));
   const initialFilter = initialReport?.default_opening_date_filter ?? (statementKind === 'balance' ? 'today' : 'this_year');
   const initialPeriodKey = ({ this_year: 'year', this_quarter: 'quarter', this_month: 'month', today: 'today', previous_month: 'previous_month', previous_quarter: 'previous_quarter', previous_year: 'previous_year' })[initialFilter] ?? 'year';
-  const [companyId, setCompanyId] = useState(() => (auditRecord ? String(auditRecord.company_id ?? 1) : 'all'));
+  const [companyId, setCompanyId] = useState('all');
   const [selectedReportId, setSelectedReportId] = useState(null);
   const [selectedSectionId, setSelectedSectionId] = useState(null);
   const [sortState, setSortState] = useState(null);
-  const [periodKey, setPeriodKey] = useState(() => (auditRecord ? 'custom' : initialPeriodKey));
+  const [periodKey, setPeriodKey] = useState(initialPeriodKey);
   const [comparison, setComparison] = useState('none');
   const [previousPeriods, setPreviousPeriods] = useState('1');
   const [periodOrder, setPeriodOrder] = useState('desc');
@@ -312,19 +336,22 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   const [includeUnposted, setIncludeUnposted] = useState(false);
   const [hideZeroLines, setHideZeroLines] = useState(initialReport?.filter_hide_0_lines === 'by_default');
   const [analyticAccountIds, setAnalyticAccountIds] = useState([]);
-  const [from, setFrom] = useState(() => auditRecord?.date_from || `${today().slice(0, 4)}-01-01`);
-  const [to, setTo] = useState(() => auditRecord?.date_to || (statementKind ? today() : `${today().slice(0, 4)}-12-31`));
+  const [from, setFrom] = useState(`${today().slice(0, 4)}-01-01`);
+  const [to, setTo] = useState(statementKind ? today() : `${today().slice(0, 4)}-12-31`);
   const [groupId, setGroupId] = useState('');
   const [openCodes, setOpenCodes] = useState(() => new Set());
   const [isPrinting, setIsPrinting] = useState(false);
   const [budgetIds, setBudgetIds] = useState([]);
+  const [cashBasis, setCashBasis] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [fiscalPositionId, setFiscalPositionId] = useState('all');
+  const [selectedFilterId, setSelectedFilterId] = useState('');
   const [pdfError, setPdfError] = useState('');
   const [pdfBusy, setPdfBusy] = useState(false);
-  const [auditError, setAuditError] = useState('');
 
   const { companyDb, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId, { allowAll: true });
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
-  const companyIds = statementKind ? selectedCompanyIds(companies, selectedCompany) : (auditRecord ? [auditRecord.company_id ?? 1] : null);
+  const companyIds = statementKind ? selectedCompanyIds(companies, selectedCompany) : null;
 
   const baseReport = statementKind
     ? (findStatementReport(companyDb, statementKind, primaryCompanyId) ?? findStatementReport(companyDb, statementKind))
@@ -420,8 +447,22 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
       }
     : companyDb;
 
-  const reportCompany = report.company_id ?? auditRecord?.company_id ?? 1;
+  const reportCompany = report.company_id ?? 1;
   const periodCompanyId = statementKind ? primaryCompanyId : reportCompany;
+  const activeCashBasis = Boolean(report.filter_cash_basis && cashBasis);
+  const negativeFormat = companyNegativeFormat(companyDb, statementKind ? selectedCompany : reportCompany);
+  const fmtMoney = (v) => money(v, null, null, { negativeFormat });
+  const foreignVatFps = report.allow_foreign_vat
+    ? (statementKind && selectedCompany === 'all'
+        ? foreignVatFiscalPositions(companyDb).filter((fp) => companyIds.every((cId) => !fp.company_id || fp.company_id === cId))
+        : foreignVatFiscalPositions(companyDb, periodCompanyId))
+    : [];
+  const activeFiscalPositionId = foreignVatFps.some((fp) => String(fp.id) === String(fiscalPositionId)) || fiscalPositionId === 'domestic'
+    ? String(fiscalPositionId)
+    : 'all';
+  const filteredDb = report.allow_foreign_vat && foreignVatFps.length > 0 && activeFiscalPositionId !== 'all'
+    ? filterDbByFiscalPosition(db, { company_id: periodCompanyId, fiscalPositionId: activeFiscalPositionId })
+    : db;
   const useFiscalPeriods = report.use_fiscal_periods !== false;
   const preset = periodKey.startsWith('previous_') ? periodKey.slice(9) : periodKey;
   const period = periodKey === 'custom' ? { from: report.filter_date_range === false ? '' : from, to }
@@ -448,7 +489,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   const group = hasGroupSelection ? (groups.find((g) => g.id === Number(groupId)) ?? null) : null;
   const groupSelectionError = hasGroupSelection && !group ? 'Horizontal group is not available for this report' : null;
   const analyticAccounts = search(companyDb, 'account.analytic.account').filter(
-    (a) => !a.company_id || (companyIds ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
+    (a) => !a.company_id || (statementKind ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
   );
   // Odoo's Profit and Loss "Budgets" option: budget and achievement columns next to the report amounts.
   // The budgets follow the selected companies: an all-company report shows every selected budget.
@@ -473,7 +514,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   if (!periodError && !previousPeriodError && !groupSelectionError) {
     try {
       data = compareConfigurableReport(
-        db,
+        filteredDb,
         effectiveReport,
         periods,
         period,
@@ -484,6 +525,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
           includeUnposted,
           hideZeroLines,
           includeZeroRows: Boolean(statementKind),
+          cashBasis: activeCashBasis,
           reportColumns: effectiveColumns,
           parentReportId: report.id,
           parentKind: report.kind,
@@ -494,7 +536,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
       data.lineComparison = comparison === 'report_line';
       data.reversePeriods = reversePeriods;
       data.baseValue = data.rows.find((line) => reportLineKey(line) === baseLine)?.values[0] ?? null;
-      if (hierarchy && report.filter_hierarchy !== 'never') data.hierarchyDb = db;
+      if (hierarchy && report.filter_hierarchy !== 'never') data.hierarchyDb = filteredDb;
     } catch (error) {
       console.error('Could not compute configurable report:', error, {
         reportId: report.id,
@@ -517,8 +559,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     }
     budgetError = budgetError ?? budgetColumns.find((budget) => budget.error)?.error ?? null;
   }
-  const allowAuditStatus = Boolean(auditRecord && (effectiveReport.allow_account_audit_status_on_lines || report.allow_account_audit_status_on_lines));
-  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError ?? (auditError || null);
+  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError;
   // The report lines, indexed by their code, resolve the budget of a formula line from its terms.
   const rowsByCode = new Map();
   for (const line of data?.rows ?? []) {
@@ -532,11 +573,12 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     if (expr?.engine !== 'account_codes') return null;
     const dateScope = expr.date_scope ?? (report.date_scope === 'cumulative' ? 'from_beginning' : 'strict_range');
     if (!rawBalancesCache.has(dateScope)) {
-      rawBalancesCache.set(dateScope, periodAccountBalances(db, report, period, {
+      rawBalancesCache.set(dateScope, periodAccountBalances(filteredDb, report, period, {
         companyIds: budgetCompanyIds,
         analyticAccountIds,
         reviewMode: budgetReviewMode,
         dateScope,
+        cashBasis: activeCashBasis,
       }));
     }
     return rawBalancesCache.get(dateScope);
@@ -627,9 +669,44 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   const activeSort = sortState && displayedColumnMeta?.[sortState.index]?.sortable
     ? { ...sortState, canonicalIndex: canonicalColIndices[sortState.index] }
     : null;
-  const displayedRows = data
+  const sortedRows = data
     ? (activeSort ? sortReportRows(data.rows, activeSort.canonicalIndex, activeSort.dir) : data.rows)
     : [];
+  const displayedRows = report.search_bar ? filterReportLinesBySearch(sortedRows, searchQuery, t) : sortedRows;
+  const searchOpenCodes = (() => {
+    const q = report.search_bar ? String(searchQuery ?? '').trim().toLowerCase() : '';
+    if (!q || !data) return new Set();
+    const matched = new Set();
+    const matchesAccount = (acc) => `${acc.account?.code ?? ''} ${acc.account?.name ?? ''}`.toLowerCase().includes(q);
+    for (const line of displayedRows) {
+      if (!isExpandableLine(line)) continue;
+      const lineKey = reportLineKey(line);
+      if ((line.accountRows ?? []).some(matchesAccount)) {
+        matched.add(lineKey);
+        if (data.hierarchyDb) {
+          const visit = (nodes) => {
+            let hasMatch = false;
+            for (const node of nodes) {
+              if (node.group) {
+                const groupMatch = visit(node.children);
+                if (groupMatch || `${node.group.code_prefix_start ?? ''} ${node.group.name ?? ''}`.toLowerCase().includes(q)) {
+                  matched.add(`${lineKey}:group:${node.group.id}`);
+                  hasMatch = true;
+                }
+              } else if (matchesAccount(node)) {
+                hasMatch = true;
+              }
+            }
+            return hasMatch;
+          };
+          visit(reportAccountHierarchy(data.hierarchyDb, line.accountRows));
+        }
+      }
+    }
+    return matched;
+  })();
+  const effectiveOpenCodes = searchOpenCodes.size ? new Set([...openCodes, ...searchOpenCodes]) : openCodes;
+  const splitRowsResult = splitReportRows(displayedRows);
   const toggleSort = (index) => {
     setSortState((prev) => {
       if (!prev || prev.index !== index) return { index, dir: 'asc' };
@@ -641,7 +718,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   const exportCsv = () => {
     if (!data) return;
     const baseName = statementKind || report.code || report.name || 'report';
-    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit));
+    downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, formatCsvNegatives: true }));
   };
 
   const exportXlsx = () => {
@@ -659,13 +736,13 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     ];
     downloadXlsx(
       `${String(baseName).toLowerCase().replace(/\s+/g, '_')}.xlsx`,
-      configurableReportExportRows({ ...data, rows: displayedRows }, openCodes, roundingUnit),
-      { sheetName, columnTypes },
+      configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat }),
+      { sheetName, columnTypes, negativeFormat },
     );
   };
 
   // The server builds the same rows the screen shows, from the same model functions and filters.
-  const pdfKind = statementKind ?? (['pnl', 'balance'].includes(report.kind) ? report.kind : null);
+  const pdfKind = statementKind ?? (['pnl', 'balance'].includes(report.kind) ? report.kind : 'configurable');
   // The "All companies" selection aggregates the same companies the screen shows.
   const pdfCompanyIds = statementKind && selectedCompany === 'all' ? companyIds : null;
   const downloadPdf = async () => {
@@ -685,13 +762,15 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
         analyticAccountIds,
         includeUnposted,
         reviewMode: includeUnposted ? 'all' : undefined,
+        cashBasis: activeCashBasis,
+        fiscalPositionId: report.allow_foreign_vat && foreignVatFps.length > 0 ? activeFiscalPositionId : null,
         periods: hasDateComparison ? periods : null,
         journalIds: targetJournalIds,
         hideZeroLines,
         includeZeroRows: Boolean(statementKind),
         groupId: group?.id ?? null,
         lang: uiLang,
-      }, `${pdfKind === 'balance' ? 'balance-sheet' : 'profit-and-loss'}.pdf`);
+      }, `${pdfKind === 'balance' ? 'balance-sheet' : pdfKind === 'pnl' ? 'profit-and-loss' : String(report.code || report.name || 'report').toLowerCase().replace(/\s+/g, '-')}.pdf`);
     } catch (error) {
       setPdfError(error?.message ?? t('Could not generate the PDF'));
     } finally {
@@ -892,6 +971,87 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
         {report.filter_hide_0_lines !== 'never' && <label className="inline-select">
           <input type="checkbox" checked={hideZeroLines} onChange={(e) => setHideZeroLines(e.target.checked)} /> {t('Hide lines at 0')}
         </label>}
+        {report.filter_cash_basis && <label className="inline-select">
+          <input type="checkbox" checked={cashBasis} onChange={(e) => setCashBasis(e.target.checked)} /> {t('Cash Basis')}
+        </label>}
+        {report.allow_foreign_vat && foreignVatFps.length > 0 && (
+          <label className="inline-select">
+            {t('Fiscal Position')}
+            <select aria-label={t('Fiscal Position')} value={activeFiscalPositionId} onChange={(e) => setFiscalPositionId(e.target.value)}>
+              <option value="all">{t('All')}</option>
+              <option value="domestic">{t('Domestic')}</option>
+              {foreignVatFps.map((fp) => (
+                <option key={fp.id} value={fp.id}>{fp.name} ({fp.foreign_vat})</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {report.search_bar && (
+          <input
+            type="search"
+            className="no-export"
+            aria-label={t('Search')}
+            placeholder={t('Search...')}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        )}
+        {report.filter_aml_ir_filters && (
+          <SavedReportFilters
+            db={sourceDb}
+            reportId={report.id}
+            companyId={statementKind ? selectedCompany : reportCompany}
+            selectedFilterId={selectedFilterId}
+            onSelectedChange={setSelectedFilterId}
+            currentOptions={{
+              periodKey,
+              from,
+              to,
+              includeUnposted,
+              hideZeroLines,
+              hierarchy,
+              cashBasis,
+              roundingUnit,
+              comparison,
+              previousPeriods,
+              periodOrder,
+              growthDisplay,
+              baseLine,
+              ledgerId,
+              journalIds,
+              analyticAccountIds,
+              groupId,
+              budgetIds,
+              selectedReportId,
+              selectedSectionId,
+              fiscalPositionId: activeFiscalPositionId,
+            }}
+            onApply={(opts) => {
+              if (!opts || typeof opts !== 'object') return;
+              if (opts.periodKey) setPeriodKey(opts.periodKey);
+              if (opts.from != null) setFrom(opts.from);
+              if (opts.to != null) setTo(opts.to);
+              if (opts.includeUnposted != null) setIncludeUnposted(Boolean(opts.includeUnposted));
+              if (opts.hideZeroLines != null) setHideZeroLines(Boolean(opts.hideZeroLines));
+              if (opts.hierarchy != null) setHierarchy(Boolean(opts.hierarchy));
+              if (opts.cashBasis != null) setCashBasis(Boolean(opts.cashBasis));
+              if (opts.roundingUnit) setRoundingUnit(opts.roundingUnit);
+              if (opts.comparison) setComparison(opts.comparison);
+              if (opts.previousPeriods != null) setPreviousPeriods(String(opts.previousPeriods));
+              if (opts.periodOrder) setPeriodOrder(opts.periodOrder);
+              if (opts.growthDisplay) setGrowthDisplay(opts.growthDisplay);
+              if (opts.baseLine != null) setBaseLine(String(opts.baseLine));
+              if (opts.ledgerId != null) setLedgerId(String(opts.ledgerId));
+              if (Array.isArray(opts.journalIds)) setJournalIds(opts.journalIds);
+              if (Array.isArray(opts.analyticAccountIds)) setAnalyticAccountIds(opts.analyticAccountIds);
+              if (opts.groupId != null) setGroupId(String(opts.groupId));
+              if (Array.isArray(opts.budgetIds)) setBudgetIds(opts.budgetIds);
+              if ('selectedReportId' in opts) setSelectedReportId(opts.selectedReportId ?? null);
+              if ('selectedSectionId' in opts) setSelectedSectionId(opts.selectedSectionId ?? null);
+              if (opts.fiscalPositionId) setFiscalPositionId(String(opts.fiscalPositionId));
+            }}
+          />
+        )}
         <span className="spacer" />
         {report.filter_unfold_all !== false && <ReportFoldAll keys={expandableCodes} open={openCodes} onToggle={() => setOpenCodes((prev) => toggleAllReportFolds(prev, expandableCodes))} />}
         {pdfKind && <button type="button" className="btn sm" disabled={!data || pdfBusy} onClick={downloadPdf}>{t('PDF')}</button>}
@@ -918,15 +1078,6 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
       controls={controls}
       onBack={() => setIsPrinting(false)}
     >
-      {auditRecord && (
-        <div className="audit-report-banner no-print">
-          <span>
-            <strong>{auditRecord.name}</strong>
-            {auditRecord.date_from && auditRecord.date_to ? ` · ${auditRecord.date_from} → ${auditRecord.date_to}` : ''}
-          </span>
-          <a className="btn sm" href={`#/open/account.return/${auditRecord.id}`}>{t('Back to Working File')}</a>
-        </div>
-      )}
       {sections.length > 0 && (
         <div className="tabs no-print" role="tablist" aria-label={t('Sections')}>
           {sections.map((section) => (
@@ -947,172 +1098,156 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
           ))}
         </div>
       )}
-      {data && (
-        <div className="list-wrap">
-          <table className="list report">
-            <thead>
-              <tr>
-                <th>{t('Report Lines')}</th>
-                {displayedHeaders.map((header, index) => {
-                  const col = displayedColumnMeta?.[index];
-                  const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
-                  const label = data.rawHeaders ? t(header) : header.split(' ').map((part) => t(part)).join(' ');
-                  const sortedDir = activeSort?.index === index ? activeSort.dir : null;
+      {data && (() => {
+        const renderReportTable = (tableRows, tableKey = 'main') => (
+          <div className="list-wrap" key={tableKey}>
+            <table className="list report">
+              <thead>
+                <tr>
+                  <th>{t('Report Lines')}</th>
+                  {displayedHeaders.map((header, index) => {
+                    const col = displayedColumnMeta?.[index];
+                    const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
+                    const label = data.rawHeaders ? t(header) : header.split(' ').map((part) => t(part)).join(' ');
+                    const sortedDir = activeSort?.index === index ? activeSort.dir : null;
+                    return (
+                      <th className={isNum ? 'num' : undefined} key={index} aria-sort={col?.sortable ? (sortedDir === 'asc' ? 'ascending' : sortedDir === 'desc' ? 'descending' : 'none') : undefined}>
+                        {col?.sortable
+                          ? <button type="button" className="link" onClick={() => toggleSort(index)}>{label}{sortedDir === 'asc' ? ' ↑' : sortedDir === 'desc' ? ' ↓' : ''}</button>
+                          : label}
+                      </th>
+                    );
+                  })}
+                  {[...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
+                    <th className="num" key={`extra-${index}`}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
+                  ))}
+                  {budgetColumns.map((budget) => (
+                    <Fragment key={`budget-${budget.id}`}>
+                      <th className="num">{t('Budget')} {budget.name}</th>
+                      <th className="num">{t('%')}</th>
+                    </Fragment>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {tableRows.map((line) => {
+                  const lineKey = reportLineKey(line);
+                  const canExpand = isExpandableLine(line);
+                  const isOpen = canExpand && effectiveOpenCodes.has(lineKey);
+                  const hasAction = Boolean(line.action_id);
+                  const rowClass = [line.strong ? 'rep-total strong' : canExpand ? 'rep-section' : '', hasAction ? 'rep-action' : ''].filter(Boolean).join(' ');
+                  const handleRowClick = !isPrinting
+                    ? (hasAction ? () => { globalThis.location.hash = line.action_id; } : (canExpand ? () => toggle(lineKey) : undefined))
+                    : undefined;
                   return (
-                    <th className={isNum ? 'num' : undefined} key={index} aria-sort={col?.sortable ? (sortedDir === 'asc' ? 'ascending' : sortedDir === 'desc' ? 'descending' : 'none') : undefined}>
-                      {col?.sortable
-                        ? <button type="button" className="link" onClick={() => toggleSort(index)}>{label}{sortedDir === 'asc' ? ' ↑' : sortedDir === 'desc' ? ' ↓' : ''}</button>
-                        : label}
-                    </th>
+                    <Fragment key={lineKey}>
+                      <tr
+                        className={rowClass || undefined}
+                        onClick={handleRowClick}
+                        aria-expanded={canExpand && !isPrinting ? isOpen : undefined}
+                      >
+                        <td style={{ paddingInlineStart: `${line.depth * 1.5 + 0.75}rem` }}>
+                          {canExpand && !isPrinting && (hasAction
+                            ? <button type="button" className={isOpen ? 'caret fold-caret fold-caret-btn no-export open' : 'caret fold-caret fold-caret-btn no-export'} aria-label={t(isOpen ? 'Collapse' : 'Expand')} aria-expanded={isOpen} onClick={(e) => { e.stopPropagation(); toggle(lineKey); }} />
+                            : <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />)}
+                          {hasAction && !isPrinting
+                            ? <a href={line.action_id} onClick={(e) => e.stopPropagation()}>{t(line.name)}</a>
+                            : t(line.name)}
+                        </td>
+                        <RowCells values={displayPeriodChunks(line.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} negativeFormat={negativeFormat} />
+                        {budgetColumns.map((budget) => {
+                          const amount = budgetAmountForLine(budget, line);
+                          const percentage = linePercentage(line.values[0], amount);
+                          return (
+                            <Fragment key={`budget-${budget.id}`}>
+                              <td className="num">{amount ? fmtMoney(amount) : ''}</td>
+                              <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                            </Fragment>
+                          );
+                        })}
+                      </tr>
+                      {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, effectiveOpenCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
+                        <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={effectiveOpenCodes.has(acc.key)}>
+                          <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
+                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
+                          {budgetColumns.map((budget) => {
+                            const amount = groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
+                            const percentage = linePercentage(acc.values[0], amount);
+                            return (
+                              <Fragment key={`budget-${budget.id}`}>
+                                <td className="num">{amount ? fmtMoney(amount) : ''}</td>
+                                <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                              </Fragment>
+                            );
+                          })}
+                        </tr>
+                      ) : (
+                        <tr
+                          key={`${lineKey}:${acc.account.id}`}
+                          className="rep-detail"
+                          onClick={isPrinting ? undefined : () => { globalThis.location.hash = accountJournalItemsHref(acc.account.id); }}
+                        >
+                          <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>
+                            {isPrinting ? `${acc.account.code} ${acc.account.name}` : (
+                              <>
+                                <a href={accountJournalItemsHref(acc.account.id)}>{acc.account.code} {acc.account.name}</a>
+                                {' '}<a className="muted no-export" href={`#/open/account.account/${acc.account.id}`} aria-label={t('Open Account')} title={t('Open Account')} onClick={(e) => e.stopPropagation()}>↗</a>
+                              </>
+                            )}
+                          </td>
+                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
+                          {budgetColumns.map((budget) => {
+                            const amount = budget.byAccount.get(acc.account.id) ?? 0;
+                            const percentage = linePercentage(acc.values[0], amount);
+                            return (
+                              <Fragment key={`budget-${budget.id}`}>
+                                <td className="num">{amount ? fmtMoney(amount) : ''}</td>
+                                <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
+                              </Fragment>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </Fragment>
                   );
                 })}
-                {[...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])].map((header, index) => (
-                  <th className="num" key={`extra-${index}`}>{header.split(' ').map((part) => t(part)).join(' ')}</th>
-                ))}
-                {budgetColumns.map((budget) => (
-                  <Fragment key={`budget-${budget.id}`}>
-                    <th className="num">{t('Budget')} {budget.name}</th>
-                    <th className="num">{t('%')}</th>
-                  </Fragment>
-                ))}
-                {allowAuditStatus && !isPrinting && <th className="no-export">{t('Audit Status')}</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {displayedRows.map((line) => {
-                const lineKey = reportLineKey(line);
-                const canExpand = isExpandableLine(line);
-                const isOpen = canExpand && openCodes.has(lineKey);
-                const rowClass = [line.strong ? 'rep-total strong' : canExpand ? 'rep-section' : ''].filter(Boolean).join(' ');
-                return (
-                  <Fragment key={lineKey}>
-                    <tr
-                      className={rowClass || undefined}
-                      onClick={canExpand && !isPrinting ? () => toggle(lineKey) : undefined}
-                      aria-expanded={canExpand && !isPrinting ? isOpen : undefined}
-                    >
-                      <td style={{ paddingInlineStart: `${line.depth * 1.5 + 0.75}rem` }}>
-                        {canExpand && !isPrinting && <span className={isOpen ? 'caret fold-caret open' : 'caret fold-caret'} aria-hidden="true" />}
-                        {t(line.name)}
-                      </td>
-                      <RowCells values={displayPeriodChunks(line.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} />
-                      {budgetColumns.map((budget) => {
-                        const amount = budgetAmountForLine(budget, line);
-                        const percentage = linePercentage(line.values[0], amount);
-                        return (
-                          <Fragment key={`budget-${budget.id}`}>
-                            <td className="num">{amount ? money(amount) : ''}</td>
-                            <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
-                          </Fragment>
-                        );
-                      })}
-                      {allowAuditStatus && !isPrinting && <td className="no-export" />}
-                    </tr>
-                    {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
-                      <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={openCodes.has(acc.key)}>
-                        <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
-                        <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
-                        {budgetColumns.map((budget) => {
-                          const amount = groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
-                          const percentage = linePercentage(acc.values[0], amount);
-                          return (
-                            <Fragment key={`budget-${budget.id}`}>
-                              <td className="num">{amount ? money(amount) : ''}</td>
-                              <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
-                            </Fragment>
-                          );
-                        })}
-                        {allowAuditStatus && !isPrinting && <td className="no-export" />}
-                      </tr>
-                    ) : (
-                      <tr
-                        key={`${lineKey}:${acc.account.id}`}
-                        className="rep-detail"
-                        onClick={isPrinting ? undefined : () => { globalThis.location.hash = accountJournalItemsHref(acc.account.id); }}
-                      >
-                        <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>
-                          {isPrinting ? `${acc.account.code} ${acc.account.name}` : (
-                            <>
-                              <a href={accountJournalItemsHref(acc.account.id)}>{acc.account.code} {acc.account.name}</a>
-                              {' '}<a className="muted no-export" href={`#/open/account.account/${acc.account.id}`} aria-label={t('Open Account')} title={t('Open Account')} onClick={(e) => e.stopPropagation()}>↗</a>
-                            </>
-                          )}
-                        </td>
-                        <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} />
-                        {budgetColumns.map((budget) => {
-                          const amount = budget.byAccount.get(acc.account.id) ?? 0;
-                          const percentage = linePercentage(acc.values[0], amount);
-                          return (
-                            <Fragment key={`budget-${budget.id}`}>
-                              <td className="num">{amount ? money(amount) : ''}</td>
-                              <td className="num">{percentage == null ? '' : `${percentage}${t('%')}`}</td>
-                            </Fragment>
-                          );
-                        })}
-                        {allowAuditStatus && !isPrinting && (() => {
-                          const currentStatus = accountAuditStatus(sourceDb, acc.account.id, auditRecord.id);
-                          return (
-                            <td className="no-export" onClick={(e) => e.stopPropagation()}>
-                              <select
-                                className={`audit-status-select audit-status-${currentStatus}`}
-                                aria-label={t('Audit Status')}
-                                disabled={auditRecord.audit_status === 'done'}
-                                value={currentStatus}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => {
-                                  e.stopPropagation();
-                                  setAuditError('');
-                                  try {
-                                    commit(setAccountAuditStatus(sourceDb, auditRecord.id, acc.account.id, e.target.value));
-                                  } catch (err) {
-                                    setAuditError(err.message);
-                                  }
-                                }}
-                              >
-                                {AUDIT_ACCOUNT_STATUSES.map(([value, label]) => (
-                                  <option key={value} value={value}>{t(label)}</option>
-                                ))}
-                              </select>
-                            </td>
-                          );
-                        })()}
-                      </tr>
+                {tableKey !== 'left' && budgetColumns.some((budget) => budget.unmatched) && (
+                  <tr className="rep-detail">
+                    <td>{t('Plans without a profit and loss account')}</td>
+                    {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
+                    {budgetColumns.map((budget) => (
+                      <Fragment key={`budget-unmatched-${budget.id}`}>
+                        <td className="num">{budget.unmatched ? fmtMoney(budget.unmatched) : ''}</td>
+                        <td className="num" />
+                      </Fragment>
                     ))}
-                  </Fragment>
-                );
-              })}
-              {budgetColumns.some((budget) => budget.unmatched) && (
-                <tr className="rep-detail">
-                  <td>{t('Plans without a profit and loss account')}</td>
-                  {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
-                  {budgetColumns.map((budget) => (
-                    <Fragment key={`budget-unmatched-${budget.id}`}>
-                      <td className="num">{budget.unmatched ? money(budget.unmatched) : ''}</td>
-                      <td className="num" />
-                    </Fragment>
-                  ))}
-                  {allowAuditStatus && !isPrinting && <td className="no-export" />}
-                </tr>
+                  </tr>
+                )}
+              </tbody>
+              {budgetColumns.length > 0 && tableKey !== 'left' && (
+                <tfoot>
+                  <tr>
+                    <td>{t('Total')}</td>
+                    {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
+                    {budgetColumns.map((budget) => (
+                      <Fragment key={`budget-total-${budget.id}`}>
+                        <td className="num">{fmtMoney(budget.planned)}</td>
+                        <td className="num" />
+                      </Fragment>
+                    ))}
+                  </tr>
+                </tfoot>
               )}
-            </tbody>
-            {budgetColumns.length > 0 && (
-              <tfoot>
-                <tr>
-                  <td>{t('Total')}</td>
-                  {Array.from({ length: data.headers.length + (data.lineComparison ? 1 : 0) + (data.showVariance ? 1 + (data.showGrowth ? 1 : 0) : 0) }, (_, index) => <td key={index} className="num" />)}
-                  {budgetColumns.map((budget) => (
-                    <Fragment key={`budget-total-${budget.id}`}>
-                      <td className="num">{money(budget.planned)}</td>
-                      <td className="num" />
-                    </Fragment>
-                  ))}
-                  {allowAuditStatus && !isPrinting && <td className="no-export" />}
-                </tr>
-              </tfoot>
-            )}
-          </table>
-        </div>
-      )}
+            </table>
+          </div>
+        );
+        return splitRowsResult.hasSplit ? (
+          <div className="report-split-grid">
+            {renderReportTable([...splitRowsResult.left, ...splitRowsResult.unsplit], 'left')}
+            {renderReportTable(splitRowsResult.right, 'right')}
+          </div>
+        ) : renderReportTable(displayedRows, 'main');
+      })()}
     </ReportPrintView>
   );
 }
