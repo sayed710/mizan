@@ -93,6 +93,7 @@ const patterns = {
   'Only {1} {2} available for these dates': 'المتاح في هذه التواريخ {1} فقط من {2}',
   'Missing {1} configuration: Tax return type "{2}" needs {3} configured ({4})': 'إعداد ناقص ({1*}): نوع الإقرار الضريبي "{2}" يحتاج تحديد {3*} ({4})',
   'Tax return type "{1}" has an invalid {2} for company {3} ({4})': 'نوع الإقرار الضريبي "{1}" فيه {2*} غير صالح للشركة {3} ({4})',
+  'Tax return type "{1}" has an invalid Advance Account for company {2} (advance_tax_payment_account_id)': 'نوع الإقرار الضريبي "{1}" فيه حساب دفعة مقدمة غير صالح للشركة {2} (advance_tax_payment_account_id)',
   'Tax return type "{1}" needs a Payment Partner configured (payment_partner_id)': 'نوع الإقرار الضريبي "{1}" يحتاج تحديد شريك الدفع (payment_partner_id)',
   '{1} is required at this station': 'الحقل {1*} مطلوب في هذه المحطة',
   'The period up to {1} is locked': 'الفترة حتى {1} مقفلة',
