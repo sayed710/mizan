@@ -4,7 +4,7 @@ import { postNote, read, search, write } from '../orm.js';
 import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from '../money.js';
 import { today, validDate } from './common.js';
 import { isInvoice, postMove } from './accounting.js';
-import { installmentSettlementState, isIncomeOrExpenseAccount, isReconcilableAccount, journalItemIdentity, postEntry, reversalLine } from './ledger.js';
+import { installmentSettlementState, isIncomeOrExpenseAccount, isReconcilableAccount, isValidAccrualAccount, journalItemIdentity, postEntry, reversalLine } from './ledger.js';
 import { selectedItems } from './pay.js';
 import { reconcileLedgerItems } from './glReconcile.js';
 
@@ -67,46 +67,76 @@ export function canChangePeriod(lines = [], db = null) {
   return new Set(lines.map((it) => accountSide(itemAccount(it, db)))).size === 1;
 }
 
+const isEligibleAutomaticJournal = (j, companyId) => Boolean(
+  j && j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === (companyId ?? 1)),
+);
+
 /** Default general journal for automatic entries in a company. */
 export function defaultAutomaticJournalId(db, companyId, kind = 'general') {
-  const company = read(db, 'res.company', companyId ?? 1);
+  const cid = companyId ?? 1;
+  const company = read(db, 'res.company', cid);
+  const generalJournals = search(db, 'account.journal')
+    .filter((j) => isEligibleAutomaticJournal(j, cid))
+    .sort((a, b) => Number(b.company_id === cid) - Number(a.company_id === cid));
   const candidates = [
+    company?.automatic_entry_default_journal_id,
     kind === 'expense' ? company?.deferred_expense_journal_id : kind === 'income' ? company?.deferred_revenue_journal_id : null,
     company?.default_general_journal_id,
-    ...search(db, 'account.journal')
-      .filter((j) => j.active !== false && j.type === 'general' && (j.company_id ?? 1) === (companyId ?? 1))
-      .map((j) => j.id),
+    ...generalJournals.map((j) => j.id),
   ].filter(Boolean);
   for (const id of candidates) {
     const j = read(db, 'account.journal', id);
-    if (j && j.active !== false && j.type === 'general' && (j.company_id ?? 1) === (companyId ?? 1)) return j.id;
+    if (isEligibleAutomaticJournal(j, cid)) return j.id;
   }
   return null;
 }
 
+const itemDateOf = (it) => it?.moveDate ?? it?.move?.date ?? it?.move?.invoice_date ?? it?.date ?? null;
+
+/** Resolve the default deferral or accrual balance-sheet account for Change Period (`mode` or date < source date). */
+export function defaultChangePeriodAccountId(db, companyId, side, { date = null, lines = [], mode = null } = {}) {
+  if (side !== 'income' && side !== 'expense') return null;
+  const cid = companyId ?? 1;
+  const company = read(db, 'res.company', cid);
+  const usable = (id) => {
+    const acc = id ? read(db, 'account.account', id) : null;
+    return acc && isValidAccrualAccount(acc) && accountInCompany(acc, cid) ? acc.id : null;
+  };
+  const isAccrual = mode === 'accrual'
+    || (mode !== 'deferral' && Boolean(date) && lines.some((it) => {
+      const srcDate = itemDateOf(it);
+      return Boolean(srcDate) && date < srcDate;
+    }));
+  if (isAccrual) {
+    const accrualId = usable(company?.[side === 'income' ? 'revenue_accrual_account_id' : 'expense_accrual_account_id']);
+    if (accrualId) return accrualId;
+  }
+  return usable(company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id']);
+}
+
 /** Compute default wizard values (`date`, `journalId`, `accountId`, `percentage`) for the current selection. */
-export function automaticEntryDefaults(db, lines = [], action = '') {
+export function automaticEntryDefaults(db, lines = [], action = '', options = {}) {
   const companyId = lines.length ? itemCompanyId(lines[0]) : (db?.settings?.current_company_id ?? 1);
-  const company = read(db, 'res.company', companyId);
+  const targetDate = options.date ?? today();
   const side = action === 'Change Period' && lines.length && isIncomeOrExpenseAccount(itemAccount(lines[0], db))
     ? accountSide(itemAccount(lines[0], db))
     : 'general';
   const accountId = action === 'Change Period' && (side === 'income' || side === 'expense')
-    ? (company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'] ?? '')
+    ? (defaultChangePeriodAccountId(db, companyId, side, { date: targetDate, lines, mode: options.mode ?? null }) ?? '')
     : '';
   return {
-    date: today(),
+    date: targetDate,
     journalId: defaultAutomaticJournalId(db, companyId, side) ?? '',
     accountId: accountId ? String(accountId) : '',
     percentage: '100',
   };
 }
 
-/** Validate and resolve an active miscellaneous journal belonging to `companyId`. */
+/** Validate and resolve an active miscellaneous journal belonging to or shared with `companyId`. */
 function resolveGeneralJournal(db, journalId, companyId, kind = 'general') {
   const id = journalId ? Number(journalId) : defaultAutomaticJournalId(db, companyId, kind);
   const j = id ? read(db, 'account.journal', id) : null;
-  if (!j || j.active === false || j.type !== 'general' || (j.company_id ?? 1) !== companyId) {
+  if (!isEligibleAutomaticJournal(j, companyId)) {
     throw new Error('Select an active miscellaneous journal for this company');
   }
   return j;
@@ -317,7 +347,7 @@ export function moveToAccount(db, selections, { destinationAccountId, date = tod
  * Creates the adjusting entry on each source date and its reversal/recognition entry on `date`,
  * using `percentage` (0 < percentage <= 100) and `accountId` (accrual/deferral account).
  */
-export function changePeriod(db, selections, { date = today(), percentage = 100, accountId = null, journalId = null } = {}) {
+export function changePeriod(db, selections, { date = today(), percentage = 100, accountId = null, journalId = null, mode = null } = {}) {
   const { items, companyId } = resolvePostedSingleCompanyItems(db, selections);
   if (items.some((it) => !isIncomeOrExpenseAccount(it.account))) {
     throw new Error('This wizard is only meant for income and expense accounts.');
@@ -332,8 +362,7 @@ export function changePeriod(db, selections, { date = today(), percentage = 100,
   if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
     throw new Error('Percentage must be greater than 0 and at most 100');
   }
-  const company = read(db, 'res.company', companyId);
-  const resolvedAccountId = accountId || company?.[side === 'income' ? 'deferred_revenue_account_id' : 'deferred_expense_account_id'];
+  const resolvedAccountId = accountId || defaultChangePeriodAccountId(db, companyId, side, { date, lines: items, mode });
   if (!resolvedAccountId) throw new Error('Select an accrual account');
   const accrualAcc = resolveCompanyTargetAccount(
     db,

@@ -329,8 +329,8 @@ test('Finding 3: migration 25 copies global locks to all companies and clears se
     },
   };
   const migrated = migrate(oldDb);
-  assert.equal(SCHEMA_VERSION, 96);
-  assert.equal(migrated.schema_version, 96);
+  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(migrated.schema_version, 97);
   assert.equal('lock_date' in migrated.settings, false);
   assert.equal('sale_lock_date' in migrated.settings, false);
   assert.equal('purchase_lock_date' in migrated.settings, false);

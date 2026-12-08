@@ -41,7 +41,7 @@ const cashFlowSelectedSources = (sources, analyticAccountIds) => !analyticAccoun
   : sources?.selected ?? [];
 
 /** Journal items dated strictly before `from` (none without a `from`): the opening column of every report. */
-const itemsBefore = (db, from, company_id, analyticAccountIds, reviewMode = 'posted') => (from ? filterByAnalytic(journalItems(db, { company_id, reviewMode }), analyticAccountIds).filter((l) => l.date < from) : []);
+const itemsBefore = (db, from, company_id, analyticAccountIds, reviewMode = 'posted', cashBasis = false) => (from ? filterByAnalytic(journalItems(db, { company_id, reviewMode, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds).filter((l) => l.date < from) : []);
 
 /** Accounts without include_initial_balance restart at their company's fiscal-year start; earlier results open on its earnings account (Odoo's undistributed profits), so the opening column stays balanced. */
 export function trialOpeningItems(db, items, from) {
@@ -161,16 +161,16 @@ export function groupTrialBalanceRows(db, accounts, rowsByReport, keys, groupBy)
 }
 
 /** Trial balance: opening balance per account, movement inside the period, ending balance; rows sorted by code, all-zero rows omitted. */
-export function trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, includeClosing = false, includeZeroRows = false, groupBy = '' } = {}) {
+export function trialBalance(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, includeClosing = false, includeZeroRows = false, groupBy = '', cashBasis = false } = {}) {
   const mode = reportReviewMode({ reviewMode, includeUnposted });
-  const opening = new Map(balances(db, trialOpeningItems(db, itemsBefore(db, from, company_id, analyticAccountIds, mode), from)).map((b) => [b.account.id, b.balance]));
+  const opening = new Map(balances(db, trialOpeningItems(db, itemsBefore(db, from, company_id, analyticAccountIds, mode, cashBasis), from)).map((b) => [b.account.id, b.balance]));
   const rows = new Map();
   const row = (id) => {
     if (!rows.has(id)) rows.set(id, { account: readAccountInCompany(db, read, id, company_id), initial: round(opening.get(id) ?? 0), debit: 0, credit: 0 });
     return rows.get(id);
   };
   for (const id of opening.keys()) row(id);
-  for (const l of filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing }), analyticAccountIds)) {
+  for (const l of filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds)) {
     const r = row(l.account_id);
     r.debit += reportingBookedAmount(db, l, l.debit);
     r.credit += reportingBookedAmount(db, l, l.credit);
@@ -191,10 +191,10 @@ export function trialBalance(db, { from, to, company_id, analyticAccountIds, inc
 }
 
 /** General ledger: accounts with opening balance, movements inside the period, and ending balance, optionally grouped by partner. */
-export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false } = {}) {
+export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false, cashBasis = false } = {}) {
   const mode = reportReviewMode({ reviewMode, includeUnposted });
-  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false }), analyticAccountIds);
-  const opening = from ? trialOpeningItems(db, filterByAnalytic(journalItems(db, { to: from, company_id, reviewMode: mode }), analyticAccountIds).filter((l) => l.date < from), from) : [];
+  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds);
+  const opening = from ? trialOpeningItems(db, filterByAnalytic(journalItems(db, { to: from, company_id, reviewMode: mode, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds).filter((l) => l.date < from), from) : [];
 
   // Convert each item to the reporting currency once, then group by key in a single pass (large ledgers stay linear).
   const converted = (ls) => ls.map((l) => ({ ...l, debit: reportingBookedAmount(db, l, Number(l.debit) || 0), credit: reportingBookedAmount(db, l, Number(l.credit) || 0) }));

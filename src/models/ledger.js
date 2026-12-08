@@ -16,6 +16,7 @@ import { models } from '../registry.js';
 import { normalizeDistribution } from '../analytic_distribution.js';
 import { findAnalyticDistribution } from './analytic-distribution-models.js';
 import { buildMatchingNumbers, entryMatchedAmounts, indexGlMatchings, lineKey } from './glMatchIndex.js';
+import { applicationEffectiveDate, settlementCompanyAllocations } from './settlement.js';
 import { DEFAULT_SEPA_PAIN_VERSION } from './sepa.js';
 export { accountInCompany };
 export { STOCK_CHART_ROLES } from './stock-accounts.js';
@@ -23,6 +24,28 @@ export { STOCK_CHART_ROLES } from './stock-accounts.js';
 /** Whether `account` belongs to the income or expense account type family. */
 export const isIncomeOrExpenseAccount = (account) => ['income', 'income_other', 'expense', 'expense_direct_cost', 'expense_depreciation', 'expense_other'].includes(account?.account_type);
 export const analyticEligibleAccount = isIncomeOrExpenseAccount;
+
+/** Whether `account` is an active, non-deprecated balance-sheet account eligible for accrual/deferral cut-offs. */
+export const isValidAccrualAccount = (account) => Boolean(
+  account
+  && account.active !== false
+  && !account.deprecated
+  && !isIncomeOrExpenseAccount(account)
+  && !['asset_receivable', 'liability_payable', 'off_balance'].includes(account.account_type),
+);
+
+export const CASH_DIFF_INCOME_TYPES = ['income', 'income_other'];
+export const CASH_DIFF_EXPENSE_TYPES = ['expense', 'expense_other'];
+
+/** Whether `account` is valid as a company's internal transfer account (active, reconcilable asset_current in company currency). */
+export function isValidTransferAccount(db, companyId, account) {
+  if (!account || account.active === false || account.account_type !== 'asset_current' || account.reconcile !== true) return false;
+  if (!accountInCompany(account, companyId)) return false;
+  const company = read(db, 'res.company', companyId);
+  const companyCurrencyId = findCompanyCurrencyRecord(db, companyId)?.id ?? company?.currency_id ?? null;
+  if (account.currency_id && companyCurrencyId && account.currency_id !== companyCurrencyId) return false;
+  return true;
+}
 
 export function resolveEntryAnalytics(db, move, lines, { systemGenerated = false } = {}) {
   const resolved = lines.map((line) => {
@@ -1047,6 +1070,56 @@ export function createCompanyFreeCodeAccount(db, companyId, { startCode, name, a
   });
 }
 
+/** Return the next free account code in `companyId` starting with `prefix`, skipping any `reserved` codes. */
+export function nextPrefixedAccountCode(db, companyId, prefix, reserved = null) {
+  const cleanPrefix = String(prefix ?? '').trim();
+  const taken = new Set(
+    (db.records['account.account'] ?? [])
+      .filter((a) => accountInCompany(a, companyId))
+      .map((a) => codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId))
+      .filter(Boolean),
+  );
+  if (reserved) {
+    for (const code of reserved) {
+      if (code) taken.add(String(code));
+    }
+  }
+  const padLen = cleanPrefix.length === 5 ? 1 : Math.max(2, 6 - cleanPrefix.length);
+  for (let i = 1; ; i += 1) {
+    const candidate = `${cleanPrefix}${String(i).padStart(padLen, '0')}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/** Resolve or create the company's internal transfer account using `transfer_account_code_prefix` when set. */
+export function ensureTransferAccount(db, companyId = 1) {
+  const compId = companyId ?? 1;
+  const company = read(db, 'res.company', compId);
+  if (company?.transfer_account_id) {
+    const existing = read(db, 'account.account', company.transfer_account_id);
+    if (isValidTransferAccount(db, compId, existing)) {
+      return { db, id: existing.id };
+    }
+  }
+  const prefix = String(company?.transfer_account_code_prefix ?? '').trim();
+  const created = prefix
+    ? create(db, 'account.account', {
+        name: 'Internal Transfers',
+        code: nextPrefixedAccountCode(db, compId, prefix),
+        account_type: 'asset_current',
+        reconcile: true,
+        company_id: compId,
+      })
+    : createCompanyFreeCodeAccount(db, compId, {
+        startCode: 101405,
+        name: 'Internal Transfers',
+        account_type: 'asset_current',
+        reconcile: true,
+      });
+  const nextDb = write(created.db, 'res.company', compId, { transfer_account_id: created.id });
+  return { db: nextDb, id: created.id };
+}
+
 /**
  * Whether the company's stored bank suspense account can still be used for `journal`: it must exist,
  * be active, belong to the company (a shared account is allowed) and not be the journal's default account.
@@ -1837,20 +1910,121 @@ export function draftInvoiceLines(db, move, { name = move?.name } = {}) {
   return invoiceLines(db, name == null ? move : { ...move, name });
 }
 
+/** Build proportional cash-basis slices of an invoice/bill/refund aligned to its payment dates. */
+function cashBasisInvoiceSlices(db, reportMove, baseLines, mappedLines, { from, to }) {
+  if (!baseLines.length || reportMove.state !== 'posted') return [];
+  const ownCurrency = findCompanyCurrencyRecord(db, reportMove.company_id ?? 1);
+  const roundOwn = (v) => (ownCurrency ? roundCurrency(v, ownCurrency) : round(v));
+  const isArAp = (line) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', line.account_id)?.account_type);
+  const booked = roundOwn(
+    baseLines
+      .filter((l) => isArAp(l))
+      .reduce((sum, l) => sum + Math.abs((Number(l.debit) || 0) - (Number(l.credit) || 0)), 0),
+  );
+  if (!(booked > 0)) return [];
+
+  let allocations = (reportMove.payments ?? []).length
+    ? settlementCompanyAllocations(db, reportMove).filter(({ row, value }) => !row.unapplied && Number(value) > 0)
+    : [];
+  if (!allocations.length && (Number(reportMove.amount_paid) || 0) > 0 && reportMove.payment_date) {
+    const total = Number(reportMove.amount_total) || 0;
+    const paidRatio = total > 0 ? Math.min(1, Number(reportMove.amount_paid) / total) : 1;
+    allocations = [{ row: { id: 1, date: reportMove.payment_date, amount: reportMove.amount_paid }, value: roundOwn(booked * paidRatio) }];
+  }
+  if (!allocations.length) return [];
+
+  const lineCurrencies = baseLines.map((l) => (l.currency_id && ownCurrency && l.currency_id !== ownCurrency.id ? read(db, 'res.currency', l.currency_id) : ownCurrency));
+  const roundLine = (i, v) => (lineCurrencies[i] ? roundCurrency(v, lineCurrencies[i]) : round(v));
+
+  // Every application is a signed event on the cumulative paid ratio: a reversal is a negative application dated on
+  // the reversal date, so it can never alter slices dated before it.
+  const events = [];
+  allocations.forEach(({ row, value }, idx) => {
+    const effDate = applicationEffectiveDate(row, reportMove);
+    if (!effDate) return;
+    const seq = Number(row.id) || idx;
+    if (!row.reversed) { events.push({ date: effDate, kind: 0, seq, delta: value }); return; }
+    const revDate = (row.reversal_move_id ? read(db, 'account.move', row.reversal_move_id)?.invoice_date : null) ?? row.reversal_date ?? null;
+    if (!revDate) return;
+    events.push({ date: effDate, kind: 0, seq, delta: value });
+    events.push({ date: revDate, kind: 1, seq, delta: -value });
+  });
+  events.sort((a, b) => a.date.localeCompare(b.date) || a.kind - b.kind || a.seq - b.seq);
+
+  const step = Number(ownCurrency?.rounding ?? 0.01) || 0.01;
+  const toUnits = (v) => Math.round((Number(v) || 0) / step);
+  const fromUnits = (u) => Number((u * step).toPrecision(15)) || 0;
+  const bookedUnits = toUnits(booked);
+  if (!bookedUnits) return [];
+  const netUnits = baseLines.map((l) => toUnits(l.debit) - toUnits(l.credit));
+  const columns = baseLines.map((l, i) => ((Number(l.credit) || 0) !== 0 && ((Number(l.debit) || 0) === 0 || netUnits[i] < 0) ? 'credit' : 'debit'));
+  // Cumulative target per line for a cumulative paid amount: floor each exact share, then hand the remaining units
+  // (so the move stays balanced at every step) to the largest remainders, ties by line order.
+  const targetNets = (cumUnits) => {
+    const exact = netUnits.map((n) => (n * cumUnits) / bookedUnits);
+    const floors = exact.map((x) => Math.floor(x + 1e-9));
+    let missing = Math.round(exact.reduce((s, x) => s + x, 0)) - floors.reduce((s, x) => s + x, 0);
+    const order = exact.map((x, i) => ({ i, rem: x - floors[i] }))
+      .sort((a, b) => (missing >= 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+    for (let k = 0; missing !== 0 && k < order.length * 2; k += 1, missing -= Math.sign(missing)) floors[order[k % order.length].i] += Math.sign(missing);
+    return floors;
+  };
+
+  const out = [];
+  let cumUnits = 0;
+  let prevTargets = baseLines.map(() => 0);
+  let prevRatio = 0;
+  let prevAmtCurr = baseLines.map(() => 0);
+  let prevTaxBase = baseLines.map(() => 0);
+  for (const { date: effDate, delta } of events) {
+    cumUnits = Math.min(bookedUnits, Math.max(0, cumUnits + toUnits(delta)));
+    const ratio = cumUnits / bookedUnits;
+    const targets = targetNets(cumUnits);
+    const amtTargets = baseLines.map((l, i) => (l.amount_currency == null ? null : roundLine(i, (Number(l.amount_currency) || 0) * ratio)));
+    const taxTargets = baseLines.map((l) => (l.tax_base == null ? null : roundOwn((Number(l.tax_base) || 0) * ratio)));
+    const inRange = (!from || effDate >= from) && (!to || effDate <= to);
+    if (ratio !== prevRatio || targets.some((t, i) => t !== prevTargets[i])) {
+      if (inRange) {
+        for (let i = 0; i < mappedLines.length; i += 1) {
+          const l = baseLines[i];
+          const sliceNet = targets[i] - prevTargets[i];
+          const debit = columns[i] === 'debit' ? fromUnits(sliceNet) : 0;
+          const credit = columns[i] === 'credit' ? fromUnits(-sliceNet) : 0;
+          if (debit === 0 && credit === 0 && !(l.tax_grid_base && l.tax_zero)) continue;
+          out.push({
+            ...mappedLines[i],
+            debit,
+            credit,
+            ...(amtTargets[i] != null ? { amount_currency: roundLine(i, amtTargets[i] - prevAmtCurr[i]) } : {}),
+            ...(taxTargets[i] != null ? { tax_base: roundOwn(taxTargets[i] - prevTaxBase[i]) } : {}),
+            date: effDate,
+            cash_basis_slice: true,
+          });
+        }
+      }
+    }
+    prevTargets = targets;
+    prevRatio = ratio;
+    prevAmtCurr = amtTargets.map((v) => v ?? 0);
+    prevTaxBase = taxTargets.map((v) => v ?? 0);
+  }
+  return out;
+}
+
 /** Journal items with their move date, optionally limited by review status, date, company, and closing flag. */
-export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false, useTaxableSupplyDate = false } = {}) {
+export function journalItems(db, { from, to, company_id, company, reviewMode = 'posted', includeClosing = true, includeDraftInvoices = false, useTaxableSupplyDate = false, cashBasis = false } = {}) {
   const targetCompany = company_id ?? company;
   const wantedState = reviewMode === 'draft' ? 'draft' : 'posted';
   const returns = new Map((db.records?.['account.return'] ?? []).map((r) => [r.id, r]));
   const settlementMoves = new Set((db.records?.['account.payment'] ?? []).filter((p) => p.is_tax_payment || p.return_id).map((p) => p.move_id).filter(Boolean));
   const rows = search(db, 'account.move')
     .filter((m) => {
+      const isDoc = INVOICE_MOVE_TYPES.includes(m.move_type);
       const date = useTaxableSupplyDate ? (m.taxable_supply_date || m.date || m.invoice_date) : (m.date ?? m.invoice_date);
       const stateOk = reviewMode === 'all_with_cancel' ? ['draft', 'posted', 'cancel'].includes(m.state) : reviewMode === 'all' ? (m.state === 'draft' || m.state === 'posted') : m.state === wantedState;
       return stateOk
       && includeClosingItem(m, includeClosing)
-      && (!from || date >= from)
-      && (!to || date <= to)
+      && (cashBasis && isDoc ? true : ((!from || date >= from) && (!to || date <= to)))
       && (!targetCompany || (m.company_id ?? 1) === targetCompany);
     })
     .flatMap((m) => {
@@ -1861,7 +2035,8 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         try { reportMove = { ...m, line_ids: draftInvoiceLines(db, m) }; }
         catch { /* An incomplete draft has no calculable journal items yet. */ }
       }
-      return reconciledJournalItems(db, reportMove, { partialMatching: true }).map((l, line_index) => ({
+      const baseLines = reconciledJournalItems(db, reportMove, { partialMatching: true });
+      const mappedLines = baseLines.map((l, line_index) => ({
         ...l,
         line_identity: journalItemIdentity(l),
         line_index,
@@ -1879,6 +2054,10 @@ export function journalItems(db, { from, to, company_id, company, reviewMode = '
         is_tax_closing: isTaxClosing,
         is_tax_payment: isTaxSettlement,
       }));
+      if (cashBasis && INVOICE_MOVE_TYPES.includes(m.move_type)) {
+        return cashBasisInvoiceSlices(db, reportMove, baseLines, mappedLines, { from, to });
+      }
+      return mappedLines;
     });
   if (reviewMode !== 'unreconciled') return rows;
   return rows.filter((line) => isReconcilableAccount(read(db, 'account.account', line.account_id)) && (line.amount_residual == null || Math.abs(line.amount_residual) > 1e-9));
