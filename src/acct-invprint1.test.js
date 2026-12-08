@@ -1265,6 +1265,21 @@ test('INVPRINT1-9 (Findings 3 & 15): amountInWords uses document currency decima
   db = postMove(jpyInvRes.db, jpyInvRes.id);
   const jpyInv = read(db, 'account.move', jpyInvRes.id);
   assert.equal(invoiceTotalInWords(db, jpyInv, company, 'en'), 'One Thousand Two Hundred Fifty Yen');
+
+  // Unlabelled currency (no currency_unit_label) throws in shared amountInWords and omits invoice total in words
+  const unlabelledRes = create(db, 'res.currency', { name: 'TST', full_name: 'Test Unitless', rounding: 0.01, active: true, rate_ids: [{ date: '0001-01-01', rate: 1 }] });
+  db = unlabelledRes.db;
+  const unlabelledCur = read(db, 'res.currency', unlabelledRes.id);
+  assert.throws(() => amountInWords(10, unlabelledCur, { lang: 'en' }), /unit name/i);
+  const unlabelledInvRes = createOutInvoice(db, {
+    companyId: 1,
+    currencyId: unlabelledRes.id,
+    rateOverride: 1,
+    lines: [{ name: 'Unlabelled Item', account_id: revAcc.id, qty: 1, price_unit: 10, tax: 0 }],
+  });
+  db = postMove(unlabelledInvRes.db, unlabelledInvRes.id);
+  const unlabelledInv = read(db, 'account.move', unlabelledInvRes.id);
+  assert.equal(invoiceTotalInWords(db, unlabelledInv, company, 'en'), null);
 });
 
 test('INVPRINT1-10 (Findings 4 & 11): company tax rows reconcile with booked/draft totals across tax groups, mixed discount, biggest_tax, and refund repartitions', async () => {

@@ -568,7 +568,7 @@ export function amountInWords(amount, currency, options = {}) {
   const currencyObj = currency && typeof currency === 'object' ? currency : (opts.currency && typeof opts.currency === 'object' ? opts.currency : null);
   const rawLabel = typeof currency === 'string'
     ? currency
-    : (currencyObj?.currency_unit_label || currencyObj?.unit_name || currencyObj?.full_name || currencyObj?.name || '');
+    : (currencyObj?.currency_unit_label || currencyObj?.unit_name || '');
   if (typeof rawLabel !== 'string' || !rawLabel.trim()) throw new Error('Configure the currency unit name before spelling an amount');
   const decimals = opts.decimals != null
     ? opts.decimals

@@ -132,8 +132,7 @@ export function invoiceTotalInWords(db, move, company, lang = 'en') {
   } catch {
     currency = null;
   }
-  const unitLabel = currency?.currency_unit_label || currency?.unit_name || currency?.full_name || currency?.name || '';
-  if (!unitLabel) return null;
+  if (!currency) return null;
   try {
     return amountInWords(Math.abs(Number(rawTotal)), currency, { lang });
   } catch {
