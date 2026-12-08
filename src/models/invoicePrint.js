@@ -2,7 +2,7 @@
 import { read } from '../orm.js';
 import { amounts, appliedCashRounding, companyRoundingMethod, subtotal, total } from './common.js';
 import { conversionRate } from './currency.js';
-import { invoiceConversionDate } from './ledger.js';
+import { invoiceConversionDate, invoiceTaxGroups } from './ledger.js';
 import { amountInWords } from './payments.js';
 import { computeLineTaxes, isSectionOrNote, taxGroups } from './taxes.js';
 import { mixedDiscountFactor } from './terms.js';
@@ -141,6 +141,41 @@ export function invoiceTotalInWords(db, move, company, lang = 'en') {
 }
 
 /**
+ * Posting books and rounds every (account, tax, tags) group separately; merge those groups per tax identity and tags
+ * for display, summing the already-converted amounts so the printed rows add up to the booked tax.
+ */
+function displayTaxGroups(groups, companyRound = (n) => n, docRound = (n) => n) {
+  const by = new Map();
+  for (const g of groups) {
+    const key = `${g.tax_id ?? `label:${g.tax_name}`}|${g.tax_group_id ?? ''}|${(g.tax_tag_ids ?? []).join(',')}`;
+    const prev = by.get(key);
+    by.set(key, prev
+      ? {
+          ...prev,
+          amount: companyRound(prev.amount + g.amount),
+          base: companyRound(prev.base + g.base),
+          document_amount: docRound(prev.document_amount + g.document_amount),
+        }
+      : { ...g });
+  }
+  return [...by.values()];
+}
+
+/**
+ * Resolve draft tax groups using the ledger's account-aware grouping, conversion, and discount rules.
+ * Incomplete drafts (e.g. missing journal or tax/income account configuration) cannot post yet and return null
+ * so callers can fall back to plain per-tax conversion.
+ */
+function draftLedgerTaxGroups(db, move, roundingMethod) {
+  try {
+    return invoiceTaxGroups(db, move, roundingMethod);
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+    return null;
+  }
+}
+
+/**
  * Tax amounts converted to company currency at the invoice rate (respecting `invoice_currency_rate` override)
  * for foreign-currency invoices when `company.display_invoice_tax_company_currency` is enabled.
  * Matches booked tax journal items when posted, and applies ledger grouping/discount/cash-rounding rules for drafts.
@@ -209,9 +244,13 @@ export function invoiceCompanyCurrencyTaxes(db, move, company, taxBreakdown = []
     for (const bl of bookedTaxLines) {
       const amt = companyRound(creditSign * ((Number(bl.credit) || 0) - (Number(bl.debit) || 0)));
       const blTags = tagKey(bl.tax_tag_ids);
-      let idx = bucketed.findIndex((g) => (g.tax_id ?? null) === (bl.tax_id ?? null) && tagKey(g.tax_tag_ids) === blTags);
-      if (idx === -1) idx = bucketed.findIndex((g) => (g.tax_id ?? null) === (bl.tax_id ?? null));
-      if (idx === -1 && bl.tax_name) idx = bucketed.findIndex((g) => g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name);
+      const sameTax = (g) => (bl.tax_id != null
+        ? g.tax_id === bl.tax_id
+        // Without a tax ID, tax grouping falls back to the tax label: two plain rates are distinct taxes, never one.
+        : g.tax_id == null && Boolean(bl.tax_name) && (g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name));
+      let idx = bucketed.findIndex((g) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
+      if (idx === -1) idx = bucketed.findIndex(sameTax);
+      if (idx === -1 && bl.tax_id != null && bl.tax_name) idx = bucketed.findIndex((g) => g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name);
       if (idx !== -1) bucketed[idx].bookedAmount = companyRound(bucketed[idx].bookedAmount + amt);
     }
     const groupAmounts = bucketed.map((g) => ({ base: g.base, amount: g.bookedAmount }));
@@ -226,35 +265,39 @@ export function invoiceCompanyCurrencyTaxes(db, move, company, taxBreakdown = []
 
   const term = move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
   const discountFactor = mixedDiscountFactor(term);
-  const groups = discountFactor === 1
+  // Same account-aware grouping, conversion, discount, and biggest-tax cash rounding as posting;
+  // merge per-account groups into display rows only after cash rounding so row totals match posting.
+  const ledgerGroups = draftLedgerTaxGroups(db, move, roundingMethod);
+  const preMergeGroups = (ledgerGroups ?? (discountFactor === 1
     ? rawGroups
     : rawGroups.map((g) => {
         const docBase = docRound(g.base * invRate * discountFactor);
         const docAmt = docRound(g.document_amount * discountFactor);
         return { ...g, document_amount: docAmt, amount: companyRound(docAmt * rate), base: companyRound(docBase * rate) };
-      });
+      }))).map((g) => ({ ...g }));
 
-  const netTaxDoc = docRound(groups.reduce((s, g) => s + g.document_amount, 0));
+  const netTaxDoc = docRound(preMergeGroups.reduce((s, g) => s + g.document_amount, 0));
   const rounding = appliedCashRounding(move.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', move.invoice_cash_rounding_id) : null, netTaxDoc !== 0);
-  if (rounding && rounding.strategy === 'biggest_tax' && netTaxDoc !== 0 && groups.length) {
+  if (rounding && rounding.strategy === 'biggest_tax' && netTaxDoc !== 0 && preMergeGroups.length) {
     const rawTotalDoc = discountFactor !== 1
-      ? docRound(amounts(lines, doc, { roundingMethod, side }).untaxed + groups.reduce((s, g) => s + g.document_amount, 0))
+      ? docRound(amounts(lines, doc, { roundingMethod, side }).untaxed + preMergeGroups.reduce((s, g) => s + g.document_amount, 0))
       : amounts(lines, doc, { roundingMethod, side }).total;
     const totalDoc = docRound(cashRound(rawTotalDoc, rounding.rounding, rounding.rounding_method));
     const diffDoc = docRound(totalDoc - rawTotalDoc);
     const diff = companyRound(diffDoc * rate);
     if (diffDoc !== 0) {
-      const largest = groups.reduce(
-        (best, g, i) => (Math.abs(g.amount) > Math.abs(groups[best].amount) || (Math.abs(g.amount) === Math.abs(groups[best].amount) && Math.abs(g.document_amount) > Math.abs(groups[best].document_amount)) ? i : best),
+      const largest = preMergeGroups.reduce(
+        (best, g, i) => (Math.abs(g.amount) > Math.abs(preMergeGroups[best].amount) || (Math.abs(g.amount) === Math.abs(preMergeGroups[best].amount) && Math.abs(g.document_amount) > Math.abs(preMergeGroups[best].document_amount)) ? i : best),
         0,
       );
-      groups[largest] = {
-        ...groups[largest],
-        amount: companyRound(groups[largest].amount + diff),
-        document_amount: docRound(groups[largest].document_amount + diffDoc),
+      preMergeGroups[largest] = {
+        ...preMergeGroups[largest],
+        amount: companyRound(preMergeGroups[largest].amount + diff),
+        document_amount: docRound(preMergeGroups[largest].document_amount + diffDoc),
       };
     }
   }
+  const groups = ledgerGroups ? displayTaxGroups(preMergeGroups, companyRound, docRound) : preMergeGroups;
 
   const totalTaxCompany = companyRound(groups.reduce((s, g) => s + g.amount, 0));
   return {

@@ -42,7 +42,13 @@ const {
 const { runSendMoves, sendMovesWizard, invoicePdfAttachment } = await import('./models/invoiceSend.js');
 const { safeInvoicePdfFilename } = await import('./models/vendorBillMail.js');
 const { openBlobs } = await import('../server/blobs.js');
-const { sendDocument, recordSent, withDocumentSendLock } = await import('../server/mail.js');
+const { sendDocument: sendDocumentRaw, recordSent, withDocumentSendLock, documentSendLockCount } = await import('../server/mail.js');
+/** Like the server route, minus the commit: the staged PDF bytes are written right away (see INVPRINT1-14 for the staging itself). */
+const sendDocument = async (cfg, db, user, payload, opts) => {
+  const out = await sendDocumentRaw(cfg, db, user, payload, opts);
+  if (out.pendingBlob) opts.blobs.put(out.pendingBlob.type, out.pendingBlob.bytes, out.pendingBlob.id);
+  return out;
+};
 const { generateInvoicePdf } = await import('../server/invoicePdf.js');
 const { openInstallments } = await import('./models/finance.js');
 const downloadMoves = salesInvoiceView.listActions.find((a) => a.label === 'Download').run;
@@ -1706,4 +1712,225 @@ test('INVPRINT1-13 (Finding 12): collapsed section and subsection subtotals use 
   assert.ok(html.includes('30.03'), 'PrintDoc renders rounded section subtotal 30.03');
   const pdf = await generateInvoicePdf(db, inv, { lang: 'en' });
   assert.ok(extractPdfActualTexts(pdf).includes('30.03'), 'PDF renders rounded section subtotal 30.03');
+});
+
+const blobCount = (sql) => sql.prepare('SELECT COUNT(*) AS n FROM blobs').get().n;
+const FAKE_PDF = Buffer.from('%PDF-1.4\nstaged invoice\n%%EOF\n', 'latin1');
+const ADMIN_OPTS = { isAdmin: true, author: 'Admin' };
+
+/** A posted invoice ready to send, with the send payload that asks for a generated PDF. */
+function postedInvoiceToSend(db, partnerEmail = 'staged@example.com') {
+  const { partner } = findFixtures(db, 1);
+  let next = write(db, 'res.partner', partner.id, { email: partnerEmail });
+  const res = createOutInvoice(next, { companyId: 1 });
+  next = postMove(res.db, res.id);
+  const run = runSendMoves(next, read(next, 'account.move', res.id), { ...wizardDefaults(sendMovesWizard(next, read(next, 'account.move', res.id))), download: false });
+  return { db: run.db, id: res.id, send: run.emailPayloads[res.id] };
+}
+
+test('INVPRINT1-14 (Qodo 2): a generated PDF reaches the blobs table only with the commit that keeps it, never on SMTP failure or a stale send', async () => {
+  const smtp = fakeSmtp();
+  const port = await smtp.listen();
+  const sql = new DatabaseSync(':memory:');
+  const blobs = openBlobs(sql);
+  const cfg = { host: '127.0.0.1', port, secure: false, user: 'mailer@example.com', pass: 'secret', from: 'mailer@example.com' };
+  const deadCfg = { ...cfg, port: 1 };
+  const generatePdf = async () => FAKE_PDF;
+  try {
+    const { db, id, send } = postedInvoiceToSend(seed());
+    const opts = { blobs, writeOptions: ADMIN_OPTS, generatePdf };
+    const document = { model: 'account.move', id };
+
+    // SMTP failure (retried): nothing was written, so retries cannot pile up orphan blobs.
+    for (let i = 0; i < 3; i += 1) {
+      await assert.rejects(() => sendDocumentRaw(deadCfg, db, { name: 'Admin', isAdmin: true }, { model: 'account.move', id, send }, opts));
+    }
+    assert.equal(blobCount(sql), 0, 'failed sends leave no blob rows');
+
+    // Delivered: the bytes are staged in memory, not yet stored.
+    const out = await sendDocumentRaw(cfg, db, { name: 'Admin', isAdmin: true }, { model: 'account.move', id, send }, opts);
+    assert.equal(out.status, 200);
+    assert.equal(blobCount(sql), 0, 'sendDocument alone stores nothing');
+    assert.equal(out.pendingBlob.id, read(out.db, 'account.move', id).invoice_pdf_report_file.blob);
+    assert.ok(Buffer.compare(out.pendingBlob.bytes, FAKE_PDF) === 0);
+
+    // Notes-only reconciliation (the invoice was reset meanwhile) drops the reference, so no blob may be written.
+    const reset = resetMove(db, id).db;
+    const reconciled = recordSent(reset, db, out.db, ADMIN_OPTS, { document, pendingBlob: out.pendingBlob });
+    assert.equal(reconciled.keptBlob, undefined);
+    assert.ok(!read(reconciled.db, 'account.move', id).invoice_pdf_report_file);
+
+    // Normal commit: the stored result keeps the reference, and only then does the caller write the bytes with it.
+    const kept = recordSent(db, db, out.db, ADMIN_OPTS, { document, pendingBlob: out.pendingBlob });
+    assert.equal(kept.keptBlob.id, out.pendingBlob.id);
+    blobs.put(kept.keptBlob.type, kept.keptBlob.bytes, kept.keptBlob.id);
+    assert.equal(blobCount(sql), 1);
+    assert.ok(Buffer.compare(Buffer.from(blobs.get(read(kept.db, 'account.move', id).invoice_pdf_report_file.blob).data), FAKE_PDF) === 0);
+  } finally {
+    sql.close();
+    await smtp.close();
+  }
+});
+
+test('INVPRINT1-15 (Qodo 3): the document send lock map empties after success, failure, unknown IDs and queued waiters', async () => {
+  const base = documentSendLockCount();
+  await withDocumentSendLock('account.move', 910001, async () => 'ok');
+  await assert.rejects(() => withDocumentSendLock('account.move', 910002, async () => { throw new Error('boom'); }), /boom/);
+  for (const missing of [910003, 910004, 910005]) await withDocumentSendLock('account.move', missing, async () => null);
+  assert.equal(documentSendLockCount(), base, 'finished sends leave no entry behind');
+
+  // Three queued waiters for one document: an earlier waiter finishing must not delete the newer queue tail.
+  const order = [];
+  const gates = [];
+  const waiter = (name) => withDocumentSendLock('account.move', 910006, async () => {
+    order.push(`${name}:start`);
+    await new Promise((resolve) => gates.push(resolve));
+    order.push(`${name}:end`);
+    if (name === 'b') throw new Error('b failed');
+  });
+  const a = waiter('a');
+  const b = waiter('b').catch((e) => e.message);
+  const c = waiter('c');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, ['a:start']);
+  gates.shift()();
+  await a;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(documentSendLockCount(), base + 1, 'an earlier waiter leaves the later queue entry in place');
+  assert.deepEqual(order, ['a:start', 'a:end', 'b:start']);
+  gates.shift()();
+  assert.equal(await b, 'b failed');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(documentSendLockCount(), base + 1, 'the last waiter still holds the entry');
+  gates.shift()();
+  await c;
+  assert.deepEqual(order, ['a:start', 'a:end', 'b:start', 'b:end', 'c:start', 'c:end']);
+  assert.equal(documentSendLockCount(), base, 'the last waiter cleans up after success and failure');
+});
+
+test('INVPRINT1-16 (Qodo 4): an in-flight send cannot attach its PDF to a resequenced or edited-and-reposted invoice', async () => {
+  const smtp = fakeSmtp();
+  const port = await smtp.listen();
+  const sql = new DatabaseSync(':memory:');
+  const blobs = openBlobs(sql);
+  const cfg = { host: '127.0.0.1', port, secure: false, user: 'mailer@example.com', pass: 'secret', from: 'mailer@example.com' };
+  const adminUser = { name: 'Admin', isAdmin: true };
+  try {
+    const { db, id, send } = postedInvoiceToSend(seed());
+    const document = { model: 'account.move', id };
+    const deliver = () => sendDocumentRaw(cfg, db, adminUser, { model: 'account.move', id, send }, { blobs, writeOptions: ADMIN_OPTS, generatePdf: async () => FAKE_PDF });
+    const settle = (current, out) => recordSent(current, db, out.db, ADMIN_OPTS, { document, pendingBlob: out.pendingBlob });
+
+    // Resequenced while SMTP was pending (sync-style, through applyDiff).
+    let out = await deliver();
+    const resequenced = applyDiff(db, diffDb(db, resequenceMoves(db, [id], { first_name: 'INV/2026/88001', ordering: 'keep' }, adminUser).db), { user: adminUser, isAdmin: true });
+    let result = settle(resequenced, out);
+    assert.equal(result.keptBlob, undefined);
+    assert.ok(!read(result.db, 'account.move', id).invoice_pdf_report_file, 'obsolete bytes are not archived on the renumbered invoice');
+    assert.equal(read(result.db, 'account.move', id).name, 'INV/2026/88001');
+    assert.ok(result.db.messages.some((m) => m.res_id === id && /Sent by email to/.test(m.body)), 'the delivered email is still noted');
+    assert.match(result.notice, /PDF was not stored/);
+
+    // Reset, edited and reposted while SMTP was pending: same number, different content.
+    out = await deliver();
+    const reset = resetMove(db, id).db;
+    const line = read(reset, 'account.move', id).invoice_line_ids.map((l, i) => (i === 0 ? { ...l, price_unit: Number(l.price_unit) + 1 } : l));
+    const reposted = postMove(write(reset, 'account.move', id, { invoice_line_ids: line }), id);
+    assert.equal(read(reposted, 'account.move', id).name, read(db, 'account.move', id).name);
+    result = settle(reposted, out);
+    assert.equal(result.keptBlob, undefined);
+    assert.ok(!read(result.db, 'account.move', id).invoice_pdf_report_file);
+    assert.match(result.notice, /PDF was not stored/);
+
+    // Unchanged invoice: the PDF is archived as before.
+    out = await deliver();
+    result = settle(db, out);
+    assert.equal(result.keptBlob.id, out.pendingBlob.id);
+    assert.equal(result.notice, undefined);
+  } finally {
+    sql.close();
+    await smtp.close();
+  }
+});
+
+function foreignFixtures(db) {
+  const c1 = read(db, 'res.company', 1);
+  const compCur = read(db, 'res.currency', c1.currency_id);
+  const foreignCur = search(db, 'res.currency').find((c) => c.id !== compCur.id && c.id !== db.settings?.base_currency_id && c.active !== false);
+  return { compCur, foreignCur, ...findFixtures(db, 1) };
+}
+
+test('INVPRINT1-17 (Qodo 5): a posted foreign invoice with two plain percentage taxes prints each rate its own company-currency amount', () => {
+  let db = write(seed(), 'res.company', 1, { display_invoice_tax_company_currency: true });
+  const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
+  // 100 at 10% and 100 at 5% in the document currency, booked at 2 document units per company unit.
+  const created = create(db, 'account.move', {
+    move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id,
+    invoice_currency_rate: 2, invoice_date: '2026-06-15', accounting_date: '2026-06-15',
+    invoice_line_ids: [
+      { name: 'Ten', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 10 },
+      { name: 'Five', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 5 },
+    ],
+  }, { company_id: 1 });
+  db = postMove(created.db, created.id);
+  const move = read(db, 'account.move', created.id);
+  const breakdown = documentTaxBreakdown(db, move, move.invoice_line_ids);
+  const info = invoiceCompanyCurrencyTaxes(db, move, read(db, 'res.company', 1), breakdown);
+  assert.equal(info.breakdownCompany.length, 2);
+  const byAmount = Object.fromEntries(info.breakdownCompany.map((r) => [Number(r.amount).toFixed(2), r.companyAmount]));
+  assert.deepEqual(byAmount, { '10.00': 5, '5.00': 2.5 }, 'each document-currency tax row shows its own company-currency amount');
+  assert.equal(info.totalTaxCompany, 7.5);
+});
+
+test('INVPRINT1-18 (Qodo 6): a draft prints the company-currency tax that posting books when a tax splits over two accounts on a rounding boundary', () => {
+  let db = write(seed(), 'res.company', 1, { display_invoice_tax_company_currency: true });
+  const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
+  const liabilities = search(db, 'account.account').filter((a) => a.account_type === 'liability_current' && accountInCompany(a, 1));
+  assert.ok(liabilities.length >= 2, 'seed has two tax liability accounts');
+  const split = create(db, 'account.tax', {
+    name: 'Split 20%', amount: 20, type_tax_use: 'sale', company_id: 1,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 50, account_id: liabilities[0].id },
+      { repartition_type: 'tax', factor_percent: 50, account_id: liabilities[1].id },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 50, account_id: liabilities[0].id },
+      { repartition_type: 'tax', factor_percent: 50, account_id: liabilities[1].id },
+    ],
+  });
+  db = split.db;
+  // 0.10 at 20% is a 0.02 tax (0.01 per account); at 2 document units per company unit each half is exactly 0.005.
+  const created = create(db, 'account.move', {
+    move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id,
+    invoice_currency_rate: 2, invoice_date: '2026-06-15', accounting_date: '2026-06-15',
+    invoice_line_ids: [{ name: 'Tiny', account_id: revAcc.id, qty: 1, price_unit: 0.1, ...taxSnapshot(read(db, 'account.tax', split.id), db) }],
+  }, { company_id: 1 });
+  const company = read(created.db, 'res.company', 1);
+  const printed = (d) => {
+    const m = read(d, 'account.move', created.id);
+    return invoiceCompanyCurrencyTaxes(d, m, company, documentTaxBreakdown(d, m, m.invoice_line_ids));
+  };
+  const draft = printed(created.db);
+  const posted = postMove(created.db, created.id);
+  const booked = read(posted, 'account.move', created.id).line_ids
+    .filter((l) => l.tax_name && !l.tax_zero && !l.tax_grid_base)
+    .reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
+  assert.equal(+booked.toFixed(2), 0.02, 'posting books each 0.005 half at 0.01');
+  assert.equal(draft.totalTaxCompany, +booked.toFixed(2), 'the draft prints what posting books, not 0.01');
+  assert.equal(printed(posted).totalTaxCompany, draft.totalTaxCompany, 'printing does not change on posting');
+  assert.equal(draft.breakdownCompany.length, 1, 'both accounts are shown as one tax row');
+  assert.equal(draft.breakdownCompany[0].companyAmount, 0.02);
+
+  // Incomplete draft configuration (plain tax with no company default tax account) falls back cleanly instead of throwing.
+  const incompleteDb = write(created.db, 'res.company', 1, { account_sale_tax_id: null });
+  const incompleteInv = create(incompleteDb, 'account.move', {
+    move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id,
+    invoice_currency_rate: 2, invoice_date: '2026-06-15', accounting_date: '2026-06-15',
+    invoice_line_ids: [{ name: 'Plain', account_id: revAcc.id, qty: 1, price_unit: 100, tax: 10 }],
+  }, { company_id: 1 });
+  const incompleteMove = read(incompleteInv.db, 'account.move', incompleteInv.id);
+  const incompletePrinted = invoiceCompanyCurrencyTaxes(incompleteInv.db, incompleteMove, read(incompleteInv.db, 'res.company', 1), documentTaxBreakdown(incompleteInv.db, incompleteMove, incompleteMove.invoice_line_ids));
+  assert.equal(incompletePrinted.totalTaxCompany, 5, 'incomplete draft falls back to plain per-tax conversion');
 });

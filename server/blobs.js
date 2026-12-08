@@ -64,9 +64,9 @@ export function openBlobs(sql, { beforeWrite = () => {} } = {}) {
     }
     return { ...db, records };
   };
-  const put = (type, bytes) => {
+  /** Store bytes under a fresh ID, or under `id` when a caller staged the reference before writing. */
+  const put = (type, bytes, id = randomBytes(16).toString('hex')) => {
     const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-    const id = randomBytes(16).toString('hex');
     beforeWrite();
     insert.run(id, type || 'application/octet-stream', buf);
     return { id, type: type || 'application/octet-stream', size: buf.length };

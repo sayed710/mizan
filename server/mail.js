@@ -1,6 +1,7 @@
 // Email actions: send a business document to its partner, or a mailing to its list.
 import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from '../src/models/index.js';
 import { postNote, read, write } from '../src/orm.js';
+import { randomBytes } from 'node:crypto';
 import { ConflictError, applyDiff, diffDb } from '../src/sync.js';
 import { sendMail } from './smtp.js';
 import { deliverMailing } from './mailtrack.js';
@@ -133,6 +134,9 @@ const PDF_MAGIC = Buffer.from('%PDF', 'latin1');
 const trustedSentDbs = new WeakSet();
 const documentSendLocks = new Map();
 
+/** Number of documents with a send queued or running (test hook for the lock map's cleanup). */
+export const documentSendLockCount = () => documentSendLocks.size;
+
 /** Serialize concurrent sends for the same document so the first issuance wins and subsequent sends reuse it. */
 export async function withDocumentSendLock(model, id, fn) {
   const numId = Number(id);
@@ -141,13 +145,15 @@ export async function withDocumentSendLock(model, id, fn) {
   const prev = documentSendLocks.get(key) ?? Promise.resolve();
   let release;
   const next = new Promise((resolve) => { release = resolve; });
-  documentSendLocks.set(key, prev.then(() => next, () => next));
+  const tail = prev.then(() => next, () => next);
+  documentSendLocks.set(key, tail);
   await prev;
   try {
     return await fn();
   } finally {
     release();
-    if (documentSendLocks.get(key) === next) documentSendLocks.delete(key);
+    // Compare with the exact stored tail: an earlier waiter must not delete a newer queue tail.
+    if (documentSendLocks.get(key) === tail) documentSendLocks.delete(key);
   }
 }
 
@@ -352,14 +358,16 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
       }
     }
 
+    // The bytes are only staged here: they reach the blobs table in the transaction that commits the sent invoice.
     let generatedInvoicePdfFile = null;
+    let pendingBlob = null;
     if (pendingGeneratedPdf && blobs) {
-      const storedBlob = blobs.put('application/pdf', pendingGeneratedPdf.bytes);
+      pendingBlob = { id: randomBytes(16).toString('hex'), type: 'application/pdf', bytes: pendingGeneratedPdf.bytes };
       generatedInvoicePdfFile = {
         name: pendingGeneratedPdf.name,
         type: 'application/pdf',
-        size: storedBlob.size,
-        blob: storedBlob.id,
+        size: pendingGeneratedPdf.bytes.length,
+        blob: pendingBlob.id,
       };
     }
 
@@ -391,7 +399,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
       html,
       ...(smtpAttachments.length ? { attachments: smtpAttachments } : {}),
     });
-    return { status: 200, body: { ok: true }, db: validated };
+    return { status: 200, body: { ok: true }, db: validated, ...(pendingBlob ? { pendingBlob } : {}) };
   }
 
   if (model === 'audit.report' && send && typeof send === 'object') {
@@ -685,15 +693,42 @@ export function reconcileFollowUp(current, snapshot, sent, opts, partnerId, comp
   }
 }
 
+/** Fields that make up what an invoice PDF shows; a send's PDF may only be archived while they are unchanged. */
+const INVOICE_VERSION_FIELDS = [
+  'name', 'state', 'move_type', 'company_id', 'partner_id', 'currency_id', 'invoice_currency_rate',
+  'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
+  'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
+  'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
+  'invoice_line_ids', 'line_ids',
+];
+const invoiceVersion = (db, id) => {
+  const rec = read(db, 'account.move', id);
+  return rec ? JSON.stringify(INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null)) : null;
+};
+
 /**
  * Store the result of a delivered email. The message is already out, so a concurrent edit of the document must not
  * turn the send into a failure: on a conflict only the "sent" note is recorded and the newer state is kept.
- * @returns {{db: object, notice?: string}}
+ * A generated invoice PDF is archived only when the live invoice is still the version it was rendered from;
+ * `keptBlob` is the staged PDF when the stored result references it (the caller writes it with that commit).
+ * @returns {{db: object, notice?: string, keptBlob?: {id: string, type: string, bytes: Buffer}}}
  */
-export function recordSent(current, snapshot, sent, opts, { document = null, reconcile = null } = {}) {
+export function recordSent(current, snapshot, sent, opts, { document = null, reconcile = null, pendingBlob = null } = {}) {
   const applyOpts = trustedSentDbs.has(sent) ? { ...opts, invoicePdfToken: invoicePdfRewriteToken } : opts;
-  const diff = diffDb(snapshot, sent);
   const original = document?.model === 'account.move' ? read(snapshot, document.model, Number(document.id)) : null;
+  const sentMove = original ? read(sent, 'account.move', original.id) : null;
+  const issuingPdf = Boolean(pendingBlob) || (original != null && sentMove?.invoice_pdf_report_file?.blob !== original.invoice_pdf_report_file?.blob);
+  const stale = issuingPdf && original != null && invoiceVersion(current, original.id) !== invoiceVersion(snapshot, original.id);
+  const keep = (out) => {
+    const ref = document?.model === 'account.move' ? read(out.db, document.model, Number(document.id))?.invoice_pdf_report_file : null;
+    return pendingBlob && ref?.blob === pendingBlob.id ? { ...out, keptBlob: pendingBlob } : out;
+  };
+  const notesOnly = (notice) => {
+    const only = { ...snapshot, messages: sent.messages };
+    return { db: applyDiff(current, diffDb(snapshot, only), opts), notice };
+  };
+  if (stale) return notesOnly('The email was sent, but the invoice changed meanwhile, so its PDF was not stored.');
+  const diff = diffDb(snapshot, sent);
   if (original?.state === 'posted') {
     const rows = (diff.upserts['account.move'] ??= []);
     if (!rows.some((row) => row.id === original.id)) rows.push(read(sent, 'account.move', original.id));
@@ -703,14 +738,14 @@ export function recordSent(current, snapshot, sent, opts, { document = null, rec
     base.invoice_pdf_report_file = original.invoice_pdf_report_file ?? null;
   }
   try {
-    return { db: applyDiff(current, diff, applyOpts) };
+    return keep({ db: applyDiff(current, diff, applyOpts) });
   } catch (e) {
     if (!(e instanceof ConflictError)) throw e;
     if (typeof reconcile === 'function') {
-      return reconcile(current, snapshot, sent, applyOpts, e);
+      return keep(reconcile(current, snapshot, sent, applyOpts, e));
     }
-    const notesOnly = { ...snapshot, messages: sent.messages };
-    return { db: applyDiff(current, diffDb(snapshot, notesOnly), applyOpts), notice: 'The email was sent, but the document changed meanwhile, so its status was left as it is.' };
+    const notes = { ...snapshot, messages: sent.messages };
+    return { db: applyDiff(current, diffDb(snapshot, notes), applyOpts), notice: 'The email was sent, but the document changed meanwhile, so its status was left as it is.' };
   }
 }
 

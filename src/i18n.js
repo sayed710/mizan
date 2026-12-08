@@ -233,6 +233,8 @@ const ar = {
   'Only posted invoices can be emailed.': 'لا يمكن إرسال سوى الفواتير المرحّلة بالبريد الإلكتروني.',
   'The email was sent, but its status could not be recorded: {reason}': 'تم إرسال البريد، لكن تعذّر تسجيل حالته: {reason}',
   'The email was sent, but the document changed meanwhile, so its status was left as it is.': 'تم إرسال البريد، لكن المستند تغيّر في هذه الأثناء، فتُركت حالته كما هي.',
+  'The data was restored while this was running; nothing was saved, reload and try again': 'استُعيدت البيانات أثناء التنفيذ؛ لم يُحفظ شيء، أعد التحميل وحاول مرة أخرى',
+  'The email was sent, but the invoice changed meanwhile, so its PDF was not stored.': 'تم إرسال البريد، لكن الفاتورة تغيّرت في هذه الأثناء، فلم يُحفظ ملف PDF الخاص بها.',
   'The email was sent, but the data was restored meanwhile, so the send was not recorded': 'أُرسل البريد، لكن البيانات استُعيدت في الأثناء فلم يُسجَّل الإرسال',
   'Current password is wrong': 'كلمة المرور الحالية غير صحيحة',
   'before must be an audit entry id': 'قيمة before يجب أن تكون معرّف قيد في سجل التدقيق',
