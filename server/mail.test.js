@@ -217,21 +217,23 @@ test('a send queued behind another one never reaches SMTP when the data is resto
     const call = (path, body) => fetch(`${origin}${path}`, { method: 'POST', headers: auth, body: JSON.stringify(body) });
 
     const baseBackup = await (await fetch(`${origin}/api/db`, { headers: auth })).json();
-    const otherPartner = create(baseBackup, 'res.partner', { name: 'Other Client', email: 'other@example.com' });
-    const otherInv = create(otherPartner.db, 'account.move', { move_type: 'out_invoice', partner_id: otherPartner.id, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 200 }] });
-    assert.equal((await call('/api/diff', diffDb(baseBackup, postMove(otherInv.db, otherInv.id)))).status, 200);
-    const otherBackup = await (await fetch(`${origin}/api/db`, { headers: auth })).json();
-    const otherSaved = otherBackup.records['account.move'].find((m) => m.partner_id === otherPartner.id);
-    assert.ok(otherSaved && otherSaved.state === 'posted', 'other posted invoice exists in restore backup');
-
-    assert.equal((await call('/api/restore', { backup: baseBackup, confirm: 'RESTORE' })).status, 200);
     const partner = create(baseBackup, 'res.partner', { name: 'Queued Client', email: 'queued@example.com' });
     const invoice = create(partner.db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
     assert.equal((await call('/api/diff', diffDb(baseBackup, postMove(invoice.db, invoice.id)))).status, 200);
     const stored = await (await fetch(`${origin}/api/db`, { headers: auth })).json();
     const saved = stored.records['account.move'].find((m) => m.partner_id === partner.id);
     assert.ok(saved && saved.state === 'posted', 'the posted invoice is stored');
-    assert.equal(saved.id, otherSaved.id, 'restored backup reuses the exact same invoice ID for a different invoice');
+
+    // Build the restore backup deterministically so it contains a different posted customer invoice under the exact same account.move ID.
+    assert.ok(!baseBackup.records['account.move'].some((m) => m.id === saved.id), 'base backup does not already use the target invoice ID');
+    const otherPartner = create(baseBackup, 'res.partner', { name: 'Other Client', email: 'other@example.com' });
+    const otherSeqDb = { ...otherPartner.db, seq: { ...otherPartner.db.seq, 'account.move': saved.id - 1 } };
+    const otherInv = create(otherSeqDb, 'account.move', { move_type: 'out_invoice', partner_id: otherPartner.id, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 200 }] });
+    const otherBackup = postMove(otherInv.db, otherInv.id);
+    const otherSaved = otherBackup.records['account.move'].find((m) => m.id === saved.id);
+    assert.ok(otherSaved && otherSaved.state === 'posted', 'other posted invoice exists in restore backup');
+    assert.equal(otherSaved.partner_id, otherPartner.id);
+    assert.notEqual(read(otherBackup, 'account.move', saved.id).amount_total, read(stored, 'account.move', saved.id).amount_total);
     const send = (subject) => ({ model: 'account.move', id: saved.id, send: { mail_partner_ids: [partner.id], subject, body: subject } });
 
     const first = call('/api/mail/document', send('first'));

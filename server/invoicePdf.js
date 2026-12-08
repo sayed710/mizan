@@ -16,6 +16,132 @@ export { UNSUPPORTED_UNICODE_PDF_ERROR };
 
 const WITHOUT_PAYMENT_REPORTS = new Set(['without_payment', 'invoices_without_payment']);
 
+const INVOICE_VERSION_FIELDS = [
+  'name', 'state', 'move_type', 'company_id', 'journal_id', 'partner_id', 'currency_id', 'invoice_currency_rate',
+  'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
+  'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
+  'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
+  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids',
+];
+
+/** Resolve the QR method and payload rendered on `move` for `pdfReportId` (or null when omitted/disabled). */
+export function resolveInvoicePdfQr(db, move, { pdfReportId = null, company = null, currency = undefined } = {}) {
+  const docCompany = company ?? documentCompany(db, move);
+  const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
+  if (WITHOUT_PAYMENT_REPORTS.has(resolvedReportId)) {
+    return { resolvedReportId, qrMethod: null, qrPayload: null, qrError: null };
+  }
+  const qrSettings = invoiceQrSettingsForCompany(db, docCompany, move);
+  let resolvedCurrency = currency;
+  if (resolvedCurrency === undefined) {
+    try {
+      resolvedCurrency = documentCurrency(db, move);
+    } catch {
+      resolvedCurrency = null;
+    }
+  }
+  let qrPayload = null;
+  let qrError = null;
+  try {
+    qrPayload = invoiceQrPayload(qrSettings, docCompany, move, resolvedCurrency?.name ?? null, db);
+  } catch (err) {
+    qrError = err?.message ?? 'QR error';
+  }
+  return { resolvedReportId, qrMethod: qrSettings.invoice_qr ?? null, qrPayload: qrPayload ?? null, qrError };
+}
+
+/**
+ * Fingerprint of every invoice, company, partner, currency, tax, and payment-QR input that renders the PDF
+ * for `pdfReportId`. Used to ensure an in-flight send never archives a PDF whose printed numbers or QR went stale.
+ */
+export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null } = {}) {
+  const rec = read(db, 'account.move', id);
+  if (!rec) return null;
+  const docCompany = documentCompany(db, rec);
+  const partner = rec.partner_id ? read(db, 'res.partner', rec.partner_id) : null;
+  const effectiveLang = lang ?? (partner?.lang === 'ar' ? 'ar' : 'en');
+  let currency = null;
+  let currencyError = null;
+  try {
+    currency = documentCurrency(db, rec);
+  } catch (err) {
+    currencyError = err?.message ?? 'currency error';
+  }
+  const qr = docCompany
+    ? resolveInvoicePdfQr(db, rec, { pdfReportId, company: docCompany, currency })
+    : { resolvedReportId: pdfReportId ?? null, qrMethod: null, qrPayload: null, qrError: null };
+  const lines = rec.invoice_line_ids ?? [];
+  let taxBreakdown;
+  let companyTaxInfo = null;
+  let taxTotals = null;
+  try {
+    taxBreakdown = documentTaxBreakdown(db, rec, lines);
+    companyTaxInfo = docCompany ? invoiceCompanyCurrencyTaxes(db, rec, docCompany, taxBreakdown) : null;
+    taxTotals = invoiceTaxTotals(db, rec);
+  } catch {
+    taxBreakdown = null;
+  }
+  const term = rec.invoice_payment_term_id ? read(db, 'account.payment.term', rec.invoice_payment_term_id) : null;
+  const incotermName = rec.incoterm_id ? (read(db, 'account.incoterm', rec.incoterm_id)?.name ?? null) : null;
+  return JSON.stringify({
+    fields: INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null),
+    effectiveLang,
+    company: docCompany ? {
+      id: docCompany.id,
+      name: docCompany.name ?? null,
+      street: docCompany.street ?? null,
+      zip: docCompany.zip ?? null,
+      city: docCompany.city ?? null,
+      country: docCompany.country ?? null,
+      vat: docCompany.vat ?? null,
+      currency: docCompany.currency ?? null,
+      display_invoice_amount_total_words: Boolean(docCompany.display_invoice_amount_total_words),
+      display_invoice_tax_company_currency: Boolean(docCompany.display_invoice_tax_company_currency),
+      tax_calculation_rounding_method: docCompany.tax_calculation_rounding_method ?? null,
+    } : null,
+    partner: partner ? {
+      id: partner.id,
+      name: partner.name ?? null,
+      email: partner.email ?? null,
+      work_email: partner.work_email ?? null,
+      phone: partner.phone ?? null,
+      work_phone: partner.work_phone ?? null,
+      street: partner.street ?? null,
+      zip: partner.zip ?? null,
+      city: partner.city ?? null,
+      country: partner.country ?? null,
+      vat: partner.vat ?? null,
+      lang: partner.lang ?? null,
+    } : null,
+    currency: currency ? {
+      id: currency.id,
+      name: currency.name ?? null,
+      symbol: currency.symbol ?? null,
+      decimal_places: currency.decimal_places ?? null,
+      rounding: currency.rounding ?? null,
+      position: currency.position ?? null,
+    } : null,
+    currencyError,
+    incotermName,
+    qr,
+    lines: lines.map((l) => ({
+      product: l.product_id ? (read(db, 'product', l.product_id)?.name ?? '') : '',
+      tax: lineTaxDisplay(db, l),
+    })),
+    taxBreakdown,
+    companyTaxInfo: companyTaxInfo ? {
+      currency: companyTaxInfo.companyCurrency?.name ?? null,
+      totalTaxCompany: companyTaxInfo.totalTaxCompany,
+      breakdownCompany: companyTaxInfo.breakdownCompany,
+    } : null,
+    taxTotals,
+    totalWords: docCompany ? invoiceTotalInWords(db, rec, docCompany, effectiveLang) : null,
+    termNote: invoiceTermNote(db, rec),
+    termDisplay: term?.display_on_invoice ? { note: term.note ?? null, line_ids: term.line_ids ?? null } : null,
+    legalNotes: ['out_invoice', 'out_refund'].includes(rec.move_type) ? invoiceTaxLegalNotes(lines) : null,
+  });
+}
+
 function formatMoneyAmount(db, rec, currency, value) {
   const n = Number(value) || 0;
   if (currency) return formatCurrency(n, currency);
@@ -344,34 +470,26 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
   }
 
   // Payment QR Code (omitted for without_payment / invoices_without_payment reports, matching PrintDoc.jsx)
-  if (!WITHOUT_PAYMENT_REPORTS.has(resolvedReportId)) {
-    const qrSettings = invoiceQrSettingsForCompany(db, docCompany, move);
-    let qrPayload;
-    try {
-      qrPayload = invoiceQrPayload(qrSettings, docCompany, move, currency?.name ?? null, db);
-    } catch {
-      qrPayload = null;
-    }
-    if (qrPayload) {
-      const grid = qrMatrix(qrPayload);
-      const qrSize = 90;
-      const cell = qrSize / grid.length;
-      pdf.ensureSpace(qrSize + 24);
-      const qrTop = pdf.y;
-      const qrLeft = isRtl ? PAGE_W - MARGIN_X - qrSize : MARGIN_X;
-      pdf.fillRect(qrLeft - 4, qrTop - 4, qrSize + 8, qrSize + 8, [1, 1, 1]);
-      for (let r = 0; r < grid.length; r++) {
-        for (let c = 0; c < grid[r].length; c++) {
-          if (grid[r][c]) {
-            pdf.fillRect(qrLeft + c * cell, qrTop + r * cell, cell, cell, [0, 0, 0]);
-          }
+  const { qrMethod, qrPayload } = resolveInvoicePdfQr(db, move, { pdfReportId: resolvedReportId, company: docCompany, currency });
+  if (qrPayload) {
+    const grid = qrMatrix(qrPayload);
+    const qrSize = 90;
+    const cell = qrSize / grid.length;
+    pdf.ensureSpace(qrSize + 24);
+    const qrTop = pdf.y;
+    const qrLeft = isRtl ? PAGE_W - MARGIN_X - qrSize : MARGIN_X;
+    pdf.fillRect(qrLeft - 4, qrTop - 4, qrSize + 8, qrSize + 8, [1, 1, 1]);
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < grid[r].length; c++) {
+        if (grid[r][c]) {
+          pdf.fillRect(qrLeft + c * cell, qrTop + r * cell, cell, cell, [0, 0, 0]);
         }
       }
-      const caption = tr(qrSettings.invoice_qr === 'zatca' ? 'Scan to verify this invoice' : 'Scan to pay');
-      const captionX = isRtl ? PAGE_W - MARGIN_X : qrLeft;
-      pdf.drawText(captionX, qrTop + qrSize + 14, caption, { size: 8, color: muted, align: textAlign });
-      pdf.y = qrTop + qrSize + 26;
     }
+    const caption = tr(qrMethod === 'zatca' ? 'Scan to verify this invoice' : 'Scan to pay');
+    const captionX = isRtl ? PAGE_W - MARGIN_X : qrLeft;
+    pdf.drawText(captionX, qrTop + qrSize + 14, caption, { size: 8, color: muted, align: textAlign });
+    pdf.y = qrTop + qrSize + 26;
   }
 
   // Payment Terms & Installments

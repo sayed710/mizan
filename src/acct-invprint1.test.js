@@ -29,7 +29,8 @@ const {
   purchaseInvoiceView,
   vendorRefundView,
 } = await import('./models/accounting.js');
-const { createCompany, accountInCompany, documentTaxBreakdown } = await import('./models/company.js');
+const { createCompany, accountInCompany, documentTaxBreakdown, restrictRecords } = await import('./models/company.js');
+const { invoiceTaxTotals } = await import('./models/ledger.js');
 const { upsertCurrencyRate } = await import('./models/currency.js');
 const { amountInWords } = await import('./models/payments.js');
 const { invoiceQrPayload, invoiceQrSettingsForCompany, INVOICE_QR_OPTIONS } = await import('./models/qr.js');
@@ -1933,4 +1934,275 @@ test('INVPRINT1-18 (Qodo 6): a draft prints the company-currency tax that postin
   const incompleteMove = read(incompleteInv.db, 'account.move', incompleteInv.id);
   const incompletePrinted = invoiceCompanyCurrencyTaxes(incompleteInv.db, incompleteMove, read(incompleteInv.db, 'res.company', 1), documentTaxBreakdown(incompleteInv.db, incompleteMove, incompleteMove.invoice_line_ids));
   assert.equal(incompletePrinted.totalTaxCompany, 5, 'incomplete draft falls back to plain per-tax conversion');
+});
+
+test('INVPRINT1-19 (Qodo 7): payment registration or company/bank IBAN change while first send is in flight prevents archiving stale PDF and QR', async () => {
+  const smtp = fakeSmtp();
+  const port = await smtp.listen();
+  const sql = new DatabaseSync(':memory:');
+  const blobs = openBlobs(sql);
+  const cfg = { host: '127.0.0.1', port, secure: false, user: 'mailer@example.com', pass: 'secret', from: 'mailer@example.com' };
+  const adminUser = { name: 'Admin', isAdmin: true };
+  try {
+    let db = seed();
+    const eurCur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+    assert.ok(eurCur, 'seed has EUR currency');
+    db = upsertCurrencyRate(db, eurCur.id, { date: '2026-06-01', rate: 0.9 });
+    const { partner, revAcc } = findFixtures(db, 1);
+    db = write(db, 'res.partner', partner.id, { email: 'epc-qr@example.com' });
+    db = write(db, 'res.company', 1, { invoice_qr: 'epc', company_iban: 'DE89370400440532013000' });
+
+    const createPostedEur = (baseDb, amount = 100, partnerBankId = null) => {
+      const invRes = createOutInvoice(baseDb, {
+        companyId: 1,
+        currencyId: eurCur.id,
+        lines: [{ name: 'EPC Item', account_id: revAcc.id, qty: 1, price_unit: amount, tax: 0 }],
+      });
+      let next = partnerBankId ? write(invRes.db, 'account.move', invRes.id, { partner_bank_id: partnerBankId }) : invRes.db;
+      next = postMove(next, invRes.id);
+      const move = read(next, 'account.move', invRes.id);
+      const run = runSendMoves(next, move, {
+        ...wizardDefaults(sendMovesWizard(next, move)),
+        pdf_report_id: 'invoices',
+        download: false,
+      });
+      return { db: run.db, id: invRes.id, send: run.emailPayloads[invRes.id] };
+    };
+
+    // 1) Partial payment registered while first send is in flight: stale check rejects archiving, keeps note & payment, and resend uses updated amount due.
+    const s1 = createPostedEur(db, 100);
+    const out1 = await sendDocumentRaw(cfg, s1.db, adminUser, { model: 'account.move', id: s1.id, send: s1.send }, { blobs, writeOptions: ADMIN_OPTS });
+    assert.equal(out1.status, 200);
+    assert.ok(out1.pendingBlob);
+    assert.ok(extractPdfActualTexts(out1.pendingBlob.bytes).includes('100.00'));
+
+    const paidDb = payMove(s1.db, s1.id, 40, '2026-06-16');
+    const res1 = recordSent(paidDb, s1.db, out1.db, ADMIN_OPTS, { document: { model: 'account.move', id: s1.id }, pendingBlob: out1.pendingBlob });
+    assert.equal(res1.keptBlob, undefined, 'obsolete PDF with pre-payment QR amount must not be staged for storage');
+    assert.ok(!read(res1.db, 'account.move', s1.id).invoice_pdf_report_file, 'paid invoice must not keep stale PDF');
+    assert.equal(read(res1.db, 'account.move', s1.id).amount_residual, 60);
+    assert.ok(res1.db.messages.some((m) => m.res_id === s1.id && /Sent by email to/.test(m.body)), 'sent note is preserved');
+    assert.match(res1.notice, /PDF was not stored/);
+    const arNotice = translate(res1.notice, 'ar');
+    assert.notEqual(arNotice, res1.notice);
+    assert.match(arNotice, /[\u0600-\u06FF]/, 'stale-PDF notice has an Arabic translation');
+
+    // Subsequent resend generates and archives a fresh PDF reflecting 60.00 EUR due.
+    const resend1 = await sendDocument(cfg, res1.db, adminUser, {
+      model: 'account.move',
+      id: s1.id,
+      send: { ...s1.send, attachments: [{ id: 'pdf', kind: 'invoice_pdf', name: read(res1.db, 'account.move', s1.id).name, type: 'application/pdf', pdf_report_id: 'invoices' }] },
+    }, { blobs, writeOptions: ADMIN_OPTS });
+    assert.equal(resend1.status, 200);
+    const archived1 = read(resend1.db, 'account.move', s1.id).invoice_pdf_report_file;
+    assert.ok(archived1?.blob);
+    const freshPdfText = extractPdfActualTexts(Buffer.from(blobs.get(archived1.blob).data));
+    assert.ok(freshPdfText.includes('60.00'), 'resend generates fresh PDF with remaining 60.00 amount due');
+    const qr60 = invoiceQrPayload(invoiceQrSettingsForCompany(resend1.db, read(resend1.db, 'res.company', 1), read(resend1.db, 'account.move', s1.id)), read(resend1.db, 'res.company', 1), read(resend1.db, 'account.move', s1.id), 'EUR', resend1.db);
+    assert.ok(qr60.includes('EUR60.00'));
+
+    // 2) Full payment while first send is in flight removes EPC QR applicability: must not archive QR PDF.
+    const sFull = createPostedEur(db, 80);
+    const outFull = await sendDocumentRaw(cfg, sFull.db, adminUser, { model: 'account.move', id: sFull.id, send: sFull.send }, { blobs, writeOptions: ADMIN_OPTS });
+    const fullPaidDb = payMove(sFull.db, sFull.id, 80, '2026-06-16');
+    const resFull = recordSent(fullPaidDb, sFull.db, outFull.db, ADMIN_OPTS, { document: { model: 'account.move', id: sFull.id }, pendingBlob: outFull.pendingBlob });
+    assert.equal(resFull.keptBlob, undefined);
+    assert.ok(!read(resFull.db, 'account.move', sFull.id).invoice_pdf_report_file);
+    assert.match(resFull.notice, /PDF was not stored/);
+
+    // 3) Company IBAN change while first send is in flight: must not archive PDF with old payment destination.
+    const s2 = createPostedEur(db, 120);
+    const out2 = await sendDocumentRaw(cfg, s2.db, adminUser, { model: 'account.move', id: s2.id, send: s2.send }, { blobs, writeOptions: ADMIN_OPTS });
+    const newIban = 'FR7630006000011234567890189';
+    const ibanChangedDb = write(s2.db, 'res.company', 1, { company_iban: newIban });
+    const res2 = recordSent(ibanChangedDb, s2.db, out2.db, ADMIN_OPTS, { document: { model: 'account.move', id: s2.id }, pendingBlob: out2.pendingBlob });
+    assert.equal(res2.keptBlob, undefined, 'obsolete PDF with old company IBAN must not be stored');
+    assert.ok(!read(res2.db, 'account.move', s2.id).invoice_pdf_report_file);
+    assert.ok(res2.db.messages.some((m) => m.res_id === s2.id && /Sent by email to/.test(m.body)));
+    assert.match(res2.notice, /PDF was not stored/);
+    const qrNewIban = invoiceQrPayload(invoiceQrSettingsForCompany(res2.db, read(res2.db, 'res.company', 1), read(res2.db, 'account.move', s2.id)), read(res2.db, 'res.company', 1), read(res2.db, 'account.move', s2.id), 'EUR', res2.db);
+    assert.ok(qrNewIban.includes(newIban));
+
+    // 4) Linked res.partner.bank account_number change while first send is in flight: must not archive stale PDF.
+    const comp1 = read(db, 'res.company', 1);
+    const bankAcc = create(db, 'res.partner.bank', {
+      partner_id: comp1.partner_id,
+      company_id: 1,
+      account_number: 'DE89370400440532013000',
+      bank_bic: 'COBADEFFXXX',
+    });
+    const s3 = createPostedEur(bankAcc.db, 90, bankAcc.id);
+    const out3 = await sendDocumentRaw(cfg, s3.db, adminUser, { model: 'account.move', id: s3.id, send: s3.send }, { blobs, writeOptions: ADMIN_OPTS });
+    const bankChangedDb = write(s3.db, 'res.partner.bank', bankAcc.id, { account_number: 'NL91ABNA0417164300' });
+    const res3 = recordSent(bankChangedDb, s3.db, out3.db, ADMIN_OPTS, { document: { model: 'account.move', id: s3.id }, pendingBlob: out3.pendingBlob });
+    assert.equal(res3.keptBlob, undefined, 'obsolete PDF with old bank account IBAN must not be stored');
+    assert.ok(!read(res3.db, 'account.move', s3.id).invoice_pdf_report_file);
+    assert.match(res3.notice, /PDF was not stored/);
+
+    // 5) Without-payment report ignores IBAN-only change (no QR rendered), but still rejects payment change (Amount Due printed).
+    const sNoPay = createPostedEur(db, 75);
+    const noPaySend = {
+      ...sNoPay.send,
+      pdf_report_id: 'invoices_without_payment',
+      attachments: sNoPay.send.attachments.map((a) => (a.kind === 'invoice_pdf' ? { ...a, pdf_report_id: 'invoices_without_payment' } : a)),
+    };
+    const outNoPay = await sendDocumentRaw(cfg, sNoPay.db, adminUser, { model: 'account.move', id: sNoPay.id, send: noPaySend }, { blobs, writeOptions: ADMIN_OPTS });
+    const ibanOnlyNoPay = write(sNoPay.db, 'res.company', 1, { company_iban: newIban });
+    const resNoPayIban = recordSent(ibanOnlyNoPay, sNoPay.db, outNoPay.db, ADMIN_OPTS, { document: { model: 'account.move', id: sNoPay.id, send: noPaySend }, pendingBlob: outNoPay.pendingBlob });
+    assert.equal(resNoPayIban.keptBlob.id, outNoPay.pendingBlob.id, 'invoices_without_payment does not render QR so IBAN change does not invalidate it');
+    const paidNoPay = payMove(sNoPay.db, sNoPay.id, 25, '2026-06-16');
+    const resNoPayPaid = recordSent(paidNoPay, sNoPay.db, outNoPay.db, ADMIN_OPTS, { document: { model: 'account.move', id: sNoPay.id, send: noPaySend }, pendingBlob: outNoPay.pendingBlob });
+    assert.equal(resNoPayPaid.keptBlob, undefined, 'invoices_without_payment still rejects payment change because Amount Due is printed');
+
+    // 6) Company-scoped check: an unrelated company's IBAN edit does not invalidate Company 1's send.
+    const c2 = createCompany(s2.db, { name: 'Other Co' });
+    const c2Id = c2.record?.id ?? search(c2.db, 'res.company').find((c) => c.name === 'Other Co').id;
+    const scope = new Set([1]);
+    const scopedSnap = { ...c2.db, records: restrictRecords(c2.db, scope).records };
+    const outScoped = await sendDocumentRaw(cfg, scopedSnap, adminUser, { model: 'account.move', id: s2.id, send: s2.send }, { blobs, writeOptions: { ...ADMIN_OPTS, companies: scope } });
+    const c2Edited = write(c2.db, 'res.company', c2Id, { company_iban: 'ES9121000418450200051332' });
+    const resScoped = recordSent(c2Edited, scopedSnap, outScoped.db, { ...ADMIN_OPTS, companies: scope }, { document: { model: 'account.move', id: s2.id }, pendingBlob: outScoped.pendingBlob });
+    assert.equal(resScoped.keptBlob.id, outScoped.pendingBlob.id);
+    assert.equal(resScoped.notice, undefined);
+  } finally {
+    sql.close();
+    await smtp.close();
+  }
+});
+
+test('INVPRINT1-20 (Qodo 8): biggest_tax cash rounding aligns document and company tax columns when largest displayed tax is split over two accounts', async () => {
+  let db = write(seed(), 'res.company', 1, {
+    display_invoice_tax_company_currency: true,
+    invoice_cash_rounding_enabled: true,
+  });
+  const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
+  const liabilities = search(db, 'account.account').filter((a) => a.account_type === 'liability_current' && accountInCompany(a, 1));
+  assert.ok(liabilities.length >= 2, 'seed has at least two tax liability accounts');
+  const accA = liabilities[0].id;
+  const accB = liabilities[1].id;
+  const accC = (liabilities[2] ?? liabilities[0]).id;
+
+  // Largest merged display tax (20.00 = 10.00 + 10.00 across two accounts), while smaller tax (15.00) is the largest individual ledger group.
+  const split20 = create(db, 'account.tax', {
+    name: 'Split 20%',
+    amount: 20,
+    type_tax_use: 'sale',
+    company_id: 1,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 50, account_id: accA },
+      { repartition_type: 'tax', factor_percent: 50, account_id: accB },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 50, account_id: accA },
+      { repartition_type: 'tax', factor_percent: 50, account_id: accB },
+    ],
+  });
+  db = split20.db;
+
+  const single15 = create(db, 'account.tax', {
+    name: 'Single 15%',
+    amount: 15,
+    type_tax_use: 'sale',
+    company_id: 1,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 100, account_id: accC },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 100, account_id: accC },
+    ],
+  });
+  db = single15.db;
+
+  const roundDown05 = create(db, 'account.cash.rounding', {
+    name: 'Biggest Down 0.05',
+    rounding: 0.05,
+    rounding_method: 'DOWN',
+    strategy: 'biggest_tax',
+  });
+  db = roundDown05.db;
+
+  // Untaxed = 200.02, taxes = 20.00 (10.00 + 10.00) + 15.00 = 35.00 -> raw total 235.02 -> cash rounding -0.02 doc (-0.01 company at rate 2.0).
+  // Posting assigns -0.02 / -0.01 to Single 15% (15.00 > 10.00), yielding 20.00 / 10.00 and 14.98 / 7.49.
+  const invRes = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    currency_id: foreignCur.id,
+    invoice_currency_rate: 2.0,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_cash_rounding_id: roundDown05.id,
+    invoice_line_ids: [
+      { name: 'Split Line', account_id: revAcc.id, qty: 1, price_unit: 100.01, ...taxSnapshot(read(db, 'account.tax', split20.id), db) },
+      { name: 'Single Line', account_id: revAcc.id, qty: 1, price_unit: 100.01, ...taxSnapshot(read(db, 'account.tax', single15.id), db) },
+    ],
+  }, { company_id: 1 });
+  db = invRes.db;
+  const company = read(db, 'res.company', 1);
+
+  const assertMatches = (move, label) => {
+    const bd = documentTaxBreakdown(db, move, move.invoice_line_ids);
+    const info = invoiceCompanyCurrencyTaxes(db, move, company, bd);
+    const totals = invoiceTaxTotals(db, move);
+    assert.deepEqual(bd.map((r) => [r.label, r.amount]), [['Split 20%', 20], ['Single 15%', 14.98]], `${label}: doc column puts adjustment on Single 15%`);
+    assert.deepEqual(info.breakdownCompany.map((r) => [r.label, r.companyAmount]), [['Split 20%', 10], ['Single 15%', 7.49]], `${label}: company column puts adjustment on Single 15%`);
+    assert.equal(info.totalTaxCompany, 17.49, `${label}: totalTaxCompany matches adjusted sum`);
+    assert.equal(totals.tax, 34.98, `${label}: invoiceTaxTotals matches adjusted tax total`);
+  };
+
+  // Draft
+  const draftMove = read(db, 'account.move', invRes.id);
+  assertMatches(draftMove, 'Draft');
+
+  // Posted
+  db = postMove(db, invRes.id);
+  const postedMove = read(db, 'account.move', invRes.id);
+  assertMatches(postedMove, 'Posted');
+
+  // Booked journal items agree with both printed columns
+  const bookedTaxLines = postedMove.line_ids.filter((l) => l.tax_id != null && !l.tax_zero && !l.tax_grid_base);
+  const bookedSplitComp = bookedTaxLines.filter((l) => l.tax_id === split20.id).reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
+  const bookedSingleComp = bookedTaxLines.filter((l) => l.tax_id === single15.id).reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
+  assert.equal(+bookedSplitComp.toFixed(2), 10);
+  assert.equal(+bookedSingleComp.toFixed(2), 7.49);
+
+  // PrintDoc & PDF (English & Arabic) render the aligned column figures
+  for (const langCode of ['en', 'ar']) {
+    const html = await renderPrintHtml(db, 'account.move', postedMove.id, langCode);
+    for (const num of ['20.00', '14.98', '10.00', '7.49', '17.49']) {
+      assert.ok(html.includes(num), `PrintDoc (${langCode}) renders ${num}`);
+    }
+    const pdfText = extractPdfActualTexts(await generateInvoicePdf(db, postedMove, { lang: langCode }));
+    for (const num of ['20.00', '14.98', '10.00', '7.49', '17.49']) {
+      assert.ok(pdfText.includes(num), `PDF (${langCode}) renders ${num}`);
+    }
+  }
+
+  // Incomplete draft fallback (plain rates with missing company default tax account): both columns still agree on the adjusted row.
+  const incompleteDb = write(db, 'res.company', 1, { account_sale_tax_id: null });
+  const incompleteRes = create(incompleteDb, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: 1,
+    partner_id: partner.id,
+    journal_id: saleJournal.id,
+    currency_id: foreignCur.id,
+    invoice_currency_rate: 2.0,
+    invoice_date: '2026-06-15',
+    accounting_date: '2026-06-15',
+    invoice_cash_rounding_id: roundDown05.id,
+    invoice_line_ids: [
+      { name: 'Plain 20%', account_id: revAcc.id, qty: 1, price_unit: 100.01, tax: 20 },
+      { name: 'Plain 15%', account_id: revAcc.id, qty: 1, price_unit: 100.01, tax: 15 },
+    ],
+  }, { company_id: 1 });
+  const incMove = read(incompleteRes.db, 'account.move', incompleteRes.id);
+  const incBd = documentTaxBreakdown(incompleteRes.db, incMove, incMove.invoice_line_ids);
+  const incInfo = invoiceCompanyCurrencyTaxes(incompleteRes.db, incMove, read(incompleteRes.db, 'res.company', 1), incBd);
+  assert.deepEqual(incBd.map((r) => r.amount), [19.98, 15], 'incomplete draft doc column adjusts largest merged row');
+  assert.deepEqual(incInfo.breakdownCompany.map((r) => r.companyAmount), [9.99, 7.5], 'incomplete draft company column adjusts the exact same row');
 });

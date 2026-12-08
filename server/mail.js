@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { ConflictError, applyDiff, diffDb } from '../src/sync.js';
 import { sendMail } from './smtp.js';
 import { deliverMailing } from './mailtrack.js';
-import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId, visibleTo } from '../src/models/company.js';
+import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId, restrictRecords, visibleTo } from '../src/models/company.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { customerStatement } from '../src/models/reports.js';
 import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partnerFollowUp } from '../src/models/finance.js';
@@ -13,7 +13,7 @@ import { defaultInvoiceMailTemplate, isValidEmailAddress, renderInvoiceMailTempl
 import { invoicePdfRewriteToken } from '../src/models/accounting.js';
 import { BLOB_ID_RE, safeInvoicePdfFilename } from '../src/models/vendorBillMail.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
-import { generateInvoicePdf } from './invoicePdf.js';
+import { generateInvoicePdf, invoicePdfFingerprint } from './invoicePdf.js';
 import { buildReportTable } from './reportTables.js';
 import { renderReportPdf } from './reportPdf.js';
 
@@ -132,6 +132,7 @@ export const MAX_SEND_ATTACHMENTS_BYTES = 3 * 1024 * 1024;
 const VALID_INVOICE_REPORTS = new Set(['invoices', 'invoices_without_payment', 'without_payment']);
 const PDF_MAGIC = Buffer.from('%PDF', 'latin1');
 const trustedSentDbs = new WeakSet();
+const sentPdfContext = new WeakMap();
 const documentSendLocks = new Map();
 
 /** Number of documents with a send queued or running (test hook for the lock map's cleanup). */
@@ -308,6 +309,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     const smtpAttachments = [];
     let decodedAttachmentBytes = 0;
     let pendingGeneratedPdf = null;
+    let generatedPdfContext = null;
     for (const att of rawAttachments) {
       if (att?.kind === 'invoice_pdf') {
         const existingStored = storedInvoicePdfAttachment(rec, blobs);
@@ -328,6 +330,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
           }
           filename = safeInvoicePdfFilename(att.name || rec.name, rec.id);
           pendingGeneratedPdf = { name: filename, bytes: pdfBytes };
+          generatedPdfContext = { pdfReportId, lang: langCode };
         }
         decodedAttachmentBytes += pdfBytes.length;
         if (decodedAttachmentBytes > MAX_SEND_ATTACHMENTS_BYTES) {
@@ -390,7 +393,10 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     } catch (err) {
       return preSmtpTransitionError(err);
     }
-    if (generatedInvoicePdfFile) trustedSentDbs.add(validated);
+    if (generatedInvoicePdfFile) {
+      trustedSentDbs.add(validated);
+      if (generatedPdfContext) sentPdfContext.set(validated, generatedPdfContext);
+    }
 
     await sendMail(cfg, {
       to: recipients,
@@ -693,19 +699,6 @@ export function reconcileFollowUp(current, snapshot, sent, opts, partnerId, comp
   }
 }
 
-/** Fields that make up what an invoice PDF shows; a send's PDF may only be archived while they are unchanged. */
-const INVOICE_VERSION_FIELDS = [
-  'name', 'state', 'move_type', 'company_id', 'partner_id', 'currency_id', 'invoice_currency_rate',
-  'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
-  'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
-  'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
-  'invoice_line_ids', 'line_ids',
-];
-const invoiceVersion = (db, id) => {
-  const rec = read(db, 'account.move', id);
-  return rec ? JSON.stringify(INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null)) : null;
-};
-
 /**
  * Store the result of a delivered email. The message is already out, so a concurrent edit of the document must not
  * turn the send into a failure: on a conflict only the "sent" note is recorded and the newer state is kept.
@@ -718,7 +711,13 @@ export function recordSent(current, snapshot, sent, opts, { document = null, rec
   const original = document?.model === 'account.move' ? read(snapshot, document.model, Number(document.id)) : null;
   const sentMove = original ? read(sent, 'account.move', original.id) : null;
   const issuingPdf = Boolean(pendingBlob) || (original != null && sentMove?.invoice_pdf_report_file?.blob !== original.invoice_pdf_report_file?.blob);
-  const stale = issuingPdf && original != null && invoiceVersion(current, original.id) !== invoiceVersion(snapshot, original.id);
+  const pdfAtt = Array.isArray(document?.send?.attachments) ? document.send.attachments.find((a) => a?.kind === 'invoice_pdf') : null;
+  const pdfCtx = sentPdfContext.get(sent) ?? {
+    pdfReportId: pdfAtt?.pdf_report_id || document?.send?.pdf_report_id || null,
+    lang: document?.send?.lang || null,
+  };
+  const scopedCurrent = opts?.companies ? { ...current, records: restrictRecords(current, opts.companies).records } : current;
+  const stale = issuingPdf && original != null && invoicePdfFingerprint(scopedCurrent, original.id, pdfCtx) !== invoicePdfFingerprint(snapshot, original.id, pdfCtx);
   const keep = (out) => {
     const ref = document?.model === 'account.move' ? read(out.db, document.model, Number(document.id))?.invoice_pdf_report_file : null;
     return pendingBlob && ref?.blob === pendingBlob.id ? { ...out, keptBlob: pendingBlob } : out;

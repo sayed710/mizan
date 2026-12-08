@@ -5,7 +5,7 @@ import { journalSequenceName } from './journal-sequence.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, addUtcDays, amounts, appliedCashRounding, companyRoundingMethod, daysInMonth, invoiceTaxAmount, nextName, shiftMonth, today, total as moveTotal, validDate } from './common.js';
 import { companyCurrency, conversionRate, rateAt, toCompany } from './currency.js';
-import { cashBasisTransitionAccount, computeLineTaxes, isSectionOrNote, mapAccount, resolveLineTaxes, taxBaseTags, taxGroups, taxLabel, taxRepartitionLines, taxRepartitionSplits } from './taxes.js';
+import { cashBasisTransitionAccount, computeLineTaxes, isSectionOrNote, mapAccount, resolveLineTaxes, taxBaseTags, taxGroups, taxInvoiceLabel, taxLabel, taxRepartitionLines, taxRepartitionSplits } from './taxes.js';
 import { cashRound, companyCurrencyRecord, currencyUnits, documentCurrency, findCompanyCurrencyRecord, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { discountTaxComputation, earlyDiscount, installments, mixedDiscountFactor } from './terms.js';
@@ -612,12 +612,13 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
           account_id = plainRateTaxAccount(db, move, sale, side);
         }
         const tax_name = taxLabel(t);
+        const invoice_label = taxInvoiceLabel(t);
         const tax_id = t.tax_id ?? null;
         const tax_group_id = t.tax_group_id ?? (db && tax_id ? read(db, 'account.tax', tax_id)?.tax_group_id ?? null : null);
         const tax_tag_ids = [...(row.tag_ids ?? [])].sort((a, b) => a - b);
         const use_in_tax_closing = t.tax_cash_basis ? false : (row.use_in_tax_closing === true);
         const key = `${account_id}|${tax_id ?? `label:${tax_name}`}|${tax_group_id ?? ''}|${tax_tag_ids.join(',')}|${use_in_tax_closing}`;
-        const g = by.get(key) ?? { account_id, tax_id, tax_group_id, tax_name, tax_tag_ids, use_in_tax_closing, cash_basis: !!t.tax_cash_basis, document_base: 0, document_amount: 0 };
+        const g = by.get(key) ?? { account_id, tax_id, tax_group_id, tax_name, invoice_label, tax_tag_ids, use_in_tax_closing, cash_basis: !!t.tax_cash_basis, document_base: 0, document_amount: 0 };
         by.set(key, { ...g, document_base: g.document_base + docBase, document_amount: g.document_amount + docAmt });
       }
     }
@@ -626,17 +627,207 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
   const rawTaxes = [...by.values()].map(({ document_base, document_amount, ...group }) => {
     const tax = docRound(document_amount);
     const base = docRound(document_base);
-    return { ...group, document_amount: tax, amount: companyRound(tax / rate), base: companyRound(base / rate) };
+    return { ...group, document_base: base, document_amount: tax, amount: companyRound(tax / rate), base: companyRound(base / rate) };
   }).filter((g) => g.amount || g.base || g.document_amount || g.document_base);
 
   const term = move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
   const discountFactor = mixedDiscountFactor(term);
   if (discountFactor === 1) return rawTaxes;
   return rawTaxes.map((g) => {
-    const docBase = docRound(g.base * rate * discountFactor);
+    const docBase = docRound(g.document_base * discountFactor);
     const docAmt = docRound(g.document_amount * discountFactor);
-    return { ...g, document_amount: docAmt, amount: companyRound(docAmt / rate), base: companyRound(docBase / rate) };
+    return { ...g, document_base: docBase, document_amount: docAmt, amount: companyRound(docAmt / rate), base: companyRound(docBase / rate) };
   });
+}
+
+/**
+ * Merge account-aware tax groups into display rows (per tax, tax group, and tags) after cash rounding
+ * so printed document and company currency columns share the exact same rounding allocation.
+ */
+export function displayTaxGroups(groups, companyRound = (n) => n, docRound = (n) => n) {
+  const by = new Map();
+  for (const g of groups) {
+    const key = `${g.tax_id ?? `label:${g.tax_name}`}|${g.tax_group_id ?? ''}|${(g.tax_tag_ids ?? []).join(',')}`;
+    const prev = by.get(key);
+    by.set(key, prev
+      ? {
+          ...prev,
+          amount: companyRound(prev.amount + g.amount),
+          base: companyRound(prev.base + g.base),
+          document_amount: docRound(prev.document_amount + g.document_amount),
+          document_base: docRound((prev.document_base ?? 0) + (g.document_base ?? 0)),
+        }
+      : { ...g });
+  }
+  return [...by.values()];
+}
+
+/**
+ * Build aligned document- and company-currency tax breakdown rows for an invoice/credit note/bill.
+ * Posted moves read their booked tax journal items; drafts preserve ledger group identity through
+ * biggest-tax cash rounding before merging by display tax identity, with a consistent two-column fallback.
+ */
+export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids ?? [], { roundingMethod: givenRoundingMethod = null } = {}) {
+  const doc = documentCurrency(db, move);
+  const companyId = move?.company_id ?? 1;
+  const roundingMethod = givenRoundingMethod ?? companyRoundingMethod(db, companyId);
+  const side = ['out_refund', 'in_refund'].includes(move?.move_type) ? 'refund' : 'invoice';
+  const sale = !['in_invoice', 'in_refund'].includes(move?.move_type);
+  const refund = ['out_refund', 'in_refund'].includes(move?.move_type);
+  const docRound = (amt) => roundCurrency(Number(amt) || 0, doc);
+
+  let own = null;
+  if (db) {
+    try {
+      own = findCompanyCurrencyRecord(db, companyId);
+    } catch {
+      own = null;
+    }
+  }
+  let ledgerRate = null;
+  if (own) {
+    if (doc.id === own.id) {
+      ledgerRate = 1;
+    } else if (move?.invoice_currency_rate != null && move.invoice_currency_rate !== '' && Number(move.invoice_currency_rate) > 0) {
+      ledgerRate = Number(move.invoice_currency_rate);
+    } else {
+      const conv = conversionRate(db, doc.id, own.id, invoiceConversionDate(move), companyId);
+      if (conv != null && Number.isFinite(conv) && conv > 0) ledgerRate = 1 / conv;
+    }
+  }
+  const hasCompany = Boolean(own && ledgerRate != null && Number.isFinite(ledgerRate) && ledgerRate > 0);
+  const companyCurr = hasCompany ? own : doc;
+  const companyRound = (amt) => roundCurrency(Number(amt) || 0, companyCurr);
+  const effRate = hasCompany ? ledgerRate : 1;
+
+  const rawDocGroups = taxGroups(lines, () => null, 1, doc, doc, { roundingMethod, side });
+  const term = db && move?.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
+  const discountFactor = mixedDiscountFactor(term);
+
+  if (db && move?.state === 'posted' && (move.line_ids ?? []).length) {
+    const creditSign = sale !== refund ? 1 : -1;
+    const bookedTaxLines = (move.line_ids ?? []).filter((l) =>
+      (l.tax_name || l.tax_id != null)
+      && !l.tax_zero
+      && !l.tax_grid_base
+      && l.display_type !== 'rounding'
+      && !['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type),
+    );
+    const foreign = Boolean(own && move.currency_id && move.currency_id !== own.id);
+    const totalTaxCompany = companyRound(bookedTaxLines.reduce((s, l) => s + creditSign * ((Number(l.credit) || 0) - (Number(l.debit) || 0)), 0));
+    const totalTaxDoc = docRound(bookedTaxLines.reduce((s, l) => {
+      const comp = creditSign * ((Number(l.credit) || 0) - (Number(l.debit) || 0));
+      const docVal = !foreign ? comp : (l.currency_id ? creditSign * -(Number(l.amount_currency) || 0) : comp / effRate);
+      return s + docRound(docVal);
+    }, 0));
+
+    const bucketed = rawDocGroups.map((g) => {
+      const docBase = discountFactor === 1 ? g.base : docRound(g.base * discountFactor);
+      return {
+        ...g,
+        document_base: docBase,
+        base: companyRound(docBase / effRate),
+        bookedDocAmount: 0,
+        bookedCompanyAmount: 0,
+      };
+    });
+    const tagKey = (tags) => JSON.stringify([...(tags ?? [])].sort((a, b) => a - b));
+    for (const bl of bookedTaxLines) {
+      const compAmt = companyRound(creditSign * ((Number(bl.credit) || 0) - (Number(bl.debit) || 0)));
+      const docAmt = docRound(!foreign ? compAmt : (bl.currency_id ? creditSign * -(Number(bl.amount_currency) || 0) : compAmt / effRate));
+      const blTags = tagKey(bl.tax_tag_ids);
+      const sameTax = (g) => (bl.tax_id != null
+        ? g.tax_id === bl.tax_id
+        : g.tax_id == null && Boolean(bl.tax_name) && (g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name));
+      let idx = bucketed.findIndex((g) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
+      if (idx === -1) idx = bucketed.findIndex(sameTax);
+      if (idx === -1 && bl.tax_id != null && bl.tax_name) idx = bucketed.findIndex((g) => g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name);
+      if (idx !== -1) {
+        bucketed[idx].bookedDocAmount = docRound(bucketed[idx].bookedDocAmount + docAmt);
+        bucketed[idx].bookedCompanyAmount = companyRound(bucketed[idx].bookedCompanyAmount + compAmt);
+      }
+    }
+    const rows = bucketed.map((g) => ({
+      ...g,
+      document_amount: g.bookedDocAmount,
+      amount: g.bookedCompanyAmount,
+    }));
+    const docGap = docRound(totalTaxDoc - rows.reduce((s, r) => s + r.document_amount, 0));
+    if (docGap !== 0 && rows.length) {
+      const largest = rows.reduce((best, r, i) => (Math.abs(r.document_amount) > Math.abs(rows[best].document_amount) ? i : best), 0);
+      rows[largest] = { ...rows[largest], document_amount: docRound(rows[largest].document_amount + docGap) };
+    }
+    const compGap = companyRound(totalTaxCompany - rows.reduce((s, r) => s + r.amount, 0));
+    if (compGap !== 0 && rows.length) {
+      const largest = rows.reduce((best, r, i) => (Math.abs(r.amount) > Math.abs(rows[best].amount) ? i : best), 0);
+      rows[largest] = { ...rows[largest], amount: companyRound(rows[largest].amount + compGap) };
+    }
+    return {
+      rows,
+      totalTaxDoc,
+      totalTaxCompany,
+      documentCurrency: doc,
+      companyCurrency: hasCompany ? own : null,
+      rate: hasCompany ? 1 / effRate : null,
+    };
+  }
+
+  let ledgerGroups = null;
+  if (db && hasCompany) {
+    try {
+      const calcMove = lines === move?.invoice_line_ids ? move : { ...move, invoice_line_ids: lines };
+      ledgerGroups = invoiceTaxGroups(db, calcMove, roundingMethod);
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      ledgerGroups = null;
+    }
+  }
+
+  const preMergeGroups = (ledgerGroups ?? rawDocGroups.map((g) => {
+    const docBase = discountFactor === 1 ? g.base : docRound(g.base * discountFactor);
+    const docAmt = discountFactor === 1 ? g.document_amount : docRound(g.document_amount * discountFactor);
+    return {
+      ...g,
+      document_base: docBase,
+      document_amount: docAmt,
+      base: companyRound(docBase / effRate),
+      amount: companyRound(docAmt / effRate),
+    };
+  })).map((g) => ({ ...g }));
+
+  const netTaxDoc = docRound(preMergeGroups.reduce((s, g) => s + g.document_amount, 0));
+  const rounding = appliedCashRounding(db && move?.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', move.invoice_cash_rounding_id) : null, netTaxDoc !== 0);
+  if (rounding && rounding.strategy === 'biggest_tax' && netTaxDoc !== 0 && preMergeGroups.length) {
+    const rawTotalDoc = discountFactor !== 1
+      ? docRound(amounts(lines, doc, { roundingMethod, side }).untaxed + netTaxDoc)
+      : amounts(lines, doc, { roundingMethod, side }).total;
+    const totalDoc = docRound(cashRound(rawTotalDoc, rounding.rounding, rounding.rounding_method));
+    const diffDoc = docRound(totalDoc - rawTotalDoc);
+    const diff = companyRound(diffDoc / effRate);
+    if (diffDoc !== 0) {
+      const largest = preMergeGroups.reduce(
+        (best, g, i) => (Math.abs(g.amount) > Math.abs(preMergeGroups[best].amount) || (Math.abs(g.amount) === Math.abs(preMergeGroups[best].amount) && Math.abs(g.document_amount) > Math.abs(preMergeGroups[best].document_amount)) ? i : best),
+        0,
+      );
+      preMergeGroups[largest] = {
+        ...preMergeGroups[largest],
+        amount: companyRound(preMergeGroups[largest].amount + diff),
+        document_amount: docRound(preMergeGroups[largest].document_amount + diffDoc),
+      };
+    }
+  }
+
+  const rows = ledgerGroups ? displayTaxGroups(preMergeGroups, companyRound, docRound) : preMergeGroups;
+  const totalTaxDoc = docRound(rows.reduce((s, g) => s + g.document_amount, 0));
+  const totalTaxCompany = companyRound(rows.reduce((s, g) => s + g.amount, 0));
+  return {
+    rows,
+    totalTaxDoc,
+    totalTaxCompany,
+    documentCurrency: doc,
+    companyCurrency: hasCompany ? own : null,
+    rate: hasCompany ? 1 / effRate : null,
+  };
 }
 
 /**
@@ -656,15 +847,15 @@ export function invoiceTaxTotals(db, move) {
   const side = ['out_refund', 'in_refund'].includes(move.move_type) ? 'refund' : 'invoice';
   const lines = move.invoice_line_ids ?? [];
   const untaxed = amounts(lines, docCurrency, { roundingMethod, side }).untaxed;
-  const rawItems = taxGroups(lines, () => null, 1, docCurrency, docCurrency, { roundingMethod, side });
-  const term = db && move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
-  const discountFactor = mixedDiscountFactor(term);
-  const scaledItems = discountFactor === 1
-    ? rawItems
-    : rawItems.map((g) => ({ ...g, amount: roundCurrency(g.document_amount * discountFactor, docCurrency) }));
-  const nonZeroItems = scaledItems.filter((g) => g.amount !== 0);
+  const displayInfo = invoiceTaxDisplayGroups(db, move, lines, { roundingMethod });
+  const nonZeroItems = displayInfo.rows.map((g) => ({ ...g, amount: g.document_amount })).filter((g) => g.amount !== 0);
   // The stored tax (with any biggest-tax cash rounding) is canonical: the breakdown's rounding gap goes to its biggest tax.
-  const storedTax = invoiceTaxAmount(move, db, roundingMethod) ?? 0;
+  let storedTax = displayInfo.totalTaxDoc;
+  try {
+    storedTax = invoiceTaxAmount(move, db, roundingMethod) ?? displayInfo.totalTaxDoc;
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+  }
   const diff = roundCurrency(storedTax - nonZeroItems.reduce((s, g) => s + g.amount, 0), docCurrency);
   if (diff !== 0 && nonZeroItems.length) {
     const largestIdx = nonZeroItems.reduce((best, g, i) => (Math.abs(g.amount) > Math.abs(nonZeroItems[best].amount) ? i : best), 0);
