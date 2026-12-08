@@ -4,7 +4,7 @@ import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
 import { translate } from '../src/i18n.js';
 import { documentCompany } from '../src/models/company.js';
 import { annualReportSections } from '../src/models/auditreport.js';
-import { agedBalance } from '../src/models/finance.js';
+import { agedBalance, filterDbByFiscalPosition, isSelectableFiscalPosition } from '../src/models/finance.js';
 import { cashFlow, generalLedger, partnerLedger, trialBalance } from '../src/models/reports.js';
 import {
   NUMERIC_FIGURE_TYPES,
@@ -12,6 +12,7 @@ import {
   formatReportColumnValue,
   isReportAvailable,
   resolveCompositeSectionTarget,
+  splitReportRows,
 } from '../src/models/configurableReports.js';
 import { findStatementReport } from '../src/models/statementReports.js';
 import { taxReturnBoxes } from '../src/models/taxExport.js';
@@ -21,6 +22,7 @@ import { reportMaxValueColumns } from './reportPdf.js';
 export const REPORT_PDF_KINDS = [
   'pnl',
   'balance',
+  'configurable',
   'ledger',
   'trial',
   'partnerLedger',
@@ -34,6 +36,7 @@ export const REPORT_PDF_KINDS = [
 const TITLES = {
   pnl: 'Profit and Loss',
   balance: 'Balance Sheet',
+  configurable: 'Accounting Report',
   ledger: 'General Ledger',
   trial: 'Trial Balance',
   partnerLedger: 'Partner Ledger',
@@ -48,11 +51,13 @@ const VALUE_COLUMN_LABELS = { balance: 'Balance', debit: 'Debit', credit: 'Credi
 const COMPARISON_COLUMN_WIDTH = 92;
 
 /** One amount in the company currency format; blank when there is no number to show. */
-const amount = (value, currency) => {
+const amount = (value, currency, negativeFormat = 'minus') => {
   const n = Number(value);
   if (!Number.isFinite(n)) return '';
-  if (currency) return formatCurrency(n, currency);
-  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (currency) return formatCurrency(n, currency, null, { negativeFormat });
+  const abs = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (n < 0) return negativeFormat === 'parentheses' ? `(${abs})` : `-${abs}`;
+  return abs;
 };
 
 /** The period as a single line: an arrow and a "before or equal" sign are not in the PDF fonts. */
@@ -66,12 +71,12 @@ const cleanLabel = (value) => String(value ?? '').replace(/\u2192/g, '-').replac
  * `targetColumns` names the output columns: a value is placed under the column of the same name,
  * so reports with different value columns can share one table without mixing their amounts up.
  */
-function statementRows(data, currency, targetColumns = null, lang = 'en') {
+function statementRows(data, currency, targetColumns = null, lang = 'en', negativeFormat = 'minus') {
   const sourceColumns = data.columns ?? ['balance'];
   const columnMeta = data.columnMeta ?? [];
   const formatCell = (value, index) => {
     const col = columnMeta[index];
-    return col ? formatReportColumnValue(value, col, { currency, lang }) : amount(value, currency);
+    return col ? formatReportColumnValue(value, col, { currency, lang, negativeFormat }) : amount(value, currency, negativeFormat);
   };
   const cells = (values) => (targetColumns
     ? targetColumns.map((column) => {
@@ -100,7 +105,7 @@ function statementRows(data, currency, targetColumns = null, lang = 'en') {
 }
 
 /** Rows of the general ledger: one account block with its lines, then the grand totals. */
-function generalLedgerRows(report, currency) {
+function generalLedgerRows(report, currency, negativeFormat = 'minus') {
   const columns = [
     { label: 'Account' },
     { label: 'Date', width: 44, text: true },
@@ -111,18 +116,19 @@ function generalLedgerRows(report, currency) {
     { label: 'Credit', width: 58 },
     { label: 'Balance', width: 58 },
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const account of report.rows ?? []) {
     const label = `${account.account.code ?? ''} ${account.account.name ?? ''}`.trim();
     rows.push({
       kind: 'section',
-      cells: [label, '', '', '', amount(account.initial, currency), amount(account.debit, currency), amount(account.credit, currency), amount(account.end, currency)],
+      cells: [label, '', '', '', fmt(account.initial), fmt(account.debit), fmt(account.credit), fmt(account.end)],
     });
     for (const partner of account.partners ?? []) {
       rows.push({
         kind: 'detail',
         indent: 14,
-        cells: [partner.name || 'No Partner', '', '', '', amount(partner.initial, currency), amount(partner.debit, currency), amount(partner.credit, currency), amount(partner.end, currency)],
+        cells: [partner.name || 'No Partner', '', '', '', fmt(partner.initial), fmt(partner.debit), fmt(partner.credit), fmt(partner.end)],
       });
     }
     for (const line of account.lines ?? []) {
@@ -135,9 +141,9 @@ function generalLedgerRows(report, currency) {
           line.move_name ?? '',
           line.name ?? '',
           '',
-          line.debit ? amount(line.debit, currency) : '',
-          line.credit ? amount(line.credit, currency) : '',
-          amount(line.balance, currency),
+          line.debit ? fmt(line.debit) : '',
+          line.credit ? fmt(line.credit) : '',
+          fmt(line.balance),
         ],
       });
     }
@@ -145,13 +151,13 @@ function generalLedgerRows(report, currency) {
   const totals = report.totals ?? {};
   rows.push({
     kind: 'total',
-    cells: ['Total', '', '', '', amount(totals.initial, currency), amount(totals.debit, currency), amount(totals.credit, currency), amount(totals.end, currency)],
+    cells: ['Total', '', '', '', fmt(totals.initial), fmt(totals.debit), fmt(totals.credit), fmt(totals.end)],
   });
   return { rows, columns };
 }
 
 /** Rows of the trial balance: one row per account plus the totals line. */
-function trialBalanceRows(report, currency) {
+function trialBalanceRows(report, currency, negativeFormat = 'minus') {
   const columns = [
     { label: 'Account' },
     { label: 'Initial Balance', width: 76 },
@@ -159,24 +165,25 @@ function trialBalanceRows(report, currency) {
     { label: 'Credit', width: 66 },
     { label: 'Balance', width: 72 },
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const row of report.rows ?? []) {
     const label = `${row.account.code ?? ''} ${row.account.name ?? ''}`.trim();
     rows.push({
       kind: 'detail',
-      cells: [label, amount(row.initial, currency), amount(row.debit, currency), amount(row.credit, currency), amount(row.end, currency)],
+      cells: [label, fmt(row.initial), fmt(row.debit), fmt(row.credit), fmt(row.end)],
     });
   }
   const totals = report.totals ?? {};
   rows.push({
     kind: 'total',
-    cells: ['Total', amount(totals.initial, currency), amount(totals.debit, currency), amount(totals.credit, currency), amount(totals.end, currency)],
+    cells: ['Total', fmt(totals.initial), fmt(totals.debit), fmt(totals.credit), fmt(totals.end)],
   });
   return { rows, columns };
 }
 
 /** Rows of the partner ledger: one block per partner with its entries. */
-function partnerLedgerRows(entries, currency) {
+function partnerLedgerRows(entries, currency, negativeFormat = 'minus') {
   const columns = [
     { label: 'Partner' },
     { label: 'Date', width: 44, text: true },
@@ -188,11 +195,12 @@ function partnerLedgerRows(entries, currency) {
     { label: 'Credit', width: 54 },
     { label: 'Balance', width: 56 },
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const entry of entries ?? []) {
     rows.push({
       kind: 'section',
-      cells: [entry.name || 'No Partner', '', '', '', '', amount(entry.initial, currency), amount(entry.debit, currency), amount(entry.credit, currency), amount(entry.end, currency)],
+      cells: [entry.name || 'No Partner', '', '', '', '', fmt(entry.initial), fmt(entry.debit), fmt(entry.credit), fmt(entry.end)],
     });
     for (const line of entry.lines ?? []) {
       rows.push({
@@ -205,9 +213,9 @@ function partnerLedgerRows(entries, currency) {
           line.ref ?? '',
           line.label ?? '',
           '',
-          line.debit ? amount(line.debit, currency) : '',
-          line.credit ? amount(line.credit, currency) : '',
-          amount(line.balance, currency),
+          line.debit ? fmt(line.debit) : '',
+          line.credit ? fmt(line.credit) : '',
+          fmt(line.balance),
         ],
       });
     }
@@ -216,49 +224,51 @@ function partnerLedgerRows(entries, currency) {
 }
 
 /** Rows of the aged receivable / payable report: one row per partner with the aging buckets. */
-function agedRows(db, data, currency) {
+function agedRows(db, data, currency, negativeFormat = 'minus') {
   const buckets = data.buckets ?? [];
   const columns = [
     { label: 'Partner' },
     ...buckets.map(([, label]) => ({ label, width: 56 })),
     { label: 'Total', width: 66 },
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const row of data.rows ?? []) {
     const name = read(db, 'res.partner', row.partner_id)?.name ?? '';
     rows.push({
       kind: 'detail',
-      cells: [name, ...buckets.map(([key]) => amount(row[key], currency)), amount(row.total, currency)],
+      cells: [name, ...buckets.map(([key]) => fmt(row[key])), fmt(row.total)],
     });
   }
   const sum = (key) => (data.rows ?? []).reduce((total, row) => total + (Number(row[key]) || 0), 0);
   rows.push({
     kind: 'total',
-    cells: ['Total', ...buckets.map(([key]) => amount(sum(key), currency)), amount(sum('total'), currency)],
+    cells: ['Total', ...buckets.map(([key]) => fmt(sum(key))), fmt(sum('total'))],
   });
   return { rows, columns };
 }
 
 /** Rows of the tax report: one row per return box with its base and tax. */
-function taxRows(db, period, currency) {
+function taxRows(db, period, currency, negativeFormat = 'minus') {
   const boxes = taxReturnBoxes(db, period);
   const columns = [
     { label: 'Description' },
     { label: 'Base', width: 84 },
     { label: 'Tax', width: 84 },
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const box of boxes.boxes ?? []) {
     rows.push({
       kind: box.kind === 'total' ? 'total' : 'detail',
-      cells: [box.label ?? '', amount(box.base, currency), amount(box.tax, currency)],
+      cells: [box.label ?? '', fmt(box.base), fmt(box.tax)],
     });
   }
   return { rows, columns };
 }
 
 /** Rows of the cash flow statement: one section per activity with its accounts, then the cash totals. */
-function cashFlowRows(data, currency) {
+function cashFlowRows(data, currency, negativeFormat = 'minus') {
   const columns = [
     { label: 'Description' },
     { label: 'Amount', width: 92 },
@@ -269,19 +279,20 @@ function cashFlowRows(data, currency) {
     ['financing', 'Financing Activities'],
     ['unclassified', 'Unclassified'],
   ];
+  const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const [key, title] of sections) {
     const lines = (data.lines ?? []).filter((line) => line.section === key);
     if (!lines.length && !data[key]) continue;
-    rows.push({ kind: 'section', cells: [title, amount(data[key], currency)] });
+    rows.push({ kind: 'section', cells: [title, fmt(data[key])] });
     for (const line of lines) {
       const label = `${line.account.code ?? ''} ${line.account.name ?? ''}`.trim();
-      rows.push({ kind: 'detail', indent: 14, cells: [label, amount(line.amount, currency)] });
+      rows.push({ kind: 'detail', indent: 14, cells: [label, fmt(line.amount)] });
     }
   }
-  rows.push({ kind: 'detail', cells: ['Cash at Beginning', amount(data.opening, currency)] });
-  rows.push({ kind: 'total', cells: ['Net Change in Cash', amount(data.net, currency)] });
-  rows.push({ kind: 'total', cells: ['Cash at End', amount(data.closing, currency)] });
+  rows.push({ kind: 'detail', cells: ['Cash at Beginning', fmt(data.opening)] });
+  rows.push({ kind: 'total', cells: ['Net Change in Cash', fmt(data.net)] });
+  rows.push({ kind: 'total', cells: ['Cash at End', fmt(data.closing)] });
   return { rows, columns };
 }
 
@@ -290,11 +301,19 @@ function cashFlowRows(data, currency) {
  * A definition of another company, or an inactive one, is refused.
  */
 function resolveStatement(db, kind, reportId, companyId, scopeCompanies) {
-  if (reportId == null) return findStatementReport(db, kind, companyId) ?? findStatementReport(db, kind);
+  if (reportId == null) {
+    if (kind === 'configurable') {
+      const ownerId = companyId ?? scopeCompanies?.[0] ?? null;
+      return findStatementReport(db, 'pnl', ownerId)
+        ?? (db.records?.['account.report'] ?? []).find((r) => r.active !== false && isReportAvailable(db, r, ownerId ?? r.company_id ?? 1))
+        ?? null;
+    }
+    return findStatementReport(db, kind, companyId) ?? findStatementReport(db, kind);
+  }
   const record = read(db, 'account.report', Number(reportId));
   if (!record) throw new Error('Record not found');
   if (record.active === false) throw new Error('Select an active report');
-  if (record.kind && record.kind !== kind) throw new Error('Record not found');
+  if (kind !== 'configurable' && record.kind && record.kind !== kind) throw new Error('Record not found');
   const owner = record.company_id ?? 1;
   if (companyId != null && owner !== Number(companyId)) throw new Error('The report belongs to another company');
   if (companyId == null && scopeCompanies?.length && !scopeCompanies.includes(owner)) {
@@ -336,6 +355,8 @@ export function buildReportTable(db, options = {}) {
     hideZeroLines = false,
     includeZeroRows = false,
     groupByPartner = false,
+    cashBasis = false,
+    fiscalPositionId = null,
   } = options;
   if (!REPORT_PDF_KINDS.includes(report)) throw new Error('Unknown report');
   const tr = (label, vars) => translate(label, lang, vars);
@@ -361,18 +382,28 @@ export function buildReportTable(db, options = {}) {
   if (scopeCompanies) {
     filters.push(`${tr('Company')}: ${scopeCompanies.map((id) => read(db, 'res.company', id)?.name ?? id).join(', ')}`);
   } else if (companyId) {
-    const company = read(db, 'res.company', companyId);
-    filters.push(`${tr('Company')}: ${company?.name ?? companyId}`);
+    const companyRecord = read(db, 'res.company', companyId);
+    filters.push(`${tr('Company')}: ${companyRecord?.name ?? companyId}`);
   }
   filters.push(`${tr('Entries')}: ${includeUnposted ? tr('Include Unposted Entries') : tr('Posted entries only')}`);
+  if (cashBasis) filters.push(tr('Cash Basis'));
   if (analyticAccountIds?.length) filters.push(`${tr('Analytic Account')}: ${analyticAccountIds.length}`);
 
   let built;
+  let split = null;
   let title = TITLES[report];
   let subtitle = periodLabel(from, to);
+  const resolvedCompanyId = companyId ?? scopeCompanies?.[0] ?? 1;
+  // The selector only offers the eligible foreign positions of the report's company; a request cannot widen that.
+  const fpScopeCompanies = scopeCompanies ?? (companyId != null ? [companyId] : (db.records?.['res.company'] ?? []).map((c) => c.id));
+  if (fiscalPositionId && !fpScopeCompanies.every((id) => isSelectableFiscalPosition(db, id, fiscalPositionId))) {
+    throw new Error('Fiscal position is not available for this report');
+  }
+  const companyRecord = read(db, 'res.company', resolvedCompanyId);
+  const negativeFormat = companyRecord?.account_reports_negative_format ?? 'minus';
   let company = companyId ? documentCompany(db, { company_id: companyId }) : documentCompany(db);
 
-  if (report === 'pnl' || report === 'balance') {
+  if (report === 'pnl' || report === 'balance' || report === 'configurable') {
     const statement = resolveStatement(scoped, report, reportId, companyId, scopeCompanies);
     if (!statement) {
       throw new Error(report === 'balance'
@@ -391,11 +422,15 @@ export function buildReportTable(db, options = {}) {
       ? sectionCandidate
       : null;
     const { effectiveReport, effectiveColumns } = resolveCompositeSectionTarget(scoped, statement, activeSection);
+    const evalDb = statement.allow_foreign_vat && fiscalPositionId && fiscalPositionId !== 'all'
+      ? filterDbByFiscalPosition(scoped, { company_id: companyId ?? statement.company_id ?? 1, fiscalPositionId })
+      : scoped;
     const reportOptions = {
       ...(scopeCompanies ? { companyIds: scopeCompanies } : { companyId }),
       analyticAccountIds,
       includeUnposted,
       reviewMode,
+      cashBasis: Boolean(statement.filter_cash_basis && cashBasis),
       hideZeroLines,
       includeZeroRows,
       reportColumns: effectiveColumns,
@@ -411,29 +446,35 @@ export function buildReportTable(db, options = {}) {
     }
     const evalPeriods = shown.length ? shown : [{ from: period.from, to: period.to, label: '' }];
     // The horizontal group the screen shows splits the report into columns; the PDF keeps it.
-    const group = groupId != null && groupId !== '' ? read(scoped, 'account.report.horizontal.group', Number(groupId)) : null;
+    const group = groupId != null && groupId !== '' ? read(evalDb, 'account.report.horizontal.group', Number(groupId)) : null;
     if (groupId != null && groupId !== '' && !group) throw new Error('Horizontal group is not available for this report');
-    const data = compareConfigurableReport(scoped, effectiveReport, evalPeriods, period, group, reportOptions);
+    const data = compareConfigurableReport(evalDb, effectiveReport, evalPeriods, period, group, reportOptions);
     const headers = (data.headers ?? []).map((label) => cleanLabel(label));
     const columnMeta = data.columnMeta ?? [];
-    built = {
-      rows: statementRows(data, currency, null, lang),
-      columns: [
-        { label: 'Account' },
-        ...headers.map((label, idx) => {
-          const meta = columnMeta[idx];
-          const isText = meta && !NUMERIC_FIGURE_TYPES.has(meta.figure_type ?? 'monetary');
-          return { label, width: COMPARISON_COLUMN_WIDTH, ...(isText ? { text: true } : {}) };
-        }),
-      ],
-    };
-    if (reportId != null && statement.name && statement.name !== TITLES[report]) title = statement.name;
+    const tableColumns = [
+      { label: 'Account' },
+      ...headers.map((label, idx) => {
+        const meta = columnMeta[idx];
+        const isText = meta && !NUMERIC_FIGURE_TYPES.has(meta.figure_type ?? 'monetary');
+        return { label, width: COMPARISON_COLUMN_WIDTH, ...(isText ? { text: true } : {}) };
+      }),
+    ];
+    const splitData = splitReportRows(data.rows ?? []);
+    if (splitData.hasSplit) {
+      const leftRows = statementRows({ ...data, rows: [...splitData.left, ...splitData.unsplit] }, currency, null, lang, negativeFormat);
+      const rightRows = statementRows({ ...data, rows: splitData.right }, currency, null, lang, negativeFormat);
+      split = { leftRows, rightRows };
+      built = { rows: [...leftRows, ...rightRows], columns: tableColumns };
+    } else {
+      built = { rows: statementRows(data, currency, null, lang, negativeFormat), columns: tableColumns };
+    }
+    if (statement.name && (reportId != null || statement.name !== TITLES[report])) title = statement.name;
   } else if (report === 'ledger') {
-    const data = generalLedger(scoped, { ...period, company_id: companyId, analyticAccountIds, includeUnposted, reviewMode, groupByPartner });
-    built = generalLedgerRows(data, currency);
+    const data = generalLedger(scoped, { ...period, company_id: companyId, analyticAccountIds, includeUnposted, reviewMode, groupByPartner, cashBasis: Boolean(cashBasis) });
+    built = generalLedgerRows(data, currency, negativeFormat);
   } else if (report === 'trial') {
-    const data = trialBalance(scoped, { ...period, company_id: companyId, analyticAccountIds, includeUnposted, reviewMode });
-    built = trialBalanceRows(data, currency);
+    const data = trialBalance(scoped, { ...period, company_id: companyId, analyticAccountIds, includeUnposted, reviewMode, cashBasis: Boolean(cashBasis) });
+    built = trialBalanceRows(data, currency, negativeFormat);
   } else if (report === 'partnerLedger') {
     const data = partnerLedger(scoped, {
       ...period,
@@ -450,6 +491,7 @@ export function buildReportTable(db, options = {}) {
         name: read(db, 'res.partner', entry.partner_id)?.name ?? '',
       })),
       currency,
+      negativeFormat,
     );
   } else if (report === 'agedReceivable' || report === 'agedPayable') {
     const kind = report === 'agedReceivable' ? 'receivable' : 'payable';
@@ -462,12 +504,12 @@ export function buildReportTable(db, options = {}) {
     const filtered = partnerIds?.length
       ? { ...data, rows: (data.rows ?? []).filter((row) => partnerIds.includes(row.partner_id)) }
       : data;
-    built = agedRows(scoped, filtered, currency);
+    built = agedRows(scoped, filtered, currency, negativeFormat);
   } else if (report === 'tax') {
-    built = taxRows(scoped, { ...period, company_id: companyId }, currency);
+    built = taxRows(scoped, { ...period, company_id: companyId, ...(fiscalPositionId ? { fiscalPositionId } : {}) }, currency, negativeFormat);
   } else if (report === 'cashflow') {
     const data = cashFlow(scoped, { ...period, company_id: companyId, analyticAccountIds, includeUnposted, reviewMode });
-    built = cashFlowRows(data, currency);
+    built = cashFlowRows(data, currency, negativeFormat);
   } else {
     // Annual report: the saved sections, each rendered with its own statement columns.
     const record = read(db, 'audit.report', annualReportId);
@@ -492,7 +534,7 @@ export function buildReportTable(db, options = {}) {
         continue;
       }
       rows.push({ kind: 'section', cells: [section.name] });
-      for (const row of statementRows(section.data, currency, sharedColumns, lang)) rows.push(row);
+      for (const row of statementRows(section.data, currency, sharedColumns, lang, negativeFormat)) rows.push(row);
     }
     title = record.title || TITLES[report];
     subtitle = periodLabel(record.start_date, record.end_date);
@@ -500,5 +542,5 @@ export function buildReportTable(db, options = {}) {
     return { title, subtitle, filters, columns, rows, currency, company };
   }
 
-  return { title, subtitle, filters, columns: built.columns, rows: built.rows, currency, company };
+  return { title, subtitle, filters, columns: built.columns, rows: built.rows, ...(split ? { split } : {}), currency, company };
 }

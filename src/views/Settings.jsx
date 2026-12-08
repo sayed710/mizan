@@ -261,6 +261,9 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.account_check_printing_layout !== undefined && vals.account_check_printing_layout !== null && !['none', 'top', 'middle', 'bottom'].includes(vals.account_check_printing_layout)) {
     return 'Select a valid check layout';
   }
+  if (vals.account_reports_negative_format !== undefined && vals.account_reports_negative_format !== null && vals.account_reports_negative_format !== '' && !['minus', 'parentheses'].includes(vals.account_reports_negative_format)) {
+    return 'Select a valid negative number format';
+  }
   for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id', 'account_tax_return_journal_id', 'automatic_entry_default_journal_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const journal = (db.records['account.journal'] ?? []).find((x) => x.id === vals[field]);
@@ -871,6 +874,29 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               onChange={(e) => onWriteCompany({ quick_edit_mode: e.target.value || null })}>
               <option value="">{t('None')}</option>
               {quickEditOptions.map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
+            </select>
+          </SettingRow>
+        </div>
+      )}
+
+      {hasField('account_reports_negative_format') && (
+        <div className="settings-block" data-block="financial_reports">
+          <h3>{t('Financial Reports')}</h3>
+          <SettingRow
+            id="account_reports_negative_format"
+            label="Negative Number Format"
+            description="Display negative amounts with a minus sign or in parentheses across accounting reports and exports."
+          >
+            <select
+              id="account_reports_negative_format"
+              disabled={readOnly || !company}
+              value={company?.account_reports_negative_format ?? 'minus'}
+              onChange={(e) => onWriteCompany({ account_reports_negative_format: e.target.value || 'minus' })}
+            >
+              {(fields.account_reports_negative_format?.options ?? [
+                ['minus', 'Minus (-1,234.56)'],
+                ['parentheses', 'Parentheses ((1,234.56))'],
+              ]).map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
             </select>
           </SettingRow>
         </div>

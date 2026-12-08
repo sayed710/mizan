@@ -284,9 +284,9 @@ export function executiveColumns(db, periods, { analyticAccountIds, company_id, 
 }
 
 /** Align tax and fiscal report rows by their stable identities across periods. */
-export function detailReportColumns(db, report, periods, { company_id = null, analyticAccountIds, includeUnposted, variant = 'generic', taxIds } = {}) {
+export function detailReportColumns(db, report, periods, { company_id = null, analyticAccountIds, includeUnposted, variant = 'generic', taxIds, fiscalPositionId = null } = {}) {
   const snapshots = periods.map((period) => {
-    const options = { ...period, company_id, ...(taxIds?.length ? { taxIds } : {}) };
+    const options = { ...period, company_id, ...(taxIds?.length ? { taxIds } : {}), ...(fiscalPositionId && fiscalPositionId !== 'all' ? { fiscalPositionId } : {}) };
     if (report === 'fiscal') {
       const result = fiscalReport(db, { ...options, analyticAccountIds, includeUnposted });
       return [...result.rows.flatMap((row) => [

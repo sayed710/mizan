@@ -1364,6 +1364,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         ...(records['account.report.line'] ? { 'account.report.line': records['account.report.line'].filter((line) => !drop.has(line.report_id)) } : {}),
         ...(records['account.report.expression'] ? { 'account.report.expression': records['account.report.expression'].filter((expr) => !droppedLineIds.has(expr.report_line_id)) } : {}),
         ...(records['account.report.column'] ? { 'account.report.column': records['account.report.column'].filter((col) => !drop.has(col.report_id)) } : {}),
+        ...(records['account.report.filter'] ? { 'account.report.filter': records['account.report.filter'].filter((flt) => !drop.has(flt.report_id)) } : {}),
       };
     }
     if (model in records) records = { ...records, [model]: records[model].filter((r) => !drop.has(r.id)) };

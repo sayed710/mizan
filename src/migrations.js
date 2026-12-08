@@ -2858,6 +2858,73 @@ export function migrateTaxReturnChecksAndTypes(db) {
 }
 MIGRATIONS.push({ version: 96, name: 'tax-return-check-review-status', up: migrateTaxReturnChecksAndTypes });
 
+/** Backfill Odoo 20 report options on reports/lines, company negative number format, and report filter storage. */
+function migrateReportOptionsAndNegativeFormat(db) {
+  if (!db?.records) return db;
+  let nextDb = db;
+  if (Array.isArray(db.records['account.report'])) {
+    let changed = false;
+    const nextReports = db.records['account.report'].map((r) => {
+      const patch = {};
+      let dirty = false;
+      const isStatement = r.kind === 'balance' || r.kind === 'pnl';
+      if (r.filter_cash_basis === undefined) {
+        patch.filter_cash_basis = isStatement;
+        dirty = true;
+      }
+      if (r.search_bar === undefined) {
+        patch.search_bar = isStatement;
+        dirty = true;
+      }
+      if (r.filter_aml_ir_filters === undefined) {
+        patch.filter_aml_ir_filters = false;
+        dirty = true;
+      }
+      if (r.allow_foreign_vat === undefined) {
+        patch.allow_foreign_vat = false;
+        dirty = true;
+      }
+      if (!dirty) return r;
+      changed = true;
+      return { ...r, ...patch };
+    });
+    if (changed) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.report': nextReports } };
+  }
+  if (Array.isArray(db.records['account.report.line'])) {
+    let changed = false;
+    const nextLines = db.records['account.report.line'].map((line) => {
+      const patch = {};
+      let dirty = false;
+      if (line.action_id === undefined) {
+        patch.action_id = null;
+        dirty = true;
+      }
+      if (line.horizontal_split_side === undefined) {
+        patch.horizontal_split_side = null;
+        dirty = true;
+      }
+      if (!dirty) return line;
+      changed = true;
+      return { ...line, ...patch };
+    });
+    if (changed) nextDb = { ...nextDb, records: { ...nextDb.records, 'account.report.line': nextLines } };
+  }
+  if (Array.isArray(db.records['res.company'])) {
+    let changed = false;
+    const nextCompanies = db.records['res.company'].map((c) => {
+      if (c.account_reports_negative_format !== undefined) return c;
+      changed = true;
+      return { ...c, account_reports_negative_format: 'minus' };
+    });
+    if (changed) nextDb = { ...nextDb, records: { ...nextDb.records, 'res.company': nextCompanies } };
+  }
+  if (!Array.isArray(nextDb.records['account.report.filter'])) {
+    nextDb = { ...nextDb, records: { ...nextDb.records, 'account.report.filter': [] } };
+  }
+  return nextDb;
+}
+MIGRATIONS.push({ version: 97, name: 'report-options-and-negative-format', up: migrateReportOptionsAndNegativeFormat });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

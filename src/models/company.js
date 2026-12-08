@@ -24,7 +24,7 @@ import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceRepor
 // The legacy ORM lacks database-aware defaults/create hooks: use createForCompany and createCompany until extended.
 // Keep its process-global setActiveCompany(null) when using allowed-company filtering.
 
-const scoped = new Set(['account.budget', 'account.fiscal.category', 'account.report', 'account.report.horizontal.group', 'account.return.check.template', 'account.partial.reconcile', 'sale.order', 'purchase.order', 'account.move', 'account.payment', 'account.payment.method.line', 'account.journal', 'account.online.link', 'account.online.account', 'account.asset', 'payment.transaction', 'stock.picking', 'stock.quant', 'stock.warehouse.orderpoint', 'hr.employee', 'project.project', 'crm.lead', 'helpdesk.ticket', 'product']);
+const scoped = new Set(['account.budget', 'account.fiscal.category', 'account.report', 'account.report.filter', 'account.report.horizontal.group', 'account.return.check.template', 'account.partial.reconcile', 'sale.order', 'purchase.order', 'account.move', 'account.payment', 'account.payment.method.line', 'account.journal', 'account.online.link', 'account.online.account', 'account.asset', 'payment.transaction', 'stock.picking', 'stock.quant', 'stock.warehouse.orderpoint', 'hr.employee', 'project.project', 'crm.lead', 'helpdesk.ticket', 'product']);
 // Mirrors the ORM's shared master data (importing SHARED_MODELS here would be circular: orm.js loads this registry).
 const sharedScoped = new Set(['product', 'account.journal']);
 const companyField = { type: 'many2one', relation: 'res.company', label: 'Company' };
@@ -352,6 +352,7 @@ const CONTROL_FIELDS = [
   'chart_template',
   'invoice_send_by_email', 'invoice_send_attach_pdf', 'invoice_pdf_report_id', 'invoice_mail_template_id',
   'extract_in_invoice_digitalization_mode',
+  'account_reports_negative_format',
 ];
 
 export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
@@ -432,6 +433,9 @@ function canFillSuspenseAccount(db, before, r) {
 
 function companyGuard(db, before, r, ctx) {
   if (r.account_check_printing_layout != null && r.account_check_printing_layout !== '' && !['none', 'top', 'middle', 'bottom'].includes(r.account_check_printing_layout)) return 'Select a valid check layout';
+  if (r.account_reports_negative_format != null && r.account_reports_negative_format !== '' && !['minus', 'parentheses'].includes(r.account_reports_negative_format)) {
+    return 'Select a valid negative number format';
+  }
   for (const field of LOCK_DATE_FIELDS) {
     if (r[field] != null && r[field] !== '' && !validDate(r[field])) return `${companyModels['res.company'].fields[field].label} must be a valid date`;
   }
@@ -1151,6 +1155,11 @@ export const companyModels = {
         options: [['manually', 'Manually'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']],
       },
       currency_next_execution_date: { type: 'date', label: 'Next Currency Rates Execution Date' },
+      account_reports_negative_format: {
+        type: 'selection',
+        label: 'Negative Number Format',
+        options: [['minus', 'Minus (-1,234.56)'], ['parentheses', 'Parentheses ((1,234.56))']],
+      },
     },
     defaults: () => ({
       active: true,
@@ -1176,6 +1185,7 @@ export const companyModels = {
       deferred_expense_amount_computation_method: 'day',
       deferred_revenue_periodicity: 'month',
       deferred_expense_periodicity: 'month',
+      account_reports_negative_format: 'minus',
     }),
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
