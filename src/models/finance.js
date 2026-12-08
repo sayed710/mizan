@@ -22,6 +22,7 @@ import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
 import { withholdingPaymentError } from './withholding.js';
+import { auditAccountStatusDeleteGuard } from './auditRules.js';
 
 export { applicationEffectiveDate };
 
@@ -405,7 +406,14 @@ export function accountDeleteGuard(db, account, pending = db) {
   const hasChild = (pending.records['account.account'] ?? []).some((a) => a.id !== account.id && a.parent_id === account.id);
   if (hasChild) return `${account.code} ${account.name} has child accounts and cannot be deleted`;
   const used = [...(db.records['account.move'] ?? []), ...(pending.records['account.move'] ?? [])].some((m) => (m.line_ids ?? []).some((l) => l.account_id === account.id));
-  return used ? `${account.code} ${account.name} has journal items and cannot be deleted` : null;
+  if (used) return `${account.code} ${account.name} has journal items and cannot be deleted`;
+  const statusGuard = models['account.audit.account.status']?.protectDelete;
+  for (const s of [...(db.records['account.audit.account.status'] ?? []), ...(pending.records?.['account.audit.account.status'] ?? [])]) {
+    if (s.account_id !== account.id) continue;
+    const err = statusGuard ? statusGuard(db, s, pending) : auditAccountStatusDeleteGuard(db, s, pending);
+    if (err) return err;
+  }
+  return null;
 }
 
 /** What a posted entry keeps until it is reset to draft. */
@@ -1723,7 +1731,7 @@ function resolveEffectiveReturnType(db, ret, companyId) {
  * Shared read-only closable calculation for one company's period: determines per-line closing eligibility,
  * closable ledger balances by account and tax group, posted advance downpayments, and the matching net payable.
  */
-function closingPeriodCalculation(db, ret, companyId, resolvedType = null) {
+function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { useSnapshot = true } = {}) {
   const currency = findCompanyCurrencyRecord(db, companyId);
   const moneyRound = (n) => roundCurrency(n, currency);
   const accounts = taxAccounts(db, companyId);
@@ -1820,34 +1828,49 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null) {
   const closableInput = moneyRound(closableItems.filter((l) => l.side === 'purchase').reduce((s, l) => s + l.tax, 0));
   const closablePayable = moneyRound(closableOutput - closableInput);
 
-  const effectiveType = resolvedType ?? resolveEffectiveReturnType(db, ret, companyId);
-  const advanceAccountId = effectiveType?.advance_tax_payment_account_id ?? null;
-  const advanceAccount = advanceAccountId ? read(db, 'account.account', advanceAccountId) : null;
+  const isSubmittedSnapshot = useSnapshot && ['submitted', 'paid'].includes(ret.state);
+  let advanceAccountId = null;
   let advanceBalance = 0;
-  if (advanceAccount && accountInCompany(advanceAccount, companyId)) {
-    const sourceLineSet = new Set(rawRefs);
-    const advanceScope = {
-      ...(ret.date_from ? { from: ret.date_from } : {}),
-      to: ret.date_to,
-      company_id: companyId,
-    };
-    const advanceLines = journalItems(db, advanceScope).filter((line) => (
-      line.account_id === advanceAccount.id
-      && !line.is_closing
-      && !line.is_tax_closing
-      && !line.is_tax_payment
-      && available(line)
-      && !sourceLineSet.has(ref(line))
-    ));
-    for (const line of advanceLines) {
-      advanceBalance = moneyRound(advanceBalance + (Number(line.debit) || 0) - (Number(line.credit) || 0));
-      rawRefs.push(ref(line));
+  if (isSubmittedSnapshot) {
+    const snap = ret.closing_advance_snapshot && typeof ret.closing_advance_snapshot === 'object'
+      ? ret.closing_advance_snapshot[String(companyId)]
+      : null;
+    if (snap) {
+      advanceAccountId = snap.account_id ?? null;
+      advanceBalance = moneyRound(Number(snap.amount) || 0);
+    } else if (ret.closing_advance_account_id !== undefined || ret.closing_advance_amount !== undefined) {
+      advanceAccountId = ret.closing_advance_account_id ?? null;
+      advanceBalance = moneyRound(Number(ret.closing_advance_amount) || 0);
+    }
+  } else {
+    const effectiveType = resolvedType ?? resolveEffectiveReturnType(db, ret, companyId);
+    const configuredAdvanceId = effectiveType?.advance_tax_payment_account_id ?? null;
+    const advanceAccount = configuredAdvanceId ? read(db, 'account.account', configuredAdvanceId) : null;
+    if (advanceAccount && accountInCompany(advanceAccount, companyId)) {
+      advanceAccountId = advanceAccount.id;
+      const sourceLineSet = new Set(rawRefs);
+      const advanceScope = {
+        to: ret.date_to,
+        company_id: companyId,
+      };
+      const advanceLines = journalItems(db, advanceScope).filter((line) => (
+        line.account_id === advanceAccount.id
+        && !line.is_closing
+        && !line.is_tax_closing
+        && !line.is_tax_payment
+        && available(line)
+        && !sourceLineSet.has(ref(line))
+      ));
+      for (const line of advanceLines) {
+        advanceBalance = moneyRound(advanceBalance + (Number(line.debit) || 0) - (Number(line.credit) || 0));
+        rawRefs.push(ref(line));
+      }
     }
   }
   const sourceRefs = [...new Set(rawRefs)].sort();
   const netPayable = moneyRound(closablePayable - advanceBalance);
 
-  return { currency, moneyRound, balances, groupNets, closablePayable, advanceBalance, netPayable, sourceRefs };
+  return { currency, moneyRound, balances, groupNets, closablePayable, advanceAccountId, advanceBalance, netPayable, sourceRefs };
 }
 
 /** Closable payable/recoverable total for a return (single company or tax unit), without posting a closing entry. */
@@ -1870,12 +1893,24 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
     if (error) throw new Error(error);
     type = types.get(companyId);
   }
+  const isSubmittedSnapshot = ['submitted', 'paid'].includes(ret.state);
   ret = { ...ret, company_id: companyId, tax_unit_id: null };
   validateTaxReturnPeriod(db, ret);
-  const advanceAccount = type?.advance_tax_payment_account_id
-    ? resolveCompanyTaxAccount(db, type, 'advance_tax_payment_account_id', 'Advance Account', companyId)
-    : null;
-  const { currency, moneyRound, balances, groupNets, closablePayable, advanceBalance, netPayable, sourceRefs } = closingPeriodCalculation(db, ret, companyId, type);
+  const { currency, moneyRound, balances, groupNets, closablePayable, advanceAccountId, advanceBalance, netPayable, sourceRefs } = closingPeriodCalculation(
+    db,
+    ret,
+    companyId,
+    type,
+    { useSnapshot: isSubmittedSnapshot },
+  );
+  const advanceAccount = isSubmittedSnapshot
+    ? (advanceAccountId ? read(db, 'account.account', advanceAccountId) : null)
+    : (type?.advance_tax_payment_account_id
+        ? resolveCompanyTaxAccount(db, type, 'advance_tax_payment_account_id', 'Advance Account', companyId)
+        : null);
+  if (isSubmittedSnapshot && advanceAccountId && !advanceAccount) {
+    throw new Error(`Tax return type "${type?.name ?? ''}" has an invalid Advance Account for company ${companyId} (advance_tax_payment_account_id)`);
+  }
   const tolerance = moneyRound(TAX_CLOSING_ROUNDING_MINOR_UNITS * Number(currency?.rounding ?? 0.01));
 
   const lines = [];
@@ -1953,9 +1988,10 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
       const adjusted = moneyRound(onlyAmt - advanceBalance);
       accountAmounts.delete(onlyId);
       if (adjusted !== 0) {
-        const targetAcc = adjusted > 0
-          ? (onlyId === receivableAccount.id ? payableAccount : resolvedAccounts.get(onlyId))
-          : (onlyId === payableAccount.id ? receivableAccount : resolvedAccounts.get(onlyId));
+        const sameSign = (onlyAmt > 0 && adjusted > 0) || (onlyAmt < 0 && adjusted < 0);
+        const targetAcc = sameSign
+          ? resolvedAccounts.get(onlyId)
+          : (adjusted > 0 ? payableAccount : receivableAccount);
         resolvedAccounts.set(targetAcc.id, targetAcc);
         accountAmounts.set(targetAcc.id, adjusted);
       }
@@ -2002,7 +2038,17 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
   if (!lines.length) {
     lines.push({ account_id: payableAccount.id, debit: 0, credit: 0 }, { account_id: receivableAccount.id, debit: 0, credit: 0 });
   }
-  return { lines, obligations, payable: netPayable, payableAccount, receivableAccount, partner: partner.id, sourceRefs };
+  return {
+    lines,
+    obligations,
+    payable: netPayable,
+    payableAccount,
+    receivableAccount,
+    partner: partner.id,
+    sourceRefs,
+    advanceAccountId: advanceAccount?.id ?? null,
+    advanceBalance,
+  };
 }
 
 /** Build the representative company payment summary and per-company inter-company settlement entries for a tax unit return. */
@@ -2154,11 +2200,34 @@ export function taxClosingMatchesReturn(db, ret, validateCoverage = false, { che
         if (expectedJournalId && move.journal_id !== expectedJournalId) return false;
       }
       const spec = taxClosingSpec(staged, ret, companyId);
-      if (validateCoverage) {
-        const open = closingPeriodCalculation(staged, { ...ret, state: 'reviewed' }, companyId);
-        if (JSON.stringify(move.tax_closing_lines) !== JSON.stringify(open.sourceRefs)) return false;
-      }
       const currency = findCompanyCurrencyRecord(staged, companyId);
+      if (validateCoverage) {
+        const open = taxClosingSpec(
+          staged,
+          { ...ret, state: 'reviewed', closing_advance_snapshot: null, closing_advance_account_id: null, closing_advance_amount: 0 },
+          companyId,
+        );
+        if (JSON.stringify(move.tax_closing_lines) !== JSON.stringify(open.sourceRefs)) return false;
+        const companyKeys = new Set(companies.map(String));
+        if (ret.closing_advance_snapshot != null) {
+          if (typeof ret.closing_advance_snapshot !== 'object' || Array.isArray(ret.closing_advance_snapshot)) return false;
+          if (Object.keys(ret.closing_advance_snapshot).some((k) => !companyKeys.has(k))) return false;
+          const snap = ret.closing_advance_snapshot[String(companyId)];
+          if (!snap || (snap.account_id ?? null) !== (open.advanceAccountId ?? null)
+            || roundCurrency(Number(snap.amount) || 0, currency) !== open.advanceBalance) {
+            return false;
+          }
+        } else if (open.advanceAccountId != null || open.advanceBalance !== 0) {
+          return false;
+        }
+        if (companyId === (ret.company_id ?? 1)
+          && (ret.closing_advance_snapshot != null || ret.closing_advance_account_id != null || Number(ret.closing_advance_amount || 0) !== 0)) {
+          if ((ret.closing_advance_account_id ?? null) !== (open.advanceAccountId ?? null)
+            || roundCurrency(Number(ret.closing_advance_amount) || 0, currency) !== open.advanceBalance) {
+            return false;
+          }
+        }
+      }
       payable = round(payable + spec.payable);
       const expected = spec.lines.map((line) => {
         const net = roundCurrency((line.debit ?? 0) - (line.credit ?? 0), currency);
@@ -2188,7 +2257,19 @@ export function postTaxReturnClosing(db, returnId) {
       move.id === entry.id ? { ...move, tax_closing_lines: sourceRefs } : move) } };
     ids.push(entry.id);
   }
-  return { db: next, ids, payable: round(specs.reduce((s, spec) => s + spec.payable, 0)) };
+  const advanceSnapshot = Object.fromEntries(specs.map((s) => [
+    String(s.company),
+    { account_id: s.advanceAccountId ?? null, amount: s.advanceBalance ?? 0 },
+  ]));
+  const mainSpec = specs.find((s) => s.company === (ret.company_id ?? 1)) ?? specs[0];
+  return {
+    db: next,
+    ids,
+    payable: round(specs.reduce((s, spec) => s + spec.payable, 0)),
+    advanceSnapshot,
+    mainAdvanceAccountId: mainSpec?.advanceAccountId ?? null,
+    mainAdvanceAmount: mainSpec?.advanceBalance ?? 0,
+  };
 }
 
 export const BUCKETS = (interval = 30) => {

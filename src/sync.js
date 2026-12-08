@@ -1293,15 +1293,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       stagedSeq = nextDb.seq;
       seen.records = records;
     }
-    if (model === 'account.return' && rec.company_id !== before?.company_id && records['account.audit.account.status']) {
+    if (model === 'account.return' && before && (rec.company_id ?? 1) !== (before.company_id ?? 1) && records['account.audit.account.status']) {
+      const targetCompanyId = rec.company_id ?? 1;
+      let statusUpdated = false;
       let statusDelta = 0;
       const nextStatuses = records['account.audit.account.status'].map((s) => {
-        if (s.audit_id !== rec.id || s.company_id === rec.company_id) return s;
-        const updated = { ...s, company_id: rec.company_id };
+        if (s.audit_id !== rec.id || (s.company_id ?? 1) === targetCompanyId) return s;
+        const updated = { ...s, company_id: targetCompanyId };
         statusDelta += json(updated) - json(s);
+        statusUpdated = true;
         return updated;
       });
-      if (statusDelta !== 0) {
+      if (statusUpdated) {
         growth += statusDelta;
         records = { ...records, 'account.audit.account.status': nextStatuses };
         seen.records = records;
@@ -1371,9 +1374,17 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         };
       }
     }
-    if ((model === 'account.account' || model === 'account.return') && records['account.audit.account.status']) {
+    if ((model === 'account.account' || model === 'account.return') && (db.records['account.audit.account.status'] || records['account.audit.account.status'])) {
       const fk = model === 'account.account' ? 'account_id' : 'audit_id';
-      const removedStatuses = records['account.audit.account.status'].filter((r) => drop.has(r[fk]));
+      const candidateStatuses = [...(db.records['account.audit.account.status'] ?? []), ...(records['account.audit.account.status'] ?? [])]
+        .filter((r) => drop.has(r[fk]));
+      const statusBlocked = candidateStatuses.map((r) => (
+        companyError('account.audit.account.status', r)
+        ?? models['account.audit.account.status'].protectDelete?.(db, r, { ...db, records: stagedRecords }, { ...baseCtx, finalRecords: stagedRecords })
+        ?? authorityDeleteRules['account.audit.account.status']?.(db, r, { isAdmin, login, name: author })
+      )).find(Boolean);
+      if (statusBlocked) throw new Error(statusBlocked);
+      const removedStatuses = (records['account.audit.account.status'] ?? []).filter((r) => drop.has(r[fk]));
       if (removedStatuses.length) {
         growth -= removedStatuses.reduce((n, r) => n + json(r) + 1, 0);
         records = {

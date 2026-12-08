@@ -20,7 +20,8 @@ import {
 import { filterDbByFiscalPosition, foreignVatFiscalPositions } from '../models/finance.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
-import { useDb } from '../store.js';
+import { commit, useDb } from '../store.js';
+import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus, isAuditReturn, setAccountAuditStatus } from '../models/taxreturn.js';
 import { lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
 import { money } from '../ui.jsx';
@@ -314,16 +315,19 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
 }
 
 /** Render an editable account.report either by record ID or by standard statement kind ('pnl' / 'balance'). */
-export function ConfigurableReportPage({ id, statementKind = null, title = null }) {
+export function ConfigurableReportPage({ id, statementKind = null, title = null, params = null, auditId = null }) {
   const sourceDb = useDb();
+  const requestedAuditId = Number(auditId ?? params?.get?.('audit_id') ?? 0) || null;
+  const candidateAudit = requestedAuditId ? read(sourceDb, 'account.return', requestedAuditId) : null;
+  const auditRecord = candidateAudit && isAuditReturn(candidateAudit, sourceDb) ? candidateAudit : null;
   const initialReport = statementKind ? findStatementReport(sourceDb, statementKind) : (sourceDb.records['account.report'] ?? []).find((item) => item.id === Number(id));
   const initialFilter = initialReport?.default_opening_date_filter ?? (statementKind === 'balance' ? 'today' : 'this_year');
   const initialPeriodKey = ({ this_year: 'year', this_quarter: 'quarter', this_month: 'month', today: 'today', previous_month: 'previous_month', previous_quarter: 'previous_quarter', previous_year: 'previous_year' })[initialFilter] ?? 'year';
-  const [companyId, setCompanyId] = useState('all');
+  const [companyId, setCompanyId] = useState(() => (auditRecord ? String(auditRecord.company_id ?? 1) : 'all'));
   const [selectedReportId, setSelectedReportId] = useState(null);
   const [selectedSectionId, setSelectedSectionId] = useState(null);
   const [sortState, setSortState] = useState(null);
-  const [periodKey, setPeriodKey] = useState(initialPeriodKey);
+  const [periodKey, setPeriodKey] = useState(() => (auditRecord ? 'custom' : initialPeriodKey));
   const [comparison, setComparison] = useState('none');
   const [previousPeriods, setPreviousPeriods] = useState('1');
   const [periodOrder, setPeriodOrder] = useState('desc');
@@ -336,8 +340,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const [includeUnposted, setIncludeUnposted] = useState(false);
   const [hideZeroLines, setHideZeroLines] = useState(initialReport?.filter_hide_0_lines === 'by_default');
   const [analyticAccountIds, setAnalyticAccountIds] = useState([]);
-  const [from, setFrom] = useState(`${today().slice(0, 4)}-01-01`);
-  const [to, setTo] = useState(statementKind ? today() : `${today().slice(0, 4)}-12-31`);
+  const [from, setFrom] = useState(() => auditRecord?.date_from || `${today().slice(0, 4)}-01-01`);
+  const [to, setTo] = useState(() => auditRecord?.date_to || (statementKind ? today() : `${today().slice(0, 4)}-12-31`));
   const [groupId, setGroupId] = useState('');
   const [openCodes, setOpenCodes] = useState(() => new Set());
   const [isPrinting, setIsPrinting] = useState(false);
@@ -348,10 +352,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const [selectedFilterId, setSelectedFilterId] = useState('');
   const [pdfError, setPdfError] = useState('');
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [auditError, setAuditError] = useState('');
 
   const { companyDb, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId, { allowAll: true });
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
-  const companyIds = statementKind ? selectedCompanyIds(companies, selectedCompany) : null;
+  const companyIds = auditRecord ? [auditRecord.company_id ?? 1] : (statementKind ? selectedCompanyIds(companies, selectedCompany) : null);
 
   const baseReport = statementKind
     ? (findStatementReport(companyDb, statementKind, primaryCompanyId) ?? findStatementReport(companyDb, statementKind))
@@ -447,7 +452,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       }
     : companyDb;
 
-  const reportCompany = report.company_id ?? 1;
+  const reportCompany = report.company_id ?? auditRecord?.company_id ?? 1;
   const periodCompanyId = statementKind ? primaryCompanyId : reportCompany;
   const activeCashBasis = Boolean(report.filter_cash_basis && cashBasis);
   const negativeFormat = companyNegativeFormat(companyDb, statementKind ? selectedCompany : reportCompany);
@@ -489,7 +494,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const group = hasGroupSelection ? (groups.find((g) => g.id === Number(groupId)) ?? null) : null;
   const groupSelectionError = hasGroupSelection && !group ? 'Horizontal group is not available for this report' : null;
   const analyticAccounts = search(companyDb, 'account.analytic.account').filter(
-    (a) => !a.company_id || (statementKind ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
+    (a) => !a.company_id || (companyIds ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
   );
   // Odoo's Profit and Loss "Budgets" option: budget and achievement columns next to the report amounts.
   // The budgets follow the selected companies: an all-company report shows every selected budget.
@@ -559,7 +564,14 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     }
     budgetError = budgetError ?? budgetColumns.find((budget) => budget.error)?.error ?? null;
   }
-  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError;
+  const allowAuditStatus = Boolean(auditRecord && (effectiveReport.allow_account_audit_status_on_lines || report.allow_account_audit_status_on_lines));
+  const auditPeriodMatches = Boolean(
+    auditRecord
+    && (!auditRecord.date_to || period.to === auditRecord.date_to)
+    && (report.filter_date_range === false || !auditRecord.date_from || period.from === auditRecord.date_from)
+    && (!statementKind || selectedCompany === String(auditRecord.company_id ?? 1))
+  );
+  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError ?? (auditError || null);
   // The report lines, indexed by their code, resolve the budget of a formula line from its terms.
   const rowsByCode = new Map();
   for (const line of data?.rows ?? []) {
@@ -837,7 +849,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
           <>
             <label className="inline-select">
               {t('Period')}
-              <select value={periodKey} onChange={(e) => setPeriodKey(e.target.value)}>
+              <select value={periodKey} disabled={Boolean(auditRecord)} onChange={(e) => setPeriodKey(e.target.value)}>
                 <option value="month">{t('This Month')}</option>
                 <option value="quarter">{t('This Quarter')}</option>
                 <option value="year">{t('This Year')}</option>
@@ -851,8 +863,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
             </label>
             {periodKey === 'custom' && (
               <>
-                {report.filter_date_range !== false && <label>{t('From')}<input aria-label={t('From')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>}
-                <label>{t('To')}<input aria-label={t('To')} type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
+                {report.filter_date_range !== false && <label>{t('From')}<input aria-label={t('From')} type="date" value={from} disabled={Boolean(auditRecord)} onChange={(e) => setFrom(e.target.value)} /></label>}
+                <label>{t('To')}<input aria-label={t('To')} type="date" value={to} disabled={Boolean(auditRecord)} onChange={(e) => setTo(e.target.value)} /></label>
               </>
             )}
             <label className="inline-select">
@@ -869,7 +881,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
               </select>
             </label>
             {availableCompanies.length > 1 && (
-              <CompanySelect companies={companies} value={selectedCompany} onChange={onCompanyChange} allowAll />
+              <CompanySelect companies={companies} value={selectedCompany} onChange={onCompanyChange} allowAll disabled={Boolean(auditRecord)} />
             )}
             {analyticAccounts.length > 0 && (
               <label className="inline-select">
@@ -928,11 +940,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 {groups.map((g) => <option value={g.id} key={g.id}>{g.name}</option>)}
               </select>
             </label>
-            <label>{t('Period')}<select value={periodKey} onChange={(e) => setPeriodKey(e.target.value)}>
+            <label>{t('Period')}<select value={periodKey} disabled={Boolean(auditRecord)} onChange={(e) => setPeriodKey(e.target.value)}>
               <option value="year">{t('This Year')}</option><option value="quarter">{t('This Quarter')}</option><option value="month">{t('This Month')}</option><option value="today">{t('Today')}</option><option value="previous_month">{t('Last Month')}</option><option value="previous_quarter">{t('Last Quarter')}</option><option value="previous_year">{t('Last Year')}</option><option value="custom">{t('Custom Period')}</option>
             </select></label>
-            {report.filter_date_range !== false && <label>{t('From')}<input aria-label={t('From')} type="date" value={periodKey === 'custom' ? from : period.from} onChange={(e) => { setFrom(e.target.value); setTo(period.to); setPeriodKey('custom'); }} /></label>}
-            <label>{t('To')}<input aria-label={t('To')} type="date" value={periodKey === 'custom' ? to : period.to} onChange={(e) => { setFrom(period.from); setTo(e.target.value); setPeriodKey('custom'); }} /></label>
+            {report.filter_date_range !== false && <label>{t('From')}<input aria-label={t('From')} type="date" value={periodKey === 'custom' ? from : period.from} disabled={Boolean(auditRecord)} onChange={(e) => { setFrom(e.target.value); setTo(period.to); setPeriodKey('custom'); }} /></label>}
+            <label>{t('To')}<input aria-label={t('To')} type="date" value={periodKey === 'custom' ? to : period.to} disabled={Boolean(auditRecord)} onChange={(e) => { setFrom(period.from); setTo(e.target.value); setPeriodKey('custom'); }} /></label>
             {comparable && (report.filter_period_comparison !== false || report.filter_line_comparison) && (
               <label className="inline-select">
                 {t('Comparison')}
@@ -1028,9 +1040,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
             }}
             onApply={(opts) => {
               if (!opts || typeof opts !== 'object') return;
-              if (opts.periodKey) setPeriodKey(opts.periodKey);
-              if (opts.from != null) setFrom(opts.from);
-              if (opts.to != null) setTo(opts.to);
+              if (!auditRecord && opts.periodKey) setPeriodKey(opts.periodKey);
+              if (!auditRecord && opts.from != null) setFrom(opts.from);
+              if (!auditRecord && opts.to != null) setTo(opts.to);
               if (opts.includeUnposted != null) setIncludeUnposted(Boolean(opts.includeUnposted));
               if (opts.hideZeroLines != null) setHideZeroLines(Boolean(opts.hideZeroLines));
               if (opts.hierarchy != null) setHierarchy(Boolean(opts.hierarchy));
@@ -1078,6 +1090,15 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       controls={controls}
       onBack={() => setIsPrinting(false)}
     >
+      {auditRecord && (
+        <div className="audit-report-banner no-print">
+          <span>
+            <strong>{auditRecord.name}</strong>
+            {auditRecord.date_from && auditRecord.date_to ? ` · ${auditRecord.date_from} → ${auditRecord.date_to}` : ''}
+          </span>
+          <a className="btn sm" href={`#/open/account.return/${auditRecord.id}`}>{t('Back to Working File')}</a>
+        </div>
+      )}
       {sections.length > 0 && (
         <div className="tabs no-print" role="tablist" aria-label={t('Sections')}>
           {sections.map((section) => (
@@ -1127,6 +1148,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                       <th className="num">{t('%')}</th>
                     </Fragment>
                   ))}
+                  {allowAuditStatus && !isPrinting && <th className="no-export">{t('Audit Status')}</th>}
                 </tr>
               </thead>
               <tbody>
@@ -1165,6 +1187,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                             </Fragment>
                           );
                         })}
+                        {allowAuditStatus && !isPrinting && <td className="no-export" />}
                       </tr>
                       {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, effectiveOpenCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
                         <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={effectiveOpenCodes.has(acc.key)}>
@@ -1180,6 +1203,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                               </Fragment>
                             );
                           })}
+                          {allowAuditStatus && !isPrinting && <td className="no-export" />}
                         </tr>
                       ) : (
                         <tr
@@ -1206,6 +1230,33 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                               </Fragment>
                             );
                           })}
+                          {allowAuditStatus && !isPrinting && (() => {
+                            const currentStatus = accountAuditStatus(sourceDb, acc.account.id, auditRecord.id);
+                            return (
+                              <td className="no-export" onClick={(e) => e.stopPropagation()}>
+                                <select
+                                  className={`audit-status-select audit-status-${currentStatus}`}
+                                  aria-label={t('Audit Status')}
+                                  disabled={auditRecord.audit_status === 'done' || !auditPeriodMatches}
+                                  value={currentStatus}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    e.stopPropagation();
+                                    setAuditError('');
+                                    try {
+                                      commit(setAccountAuditStatus(sourceDb, auditRecord.id, acc.account.id, e.target.value));
+                                    } catch (err) {
+                                      setAuditError(err.message);
+                                    }
+                                  }}
+                                >
+                                  {AUDIT_ACCOUNT_STATUSES.map(([value, label]) => (
+                                    <option key={value} value={value}>{t(label)}</option>
+                                  ))}
+                                </select>
+                              </td>
+                            );
+                          })()}
                         </tr>
                       ))}
                     </Fragment>
@@ -1221,6 +1272,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                         <td className="num" />
                       </Fragment>
                     ))}
+                    {allowAuditStatus && !isPrinting && <td className="no-export" />}
                   </tr>
                 )}
               </tbody>
@@ -1235,6 +1287,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                         <td className="num" />
                       </Fragment>
                     ))}
+                    {allowAuditStatus && !isPrinting && <td className="no-export" />}
                   </tr>
                 </tfoot>
               )}

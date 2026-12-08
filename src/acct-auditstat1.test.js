@@ -13,14 +13,17 @@ import { closableTaxPayable } from './models/finance.js';
 import { postMove } from './models/accounting.js';
 import { taxSnapshot } from './models/taxes.js';
 import { models } from './models/index.js';
-import { findStatementReport } from './models/configurableReports.js';
+import { findStatementReport, compareConfigurableReport } from './models/configurableReports.js';
 import { ensureStatementReports } from './models/statementReports.js';
 import { accountInCompany } from './models/account-company.js';
+import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
+import { accountId } from './models/ledger.js';
 import {
   AUDIT_ACCOUNT_STATUSES,
   AUDIT_CYCLES_SEED,
   accountAuditStatus,
   ensureAuditReturnType,
+  ensureReturnTypes,
   payReturn,
   refreshReturnChecks,
   reviewReturn,
@@ -101,20 +104,37 @@ test('1. Create audit working file, mark accounts reviewed/supervised/anomaly fr
   db = created.db;
   const auditId = created.auditId;
 
-  // Before any status rows, account.audit_status computes 'todo' and counts reflect 3 active accounts with balance, 0 completed.
+  // Before any status rows, account.audit_status computes 'todo' and counts match the Balance Sheet's non-zero accounts.
   setActiveAudit(auditId);
   try {
     assert.equal(read(db, 'account.account', revAcc.id).audit_status, 'todo');
   } finally {
     setActiveAudit(null);
   }
+  const bsReport = findStatementReport(db, 'balance', 1);
+  const bsData = compareConfigurableReport(
+    db,
+    bsReport,
+    [{ from: '', to: '2026-03-31', label: '' }],
+    { from: '', to: '2026-03-31' },
+    null,
+    { companyIds: [1], includeUnposted: false, hideZeroLines: bsReport.filter_hide_0_lines === 'by_default', includeZeroRows: false },
+  );
+  const expectedBsAccounts = new Set();
+  for (const row of bsData.rows ?? []) {
+    for (const accRow of row.accountRows ?? []) {
+      if (accRow.account?.id && (accRow.values ?? []).some((v) => Math.abs(Number(v) || 0) >= 0.005)) {
+        expectedBsAccounts.add(accRow.account.id);
+      }
+    }
+  }
   let audit = read(db, 'account.return', auditId);
-  assert.equal(audit.audit_balances_count, 3);
+  assert.ok(expectedBsAccounts.has(revAcc.id) && expectedBsAccounts.has(expAcc.id) && expectedBsAccounts.has(cashAcc.id));
+  assert.equal(audit.audit_balances_count, expectedBsAccounts.size);
   assert.equal(audit.audit_balances_completed_count, 0);
 
   // Render ConfigurableReportPage for Balance Sheet / P&L opened from the audit working file.
   const pnlReport = findStatementReport(db, 'pnl', 1);
-  const bsReport = findStatementReport(db, 'balance', 1);
   assert.equal(pnlReport.allow_account_audit_status_on_lines, true);
   assert.equal(bsReport.allow_account_audit_status_on_lines, true);
 
@@ -168,10 +188,10 @@ test('1. Create audit working file, mark accounts reviewed/supervised/anomaly fr
     assert.equal(audit.audit_balances_completed_count, 1, 'only reviewed counts as completed, anomaly does not');
     assert.equal(audit.audit_account_status_ids.length, 2);
 
-    // Mark cash account supervised programmatically -> 2 completed out of 3.
+    // Mark cash account supervised programmatically -> 2 completed out of total.
     db = setAccountAuditStatus(db, auditId, cashAcc.id, 'supervised');
     audit = read(db, 'account.return', auditId);
-    assert.equal(audit.audit_balances_count, 3);
+    assert.equal(audit.audit_balances_count, expectedBsAccounts.size);
     assert.equal(audit.audit_balances_completed_count, 2);
     assert.equal(accountAuditStatus(db, cashAcc.id, auditId), 'supervised');
     assert.equal(read({ ...db, context: { audit_id: auditId } }, 'account.account', cashAcc.id).audit_status, 'supervised');
@@ -632,15 +652,15 @@ test('8. Backup validation and CSV export/import cover new models account.audit.
   assert.ok(search(imported.db, 'account.return.audit.cycle').some((c) => c.code === 'esg_compliance'));
 });
 
-test('9. Migration 97 upgrades v96 databases, seeds cycles, backfills report/return/type fields, and keeps idempotency', () => {
+test('9. Migration 98 upgrades v97 databases, seeds cycles, backfills report/return/type fields, and keeps idempotency', () => {
   const current = ensureStatementReports(seed());
   assert.equal(current.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(SCHEMA_VERSION, 98);
 
   const { 'account.audit.account.status': _st, 'account.return.audit.cycle': _cy, ...restRecords } = current.records;
-  const legacyV96 = {
+  const legacyV97 = {
     ...current,
-    schema_version: 96,
+    schema_version: 97,
     records: {
       ...restRecords,
       'account.report': (current.records['account.report'] ?? []).map(({ allow_account_audit_status_on_lines, ...r }) => r),
@@ -649,8 +669,8 @@ test('9. Migration 97 upgrades v96 databases, seeds cycles, backfills report/ret
     },
   };
 
-  const migrated = migrate(legacyV96);
-  assert.equal(migrated.schema_version, 97);
+  const migrated = migrate(legacyV97);
+  assert.equal(migrated.schema_version, 98);
   assert.equal(migrated.records['account.return.audit.cycle'].length, AUDIT_CYCLES_SEED.length);
   assert.deepEqual(migrated.records['account.audit.account.status'], []);
 
@@ -693,4 +713,550 @@ test('10. Arabic translations, dark-mode CSS variables, and RTL attributes cover
   assert.ok(!/#[0-9a-fA-F]{3,8}/.test(snippet), 'new audit CSS rules must use CSS variables only (no hex colors)');
   assert.ok(snippet.includes('var(--'), 'new audit CSS rules use CSS custom properties for dark mode compatibility');
   assert.ok(snippet.includes('margin-block-end'), 'new audit CSS rules use logical layout properties for RTL');
+});
+
+test('11. Submitted returns use closing snapshot so replacing or clearing advance account on return type stays payable (standalone & tax unit)', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-SNAP-1', country: 'Egypt' });
+  const vatType = search(db, 'account.return.type').find((rt) => (rt.company_id ?? 1) === 1 && rt.name === 'VAT Return');
+  const taxAuthority = search(db, 'res.partner').find((p) => p.is_company) ?? search(db, 'res.partner')[0];
+  const customer = search(db, 'res.partner').find((p) => p.id !== taxAuthority.id);
+  const saleTax = search(db, 'account.tax').find((tx) => tx.type_tax_use === 'sale' && tx.amount === 14 && (tx.company_id ?? 1) === 1);
+  const incomeAcc = search(db, 'account.account').find((a) => a.account_type === 'income' && accountInCompany(a, 1));
+  const saleJournal = search(db, 'account.journal').find((j) => j.type === 'sale' && (j.company_id ?? 1) === 1);
+  const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const miscJournal = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === 1);
+  const bankAcc = read(db, 'account.account', bankJournal.default_account_id);
+
+  const adv1 = create(db, 'account.account', { name: 'Advance Tax 1', code: '115510', account_type: 'asset_current', company_id: 1 });
+  const adv2 = create(adv1.db, 'account.account', { name: 'Advance Tax 2', code: '115520', account_type: 'asset_current', company_id: 1 });
+  db = write(adv2.db, 'account.return.type', vatType.id, {
+    advance_tax_payment_account_id: adv1.id,
+    payment_partner_id: taxAuthority.id,
+  });
+
+  const inv = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: customer.id,
+    journal_id: saleJournal.id,
+    company_id: 1,
+    invoice_date: '2026-02-10',
+    date: '2026-02-10',
+    invoice_line_ids: [{ name: 'Item', account_id: incomeAcc.id, qty: 1, price_unit: 1000, ...taxSnapshot(saleTax) }],
+  });
+  db = postMove(inv.db, inv.id);
+  db = postEntry(db, {
+    date: '2026-02-15',
+    journal_id: miscJournal.id,
+    company: 1,
+    ref: 'ADV-SNAP-1',
+    lines: [
+      { account_id: adv1.id, debit: 40, credit: 0 },
+      { account_id: bankAcc.id, debit: 0, credit: 40 },
+    ],
+  }).db;
+
+  const ret = create(db, 'account.return', {
+    name: 'VAT Snap',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2026-01-01',
+    date_to: '2026-03-31',
+  });
+  db = refreshReturnChecks(ret.db, ret.id);
+  db = reviewReturn(db, ret.id);
+  db = submitReturn(db, ret.id);
+
+  const submitted = read(db, 'account.return', ret.id);
+  assert.equal(submitted.closing_advance_account_id, adv1.id);
+  assert.equal(submitted.closing_advance_amount, 40);
+  assert.deepEqual(submitted.closing_advance_snapshot, { 1: { account_id: adv1.id, amount: 40 } });
+
+  // Replace then clear advance_tax_payment_account_id on return type AFTER submission -> payReturn still succeeds via diffDb + applyDiff.
+  db = write(db, 'account.return.type', vatType.id, { advance_tax_payment_account_id: adv2.id });
+  const paidViaReplace = applyDiff(db, diffDb(db, payReturn(db, ret.id)), { author: 'acct', isAdmin: false });
+  assert.equal(read(paidViaReplace, 'account.return', ret.id).state, 'paid');
+
+  const clearedDb = write(db, 'account.return.type', vatType.id, { advance_tax_payment_account_id: null });
+  const paidViaClear = applyDiff(clearedDb, diffDb(clearedDb, payReturn(clearedDb, ret.id)), { author: 'acct', isAdmin: false });
+  assert.equal(read(paidViaClear, 'account.return', ret.id).state, 'paid');
+  const payRec = search(paidViaClear, 'account.payment').find((p) => p.return_id === ret.id);
+  assert.equal(payRec.amount, 100);
+
+  // Also test forged snapshot at submission via diffDb + applyDiff.
+  const invQ2 = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    partner_id: customer.id,
+    journal_id: saleJournal.id,
+    company_id: 1,
+    invoice_date: '2026-05-10',
+    date: '2026-05-10',
+    invoice_line_ids: [{ name: 'Item Q2', account_id: incomeAcc.id, qty: 1, price_unit: 500, ...taxSnapshot(saleTax) }],
+  });
+  let q2Db = postMove(invQ2.db, invQ2.id);
+  const q2Ret = create(q2Db, 'account.return', {
+    name: 'VAT Q2 Forged Check',
+    type_id: vatType.id,
+    company_id: 1,
+    date_from: '2026-04-01',
+    date_to: '2026-06-30',
+  });
+  q2Db = reviewReturn(refreshReturnChecks(q2Ret.db, q2Ret.id), q2Ret.id);
+  const q2Sub = submitReturn(q2Db, q2Ret.id);
+  const q2Tampered = {
+    ...q2Sub,
+    records: {
+      ...q2Sub.records,
+      'account.return': q2Sub.records['account.return'].map((r) => (
+        r.id === q2Ret.id ? { ...r, closing_advance_snapshot: { 1: { account_id: adv1.id, amount: 999 } } } : r
+      )),
+    },
+  };
+  assert.throws(() => applyDiff(q2Db, diffDb(q2Db, q2Tampered), { author: 'acct', isAdmin: false }), /closing/i);
+});
+
+test('12. Tax unit submission + clearing advance account + ineligible configured payment_partner_bank_id blocks standalone and tax-unit payments', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-TU-1', country: 'Egypt' });
+  const c2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'TU Member Co', vat: 'EG-TU-2', country: 'Egypt' });
+  db = ensureReturnTypes(c2.db);
+  const c2Id = c2.id;
+
+  const taxAuthority = search(db, 'res.partner').find((p) => p.is_company) ?? search(db, 'res.partner')[0];
+  const authBank = create(db, 'res.partner.bank', {
+    account_number: 'EG77000100020099',
+    partner_id: taxAuthority.id,
+    company_id: 1,
+    allow_out_payment: true,
+  });
+  db = authBank.db;
+
+  const mainType = search(db, 'account.return.type').find((rt) => (rt.company_id ?? 1) === 1 && rt.name === 'VAT Return');
+  const memberType = search(db, 'account.return.type').find((rt) => (rt.company_id ?? 1) === c2Id && rt.name === 'VAT Return');
+  assert.ok(mainType && memberType);
+
+  const mainAdv = create(db, 'account.account', { name: 'Main Adv', code: '115610', account_type: 'asset_current', company_id: 1 });
+  const memberAdv = create(mainAdv.db, 'account.account', { name: 'Member Adv', code: '115620', account_type: 'asset_current', company_id: c2Id });
+  db = write(memberAdv.db, 'account.return.type', mainType.id, {
+    advance_tax_payment_account_id: mainAdv.id,
+    payment_partner_id: taxAuthority.id,
+    payment_partner_bank_id: authBank.id,
+  });
+  db = write(db, 'account.return.type', memberType.id, {
+    tax_payable_account_id: accountId(db, '251000', c2Id),
+    tax_receivable_account_id: accountId(db, '131000', c2Id),
+    advance_tax_payment_account_id: memberAdv.id,
+    payment_partner_id: taxAuthority.id,
+  });
+
+  const unit = create(db, 'account.tax.unit', {
+    name: 'EG Tax Unit',
+    country_id: read(db, 'res.company', 1).country_id,
+    company_ids: [1, c2Id],
+    main_company_id: 1,
+    vat: 'EG-TU-UNIT',
+    member_return_type_ids: [{ company_id: c2Id, type_id: memberType.id }],
+  });
+  db = unit.db;
+
+  const customer = search(db, 'res.partner').find((p) => p.id !== taxAuthority.id);
+  const saleTax1 = search(db, 'account.tax').find((tx) => tx.type_tax_use === 'sale' && tx.amount === 14 && (tx.company_id ?? 1) === 1);
+  const inc1 = search(db, 'account.account').find((a) => a.account_type === 'income' && accountInCompany(a, 1));
+  const saleJ1 = search(db, 'account.journal').find((j) => j.type === 'sale' && (j.company_id ?? 1) === 1);
+  const saleJ2 = search(db, 'account.journal').find((j) => j.type === 'sale' && (j.company_id ?? 1) === c2Id);
+  const miscJ1 = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === 1);
+  const miscJ2 = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === c2Id);
+  const bankJ1 = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const bankJ2 = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === c2Id);
+  const bankAcc1 = read(db, 'account.account', bankJ1.default_account_id);
+  const bankAcc2 = read(db, 'account.account', bankJ2.default_account_id);
+
+  const inv1 = create(db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJ1.id, company_id: 1,
+    invoice_date: '2026-02-10', date: '2026-02-10',
+    invoice_line_ids: [{ name: 'S1', account_id: inc1.id, qty: 1, price_unit: 1000, ...taxSnapshot(saleTax1) }],
+  });
+  db = postMove(inv1.db, inv1.id);
+  const inv2 = create(db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJ2.id, company_id: c2Id,
+    invoice_date: '2026-02-12', date: '2026-02-12',
+    invoice_line_ids: [{ name: 'S2', account_id: inc1.id, qty: 1, price_unit: 500, ...taxSnapshot(saleTax1) }],
+  });
+  db = postMove(inv2.db, inv2.id);
+  db = postEntry(db, {
+    date: '2026-02-15', journal_id: miscJ1.id, company: 1, ref: 'ADV-TU-1',
+    lines: [{ account_id: mainAdv.id, debit: 30, credit: 0 }, { account_id: bankAcc1.id, debit: 0, credit: 30 }],
+  }).db;
+  db = postEntry(db, {
+    date: '2026-02-16', journal_id: miscJ2.id, company: c2Id, ref: 'ADV-TU-2',
+    lines: [{ account_id: memberAdv.id, debit: 20, credit: 0 }, { account_id: bankAcc2.id, debit: 0, credit: 20 }],
+  }).db;
+
+  const tuRet = create(db, 'account.return', {
+    name: 'VAT TU Q1',
+    type_id: mainType.id,
+    company_id: 1,
+    tax_unit_id: unit.id,
+    date_from: '2026-01-01',
+    date_to: '2026-03-31',
+  });
+  db = reviewReturn(refreshReturnChecks(tuRet.db, tuRet.id), tuRet.id);
+  db = submitReturn(db, tuRet.id);
+
+  // Clear both return types' advance accounts after submission.
+  db = write(db, 'account.return.type', mainType.id, { advance_tax_payment_account_id: null });
+  db = write(db, 'account.return.type', memberType.id, { advance_tax_payment_account_id: null });
+
+  // Finding 2: Untrusted or inactive configured bank blocks tax-unit payReturn (does not silently omit partner_bank_id).
+  const untrustedDb = write(db, 'res.partner.bank', authBank.id, { allow_out_payment: false });
+  assert.throws(() => payReturn(untrustedDb, tuRet.id), /outbound payments/i);
+  const inactiveDb = write(db, 'res.partner.bank', authBank.id, { active: false });
+  assert.throws(() => payReturn(inactiveDb, tuRet.id), /invalid or inactive/i);
+
+  // Standalone path also blocks ineligible bank.
+  const stRet = create(untrustedDb, 'account.return', {
+    name: 'VAT Standalone Bank Block',
+    type_id: mainType.id,
+    company_id: 1,
+    date_from: '2026-04-01',
+    date_to: '2026-06-30',
+  });
+  const stInv = create(stRet.db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJ1.id, company_id: 1,
+    invoice_date: '2026-05-01', date: '2026-05-01',
+    invoice_line_ids: [{ name: 'S3', account_id: inc1.id, qty: 1, price_unit: 200, ...taxSnapshot(saleTax1) }],
+  });
+  let stDb = postMove(stInv.db, stInv.id);
+  stDb = submitReturn(reviewReturn(refreshReturnChecks(stDb, stRet.id), stRet.id), stRet.id);
+  assert.throws(() => payReturn(stDb, stRet.id), /outbound payments/i);
+
+  // With eligible bank, tax-unit payment succeeds (via diffDb + applyDiff) and attaches authBank.id!
+  const tuPaid = applyDiff(db, diffDb(db, payReturn(db, tuRet.id)), { author: 'acct', isAdmin: false });
+  assert.equal(read(tuPaid, 'account.return', tuRet.id).state, 'paid');
+  const tuPay = search(tuPaid, 'account.payment').find((p) => p.return_id === tuRet.id);
+  assert.equal(tuPay.partner_bank_id, authBank.id);
+  assert.equal(tuPay.amount, 160);
+});
+
+test('13. Account & working-file delete protection, cross-company cascade auth, ORM reassignment guard, and equal-width company transfer', () => {
+  let db = seed();
+  const c2 = create(db, 'res.company', { name: 'Second Co' });
+  db = c2.db;
+  const c2Id = c2.id;
+
+  const sharedAcc = create(db, 'account.account', {
+    name: 'Shared Audit Unused',
+    code: '688900',
+    account_type: 'expense',
+    company_id: null,
+    allowed_company_ids: [1, c2Id],
+  });
+  db = sharedAcc.db;
+
+  const a1 = createAuditWorkingFile(db, { name: 'Audit C1', company_id: 1 });
+  const a2 = createAuditWorkingFile(a1.db, { name: 'Audit C2', company_id: c2Id });
+  const a1Ongoing = createAuditWorkingFile(a2.db, { name: 'Audit C1 Ongoing', company_id: 1 });
+  db = setAccountAuditStatus(a1Ongoing.db, a1.auditId, sharedAcc.id, 'reviewed');
+  db = setAccountAuditStatus(db, a2.auditId, sharedAcc.id, 'supervised');
+
+  // Finding 3: A user limited to company 1 cannot delete sharedAcc when company 2's audit has a status row on it.
+  assert.throws(
+    () => applyDiff(db, { deletes: { 'account.account': [sharedAcc.id] } }, { author: 'c1user', isAdmin: false, companies: new Set([1]) }),
+    /No access to this company's account\.audit\.account\.status records/,
+  );
+
+  // Finding 7: Parent-only transfer of a1 from company 1 to company 2 (equal-width IDs!) updates status row company_id to 2.
+  const transferredClient = write(db, 'account.return', a1.auditId, { company_id: c2Id });
+  const c1StatusRow = db.records['account.audit.account.status'].find((s) => s.audit_id === a1.auditId);
+  const parentOnlyDiff = {
+    upserts: {
+      'account.return': [transferredClient.records['account.return'].find((r) => r.id === a1.auditId)],
+    },
+  };
+  const transferredServer = applyDiff(db, parentOnlyDiff, { author: 'admin', isAdmin: true });
+  const transferredStatus = read(transferredServer, 'account.audit.account.status', c1StatusRow.id);
+  assert.equal(transferredStatus.company_id, c2Id);
+  // Subsequent status edit succeeds without failing the company-match guard.
+  const editedAfterTransfer = applyDiff(
+    transferredServer,
+    diffDb(transferredServer, write(transferredServer, 'account.audit.account.status', c1StatusRow.id, { status: 'anomaly' })),
+    { author: 'admin', isAdmin: true },
+  );
+  assert.equal(read(editedAfterTransfer, 'account.audit.account.status', c1StatusRow.id).status, 'anomaly');
+
+  // Finding 4 & Finding 6: Done audit blocks account delete, working-file delete, AND ORM reassignment of audit_id.
+  const doneDb = write(db, 'account.return', a1.auditId, { audit_status: 'done' });
+  assert.throws(() => unlink(doneDb, 'account.account', [sharedAcc.id]), /Done audit files cannot be modified/);
+  assert.throws(() => applyDiff(doneDb, { deletes: { 'account.account': [sharedAcc.id] } }, { author: 'admin', isAdmin: true }), /Done audit files cannot be modified/);
+  assert.throws(() => unlink(doneDb, 'account.return', [a1.auditId]), /Done audit files cannot be modified/);
+  assert.throws(() => applyDiff(doneDb, { deletes: { 'account.return': [a1.auditId] } }, { author: 'admin', isAdmin: true }), /Done audit files cannot be modified/);
+  const markDoneAndDeleteAcc = {
+    upserts: { 'account.return': [{ ...read(db, 'account.return', a1.auditId), audit_status: 'done' }] },
+    deletes: { 'account.account': [sharedAcc.id] },
+  };
+  assert.throws(() => applyDiff(db, markDoneAndDeleteAcc, { author: 'admin', isAdmin: true }), /Done audit files cannot be modified/);
+
+  // Finding 6: ORM write reassigning status row from done audit to ongoing audit is blocked.
+  assert.throws(() => write(doneDb, 'account.audit.account.status', c1StatusRow.id, { audit_id: a1Ongoing.auditId }), /Done audit files cannot be modified/);
+  assert.throws(
+    () => applyDiff(doneDb, {
+      upserts: { 'account.audit.account.status': [{ ...c1StatusRow, audit_id: a1Ongoing.auditId }] },
+    }, { author: 'admin', isAdmin: true }),
+    /Done audit files cannot be modified/,
+  );
+  assert.equal(read(doneDb, 'account.audit.account.status', c1StatusRow.id).audit_id, a1.auditId);
+});
+
+test('14. Advance scan covers unoffset advances before date_from and overpaid advances route sign-flipped remainder to default accounts', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-OVP-1', country: 'Egypt' });
+  const vatType = search(db, 'account.return.type').find((rt) => (rt.company_id ?? 1) === 1 && rt.name === 'VAT Return');
+  const taxAuthority = search(db, 'res.partner').find((p) => p.is_company) ?? search(db, 'res.partner')[0];
+  const customer = search(db, 'res.partner').find((p) => p.id !== taxAuthority.id);
+  const saleTax = search(db, 'account.tax').find((tx) => tx.type_tax_use === 'sale' && tx.amount === 14 && (tx.company_id ?? 1) === 1);
+  const incomeAcc = search(db, 'account.account').find((a) => a.account_type === 'income' && accountInCompany(a, 1));
+  const saleJournal = search(db, 'account.journal').find((j) => j.type === 'sale' && (j.company_id ?? 1) === 1);
+  const bankJournal = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const miscJournal = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === 1);
+  const bankAcc = read(db, 'account.account', bankJournal.default_account_id);
+
+  const advAcc = create(db, 'account.account', { name: 'Tax Adv Prepay', code: '115700', account_type: 'asset_current', company_id: 1 });
+  const customGroupPayable = create(advAcc.db, 'account.account', { name: 'Custom Group Payable', code: '215710', account_type: 'liability_current', company_id: 1 });
+  const customGroupReceivable = create(customGroupPayable.db, 'account.account', { name: 'Custom Group Receivable', code: '115720', account_type: 'asset_current', company_id: 1 });
+  const taxGroup = create(customGroupReceivable.db, 'account.tax.group', {
+    name: 'Custom VAT Group',
+    company_id: 1,
+    tax_payable_account_id: customGroupPayable.id,
+    tax_receivable_account_id: customGroupReceivable.id,
+  });
+  db = write(taxGroup.db, 'account.tax', saleTax.id, { tax_group_id: taxGroup.id });
+  db = write(db, 'account.return.type', vatType.id, {
+    advance_tax_payment_account_id: advAcc.id,
+    payment_partner_id: taxAuthority.id,
+  });
+
+  // Q1: submit first with 0 advance.
+  db = postMove(create(db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJournal.id, company_id: 1,
+    invoice_date: '2026-01-20', date: '2026-01-20',
+    invoice_line_ids: [{ name: 'Q1 Sale', account_id: incomeAcc.id, qty: 1, price_unit: 500, ...taxSnapshot(read(db, 'account.tax', saleTax.id)) }],
+  }).db, db.seq['account.move'] + 1);
+  const q1 = create(db, 'account.return', {
+    name: 'VAT Q1', type_id: vatType.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31',
+  });
+  db = submitReturn(reviewReturn(refreshReturnChecks(q1.db, q1.id), q1.id), q1.id);
+
+  // Backdated advance payment dated 2026-02-15 (before Q2 date_from 2026-04-01, not covered by Q1) of 200 (exceeds Q2 VAT 140!).
+  db = postEntry(db, {
+    date: '2026-02-15',
+    journal_id: miscJournal.id,
+    company: 1,
+    ref: 'BACKDATED-OVERPAY-ADV',
+    lines: [
+      { account_id: advAcc.id, debit: 200, credit: 0 },
+      { account_id: bankAcc.id, debit: 0, credit: 200 },
+    ],
+  }).db;
+  db = postMove(create(db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJournal.id, company_id: 1,
+    invoice_date: '2026-05-10', date: '2026-05-10',
+    invoice_line_ids: [{ name: 'Q2 Sale', account_id: incomeAcc.id, qty: 1, price_unit: 1000, ...taxSnapshot(read(db, 'account.tax', saleTax.id)) }],
+  }).db, db.seq['account.move'] + 1);
+
+  const q2 = create(db, 'account.return', {
+    name: 'VAT Q2 Overpaid', type_id: vatType.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30',
+  });
+  db = submitReturn(reviewReturn(refreshReturnChecks(q2.db, q2.id), q2.id), q2.id);
+
+  // Finding 11: Backdated 200 advance was offset in Q2 (140 - 200 = -60).
+  const q2After = read(db, 'account.return', q2.id);
+  assert.equal(q2After.total_amount_to_pay, -60);
+  // Finding 12: Remainder -60 routed to default tax_receivable_account_id, NOT customGroupPayable.id!
+  const q2Closing = read(db, 'account.move', q2After.closing_move_ids[0]);
+  assert.equal(q2Closing.line_ids.some((l) => l.account_id === customGroupPayable.id), false);
+  const defaultRecLine = q2Closing.line_ids.find((l) => l.account_id === vatType.tax_receivable_account_id);
+  assert.ok(defaultRecLine);
+  assert.equal(defaultRecLine.debit, 60);
+
+  // Q3 does NOT double-count the already-offset 2026-02-15 advance line.
+  db = postMove(create(db, 'account.move', {
+    move_type: 'out_invoice', partner_id: customer.id, journal_id: saleJournal.id, company_id: 1,
+    invoice_date: '2026-08-10', date: '2026-08-10',
+    invoice_line_ids: [{ name: 'Q3 Sale', account_id: incomeAcc.id, qty: 1, price_unit: 1000, ...taxSnapshot(read(db, 'account.tax', saleTax.id)) }],
+  }).db, db.seq['account.move'] + 1);
+  const q3 = create(db, 'account.return', {
+    name: 'VAT Q3', type_id: vatType.id, company_id: 1, date_from: '2026-07-01', date_to: '2026-09-30',
+  });
+  assert.equal(closableTaxPayable(q3.db, read(q3.db, 'account.return', q3.id)), 140);
+});
+
+test('15. Audit counts include opening balances, respect custom reports, and computed fields are lazy', () => {
+  let db = ensureStatementReports(seed());
+  const unusedBeforeAcc = create(db, 'account.account', {
+    name: 'Opening Only Asset',
+    code: '119900',
+    account_type: 'asset_current',
+    company_id: 1,
+  });
+  db = unusedBeforeAcc.db;
+  const miscJournal = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === 1);
+  const revAcc = search(db, 'account.account').find((a) => a.account_type === 'income' && accountInCompany(a, 1));
+  assert.ok(miscJournal && revAcc);
+
+  // Opening balance posted BEFORE audit period [2026-04-01, 2026-06-30] with zero movement inside Q2.
+  db = postEntry(db, {
+    date: '2026-01-10',
+    journal_id: miscJournal.id,
+    company: 1,
+    ref: 'OPEN-BAL',
+    lines: [
+      { account_id: unusedBeforeAcc.id, debit: 750, credit: 0 },
+      { account_id: revAcc.id, debit: 0, credit: 750 },
+    ],
+  }).db;
+
+  const created = createAuditWorkingFile(db, {
+    name: 'Audit Q2 Opening',
+    company_id: 1,
+    date_from: '2026-04-01',
+    date_to: '2026-06-30',
+  });
+  db = created.db;
+
+  // Finding 10: All 3 computed fields are marked lazy and non-enumerable on read/search.
+  assert.equal(models['account.return'].fields.period_amount_to_pay.lazy, true);
+  assert.equal(models['account.return'].fields.audit_balances_count.lazy, true);
+  assert.equal(models['account.return'].fields.audit_balances_completed_count.lazy, true);
+  const rawRead = read(db, 'account.return', created.auditId);
+  assert.equal(Object.keys(rawRead).includes('audit_balances_count'), false);
+  assert.equal(Object.keys(rawRead).includes('audit_balances_completed_count'), false);
+  assert.equal(Object.keys(rawRead).includes('period_amount_to_pay'), false);
+
+  // Finding 9: Opening balance account is counted and marking it reviewed advances completed count.
+  const countBefore = rawRead.audit_balances_count;
+  assert.ok(countBefore >= 2);
+  db = setAccountAuditStatus(db, created.auditId, unusedBeforeAcc.id, 'reviewed');
+  assert.equal(read(db, 'account.return', created.auditId).audit_balances_completed_count, 1);
+
+  // Custom report omitting asset accounts: counts ONLY accounts present in the custom report.
+  const customRep = create(db, 'account.report', {
+    name: 'Income Only Audit Report',
+    company_id: 1,
+    date_scope: 'range',
+    allow_account_audit_status_on_lines: true,
+    line_ids: [
+      { name: 'Income', code: 'INC', sequence: 10, parent_code: '', formula: 'type:income', sign: -1, foldable: true, strong: true },
+    ],
+  });
+  db = write(customRep.db, 'account.return.type', created.typeId, { report_id: customRep.id });
+  const customAudit = createAuditWorkingFile(db, {
+    name: 'Custom Rep Audit Q1',
+    company_id: 1,
+    date_from: '2026-01-01',
+    date_to: '2026-03-31',
+  });
+  const customAuditRec = read(customAudit.db, 'account.return', customAudit.auditId);
+  assert.equal(customAuditRec.audit_balances_count, 1);
+  assert.equal(customAuditRec.audit_balances_completed_count, 0);
+});
+
+test('16. ConfigurableReportPage locks period controls in audit mode, renders status column in split tables, and Arabic matches emitted errors', async () => {
+  let db = ensureStatementReports(seed());
+  const revAcc = search(db, 'account.account').find((a) => a.account_type === 'income' && accountInCompany(a, 1));
+  const cashAcc = search(db, 'account.account').find((a) => a.account_type === 'asset_cash' && accountInCompany(a, 1));
+  const miscJournal = search(db, 'account.journal').find((j) => j.type === 'general' && (j.company_id ?? 1) === 1);
+  db = postEntry(db, {
+    date: '2026-03-10',
+    journal_id: miscJournal.id,
+    company: 1,
+    ref: 'SPLIT-1',
+    lines: [
+      { account_id: cashAcc.id, debit: 300, credit: 0 },
+      { account_id: revAcc.id, debit: 0, credit: 300 },
+    ],
+  }).db;
+
+  // Create a horizontally split custom report (left/right) with allow_account_audit_status_on_lines = true.
+  const splitRep = create(db, 'account.report', {
+    name: 'Split Audit Report',
+    company_id: 1,
+    date_scope: 'range',
+    allow_account_audit_status_on_lines: true,
+    line_ids: [
+      { name: 'Cash Side', code: 'CASH_S', sequence: 10, parent_code: '', formula: 'type:asset_cash', sign: 1, foldable: true, horizontal_split_side: 'left' },
+      { name: 'Income Side', code: 'INC_S', sequence: 20, parent_code: '', formula: 'type:income', sign: -1, foldable: true, horizontal_split_side: 'right' },
+    ],
+  });
+  db = splitRep.db;
+  const { db: withAudit, auditId } = createAuditWorkingFile(db, {
+    name: 'Split Audit Q1',
+    company_id: 1,
+    date_from: '2026-03-01',
+    date_to: '2026-03-31',
+  });
+  db = withAudit;
+
+  setupDom();
+  const React = await import('react');
+  const ReactDOMClient = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  await initStore();
+  await React.act(async () => { commit(db); });
+
+  const container = document.createElement('div');
+  container.ownerDocument = globalThis.document;
+  const root = ReactDOMClient.createRoot(container);
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(ConfigurableReportPage, {
+        id: splitRep.id,
+        params: new URLSearchParams(`audit_id=${auditId}`),
+      }));
+    });
+    // Finding 8: Period controls are disabled/locked in audit mode.
+    const fromInput = findAll(container, (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'From')[0];
+    const toInput = findAll(container, (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'To')[0];
+    assert.equal(props(fromInput).disabled, true);
+    assert.equal(props(toInput).disabled, true);
+
+    // Item A: Both split tables render the Audit Status header and selectors when unfolded.
+    const unfoldBtn = findAll(container, (el) => el.tagName === 'BUTTON' && el.textContent?.includes('Unfold'))[0];
+    if (unfoldBtn) await React.act(async () => { props(unfoldBtn).onClick(); });
+    const tables = findAll(container, (el) => el.tagName === 'TABLE');
+    assert.equal(tables.length, 2, 'split report renders left and right tables');
+    for (const tbl of tables) {
+      assert.ok(tbl.textContent.includes('Audit Status'), 'Audit Status header in split table');
+    }
+    const selects = findAll(container, (el) => el.tagName === 'SELECT' && String(el.className || '').includes('audit-status-select'));
+    assert.ok(selects.length >= 2, 'status selectors rendered in split tables');
+  } finally {
+    await React.act(async () => { root.unmount(); });
+  }
+
+  // Finding 5: Every emitted error message from guards has an exact Arabic translation.
+  for (const msg of [
+    'Select an existing advance account',
+    'Advance account must belong to the return type company',
+    'Select an existing payment partner bank',
+    'Payment partner bank must belong to the payment partner',
+    'Payment partner bank must belong to the return type company',
+    'Done audit files cannot be modified',
+    'Account status rows are only allowed on audit working files',
+    'Status row company must match the audit company',
+    'Account must belong to the audit company',
+    'Select a valid audit account status',
+    'An audit status already exists for this account in this working file',
+    'Cycle name is required',
+    'Cycle code is required',
+    'Audit cycle code must be unique',
+    'Select an existing account',
+    'The selected bank account is invalid or inactive',
+    'The bank account does not belong to the partner',
+    'The bank account belongs to another company',
+    'The bank account does not allow outbound payments',
+  ]) {
+    const arText = translate(msg, 'ar');
+    assert.notEqual(arText, msg, `missing exact Arabic translation for: ${msg}`);
+    assert.match(arText, /[\u0600-\u06FF]/);
+    assert.doesNotMatch(arText, /\?/);
+  }
 });

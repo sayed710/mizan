@@ -24,6 +24,15 @@ export function accountAuditStatus(db, accountId, auditId = null) {
   return row?.status || 'todo';
 }
 
+/** Delete protection shared by direct status deletion and account/working-file cascades. */
+export function auditAccountStatusDeleteGuard(db, row, pending = null) {
+  const isDoneIn = (src) => {
+    const audit = row?.audit_id ? (src?.records?.['account.return'] ?? []).find((r) => r.id === row.audit_id) : null;
+    return audit?.audit_status === 'done';
+  };
+  return isDoneIn(db) || isDoneIn(pending) ? 'Done audit files cannot be modified' : null;
+}
+
 /**
  * Canonical message kind: anything other than `'note'` is treated as `'tracking'`.
  * @param {any} kind

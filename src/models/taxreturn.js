@@ -2,7 +2,7 @@
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { round } from '../money.js';
 import { accountInCompany } from './account-company.js';
-import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
+import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus, auditAccountStatusDeleteGuard } from './auditRules.js';
 import { addDays, today } from './common.js';
 import { postPayment } from './pay.js';
 import { journalItems, postEntry, resolveDocumentJournal } from './ledger.js';
@@ -14,7 +14,7 @@ import { isAccountingManager } from './lockexception.js';
 import { lineTaxIds } from './taxes.js';
 import { taxReturnBoxes } from './taxExport.js';
 import { compareConfigurableReport, findStatementReport, formatReportColumnValue, isReportAvailable, resolveCompositeSectionTarget } from './configurableReports.js';
-import { isEligibleRecipientBank } from './partnerbank.js';
+import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './partnerbank.js';
 import { downloadXlsx } from '../xlsx.js';
 import { lang as uiLang, t, translate } from '../i18n.js';
 
@@ -573,32 +573,96 @@ export function ensureAuditCycles(db) {
   return next;
 }
 
-/** Count accounts with non-zero balance in the audit period and how many are reviewed or supervised. */
+const auditBalanceCountCache = new WeakMap();
+
+/** Count accounts with non-zero balance in the audit report (including opening balances) and how many are reviewed or supervised. */
 export function auditBalanceCounts(db, ret) {
   if (!ret || !isAuditReturn(ret, db) || !ret.date_from || !ret.date_to) {
     return { total: 0, completed: 0 };
   }
-  const companies = safeReturnCompanies(db, ret);
-  const balancesByAccount = new Map();
-  for (const cid of companies) {
-    for (const line of journalItems(db, { from: ret.date_from, to: ret.date_to, company_id: cid })) {
-      const net = (Number(line.debit) || 0) - (Number(line.credit) || 0);
-      balancesByAccount.set(line.account_id, (balancesByAccount.get(line.account_id) ?? 0) + net);
-    }
-  }
+  const companyId = ret.company_id ?? 1;
+  const cacheKey = `${ret.id ?? ''}:${ret.type_id ?? ''}:${ret.date_from}:${ret.date_to}:${companyId}`;
+  const recordsCache = db?.records ? auditBalanceCountCache.get(db.records) : null;
+  if (recordsCache?.has(cacheKey)) return recordsCache.get(cacheKey);
+
+  const type = ret.type_id ? read(db, 'account.return.type', ret.type_id) : null;
+  const custom = type?.report_id ? read(db, 'account.report', type.report_id) : null;
+  const report = (custom && custom.active !== false && isReportAvailable(db, custom, companyId))
+    ? custom
+    : findStatementReport(db, 'balance', companyId);
+
   const balancedAccountIds = new Set();
-  for (const [accId, bal] of balancesByAccount) {
-    if (round(bal) !== 0) balancedAccountIds.add(accId);
-  }
-  const total = balancedAccountIds.size;
-  if (!total || ret.id == null) return { total, completed: 0 };
-  let completed = 0;
-  for (const row of db?.records?.['account.audit.account.status'] ?? []) {
-    if (row.audit_id === ret.id && balancedAccountIds.has(row.account_id) && ['reviewed', 'supervised'].includes(row.status)) {
-      completed += 1;
+  if (report) {
+    const allowedIds = Array.isArray(db?.settings?.allowed_company_ids)
+      ? [...new Set([...db.settings.allowed_company_ids.map(Number), companyId])]
+      : [companyId];
+    const evalDb = {
+      ...db,
+      settings: { ...db.settings, current_company_id: companyId, allowed_company_ids: allowedIds },
+    };
+    const activeReports = (evalDb.records?.['account.report'] ?? []).filter((r) => r.active !== false);
+    const sections = report.use_sections
+      ? (report.section_report_ids ?? []).map((secId) => activeReports.find((r) => r.id === secId)).filter(Boolean)
+      : [];
+    const targets = sections.length > 0 ? sections : [null];
+    for (const section of targets) {
+      const { effectiveReport, effectiveColumns } = resolveCompositeSectionTarget(evalDb, report, section);
+      const period = { from: effectiveReport.filter_date_range === false ? '' : ret.date_from, to: ret.date_to };
+      const data = compareConfigurableReport(
+        evalDb,
+        effectiveReport,
+        [{ ...period, label: '' }],
+        period,
+        null,
+        {
+          companyIds: [companyId],
+          includeUnposted: false,
+          hideZeroLines: effectiveReport.filter_hide_0_lines === 'by_default',
+          includeZeroRows: false,
+          reportColumns: effectiveColumns,
+          parentReportId: report.id,
+          parentKind: report.kind,
+        },
+      );
+      for (const row of data.rows ?? []) {
+        for (const accRow of row.accountRows ?? []) {
+          if (accRow.account?.id && (accRow.values ?? []).some((v) => round(Number(v) || 0) !== 0)) {
+            balancedAccountIds.add(accRow.account.id);
+          }
+        }
+      }
+    }
+  } else {
+    for (const cid of safeReturnCompanies(db, ret)) {
+      const balancesByAccount = new Map();
+      for (const line of journalItems(db, { to: ret.date_to, company_id: cid })) {
+        const net = (Number(line.debit) || 0) - (Number(line.credit) || 0);
+        balancesByAccount.set(line.account_id, (balancesByAccount.get(line.account_id) ?? 0) + net);
+      }
+      for (const [accId, bal] of balancesByAccount) {
+        if (round(bal) !== 0) balancedAccountIds.add(accId);
+      }
     }
   }
-  return { total, completed };
+
+  const total = balancedAccountIds.size;
+  let completed = 0;
+  if (total && ret.id != null) {
+    const completedIds = new Set();
+    for (const row of db?.records?.['account.audit.account.status'] ?? []) {
+      if (row.audit_id === ret.id && balancedAccountIds.has(row.account_id) && ['reviewed', 'supervised'].includes(row.status)) {
+        completedIds.add(row.account_id);
+      }
+    }
+    completed = completedIds.size;
+  }
+  const counts = { total, completed };
+  if (db?.records) {
+    const nextCache = recordsCache ?? new Map();
+    nextCache.set(cacheKey, counts);
+    auditBalanceCountCache.set(db.records, nextCache);
+  }
+  return counts;
 }
 
 /** Create or update the audit status row for `(auditId, accountId)`. */
@@ -963,6 +1027,9 @@ export function generateReturns(db, typeId) {
       date_submission: null,
       total_amount_to_pay: toPay,
       closing_move_ids: [],
+      closing_advance_account_id: null,
+      closing_advance_amount: 0,
+      closing_advance_snapshot: null,
       is_completed: false,
       attachment_ids: [],
       ...(isAudit ? { checks: computeAuditChecks(nextDb, { date_from: p.from, date_to: p.to, company_id: companyId }) } : {}),
@@ -1047,6 +1114,9 @@ export function submitReturn(db, returnId) {
     date_submission: today(),
     total_amount_to_pay: finalPayable,
     closing_move_ids: moveIds,
+    closing_advance_account_id: closing.mainAdvanceAccountId ?? null,
+    closing_advance_amount: closing.mainAdvanceAmount ?? 0,
+    closing_advance_snapshot: closing.advanceSnapshot ?? null,
     is_completed: false,
   });
 
@@ -1099,8 +1169,7 @@ export function payReturn(db, returnId) {
     if (netPayable !== 0) {
       const inbound = netPayable < 0;
       const bankId = !inbound && type?.payment_partner_bank_id
-        && isEligibleRecipientBank(nextDb, read(nextDb, 'res.partner.bank', type.payment_partner_bank_id), mainSpec.partner, mainCompanyId)
-        ? type.payment_partner_bank_id
+        ? resolveAndValidateRecipientBank(nextDb, mainSpec.partner, type.payment_partner_bank_id, { companyId: mainCompanyId })
         : null;
       const created = create(nextDb, 'account.payment', {
         partner_id: mainSpec.partner,
@@ -1144,8 +1213,7 @@ export function payReturn(db, returnId) {
         const inbound = obligation.amount < 0;
         const targetAccount = obligation.account;
         const bankId = !inbound && type?.payment_partner_bank_id
-          && isEligibleRecipientBank(nextDb, read(nextDb, 'res.partner.bank', type.payment_partner_bank_id), obligation.partner_id, companyId)
-          ? type.payment_partner_bank_id
+          ? resolveAndValidateRecipientBank(nextDb, obligation.partner_id, type.payment_partner_bank_id, { companyId })
           : null;
         const created = create(nextDb, 'account.payment', {
           partner_id: obligation.partner_id,
@@ -1220,6 +1288,9 @@ export function resetReturnToDraft(db, returnId) {
     state: 'new',
     date_lock: null,
     date_submission: null,
+    closing_advance_account_id: null,
+    closing_advance_amount: 0,
+    closing_advance_snapshot: null,
     is_completed: false,
   });
 
@@ -1237,6 +1308,7 @@ function taxPaymentsMatchReturn(db, after) {
   const staged = { ...db, records: { ...db.records, 'account.return': (db.records['account.return'] ?? []).map((r) => r.id === after.id ? after : r) } };
   const ids = after.payment_ids?.length ? after.payment_ids : (after.payment_id ? [after.payment_id] : []);
   if ((after.payment_id && !ids.includes(after.payment_id)) || new Set(ids).size !== ids.length) return false;
+  const type = after.type_id ? read(staged, 'account.return.type', after.type_id) : null;
   if (after.tax_unit_id) {
     const { mainCompanyId, mainSpec, destinationAccount, netPayable, entries } = taxUnitSettlementSpec(staged, after);
     if (netPayable === 0) {
@@ -1251,6 +1323,10 @@ function taxPaymentsMatchReturn(db, after) {
         || payment.destination_account_id !== destinationAccount.id
         || payment.payment_type !== (netPayable < 0 ? 'inbound' : 'outbound')
         || round(Number(payment.amount) || 0) !== Math.abs(netPayable)
+        || (netPayable > 0 && type?.payment_partner_bank_id && (
+          payment.partner_bank_id !== type.payment_partner_bank_id
+          || !isEligibleRecipientBank(db, read(db, 'res.partner.bank', type.payment_partner_bank_id), mainSpec.partner, mainCompanyId)
+        ))
         || !payMove
         || taxUnitPaymentEntryError(db, payment, payMove, { mainCompanyId, mainSpec, destinationAccount, netPayable })) {
         return false;
@@ -1277,6 +1353,10 @@ function taxPaymentsMatchReturn(db, after) {
         && p.destination_account_id === obligation.account_id
         && p.partner_id === obligation.partner_id);
       if (!payment || !closing || payment.payment_type !== (obligation.amount < 0 ? 'inbound' : 'outbound')
+        || (obligation.amount > 0 && type?.payment_partner_bank_id && (
+          payment.partner_bank_id !== type.payment_partner_bank_id
+          || !isEligibleRecipientBank(db, read(db, 'res.partner.bank', type.payment_partner_bank_id), obligation.partner_id, companyId)
+        ))
         || round(Number(payment.amount) || 0) !== Math.abs(obligation.amount)
         || !(closing.payments ?? []).some((p) => (
           !p.reversed
@@ -1389,6 +1469,7 @@ function returnGuard(db, before, after, ctx) {
   if (before && ['submitted', 'paid'].includes(before.state)) {
     const LOCKED = [
       'type_id', 'date_from', 'date_to', 'company_id', 'tax_unit_id', 'total_amount_to_pay', 'checks',
+      ...(after.state !== 'new' ? ['closing_advance_account_id', 'closing_advance_amount', 'closing_advance_snapshot'] : []),
       ...(before.state === 'paid' ? ['payment_id', 'payment_ids', 'is_completed'] : []),
     ];
     if (LOCKED.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) {
@@ -1509,8 +1590,12 @@ export const taxReturnModels = {
     guard: (db, before, after, ctx) => {
       const audit = after.audit_id ? read(db, 'account.return', after.audit_id) : null;
       if (!audit || !isAuditReturn(audit, db)) return 'Account status rows are only allowed on audit working files';
-      const origAudit = before?.audit_id && ctx?.originalDb ? read(ctx.originalDb, 'account.return', before.audit_id) : null;
-      if (audit.audit_status === 'done' || origAudit?.audit_status === 'done') return 'Done audit files cannot be modified';
+      const prevDb = ctx?.originalDb ?? db;
+      const prevAudit = before?.audit_id ? read(prevDb, 'account.return', before.audit_id) : null;
+      const currPrevAudit = before?.audit_id ? read(db, 'account.return', before.audit_id) : null;
+      if (audit.audit_status === 'done' || prevAudit?.audit_status === 'done' || currPrevAudit?.audit_status === 'done') {
+        return 'Done audit files cannot be modified';
+      }
       if ((after.company_id ?? 1) !== (audit.company_id ?? 1)) return 'Status row company must match the audit company';
       const account = after.account_id ? read(db, 'account.account', after.account_id) : null;
       if (!account) return 'Select an existing account';
@@ -1528,10 +1613,7 @@ export const taxReturnModels = {
       if (!account || !accountInCompany(account, audit.company_id ?? 1)) return 'Account must belong to the audit company';
       return null;
     },
-    protectDelete: (db, r) => {
-      const audit = r?.audit_id ? read(db, 'account.return', r.audit_id) : null;
-      return audit?.audit_status === 'done' ? 'Done audit files cannot be modified' : null;
-    },
+    protectDelete: (db, r, pending) => auditAccountStatusDeleteGuard(db, r, pending),
     list: ['audit_id', 'account_id', 'status', 'company_id'],
     form: { title: 'account_id', groups: [['audit_id', 'account_id', 'status', 'company_id']] },
   },
@@ -1842,10 +1924,14 @@ export const taxReturnModels = {
         type: 'monetary',
         label: 'Period Amount to Pay',
         readonly: true,
+        lazy: true,
         compute: (r, db) => computePeriodAmountToPay(db, r),
       },
       total_amount_to_pay: { type: 'monetary', label: 'Amount to Pay' },
       closing_move_ids: { type: 'many2many', relation: 'account.move', label: 'Closing Moves', readonly: true },
+      closing_advance_account_id: { type: 'many2one', relation: 'account.account', label: 'Closing Advance Account', readonly: true, hidden: true },
+      closing_advance_amount: { type: 'monetary', label: 'Closing Advance Amount', readonly: true, hidden: true },
+      closing_advance_snapshot: { type: 'json', label: 'Closing Advance Snapshot', readonly: true, hidden: true },
       payment_id: { type: 'many2one', relation: 'account.payment', label: 'Payment', readonly: true },
       payment_ids: { type: 'many2many', relation: 'account.payment', label: 'Payments', readonly: true },
       is_completed: { type: 'boolean', label: 'Completed', readonly: true },
@@ -1867,12 +1953,14 @@ export const taxReturnModels = {
         type: 'integer',
         label: 'Balances Count',
         readonly: true,
+        lazy: true,
         compute: (r, db) => auditBalanceCounts(db, r).total,
       },
       audit_balances_completed_count: {
         type: 'integer',
         label: 'Completed Balances',
         readonly: true,
+        lazy: true,
         compute: (r, db) => auditBalanceCounts(db, r).completed,
       },
       audit_status: {
@@ -1900,7 +1988,8 @@ export const taxReturnModels = {
         newLine: () => ({ name: '', status: 'pending', review_status: 'todo', message: '' }),
       },
     },
-    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], payment_ids: [], attachment_ids: [], cycle_ids: [], checks: [] }),
+    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], closing_advance_account_id: null, closing_advance_amount: 0, closing_advance_snapshot: null, payment_ids: [], attachment_ids: [], cycle_ids: [], checks: [] }),
+    protectDelete: (db, r) => (isAuditReturn(r, db) && r.audit_status === 'done' ? 'Done audit files cannot be modified' : null),
     onWrite: (db, after, before) => {
       if (before && (before.company_id ?? 1) !== (after.company_id ?? 1) && db.records?.['account.audit.account.status']) {
         const cid = after.company_id ?? 1;
@@ -2011,7 +2100,7 @@ export const taxReturnModels = {
           target: (r, db) => {
             const type = r.type_id ? read(db, 'account.return.type', r.type_id) : null;
             const custom = type?.report_id ? read(db, 'account.report', type.report_id) : null;
-            if (custom && custom.active !== false) {
+            if (custom && custom.active !== false && isReportAvailable(db, custom, r.company_id ?? 1)) {
               return `accounting/configurable-report-view/${custom.id}?audit_id=${r.id}`;
             }
             const bs = findStatementReport(db, 'balance', r.company_id ?? 1);
