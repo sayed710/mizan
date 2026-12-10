@@ -8,7 +8,8 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 import { create, read, search, setActiveAudit, unlink, write } from './orm.js';
 import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
-import { postEntry } from './models/ledger.js';
+import { journalItems, postEntry } from './models/ledger.js';
+import { bookToAccount } from './models/bank.js';
 import { closableTaxPayable } from './models/finance.js';
 import { postMove } from './models/accounting.js';
 import { taxSnapshot } from './models/taxes.js';
@@ -1287,4 +1288,60 @@ test('16. ConfigurableReportPage locks period controls in audit mode, renders st
     assert.match(arText, /[\u0600-\u06FF]/);
     assert.doesNotMatch(arText, /\?/);
   }
+});
+
+
+const reviewWithSupervisedAnomalies = (db, id) => {
+  const refreshed = refreshReturnChecks(db, id);
+  const checks = read(refreshed, 'account.return', id).checks ?? [];
+  const approved = write(refreshed, 'account.return', id, { checks: checks.map((check) =>
+    check.review_status === 'anomaly' ? { ...check, review_status: 'supervised' } : check) }, { isAdmin: true });
+  return reviewReturn(approved, id);
+};
+
+test('a filed advance on a partial bank booking survives further reconciliation locally and via sync', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-BANK-ADV', country: 'Egypt' });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  const advance = create(db, 'account.account', { name: 'Bank tax advance', code: '115711', account_type: 'asset_current', company_id: 1 });
+  db = write(advance.db, 'account.return.type', type.id, { advance_tax_payment_account_id: advance.id });
+  const bank = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const statement = create(db, 'account.bank.statement.line', { journal_id: bank.id, company_id: 1, date: '2026-02-15', payment_ref: 'Tax and fees', amount: -100, counterpart_account_id: advance.id });
+  db = bookToAccount(statement.db, read(statement.db, 'account.bank.statement.line', statement.id), { amount: 40 }).db;
+  const ret = create(db, 'account.return', { name: 'Bank advance Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  db = submitReturn(reviewWithSupervisedAnomalies(ret.db, ret.id), ret.id);
+  const bankMoveId = read(db, 'account.bank.statement.line', statement.id).bank_move_id;
+  const consumedLine = read(db, 'account.move', bankMoveId).line_ids.find((line) => line.account_id === advance.id);
+  const completed = bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db;
+  assert.equal(read(completed, 'account.bank.statement.line', statement.id).state, 'reconciled');
+  assert.deepEqual(read(completed, 'account.move', bankMoveId).line_ids.find((line) => line.account_id === advance.id), consumedLine);
+  const synced = applyDiff(db, diffDb(db, completed), { author: 'acct', isAdmin: false });
+  assert.equal(read(synced, 'account.bank.statement.line', statement.id).state, 'reconciled');
+  const next = create(synced, 'account.return', { name: 'Bank advance Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+  assert.equal(closableTaxPayable(next.db, read(next.db, 'account.return', next.id)), -60);
+  const forged = { ...completed, records: { ...completed.records, 'account.move': completed.records['account.move'].map((move) =>
+    move.id === bankMoveId ? { ...move, line_ids: move.line_ids.map((line) => line.account_id === advance.id ? { ...line, name: 'changed' } : line) } : move) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { author: 'acct', isAdmin: false }), /Posted entries/i);
+});
+
+test('a legacy closing does not turn cleared input tax into an advance on the next return', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-LEGACY-INPUT', country: 'Egypt' });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  const tax = search(db, 'account.tax').find((t) => t.type_tax_use === 'purchase' && t.amount === 14 && (t.company_id ?? 1) === 1);
+  const expense = search(db, 'account.account').find((a) => a.account_type === 'expense' && accountInCompany(a, 1));
+  const journal = search(db, 'account.journal').find((j) => j.type === 'purchase' && (j.company_id ?? 1) === 1);
+  const partner = search(db, 'res.partner').find((p) => p.is_company);
+  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: partner.id, journal_id: journal.id, company_id: 1,
+    date: '2026-02-10', invoice_date: '2026-02-10', invoice_line_ids: [{ name: 'Purchase', account_id: expense.id, qty: 1, price_unit: 1000, ...taxSnapshot(tax) }] });
+  db = postMove(bill.db, bill.id);
+  const taxLine = journalItems(db, { company_id: 1 }).find((line) => line.move_id === bill.id && line.tax_id === tax.id && line.debit > 0);
+  assert.ok(taxLine);
+  const first = create(db, 'account.return', { name: 'Historic Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  db = submitReturn(reviewWithSupervisedAnomalies(first.db, first.id), first.id);
+  const closingId = read(db, 'account.return', first.id).closing_move_ids[0];
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) => move.id === closingId ? { ...move, tax_closing_lines: null } : move) } };
+  db = write(db, 'account.return.type', type.id, { advance_tax_payment_account_id: taxLine.account_id });
+  const second = create(db, 'account.return', { name: 'Next Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+  assert.equal(closableTaxPayable(second.db, read(second.db, 'account.return', second.id)), 0);
+  db = submitReturn(reviewWithSupervisedAnomalies(second.db, second.id), second.id);
+  assert.equal(read(db, 'account.return', second.id).closing_advance_amount, 0);
 });

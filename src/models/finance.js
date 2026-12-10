@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
@@ -566,17 +566,44 @@ export function bankStatementRewriteAllowed(db, before, after, ctx = null) {
   return isBankStatementMove(db, after.id) && !bankStatementMoveRewriteError(db, before, after, ctx);
 }
 
+// Closing identities ignore derived matching fields, the blocked flag, and a redundant account alias.
+function closingLineIdentity(line) {
+  const value = JSON.parse(journalItemIdentity(line));
+  delete value.blocked;
+  if (value.account === value.account_id) delete value.account;
+  return JSON.stringify(value);
+}
+
+function normalizeClosingRef(key) {
+  try {
+    const [moveId, identity] = JSON.parse(key);
+    return JSON.stringify([moveId, closingLineIdentity(JSON.parse(identity))]);
+  } catch { return key; }
+}
+
 /** Workflow rules for posted entries that the browser's buttons follow and a forged change must follow too. */
 function postedMoveRule(db, before, after, ctx = null) {
   if (before && changedFields(before, after, ['tax_closing_lines'])) return 'Tax closing line links cannot be changed';
   if (before?.state === 'posted' && (after.state !== 'posted' || changedFields(before, after, POSTED_FIELDS))) {
-    const consumed = (db.records['account.move'] ?? []).some((closing) =>
-      closing.state === 'posted' && closing.tax_return_id && (closing.company_id ?? 1) === (before.company_id ?? 1)
-      && (read(db, 'account.return', closing.tax_return_id)?.closing_move_ids ?? []).includes(closing.id)
-      && (closing.tax_closing_lines ?? []).some((key) => {
-        try { return JSON.parse(key)[0] === before.id; } catch { return false; }
-      }));
-    if (consumed) return 'Posted entries cannot be edited; reset them to draft first';
+    const references = new Set();
+    for (const closing of db.records['account.move'] ?? []) {
+      if (closing.state !== 'posted' || !closing.tax_return_id || (closing.company_id ?? 1) !== (before.company_id ?? 1)
+        || !(read(db, 'account.return', closing.tax_return_id)?.closing_move_ids ?? []).includes(closing.id)) continue;
+      for (const key of closing.tax_closing_lines ?? []) {
+        try {
+          const [moveId, identity] = JSON.parse(key);
+          if (moveId === before.id) references.add(closingLineIdentity(JSON.parse(identity)));
+        } catch { /* Ignore invalid legacy references. */ }
+      }
+    }
+    if (references.size) {
+      const preserved = after.state === 'posted' && isBankStatementMove(db, before.id)
+        && (before.company_id ?? 1) === (after.company_id ?? 1) && before.date === after.date
+        && [...references].every((key) => (before.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length > 0
+          && (after.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length
+            >= (before.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length);
+      if (!preserved) return 'Posted entries cannot be edited; reset them to draft first';
+    }
   }
   if (before?.state === 'posted' && after.state === 'posted') {
     const pinningJournal = before.journal_id == null && !before.inalterable_hash && after.inalterable_hash && after.journal_id === resolveDocumentJournal(db, before)?.id;
@@ -1789,11 +1816,9 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
       .find((move) => move?.state === 'posted' && (move.company_id ?? 1) === companyId)
     : null;
   const ref = (line) => {
-    const identity = JSON.parse(line.line_identity);
-    delete identity.blocked;
-    return JSON.stringify([line.move_id, JSON.stringify(identity)]);
+    return JSON.stringify([line.move_id, closingLineIdentity(JSON.parse(line.line_identity))]);
   };
-  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? new Set(ownClosing.tax_closing_lines) : null;
+  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? new Set(ownClosing.tax_closing_lines.map(normalizeClosingRef)) : null;
   const covered = new Set();
   const legacyPeriods = [];
   for (const other of db.records['account.return'] ?? []) {
@@ -1801,16 +1826,18 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
     for (const id of other.closing_move_ids ?? []) {
       const move = read(db, 'account.move', id);
       if (!move || move.state !== 'posted' || move.tax_return_id !== other.id || (move.company_id ?? 1) !== companyId) continue;
-      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => covered.add(key));
+      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => covered.add(normalizeClosingRef(key)));
       else legacyPeriods.push(other);
     }
   }
   const isLegacyOwnClosing = Boolean(ownClosing && !Array.isArray(ownClosing.tax_closing_lines));
+  const coveredByLegacyPeriod = (line) => legacyPeriods.some((period) =>
+    (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
   const available = (line) => {
     if (ownRefs) return ownRefs.has(ref(line));
     if (isLegacyOwnClosing) return true;
     return !covered.has(ref(line))
-      && !legacyPeriods.some((period) => (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
+      && !coveredByLegacyPeriod(line);
   };
   const itemScope = isLegacyOwnClosing
     ? { from: ret.date_from, to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true }
@@ -1868,6 +1895,7 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
         && !line.is_tax_closing
         && !line.is_tax_payment
         && !covered.has(ref(line))
+        && !(isItemClosable(line) && coveredByLegacyPeriod(line))
         && !sourceLineSet.has(ref(line))
       ));
       for (const line of advanceLines) {
