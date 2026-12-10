@@ -339,16 +339,19 @@ function Activities({ db, model, id, name }) {
   };
   return (
     <div className="activities">
-      {acts.map((a) => (
-        <div key={a.id} className={`activity ${activityState(a)}`}>
-          <span className="activity-dot" aria-hidden="true" />
-          <div className="grow">
-            <b>{t(ACTIVITY_TYPES.find((x) => x[0] === a.activity_type)?.[1])}</b> {a.summary}
-            <div className="muted">{t(activityState(a) === 'overdue' ? 'Overdue' : activityState(a) === 'today' ? 'Today' : 'Planned')} · {a.date_deadline}</div>
+      {acts.map((a) => {
+        const actTypeName = a.activity_type_id ? read(db, 'mail.activity.type', a.activity_type_id)?.name : null;
+        return (
+          <div key={a.id} className={`activity ${activityState(a)}`}>
+            <span className="activity-dot" aria-hidden="true" />
+            <div className="grow">
+              <b>{actTypeName ? t(actTypeName) : t(ACTIVITY_TYPES.find((x) => x[0] === a.activity_type)?.[1])}</b> {a.summary}
+              <div className="muted">{t(activityState(a) === 'overdue' ? 'Overdue' : activityState(a) === 'today' ? 'Today' : 'Planned')} · {a.date_deadline}</div>
+            </div>
+            <button type="button" className="btn sm" onClick={() => commit(markDone(getDb(), a))}>{t('Mark Done')}</button>
           </div>
-          <button type="button" className="btn sm" onClick={() => commit(markDone(getDb(), a))}>{t('Mark Done')}</button>
-        </div>
-      ))}
+        );
+      })}
       {form ? (
         <div className="activity-form">
           <select aria-label={t('Activity Type')} value={form.activity_type} onChange={(e) => setForm({ ...form, activity_type: e.target.value })}>

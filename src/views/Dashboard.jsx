@@ -1,5 +1,5 @@
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
-import { search } from '../orm.js';
+import { read, search, write } from '../orm.js';
 import { today } from '../models/index.js';
 import { useDb, commit, getDb, getUser, isServer } from '../store.js';
 import { models, readOnlyForApps, writableModelsForApps } from '../models/index.js';
@@ -91,10 +91,26 @@ function JournalCard({ card, companyId, canConfigure, canCreateMove }) {
     );
   }
   const list = journalCardListUrl(card);
+  const hasGraph = card.kind === 'sale' || card.kind === 'purchase';
+  const toggleGraph = async () => {
+    try {
+      const currentDb = getDb();
+      const journal = read(currentDb, 'account.journal', card.journal.id);
+      if (!journal) return;
+      await commit(write(currentDb, 'account.journal', journal.id, { disable_dashboard_graph: !journal.disable_dashboard_graph }));
+    } catch (e) {
+      alert(t(e instanceof Error ? e.message : 'Could not save changes'));
+    }
+  };
   const optionsDisclosure = canConfigure && (
     <details className="journal-options">
       <summary>{t('Options')}</summary>
       <a href={`#/accounting/journals/${card.journal.id}`}>{t('Configuration')}</a>
+      {hasGraph && (
+        <button type="button" onClick={toggleGraph}>
+          {card.journal.disable_dashboard_graph ? t('Enable Chart') : t('Disable Chart')}
+        </button>
+      )}
     </details>
   );
   if (card.kind === 'sale' || card.kind === 'purchase') {
@@ -145,7 +161,7 @@ function JournalCard({ card, companyId, canConfigure, canCreateMove }) {
             </div>
           )
         )}
-        {!empty && (
+        {!empty && !card.journal.disable_dashboard_graph && (
           <Graph
             data={card.monthlyTotals.map((m) => ({ label: m.month, shortLabel: m.month.slice(5), value: m.total }))}
             formatValue={money}

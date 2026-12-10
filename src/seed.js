@@ -12,6 +12,7 @@ import { INCOTERMS_2020, payMove, postMove } from './models/accounting.js';
 import { moveValued, postOpeningStock } from './models/valuation.js';
 import { ensurePartnerIndustries } from './models/crm.js';
 import { migrateAccountCompanyIds, migrateCountries, migrateJournalDashboardDisplay, migratePartnerRanks, migratePartnerTags, migratePosMethods, SCHEMA_VERSION } from './migrations.js';
+import { ensureActivityTypes } from './models/mail.js';
 import { ensureCountries } from './models/country.js';
 import { ensureOnlinePaymentMethods } from './models/paymentmethod.js';
 import { migrateTimeOff } from './models/timeoff.js';
@@ -521,6 +522,6 @@ export function seed() {
   const seeded = { ...db, messages: [] };
   // Seeded quantities are opening stock: value them and post them against equity so stock reports match the ledger.
   const opened = postOpeningStock(seeded, today().slice(0, 4) + '-01-01');
-  const ready = postNote(ensureMainWarehouse(ensureMainCompany(ensureUoms(ensureOnlinePaymentMethods(opened)))), 'discuss.channel', general, 'Welcome to Mizan! Use this channel for team-wide news.');
+  const ready = postNote(ensureMainWarehouse(ensureMainCompany(ensureUoms(ensureOnlinePaymentMethods(ensureActivityTypes(opened))))), 'discuss.channel', general, 'Welcome to Mizan! Use this channel for team-wide news.');
   return { ...migrateAccountCompanyIds(migrateJournalDashboardDisplay(migrateCountries(ensureCalendars(migratePartnerTags(migratePartnerRanks(migrateProductCategories(migratePosMethods(migrateTimeOff(ensureQuants(ready)))))))))), schema_version: SCHEMA_VERSION };
 }

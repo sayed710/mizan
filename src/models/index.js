@@ -839,6 +839,7 @@ const allApps = [
     { label: 'Technical', children: [
       { label: 'Email', children: [{ key: 'mail-templates', label: 'Email Templates', model: 'mail.template' }] },
       { key: 'sms-templates', label: 'SMS Templates', model: 'sms.template' },
+      { key: 'activity-types', label: 'Activity Types', model: 'mail.activity.type' },
     ] },
   ] },
 ];
@@ -885,7 +886,7 @@ export const leavesOf = (app) => {
   return walk(app?.menus);
 };
 
-const SHARED = ['ir.exports', 'mail.activity', 'discuss.channel', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product'];
+const SHARED = ['ir.exports', 'mail.activity', 'mail.activity.type', 'discuss.channel', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product'];
 /** Accounting, HR and company records: only an app that shows them in its menus (or owns them below) may change them. */
 const PROTECTED = ['account.move', 'account.payment', 'account.payment.method', 'account.payment.method.line', 'account.account', 'account.account.fiscal.rate', 'account.journal', 'account.tax', 'account.fiscal.position',
   'account.bank.statement.line', 'account.bank.statement', 'account.online.link', 'account.online.account', 'account.partial.reconcile', 'payment.transaction', 'hr.employee', 'hr.contract', 'hr.payslip', 'hr.payslip.run', 'res.company', 'sms.campaign', 'sms.trace'];

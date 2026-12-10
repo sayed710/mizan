@@ -15,6 +15,7 @@ import { analyticLinesForMove } from './models/analyticplus.js';
 import { migrateDocumentTags } from './models/signplus.js';
 import { migrateWorkorderTimes } from './models/workorder.js';
 import { ensureQuants } from './models/quant.js';
+import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
@@ -2857,6 +2858,10 @@ export function migrateTaxReturnChecksAndTypes(db) {
   return nextDb;
 }
 MIGRATIONS.push({ version: 96, name: 'tax-return-check-review-status', up: migrateTaxReturnChecksAndTypes });
+
+// Journals gain disable_dashboard_graph (falsy default) and the standard activity types exist for reconciliation models.
+const migrateActivityTypes = (db) => ensureActivityTypes(db);
+MIGRATIONS.push({ version: 97, name: 'activity-types', up: migrateActivityTypes });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

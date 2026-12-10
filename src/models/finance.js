@@ -1458,7 +1458,7 @@ export function taxItems(db, period) {
   return journalItems(db, taxPeriodWithDrafts(period)).flatMap((l) => {
     if (l.is_closing || !isNonTaxSettlementItem(l) || isNonZeroBaseGridLine(l)) return [];
     if (l.tax_id != null && l.tax_id !== '' && whTaxIds.has(Number(l.tax_id))) return [];
-    if (selectedTaxes && (l.tax_id == null || !selectedTaxes.has(Number(l.tax_id)))) return [];
+    if (selectedTaxes && (l.tax_id == null || !(selectedTaxes.has(Number(l.tax_id)) || (l.group_tax_id != null && selectedTaxes.has(Number(l.group_tax_id)))))) return [];
     const move = l.tax_name && moves.get(l.move_id);
     const documentSide = ['out_invoice', 'out_refund'].includes(move?.move_type) ? 'sale' : ['in_invoice', 'in_refund'].includes(move?.move_type) ? 'purchase' : null;
     const sale = accounts.sale.has(l.account_id), purchase = accounts.purchase.has(l.account_id);
@@ -1472,7 +1472,8 @@ export function taxItems(db, period) {
     const invoiceBase = documentSide && balance && !l.tax_zero
       ? (Number(l.tax_base) || 0) * (move.move_type.endsWith('_refund') ? -1 : 1)
       : null;
-    return [{ ...l, side, tax: l.tax_zero ? 0 : side === 'sale' ? -balance : balance, invoiceBase }];
+    const group_tax_name = l.group_tax_id != null ? read(db, 'account.tax', l.group_tax_id)?.name ?? null : null;
+    return [{ ...l, side, tax: l.tax_zero ? 0 : side === 'sale' ? -balance : balance, invoiceBase, ...(group_tax_name ? { group_tax_name } : {}) }];
   });
 }
 
@@ -2004,7 +2005,9 @@ export const BUCKETS = (interval = 30) => {
 
 /** Per-tax report row a tax item belongs to: its side and tax, or its tax name when it has no tax. */
 export function taxItemKey(l) {
-  return JSON.stringify([l.side, l.tax_id ?? null, l.tax_id == null ? (l.tax_name || 'Untagged') : null]);
+  // Items born from the children of a group tax report under that group, like Odoo's originator group.
+  const taxId = l.group_tax_id ?? l.tax_id ?? null;
+  return JSON.stringify([l.side, taxId, taxId == null ? (l.tax_name || 'Untagged') : null]);
 }
 
 /**
@@ -2019,9 +2022,9 @@ export function taxesByTax(db, period = {}) {
 export function taxRowsFromItems(items) {
   const rows = new Map();
   for (const l of items) {
-    const name = l.tax_name || 'Untagged';
+    const name = (l.group_tax_id != null && l.group_tax_name) || l.tax_name || 'Untagged';
     const key = taxItemKey(l);
-    const row = rows.get(key) ?? { side: l.side, tax_id: l.tax_id ?? null, name, base: 0, tax: 0 };
+    const row = rows.get(key) ?? { side: l.side, tax_id: l.group_tax_id ?? l.tax_id ?? null, name, base: 0, tax: 0 };
     rows.set(key, { ...row, base: round(row.base + taxItemBase(l)), tax: round(row.tax + l.tax) });
   }
   return [...rows.values()].sort((a, b) => a.side.localeCompare(b.side) || a.name.localeCompare(b.name));
@@ -2369,7 +2372,9 @@ export function journalCards(db, at = today()) {
     company_id: l.company_id ?? companyByMove.get(l.move_id),
     balance: (Number(l.debit) || 0) - (Number(l.credit) || 0),
   }));
-  const months = lastMonths(at);
+  const months = journals.some((j) => j.show_on_dashboard !== false && ['sale', 'purchase'].includes(j.type) && !j.disable_dashboard_graph)
+    ? lastMonths(at)
+    : [];
   // Draft invoices count against the journal explicitly configured for their company.
   const draftJournal = (m) => (m.move_type === 'entry' ? null : resolveDocumentJournal(db, m)?.id ?? null);
   const cardOf = (j) => {
@@ -2380,10 +2385,12 @@ export function journalCards(db, at = today()) {
       const posted = documents.filter((m) => m.state === 'posted');
       const unpaid = posted.filter((m) => m.amount_residual > 0);
       const late = unpaid.filter((m) => m.invoice_date_due < at);
-      const monthlyTotals = months.map((month) => ({
-        month,
-        total: companySum(db, posted.filter((m) => (m.invoice_date ?? m.date ?? '').startsWith(month)), 'amount_total', at),
-      }));
+      const monthlyTotals = j.disable_dashboard_graph
+        ? []
+        : months.map((month) => ({
+            month,
+            total: companySum(db, posted.filter((m) => (m.invoice_date ?? m.date ?? '').startsWith(month)), 'amount_total', at),
+          }));
       return {
         journal: j,
         kind: j.type,
