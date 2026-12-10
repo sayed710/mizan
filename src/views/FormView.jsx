@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { canWriteModel, models } from '../models/index.js';
+import { canEditPropertyDefinitions, canWriteModel, models, modelsForApps } from '../models/index.js';
+import { prunePropertyValues } from '../properties.js';
 import { fieldReadonly, fieldRequired, tabFieldReadonly } from '../field-metadata.js';
 import { aggregate, create, isMultiCompany, messagesOf, postNote, read, search, unlink, write } from '../orm.js';
 import { ACTIVITY_TYPES, activityState, markDone } from '../models/mail.js';
@@ -103,7 +104,7 @@ function withComputed(model, vals, db) {
 
 const isFieldAdminLocked = (field) => Boolean(field?.adminOnly && isServer() && !getUser()?.isAdmin);
 
-function Field({ db, model, name, label: labelOverride, value, onChange, readonly, record, isNew = false, stored = null }) {
+function Field({ db, model, name, label: labelOverride, value, onChange, readonly, record, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null }) {
   const field = models[model].fields[name];
   const id = `f-${name}`;
   const label = labelOverride ? t(labelOverride) : (field.custom ? field.label : t(field.label));
@@ -116,7 +117,7 @@ function Field({ db, model, name, label: labelOverride, value, onChange, readonl
     <div className="field">
       {isLabelable(field, isReadonly, record, db, fieldCtx) ? <label htmlFor={id}>{text}</label> : <span className="field-label">{text}</span>}
       <div className="field-value">
-        <FieldInput db={db} model={model} fieldName={name} field={field} value={resolvedValue} onChange={onChange} id={id} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={record} label={typeof label === 'string' ? label : undefined} isNew={isNew} stored={stored} />
+        <FieldInput db={db} model={model} fieldName={name} field={field} value={resolvedValue} onChange={onChange} id={id} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={record} label={typeof label === 'string' ? label : undefined} isNew={isNew} stored={stored} canEditParent={canEditParent} onSaveDefinitions={onSaveDefinitions} readableModels={readableModels} />
         {field.help && <div className="field-help">{t(field.help)}</div>}
       </div>
     </div>
@@ -141,17 +142,40 @@ const isGroupFieldVisible = (def, name, { db, current, stored, isNew, multiCompa
   return !field.hideWhen?.(current, db);
 };
 
-function renderGroupItem(item, { db, model, def, current, set, readonly, titled, isNew, stored = null, multiCompany }) {
+function renderGroupItem(item, { db, model, def, current, set, readonly, titled, isNew, stored = null, multiCompany, canEditParentFor = null, onSaveDefinitionsFor = null, readableModels = null }) {
   const fieldCtx = { isNew, stored };
   if (typeof item === 'string') {
     if (!isGroupFieldVisible(def, item, { db, current, stored, isNew, multiCompany })) return null;
     const field = def.fields[item];
     const itemReadonly = lockFor(def, readonly, item, current, db);
+    if (field.type === 'properties' && !field.showLabel) {
+      const isReadonly = itemReadonly || fieldReadonly(field, current, db, fieldCtx) || isFieldAdminLocked(field);
+      return (
+        <FieldInput
+          key={item}
+          db={db}
+          model={model}
+          fieldName={item}
+          field={field}
+          value={current[item]}
+          onChange={set(item)}
+          id={`f-${item}`}
+          readonly={isReadonly}
+          record={current}
+          label={t(field.label)}
+          isNew={isNew}
+          stored={stored}
+          canEditParent={Boolean(canEditParentFor?.(field))}
+          onSaveDefinitions={onSaveDefinitionsFor?.(item, field)}
+          readableModels={readableModels}
+        />
+      );
+    }
     if (titled && ['one2many', 'text', 'html'].includes(field.type) && !field.showLabel) {
       const isReadonly = itemReadonly || fieldReadonly(field, current, db, fieldCtx) || isFieldAdminLocked(field);
-      return <FieldInput key={item} db={db} model={model} fieldName={item} field={field} value={current[item]} onChange={set(item)} id={`f-${item}`} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={current} label={t(field.label)} isNew={isNew} stored={stored} />;
+      return <FieldInput key={item} db={db} model={model} fieldName={item} field={field} value={current[item]} onChange={set(item)} id={`f-${item}`} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={current} label={t(field.label)} isNew={isNew} stored={stored} readableModels={readableModels} />;
     }
-    return <Field key={item} db={db} model={model} name={item} value={current[item]} onChange={set(item)} readonly={itemReadonly} record={current} isNew={isNew} stored={stored} />;
+    return <Field key={item} db={db} model={model} name={item} value={current[item]} onChange={set(item)} readonly={itemReadonly} record={current} isNew={isNew} stored={stored} canEditParent={Boolean(canEditParentFor?.(field))} onSaveDefinitions={onSaveDefinitionsFor?.(item, field)} readableModels={readableModels} />;
   }
   if (item && Array.isArray(item.fields)) {
     const visibleFields = item.fields.filter((f) => isGroupFieldVisible(def, f, { db, current, stored, isNew, multiCompany }));
@@ -197,12 +221,15 @@ function renderGroups(groups, opts) {
     <div className="groups">
       {groups.map((g, i) => {
         const title = Array.isArray(g) ? null : g.title;
-        const fullWidth = !Array.isArray(g) && g.fullWidth;
         const items = Array.isArray(g) ? g : (g.fields ?? []);
+        const onlyProperties = items.length > 0 && items.every((item) => typeof item === 'string' && opts.def.fields[item]?.type === 'properties');
+        const fullWidth = (!Array.isArray(g) && g.fullWidth) || onlyProperties;
+        const rendered = items.map((item) => renderGroupItem(item, { ...opts, titled: Boolean(title), multiCompany }));
+        if (onlyProperties && rendered.every((node) => node === null)) return null;
         return (
           <div key={title ?? i} className={fullWidth ? 'group group-full' : 'group'}>
             {title && <h3 className="group-title">{t(title)}</h3>}
-            {items.map((item) => renderGroupItem(item, { ...opts, titled: Boolean(title), multiCompany }))}
+            {rendered}
           </div>
         );
       })}
@@ -872,7 +899,56 @@ export function FormView({ leaf, id, base, params }) {
                   : <input id={`f-${def.form.title}`} aria-label={t(titleField.label)} placeholder={t(titleField.placeholder ?? titleField.label)} readOnly={locked}
                       value={current[def.form.title] ?? ''} onChange={(e) => { if (!locked) set(def.form.title)(e.target.value); }} />}
             </div>}
-            {renderGroups(groups, { db, model, def, current, set, readonly: locked, isNew, stored })}
+            {renderGroups(groups, {
+              db,
+              model,
+              def,
+              current,
+              set,
+              readonly: locked,
+              isNew,
+              stored,
+              readableModels: (() => {
+                const u = getUser();
+                return u && !u.isAdmin && Array.isArray(u.apps) && u.apps.length ? modelsForApps(u.apps) : null;
+              })(),
+              canEditParentFor: (field) => {
+                if (field?.type !== 'properties') return false;
+                const parentModel = def.fields[field.definition_record]?.relation;
+                return Boolean(parentModel && canEditPropertyDefinitions(getUser(), parentModel, { server: isServer() }));
+              },
+              onSaveDefinitionsFor: (propFieldName, field) => {
+                if (field?.type !== 'properties') return null;
+                const parentModel = def.fields[field.definition_record]?.relation;
+                if (!parentModel) return null;
+                return async (parentRec, defField, nextDefs, baseDefs) => {
+                  const currentDb = getDb();
+                  const latestParent = read(currentDb, parentModel, parentRec.id);
+                  if (!latestParent) {
+                    return { ok: false, error: t('Record no longer exists; reload and try again.') };
+                  }
+                  if (JSON.stringify(latestParent[defField] ?? null) !== JSON.stringify(baseDefs ?? null)) {
+                    return { ok: false, error: t('Properties definition was modified by another user; reopen the editor to see the latest changes.') };
+                  }
+                  let nextDb;
+                  try {
+                    nextDb = write(currentDb, parentModel, parentRec.id, { [defField]: nextDefs });
+                  } catch (e) {
+                    return { ok: false, error: e instanceof Error ? t(e.message) : t('Could not save') };
+                  }
+                  const res = await commit(nextDb, { quiet: true });
+                  if (res && !res.ok) {
+                    return { ok: false, error: res.error || t('Could not save') };
+                  }
+                  setChanges((c) => {
+                    if (!Object.hasOwn(c, propFieldName)) return c;
+                    return { ...c, [propFieldName]: prunePropertyValues(nextDefs, c[propFieldName]) };
+                  });
+                  setError(null);
+                  return { ok: true };
+                };
+              },
+            })}
             {def.form.outstandingCredits && !isNew && (
               <OutstandingCredits
                 db={db}
@@ -928,7 +1004,7 @@ export function FormView({ leaf, id, base, params }) {
                             placeholder={resolvedPlaceholder} readonly={tabFieldReadonly(tabReadonly, def.fields[f], current, db, { isNew, stored })} isNew={isNew} stored={stored} />
                         )
                         // Plain fields in a tab get a label, like fields in the header groups.
-                        : <Field key={f} db={db} model={model} name={f} value={current[f]} onChange={set(f)} readonly={tabReadonly} record={current} isNew={isNew} stored={stored} />);
+                        : <Field key={f} db={db} model={model} name={f} value={current[f]} onChange={set(f)} readonly={tabReadonly} record={current} isNew={isNew} stored={stored} readableModels={(() => { const u = getUser(); return u && !u.isAdmin && Array.isArray(u.apps) && u.apps.length ? modelsForApps(u.apps) : null; })()} />);
                     };
                     return (
                       <>

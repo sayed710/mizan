@@ -1,5 +1,5 @@
 // Email actions: send a business document to its partner, or a mailing to its list.
-import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from '../src/models/index.js';
+import { models, modelsForApps, readOnlyForApps, uninstalledModels, writableModelsForApps } from '../src/models/index.js';
 import { postNote, read, write } from '../src/orm.js';
 import { randomBytes } from 'node:crypto';
 import { ConflictError, applyDiff, diffDb } from '../src/sync.js';
@@ -235,6 +235,9 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     ...(user?.allowed !== undefined ? { allowed: user.allowed } : {}),
     ...(user?.readOnly !== undefined ? { readOnly: user.readOnly } : {}),
     ...(effectiveCompanies ? { companies: effectiveCompanies } : {}),
+    ...(effectiveReadable ? { readable: effectiveReadable } : {}),
+    ...(user?.apps ? { apps: user.apps } : {}),
+    uninstalled: uninstalledModels(db.settings?.uninstalled),
   };
 
   if (effectiveReadable && !effectiveReadable.has(model)) {

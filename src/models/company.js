@@ -30,7 +30,8 @@ const scoped = new Set(['account.budget', 'account.fiscal.category', 'account.re
 const sharedScoped = new Set(['product', 'account.journal']);
 const companyField = { type: 'many2one', relation: 'res.company', label: 'Company' };
 const record = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
-const shared = (id) => id == null || id === false || id === '';
+import { COMPANY_CONFIG, CONFIG_MODELS, sharedCompanyValue as shared, visibleTo } from '../company-visibility.js';
+export { visibleTo };
 
 /** Whether `journal` is a valid company journal of `type` (optionally requiring active). */
 export const isValidCompanyJournal = (journal, companyId, type = 'general', { requireActive = true } = {}) => Boolean(
@@ -113,42 +114,7 @@ export function setCompanies(db, { current, allowed }) {
   return updateSettings(db, { current_company_id: current, allowed_company_ids: ids });
 }
 
-// Configuration is shared even when older ORM versions stamped it with company 1.
-// Accounting configuration belongs to its company; other configuration is readable across companies.
-const COMPANY_CONFIG = new Set(['account.tax', 'account.payment.term', 'account.fiscal.position', 'account.cash.rounding', 'account.analytic.account']);
-const CONFIG_MODELS = new Set(['account.tax', 'uom.category', 'uom.uom', 'product.packaging', 'account.payment.term', 'account.fiscal.position', 'delivery.carrier', 'crm.team', 'hr.payroll.structure', 'hr.payslip.input.type', 'product.public.category',
-  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.cash.rounding', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'res.partner.category', 'res.partner.industry', 'mail.template', 'sms.template']);
-// Mirrors the ORM's shared master data (see orm.js SHARED_MODELS): only these may have no company.
-const SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product', 'account.account', 'account.journal', 'res.currency', 'product.pricelist', 'discuss.channel',
-  'mail.activity', 'hr.department', 'website.page', 'mailing.list', 'mailing.contact', 'lunch.product', 'room.room', 'appointment.type', ...CONFIG_MODELS]);
-/** Group-wide reports hold every company's figures, so only users without a company limit may use them. */
-const GROUP_WIDE = new Set(['consolidation.chart', 'consolidation.period']);
-
-/**
- * Whether a user limited to the `companies` ids (null = every company) may see or change this record: companies by
- * their own id; shared master data without a company; anything else when its company (missing = company 1, as in the
- * ORM) is one of those companies. Pass `db` to also hide the contact record of a company the user may not use.
- */
-export function visibleTo(companies, model, r, db = null) {
-  if (!companies) return true;
-  if (model === 'res.company') return companies.has(r?.id);
-  if (GROUP_WIDE.has(model)) return false;
-  if (CONFIG_MODELS.has(model)) return !COMPANY_CONFIG.has(model) || shared(r?.company_id) || companies.has(r?.company_id);
-  if (model === 'res.partner' && db && r && (db.records['res.company'] ?? []).some((c) => c.partner_id === r.id && !companies.has(c.id))) return false;
-  if (model === 'account.account') {
-    const ids = accountCompanyIds(r);
-    if (ids.length === 0) return SHARED_MODELS.has(model) || companies.has(1);
-    return ids.some((id) => companies.has(id));
-  }
-  if (model === 'account.account.fiscal.rate') {
-    const acc = db && r?.account_id ? record(db, 'account.account', r.account_id) : null;
-    if (acc) return visibleTo(companies, 'account.account', acc, db);
-    if (shared(r?.company_id)) return true;
-    return companies.has(r.company_id);
-  }
-  if (shared(r?.company_id)) return SHARED_MODELS.has(model) || companies.has(1);
-  return companies.has(r.company_id);
-}
+// Configuration/visibility sets and visibleTo are shared via ../company-visibility.js.
 
 export const NESTED_COMPANY_FIELDS = {
   'account.journal': ['secure_chain_heads'],
