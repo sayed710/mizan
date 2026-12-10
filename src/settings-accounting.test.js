@@ -783,7 +783,7 @@ test('Non-admin sync cannot change new accounting control fields and migration 9
   };
   const upgraded = migrate(pre92);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(SCHEMA_VERSION, 98);
   const co1 = read(upgraded, 'res.company', 1);
   assert.equal(co1.chart_template, 'eg');
   assert.equal(co1.invoice_send_by_email, true);

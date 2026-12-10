@@ -15,6 +15,9 @@ import {
   splitReportRows,
 } from '../src/models/configurableReports.js';
 import { findStatementReport } from '../src/models/statementReports.js';
+import { filterReportBudgets, profitAndLossBudgetColumns } from '../src/models/analyticplus.js';
+import { financialBudgetColumns, FINANCIAL_BUDGET_PREFIX } from '../src/models/financial-budget.js';
+import { budgetLineResolver, linePercentage } from '../src/models/budget-lines.js';
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
 
@@ -85,19 +88,25 @@ function statementRows(data, currency, targetColumns = null, lang = 'en', negati
       })
     : (values ?? []).map((value, index) => formatCell(value, index)));
   const rows = [];
+  const budgetCells = (line, actual, id = null) => (data.budgetColumns ?? []).flatMap((budget) => {
+    const scopedBudget = id == null ? budget : { ...budget, byAccount: new Map([[id, budget.byAccount.get(id) ?? 0]]) };
+    const value = data.budgetAmountForLine(scopedBudget, line);
+    const percentage = linePercentage(actual, value);
+    return [amount(value, currency, negativeFormat), percentage == null ? '' : `${percentage}%`];
+  });
   for (const line of data.rows ?? []) {
     const indent = (Number(line.depth) || 0) * 8;
     rows.push({
       kind: line.strong ? 'total' : 'detail',
       indent: indent + 4,
-      cells: [line.name ?? '', ...cells(line.values ?? [])],
+      cells: [line.name ?? '', ...cells(line.values ?? []), ...budgetCells(line, line.values?.[0])],
     });
     for (const account of line.accountRows ?? []) {
       const label = account.account ? `${account.account.code ?? ''} ${account.account.name ?? ''}`.trim() : '';
       rows.push({
         kind: 'detail',
         indent: indent + 14,
-        cells: [label, ...cells(account.values ?? [])],
+        cells: [label, ...cells(account.values ?? []), ...budgetCells(line, account.values?.[0], account.account?.id)],
       });
     }
   }
@@ -337,6 +346,7 @@ export function buildReportTable(db, options = {}) {
     companyId = null,
     companyIds = null,
     analyticAccountIds = [],
+    budgetIds = [],
     includeUnposted = false,
     reviewMode = undefined,
     lang = 'en',
@@ -449,6 +459,17 @@ export function buildReportTable(db, options = {}) {
     const group = groupId != null && groupId !== '' ? read(evalDb, 'account.report.horizontal.group', Number(groupId)) : null;
     if (groupId != null && groupId !== '' && !group) throw new Error('Horizontal group is not available for this report');
     const data = compareConfigurableReport(evalDb, effectiveReport, evalPeriods, period, group, reportOptions);
+    const selectedCompanies = scopeCompanies ?? [companyId ?? statement.company_id ?? 1];
+    const financialIds = statement.filter_budgets ? budgetIds.filter((id) => String(id).startsWith(FINANCIAL_BUDGET_PREFIX)) : [];
+    const allowedAnalytic = new Set(report === 'pnl' ? filterReportBudgets(scoped, { companyIds: selectedCompanies, includeDraft: false }).map((budget) => budget.id) : []);
+    const analyticIds = budgetIds.filter((id) => typeof id === 'number' && allowedAnalytic.has(id));
+    data.budgetColumns = [
+      ...profitAndLossBudgetColumns(scoped, { budgetIds: analyticIds, period, company_id: selectedCompanies[0], analyticAccountIds }),
+      ...financialBudgetColumns(scoped, { budgetIds: financialIds, period, companyIds: selectedCompanies }),
+    ];
+    const budgetError = data.budgetColumns.find((budget) => budget.error)?.error;
+    if (budgetError) throw new Error(budgetError);
+    data.budgetAmountForLine = budgetLineResolver({ db: scoped, filteredDb: evalDb, report: statement, period, rows: data.rows, companyIds: selectedCompanies, analyticAccountIds, reviewMode, cashBasis }).amountForLine;
     const headers = (data.headers ?? []).map((label) => cleanLabel(label));
     const columnMeta = data.columnMeta ?? [];
     const tableColumns = [
@@ -458,6 +479,7 @@ export function buildReportTable(db, options = {}) {
         const isText = meta && !NUMERIC_FIGURE_TYPES.has(meta.figure_type ?? 'monetary');
         return { label, width: COMPARISON_COLUMN_WIDTH, ...(isText ? { text: true } : {}) };
       }),
+      ...data.budgetColumns.flatMap((budget) => [{ label: `${tr('Budget')} ${budget.name}`, width: COMPARISON_COLUMN_WIDTH }, { label: tr('% of Budget'), width: COMPARISON_COLUMN_WIDTH }]),
     ];
     const splitData = splitReportRows(data.rows ?? []);
     if (splitData.hasSplit) {

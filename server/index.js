@@ -1003,6 +1003,7 @@ async function api(req, res, path) {
         companyId: requested,
         companyIds: scopeIds,
         analyticAccountIds: Array.isArray(body.analyticAccountIds) ? body.analyticAccountIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : [],
+        budgetIds: Array.isArray(body.budgetIds) ? body.budgetIds.filter((id) => (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && /^fin:[1-9]\d*$/.test(id))).slice(0, 100) : [],
         includeUnposted: Boolean(body.includeUnposted),
         reviewMode: body.reviewMode === 'all' ? 'all' : undefined,
         partnerIds: Array.isArray(body.partnerIds) ? body.partnerIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : null,

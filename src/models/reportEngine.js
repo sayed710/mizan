@@ -135,7 +135,7 @@ function reconcileAccountBreakdown(accValues, total) {
 }
 
 /** Evaluate an aggregation formula and, when purely linear in its references, its per-account attribution. */
-function evaluateAggregation(text, resolveReference, trackLinear) {
+export function evaluateAggregation(text, resolveReference, trackLinear) {
   const tokens = String(text ?? '').match(aggregationTokenPattern) ?? [];
   if (tokens.join('') !== String(text ?? '').replace(/\s/g, '')) throw new Error('Invalid aggregation formula');
   let index = 0;

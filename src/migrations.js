@@ -2925,6 +2925,22 @@ function migrateReportOptionsAndNegativeFormat(db) {
 }
 MIGRATIONS.push({ version: 97, name: 'report-options-and-negative-format', up: migrateReportOptionsAndNegativeFormat });
 
+/** Financial budgets (account.report.budget): storage, and the Budgets report option (on for P&L and Balance Sheet). */
+function migrateFinancialBudgets(db) {
+  if (!db?.records) return db;
+  const records = { ...db.records };
+  for (const model of ['account.report.budget', 'account.report.budget.item']) {
+    if (!Array.isArray(records[model])) records[model] = [];
+  }
+  if (Array.isArray(records['account.report'])) {
+    records['account.report'] = records['account.report'].map((r) => (r.filter_budgets === undefined
+      ? { ...r, filter_budgets: r.kind === 'balance' || r.kind === 'pnl' }
+      : r));
+  }
+  return { ...db, records };
+}
+MIGRATIONS.push({ version: 98, name: 'financial-budgets', up: migrateFinancialBudgets });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
