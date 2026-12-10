@@ -481,6 +481,12 @@ export const loanModels = {
       amount_borrowed_difference: { type: 'monetary', label: 'Principal Difference', readonly: true, compute: (r) => (cents(r.amount) - (r.line_ids ?? []).reduce((sum, l) => sum + cents(l.principal), 0)) / 100 },
       interest_difference: { type: 'monetary', label: 'Interest Difference', readonly: true, compute: (r) => (cents(r.interest) - (r.line_ids ?? []).reduce((sum, l) => sum + cents(l.interest), 0)) / 100 },
       duration_difference: { type: 'integer', label: 'Duration Difference', readonly: true, compute: (r) => Number(r.duration || 0) - (r.line_ids ?? []).length },
+      loan_properties: {
+        type: 'properties',
+        label: 'Properties',
+        definition_record: 'journal_id',
+        definition_record_field: 'loan_properties_definition',
+      },
     },
     defaults: () => ({ start_date: today(), duration: 12, interest_rate: 5, method: 'annuity', state: 'draft', line_ids: [], company_id: 1 }),
     guard: (db, before, r) => {
@@ -564,7 +570,7 @@ export const loanModels = {
         { label: 'Cancel', when: (r) => r.state === 'draft', vals: { state: 'cancelled' } },
       ],
       title: 'name',
-      groups: [['lender_id', 'amount', 'interest'], ['journal_id', 'bank_account_id', 'long_term_account_id', 'short_term_account_id', 'expense_account_id', 'principal_account_id', 'interest_account_id', 'asset_group_id', 'analytic_distribution', 'company_id'], ['start_date', 'skip_until_date', 'close_date', 'duration', 'interest_rate', 'method'], ['outstanding_balance', 'total_interest', 'amount_borrowed_difference', 'interest_difference', 'duration_difference']],
+      groups: [['lender_id', 'amount', 'interest'], ['journal_id', 'bank_account_id', 'long_term_account_id', 'short_term_account_id', 'expense_account_id', 'principal_account_id', 'interest_account_id', 'asset_group_id', 'analytic_distribution', 'company_id'], ['start_date', 'skip_until_date', 'close_date', 'duration', 'interest_rate', 'method'], ['outstanding_balance', 'total_interest', 'amount_borrowed_difference', 'interest_difference', 'duration_difference'], ['loan_properties']],
       tabs: [{ label: 'Amortization Schedule', fields: ['line_ids'] }],
       chatter: true,
     },

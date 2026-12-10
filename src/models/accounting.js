@@ -5004,6 +5004,11 @@ export const accountingModels = {
         hideWhen: (r) => !ASSET_ACCOUNT_TYPES.includes(r?.account_type),
         domain: companyAccountDomain,
       },
+      asset_properties_definition: {
+        type: 'properties_definition',
+        label: 'Asset Properties',
+        hideWhen: (r) => !ASSET_ACCOUNT_TYPES.includes(r?.account_type),
+      },
       // Unrealized currency gains/losses: provision currencies this account is not revaluated in.
       exclude_provision_currency_ids: {
         type: 'many2many',
@@ -5370,7 +5375,7 @@ export const accountingModels = {
           label: 'Accounting',
           groups: [
             ['account_type', 'group_id', 'company_ids', 'currency_id', 'tax_ids', 'fiscal_category_id', 'tag_ids', 'account_stock_variation_id', 'account_stock_expense_id', 'reconcile', 'non_trade', 'active', 'parent_id'],
-            ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id', 'asset_depreciation_account_id', 'asset_expense_account_id', 'exclude_provision_currency_ids'],
+            ['is_deferred', 'deferred_account_id', 'create_asset', 'asset_model_id', 'asset_depreciation_account_id', 'asset_expense_account_id', 'asset_properties_definition', 'exclude_provision_currency_ids'],
             ['description', 'note'],
           ],
         },
@@ -5803,6 +5808,10 @@ export const accountingModels = {
         label: 'Vendor Bills Email Alias',
         help: 'Full routing address (e.g. bills@example.com) where vendor invoices sent to this address are associated with this purchase journal. Leave blank if not used.',
       },
+      loan_properties_definition: {
+        type: 'properties_definition',
+        label: 'Loan Properties',
+      },
     },
     defaults: () => ({
       type: 'general', active: true, sequence: 10, color: 0, show_on_dashboard: true,
@@ -6027,6 +6036,7 @@ export const accountingModels = {
             'invoice_template_pdf_report_id',
           ] : []),
           ...(liquidity ? ['payment_sequence', 'default_for_payments'] : []),
+          'loan_properties_definition',
         ];
         const entryGroups = [
           entries,

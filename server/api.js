@@ -1,7 +1,7 @@
 // External REST API (/api/v1) authenticated with personal API keys (Authorization: Bearer <key>).
 import { RASTER } from './blobs.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { models, uninstalledModels } from '../src/models/index.js';
+import { models, modelsForApps, uninstalledModels } from '../src/models/index.js';
 import { fieldReadonly } from '../src/field-metadata.js';
 import { SHARED_MODELS, create, matches, postNote, read, search, unlink, write } from '../src/orm.js';
 import { subtotal, today } from '../src/models/common.js';
@@ -323,7 +323,7 @@ const describe = (name) => {
  * @param {{ method: string, path: string, query: URLSearchParams, body: unknown, db: object, user: {name: string, isAdmin: boolean} }} req
  * @returns {{ status: number, body: unknown, db?: object }} db is set when the request changed data.
  */
-export function handleApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null }) {
+export function handleApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null, readable = null }) {
   const [, , , model, rawId] = path.split('/'); // "", "api", "v1", model, id
   const unavailable = uninstalledModels(db.settings?.uninstalled);
   if (model === 'models' && method === 'GET') return { status: 200, body: Object.keys(models).filter((m) => !unavailable.has(m) && (!allowed || allowed.has(m))).map(describe) };
@@ -346,7 +346,7 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
   const commit = (next) => {
     const rawDiff = diffDb(db, next);
     const diff = model === 'res.bank' ? bankDiffOnly(rawDiff) : rawDiff;
-    return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies }) };
+    return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null, uninstalled: unavailable }) };
   };
   const visible = (r) => r
     && visibleTo(companies, model, r, db)

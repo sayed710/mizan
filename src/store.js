@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { diffDb, isEmptyDiff, queuedRemap, remapDiff } from './sync.js';
+import { diffDb, isEmptyDiff, overlayUpserts, queuedRemap, remapDiff } from './sync.js';
 import { createQueue } from './queue.js';
 import { migrate } from './migrations.js';
 import { setActiveCompany, setAuthor, updateSettings } from './orm.js';
@@ -204,8 +204,11 @@ export function commit(next, { quiet = false } = {}) {
       db = confirmed = saved;
       if (remapped) {
         const identities = queuedRemap([...pending].map((p) => p.diff), remapped);
+        // Each queued diff resolves parent definitions against the confirmed snapshot plus the saves queued ahead of it.
+        let view = saved;
         for (const queued of pending) {
-          queued.diff = remapDiff(queued.diff, identities);
+          queued.diff = remapDiff(queued.diff, identities, view);
+          view = overlayUpserts(view, queued.diff);
           for (const [model, ids] of Object.entries(queued.ids)) for (const original of Object.keys(ids)) ids[original] = identities[model]?.[ids[original]] ?? ids[original];
         }
         remaps.push(identities);

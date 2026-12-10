@@ -6,16 +6,20 @@ import { display } from '../ui.jsx';
 import { t } from '../i18n.js';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
+import { propertyListFields } from '../properties.js';
 
 const isSupportedCompatibleSubfield = (name, field, sub) => (
   (name === 'country_id' && sub === 'code' && field.relation === 'res.country')
   || (name === 'state_ids' && sub === 'code' && field.relation === 'res.country.state')
 );
 
-export function exportFields(model, listFields = null, compatible = false) {
-  const fields = { ...models[model].fields, ...Object.fromEntries(Object.entries(listFields ?? {}).filter(([key]) => !models[model].fields[key])) };
+export function exportFields(model, listFields = null, compatible = false, db = null) {
+  const propFields = db ? propertyListFields(db, model) : {};
+  const mergedExtra = { ...propFields, ...(listFields ?? {}) };
+  const fields = { ...models[model].fields, ...Object.fromEntries(Object.entries(mergedExtra).filter(([key]) => !models[model].fields[key])) };
   return Object.entries(fields).flatMap(([name, baseField]) => {
-    const field = listFields?.[name] ? { ...baseField, ...listFields[name] } : baseField;
+    const field = mergedExtra[name] ? { ...baseField, ...mergedExtra[name] } : baseField;
+    if (compatible && field.propertyKey) return [];
     const entry = { path: name, label: field.label ?? name, field };
     if (field.type !== 'many2one' || !models[field.relation]) return [entry];
     const children = Object.entries(models[field.relation].fields)
@@ -28,7 +32,9 @@ export function exportFields(model, listFields = null, compatible = false) {
 const translateLabel = (label) => label.split('/').map((part) => t(part)).join('/');
 
 export function exportTable(db, model, records, paths, compatible, labels = {}, listFields = null) {
-  const fields = exportFields(model, listFields, compatible);
+  const propFields = db ? propertyListFields(db, model) : {};
+  const mergedExtra = { ...propFields, ...(listFields ?? {}) };
+  const fields = exportFields(model, mergedExtra, compatible, db);
   const effective = compatible && !paths.includes('.id') ? ['.id', ...paths] : paths;
   const info = effective.map((path) => path === '.id' ? { path, label: 'Database ID', field: { type: 'integer' } } : fields.find((entry) => entry.path === path));
   if (info.some((item) => !item)) throw new Error('Invalid export fields');
@@ -37,10 +43,10 @@ export function exportTable(db, model, records, paths, compatible, labels = {}, 
     return info.map(({ path, field }) => {
     if (path === '.id') return record.id;
     const [first, second] = path.split('/');
-    const firstField = listFields?.[first]
-      ? { ...models[model].fields[first], ...listFields[first] }
+    const firstField = mergedExtra[first]
+      ? { ...models[model].fields[first], ...mergedExtra[first] }
       : models[model].fields[first];
-    const firstVal = firstField?.compute && (!models[model].fields[first] || !(first in record) || listFields?.[first]?.compute)
+    const firstVal = firstField?.compute && (!models[model].fields[first] || !(first in record) || mergedExtra[first]?.compute)
       ? firstField.compute(record, db)
       : record[first];
     const parent = second ? read(db, firstField?.relation, firstVal) : record;
@@ -80,13 +86,13 @@ export function ExportDialog({ db, model, records, columns, labels, listFields =
   const owner = getUser()?.login ?? 'local';
   const company = db.settings?.current_company_id ?? 1;
   const templates = (db.records['ir.exports'] ?? []).filter((r) => r.resource === model && r.owner_login === owner && (r.company_id ?? 1) === company);
-  const available = exportFields(model, listFields, compatible);
+  const available = exportFields(model, listFields, compatible, db);
   const label = (path) => translateLabel(labels?.[path] ?? available.find((f) => f.path === path)?.label ?? path);
   const change = (paths) => { setChosen(paths); setTemplateId(''); };
   const toggleCompatible = (checked) => {
     setCompatible(checked);
     if (checked) {
-      const allowed = new Set(exportFields(model, listFields, true).map((f) => f.path));
+      const allowed = new Set(exportFields(model, listFields, true, db).map((f) => f.path));
       setChosen((prev) => prev.filter((p) => allowed.has(p)));
       setTemplateId('');
     }
