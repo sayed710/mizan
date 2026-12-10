@@ -1142,7 +1142,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     let rec = changed[i][1];
     const before = stored(model, rec.id);
     const base = d.bases?.[model]?.[rec.id];
-    const kept = dropMissingStoredLinks(preSeen, model, before, keepOmittedPropertyValues(preSeen, model, before, rec, baseCtx));
+    const kept = dropMissingStoredLinks(preSeen, model, before, keepOmittedPropertyValues(preSeen, model, before, rec, baseCtx), db);
     if (kept !== rec) {
       growth += json(kept) - json(rec);
       changed[i] = [model, kept];
@@ -1152,7 +1152,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
     if (before && base && typeof base === 'object' && !Array.isArray(base)) {
       const companyChanged = (before.company_id ?? 1) !== (rec.company_id ?? 1);
-      const pruned = finalizeWriteProperties(preSeen, model, rec, before, base, { checkTargets: !companyChanged });
+      const pruned = finalizeWriteProperties(preSeen, model, rec, before, base, { checkTargets: !companyChanged, originalDb: db });
       if (pruned !== rec) {
         growth += json(pruned) - json(rec);
         changed[i] = [model, pruned];

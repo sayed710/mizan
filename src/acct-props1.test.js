@@ -2110,4 +2110,14 @@ test('sync rejects a deleted new-model selection with the same numeric ID after 
   const diff = diffDb(asset.db, offline);
   const server = unlink(asset.db, 'sms.campaign', [campaign.id]);
   assert.throws(() => applyDiff(server, diff, { isAdmin: true }), /does not exist/);
+  const parentOnly = { ...asset.db, records: { ...asset.db.records, 'account.asset': asset.db.records['account.asset'].map((r) => r.id === asset.id
+    ? { ...r, account_asset_id: env.acc2Id } : r) } };
+  assert.throws(() => applyDiff(server, diffDb(asset.db, parentOnly), { isAdmin: true }), /does not exist/);
+
+  const definitionAndChild = { ...asset.db, records: { ...asset.db.records,
+    'account.account': asset.db.records['account.account'].map((r) => r.id === env.acc1Id
+      ? { ...r, asset_properties_definition: [{ name: key, string: 'Related', type: 'many2one', comodel: 'sms.campaign' }, { name: note, string: 'Note', type: 'char' }] } : r),
+    'account.asset': asset.db.records['account.asset'].map((r) => r.id === asset.id ? { ...r, name: 'Edited Asset' } : r),
+  } };
+  assert.throws(() => applyDiff(server, diffDb(asset.db, definitionAndChild), { isAdmin: true }), /does not exist/);
 });

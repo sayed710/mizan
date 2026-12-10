@@ -364,7 +364,7 @@ export function onchangePropertiesForParent(db, model, before, nextRec, changedK
  * Drop stale property keys (deleted from parent or incompatible with current type/selection/tags/comodel; with `checkTargets`, also targets missing from `db`) when a write leaves `propField` untouched.
  * Explicit writes to `propField` are left intact so the guard rejects invalid keys.
  */
-export function finalizeWriteProperties(db, model, recordOrClean, before, explicitVals = null, { checkTargets = false } = {}) {
+export function finalizeWriteProperties(db, model, recordOrClean, before, explicitVals = null, { checkTargets = false, originalDb = db } = {}) {
   const propFields = propertyFieldsOf(model);
   if (!propFields.length || !before || !db) return recordOrClean;
   let out = recordOrClean;
@@ -375,8 +375,10 @@ export function finalizeWriteProperties(db, model, recordOrClean, before, explic
     if (!isPlain(currentProps) || !Object.keys(currentProps).length) continue;
     const mergedRec = { ...before, ...out, [f.definition_record]: mergedParent };
     const defs = parentPropertyDefinitions(db, model, propField, mergedRec);
+    const storedDefs = new Map(parentPropertyDefinitions(originalDb, model, propField, before).map((d) => [d.name, d]));
+    const relationshipChanged = defs.some((d) => d.type === 'many2one' && storedDefs.get(d.name)?.comodel !== d.comodel);
     // Only the server (full database) may judge a target missing; a caller's filtered snapshot must not erase links it cannot see.
-    const pruned = checkTargets ? prunePropertyValues(defs, currentProps, db, mergedRec.company_id ?? 1) : prunePropertyValues(defs, currentProps);
+    const pruned = checkTargets && mergedParent === before[f.definition_record] && !relationshipChanged ? prunePropertyValues(defs, currentProps, db, mergedRec.company_id ?? 1) : prunePropertyValues(defs, currentProps);
     if (JSON.stringify(pruned) === JSON.stringify(currentProps)) continue;
     out = out === recordOrClean ? { ...recordOrClean } : out;
     out[propField] = pruned;
@@ -420,7 +422,7 @@ export function keepOmittedPropertyValues(db, model, before, rec, ctx = null) {
 }
 
 /** Server side: drop stored many2one links whose target no longer exists in the full database (never judged on a caller's filtered view). */
-export function dropMissingStoredLinks(db, model, before, rec) {
+export function dropMissingStoredLinks(db, model, before, rec, originalDb = db) {
   if (!before || !db) return rec;
   let out = rec;
   for (const [propField, field] of propertyFieldsOf(model)) {
@@ -428,7 +430,7 @@ export function dropMissingStoredLinks(db, model, before, rec) {
     const incoming = out[propField];
     if (!isPlain(stored) || !isPlain(incoming)) continue;
     if ((before[field.definition_record] ?? null) !== (({ ...before, ...out })[field.definition_record] ?? null)) continue;
-    const storedDefs = new Map(parentPropertyDefinitions(db, model, propField, before).map((d) => [d.name, d]));
+    const storedDefs = new Map(parentPropertyDefinitions(originalDb, model, propField, before).map((d) => [d.name, d]));
     const defs = new Map(parentPropertyDefinitions(db, model, propField, { ...before, ...out }).map((d) => [d.name, d]));
     const missing = Object.keys(incoming).filter((k) => {
       const def = defs.get(k);
@@ -496,7 +498,10 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
     const propsChanged = !before || JSON.stringify(before[fieldName] ?? null) !== JSON.stringify(raw ?? null);
     const parentChanged = !before || (before[field.definition_record] ?? null) !== (after[field.definition_record] ?? null);
     const companyChanged = !before || (before.company_id ?? 1) !== (after.company_id ?? 1);
-    if (!propsChanged && !parentChanged && !companyChanged) continue;
+    const storedDefs = new Map(parentPropertyDefinitions(ctx?.originalDb ?? db, model, fieldName, before).map((d) => [d.name, d]));
+    const incomingDefs = parentPropertyDefinitions(db, model, fieldName, after);
+    const relationshipChanged = incomingDefs.some((d) => d.type === 'many2one' && storedDefs.get(d.name)?.comodel !== d.comodel);
+    if (!propsChanged && !parentChanged && !companyChanged && !relationshipChanged) continue;
 
     try {
       cleanPropertyValues(raw, `${model}.${fieldName}`);
@@ -533,7 +538,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
         return e.message;
       }
       // A link kept from before may point at a record this caller cannot see; only changed links are checked.
-      const unchangedLink = !parentChanged && !companyChanged && before && JSON.stringify(before[fieldName]?.[k] ?? null) === JSON.stringify(v);
+      const unchangedLink = !parentChanged && !companyChanged && before && storedDefs.get(k)?.type === def.type && storedDefs.get(k)?.comodel === def.comodel && JSON.stringify(before[fieldName]?.[k] ?? null) === JSON.stringify(v);
       if (def.type === 'many2one' && !unchangedLink) {
         const target = findRec(db, def.comodel, v);
         if (!recordReadableBy(ctx, def.comodel, target, db)) {
