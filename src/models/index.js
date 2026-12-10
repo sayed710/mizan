@@ -98,6 +98,7 @@ import { appAnalyses } from './analysis.js';
 import { orderpointModels } from './orderpoint.js';
 import { productConfigModels } from './productconfig.js';
 import { configurableReportModels } from './configurableReports.js';
+import { setReportLineActionOptions } from './reportRecords.js';
 import { invoiceReportModels } from './invoiceReport.js';
 import { glReconcileModels } from './glReconcile.js';
 import { paymentMethodModels } from './paymentmethod.js';
@@ -437,6 +438,7 @@ const allApps = [
           { key: 'accounting-report-lines', label: 'Accounting Report Lines', model: 'account.report.line', hidden: true },
           { key: 'accounting-report-expressions', label: 'Accounting Report Expressions', model: 'account.report.expression', hidden: true },
           { key: 'accounting-report-columns', label: 'Accounting Report Columns', model: 'account.report.column', hidden: true },
+          { key: 'report-filters', label: 'Saved Report Filters', model: 'account.report.filter', hidden: true },
           { key: 'horizontal-groups', label: 'Horizontal Groups', model: 'account.report.horizontal.group' },
           { key: 'configurable-report-view', label: 'Accounting Report', type: 'report', report: 'configurable', hidden: true },
           { key: 'accounts', label: 'Chart of Accounts', model: 'account.account', includeInactiveParents: true },
@@ -886,6 +888,17 @@ export const leavesOf = (app) => {
   return walk(app?.menus);
 };
 
+{
+  const accountingApp = apps.find((a) => a.id === 'accounting');
+  const accountingOptions = leavesOf(accountingApp)
+    .filter((l) => l && !l.hidden && l.key)
+    .map((l) => [`#/accounting/${l.key}`, l.label]);
+  const allRoutes = apps.flatMap((a) => leavesOf(a)
+    .filter((l) => l && !l.hidden && l.key)
+    .map((l) => `#/${a.id}/${l.key}`));
+  setReportLineActionOptions(accountingOptions, allRoutes);
+}
+
 const SHARED = ['ir.exports', 'mail.activity', 'mail.activity.type', 'discuss.channel', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product'];
 /** Accounting, HR and company records: only an app that shows them in its menus (or owns them below) may change them. */
 const PROTECTED = ['account.move', 'account.payment', 'account.payment.method', 'account.payment.method.line', 'account.account', 'account.account.fiscal.rate', 'account.journal', 'account.tax', 'account.fiscal.position',
@@ -937,6 +950,16 @@ export function writableModelsForApps(appIds) {
 export function canWriteModel(user, model, { server = false } = {}) {
   if (!models[model]?.adminOnly) return true;
   return !server || user?.isAdmin === true;
+}
+
+/** Whether `user` has edit rights on a parent model (e.g. to edit property definitions from a child form). */
+export function canEditPropertyDefinitions(user, parentModel, { server = false } = {}) {
+  if (!models[parentModel] || models[parentModel].readonly) return false;
+  if (!canWriteModel(user, parentModel, { server })) return false;
+  if (user && user.isAdmin !== true && Array.isArray(user.apps) && user.apps.length > 0) {
+    return writableModelsForApps(user.apps).has(parentModel) && !readOnlyForApps(user.apps)?.has(parentModel);
+  }
+  return true;
 }
 
 /**

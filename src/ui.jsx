@@ -1,6 +1,6 @@
 // Shared widgets: field display/input, icons, avatar, tags.
 import { Component, useEffect, useRef, useState } from 'react';
-import { models, targetOf } from './models/index.js';
+import { models, targetOf, uninstalledModels } from './models/index.js';
 import { isMultiCompany, read } from './orm.js';
 import { relationCandidates } from './companyView.js';
 import { LANGUAGES, dateLocale, lang, setLang, t } from './i18n.js';
@@ -22,6 +22,17 @@ import {
 } from './analytic_distribution.js';
 import { fieldReadonly, fieldRequired } from './field-metadata.js';
 import { HtmlEditor, SafeHtml, sanitizeHtml } from './HtmlEditor.jsx';
+import {
+  PROPERTY_TYPE_LABELS,
+  cleanPropertyDefinitions,
+  comodelChoices,
+  compatiblePropertyValue,
+  formatPropertiesSummary,
+  newPropertyKey,
+  parentPropertyDefinitions,
+  propertyFieldDescriptor,
+  prunePropertyValues,
+} from './properties.js';
 
 export { HtmlEditor, SafeHtml, sanitizeHtml } from './HtmlEditor.jsx';
 
@@ -47,23 +58,30 @@ const docFmts = new Map();
 // number and the run does not reorder the surrounding right-to-left text.
 const ltr = (s) => (lang === 'ar' ? `⁦${s}⁩` : s);
 /** An amount whose currency is not configured: the number, marked as such, never a borrowed currency symbol. */
-export function unconfiguredMoney(n) {
+export function unconfiguredMoney(n, { negativeFormat = 'minus' } = {}) {
   const val = Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n);
-  return `${ltr(val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))} (${t('currency not configured')})`;
+  const numText = negativeFormat === 'parentheses' && val < 0
+    ? `(${Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+    : val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${ltr(numText)} (${t('currency not configured')})`;
 }
 /** Format an amount in the company currency, or in `code` (a document's own currency) when given. */
-export const money = (n, code = null, currency = null) => {
+export const money = (n, code = null, currency = null, { negativeFormat = 'minus' } = {}) => {
   const activeCurrencyCode = activeCode || (moneyFmt ? moneyFmt.resolvedOptions().currency : null);
   const formatCode = code === '' ? '' : (code || currency?.name || activeCurrencyCode || undefined);
-  if (currency) return ltr(formatCurrency(n, currency, formatCode));
+  if (currency) return ltr(formatCurrency(n, currency, formatCode, { negativeFormat }));
+  const val = Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n);
+  const formatWith = (fmt) => (negativeFormat === 'parentheses' && val < 0
+    ? ltr(`(${fmt.format(Math.abs(val))})`)
+    : ltr(fmt.format(val)));
   if (code) {
     const fmt = docFmts.get(code) ?? docFmts.set(code, safeFormat(code)).get(code);
-    return ltr(fmt.format(Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n)));
+    return formatWith(fmt);
   }
-  if (!currencyConfigured) return unconfiguredMoney(n);
-  if (activeCurrency) return ltr(formatCurrency(n, activeCurrency));
+  if (!currencyConfigured) return unconfiguredMoney(n, { negativeFormat });
+  if (activeCurrency) return ltr(formatCurrency(n, activeCurrency, undefined, { negativeFormat }));
   const fmt = moneyFmt ?? safeFormat('USD');
-  return ltr(fmt.format(Math.abs(Number(n) || 0) < 0.005 ? 0 : Number(n)));
+  return formatWith(fmt);
 };
 function safeFormat(code) {
   try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }); } catch { return new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
@@ -109,21 +127,29 @@ function formatDistributionEntries(db, entries) {
 
 /** Display text of a field value; `rec` (or its parent document) gives monetary amounts their own currency. */
 export function display(db, field, value, rec = null) {
-  if (rec && field.hideWhen?.(rec, db)) return '';
+  const ownDef = field?.propertyField && field?.propertyKey && field?.model && rec && db
+    ? parentPropertyDefinitions(db, field.model, field.propertyField, rec).find((d) => d.name === field.propertyKey)
+    : null;
+  if (field?.propertyField && field?.propertyKey && rec && db) {
+    if (!ownDef || ownDef.type !== field.type || (field.relation && ownDef.comodel !== field.relation)) return '';
+    value = compatiblePropertyValue(ownDef, value, db, rec?.company_id ?? 1);
+  }
+  const activeField = ownDef ? propertyFieldDescriptor(ownDef, rec, db, field.model) : field;
+  if (rec && activeField.hideWhen?.(rec, db)) return '';
   if (value == null || value === '') {
     // A line with only a legacy analytic account shows it as the 100% allocation the ledger books.
-    if (field?.type === 'distribution' && rec) return formatDistribution(db, storedLineDistribution(rec), field);
-    if (field?.type === 'many2one' && field?.emptyAsCompanyCurrency && rec) {
+    if (activeField?.type === 'distribution' && rec) return formatDistribution(db, storedLineDistribution(rec), activeField);
+    if (activeField?.type === 'many2one' && activeField?.emptyAsCompanyCurrency && rec) {
       const compId = rec?.company_id ?? currentCompany(db);
       const compCurr = findCompanyCurrencyRecord(db, compId);
       return compCurr?.display_name ?? compCurr?.name ?? '';
     }
     return '';
   }
-  if (typeof field?.format === 'function') return field.format(value, rec, db);
-  switch (field.type) {
+  if (typeof activeField?.format === 'function') return activeField.format(value, rec, db);
+  switch (activeField.type) {
     case 'monetary': {
-      const overrideCurrencyId = field.currencyField ? rec?.[field.currencyField] : null;
+      const overrideCurrencyId = activeField.currencyField ? rec?.[activeField.currencyField] : null;
       const context = {
         ...rec,
         company_id: rec?.company_id ?? db?.settings?.current_company_id ?? 1,
@@ -131,30 +157,32 @@ export function display(db, field, value, rec = null) {
       };
       let currency;
       try {
-        currency = field.currency === 'company' ? companyCurrencyRecord(db, context.company_id) : documentCurrency(db, context);
+        currency = activeField.currency === 'company' ? companyCurrencyRecord(db, context.company_id) : documentCurrency(db, context);
       } catch {
         // Company amounts never borrow the record's own currency: an unresolved company currency is shown as such.
-        if (field.currency === 'company') return unconfiguredMoney(value);
+        if (activeField.currency === 'company') return unconfiguredMoney(value);
         currency = null;
       }
       return money(value, currency?.name ?? currencyCode(db, context), currency);
     }
     case 'float': {
-      const min = Array.isArray(field.digits) ? field.digits[0] : (field.digits == null ? 2 : 0);
-      const max = Array.isArray(field.digits) ? field.digits[1] : (field.digits ?? 2);
+      const min = Array.isArray(activeField.digits) ? activeField.digits[0] : (activeField.digits == null ? 2 : 0);
+      const max = Array.isArray(activeField.digits) ? activeField.digits[1] : (activeField.digits ?? 2);
       return ltr(Number(value).toLocaleString('en-US', { minimumFractionDigits: min, maximumFractionDigits: max }));
     }
-    case 'selection': return t(field.options.find((o) => o[0] === value)?.[1] ?? value);
-    case 'many2one': { const r = read(db, field.relation, Number(value)); return r?.display_name ?? r?.name ?? ''; }
-    case 'many2many': return (Array.isArray(value) ? value : []).map((id) => { const r = read(db, field.relation, Number(id)); return r?.display_name ?? r?.name ?? ''; }).filter(Boolean).join(', ');
+    case 'selection': return t(activeField.options.find((o) => o[0] === value)?.[1] ?? value);
+    case 'many2one': { const r = read(db, activeField.relation, Number(value)); return r?.display_name ?? r?.name ?? ''; }
+    case 'many2many': return (Array.isArray(value) ? value : []).map((id) => { const r = read(db, activeField.relation, Number(id)); return r?.display_name ?? r?.name ?? ''; }).filter(Boolean).join(', ');
     case 'boolean': return value ? t('Yes') : '';
     case 'tags': return value.join(', ');
     // Validated exactly as on save (per-plan totals need the db); a value outside that contract still shows as written rather than breaking the view.
-    case 'distribution': return formatDistribution(db, value, field);
+    case 'distribution': return formatDistribution(db, value, activeField);
     case 'binary': return value?.name ?? '';
     case 'html': return String(value ?? '');
     case 'json': return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    case 'date': return field.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
+    case 'properties': return formatPropertiesSummary(db, activeField, value, rec);
+    case 'properties_definition': return Array.isArray(value) ? value.map((d) => d?.string ?? d?.name).filter(Boolean).join(', ') : '';
+    case 'date': return activeField.widget === 'remaining_days' ? formatRelativeDate(value) : formatDate(value);
     case 'datetime': return new Date(value).toLocaleString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
     default: return String(value);
   }
@@ -226,20 +254,41 @@ export function Stars({ value = 0, onChange }) {
   );
 }
 
-function TagsInput({ id, value = [], onChange }) {
+function TagsInput({ id, value = [], onChange, options = null, label = null }) {
   const [text, setText] = useState('');
+  const current = Array.isArray(value) ? value : [];
   const add = () => {
     const tag = text.trim();
-    if (tag && !value.includes(tag)) onChange([...value, tag]);
+    if (tag && !current.includes(tag)) onChange([...current, tag]);
     setText('');
   };
+  if (Array.isArray(options) && options.length > 0) {
+    const choices = options.filter((opt) => !current.includes(opt));
+    return (
+      <div className="tags-input">
+        {current.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(current.filter((x) => x !== tag))} />)}
+        <select
+          id={id}
+          aria-label={label ?? t('Tags')}
+          value=""
+          onChange={(e) => {
+            const chosen = e.target.value;
+            if (chosen && !current.includes(chosen)) onChange([...current, chosen]);
+          }}
+        >
+          <option value="">{t('Add')}</option>
+          {choices.map((opt) => <option key={opt} value={opt}>{opt}</option>)}
+        </select>
+      </div>
+    );
+  }
   return (
     <div className="tags-input">
-      {value.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(value.filter((x) => x !== tag))} />)}
+      {current.map((tag) => <Tag key={tag} name={tag} onRemove={() => onChange(current.filter((x) => x !== tag))} />)}
       <input
         id={id}
         value={text}
-        placeholder={value.length ? '' : t('Add a tag…')}
+        placeholder={current.length ? '' : t('Add a tag…')}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }}
         onBlur={add}
@@ -560,7 +609,7 @@ function NumberInput({ id, value, onChange, integer, ...rest }) {
 /** True when FieldInput renders a single form control that a <label htmlFor> can point at. */
 export const isLabelable = (field, readonly, record, db, fieldCtx = undefined) => {
   const isReadonly = readonly || fieldReadonly(field, record, db, fieldCtx);
-  return !(isReadonly || (field?.compute && !field?.editable)) && !['one2many', 'priority'].includes(field?.type) && field?.widget !== 'radio';
+  return !(isReadonly || (field?.compute && !field?.editable)) && !['one2many', 'priority', 'properties', 'properties_definition'].includes(field?.type) && field?.widget !== 'radio';
 };
 
 export function DistributionInput({ value, onChange, db = null, record = null, field = null, placeholder = null, id = null, disabled = false, ...props }) {
@@ -812,9 +861,383 @@ export function DistributionInput({ value, onChange, db = null, record = null, f
   );
 }
 
-export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null }) {
+function newSelectionOptionKey(existing = [], label = '') {
+  const used = new Set(existing.map((o) => o?.[0]).filter(Boolean));
+  const slug = String(label ?? '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24) || 'opt';
+  if (!used.has(slug)) return slug;
+  let n = 2;
+  while (used.has(`${slug}_${n}`)) n += 1;
+  return `${slug}_${n}`;
+}
+
+/** Editor for a `properties_definition` array (used both on parent forms and inside the child form gear dialog). */
+export function PropertiesDefinitionEditor({ db, value, onChange, readonly = false, record = null, id = null, model = null, readableModels = null }) {
+  const defs = Array.isArray(value) ? value : [];
+  const [tagDrafts, setTagDrafts] = useState({});
+  const comodels = comodelChoices(readableModels, db?.settings?.uninstalled?.length ? uninstalledModels(db.settings.uninstalled) : null);
+
+  if (readonly) {
+    if (!defs.length) return <span className="readonly">{t('No properties defined yet.')}</span>;
+    return (
+      <div className="properties-def-readonly" id={id}>
+        {defs.map((def) => {
+          const typeLabel = PROPERTY_TYPE_LABELS.find(([k]) => k === def.type)?.[1] ?? def.type;
+          return (
+            <div key={def.name} className="properties-def-readonly-row">
+              <strong>{def.string}</strong>
+              <span className="muted">({t(typeLabel)})</span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  const updateAt = (idx, patch) => onChange(defs.map((d, i) => (i === idx ? { ...d, ...patch } : d)));
+  const moveAt = (idx, delta) => {
+    const target = idx + delta;
+    if (target < 0 || target >= defs.length) return;
+    const next = [...defs];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    onChange(next);
+  };
+  const removeAt = (idx) => onChange(defs.filter((_, i) => i !== idx));
+  const addProperty = () => {
+    const label = `${t('Property')} ${defs.length + 1}`;
+    onChange([...defs, {
+      name: newPropertyKey(defs, 'property'),
+      string: label,
+      type: 'char',
+      default: null,
+    }]);
+  };
+
+  return (
+    <div className="properties-def-editor" id={id}>
+      {defs.length === 0 && <p className="muted properties-empty">{t('No properties defined yet.')}</p>}
+      {defs.map((def, idx) => {
+        const defaultDescriptor = propertyFieldDescriptor({ ...def, string: t('Default Value') }, record, db, model);
+        const tagDraft = tagDrafts[def.name] ?? '';
+        return (
+          <div key={def.name} className="properties-def-row" data-property-key={def.name}>
+            <div className="properties-def-main">
+              <div className="properties-def-order">
+                <button type="button" className="btn sm" aria-label={`${t('Move up')}: ${def.string}`} disabled={idx === 0} onClick={() => moveAt(idx, -1)}>↑</button>
+                <button type="button" className="btn sm" aria-label={`${t('Move down')}: ${def.string}`} disabled={idx === defs.length - 1} onClick={() => moveAt(idx, 1)}>↓</button>
+              </div>
+              <input
+                type="text"
+                className="properties-def-label"
+                aria-label={t('Property Name')}
+                placeholder={t('Property Name')}
+                value={def.string ?? ''}
+                onChange={(e) => updateAt(idx, { string: e.target.value })}
+              />
+              <select
+                className="properties-def-type"
+                aria-label={t('Property Type')}
+                value={def.type ?? 'char'}
+                onChange={(e) => {
+                  const nextType = e.target.value;
+                  const next = {
+                    name: def.name,
+                    string: def.string,
+                    type: nextType,
+                    default: null,
+                  };
+                  if (nextType === 'selection') next.selection = [[newSelectionOptionKey([], 'option_1'), `${t('Option')} 1`]];
+                  if (nextType === 'many2one') next.comodel = comodels[0]?.[0] ?? 'res.partner';
+                  if (nextType === 'tags') next.tags = [];
+                  onChange(defs.map((d, i) => (i === idx ? next : d)));
+                }}
+              >
+                {PROPERTY_TYPE_LABELS.map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
+              </select>
+              <button type="button" className="link danger properties-def-remove" aria-label={`${t('Remove')} ${def.string}`} onClick={() => removeAt(idx)}>✕</button>
+            </div>
+
+            {def.type === 'selection' && (
+              <div className="properties-def-extra">
+                <span className="properties-def-sublabel">{t('Options')}</span>
+                <div className="properties-def-options">
+                  {(def.selection ?? []).map(([optKey, optLabel], optIdx) => (
+                    <div key={optKey} className="properties-def-option-row">
+                      <input
+                        type="text"
+                        aria-label={`${t('Option label')} ${optIdx + 1}`}
+                        placeholder={t('Option label')}
+                        value={optLabel ?? ''}
+                        onChange={(e) => {
+                          const nextOpts = (def.selection ?? []).map((o, j) => (j === optIdx ? [o[0], e.target.value] : o));
+                          updateAt(idx, { selection: nextOpts });
+                        }}
+                      />
+                      {(def.selection ?? []).length > 1 && (
+                        <button
+                          type="button"
+                          className="link danger"
+                          aria-label={`${t('Remove')} ${optLabel}`}
+                          onClick={() => {
+                            const nextOpts = (def.selection ?? []).filter((_, j) => j !== optIdx);
+                            const nextDefault = def.default === optKey ? null : def.default;
+                            updateAt(idx, { selection: nextOpts, default: nextDefault });
+                          }}
+                        >×</button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => {
+                      const nextNum = (def.selection ?? []).length + 1;
+                      const label = `${t('Option')} ${nextNum}`;
+                      const key = newSelectionOptionKey(def.selection ?? [], `option_${nextNum}`);
+                      updateAt(idx, { selection: [...(def.selection ?? []), [key, label]] });
+                    }}
+                  >+ {t('Add an option')}</button>
+                </div>
+              </div>
+            )}
+
+            {def.type === 'many2one' && (
+              <div className="properties-def-extra">
+                <label>
+                  <span className="properties-def-sublabel">{t('Related Model')}</span>
+                  <select
+                    aria-label={t('Related Model')}
+                    value={def.comodel ?? ''}
+                    onChange={(e) => updateAt(idx, { comodel: e.target.value, default: null })}
+                  >
+                    <option value="">{t('Select a model…')}</option>
+                    {comodels.map(([mName, mLabel]) => <option key={mName} value={mName}>{t(mLabel)}</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {def.type === 'tags' && (
+              <div className="properties-def-extra">
+                <span className="properties-def-sublabel">{t('Allowed Tags')}</span>
+                <div className="properties-def-tags-config">
+                  <div className="tags-input">
+                    {(def.tags ?? []).map((tag) => (
+                      <Tag
+                        key={tag}
+                        name={tag}
+                        onRemove={() => {
+                          const nextTags = (def.tags ?? []).filter((x) => x !== tag);
+                          const nextDef = Array.isArray(def.default) ? def.default.filter((x) => x !== tag) : def.default;
+                          updateAt(idx, { tags: nextTags, default: nextDef });
+                        }}
+                      />
+                    ))}
+                    <input
+                      type="text"
+                      aria-label={t('Allowed Tags')}
+                      placeholder={t('Add a tag…')}
+                      value={tagDraft}
+                      onChange={(e) => setTagDrafts({ ...tagDrafts, [def.name]: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const trimmed = tagDraft.trim();
+                          if (trimmed && !(def.tags ?? []).includes(trimmed)) {
+                            updateAt(idx, { tags: [...(def.tags ?? []), trimmed] });
+                          }
+                          setTagDrafts({ ...tagDrafts, [def.name]: '' });
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="properties-def-default">
+              <span className="properties-def-sublabel">{t('Default Value')}</span>
+              <div className="field-value">
+                <FieldInput
+                  db={db}
+                  field={defaultDescriptor}
+                  value={def.default ?? null}
+                  onChange={(nextDefVal) => updateAt(idx, { default: nextDefVal })}
+                  label={`${t('Default Value')}: ${def.string}`}
+                  record={record}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      <div className="properties-def-actions">
+        <button type="button" className="btn sm" onClick={addProperty}>+ {t('Add a property')}</button>
+      </div>
+    </div>
+  );
+}
+
+/** Child record properties block rendered from the parent record's `properties_definition`. */
+export function PropertiesField({
+  db,
+  model,
+  fieldName,
+  field,
+  value,
+  onChange,
+  readonly = false,
+  record = null,
+  id = null,
+  canEditParent = false,
+  onSaveDefinitions = null,
+  readableModels = null,
+}) {
+  const [editingDefs, setEditingDefs] = useState(null);
+  const [openingDefs, setOpeningDefs] = useState(null);
+  const [savingDefs, setSavingDefs] = useState(false);
+  const [defError, setDefError] = useState(null);
+  const parentFieldName = field?.definition_record;
+  const parentModel = models[model]?.fields?.[parentFieldName]?.relation;
+  const parentId = record?.[parentFieldName];
+  const parentRec = parentId && parentModel ? read(db, parentModel, parentId) : null;
+  const defs = Array.isArray(parentRec?.[field?.definition_record_field]) ? parentRec[field.definition_record_field] : [];
+
+  if (!parentRec) return null;
+  const allowEditDefs = Boolean(canEditParent && !readonly && onSaveDefinitions);
+  if (!defs.length && !allowEditDefs) return null;
+
+  const openEditor = () => {
+    const base = structuredClone(defs);
+    setOpeningDefs(structuredClone(parentRec?.[field?.definition_record_field] ?? null));
+    if (!base.length) {
+      base.push({
+        name: newPropertyKey([], 'property'),
+        string: `${t('Property')} 1`,
+        type: 'char',
+        default: null,
+      });
+    }
+    setDefError(null);
+    setEditingDefs(base);
+  };
+
+  const saveDefs = async () => {
+    if (savingDefs) return;
+    setSavingDefs(true);
+    setDefError(null);
+    try {
+      const cleaned = cleanPropertyDefinitions(editingDefs, `${parentModel}.${field.definition_record_field}`) ?? [];
+      const res = await onSaveDefinitions(parentRec, field.definition_record_field, cleaned, openingDefs);
+      if (res && res.ok === false) {
+        setDefError(res.error || t('Could not save'));
+        return;
+      }
+      setEditingDefs(null);
+      setOpeningDefs(null);
+      setDefError(null);
+    } catch (e) {
+      setDefError(e instanceof Error ? t(e.message) : t('Could not save'));
+    } finally {
+      setSavingDefs(false);
+    }
+  };
+
+  return (
+    <div className="properties-block" id={id}>
+      <div className="properties-header">
+        <h3 className="group-title">{t(field.label)}</h3>
+        {allowEditDefs && (
+          <button
+            type="button"
+            className="btn sm properties-gear-btn"
+            aria-label={t('Add a property')}
+            title={t('Manage properties')}
+            onClick={openEditor}
+          >
+            <span aria-hidden="true">⚙</span> {t('Add a property')}
+          </button>
+        )}
+      </div>
+
+      {defs.length === 0 ? (
+        <p className="muted properties-empty">{t('No properties defined yet.')}</p>
+      ) : (
+        <div className="properties-grid">
+          {defs.map((def) => {
+            const propField = propertyFieldDescriptor(def, record, db, model);
+            const propVal = compatiblePropertyValue(def, value?.[def.name], db, record?.company_id ?? 1);
+            const propInputId = `${id || `f-${fieldName}`}-${def.name}`;
+            const labelable = isLabelable(propField, readonly, record, db);
+            return (
+              <div key={def.name} className="field property-row" data-property-key={def.name}>
+                {labelable ? <label htmlFor={propInputId}>{def.string}</label> : <span className="field-label">{def.string}</span>}
+                <div className="field-value">
+                  <FieldInput
+                    db={db}
+                    field={propField}
+                    value={propVal}
+                    id={propInputId}
+                    readonly={readonly}
+                    record={record}
+                    label={def.string}
+                    onChange={(nextVal) => {
+                      const next = prunePropertyValues(defs, value); // keep links to records this user cannot see
+                      if (nextVal === null || nextVal === undefined || nextVal === '') {
+                        next[def.name] = def.type === 'boolean' ? false : null;
+                      } else {
+                        next[def.name] = nextVal;
+                      }
+                      onChange(next);
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {editingDefs !== null && (
+        <div className="wizard-backdrop">
+          <div className="wizard properties-modal" role="dialog" aria-modal="true" aria-label={t('Edit Properties')}>
+            <h2>{t('Edit Properties')}</h2>
+            {defError && <div className="alert" role="alert">{defError}</div>}
+            <PropertiesDefinitionEditor db={db} value={editingDefs} onChange={setEditingDefs} record={parentRec} model={parentModel} readableModels={readableModels} />
+            <div className="row">
+              <button type="button" className="btn primary" disabled={savingDefs} onClick={saveDefs}>{t('Save')}</button>
+              <button type="button" className="btn" disabled={savingDefs} onClick={() => { setEditingDefs(null); setOpeningDefs(null); setDefError(null); }}>{t('Cancel')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null }) {
   const isReadonly = readonly || fieldReadonly(field, record, db, { isNew, stored });
   const isRequired = fieldRequired(field, record, db, isNew);
+  if (field.type === 'properties_definition') {
+    return <PropertiesDefinitionEditor db={db} value={value} onChange={onChange} readonly={isReadonly} record={record} id={id} model={model} readableModels={readableModels} />;
+  }
+  if (field.type === 'properties') {
+    return (
+      <PropertiesField
+        db={db}
+        model={model}
+        fieldName={fieldName}
+        field={field}
+        value={value}
+        onChange={onChange}
+        readonly={isReadonly}
+        record={record}
+        id={id}
+        canEditParent={canEditParent}
+        onSaveDefinitions={onSaveDefinitions}
+        readableModels={readableModels}
+      />
+    );
+  }
   if (field.type === 'one2many') return <Lines db={db} model={model} fieldName={fieldName} id={id} field={field} value={value} onChange={onChange} readonly={isReadonly} record={record} />;
   if (field.type === 'many2many' && field.openDirect && (isReadonly || field.compute)) {
     return <span className="readonly">{(Array.isArray(value) ? value : []).map((valId, i) => {
@@ -923,7 +1346,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
     }
     case 'priority': return <Stars value={value} onChange={onChange} />;
     case 'binary': return <FileInput id={id} value={value} onChange={onChange} />;
-    case 'tags': return <TagsInput id={id} value={value} onChange={onChange} />;
+    case 'tags': return <TagsInput id={id} value={value} onChange={onChange} options={field.tags} label={label} />;
     default: return text();
   }
 }

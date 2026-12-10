@@ -75,7 +75,7 @@ const ACTIONS = {
 };
 
 const SMTP = smtpConfig();
-import { menuModelsForApps, models, modelsForApps, redactForApps, writableModelsForApps, readOnlyForApps, scopedWritableModels } from '../src/models/index.js';
+import { menuModelsForApps, models, modelsForApps, redactForApps, writableModelsForApps, readOnlyForApps, scopedWritableModels, uninstalledModels } from '../src/models/index.js';
 const MAX_AUDIT_MODELS = 20;
 
 function parseAuditDateBound(raw) {
@@ -477,7 +477,11 @@ const visibleDb = (u, { models = true } = {}) => {
   const allowed = models ? readableFor(u) : null;
   const companies = companiesFor(u);
   const { records: inCompanies } = restrictRecords(db, companies);
-  const visibleRecords = { ...inCompanies, 'ir.exports': (inCompanies['ir.exports'] ?? []).filter((record) => record.owner_login === u.login) };
+  const visibleRecords = {
+    ...inCompanies,
+    'ir.exports': (inCompanies['ir.exports'] ?? []).filter((record) => record.owner_login === u.login),
+    'account.report.filter': (inCompanies['account.report.filter'] ?? []).filter((record) => Boolean(record.is_shared) || record.user_login === u.login),
+  };
   const records = allowed ? Object.fromEntries(Object.entries(visibleRecords).filter(([model]) => allowed.has(model))) : visibleRecords;
   const selection = selectionFor(u);
   // A user limited to some companies gets those companies' identity, not the group-wide VAT number and bank account.
@@ -498,7 +502,7 @@ const visibleDb = (u, { models = true } = {}) => {
 /** The database as a user may read it for server-side work: other companies' records are left out. */
 const scopeFor = (u) => (companiesFor(u) ? visibleDb(u, { models: false }) : db);
 /** Write options for a user: who they are, what they may change, and in which companies. */
-const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u) });
+const writeOptions = (u, allowed = allowedFor(u)) => ({ author: u.name, isAdmin: u.isAdmin, login: u.login, allowed, readOnly: readOnlyFor(u), companies: companiesFor(u), readable: readableFor(u), apps: u.apps ?? null, uninstalled: uninstalledModels(db.settings?.uninstalled) });
 
 // ---- rate limit: 10 failures per key (ip+login, or ip for API keys) per 15 minutes ----
 // Stored in SQLite so a restart does not reset an attacker's counter.
@@ -859,7 +863,7 @@ async function api(req, res, path) {
     }
     // Reads see what the web client sees; writes are checked against the stricter write set.
     const reading = req.method === 'GET';
-    const out = handleApi({ method: req.method, path, query: new URL(req.url, 'http://x').searchParams, body, db: reading ? visibleDb(keyUser) : db, user: keyUser, allowed: reading ? readableFor(keyUser) : allowedFor(keyUser), readOnly: readOnlyFor(keyUser), companies: companiesFor(keyUser), company: selectionFor(keyUser).current_company_id });
+    const out = handleApi({ method: req.method, path, query: new URL(req.url, 'http://x').searchParams, body, db: reading ? visibleDb(keyUser) : db, user: keyUser, allowed: reading ? readableFor(keyUser) : allowedFor(keyUser), readOnly: readOnlyFor(keyUser), companies: companiesFor(keyUser), company: selectionFor(keyUser).current_company_id, readable: readableFor(keyUser) });
     if (out.db) commitDb(out.db, { actor: `api:${keyUser.login}`, alongside: () => {
       if (idemKey && out.status === 201) writeSql('INSERT INTO idempotency (user_id, key, model, record_id, created, response) VALUES (?, ?, ?, ?, ?, ?)', keyUser.id, idemKey, path.split('/')[3], out.body.id, Date.now(), JSON.stringify(out.body));
     } });
@@ -1013,6 +1017,8 @@ async function api(req, res, path) {
         hideZeroLines: Boolean(body.hideZeroLines),
         includeZeroRows: Boolean(body.includeZeroRows),
         groupByPartner: Boolean(body.groupByPartner),
+        cashBasis: Boolean(body.cashBasis),
+        fiscalPositionId: body.fiscalPositionId ? String(body.fiscalPositionId) : null,
         ledgerCompanyId: body.ledgerCompanyId == null ? null : Number(body.ledgerCompanyId),
         periods: Array.isArray(body.periods)
           ? body.periods
@@ -1028,6 +1034,7 @@ async function api(req, res, path) {
         filters: table.filters,
         columns: table.columns,
         rows: table.rows,
+        ...(table.split ? { split: table.split } : {}),
         company: table.company,
         lang: body.lang === 'ar' ? 'ar' : 'en',
       });

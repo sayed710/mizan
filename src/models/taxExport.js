@@ -2,7 +2,7 @@
 import { read } from '../orm.js';
 import { toCsv } from '../csv.js';
 import { round } from '../money.js';
-import { taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
+import { isSelectableFiscalPosition, taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';
 
@@ -56,6 +56,7 @@ export function taxReturnPeriod(db, retOrPeriod) {
     company_id: companyId,
     tax_unit_id: taxUnitId,
     ...(retOrPeriod.taxIds ? { taxIds: retOrPeriod.taxIds } : {}),
+    ...(retOrPeriod.fiscalPositionId ? { fiscalPositionId: retOrPeriod.fiscalPositionId } : {}),
   };
 }
 
@@ -211,10 +212,17 @@ export function taxBoxItems(db, ret, code) {
 
 /** Build RFC 4180 CSV text of tax return boxes for an `account.return` record. */
 export function taxReturnToCsv(db, ret) {
-  const { boxes } = taxReturnBoxes(db, ret);
+  const { boxes, company_id: companyId } = taxReturnBoxes(db, ret);
+  const company = companyId != null ? read(db, 'res.company', companyId) : null;
+  const negativeFormat = company?.account_reports_negative_format ?? 'minus';
+  const fmtNum = (v) => {
+    const num = round(v);
+    if (negativeFormat === 'parentheses' && num < 0) return `(${Math.abs(num).toFixed(2)})`;
+    return num.toFixed(2);
+  };
   const rows = [
     ['Box Code', 'Label', 'Base', 'Tax'],
-    ...boxes.map((b) => [b.code, b.label, round(b.base).toFixed(2), round(b.tax).toFixed(2)]),
+    ...boxes.map((b) => [b.code, b.label, fmtNum(b.base), fmtNum(b.tax)]),
   ];
   return toCsv(rows);
 }
@@ -224,6 +232,9 @@ export function taxReturnToXml(db, ret) {
   const { template, period, company_id: companyId, boxes, totals } = taxReturnBoxes(db, ret);
   if (companyId == null) {
     throw new Error('Select a single company before exporting a tax return XML');
+  }
+  if (period.fiscalPositionId && !isSelectableFiscalPosition(db, companyId, period.fiscalPositionId)) {
+    throw new Error('Fiscal position is not available for this report');
   }
   if (period.taxIds?.length) {
     throw new Error('Clear the tax filter before exporting a statutory tax return XML');

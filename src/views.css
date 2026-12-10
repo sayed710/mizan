@@ -204,6 +204,13 @@
 .tax-drill .list.report { inline-size: 100%; background: var(--surface); }
 .tax-drill .list.report tfoot td:first-child { text-align: end; }
 .list.report { max-width: 980px; }
+.list.report tr.rep-action { cursor: pointer; }
+.list.report tr.rep-action:hover { background: var(--brand-soft); }
+.fold-caret-btn { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.report-split-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.report-split-grid .list.report { max-width: 100%; }
+@media (max-width: 960px) { .report-split-grid { grid-template-columns: 1fr; } }
+@media print { .report-split-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } }
 
 /* Point of Sale */
 .pos { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 0; height: calc(100vh - 47px); }

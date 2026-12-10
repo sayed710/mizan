@@ -228,6 +228,7 @@ export function evaluateReturnCustomReport(db, report, period, companyIds) {
         parentKind: report.kind,
         useTaxableSupplyDate: true,
         excludeTaxClosing: true,
+        cashBasis: Boolean(period?.cashBasis),
       },
     );
     return { section, effectiveReport, effectiveColumns, data };
@@ -646,7 +647,9 @@ export function exportReturnAllXlsx(db, ret) {
   const current = ret?.id ? (read(db, 'account.return', ret.id) ?? ret) : ret;
   const safeBase = String(current?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
   const { rows, cellTypes } = buildReturnAllXlsxRows(db, current);
-  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, cellTypes });
+  const company = current?.company_id != null ? read(db, 'res.company', current.company_id) : null;
+  const negativeFormat = company?.account_reports_negative_format === 'parentheses' ? 'parentheses' : 'minus';
+  return downloadXlsx(`${safeBase}.xlsx`, rows, { sheetName: safeBase, cellTypes, negativeFormat });
 }
 
 /** Ensure a VAT return type exists for each company, matching its periodicity setting. */

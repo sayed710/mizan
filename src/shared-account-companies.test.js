@@ -281,7 +281,7 @@ test('non-admin cannot change company_ids via sync and field metadata marks Comp
 });
 
 test('migration 93 account-company-ids populates company_ids for owned accounts and leaves shared empty', () => {
-  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(SCHEMA_VERSION, 98);
   const base = seed();
   const pre92 = {
     ...base,
@@ -297,7 +297,7 @@ test('migration 93 account-company-ids populates company_ids for owned accounts 
     },
   };
   const migrated = migrate(pre92, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 97);
+  assert.equal(migrated.schema_version, 98);
 
   const byId = new Map(migrated.records['account.account'].map((a) => [a.id, a]));
   assert.deepEqual(byId.get(1).company_ids, [1]);
