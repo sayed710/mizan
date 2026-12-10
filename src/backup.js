@@ -73,7 +73,8 @@ function badShape(model, rec) {
     const v = rec[name];
     if (v === undefined || v === null || field.compute) continue;
     const ok = ['one2many', 'many2many', 'tags'].includes(field.type) ? Array.isArray(v)
-      : field.type === 'binary' || field.type === 'distribution' ? plain(v)
+      : field.type === 'properties_definition' ? (Array.isArray(v) && v.every(plain))
+      : field.type === 'binary' || field.type === 'distribution' || field.type === 'properties' ? plain(v)
       : field.type === 'json' ? (plain(v) || Array.isArray(v))
       : typeof v !== 'object';
     if (!ok) return `${model}.${name}`;

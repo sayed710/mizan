@@ -1,5 +1,6 @@
 import { models } from './models/index.js';
 import { fieldReadonly } from './field-metadata.js';
+import { parentPropertyDefinitions, prunePropertyValues } from './properties.js';
 import { moveDate, recordLockDate } from './models/finance.js';
 import { addDays, today } from './models/common.js';
 import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, hasNonEmptyCodeMap, rootCompanyId } from './models/account-company.js';
@@ -53,7 +54,21 @@ export function duplicateValues(model, rec, db = null) {
   const target = { ...(def.defaults ? def.defaults(0) : {}), ...vals, state: 'draft' };
   const kept = Object.fromEntries(Object.entries(editable(def.fields, vals, target))
     .filter(([k]) => k !== def.form?.statusbar && !excluded.has(k))
-    .map(([k, v]) => [k, def.fields[k]?.type === 'one2many' && Array.isArray(v) ? v.map((line) => editable(def.fields[k].fields ?? {}, line, line)) : v]));
+    .map(([k, v]) => {
+      if (def.fields[k]?.type === 'one2many' && Array.isArray(v)) {
+        return [k, v.map((line) => editable(def.fields[k].fields ?? {}, line, line))];
+      }
+      if (def.fields[k]?.type === 'properties' && v && typeof v === 'object') {
+        const cloned = structuredClone(v);
+        if (!db) return [k, cloned];
+        const defs = parentPropertyDefinitions(db, model, k, rec);
+        return [k, prunePropertyValues(defs, cloned)];
+      }
+      if (def.fields[k]?.type === 'properties_definition' && Array.isArray(v)) {
+        return [k, structuredClone(v)];
+      }
+      return [k, v];
+    }));
   if (model === 'account.account' && db) {
     const companies = accountCompanyIds(rec);
     const hasMap = Boolean(rec.code_by_company && Object.keys(rec.code_by_company).length > 0);

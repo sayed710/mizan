@@ -469,3 +469,80 @@ html[dir='rtl'] .toggle-switch:checked::before { transform: translateX(-14px); }
 @media (max-width: 820px) {
   .bank-reconcile-layout { grid-template-columns: 1fr; }
 }
+.properties-block {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.properties-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.properties-title { font-weight: 600; color: var(--text); }
+.properties-gear-btn { white-space: nowrap; }
+.properties-empty { margin: 0; font-size: 13px; color: var(--muted); }
+.properties-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 14px;
+}
+.properties-field { display: flex; flex-direction: column; gap: 4px; }
+.properties-field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.properties-def-editor, .properties-def-readonly {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.properties-def-readonly-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.properties-def-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.properties-def-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.properties-def-order { display: flex; gap: 4px; }
+.properties-def-label { flex: 1 1 180px; min-width: 140px; }
+.properties-def-type { flex: 0 0 150px; }
+.properties-def-extra, .properties-def-default {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-inline-start: 4px;
+}
+.properties-def-sublabel { font-size: 12px; font-weight: 600; color: var(--muted); }
+.properties-def-options { display: flex; flex-direction: column; gap: 6px; }
+.properties-def-option-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.properties-def-option-row input { flex: 1 1 140px; }
+.properties-def-tags-config { display: flex; flex-direction: column; gap: 6px; }
+.properties-def-actions { display: flex; justify-content: flex-start; gap: 8px; }
+.properties-modal { max-width: 680px; width: min(680px, 94vw); }
+
