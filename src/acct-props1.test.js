@@ -2056,3 +2056,58 @@ test('accounting-only rename keeps a property link to a non-followup sms campaig
   const adminRemoved = applyDiff(serverDb, forged, { isAdmin: true });
   assert.equal(search(adminRemoved, 'account.asset').find((a) => a.id === asset.id).asset_properties[kCampaign] ?? null, null);
 });
+
+test('sync validates retained loan links when the company changes', () => {
+  const base = seed();
+  const co2 = createCompany(base, { name: 'Branch', currency_id: base.records['res.company'][0].currency_id });
+  const target = create(co2.db, 'res.partner', { name: 'Company One Target', company_id: 1 });
+  const link = newPropertyKey('Link');
+  const note = newPropertyKey('Note');
+  const journal = create(target.db, 'account.journal', {
+    name: 'Shared Loan Journal', code: 'SLJ', type: 'bank', company_id: null,
+    loan_properties_definition: [
+      { name: link, string: 'Link', type: 'many2one', comodel: 'res.partner' },
+      { name: note, string: 'Note', type: 'char' },
+    ],
+  });
+  const loan = create(journal.db, 'account.loan', {
+    journal_id: journal.id, company_id: 1, bank_account_id: accountId(journal.db, '101401'),
+    principal_account_id: accountId(journal.db, '260000'), interest_account_id: accountId(journal.db, '690400'),
+    name: 'Draft Loan', lender_id: 2, amount: 4000, start_date: '2026-02-01', duration: 4,
+    interest_rate: 5, method: 'linear', loan_properties: { [link]: target.id, [note]: 'before' },
+  });
+  const offline = { ...loan.db, records: { ...loan.db.records, 'account.loan': loan.db.records['account.loan'].map((r) => r.id === loan.id
+    ? { ...r, company_id: co2.id, loan_properties: { ...r.loan_properties, [note]: 'after' } } : r) } };
+  assert.throws(() => applyDiff(loan.db, diffDb(loan.db, offline), { isAdmin: true }), /belongs to another company/);
+  const companyOnly = { ...loan.db, records: { ...loan.db.records, 'account.loan': loan.db.records['account.loan'].map((r) => r.id === loan.id
+    ? { ...r, company_id: co2.id } : r) } };
+  assert.throws(() => applyDiff(loan.db, diffDb(loan.db, companyOnly), { isAdmin: true }), /belongs to another company/);
+});
+
+test('sync rejects a deleted new-model selection with the same numeric ID after a parent switch', () => {
+  const env = assetEnv();
+  const key = newPropertyKey('Related');
+  const note = newPropertyKey('Note');
+  let db = write(env.db, 'account.account', env.acc1Id, {
+    asset_properties_definition: [{ name: key, string: 'Related', type: 'many2one', comodel: 'res.partner' }, { name: note, string: 'Note', type: 'char' }],
+  });
+  db = write(db, 'account.account', env.acc2Id, {
+    asset_properties_definition: [{ name: key, string: 'Related', type: 'many2one', comodel: 'sms.campaign' }, { name: note, string: 'Note', type: 'char' }],
+  });
+  const campaign = create(db, 'sms.campaign', { name: 'Campaign', mailing_model: 'res.partner', body: 'Hi', company_id: 1 });
+  const partner = create(campaign.db, 'res.partner', { name: 'Partner', company_id: 1 });
+  // Different models can legitimately contain the same numeric ID.
+  const oldId = campaign.id;
+  assert.ok(search(partner.db, 'res.partner').some((r) => r.id === oldId));
+  const asset = create(partner.db, 'account.asset', {
+    name: 'Asset', company_id: 1, account_asset_id: env.acc1Id,
+    account_depreciation_id: env.accDepId, account_depreciation_expense_id: env.accDepExpId,
+    journal_id: journalId(partner.db, 'MISC', 1), acquisition_date: '2026-01-10', original_value: 3000,
+    method_number: 3, method_period: '12', asset_properties: { [key]: oldId, [note]: 'before' },
+  });
+  const offline = { ...asset.db, records: { ...asset.db.records, 'account.asset': asset.db.records['account.asset'].map((r) => r.id === asset.id
+    ? { ...r, account_asset_id: env.acc2Id, asset_properties: { ...r.asset_properties, [note]: 'after' } } : r) } };
+  const diff = diffDb(asset.db, offline);
+  const server = unlink(asset.db, 'sms.campaign', [campaign.id]);
+  assert.throws(() => applyDiff(server, diff, { isAdmin: true }), /does not exist/);
+});

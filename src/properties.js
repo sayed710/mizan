@@ -423,14 +423,16 @@ export function keepOmittedPropertyValues(db, model, before, rec, ctx = null) {
 export function dropMissingStoredLinks(db, model, before, rec) {
   if (!before || !db) return rec;
   let out = rec;
-  for (const [propField] of propertyFieldsOf(model)) {
+  for (const [propField, field] of propertyFieldsOf(model)) {
     const stored = before[propField];
     const incoming = out[propField];
     if (!isPlain(stored) || !isPlain(incoming)) continue;
+    if ((before[field.definition_record] ?? null) !== (({ ...before, ...out })[field.definition_record] ?? null)) continue;
+    const storedDefs = new Map(parentPropertyDefinitions(db, model, propField, before).map((d) => [d.name, d]));
     const defs = new Map(parentPropertyDefinitions(db, model, propField, { ...before, ...out }).map((d) => [d.name, d]));
     const missing = Object.keys(incoming).filter((k) => {
       const def = defs.get(k);
-      return def?.type === 'many2one' && incoming[k] === stored[k] && incoming[k] != null && !findRec(db, def.comodel, incoming[k]);
+      return def?.type === 'many2one' && storedDefs.get(k)?.comodel === def.comodel && storedDefs.get(k)?.type === 'many2one' && incoming[k] === stored[k] && incoming[k] != null && !findRec(db, def.comodel, incoming[k]);
     });
     if (!missing.length) continue;
     out = out === rec ? { ...rec } : out;
@@ -490,10 +492,11 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
     const raw = after?.[fieldName];
     if (raw === null || raw === undefined) continue;
     if (!isPlain(raw)) return `Invalid value for ${field.label ?? fieldName}`;
-    // Validate untouched children only when the properties field or its parent link changes in this write.
+    // Company changes also require validating retained links against the destination.
     const propsChanged = !before || JSON.stringify(before[fieldName] ?? null) !== JSON.stringify(raw ?? null);
     const parentChanged = !before || (before[field.definition_record] ?? null) !== (after[field.definition_record] ?? null);
-    if (!propsChanged && !parentChanged) continue;
+    const companyChanged = !before || (before.company_id ?? 1) !== (after.company_id ?? 1);
+    if (!propsChanged && !parentChanged && !companyChanged) continue;
 
     try {
       cleanPropertyValues(raw, `${model}.${fieldName}`);
@@ -530,7 +533,7 @@ export function propertiesGuard(db, model, before, after, ctx = null) {
         return e.message;
       }
       // A link kept from before may point at a record this caller cannot see; only changed links are checked.
-      const unchangedLink = !parentChanged && before && JSON.stringify(before[fieldName]?.[k] ?? null) === JSON.stringify(v);
+      const unchangedLink = !parentChanged && !companyChanged && before && JSON.stringify(before[fieldName]?.[k] ?? null) === JSON.stringify(v);
       if (def.type === 'many2one' && !unchangedLink) {
         const target = findRec(db, def.comodel, v);
         if (!recordReadableBy(ctx, def.comodel, target, db)) {

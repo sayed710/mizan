@@ -1151,7 +1151,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       rec = kept;
     }
     if (before && base && typeof base === 'object' && !Array.isArray(base)) {
-      const pruned = finalizeWriteProperties(preSeen, model, rec, before, base, { checkTargets: true });
+      const companyChanged = (before.company_id ?? 1) !== (rec.company_id ?? 1);
+      const pruned = finalizeWriteProperties(preSeen, model, rec, before, base, { checkTargets: !companyChanged });
       if (pruned !== rec) {
         growth += json(pruned) - json(rec);
         changed[i] = [model, pruned];
