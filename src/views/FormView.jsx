@@ -96,7 +96,10 @@ function withComputed(model, vals, db) {
   if (!computed.length) return vals;
   const out = { ...vals };
   for (const [k, f] of computed) {
-    out[k] = f.editable && out[k] !== undefined ? out[k] : f.compute(out, db);
+    if (f.editable && out[k] !== undefined) continue;
+    if (f.lazy) {
+      Object.defineProperty(out, k, { configurable: true, get() { return f.compute(out, db); } });
+    } else out[k] = f.compute(out, db);
   }
   return out;
 }

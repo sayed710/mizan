@@ -1,7 +1,8 @@
 // Budget amounts of report lines, shared by the report screen and the PDF export.
-import { round } from '../money.js';
-import { accountCodePredicate, aggregationReferences, domainAccountPredicate, evaluateAggregation, matchesReportAccount, periodAccountBalances } from './reportEngine.js';
+import { round, roundCurrency } from '../money.js';
+import { accountCodePredicate, aggregationReferences, domainAccountPredicate, evaluateAggregation, expressionPeriod, matchesReportAccount, periodAccountBalances } from './reportEngine.js';
 import { read } from '../orm.js';
+import { readAccountInCompany } from './account-company.js';
 
 /** Planned amount of a budget for the accounts of a report line. */
 export function budgetAmount(budget, accountRows = []) {
@@ -67,7 +68,22 @@ export function formulaTerms(formula) {
 }
 
 export function linePercentage(value, base) {
-  return value == null || base == null || base === 0 ? null : Math.round(value / base * 10000) / 100;
+  return typeof value !== 'number' || !Number.isFinite(value) || typeof base !== 'number' || !Number.isFinite(base) || base === 0 ? null : Math.round(value / base * 10000) / 100;
+}
+
+/** Include planned accounts even when no journal entry produced an actual account row. */
+export function augmentBudgetAccounts(db, line, budgets, accountIds) {
+  if (!line?.foldable || !budgets.length) return line;
+  const accountRows = [...(line.accountRows ?? [])];
+  const known = new Set(accountRows.map((entry) => entry.account.id));
+  for (const budget of budgets) for (const id of accountIds(budget, line)) {
+    if (known.has(id)) continue;
+    const account = readAccountInCompany(db, read, id, budget.financial ? budget.companyId : null);
+    if (!account) continue;
+    known.add(id);
+    accountRows.push({ account, values: (line.values ?? []).map(() => 0), variance: line.variance ? { amount: 0, pct: null } : null });
+  }
+  return { ...line, accountRows: accountRows.sort((a, b) => String(a.account.code ?? '').localeCompare(String(b.account.code ?? ''))) };
 }
 
 /**
@@ -80,6 +96,12 @@ export function budgetLineResolver({ db, filteredDb, report, period, rows = [], 
   for (const line of rows) {
     for (const code of [line.code, line.inline_code].filter(Boolean)) if (!rowsByCode.has(code)) rowsByCode.set(code, line);
   }
+  for (const line of db.records?.['account.report.line'] ?? []) {
+    if (line.report_id === report.id && line.code && !rowsByCode.has(line.code)) rowsByCode.set(line.code, line);
+  }
+  for (const line of report.line_ids ?? []) {
+    if (line.code && !rowsByCode.has(line.code)) rowsByCode.set(line.code, line);
+  }
   const referenceLine = (reference) => {
     const [code, label] = reference.split('.');
     const line = rowsByCode.get(code);
@@ -88,25 +110,40 @@ export function budgetLineResolver({ db, filteredDb, report, period, rows = [], 
     return expression ? { ...line, expression } : null;
   };
   const rawBalancesCache = new Map();
-  const rawBalancesForLine = (line) => {
+  const rawBalancesForLine = (line, budget) => {
     const expr = savedBalanceExpression(db, line);
     if (expr?.engine !== 'account_codes') return null;
     const dateScope = expr.date_scope ?? (report.date_scope === 'cumulative' ? 'from_beginning' : 'strict_range');
-    if (!rawBalancesCache.has(dateScope)) {
-      rawBalancesCache.set(dateScope, periodAccountBalances(filteredDb, report, period, {
-        companyIds, analyticAccountIds, reviewMode, dateScope, cashBasis,
+    const scopedCompanies = budget.financial && budget.companyId ? [budget.companyId] : companyIds;
+    const key = `${dateScope}:${scopedCompanies?.join(',') ?? ''}`;
+    if (!rawBalancesCache.has(key)) {
+      rawBalancesCache.set(key, periodAccountBalances(filteredDb, report, period, {
+        companyIds: scopedCompanies, analyticAccountIds, reviewMode, dateScope, cashBasis,
       }));
     }
-    return rawBalancesCache.get(dateScope);
+    return rawBalancesCache.get(key);
   };
   /** Account weights for a leaf report line over a budget's planned accounts, using raw balances for C/D selectors. */
   const lineBudgetEntries = (budget, line) => {
-    const factor = lineAccountFactor(db, line);
+    const scopedDb = budget.financial && budget.companyId ? { ...db, settings: { ...db.settings, current_company_id: budget.companyId } } : db;
+    const factor = lineAccountFactor(scopedDb, line);
     if (!factor) return null;
-    const rawBalances = rawBalancesForLine(line);
+    const rawBalances = rawBalancesForLine(line, budget);
     const entries = [];
-    for (const [id, amount] of budget.byAccount.entries()) {
-      const account = read(db, 'account.account', id);
+    let amounts = budget.byAccount;
+    const expr = savedBalanceExpression(db, line);
+    if (budget.financial && budget.datedItems && expr && ['domain', 'account_codes'].includes(expr.engine)) {
+      const scope = expr.date_scope ?? (report.date_scope === 'cumulative' ? 'from_beginning' : 'strict_range');
+      const range = expressionPeriod(db, scope, period, budget.companyId);
+      amounts = new Map();
+      for (const item of budget.datedItems) {
+        if (!budget.byAccount.has(item.account_id) || (range.from && item.date < range.from) || (range.to && item.date > range.to)) continue;
+        amounts.set(item.account_id, round((amounts.get(item.account_id) ?? 0) + item.amount));
+      }
+      if (budget.rate !== 1) for (const [id, value] of amounts) amounts.set(id, roundCurrency(value * budget.rate, budget.reportingCurrency));
+    }
+    for (const [id, amount] of amounts.entries()) {
+      const account = readAccountInCompany(db, read, id, budget.financial ? budget.companyId : null);
       const weight = account ? factor(account, rawBalances?.get(id) ?? 0) : 0;
       if (weight !== 0) entries.push([id, weight, amount]);
     }
@@ -142,11 +179,18 @@ export function budgetLineResolver({ db, filteredDb, report, period, rows = [], 
     }
     const expr = savedBalanceExpression(db, line);
     if (budget.financial && expr?.engine === 'aggregation') {
-      return round(evaluateAggregation(expr.formula, (ref) => {
-        if (seen.has(ref)) return { value: 0, linear: null };
-        const next = new Set(seen).add(ref);
-        return { value: amountForLine(budget, referenceLine(ref), next), linear: null };
-      }, false).value);
+      try {
+        return round(evaluateAggregation(expr.formula, (ref) => {
+          if (seen.has(ref)) return { value: 0, linear: null };
+          const next = new Set(seen).add(ref);
+          const value = amountForLine(budget, referenceLine(ref), next);
+          if (value == null) throw new Error('Division by zero');
+          return { value, linear: null };
+        }, false).value);
+      } catch (error) {
+        if (error.message === 'Division by zero' || error.message === 'Invalid aggregation formula') return null;
+        throw error;
+      }
     }
     const terms = formulaTerms(line.formula);
     if (!terms.length) return budgetAmount(budget, line.accountRows ?? []);

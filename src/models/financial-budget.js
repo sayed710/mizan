@@ -24,8 +24,21 @@ export function budgetItems(db, budgetId) {
 }
 
 /** The budget items that target an account (the account's budget_item_ids). */
+const itemsByAccount = new WeakMap();
 export function accountBudgetItems(db, accountId) {
-  return accountId == null ? [] : (db.records[ITEM_MODEL] ?? []).filter((item) => item.account_id === accountId);
+  if (accountId == null) return [];
+  const items = db.records[ITEM_MODEL];
+  if (!items) return [];
+  let index = itemsByAccount.get(items);
+  if (!index) {
+    index = new Map();
+    for (const item of items) {
+      if (!index.has(item.account_id)) index.set(item.account_id, []);
+      index.get(item.account_id).push(item);
+    }
+    itemsByAccount.set(items, index);
+  }
+  return index.get(accountId) ?? [];
 }
 
 /** Validate one budget item against the final state of the database; runs for forms and for synced changes alike. */
@@ -43,8 +56,8 @@ export function budgetItemGuard(db, before, item) {
 }
 
 /** A budget cannot move to another company while its items point at accounts of the first one. */
-export function budgetGuard(db, before, budget) {
-  if (before && (before.company_id ?? 1) !== (budget.company_id ?? 1) && budgetItems(db, budget.id).length) {
+export function budgetGuard(db, before, budget, ctx = {}) {
+  if (before && (before.company_id ?? 1) !== (budget.company_id ?? 1) && budgetItems(ctx.originalDb ?? db, budget.id).length) {
     return 'Remove the budget items before changing the company of the budget';
   }
   return null;
@@ -121,7 +134,14 @@ export function financialBudgetColumns(db, { budgetIds = [], period = {}, compan
       const rateDate = period.to || atDate;
       const rate = budgetCurrency.id === reportingCurrency.id ? 1 : conversionRate(db, budgetCurrency.id, reportingCurrency.id, rateDate, reportingCompanyId ?? budgetCompanyId);
       if (rate == null) throw new Error(`Configure an exchange rate for ${budgetCurrency.name} and ${reportingCurrency.name} on or before ${rateDate}`);
+      column.datedItems = [];
+      column.rate = rate;
+      column.reportingCurrency = reportingCurrency;
       for (const item of budgetItems(db, budgetId)) {
+        if (!period.to || item.date <= period.to) {
+          column.datedItems.push({ account_id: item.account_id, date: item.date, amount: item.amount });
+          if (!column.byAccount.has(item.account_id)) column.byAccount.set(item.account_id, 0);
+        }
         if (!inPeriod(item.date, period)) continue;
         const amount = Number(item.amount) || 0;
         column.byAccount.set(item.account_id, round((column.byAccount.get(item.account_id) ?? 0) + amount));

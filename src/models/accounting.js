@@ -4870,6 +4870,7 @@ export const accountingModels = {
         relation: 'account.report.budget.item',
         label: 'Budget Items',
         readonly: true,
+        lazy: true,
         compute: (r, db) => accountBudgetItems(db, r?.id).map((item) => read(db, 'account.report.budget.item', item.id)),
         fields: { budget_id: { type: 'many2one', relation: 'account.report.budget', label: 'Budget' }, date: { type: 'date', label: 'Date' }, amount: { type: 'float', label: 'Amount' } },
       },

@@ -17,7 +17,8 @@ import {
 import { findStatementReport } from '../src/models/statementReports.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../src/models/analyticplus.js';
 import { financialBudgetColumns, FINANCIAL_BUDGET_PREFIX } from '../src/models/financial-budget.js';
-import { budgetLineResolver, linePercentage } from '../src/models/budget-lines.js';
+import { augmentBudgetAccounts, budgetLineResolver, linePercentage } from '../src/models/budget-lines.js';
+import { budgetActualFor, budgetActuals } from '../src/models/budget-actuals.js';
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
 
@@ -92,24 +93,32 @@ function statementRows(data, currency, targetColumns = null, lang = 'en', negati
     const scopedBudget = id == null ? budget : { ...budget, byAccount: new Map([[id, budget.byAccount.get(id) ?? 0]]) };
     const value = data.budgetAmountForLine(scopedBudget, line);
     const percentage = linePercentage(actual, value);
-    return [amount(value, currency, negativeFormat), percentage == null ? '' : `${percentage}%`];
+    return [value == null ? '' : amount(value, currency, negativeFormat), percentage == null ? '' : `${percentage}%`];
   });
   for (const line of data.rows ?? []) {
     const indent = (Number(line.depth) || 0) * 8;
     rows.push({
       kind: line.strong ? 'total' : 'detail',
       indent: indent + 4,
-      cells: [line.name ?? '', ...cells(line.values ?? []), ...budgetCells(line, line.values?.[0])],
+      cells: [line.name ?? '', ...cells(line.values ?? []), ...budgetCells(line, budgetActualFor(data.budgetActuals, line))],
     });
     for (const account of line.accountRows ?? []) {
       const label = account.account ? `${account.account.code ?? ''} ${account.account.name ?? ''}`.trim() : '';
       rows.push({
         kind: 'detail',
         indent: indent + 14,
-        cells: [label, ...cells(account.values ?? []), ...budgetCells(line, account.values?.[0], account.account?.id)],
+        cells: [label, ...cells(account.values ?? []), ...budgetCells(line, budgetActualFor(data.budgetActuals, line, [account.account?.id]), account.account?.id)],
       });
     }
   }
+  const budgets = data.budgetColumns ?? [];
+  const blankActuals = Array((data.headers ?? []).length).fill('');
+  if (data.budgetSummary !== false && budgets.some((budget) => budget.unmatched)) rows.push({
+    kind: 'detail', cells: ['Plans without a profit and loss account', ...blankActuals, ...budgets.flatMap((budget) => [budget.unmatched ? amount(budget.unmatched, currency, negativeFormat) : '', ''])],
+  });
+  if (data.budgetSummary !== false && budgets.length) rows.push({
+    kind: 'total', cells: ['Total', ...blankActuals, ...budgets.flatMap((budget) => [amount(budget.planned, currency, negativeFormat), ''])],
+  });
   return rows;
 }
 
@@ -370,7 +379,7 @@ export function buildReportTable(db, options = {}) {
   } = options;
   if (!REPORT_PDF_KINDS.includes(report)) throw new Error('Unknown report');
   const tr = (label, vars) => translate(label, lang, vars);
-  const currency = findCompanyCurrencyRecord(db, companyId ?? null);
+  const currency = findCompanyCurrencyRecord(db, companyId ?? (Array.isArray(companyIds) && companyIds.length ? Number(companyIds[0]) : null));
   const period = { from, to };
   // The screen narrows the entries to the selected journals before it computes the report; the PDF does the same.
   const scoped = Array.isArray(journalIds)
@@ -411,7 +420,7 @@ export function buildReportTable(db, options = {}) {
   }
   const companyRecord = read(db, 'res.company', resolvedCompanyId);
   const negativeFormat = companyRecord?.account_reports_negative_format ?? 'minus';
-  let company = companyId ? documentCompany(db, { company_id: companyId }) : documentCompany(db);
+  let company = companyId || scopeCompanies ? documentCompany(db, { company_id: resolvedCompanyId }) : documentCompany(db);
 
   if (report === 'pnl' || report === 'balance' || report === 'configurable') {
     const statement = resolveStatement(scoped, report, reportId, companyId, scopeCompanies);
@@ -469,7 +478,12 @@ export function buildReportTable(db, options = {}) {
     ];
     const budgetError = data.budgetColumns.find((budget) => budget.error)?.error;
     if (budgetError) throw new Error(budgetError);
-    data.budgetAmountForLine = budgetLineResolver({ db: scoped, filteredDb: evalDb, report: statement, period, rows: data.rows, companyIds: selectedCompanies, analyticAccountIds, reviewMode, cashBasis }).amountForLine;
+    if (data.budgetColumns.length) {
+      try { data.budgetActuals = budgetActuals(evalDb, effectiveReport, period, reportOptions); } catch { data.budgetActuals = new Map(); }
+    }
+    const budgetResolver = budgetLineResolver({ db: scoped, filteredDb: evalDb, report: effectiveReport, period, rows: data.rows, companyIds: selectedCompanies, analyticAccountIds, reviewMode, cashBasis });
+    data.budgetAmountForLine = budgetResolver.amountForLine;
+    data.rows = data.rows.map((line) => augmentBudgetAccounts(scoped, line, data.budgetColumns, budgetResolver.accountIds));
     const headers = (data.headers ?? []).map((label) => cleanLabel(label));
     const columnMeta = data.columnMeta ?? [];
     const tableColumns = [
@@ -483,7 +497,7 @@ export function buildReportTable(db, options = {}) {
     ];
     const splitData = splitReportRows(data.rows ?? []);
     if (splitData.hasSplit) {
-      const leftRows = statementRows({ ...data, rows: [...splitData.left, ...splitData.unsplit] }, currency, null, lang, negativeFormat);
+      const leftRows = statementRows({ ...data, rows: [...splitData.left, ...splitData.unsplit], budgetSummary: false }, currency, null, lang, negativeFormat);
       const rightRows = statementRows({ ...data, rows: splitData.right }, currency, null, lang, negativeFormat);
       split = { leftRows, rightRows };
       built = { rows: [...leftRows, ...rightRows], columns: tableColumns };
