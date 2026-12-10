@@ -87,6 +87,14 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'Inventory Closing': 'إقفال المخزون',
+  'Inventory Period': 'فترة المخزون',
+  'Enter a valid closing date': 'أدخل تاريخ إقفال صالحاً',
+  'Historical stock valuation is unavailable for a periodic product': 'تقييم المخزون التاريخي غير متاح لمنتج ذي تقييم دوري',
+  'The stock variation account cannot be the valuation account itself': 'لا يمكن أن يكون حساب تغير المخزون هو حساب التقييم نفسه',
+  'The closing date cannot be before the lock date': 'لا يمكن أن يكون تاريخ الإقفال قبل تاريخ القفل',
+  'Nothing to close: the inventory value already matches the booked balance': 'لا يوجد ما يُقفل: قيمة المخزون تطابق الرصيد الدفتري بالفعل',
+  'Inventory closing posted': 'تم ترحيل إقفال المخزون',
   'PDF': 'ملف PDF',
   'The PDF export needs the server': 'تصدير PDF يحتاج إلى الخادم',
   'Could not generate the PDF': 'تعذر إنشاء ملف PDF',

@@ -32,6 +32,7 @@ import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, pay
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
+import { inventoryClosingMoveError, stockClosingAccountError } from './inventory-closing-guard.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
@@ -839,7 +840,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'id', 'name', 'ref', 'payment_reference', 'state', 'line_ids', 'payments', 'amount_paid', 'payment_date',
   'fx_payment_move_id', 'fx_invoice_id', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'debit_origin_id',
   'inalterable_hash', 'inalterable_hash_version', 'secure_sequence_number', 'auto_post_origin_id',
-  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options',
+  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options', 'inventory_closing',
   'deferral_date', 'deferral_kind', 'deferred_entry_type', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
@@ -3752,6 +3753,7 @@ export const journalEntriesView = {
       { id: 'reversed', label: 'Reversed', fn: (r, db) => Boolean(r.reversed_entry_id || r.reversal_move_id || (db?.records?.['account.move'] ?? []).some((m) => m.state !== 'cancel' && m.reversed_entry_id === r.id)) },
       { id: 'manual', label: 'Manual', fn: (r) => !((r.auto_post && r.auto_post !== 'no') || r.auto_post_origin_id) },
       { id: 'recurring', label: 'Recurring', fn: (r) => Boolean(RECURRENCE_MONTHS[r.auto_post] || r.auto_post_origin_id) },
+      { id: 'inventory_closing', label: 'Inventory Closing', fn: (r) => r.inventory_closing === true },
     ],
     [notSecuredFilter],
     [{ id: 'to_check', label: 'To Check', fn: (r) => r.to_check === true }],
@@ -5076,6 +5078,8 @@ export const accountingModels = {
         }
       }
       if (after.non_trade && !canBeNonTrade(after)) return 'Non Trade requires a receivable or payable account';
+      const stockClosingError = stockClosingAccountError(db, before, after);
+      if (stockClosingError) return stockClosingError;
       const useError = accountTypeGuard(db, before, after);
       if (useError) return useError;
       const codeError = accountCodeGuard(db, before, after);
@@ -6219,7 +6223,7 @@ export const accountingModels = {
           return 'Currency rate must be 1 for company-currency invoices';
         }
       }
-      const baseErr = archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
+      const baseErr = inventoryClosingMoveError(db, before, after) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
@@ -6667,6 +6671,7 @@ export const accountingModels = {
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
+      inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },
       revaluation_date: { type: 'date', label: 'Revaluation Date', readonly: true },
       deferral_date: { type: 'date', label: 'Deferral Date', readonly: true },
       deferral_kind: { type: 'selection', label: 'Deferral Kind', readonly: true, options: [['revenue', 'Deferred Revenue'], ['expense', 'Deferred Expense']] },

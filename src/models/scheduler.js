@@ -8,6 +8,7 @@ import { runFollowUps } from './finance.js';
 import { postDepreciation } from './assets.js';
 import { postDueLines } from './loans.js';
 import { postAutoPostMoves } from './accounting.js';
+import { postScheduledInventoryClosings } from './inventory-closing.js';
 import { autoReconcile } from './reconcile.js';
 import { syncDueOnlineLinks } from './onlineSync.js';
 import { processDue } from './automation.js';
@@ -53,6 +54,10 @@ export function runScheduledJobs(db, at = today(), { onError = () => {}, deliver
       .reduce((acc, loan) => tolerant(postDueLines)(acc, acc.records['account.loan'].find((x) => x.id === loan.id), at), db)],
     ['accounting', tolerant(function postAutoPostMovesJob(d, when) {
       return postAutoPostMoves(d, when, { onError: (job, e) => { try { onError(job, e); } catch (reporter) { console.error(`Scheduler error reporter failed for ${job}:`, reporter); } } });
+    })],
+    // Account: Inventory Valuation Closing — companies on a daily or monthly inventory period close their periodic stock.
+    ['accounting', tolerant(function postInventoryClosingsJob(d, when) {
+      return postScheduledInventoryClosings(d, when, { onError: (job, e) => { try { onError(job, e); } catch (reporter) { console.error(`Scheduler error reporter failed for ${job}:`, reporter); } } });
     })],
     ['subscriptions', tolerant(subscriptionJobs)],
     ['maintenance', schedulePreventive],

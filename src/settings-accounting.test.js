@@ -60,11 +60,11 @@ test('Accounting Settings renders Odoo block order with descriptions, currency l
     const blocks = collect(accountingSection, (n) => props(n)?.['data-block']);
     assert.deepEqual(
       blocks.map((b) => props(b)['data-block']),
-      ['fiscal_localization', 'taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'financial_reports', 'default_accounts', 'bank_cash', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
+      ['fiscal_localization', 'taxes', 'currencies', 'customer_invoices', 'customer_payments', 'credit_limit', 'vendor_bills', 'quick_encoding', 'financial_reports', 'inventory_valuation', 'default_accounts', 'bank_cash', 'fiscal_periods', 'deferred_revenues', 'deferred_expenses', 'storno'],
     );
     assert.deepEqual(
       blocks.map((b) => find(b, (n) => n.tagName === 'H3')?.textContent),
-      ['Fiscal Localization', 'Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Financial Reports', 'Default Accounts', 'Bank & Cash', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
+      ['Fiscal Localization', 'Taxes', 'Currencies', 'Customer Invoices', 'Customer Payments', 'Credit Limit', 'Vendor Bills', 'Quick Encoding', 'Financial Reports', 'Inventory Valuation', 'Default Accounts', 'Bank & Cash', 'Fiscal Periods', 'Deferred Revenues', 'Deferred Expenses', 'Storno Accounting'],
     );
 
     const rows = collect(accountingSection, (n) => props(n)?.['data-setting']);
@@ -783,7 +783,7 @@ test('Non-admin sync cannot change new accounting control fields and migration 9
   };
   const upgraded = migrate(pre92);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(SCHEMA_VERSION, 98);
   const co1 = read(upgraded, 'res.company', 1);
   assert.equal(co1.chart_template, 'eg');
   assert.equal(co1.invoice_send_by_email, true);

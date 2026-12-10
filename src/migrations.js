@@ -2925,6 +2925,19 @@ function migrateReportOptionsAndNegativeFormat(db) {
 }
 MIGRATIONS.push({ version: 97, name: 'report-options-and-negative-format', up: migrateReportOptionsAndNegativeFormat });
 
+function migrateInventoryClosing(db) {
+  const records = { ...db.records };
+  if (Array.isArray(records['res.company'])) records['res.company'] = records['res.company'].map((company) => ({
+    ...company,
+    inventory_valuation: company.inventory_valuation ?? 'real_time',
+    inventory_period: company.inventory_period ?? 'manual',
+    account_stock_journal_id: company.account_stock_journal_id ?? null,
+  }));
+  // An absent flag is false; preserve historical and secured move payloads byte for byte.
+  return { ...db, records };
+}
+MIGRATIONS.push({ version: 98, name: 'inventory-closing', up: migrateInventoryClosing });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
