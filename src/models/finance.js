@@ -569,6 +569,15 @@ export function bankStatementRewriteAllowed(db, before, after, ctx = null) {
 /** Workflow rules for posted entries that the browser's buttons follow and a forged change must follow too. */
 function postedMoveRule(db, before, after, ctx = null) {
   if (before && changedFields(before, after, ['tax_closing_lines'])) return 'Tax closing line links cannot be changed';
+  if (before?.state === 'posted' && (after.state !== 'posted' || changedFields(before, after, POSTED_FIELDS))) {
+    const consumed = (db.records['account.move'] ?? []).some((closing) =>
+      closing.state === 'posted' && closing.tax_return_id && (closing.company_id ?? 1) === (before.company_id ?? 1)
+      && (read(db, 'account.return', closing.tax_return_id)?.closing_move_ids ?? []).includes(closing.id)
+      && (closing.tax_closing_lines ?? []).some((key) => {
+        try { return JSON.parse(key)[0] === before.id; } catch { return false; }
+      }));
+    if (consumed) return 'Posted entries cannot be edited; reset them to draft first';
+  }
   if (before?.state === 'posted' && after.state === 'posted') {
     const pinningJournal = before.journal_id == null && !before.inalterable_hash && after.inalterable_hash && after.journal_id === resolveDocumentJournal(db, before)?.id;
     if (isBankStatementMove(db, after.id)) {
@@ -1858,7 +1867,7 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
         && !line.is_closing
         && !line.is_tax_closing
         && !line.is_tax_payment
-        && available(line)
+        && !covered.has(ref(line))
         && !sourceLineSet.has(ref(line))
       ));
       for (const line of advanceLines) {

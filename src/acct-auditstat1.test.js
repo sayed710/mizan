@@ -27,6 +27,7 @@ import {
   payReturn,
   refreshReturnChecks,
   reviewReturn,
+  resetReturnToDraft,
   setAccountAuditStatus,
   submitReturn,
 } from './models/taxreturn.js';
@@ -520,6 +521,21 @@ test('5. Advance payment reduces tax closing and balances out the advance accoun
   assert.equal(advClosingLine.credit, 40);
   assert.equal(advClosingLine.debit, 0);
 
+  const advanceMove = search(db, 'account.move').find((move) => move.ref === 'TAX-ADV-Q1');
+  const offlineDraft = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) =>
+    move.id === advanceMove.id ? { ...move, state: 'draft' } : move) } };
+  assert.throws(() => applyDiff(db, diffDb(db, offlineDraft), { author: 'acct', isAdmin: false }), /Posted entries/i);
+  assert.throws(() => write(db, 'account.move', advanceMove.id, { state: 'draft' }), /Posted entries/i);
+  const correction = postEntry(db, {
+    date: '2026-04-10', journal_id: miscJournal.id, company: 1, ref: 'ADV-CORRECTION',
+    lines: [{ account_id: advanceAcc.id, credit: 5 }, { account_id: bankAcc.id, debit: 5 }],
+  });
+  assert.equal(read(correction.db, 'account.move', correction.moveId ?? correction.id).state, 'posted');
+  const reset = resetReturnToDraft(db, ret.id);
+  const resetOffline = { ...reset, records: { ...reset.records, 'account.move': reset.records['account.move'].map((move) =>
+    move.id === advanceMove.id ? { ...move, state: 'draft' } : move) } };
+  assert.equal(read(applyDiff(reset, diffDb(reset, resetOffline), { author: 'acct', isAdmin: false }), 'account.move', advanceMove.id).state, 'draft');
+
   // Pay return -> uses type.payment_partner_bank_id on the created payment.
   db = payReturn(db, ret.id, { journalId: bankJournal.id });
   const payments = search(db, 'account.payment').filter((p) => p.partner_id === taxAuthority.id);
@@ -901,6 +917,13 @@ test('12. Tax unit submission + clearing advance account + ineligible configured
   db = reviewReturn(refreshReturnChecks(tuRet.db, tuRet.id), tuRet.id);
   db = submitReturn(db, tuRet.id);
 
+  for (const ref of ['ADV-TU-1', 'ADV-TU-2']) {
+    const advance = search(db, 'account.move').find((move) => move.ref === ref);
+    const offline = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) =>
+      move.id === advance.id ? { ...move, state: 'draft' } : move) } };
+    assert.throws(() => applyDiff(db, diffDb(db, offline), { author: 'acct', isAdmin: false }), /Posted entries/i);
+  }
+
   // Clear both return types' advance accounts after submission.
   db = write(db, 'account.return.type', mainType.id, { advance_tax_payment_account_id: null });
   db = write(db, 'account.return.type', memberType.id, { advance_tax_payment_account_id: null });
@@ -1042,6 +1065,11 @@ test('14. Advance scan covers unoffset advances before date_from and overpaid ad
     name: 'VAT Q1', type_id: vatType.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31',
   });
   db = submitReturn(reviewReturn(refreshReturnChecks(q1.db, q1.id), q1.id), q1.id);
+
+  // A pre-feature closing has no source references and cannot prove an advance was consumed.
+  const historicClosingId = read(db, 'account.return', q1.id).closing_move_ids[0];
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) =>
+    move.id === historicClosingId ? { ...move, tax_closing_lines: null } : move) } };
 
   // Backdated advance payment dated 2026-02-15 (before Q2 date_from 2026-04-01, not covered by Q1) of 200 (exceeds Q2 VAT 140!).
   db = postEntry(db, {
