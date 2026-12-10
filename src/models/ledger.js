@@ -739,7 +739,14 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       const sameTax = (g) => (bl.tax_id != null
         ? g.tax_id === bl.tax_id
         : g.tax_id == null && Boolean(bl.tax_name) && (g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name));
-      let idx = bucketed.findIndex((g) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
+      const matches = bucketed.map((g, i) => ({ g, i })).filter(({ g }) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
+      let idx = bl.tax_group_id != null ? matches.find(({ g }) => g.tax_group_id === bl.tax_group_id)?.i : undefined;
+      // Older journal items have no group identity. Prefer the snapshot whose remaining
+      // calculated amount matches this booked item, instead of always using the first group.
+      if (idx == null && bl.tax_group_id == null && matches.length > 1) {
+        idx = matches.find(({ g }) => docRound(g.document_amount * discountFactor - g.bookedDocAmount) === docAmt)?.i;
+      }
+      if (idx == null) idx = matches[0]?.i ?? -1;
       if (idx === -1) idx = bucketed.findIndex(sameTax);
       if (idx === -1 && bl.tax_id != null && bl.tax_name) idx = bucketed.findIndex((g) => g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name);
       if (idx !== -1) {
@@ -766,6 +773,7 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       rows,
       totalTaxDoc,
       totalTaxCompany,
+      booked: true,
       documentCurrency: doc,
       companyCurrency: hasCompany ? own : null,
       rate: hasCompany ? 1 / effRate : null,
@@ -851,10 +859,12 @@ export function invoiceTaxTotals(db, move) {
   const nonZeroItems = displayInfo.rows.map((g) => ({ ...g, amount: g.document_amount })).filter((g) => g.amount !== 0);
   // The stored tax (with any biggest-tax cash rounding) is canonical: the breakdown's rounding gap goes to its biggest tax.
   let storedTax = displayInfo.totalTaxDoc;
-  try {
-    storedTax = invoiceTaxAmount(move, db, roundingMethod) ?? displayInfo.totalTaxDoc;
-  } catch (err) {
-    if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+  if (!displayInfo.booked) {
+    try {
+      storedTax = invoiceTaxAmount(move, db, roundingMethod) ?? displayInfo.totalTaxDoc;
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+    }
   }
   const diff = roundCurrency(storedTax - nonZeroItems.reduce((s, g) => s + g.amount, 0), docCurrency);
   if (diff !== 0 && nonZeroItems.length) {
@@ -901,7 +911,9 @@ export function invoiceTaxTotals(db, move) {
   }
 
   const taxTotal = roundCurrency(orderedGroups.reduce((s, g) => s + g.amount, 0), docCurrency);
-  const totalAmount = moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
+  const counterparts = displayInfo.booked ? (move.line_ids ?? []).filter((l) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type)) : [];
+  const bookedTotal = counterparts.length ? Math.abs(counterparts.reduce((s, l) => s + (l.currency_id ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0)) : null;
+  const totalAmount = bookedTotal ?? moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
   const roundingAmount = roundCurrency(totalAmount - roundCurrency(untaxed + taxTotal, docCurrency), docCurrency);
   return { untaxed, tax: taxTotal, total: totalAmount, rounding_amount: roundingAmount, subtotals };
 }
@@ -1038,7 +1050,7 @@ export function invoiceLines(db, move) {
   return [
     ...counterparts,
     ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds]) => ({ account_id, ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: sale ? 'Sales' : 'Purchases', ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
-    ...taxes.map((g) => ({ account_id: g.account_id, partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
+    ...taxes.map((g) => ({ account_id: g.account_id, partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
     ...roundingLines,
   ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base)
     .map((line) => stornoLine(line, move.is_storno));

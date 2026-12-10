@@ -34,7 +34,7 @@ const { invoiceTaxTotals } = await import('./models/ledger.js');
 const { upsertCurrencyRate } = await import('./models/currency.js');
 const { amountInWords } = await import('./models/payments.js');
 const { invoiceQrPayload, invoiceQrSettingsForCompany, INVOICE_QR_OPTIONS } = await import('./models/qr.js');
-const { isSectionOrNote, taxSnapshot } = await import('./models/taxes.js');
+const { isSectionOrNote, taxSnapshot, defaultTaxRepartitionLines } = await import('./models/taxes.js');
 const {
   preparePrintInvoiceLines,
   invoiceTotalInWords,
@@ -2205,4 +2205,60 @@ test('INVPRINT1-20 (Qodo 8): biggest_tax cash rounding aligns document and compa
   const incInfo = invoiceCompanyCurrencyTaxes(incompleteRes.db, incMove, read(incompleteRes.db, 'res.company', 1), incBd);
   assert.deepEqual(incBd.map((r) => r.amount), [19.98, 15], 'incomplete draft doc column adjusts largest merged row');
   assert.deepEqual(incInfo.breakdownCompany.map((r) => r.companyAmount), [9.99, 7.5], 'incomplete draft company column adjusts the exact same row');
+});
+
+
+test('posted tax group snapshots retain booked identity, including legacy journal items', async () => {
+  let db = seed();
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const oldGroup = create(db, 'account.tax.group', { name: 'Old VAT', sequence: 10 });
+  const newGroup = create(oldGroup.db, 'account.tax.group', { name: 'New VAT', sequence: 20 });
+  const tax = create(newGroup.db, 'account.tax', { name: 'Snapshot VAT', amount: 10, type_tax_use: 'sale', tax_group_id: oldGroup.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  db = tax.db;
+  const before = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  db = write(db, 'account.tax', tax.id, { tax_group_id: newGroup.id });
+  const after = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [
+    { name: 'Old', account_id: revAcc.id, qty: 1, price_unit: 100, ...before },
+    { name: 'New', account_id: revAcc.id, qty: 1, price_unit: 200, ...after },
+  ] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const move = read(db, 'account.move', inv.id);
+  const taxLines = move.line_ids.filter((l) => l.tax_id === tax.id && !l.tax_grid_base && !l.tax_zero);
+  assert.deepEqual(taxLines.map((l) => [l.tax_group_id, l.credit, l.debit]), [[oldGroup.id, 10, 0], [newGroup.id, 20, 0]]);
+  const groups = (m) => invoiceTaxTotals(db, m).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount]));
+  assert.deepEqual(groups(move), [['Old VAT', 10], ['New VAT', 20]]);
+  const legacy = { ...move, line_ids: move.line_ids.map(({ tax_group_id: _group, ...line }) => line) };
+  assert.deepEqual(groups(legacy), [['Old VAT', 10], ['New VAT', 20]]);
+  for (const lang of ['en', 'ar']) {
+    const html = await renderPrintHtml(db, 'account.move', move.id, lang);
+    const pdf = extractPdfActualTexts(await generateInvoicePdf(db, move, { lang }));
+    for (const amount of ['10.00', '20.00']) {
+      assert.ok(html.includes(amount));
+      assert.ok(pdf.includes(amount));
+    }
+  }
+});
+
+test('posted tax detail and totals survive a company rounding method change', () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [
+    { name: 'A', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
+    { name: 'B', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
+  ] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const move = read(db, 'account.move', inv.id);
+  const journal = structuredClone(move.line_ids);
+  const booked = journal.filter((l) => l.tax_name && !l.tax_grid_base && !l.tax_zero).reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const totals = invoiceTaxTotals(db, move);
+  const detail = documentTaxBreakdown(db, move, move.invoice_line_ids);
+  assert.equal(booked, 0.02);
+  assert.equal(totals.tax, booked);
+  assert.equal(detail.reduce((s, r) => s + r.amount, 0), booked);
+  assert.equal(totals.total, 0.12);
+  assert.equal(totals.rounding_amount, 0);
+  assert.deepEqual(read(db, 'account.move', inv.id).line_ids, journal);
 });
