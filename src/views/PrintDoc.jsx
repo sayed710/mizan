@@ -411,7 +411,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
               {!hasTaxGroups && <div><dt>{t(def.fields.amount_tax.label)}</dt><dd>{display(db, def.fields.amount_tax, rec.amount_tax, rec)}</dd></div>}
               {taxTotals.rounding_amount !== 0 && <div><dt>{t('Cash Rounding')}</dt><dd>{display(db, { type: 'monetary' }, taxTotals.rounding_amount, rec)}</dd></div>}
               {totalsFields.filter((f) => !['amount_untaxed', 'amount_tax'].includes(f)).map((f) => (
-                <div key={f} className={f === 'amount_total' || f === 'net_wage' ? 'grand' : ''}><dt>{t(def.fields[f].label)}</dt><dd>{display(db, def.fields[f], rec[f], rec)}</dd></div>
+                <div key={f} className={f === 'amount_total' || f === 'net_wage' ? 'grand' : ''}><dt>{t(def.fields[f].label)}</dt><dd>{display(db, def.fields[f], f === 'amount_total' ? taxTotals.total : rec[f], rec)}</dd></div>
               ))}
               {companyTaxInfo && ((rec.amount_tax ?? 0) !== 0 || taxBreakdown.length > 0) && (
                 <div><dt>{t('Taxes')} ({companyTaxInfo.companyCurrency.name})</dt><dd>{formatCurrency(companyTaxInfo.totalTaxCompany, companyTaxInfo.companyCurrency)}</dd></div>

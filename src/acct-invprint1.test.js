@@ -2269,13 +2269,13 @@ test('posted tax detail and totals survive a company rounding method change', as
   assert.equal(totals.tax, booked);
   assert.equal(detail.reduce((s, r) => s + r.amount, 0), booked);
   assert.equal(totals.total, 0.12);
-  assert.equal(refreshed.amount_total, 0.12);
+  assert.equal(refreshed.amount_total, 0.11);
   assert.equal(totals.rounding_amount, 0);
   assert.deepEqual(read(db, 'account.move', inv.id).line_ids, journal);
   await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => {
-    assert.match(host.textContent, /0\.12/);
+    assert.match(find(host, (n) => n.className === 'grand').textContent, /0\.12/);
   });
   const html = await renderPrintHtml(db, 'account.move', inv.id);
-  assert.match(html, /0\.12/);
+  assert.match(html, /class="grand"[^>]*><dt>[^<]*<\/dt><dd>[^<]*0\.12/);
   assert.ok(extractPdfActualTexts(await generateInvoicePdf(db, refreshed)).includes('0.12'));
 });

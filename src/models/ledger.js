@@ -933,7 +933,9 @@ export function invoiceTaxTotals(db, move) {
   }
 
   const taxTotal = roundCurrency(orderedGroups.reduce((s, g) => s + g.amount, 0), docCurrency);
-  const totalAmount = moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
+  const counterparts = displayInfo.booked ? (move.line_ids ?? []).filter((l) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type)) : [];
+  const bookedTotal = counterparts.length ? Math.abs(counterparts.reduce((s, l) => s + (l.currency_id ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0)) : null;
+  const totalAmount = bookedTotal ?? moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
   const roundingAmount = roundCurrency(totalAmount - roundCurrency(untaxed + taxTotal, docCurrency), docCurrency);
   return { untaxed, tax: taxTotal, total: totalAmount, rounding_amount: roundingAmount, subtotals };
 }

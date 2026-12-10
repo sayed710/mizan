@@ -1030,7 +1030,7 @@ export function FormView({ leaf, id, base, params }) {
                                       {footer.filter((f) => !['amount_untaxed', 'amount_tax'].includes(f)).map((f) => (
                                         <div key={f} className={f === 'amount_total' ? 'grand' : ''}>
                                           <dt>{t(def.fields[f].label)}</dt>
-                                          <dd>{display(db, def.fields[f], current[f], current) || money(0, currencyCode(db, current))}</dd>
+                                          <dd>{display(db, def.fields[f], f === 'amount_total' ? taxTotals.total : current[f], current) || money(0, currencyCode(db, current))}</dd>
                                         </div>
                                       ))}
                                     </>

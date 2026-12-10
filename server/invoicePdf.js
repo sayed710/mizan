@@ -432,7 +432,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     totalRows.push([tr('Untaxed Amount'), money(move.amount_untaxed), false]);
     if (move.amount_tax != null) totalRows.push([tr('Taxes'), money(move.amount_tax), false]);
   }
-  if (move.amount_total != null) totalRows.push([tr('Total'), money(move.amount_total), true]);
+  if (move.amount_total != null) totalRows.push([tr('Total'), money(taxTotals?.total ?? move.amount_total), true]);
   if (move.state === 'posted' && move.amount_residual != null) {
     totalRows.push([tr('Amount Due'), money(move.amount_residual), false]);
   }
