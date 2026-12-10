@@ -732,6 +732,15 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       };
     });
     const tagKey = (tags) => JSON.stringify([...(tags ?? [])].sort((a, b) => a - b));
+    let expected = [];
+    if (bookedTaxLines.some((l) => l.tax_group_id == null)) {
+      try {
+        expected = invoiceLines(db, move).filter((l) => (l.tax_name || l.tax_id != null) && !l.tax_zero && !l.tax_grid_base);
+      } catch (err) {
+        if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      }
+    }
+    const usedExpected = new Set();
     for (const bl of bookedTaxLines) {
       const compAmt = companyRound(creditSign * ((Number(bl.credit) || 0) - (Number(bl.debit) || 0)));
       const docAmt = docRound(!foreign ? compAmt : (bl.currency_id ? creditSign * -(Number(bl.amount_currency) || 0) : compAmt / effRate));
@@ -741,10 +750,23 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
         : g.tax_id == null && Boolean(bl.tax_name) && (g.tax_name === bl.tax_name || g.invoice_label === bl.tax_name));
       const matches = bucketed.map((g, i) => ({ g, i })).filter(({ g }) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
       let idx = bl.tax_group_id != null ? matches.find(({ g }) => g.tax_group_id === bl.tax_group_id)?.i : undefined;
-      // Older journal items have no group identity. Prefer the snapshot whose remaining
-      // calculated amount matches this booked item, instead of always using the first group.
-      if (idx == null && bl.tax_group_id == null && matches.length > 1) {
-        idx = matches.find(({ g }) => docRound(g.document_amount * discountFactor - g.bookedDocAmount) === docAmt)?.i;
+      if (bl.tax_group_id == null && matches.length) {
+        const candidates = expected.map((line, i) => ({ line, i })).filter(({ line, i }) => !usedExpected.has(i)
+          && line.account_id === bl.account_id && line.tax_id === bl.tax_id && tagKey(line.tax_tag_ids) === blTags
+          && matches.some(({ g }) => g.tax_group_id === line.tax_group_id));
+        const exact = candidates.find(({ line }) => docRound(!foreign ? creditSign * ((Number(line.credit) || 0) - (Number(line.debit) || 0)) : creditSign * -(Number(line.amount_currency) || 0)) === docAmt);
+        const choice = exact ?? (candidates.length === 1 ? candidates[0] : null);
+        if (choice) {
+          usedExpected.add(choice.i);
+          idx = matches.find(({ g }) => g.tax_group_id === choice.line.tax_group_id)?.i;
+        }
+        if (idx == null) idx = matches.find(({ g }) => docRound(g.document_amount * discountFactor - g.bookedDocAmount) === docAmt)?.i;
+        if (idx == null) idx = matches.find(({ g }) => g.bookedDocAmount === 0)?.i;
+        if (idx == null && matches.length > 1) {
+          // The historical allocation is unknowable: keep it visible without attributing it
+          // to an already satisfied snapshot group.
+          idx = bucketed.push({ ...matches[0].g, tax_id: null, tax_group_id: null, document_base: 0, base: 0, bookedDocAmount: 0, bookedCompanyAmount: 0 }) - 1;
+        }
       }
       if (idx == null) idx = matches[0]?.i ?? -1;
       if (idx === -1) idx = bucketed.findIndex(sameTax);
@@ -911,9 +933,7 @@ export function invoiceTaxTotals(db, move) {
   }
 
   const taxTotal = roundCurrency(orderedGroups.reduce((s, g) => s + g.amount, 0), docCurrency);
-  const counterparts = displayInfo.booked ? (move.line_ids ?? []).filter((l) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type)) : [];
-  const bookedTotal = counterparts.length ? Math.abs(counterparts.reduce((s, l) => s + (l.currency_id ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0)) : null;
-  const totalAmount = bookedTotal ?? moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
+  const totalAmount = moveTotal(move, db) ?? roundCurrency(untaxed + taxTotal, docCurrency);
   const roundingAmount = roundCurrency(totalAmount - roundCurrency(untaxed + taxTotal, docCurrency), docCurrency);
   return { untaxed, tax: taxTotal, total: totalAmount, rounding_amount: roundingAmount, subtotals };
 }

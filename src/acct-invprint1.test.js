@@ -2231,6 +2231,15 @@ test('posted tax group snapshots retain booked identity, including legacy journa
   assert.deepEqual(groups(move), [['Old VAT', 10], ['New VAT', 20]]);
   const legacy = { ...move, line_ids: move.line_ids.map(({ tax_group_id: _group, ...line }) => line) };
   assert.deepEqual(groups(legacy), [['Old VAT', 10], ['New VAT', 20]]);
+  const rounding = create(db, 'account.cash.rounding', { name: 'Round down', rounding: 0.05, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const rounded = create(rounding.db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_cash_rounding_id: rounding.id, invoice_line_ids: [
+    { name: 'Old', account_id: revAcc.id, qty: 1, price_unit: 100, ...before },
+    { name: 'New', account_id: revAcc.id, qty: 1, price_unit: 200.03, ...after },
+  ] }, { company_id: 1 });
+  db = postMove(rounded.db, rounded.id);
+  const roundedMove = read(db, 'account.move', rounded.id);
+  const legacyRounded = { ...roundedMove, line_ids: roundedMove.line_ids.map(({ tax_group_id: _group, ...line }) => line) };
+  assert.deepEqual(groups(legacyRounded), [['Old VAT', 10], ['New VAT', 19.97]]);
   for (const lang of ['en', 'ar']) {
     const html = await renderPrintHtml(db, 'account.move', move.id, lang);
     const pdf = extractPdfActualTexts(await generateInvoicePdf(db, move, { lang }));
@@ -2241,7 +2250,7 @@ test('posted tax group snapshots retain booked identity, including legacy journa
   }
 });
 
-test('posted tax detail and totals survive a company rounding method change', () => {
+test('posted tax detail and totals survive a company rounding method change', async () => {
   let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
   const { partner, saleJournal, revAcc } = findFixtures(db, 1);
   const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [
@@ -2253,12 +2262,20 @@ test('posted tax detail and totals survive a company rounding method change', ()
   const journal = structuredClone(move.line_ids);
   const booked = journal.filter((l) => l.tax_name && !l.tax_grid_base && !l.tax_zero).reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
   db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
-  const totals = invoiceTaxTotals(db, move);
-  const detail = documentTaxBreakdown(db, move, move.invoice_line_ids);
+  const refreshed = read(db, 'account.move', inv.id);
+  const totals = invoiceTaxTotals(db, refreshed);
+  const detail = documentTaxBreakdown(db, refreshed, refreshed.invoice_line_ids);
   assert.equal(booked, 0.02);
   assert.equal(totals.tax, booked);
   assert.equal(detail.reduce((s, r) => s + r.amount, 0), booked);
   assert.equal(totals.total, 0.12);
+  assert.equal(refreshed.amount_total, 0.12);
   assert.equal(totals.rounding_amount, 0);
   assert.deepEqual(read(db, 'account.move', inv.id).line_ids, journal);
+  await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => {
+    assert.match(host.textContent, /0\.12/);
+  });
+  const html = await renderPrintHtml(db, 'account.move', inv.id);
+  assert.match(html, /0\.12/);
+  assert.ok(extractPdfActualTexts(await generateInvoicePdf(db, refreshed)).includes('0.12'));
 });

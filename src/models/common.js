@@ -188,6 +188,10 @@ export function total(r, db) {
     if (/configure.*currency/i.test(err?.message)) return null;
     throw err;
   }
+  if (db && r.state === 'posted') {
+    const main = (r.line_ids ?? []).filter((l) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type));
+    if (main.length) return roundCurrency(Math.abs(main.reduce((sum, l) => sum + (l.currency_id ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0)), docCurr);
+  }
   const term = db && r.invoice_payment_term_id && read(db, 'account.payment.term', r.invoice_payment_term_id);
   const mixed = mixedDiscountFactor(term) !== 1;
   const roundingMethod = companyRoundingMethod(db, r?.company_id);
@@ -197,10 +201,6 @@ export function total(r, db) {
     : mixed
       ? roundCurrency(amounts(r.invoice_line_ids, docCurr, { roundingMethod, side }).untaxed + invoiceTaxAmount(r, db, roundingMethod), docCurr)
       : amounts(r.invoice_line_ids, docCurr, { roundingMethod, side }).total;
-  if (r.invoice_cash_rounding_id && r.state === 'posted') {
-    const main = (r.line_ids ?? []).filter((l) => l.name === r.name);
-    if (main.length) return main.some((l) => l.currency_id) ? Math.abs(main.reduce((sum, l) => sum + (Number(l.amount_currency) || 0), 0)) : Math.abs(main.reduce((sum, l) => sum + (Number(l.debit) || 0) + (Number(l.credit) || 0), 0)) || base;
-  }
   const selected = db && r.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', r.invoice_cash_rounding_id) : null;
   const hasTax = selected?.strategy === 'biggest_tax' && (mixed
     ? roundCurrency(invoiceTaxGroups(db, r, roundingMethod).reduce((s, g) => s + g.document_amount, 0), docCurr) !== 0
