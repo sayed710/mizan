@@ -732,15 +732,65 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       };
     });
     const tagKey = (tags) => JSON.stringify([...(tags ?? [])].sort((a, b) => a - b));
-    let expected = [];
+    const legacyGroups = new Map();
     if (bookedTaxLines.some((l) => l.tax_group_id == null)) {
-      try {
-        expected = invoiceLines(db, move).filter((l) => (l.tax_name || l.tax_id != null) && !l.tax_zero && !l.tax_grid_base);
-      } catch (err) {
-        if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      const key = (l) => JSON.stringify([l.account_id, l.tax_id ?? null, l.tax_id == null ? l.tax_name : null, tagKey(l.tax_tag_ids)]);
+      const bookedByKey = new Map();
+      for (const line of bookedTaxLines) {
+        const k = key(line);
+        if (!bookedByKey.has(k)) bookedByKey.set(k, []);
+        bookedByKey.get(k).push(line);
+      }
+      const amount = (l) => docRound(!foreign ? creditSign * ((Number(l.credit) || 0) - (Number(l.debit) || 0)) : (l.currency_id ? creditSign * -(Number(l.amount_currency) || 0) : creditSign * ((Number(l.credit) || 0) - (Number(l.debit) || 0)) / effRate));
+      for (const method of ['round_per_line', 'round_globally']) {
+        let expected;
+        try {
+          expected = invoiceLines(db, move, { roundingMethod: method }).filter((l) => (l.tax_name || l.tax_id != null) && !l.tax_zero && !l.tax_grid_base);
+        } catch (err) {
+          if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+          continue;
+        }
+        if (expected.some((line) => !bookedByKey.has(key(line)))) continue;
+        const methodGroups = new Map();
+        let methodValid = true;
+        for (const [k, booked] of bookedByKey) {
+          const candidates = expected.filter((line) => key(line) === k);
+          if (booked.length !== candidates.length) { methodValid = false; break; }
+          const edges = booked.map((bl) => candidates.map((line, i) => ({ line, i })).filter(({ line }) => amount(bl) === amount(line)
+            && companyRound((Number(bl.credit) || 0) - (Number(bl.debit) || 0)) === companyRound((Number(line.credit) || 0) - (Number(line.debit) || 0))
+            && (bl.tax_base == null || (line.tax_base != null && companyRound(bl.tax_base) === companyRound(line.tax_base)))
+            && (bl.tax_group_id == null || bl.tax_group_id === line.tax_group_id)).map(({ i }) => i));
+          // Test each possible edge against a complete one-to-one matching, rather than
+          // choosing one journal line in isolation when the evidence is ambiguous.
+          const feasible = (forcedRow, forcedColumn) => {
+            const assigned = new Map([[forcedColumn, forcedRow]]);
+            const visit = (row, seen) => edges[row].some((column) => {
+              if (column === forcedColumn || seen.has(column)) return false;
+              seen.add(column);
+              if (!assigned.has(column) || visit(assigned.get(column), seen)) { assigned.set(column, row); return true; }
+              return false;
+            });
+            return booked.every((_, row) => row === forcedRow || visit(row, new Set()));
+          };
+          for (let row = 0; row < booked.length; row += 1) {
+            const groups = new Set();
+            for (const column of edges[row]) {
+              if (!feasible(row, column)) continue;
+              groups.add(candidates[column].tax_group_id ?? null);
+            }
+            if (!groups.size) { methodValid = false; break; }
+            methodGroups.set(booked[row], groups);
+          }
+          if (!methodValid) break;
+        }
+        if (methodValid) {
+          for (const [line, groups] of methodGroups) {
+            if (!legacyGroups.has(line)) legacyGroups.set(line, new Set());
+            for (const group of groups) legacyGroups.get(line).add(group);
+          }
+        }
       }
     }
-    const usedExpected = new Set();
     for (const bl of bookedTaxLines) {
       const compAmt = companyRound(creditSign * ((Number(bl.credit) || 0) - (Number(bl.debit) || 0)));
       const docAmt = docRound(!foreign ? compAmt : (bl.currency_id ? creditSign * -(Number(bl.amount_currency) || 0) : compAmt / effRate));
@@ -751,19 +801,9 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       const matches = bucketed.map((g, i) => ({ g, i })).filter(({ g }) => sameTax(g) && tagKey(g.tax_tag_ids) === blTags);
       let idx = bl.tax_group_id != null ? matches.find(({ g }) => g.tax_group_id === bl.tax_group_id)?.i : undefined;
       if (bl.tax_group_id == null && matches.length) {
-        const candidates = expected.map((line, i) => ({ line, i })).filter(({ line, i }) => !usedExpected.has(i)
-          && line.account_id === bl.account_id && line.tax_id === bl.tax_id && tagKey(line.tax_tag_ids) === blTags
-          && matches.some(({ g }) => g.tax_group_id === line.tax_group_id));
-        const baseMatches = bl.tax_base != null ? candidates.filter(({ line }) => line.tax_base != null && companyRound(line.tax_base) === companyRound(bl.tax_base)) : [];
-        const baseGroups = new Set(baseMatches.map(({ line }) => line.tax_group_id));
-        const exact = candidates.find(({ line }) => docRound(!foreign ? creditSign * ((Number(line.credit) || 0) - (Number(line.debit) || 0)) : creditSign * -(Number(line.amount_currency) || 0)) === docAmt);
-        const choice = (baseGroups.size === 1 ? baseMatches[0] : null) ?? exact ?? (candidates.length === 1 ? candidates[0] : null);
-        if (choice) {
-          usedExpected.add(choice.i);
-          idx = matches.find(({ g }) => g.tax_group_id === choice.line.tax_group_id)?.i;
-        }
-        if (idx == null) idx = matches.find(({ g }) => docRound(g.document_amount * discountFactor - g.bookedDocAmount) === docAmt)?.i;
-        if (idx == null) idx = matches.find(({ g }) => g.bookedDocAmount === 0)?.i;
+        const groups = legacyGroups.get(bl);
+        if (groups?.size === 1) idx = matches.find(({ g }) => (g.tax_group_id ?? null) === [...groups][0])?.i;
+        if (idx == null && matches.length === 1) idx = matches[0].i;
         if (idx == null && matches.length > 1) {
           // The historical allocation is unknowable: keep it visible without attributing it
           // to an already satisfied snapshot group.
@@ -948,7 +988,7 @@ export function invoiceTaxTotals(db, move) {
 }
 
 /** Journal items for a customer invoice / vendor bill in document and company units. */
-export function invoiceLines(db, move) {
+export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = null } = {}) {
   // Customer side for invoices and credit notes; a credit note mirrors the invoice (debits ↔ credits).
   const sale = !['in_invoice', 'in_refund'].includes(move.move_type);
   const refund = ['out_refund', 'in_refund'].includes(move.move_type);
@@ -976,7 +1016,7 @@ export function invoiceLines(db, move) {
     : (validActive(partnerProp) || validActive(company?.[`account_default_${kind}_id`]) || !originCounterpart)
       ? partnerAccount(db, move.partner_id, move.company_id, kind)
       : originCounterpart;
-  const roundingMethod = companyRoundingMethod(db, move.company_id);
+  const roundingMethod = givenRoundingMethod ?? companyRoundingMethod(db, move.company_id);
   // Each group keeps its amount in the document currency beside its company-currency amount: the foreign amount of a
   // journal item is the invoiced one, never reconstructed from the rounded conversion.
   const bases = invoiceBaseGroups(db, move, roundingMethod).map(({ account, amount, base, zero, lines, tags, taxIds, zeroTaxId, distribution }) => [

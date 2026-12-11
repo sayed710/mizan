@@ -2231,6 +2231,14 @@ test('posted tax group snapshots retain booked identity, including legacy journa
   assert.deepEqual(groups(move), [['Old VAT', 10], ['New VAT', 20]]);
   const legacy = { ...move, line_ids: move.line_ids.map(({ tax_group_id: _group, ...line }) => line) };
   assert.deepEqual(groups(legacy), [['Old VAT', 10], ['New VAT', 20]]);
+  const ambiguous = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [
+    { name: 'Old', account_id: revAcc.id, qty: 1, price_unit: 100, ...before },
+    { name: 'New', account_id: revAcc.id, qty: 1, price_unit: 100, ...after },
+  ] }, { company_id: 1 });
+  const ambiguousDb = postMove(ambiguous.db, ambiguous.id);
+  const ambiguousMove = read(ambiguousDb, 'account.move', ambiguous.id);
+  const unknown = { ...ambiguousMove, line_ids: ambiguousMove.line_ids.map(({ tax_group_id: _group, tax_base: _base, ...line }) => line) };
+  assert.deepEqual(groups(unknown), [['Taxes', 20]], 'indistinguishable legacy groups remain unattributed');
   const rounding = create(db, 'account.cash.rounding', { name: 'Round down', rounding: 0.05, rounding_method: 'DOWN', strategy: 'biggest_tax' });
   const rounded = create(rounding.db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_cash_rounding_id: rounding.id, invoice_line_ids: [
     { name: 'Old', account_id: revAcc.id, qty: 1, price_unit: 100, ...before },
@@ -2312,6 +2320,10 @@ test('legacy tax snapshots retain groups when reconstructed amounts cross after 
   const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [line(before), line(before), line(after), line(after), line(after)] }, { company_id: 1 });
   db = postMove(inv.db, inv.id);
   const posted = read(db, 'account.move', inv.id);
+  const forgedGroupLines = posted.line_ids.map((l) => l.tax_id === tax.id && !l.tax_grid_base ? { ...l, tax_group_id: newGroup.id } : l);
+  assert.throws(() => write(db, 'account.move', inv.id, { line_ids: forgedGroupLines }), /posted|edit|draft/i);
+  const forgedGroup = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: forgedGroupLines } : m) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedGroup), { user: read(db, 'res.users', 1) }), /posted|edit|draft/i);
   const legacyLines = posted.line_ids.map(({ tax_group_id: _group, ...item }) => item);
   db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: legacyLines } : m) } };
   db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
@@ -2340,6 +2352,36 @@ test('legacy tax snapshots retain groups when reconstructed amounts cross after 
   assert.deepEqual(invoiceTaxTotals(db, read(db, 'account.move', credit.id)).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.02], ['New VAT', 0.03]]);
   const reset = resetMove(db, credit.id).db;
   assert.deepEqual(invoiceTaxTotals(reset, read(reset, 'account.move', credit.id)).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.01], ['New VAT', 0.02]]);
+});
+
+test('legacy price-included tax groups do not swap when a reconstructed base collides', async () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const oldGroup = create(db, 'account.tax.group', { name: 'Old VAT', sequence: 10 });
+  const newGroup = create(oldGroup.db, 'account.tax.group', { name: 'New VAT', sequence: 20 });
+  const tax = create(newGroup.db, 'account.tax', { name: 'Included VAT', amount: 20, price_include: true, type_tax_use: 'sale', tax_group_id: oldGroup.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  db = tax.db;
+  const before = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  db = write(db, 'account.tax', tax.id, { tax_group_id: newGroup.id, amount: 5 });
+  const after = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  const line = (price, snapshot) => ({ name: 'Included', account_id: revAcc.id, qty: 1, price_unit: price, ...snapshot });
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [line(0.05, before), line(0.05, before), line(0.05, before), line(0.13, after)] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const posted = read(db, 'account.move', inv.id);
+  const legacyLines = posted.line_ids.map(({ tax_group_id: _group, ...item }) => item);
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: legacyLines } : m) } };
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const legacy = read(db, 'account.move', inv.id);
+  assert.deepEqual(invoiceTaxTotals(db, legacy).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.03], ['New VAT', 0.01]]);
+  await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => {
+    assert.match(host.textContent, /Old VAT.*0\.03.*New VAT.*0\.01/);
+  });
+  const html = await renderPrintHtml(db, 'account.move', inv.id);
+  assert.match(html, /Old VAT<\/dt><dd>[^<]*0\.03/);
+  assert.match(html, /New VAT<\/dt><dd>[^<]*0\.01/);
+  const pdf = extractPdfActualTexts(await generateInvoicePdf(db, legacy));
+  assert.match(pdf, /Old VAT[\s\S]*0\.03[\s\S]*New VAT[\s\S]*0\.01/);
 });
 
 test('foreign credit note verification and words use posted document amounts and draft fallback', async () => {
