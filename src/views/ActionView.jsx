@@ -25,6 +25,7 @@ import { analyticPlanFilters, activeRootPlans } from '../models/analyticplus.js'
 import { pageWindow } from './paging.js';
 import { statementImportJournalChoices, withSelectedStatementJournal } from '../models/statements.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
+import { propertyFilters, propertyListFields } from '../properties.js';
 
 export { actionRecords } from '../companyView.js';
 
@@ -59,22 +60,26 @@ export function ActionView({ leaf, base, params }) {
   const baseFilters = leaf.filters ?? def.filters;
   const selectablePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db) : [];
   const planFields = leaf.key === 'analytic-items' ? Object.fromEntries(activeRootPlans(db).map((plan) => { const key = `analytic_plan_${plan.id}`; return [key, analyticPlanField(db, key)]; })) : {};
+  const propFields = propertyListFields(db, model);
+  const propFilterGroups = propertyFilters(db, model);
+  const propGroupBys = Object.entries(propFields).filter(([, f]) => !['text', 'tags'].includes(f.type)).map(([k]) => k);
   const baseGroupBys = leaf.groupBys ?? def.groupBys ?? [];
   const groupBys = leaf.key === 'analytic-items'
     ? [...new Set([...baseGroupBys.flatMap((key) => (key === 'account_id' ? ['analytic_line_account'] : [key])), 'analytic_line_account', ...Object.keys(planFields)])]
-    : [...baseGroupBys, ...Object.keys(planFields)];
+    : [...baseGroupBys, ...Object.keys(planFields), ...propGroupBys];
   const baseList = leaf.list ?? def.list;
   const listCols = leaf.key === 'analytic-items' ? baseList.flatMap((key) => key === 'account_id' ? Object.keys(planFields) : [key]) : baseList;
-  const optionalList = leaf.optionalList ?? def.optionalList ?? [];
+  const optionalList = [...(leaf.optionalList ?? def.optionalList ?? []), ...Object.keys(propFields)];
   const searchFields = leaf.searchFields ?? def.searchFields ?? null;
   const listLabels = leaf.listLabels ?? def.listLabels ?? null;
-  const listFields = { ...(leaf.listFields ?? def.listFields ?? {}), ...(leaf.key === 'analytic-items' ? { analytic_line_account: analyticPlanField(db, 'analytic_line_account') } : {}), ...planFields };
+  const listFields = { ...(leaf.listFields ?? def.listFields ?? {}), ...(leaf.key === 'analytic-items' ? { analytic_line_account: analyticPlanField(db, 'analytic_line_account') } : {}), ...planFields, ...propFields };
   const listDecoration = leaf.listDecoration ?? def.listDecoration ?? null;
-  const groupByLabels = { ...(leaf.key === 'analytic-items' ? { analytic_line_account: 'Analytic Account' } : {}), ...(leaf.groupByLabels ?? def.groupByLabels ?? {}), ...Object.fromEntries(Object.entries(planFields).map(([key, field]) => [key, field.label])) };
+  const groupByLabels = { ...(leaf.key === 'analytic-items' ? { analytic_line_account: 'Analytic Account' } : {}), ...(leaf.groupByLabels ?? def.groupByLabels ?? {}), ...Object.fromEntries(Object.entries(planFields).map(([key, field]) => [key, field.label])), ...Object.fromEntries(Object.entries(propFields).map(([key, field]) => [key, field.label])) };
   // ?filter=<id> (repeatable) preselects the model's named filters, e.g. links from dashboard tiles.
   const urlFilters = params.getAll('filter').filter(
     (id) => (baseFilters ?? []).flat().some((f) => f.id === id)
       || selectablePlanFilters.some((f) => f.id === id)
+      || propFilterGroups.flat().some((f) => f.id === id)
       || (leaf.key === 'analytic-items' && /^analytic-plan-(?:\d+|account-\d+-\d+)$/.test(id)),
   );
   const [search, setSearch] = useState(() => {
@@ -83,7 +88,8 @@ export function ActionView({ leaf, base, params }) {
     return { ...initial, filters: urlFilters.length ? urlFilters : defaultFilters, groupBy: leaf.key === 'analytic-items' ? ['analytic_line_account'] : (leaf.groupBy ?? []) };
   });
   const activePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db, search.filters) : [];
-  const filters = activePlanFilters.length ? [...(baseFilters ?? []), activePlanFilters] : baseFilters;
+  const extraFilterGroups = [...(activePlanFilters.length ? [activePlanFilters] : []), ...propFilterGroups];
+  const filters = extraFilterGroups.length ? [...(baseFilters ?? []), ...extraFilterGroups] : baseFilters;
   const relField = uploadType ? search.rel?.field : null;
   const journalRel = relField === 'journal_id' ? search.rel : null;
   const companyRel = relField === 'company_id' ? search.rel : null;
@@ -183,9 +189,11 @@ export function ActionView({ leaf, base, params }) {
   };
   const importCsv = (file) => importModelFile(model, importDefaults, file, listLabels);
   const allowedGroupBys = new Set(groupBys);
+  const propPrefixes = Object.keys(def.fields).filter((k) => def.fields[k]?.type === 'properties').map((k) => `${k}.`);
+  const isDynamicPropKey = (key) => propPrefixes.some((p) => key.startsWith(p));
   const groupBy = leaf.key === 'analytic-items'
     ? search.groupBy.filter((key) => allowedGroupBys.has(key))
-    : search.groupBy.filter((key) => !/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key]));
+    : search.groupBy.filter((key) => (!/^analytic_plan_\d+$/.test(key) || Boolean(planFields[key])) && (!isDynamicPropKey(key) || allowedGroupBys.has(key)));
   const kanbanGroup = groupBy[0] ?? def.kanban?.groupBy;
   const win = pageWindow(records.length, offset);
   const paged = (view === 'list' && !groupBy.length) || (view === 'kanban' && !kanbanGroup);
@@ -394,7 +402,7 @@ export function ActionView({ leaf, base, params }) {
   return (
     <main className="action" onDragOver={(e) => { if (canUpload && e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={(e) => { if (canUpload && e.dataTransfer.files.length) { e.preventDefault(); moveUpload.upload(e.dataTransfer.files); } }}>
       <ControlPanel model={model} title={leaf.label} newHref={newHref} base={`${base}?${relQ.slice(1)}`.replace(/\?$/, '')}
-        view={view} search={leaf.key === 'analytic-items' ? { ...search, groupBy } : search} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
+        view={view} search={{ ...search, groupBy }} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}

@@ -168,9 +168,9 @@ export function importCsvRows(db, model, defaults, rows, listLabels = null) {
         });
         vals[key] = cleanValue(field, normalizedLines, field.label);
       }
-      else if (['json', 'distribution'].includes(field.type)) {
+      else if (['json', 'distribution', 'properties', 'properties_definition'].includes(field.type)) {
         if (!raw) {
-          vals[key] = {};
+          vals[key] = field.type === 'properties_definition' ? [] : {};
           return;
         }
         vals[key] = cleanValue(field, parseJsonCell(raw, field.label), field.label);
