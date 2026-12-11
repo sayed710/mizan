@@ -4,11 +4,13 @@ const keyOf = (line) => line?.id != null ? `id:${line.id}` : `code:${line?.code 
 
 /** Evaluate balance for the selected period and whole company scope, independently of displayed columns and buckets. */
 export function budgetActuals(db, report, period, options = {}) {
+  const diagnostics = [];
   const result = compareConfigurableReport(db, report, [period], period, null, {
-    ...options, reportColumns: [], hideZeroLines: false, includeZeroRows: true, deferHideIfZero: true,
+    ...options, reportColumns: [], hideZeroLines: false, includeZeroRows: true, deferHideIfZero: true, allowUndefinedRatios: true, ratioDiagnostics: diagnostics,
   });
   const expressions = db.records?.['account.report.expression'] ?? [];
   const values = new Map();
+  values.diagnostics = diagnostics;
   for (const line of result.rows) {
     const expression = expressions.find((item) => item.report_line_id === line.id && item.label === 'balance');
     const supported = line.id == null || (expression && (expression.figure_type ?? 'monetary') === 'monetary');

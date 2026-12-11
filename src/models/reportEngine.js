@@ -332,19 +332,29 @@ export function evaluateStoredReport(db, report, period, options = {}) {
       const text = String(expr.formula);
       const unwrapped = isNonBalanceCol ? /^-\((.*)\)$/.exec(text) : null;
       const exprText = unwrapped ? unwrapped[1] : text;
-      const { value: evaluatedValue, linear } = evaluateAggregation(
+      let evaluated;
+      try {
+        evaluated = evaluateAggregation(
         exprText,
         (ref) => {
           const refExpr = lookup.get(ref);
           if (!refExpr) throw new Error(`Unknown report expression: ${ref}`);
           const refValue = evaluate(refExpr);
+          if (refValue == null) throw new Error('Division by zero');
           const refLinear = needAccounts && rawAccountMemo.has(refExpr.id)
             ? { constVal: 0, terms: new Map([[refExpr.id, 1]]) }
             : null;
           return { value: refValue, linear: refLinear };
         },
         needAccounts,
-      );
+        );
+      } catch (error) {
+        if (!options.allowUndefinedRatios || error.message !== 'Division by zero') throw error;
+        options.ratioDiagnostics?.push({ expressionId: expr.id, message: error.message });
+        memo.set(expr.id, null);
+        return null;
+      }
+      const { value: evaluatedValue, linear } = evaluated;
       value = evaluatedValue;
       if (needAccounts) {
         if (!linear || Math.abs(linear.constVal) >= 1e-12) {

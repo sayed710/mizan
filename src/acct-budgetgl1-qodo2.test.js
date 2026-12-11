@@ -8,15 +8,73 @@ import { budgetLineResolver, lineAccountType } from './models/budget-lines.js';
 import { budgetActualFor, budgetActuals } from './models/budget-actuals.js';
 import { financialBudgetColumns } from './models/financial-budget.js';
 import { findStatementReport } from './models/statementReports.js';
-import { compareConfigurableReport } from './models/configurableReports.js';
+import { compareConfigurableReport, configurableReportLegacy } from './models/configurableReports.js';
 import { postEntry } from './models/ledger.js';
 import { buildReportTable } from '../server/reportTables.js';
 import { register } from 'node:module';
+import { readFileSync } from 'node:fs';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 const period = { from: '2026-01-01', to: '2026-12-31' };
 const account = (db, type, company = 1) => search(db, 'account.account').find((a) => a.account_type === type && accountInCompany(a, company));
+
+test('legacy branch actuals use owner reporting currency', async () => {
+  let db = seed();
+  db = { ...db, records: { ...db.records, 'account.move': [], 'account.move.line': [] } };
+  const eur = search(db, 'res.currency').find((currency) => currency.name === 'EUR');
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2025-01-01', rate: 0.5, company_id: null }] });
+  const branch = createCompany(db, { name: 'Legacy euro', currency_id: eur.id }); db = branch.db;
+  db = setCompanies(db, { current: 1, allowed: [1, branch.id] });
+  const income = account(db, 'income', branch.id);
+  const cash = account(db, 'asset_cash', branch.id);
+  db = postEntry(db, { journal: 'MISC', company: branch.id, date: '2026-03-01', lines: [{ account_id: income.id, credit: 100 }, { account_id: cash.id, debit: 100 }] }).db;
+  const created = create(db, 'account.report', { name: 'Legacy', company_id: 1, filter_budgets: true, line_ids: [{ code: 'REV', name: 'Revenue', formula: 'type:income', sign: -1 }] }); db = created.db;
+  const report = { ...created.record, ...db.records['account.report'].find((item) => item.id === created.id) };
+  db = { ...db, records: { ...db.records, 'account.report.line': db.records['account.report.line'].filter((line) => line.report_id !== created.id) } };
+  const data = configurableReportLegacy(db, report, period, null, { companyIds: [branch.id], reportingCompanyId: 1 });
+  assert.equal(data.rows[0].values[0], 200);
+  const budget = create(db, 'account.report.budget', { name: 'Legacy branch plan', company_id: branch.id }); db = budget.db;
+  db = create(db, 'account.report.budget.item', { budget_id: budget.id, account_id: income.id, date: '2026-01-01', amount: -100 }).db;
+  const group = create(db, 'account.report.horizontal.group', { name: 'Legacy branch group', company_id: 1, report_ids: [created.id], rule_ids: [{ field: 'company', company_ids: [branch.id] }] }); db = group.db;
+  const table = buildReportTable(db, { report: 'configurable', reportId: created.id, companyIds: [1, branch.id], groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] });
+  assert.equal(table.rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '100%');
+  const shown = compareConfigurableReport(db, report, [period], period, group.record ?? db.records['account.report.horizontal.group'].find((item) => item.id === group.id), { companyIds: [1, branch.id], reportingCompanyId: 1 });
+  shown.budgetActuals = budgetActuals(db, report, period, { companyIds: [branch.id], reportingCompanyId: 1 });
+  const [column] = financialBudgetColumns(db, { budgetIds: [budget.id], period, companyIds: [branch.id], reportingCompanyId: 1 });
+  const resolver = budgetLineResolver({ db, filteredDb: db, report, period, rows: shown.rows, companyIds: [branch.id] });
+  const { configurableReportExportRows } = await import('./views/ConfigurableReport.jsx');
+  const spreadsheet = configurableReportExportRows(shown, new Set(), 'decimals', { budgetColumns: [column], budgetAmountForLine: resolver.amountForLine });
+  assert.equal(spreadsheet.find((row) => row[0].trim() === 'Revenue').at(-1), '100%');
+  const { setupDom, find } = await import('./test-support/dom.js');
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const store = await import('./store.js');
+  await store.initStore(); await store.commit(db);
+  const host = makeEl('div'); host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const props = (node) => node?.[Object.keys(node).find((key) => key.startsWith('__reactProps$'))];
+  try {
+    const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+    await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { id: created.id })));
+    const groups = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Horizontal Group');
+    await React.act(async () => props(groups).onChange({ target: { value: String(group.id) } }));
+    const budgets = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
+    await React.act(async () => props(budgets).onChange({ target: { selectedOptions: [{ value: `fin:${budget.id}` }] } }));
+    assert.ok(find(host, (node) => node.tagName === 'TR' && node.textContent.includes('Revenue')).textContent.includes('100%'));
+  } finally { await React.act(async () => root.unmount()); }
+  db = postEntry(db, { journal: 'MISC', company: branch.id, date: '2026-04-01', lines: [{ account_id: income.id, debit: 40 }, { account_id: cash.id, credit: 40 }] }).db;
+  db = postEntry(db, { journal: 'MISC', company: branch.id, state: 'draft', date: '2026-05-01', lines: [{ account_id: income.id, credit: 40 }, { account_id: cash.id, debit: 40 }] }).db;
+  const request = { report: 'configurable', reportId: created.id, companyIds: [1, branch.id], groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] };
+  assert.equal(buildReportTable(db, request).rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '60%');
+  assert.equal(buildReportTable(db, { ...request, includeUnposted: true }).rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '100%');
+});
+
+test('custom grouped PDF request carries the allowed company scope', () => {
+  const source = readFileSync(new URL('./views/ConfigurableReport.jsx', import.meta.url), 'utf8');
+  assert.match(source, /!statementKind && group \? \[reportCompany, \.\.\.companies\.map\(\(company\) => company\.id\)/);
+});
 
 test('fixed adjustments do not invent account-level budget details', () => {
   const db = seed();
@@ -110,7 +168,7 @@ test('invalid budget formulas surface instead of becoming blank cells', () => {
   assert.throws(() => lineAccountType({ expression: { engine: 'domain', formula: '{' } }), SyntaxError);
 });
 
-test('screen and PDF surface an ungrouped actuals evaluation failure', async () => {
+test('undefined ungrouped ratio preserves independent attainment in screen and PDF', async () => {
   let db = seed();
   db = { ...db, records: { ...db.records, 'account.move': [], 'account.move.line': [] } };
   const expense = account(db, 'expense');
@@ -121,7 +179,7 @@ test('screen and PDF surface an ungrouped actuals evaluation failure', async () 
     db = postEntry(db, { journal: 'MISC', company: 1, date: '2026-03-01', lines: [{ account_id: expense.id, partner_id: partner, debit: value > 0 ? value : 0, credit: value < 0 ? -value : 0 }, { account_id: cash.id, partner_id: partner, debit: value < 0 ? -value : 0, credit: value > 0 ? value : 0 }] }).db;
   }
   const report = findStatementReport(db, 'pnl', 1);
-  for (const [code, engine, formula] of [['D', 'domain', '[["account_type","=","expense"]]'], ['R', 'aggregation', 'D.balance / D.balance']]) {
+  for (const [code, engine, formula] of [['D', 'domain', '[["account_type","=","expense"]]'], ['R', 'aggregation', 'D.balance / D.balance'], ['RDEP', 'aggregation', 'R.balance + D.balance']]) {
     const line = create(db, 'account.report.line', { report_id: report.id, name: code, code }); db = line.db;
     db = create(db, 'account.report.expression', { report_line_id: line.id, label: 'balance', engine, formula, subformula: 'sum', date_scope: 'strict_range' }).db;
   }
@@ -129,7 +187,11 @@ test('screen and PDF surface an ungrouped actuals evaluation failure', async () 
   const budget = create(db, 'account.report.budget', { name: 'Failure plan', company_id: 1 }); db = budget.db;
   db = create(db, 'account.report.budget.item', { budget_id: budget.id, account_id: expense.id, date: '2026-01-01', amount: 100 }).db;
   assert.doesNotThrow(() => buildReportTable(db, { report: 'pnl', reportId: report.id, companyId: 1, groupId: group.id, ...period }));
-  assert.throws(() => buildReportTable(db, { report: 'pnl', reportId: report.id, companyId: 1, groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] }), /Division by zero/);
+  const table = buildReportTable(db, { report: 'pnl', reportId: report.id, companyId: 1, groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] });
+  assert.equal(table.rows.find((row) => row.cells[0] === 'D').cells.at(-1), '0%');
+  assert.equal(table.rows.find((row) => row.cells[0] === 'R').cells.at(-1), '');
+  assert.equal(table.rows.find((row) => row.cells[0] === 'RDEP').cells.at(-1), '');
+  assert.ok(budgetActuals(db, report, period, { companyIds: [1] }).diagnostics.some((item) => item.message === 'Division by zero'));
   const { setupDom, find } = await import('./test-support/dom.js');
   const { makeEl } = setupDom();
   const React = await import('react');
@@ -149,8 +211,8 @@ test('screen and PDF surface an ungrouped actuals evaluation failure', async () 
     await React.act(async () => props(selector).onChange({ target: { value: String(group.id) } }));
     const budgets = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
     await React.act(async () => props(budgets).onChange({ target: { selectedOptions: [{ value: `fin:${budget.id}` }] } }));
-    assert.ok(find(host, (node) => props(node)?.role === 'alert' && node.textContent.includes('Division by zero')));
-    assert.ok(logged.some((args) => String(args[0]).includes('Could not compute the budget actuals')));
+    assert.ok(!find(host, (node) => props(node)?.role === 'alert' && node.textContent.includes('Division by zero')));
+    assert.ok(!logged.some((args) => String(args[0]).includes('Could not compute the budget actuals')));
   } finally {
     console.error = previousError;
     await React.act(async () => root.unmount());

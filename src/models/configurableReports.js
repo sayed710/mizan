@@ -590,6 +590,7 @@ export function configurableReportLegacy(db, report, period, group = null, optio
   const evalDb = companies.length === 1 && db?.settings?.current_company_id !== companies[0]
     ? { ...db, settings: { ...db.settings, current_company_id: companies[0] } }
     : db;
+  const reportingDb = options.reportingCompanyId == null ? evalDb : { ...evalDb, settings: { ...evalDb.settings, current_company_id: options.reportingCompanyId } };
   const analyticIds = options?.analyticAccountIds;
   const reviewMode = reportReviewMode(period, options);
   const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
@@ -611,16 +612,22 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     if (needDebitCredit) {
       for (const item of weightedItems) {
         const entry = debitCreditByAccount.get(item.account_id) ?? { debit: 0, credit: 0 };
-        entry.debit += reportingBookedAmount(evalDb, item, Number(item.debit) || 0);
-        entry.credit += reportingBookedAmount(evalDb, item, Number(item.credit) || 0);
+        entry.debit += reportingBookedAmount(reportingDb, item, Number(item.debit) || 0);
+        entry.credit += reportingBookedAmount(reportingDb, item, Number(item.credit) || 0);
         debitCreditByAccount.set(item.account_id, entry);
+      }
+    }
+    const earnings = needEarnings ? computeEarningsSummary(reportingDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate, cashBasis }) : null;
+    if (earnings && reportingDb !== evalDb) {
+      for (const rows of Object.values(earnings.accounts)) {
+        for (const row of rows) row.account = read(evalDb, 'account.account', row.account.id);
       }
     }
     return {
       bucket,
-      accountRows: balances(evalDb, weightedItems),
+      accountRows: balances(reportingDb, weightedItems).map((row) => ({ ...row, account: read(evalDb, 'account.account', row.account.id) })),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate, cashBasis }) : null,
+      earnings,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));
@@ -744,7 +751,7 @@ export function configurableReport(db, report, period, group = null, options = {
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const evalColumns = hasReportColumns ? ['balance'] : columns;
   const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: options.analyticAccountIds }) : [{ key: 'all', label: '', weight: () => 1 }];
-  const evalOptions = { companyIds: companies, reportingCompanyId: options.reportingCompanyId, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true };
+  const evalOptions = { companyIds: companies, reportingCompanyId: options.reportingCompanyId, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true, allowUndefinedRatios: options.allowUndefinedRatios, ratioDiagnostics: options.ratioDiagnostics };
   const caches = buckets.map(() => new Map());
   const evaluated = buckets.map((bucket, index) => evalColumns.map((column, colIdx) => evaluateStoredReport(db, report, period, { ...evalOptions, column, itemCache: caches[index], weight: group ? bucket.weight : null, skipValidation: index > 0 || colIdx > 0 })));
   const rawLines = evaluated[0]?.[0] ?? evaluateStoredReport(db, report, period, evalOptions);

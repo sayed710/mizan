@@ -644,7 +644,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   // The server builds the same rows the screen shows, from the same model functions and filters.
   const pdfKind = statementKind ?? (['pnl', 'balance'].includes(report.kind) ? report.kind : 'configurable');
   // The "All companies" selection aggregates the same companies the screen shows.
-  const pdfCompanyIds = statementKind && selectedCompany === 'all' ? [primaryCompanyId, ...companyIds.filter((id) => id !== primaryCompanyId)] : null;
+  const pdfCompanyIds = !statementKind && group ? [reportCompany, ...companies.map((company) => company.id).filter((id) => id !== reportCompany)] : statementKind && selectedCompany === 'all' ? [primaryCompanyId, ...companyIds.filter((id) => id !== primaryCompanyId)] : null;
   const downloadPdf = async () => {
     if (!pdfKind || !data) return;
     setPdfBusy(true);
