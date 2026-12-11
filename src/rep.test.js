@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, write } from './orm.js';
 import { seed } from './seed.js';
-import { postMove, releaseCashBasis, payWithDiscount } from './models/accounting.js';
+import { postMove, releaseCashBasis, payWithDiscount, payMove } from './models/accounting.js';
 import { taxSnapshot } from './models/taxes.js';
 import { accountId } from './models/ledger.js';
 import { models } from './models/index.js';
@@ -161,4 +161,30 @@ test('expense posts both signed tax rows and their grids', () => {
   const grids = taxesByGrid(db, period);
   assert.equal(grids.find((grid) => grid.id === positive.id).tax, 10);
   assert.equal(grids.find((grid) => grid.id === negative.id).tax, -10);
+});
+
+
+test('signed cash-basis rows survive partial and final payment through sync', () => {
+  const base = seed();
+  const positive = accountId(base, '251000');
+  const negative = create(base, 'account.account', { name: 'Signed sync tax', code: 'SYNC-REV', account_type: 'liability_current', company_id: 1 });
+  const rows = [
+    { repartition_type: 'base', factor_percent: 100, account_id: null, tag_ids: [] },
+    { repartition_type: 'tax', factor_percent: 100, account_id: positive, tag_ids: [] },
+    { repartition_type: 'tax', factor_percent: -100, account_id: negative.id, tag_ids: [] },
+  ];
+  const tax = create(negative.db, 'account.tax', { name: 'Signed sync cash', type_tax_use: 'sale', amount: 10, tax_exigibility: 'on_payment', cash_basis_transition_account_id: accountId(base, '251100'), invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows });
+  for (const type of ['out_invoice', 'out_refund']) {
+    const doc = create(tax.db, 'account.move', { move_type: type, partner_id: 1, invoice_date: '2026-06-01', invoice_line_ids: [{ qty: 1, price_unit: 100, ...taxSnapshot(read(tax.db, 'account.tax', tax.id)) }] });
+    const posted = postMove(doc.db, doc.id);
+    const partial = payMove(posted, doc.id, 50, '2026-06-02');
+    assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, partial), { isAdmin: true }));
+    const paid = payMove(partial, doc.id, 50, '2026-06-03');
+    const releases = paid.records['account.move'].filter((move) => move.cash_basis_origin_move_id === doc.id);
+    const sum = (account) => releases.flatMap((move) => move.line_ids).filter((line) => line.account_id === account).reduce((total, line) => total + (line.credit || 0) - (line.debit || 0), 0);
+    const sign = type === 'out_invoice' ? 1 : -1;
+    assert.equal(sum(positive), 10 * sign);
+    assert.equal(sum(negative.id), -10 * sign);
+    assert.doesNotThrow(() => applyDiff(partial, diffDb(partial, paid), { isAdmin: true }));
+  }
 });

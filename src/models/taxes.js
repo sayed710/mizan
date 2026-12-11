@@ -159,9 +159,15 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
   };
   if (tax.amount_type === 'group') {
     const children = db
-      ? expandTaxIds(db, [tax.id], fpId)
-      : Array.isArray(tax.children_taxes) ? tax.children_taxes : [];
-    return { ...base, tax_breakdown: children.map((c) => taxSnapshot(c, db, null, companyId)) };
+      ? expandTaxIdsWithGroup(db, [tax.id], fpId)
+      : Array.isArray(tax.children_taxes) ? tax.children_taxes.map((c) => ({ tax: c, group_tax_id: tax.id })) : [];
+    return {
+      ...base,
+      tax_breakdown: children.map(({ tax: c, group_tax_id }) => ({
+        ...taxSnapshot(c, db, null, companyId),
+        ...(group_tax_id ? { group_tax_id } : {}),
+      })),
+    };
   }
   return base;
 };
@@ -239,11 +245,11 @@ export function mapAccount(db, fpId, accountId) {
   return rule?.account_dest_id ?? accountId;
 }
 
-/** Expand tax IDs (including group taxes and fiscal position mappings) into flat sorted component tax records at selection time. */
-export function expandTaxIds(db, taxIds = [], fpId = null) {
+/** Expand tax IDs (including group taxes and fiscal position mappings) into `{ tax, group_tax_id }` entries in evaluation order. */
+export function expandTaxIdsWithGroup(db, taxIds = [], fpId = null) {
   if (!db) return [];
   const seen = new Set();
-  const flatten = (ids, map = Boolean(fpId)) => {
+  const flatten = (ids, map = Boolean(fpId), parentGroupId = null) => {
     const recs = ids
       .filter(Boolean)
       .flatMap((id) => {
@@ -258,14 +264,27 @@ export function expandTaxIds(db, taxIds = [], fpId = null) {
       if (t.amount_type === 'group') {
         if (seen.has(t.id)) continue;
         seen.add(t.id);
-        out.push(...flatten(t.children_tax_ids ?? [], map && !remapped));
+        out.push(...flatten(t.children_tax_ids ?? [], map && !remapped, parentGroupId ?? t.id));
       } else {
-        out.push(t);
+        out.push({ tax: t, group_tax_id: parentGroupId });
       }
     }
     return out;
   };
   return flatten(taxIds);
+}
+
+/** Snapshots of the component taxes behind `ids`; children of a group tax carry that group in `group_tax_id`. */
+export function taxBreakdown(db, ids = [], fpId = null, companyId = null) {
+  return expandTaxIdsWithGroup(db, ids, fpId).map(({ tax, group_tax_id }) => ({
+    ...taxSnapshot(tax, db, null, companyId),
+    ...(group_tax_id ? { group_tax_id } : {}),
+  }));
+}
+
+/** Expand tax IDs (including group taxes and fiscal position mappings) into flat sorted component tax records at selection time. */
+export function expandTaxIds(db, taxIds = [], fpId = null) {
+  return expandTaxIdsWithGroup(db, taxIds, fpId).map((entry) => entry.tax);
 }
 
 /** Resolve the sequence of component tax descriptors strictly from the line's stored tax snapshot (never reading account.tax from db). */
@@ -277,6 +296,7 @@ export function resolveLineTaxes(l) {
   if (l.tax_id || l.tax_name || (Number(l.tax) || 0) !== 0 || l.tax_cash_basis || l.tax_is_withholding || l.invoice_repartition_line_ids?.length || l.refund_repartition_line_ids?.length) {
     return [{
       tax_id: l.tax_id ?? null,
+      ...(l.group_tax_id != null ? { group_tax_id: l.group_tax_id } : {}),
       tax: Number(l.tax) || 0,
       tax_type: l.tax_type || 'percent',
       tax_include: !!l.tax_include,
@@ -420,11 +440,14 @@ export function mapTaxIds(db, sourceIds, fpId, companyId = null) {
   if (mapped.length <= 1) {
     return { ...taxSnapshot(read(db, 'account.tax', mapped[0]), db, remapped ? null : fpId, companyId), ...source };
   }
-  const expanded = expandTaxIds(db, mapped);
+  const expanded = expandTaxIdsWithGroup(db, mapped);
   return {
     ...taxSnapshot(read(db, 'account.tax', mapped[0]), db, null, companyId),
     tax_ids: mapped,
-    tax_breakdown: expanded.map((t) => taxSnapshot(t, db, null, companyId)),
+    tax_breakdown: expanded.map(({ tax: t, group_tax_id }) => ({
+      ...taxSnapshot(t, db, null, companyId),
+      ...(group_tax_id ? { group_tax_id } : {}),
+    })),
     ...source,
   };
 }
@@ -624,6 +647,20 @@ export function computeLineTaxes(l, { currency = null, roundingMethod = null, si
   return { untaxed: base0, tax: totalTax, total, taxes };
 }
 
+/** Round each tax as a whole and distribute its residual across its originator buckets. */
+export function roundOriginatorTaxAmounts(groups, currency, roundingMethod) {
+  if (roundingMethod !== 'round_globally') return groups.map((group) => roundCurrency(group.document_amount, currency));
+  const running = new Map();
+  return groups.map((group) => {
+    const key = JSON.stringify([group.account_id ?? null, group.tax_id ?? null, group.tax_name ?? '', group.tax_tag_ids ?? []]);
+    const prior = running.get(key) ?? { raw: 0, rounded: 0 };
+    const raw = prior.raw + group.document_amount;
+    const rounded = roundCurrency(raw, currency);
+    running.set(key, { raw, rounded });
+    return roundCurrency(rounded - prior.rounded, currency);
+  });
+}
+
 /** Tax and base per (account, tax) in company currency; `accountOf(line)` picks each line's tax account. */
 export function taxGroups(lines, accountOf, rate = 1, documentCurrency = null, companyCurrency = null, { roundingMethod = null, taxFilter = () => true, side = 'invoice' } = {}) {
   const by = new Map();
@@ -638,18 +675,22 @@ export function taxGroups(lines, accountOf, rate = 1, documentCurrency = null, c
         const tax_name = taxLabel(t);
         const invoice_label = taxInvoiceLabel(t);
         const tax_id = t.tax_id ?? null;
+        const group_tax_id = t.group_tax_id ?? null;
         const tax_group_id = t.tax_group_id ?? null;
         const tax_tag_ids = [...(row.tag_ids ?? [])].sort((a, b) => a - b);
-        const key = `${account_id}|${tax_id ?? `label:${tax_name}`}|${tax_group_id ?? ''}|${tax_tag_ids.join(',')}`;
-        const g = by.get(key) ?? { account_id, tax_id, tax_group_id, tax_name, invoice_label, tax_tag_ids, document_base: 0, document_amount: 0 };
+        const key = `${account_id}|${tax_id ?? `label:${tax_name}`}|${group_tax_id ?? ''}|${tax_group_id ?? ''}|${tax_tag_ids.join(',')}`;
+        const g = by.get(key) ?? { account_id, tax_id, group_tax_id, tax_group_id, tax_name, invoice_label, tax_tag_ids, document_base: 0, document_amount: 0 };
         by.set(key, { ...g, document_base: g.document_base + base, document_amount: g.document_amount + amount });
       }
     }
   }
-  return [...by.values()].map(({ document_base, document_amount, ...group }) => {
-    const tax = roundCurrency(document_amount, documentCurrency);
+  const groups = [...by.values()];
+  const roundedAmounts = roundOriginatorTaxAmounts(groups, documentCurrency, roundingMethod);
+  const companyAmounts = roundOriginatorTaxAmounts(groups.map((group, index) => ({ ...group, document_amount: roundedAmounts[index] / rate })), companyCurrency, 'round_globally');
+  return groups.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
+    const tax = roundedAmounts[index];
     const base = roundCurrency(document_base, documentCurrency);
-    return { ...group, amount: roundCurrency(tax / rate, companyCurrency), base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
+    return { ...group, amount: companyAmounts[index], base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
   });
 }
 
@@ -705,10 +746,11 @@ export function cashBasisGroups(lines, rate = 1, documentCurrency = null, compan
         const rawAccount = row.account_id ? (options.mapAccount ? options.mapAccount(row.account_id) : row.account_id) : null;
         const account_id = rawAccount ?? (explicit ? options.lineAccount?.(l) : null) ?? null;
         const tax_id = t.tax_id ?? null;
+        const group_tax_id = t.group_tax_id ?? null;
         const tax_tag_ids = [...(row.tag_ids ?? [])].sort((x, y) => x - y);
         const use_in_tax_closing = row.use_in_tax_closing === true;
-        const key = `${account_id}|${tax_id ?? ''}|${tax_tag_ids.join(',')}|${use_in_tax_closing}`;
-        const g = byTax.get(key) ?? { account_id, tax_id, tax_name: taxLabel(t), tax_tag_ids, use_in_tax_closing, cash_basis: true, document_base: 0, document_amount: 0 };
+        const key = `${account_id}|${tax_id ?? ''}|${group_tax_id ?? ''}|${tax_tag_ids.join(',')}|${use_in_tax_closing}`;
+        const g = byTax.get(key) ?? { account_id, tax_id, group_tax_id, tax_name: taxLabel(t), tax_tag_ids, use_in_tax_closing, cash_basis: true, document_base: 0, document_amount: 0 };
         byTax.set(key, { ...g, document_base: g.document_base + base, document_amount: g.document_amount + amount });
       }
     }
@@ -732,11 +774,13 @@ export function cashBasisGroups(lines, rate = 1, documentCurrency = null, compan
       }
     }
   }
-  const taxes = [...byTax.values()].map(({ document_base, document_amount, ...group }) => {
-    const tax = roundCurrency(document_amount, documentCurrency);
+  const taxGroupsForRelease = [...byTax.values()];
+  const roundedAmounts = roundOriginatorTaxAmounts(taxGroupsForRelease, documentCurrency, options.roundingMethod);
+  const companyAmounts = roundOriginatorTaxAmounts(taxGroupsForRelease.map((group, index) => ({ ...group, document_amount: roundedAmounts[index] / rate })), companyCurrency, 'round_globally');
+  const taxes = taxGroupsForRelease.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
     const base = roundCurrency(document_base, documentCurrency);
-    return { ...group, amount: roundCurrency(tax / rate, companyCurrency), base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
-  }).filter((g) => g.amount || g.base);
+    return { ...group, amount: companyAmounts[index], base: roundCurrency(base / rate, companyCurrency), document_amount: roundedAmounts[index], raw_document_amount: _documentAmount };
+  });
   const bases = [...byBase.values()].map(({ document_base, ...group }) => {
     const base = roundCurrency(document_base, documentCurrency);
     return { ...group, base: roundCurrency(base / rate, companyCurrency) };

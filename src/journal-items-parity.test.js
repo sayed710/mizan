@@ -339,7 +339,7 @@ test('Journal Items list columns match Odoo 20 order, optional state, multi-comp
     assert.deepEqual(singleOpts, [
       'Invoice Date', 'Journal', 'Status', 'Partner', 'Reference', 'Product', 'Label',
       'Analytic Distribution', 'Taxes', 'In Currency', 'Currency', 'Tax Grids',
-      'Discount Date', 'Discount Amount', 'Originator Tax', 'Due Date', 'Balance',
+      'Discount Date', 'Discount Amount', 'Originator Tax', 'Originator Group of Taxes', 'Due Date', 'Balance',
       'Matching', 'Residual', 'Residual in Currency',
     ]);
     assert.ok(!singleOpts.includes('Company'), 'Company hidden when only one company is active');
@@ -379,7 +379,7 @@ test('Journal Items list columns match Odoo 20 order, optional state, multi-comp
     assert.deepEqual(menuLabels, [
       'Invoice Date', 'Company', 'Journal', 'Status', 'Partner', 'Reference', 'Product', 'Label',
       'Analytic Distribution', 'Taxes', 'In Currency', 'Currency', 'Tax Grids',
-      'Discount Date', 'Discount Amount', 'Originator Tax', 'Due Date', 'Balance',
+      'Discount Date', 'Discount Amount', 'Originator Tax', 'Originator Group of Taxes', 'Due Date', 'Balance',
       'Matching', 'Residual', 'Residual in Currency',
     ]);
     // Partner, Label, Matching are [show] (checked by default); toggle all [hide] columns on.
@@ -393,7 +393,7 @@ test('Journal Items list columns match Odoo 20 order, optional state, multi-comp
       'Invoice Date', 'Date', 'Company', 'Journal', 'Journal Entry', 'Status', 'Account',
       'Partner', 'Reference', 'Product', 'Label', 'Analytic Distribution', 'Taxes',
       'In Currency', 'Currency', 'Debit', 'Credit', 'Tax Grids',
-      'Discount Date', 'Discount Amount', 'Originator Tax', 'Due Date', 'Balance',
+      'Discount Date', 'Discount Amount', 'Originator Tax', 'Originator Group of Taxes', 'Due Date', 'Balance',
       'Matching', 'Residual', 'Residual in Currency',
     ]);
   } finally {
@@ -403,6 +403,8 @@ test('Journal Items list columns match Odoo 20 order, optional state, multi-comp
 
 test('Journal Items renders decorations, muted zeros, blanked company currency/non-reconcilable residual, discounts, originator tax and footer sums', async () => {
   const fixture = buildRichJournalItemsDb();
+  const group = create(fixture.db, 'account.tax', { name: 'Displayed origin group', amount_type: 'group', type_tax_use: 'sale', children_tax_ids: [] });
+  fixture.db = { ...group.db, records: { ...group.db.records, 'account.move': group.db.records['account.move'].map((move) => move.id === fixture.splitInvId ? { ...move, line_ids: move.line_ids.map((line) => line.tax_name && !line.tax_zero ? { ...line, group_tax_id: group.id } : line) } : move) } };
   const ctx = await mountJournalItems(fixture.db);
   try {
     const thead = find(ctx.host, (n) => n.tagName === 'THEAD');
@@ -470,9 +472,12 @@ test('Journal Items renders decorations, muted zeros, blanked company currency/n
 
     // Tax line shows Originator Tax and blank Taxes.
     const splitTaxRows = rows.filter((tr) => tr.childNodes[colIndex('Journal Entry')]?.textContent.trim() === splitMoveName && tr.childNodes[colIndex('Originator Tax')]?.textContent.trim());
+    assert.ok(splitTaxRows.length > 0);
     if (splitTaxRows.length) {
       assert.equal(splitTaxRows[0].childNodes[colIndex('Taxes')].textContent.trim(), '');
+      assert.equal(splitTaxRows[0].childNodes[colIndex('Originator Group of Taxes')].textContent.trim(), 'Displayed origin group');
     }
+    assert.equal(consultingRow.childNodes[colIndex('Originator Group of Taxes')].textContent.trim(), '');
 
     // Sum footers: Total Debit, Total Credit, Total Balance, Total Residual.
     const tfoot = find(ctx.host, (n) => n.tagName === 'TFOOT');

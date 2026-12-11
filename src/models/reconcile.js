@@ -1,7 +1,8 @@
 // Reconciliation models: rules that match bank statement lines and either match invoices or book a write-off.
 import { accountInCompany } from './account-company.js';
-import { read, search, write } from '../orm.js';
-import { today } from './common.js';
+import { create, read, search, write } from '../orm.js';
+import { addDays, shiftMonth, today } from './common.js';
+import { currentActor, employeeFor } from './authority.js';
 import { currentCompany } from './company.js';
 import { distributionModelCompanyError, postAnalytic, removeAnalytic } from './analyticplus.js';
 import { bookedBankSuspenseAccountId, ensureBankSuspense, isLiquidityJournal, paymentJournal, postEntry, resolveEntryAnalytics } from './ledger.js';
@@ -10,7 +11,7 @@ import { bookBankMovement, candidates, reconcileWith, setStatementLinePartner, s
 import { statementHasReconciledLines } from './bankstatement.js';
 import { allocateCents, roundCurrency, companyCurrencyRecord } from '../money.js';
 import { toCompany } from './currency.js';
-import { computeLineTaxes, expandTaxIds, taxRepartitionLines, taxRepartitionSplits, taxSnapshot, validateTaxCompany } from './taxes.js';
+import { computeLineTaxes, expandTaxIdsWithGroup, taxRepartitionLines, taxRepartitionSplits, taxSnapshot, validateTaxCompany } from './taxes.js';
 
 export { sameCommercialPartner } from './common.js';
 
@@ -264,7 +265,8 @@ export function counterpartTaxLines(db, {
 
   const rawTaxIds = tax_ids ?? [];
   const taxIds = (Array.isArray(rawTaxIds) ? rawTaxIds : [rawTaxIds]).map(Number).filter(Boolean);
-  const taxRecs = taxIds.length > 0 ? expandTaxIds(db, taxIds) : [];
+  const expandedTaxes = taxIds.length > 0 ? expandTaxIdsWithGroup(db, taxIds) : [];
+  const taxRecs = expandedTaxes.map((entry) => entry.tax);
   const isCredit = Boolean(incoming);
   const expectedUse = isCredit ? 'sale' : 'purchase';
   for (const tax of taxRecs) {
@@ -314,8 +316,9 @@ export function counterpartTaxLines(db, {
     ];
   }
 
-  const taxSpecs = taxRecs.map((tax) => ({
+  const taxSpecs = expandedTaxes.map(({ tax, group_tax_id }) => ({
     ...taxSnapshot(tax, db),
+    ...(group_tax_id != null ? { group_tax_id } : {}),
     tax_include: true,
   }));
 
@@ -330,6 +333,7 @@ export function counterpartTaxLines(db, {
     taxRecs
       .filter((t) => (taxRepartitionLines(t, 'invoice').find((r) => r.repartition_type === 'base')?.tag_ids ?? []).length > 0)
       .map((t) => t.id)
+      .concat(expandedTaxes.map((entry) => entry.group_tax_id).filter((id) => id != null))
   )].sort((a, b) => a - b);
 
   const taxLines = [];
@@ -343,6 +347,7 @@ export function counterpartTaxLines(db, {
         partner_id,
         name: taxRec.name,
         tax_id: taxRec.id,
+        ...(t.group_tax_id != null ? { group_tax_id: t.group_tax_id } : {}),
         tax_name: taxRec.name,
         tax_side: isCredit ? 'sale' : 'purchase',
         tax_base: toCompany(db, foreignCurrency ?? calcCurrency.id, base, date, compId),
@@ -598,12 +603,62 @@ function applyRuleInternal(db, rule, line) {
   return writeOff(db, rule, line);
 }
 
+function activitySelectionType(actType) {
+  if (actType?.category === 'upload_file') return 'upload';
+  if (actType?.category === 'meeting') return 'meeting';
+  if (actType?.category === 'phonecall') return 'call';
+  const name = String(actType?.name ?? '').toLowerCase();
+  if (name.includes('email')) return 'email';
+  if (name.includes('call')) return 'call';
+  if (name.includes('meeting')) return 'meeting';
+  if (name.includes('upload')) return 'upload';
+  return 'todo';
+}
+
+function activityDeadline(actType, baseDate = today()) {
+  const count = Math.trunc(Number(actType?.delay_count) || 0);
+  if (!count) return baseDate;
+  const unit = actType?.delay_unit || 'days';
+  if (unit === 'weeks') return addDays(baseDate, count * 7);
+  if (unit === 'months') return shiftMonth(baseDate, count);
+  return addDays(baseDate, count);
+}
+
+function scheduleReconcileModelActivity(db, rule, moveId) {
+  const actType = read(db, 'mail.activity.type', rule.next_activity_type_id);
+  if (!actType || actType.active === false || (actType.res_model && actType.res_model !== 'account.move')) {
+    return db;
+  }
+  const move = read(db, 'account.move', moveId);
+  if (!move) return db;
+  const userId = employeeFor(db, currentActor()?.login)?.id ?? null;
+  const previousDeadline = actType.delay_from === 'previous_activity'
+    ? (db.records['mail.activity'] ?? []).filter((a) => a.res_model === 'account.move' && a.res_id === moveId && a.active !== false && !a.done && a.date_deadline).map((a) => a.date_deadline).sort().at(-1)
+    : null;
+  return create(db, 'mail.activity', {
+    res_model: 'account.move',
+    res_id: moveId,
+    res_name: move.name ?? '',
+    activity_type_id: actType.id,
+    activity_type: activitySelectionType(actType),
+    summary: actType.summary || actType.name || '',
+    date_deadline: activityDeadline(actType, previousDeadline || today()),
+    user_id: userId,
+    company_id: move.company_id ?? 1,
+  }).db;
+}
+
 export function applyRule(db, rule, line) {
   const result = applyRuleInternal(db, rule, line);
   // A rule that changed nothing must stay a no-op so autoReconcile tries the next rule.
   if (result === db) return result;
-  const bankMoveId = read(result, 'account.bank.statement.line', line.id)?.bank_move_id;
-  return line.review_requested && bankMoveId ? write(result, 'account.move', bankMoveId, { to_check: true }) : result;
+  const updatedLine = read(result, 'account.bank.statement.line', line.id);
+  const bankMoveId = updatedLine?.bank_move_id;
+  let next = line.review_requested && bankMoveId ? write(result, 'account.move', bankMoveId, { to_check: true }) : result;
+  if (rule.next_activity_type_id && updatedLine?.state === 'reconciled' && bankMoveId) {
+    next = scheduleReconcileModelActivity(next, rule, bankMoveId);
+  }
+  return next;
 }
 
 const activeRules = (db) => search(db, 'account.reconcile.model').filter((r) => r.active !== false).sort(bySequence);
@@ -712,6 +767,16 @@ function guardReconcileModel(db, before, rule) {
     const partner = read(db, 'res.partner', partnerId);
     if ((!partner && !prior) || (!prior && partner.active === false) || (partner?.company_id && partner.company_id !== rule.company_id)) {
       return 'Partners in the reconciliation model must belong to the model company';
+    }
+  }
+  if (rule.next_activity_type_id != null) {
+    const actType = read(db, 'mail.activity.type', rule.next_activity_type_id);
+    const priorType = before?.next_activity_type_id ?? null;
+    if (!actType || (actType.active === false && priorType !== rule.next_activity_type_id)) {
+      return 'Selected activity type does not exist or is inactive';
+    }
+    if (actType.res_model && actType.res_model !== 'account.move') {
+      return 'Selected activity type cannot be used on journal entries';
     }
   }
   if (['greater', 'between'].includes(rule.match_amount) && isBlank(rule.match_amount_min)) {
@@ -856,6 +921,12 @@ export const reconcileModels = {
         label: 'Matching Order',
         options: [['new_first', 'Newest first'], ['old_first', 'Oldest first']],
       },
+      next_activity_type_id: {
+        type: 'many2one',
+        relation: 'mail.activity.type',
+        label: 'Next Activity',
+        domain: (t) => t.active !== false && (!t.res_model || t.res_model === 'account.move'),
+      },
       // Legacy matching fields retained hidden so rules preserving non-default match_nature/match_partner continue working.
       match_nature: { type: 'selection', label: 'Amount Type', hidden: true, options: [['amount_received', 'Received'], ['amount_paid', 'Paid'], ['both', 'Paid/Received']] },
       match_partner: { type: 'boolean', label: 'Partner is Set', hidden: true },
@@ -920,6 +991,7 @@ export const reconcileModels = {
       payment_tolerance: 0,
       payment_tolerance_type: 'percentage',
       matching_order: 'old_first',
+      next_activity_type_id: null,
       created_automatically: false,
       active: true,
       line_ids: [],
@@ -965,6 +1037,7 @@ export const reconcileModels = {
         [
           'match_journal_ids',
           'match_partner_ids',
+          'next_activity_type_id',
           'sequence',
           'active',
           'company_id',

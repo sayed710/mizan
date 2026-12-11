@@ -5,6 +5,30 @@ import { t } from '../i18n.js';
 
 export const ACTIVITY_TYPES = [['todo', 'To-Do'], ['call', 'Call'], ['email', 'Email'], ['meeting', 'Meeting'], ['upload', 'Upload Document']];
 
+export const DEFAULT_ACTIVITY_TYPES = [
+  { name: 'To-Do', sequence: 1, category: 'default', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true },
+  { name: 'Call', sequence: 2, category: 'phonecall', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true },
+  { name: 'Email', sequence: 3, category: 'default', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true },
+  { name: 'Meeting', sequence: 4, category: 'meeting', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true },
+  { name: 'Upload Document', sequence: 5, category: 'upload_file', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true },
+];
+
+/** Ensure default mail.activity.type records exist in the database. */
+export function ensureActivityTypes(db) {
+  if (!db?.records) return db;
+  if ((db.records['mail.activity.type'] ?? []).length > 0) return db;
+  let seq = db.seq?.['mail.activity.type'] ?? 0;
+  const rows = DEFAULT_ACTIVITY_TYPES.map((item) => {
+    seq += 1;
+    return { ...item, id: seq };
+  });
+  return {
+    ...db,
+    records: { ...db.records, 'mail.activity.type': rows },
+    seq: { ...db.seq, 'mail.activity.type': seq },
+  };
+}
+
 /** Comma-separated open activity labels for a record, or empty string when none are open. */
 export function openActivitiesText(db, model, resId) {
   if (!db) return '';
@@ -34,6 +58,7 @@ export const mailModels = {
     label: 'Activities',
     fields: {
       summary: { type: 'char', label: 'Summary' },
+      activity_type_id: { type: 'many2one', relation: 'mail.activity.type', label: 'Activity Type', hidden: true },
       activity_type: { type: 'selection', label: 'Activity Type', options: ACTIVITY_TYPES },
       date_deadline: { type: 'date', label: 'Due Date', required: true },
       user_id: { type: 'many2one', relation: 'hr.employee', label: 'Assigned to' },
@@ -71,6 +96,59 @@ export const mailModels = {
       title: 'summary',
       groups: [['activity_type', 'date_deadline', 'user_id'], ['res_name', 'state', 'date_done']],
       tabs: [{ label: 'Note', fields: ['note'] }],
+    },
+  },
+
+  'mail.activity.type': {
+    label: 'Activity Types',
+    fields: {
+      name: { type: 'char', label: 'Name', required: true },
+      sequence: { type: 'integer', label: 'Sequence', widget: 'handle' },
+      summary: { type: 'char', label: 'Default Summary' },
+      res_model: { type: 'char', label: 'Model' },
+      category: {
+        type: 'selection',
+        label: 'Action',
+        options: [
+          ['default', 'None'],
+          ['upload_file', 'Upload Document'],
+          ['meeting', 'Meeting'],
+          ['phonecall', 'Phonecall'],
+          ['tax_report', 'Tax Report'],
+        ],
+      },
+      delay_count: { type: 'integer', label: 'Schedule' },
+      delay_unit: {
+        type: 'selection',
+        label: 'Delay Unit',
+        options: [['days', 'days'], ['weeks', 'weeks'], ['months', 'months']],
+      },
+      delay_from: {
+        type: 'selection',
+        label: 'Delay Type',
+        options: [['current_date', 'after completion date'], ['previous_activity', 'after previous activity deadline']],
+      },
+      active: { type: 'boolean', label: 'Active' },
+    },
+    defaults: () => ({ sequence: 10, category: 'default', delay_count: 0, delay_unit: 'days', delay_from: 'current_date', active: true }),
+    guard: (_db, _before, after) => {
+      if (after.delay_count != null && Number(after.delay_count) < 0) return 'Activity delay cannot be negative';
+      return null;
+    },
+    invariant: (db, after) => {
+      const usedByModel = (db.records['account.reconcile.model'] ?? []).some((m) => m.next_activity_type_id === after.id);
+      if (usedByModel && after.res_model && after.res_model !== 'account.move') {
+        return 'Activity type is used by a reconciliation model and must remain usable for journal entries';
+      }
+      return null;
+    },
+    list: ['sequence', 'name', 'res_model', 'summary', 'delay_count', 'delay_unit'],
+    form: {
+      title: 'name',
+      groups: [
+        ['name', 'category', 'res_model', 'active'],
+        ['summary', 'delay_count', 'delay_unit', 'delay_from'],
+      ],
     },
   },
 

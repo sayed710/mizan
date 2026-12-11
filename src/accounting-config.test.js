@@ -25,7 +25,7 @@ test('Accounting users and admins still maintain the configuration', () => {
   const vat = search(db, 'account.tax').find((t) => t.name === 'VAT 14%');
   const changed = write(db, 'account.tax', vat.id, { name: 'VAT 14% (standard)' });
   assert.equal(read(applyDiff(db, diffDb(db, changed), userOf(['accounting'])), 'account.tax', vat.id).name, 'VAT 14% (standard)');
-  assert.equal(readOnlyForApps(['accounting', 'sales']), null);
+  assert.deepEqual(readOnlyForApps(['accounting', 'sales']), new Set(['mail.activity.type']));
   assert.equal(read(applyDiff(db, diffDb(db, changed), { author: 'Admin', isAdmin: true }), 'account.tax', vat.id).name, 'VAT 14% (standard)');
 });
 

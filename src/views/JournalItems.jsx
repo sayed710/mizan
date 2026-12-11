@@ -61,6 +61,7 @@ const ITEM_COLUMNS = [
   { key: 'discount_date', label: 'Discount Date', optional: 'hide' },
   { key: 'discount_amount_currency', label: 'Discount Amount', numeric: true, optional: 'hide' },
   { key: 'tax_line_id', label: 'Originator Tax', optional: 'hide' },
+  { key: 'group_tax_id', label: 'Originator Group of Taxes', optional: 'hide' },
   { key: 'date_maturity', label: 'Due Date', optional: 'hide' },
   { key: 'balance', label: 'Balance', numeric: true, optional: 'hide', sum: 'Total Balance' },
   { key: 'matching', label: 'Matching', optional: 'show' },
@@ -171,7 +172,7 @@ function resolveLineTaxInfo(db, line, move) {
 }
 
 /** Select journal item lines matching a generic tax report cell drill (base or tax). */
-function selectTaxDrillLines(db, reportDb, items, { taxId, taxKind, taxSide, from, to, companyId, reviewMode }) {
+export function selectTaxDrillLines(db, reportDb, items, { taxId, taxKind, taxSide, from, to, companyId, reviewMode }) {
   if (!taxId) return null;
   const taxScope = taxItems(reportDb, {
     from,
@@ -185,8 +186,9 @@ function selectTaxDrillLines(db, reportDb, items, { taxId, taxKind, taxSide, fro
   const selected = new Set();
   const isTaxLine = (line) => (line.tax_id != null || Boolean(line.tax_name)) && !line.tax_zero && !line.tax_grid_base;
   if (taxKind !== 'base') {
+    const scopeKeys = new Set(taxScope.filter((line) => (line.group_tax_id ?? line.tax_id) === taxId).map((line) => JSON.stringify([line.move_id, line.line_index])));
     for (const line of items) {
-      if (taxMoveIds.has(line.move_id) && (line.tax_line_id ?? (isTaxLine(line) ? line.tax_id : null)) === taxId) selected.add(line);
+      if (isTaxLine(line) && scopeKeys.has(JSON.stringify([line.move_id, line.line_index]))) selected.add(line);
     }
     return selected;
   }
@@ -523,6 +525,7 @@ export function JournalItems({ leaf = {} } = {}) {
         taxKey: taxIds.slice().sort((a, b) => a - b).join(','),
         taxes,
         originator_tax: originatorTax,
+        group_tax: line.group_tax_id != null ? name('account.tax', line.group_tax_id) : '',
         gridKey: gridIds.slice().sort((a, b) => a - b).join(','),
         tax_grids: names('account.account.tag', gridIds),
         matchingText,
@@ -636,6 +639,7 @@ export function JournalItems({ leaf = {} } = {}) {
       case 'discount_date': return line.discount_date ?? '';
       case 'discount_amount_currency': return line.discount_amount_currency ?? '';
       case 'tax_line_id': return line.originator_tax;
+      case 'group_tax_id': return line.group_tax;
       case 'date_maturity': return line.date_maturity ?? '';
       case 'balance': return line.balance;
       case 'drill_amount': return line.drill_amount ?? 0;

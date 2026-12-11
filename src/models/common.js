@@ -1,7 +1,7 @@
 import { read } from '../orm.js';
 import { priceFor } from './pricelist.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
-import { computeLineTaxes, expandTaxIds, lineUntaxed, mapTax, productTax, replaceTaxSnapshot, taxLabel, taxRepartitionLine, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
+import { computeLineTaxes, lineUntaxed, mapTax, productTax, replaceTaxSnapshot, taxLabel, taxRepartitionLine, taxBreakdown, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { cashRound, documentCurrency, roundCurrency } from '../money.js';
 import { mixedDiscountFactor } from './terms.js';
 import { invoiceTaxGroups } from './ledger.js';
@@ -261,7 +261,7 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     const remapped = mapped.length !== 1 || mapped[0] !== taxId;
     const tax = db && mapped[0] ? read(db, 'account.tax', mapped[0]) : null;
     const snap = tax ? taxSnapshot(tax, db, remapped ? null : record?.fiscal_position_id, record?.company_id) : taxSnapshot(null);
-    const multi = mapped.length > 1 ? { tax_ids: mapped, tax_breakdown: expandTaxIds(db, mapped).map((t) => taxSnapshot(t, db, null, record?.company_id)) } : {};
+    const multi = mapped.length > 1 ? { tax_ids: mapped, tax_breakdown: taxBreakdown(db, mapped, null, record?.company_id) } : {};
     return withTaxIds({ product_id: null, qty: 1, price_unit: 0, discount: 0, ...snap, ...multi });
   },
   // Product or quantity change re-prices the line; the parent record's pricelist (if any) applies.
@@ -274,9 +274,8 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     if (key === 'tax_ids') {
       const ids = line.tax_ids ?? [];
       validateTaxCompany(db, ids, record?.company_id);
-      const expanded = expandTaxIds(db, ids);
       // tax_id stays the first selected tax; the breakdown carries every selected tax for the computations.
-      return { ...line, ...replaceTaxSnapshot(taxSnapshot(read(db, 'account.tax', ids[0]) ?? null, db, null, record?.company_id)), tax_source_id: null, tax_breakdown: expanded.map((t) => taxSnapshot(t, db, null, record?.company_id)) };
+      return { ...line, ...replaceTaxSnapshot(taxSnapshot(read(db, 'account.tax', ids[0]) ?? null, db, null, record?.company_id)), tax_source_id: null, tax_breakdown: taxBreakdown(db, ids, null, record?.company_id) };
     }
     if (!['product_id', 'uom_id'].includes(key) && !(key === 'qty' && record?.pricelist_id)) return line;
     const product = read(db, 'product', line.product_id);

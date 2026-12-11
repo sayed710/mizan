@@ -35,12 +35,12 @@ import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
 import { inventoryClosingMoveError, stockClosingAccountError } from './inventory-closing-guard.js';
-import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
+import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIdsWithGroup, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
-import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
+import { allocateCents, companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
 import { hasMultiCurrency } from './money.js';
 import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
@@ -838,8 +838,8 @@ export function paymentGuard(db, before, after, ctx) {
       const original = read(db, 'account.move', p.move_id);
       const reversal = read(db, 'account.move', p.reversal_move_id);
       if (!original || reversal?.state !== 'posted' || reversal.reversed_entry_id !== original.id
-        || JSON.stringify((original.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.debit || 0, l.credit || 0]))
-        !== JSON.stringify((reversal.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.credit || 0, l.debit || 0]))) return 'A reversed payment needs a posted reversing journal entry';
+        || JSON.stringify((original.line_ids ?? []).map((l) => [l.account_id, l.partner_id, reversal.is_storno ? -(l.debit || 0) || 0 : l.credit || 0, reversal.is_storno ? -(l.credit || 0) || 0 : l.debit || 0]))
+        !== JSON.stringify((reversal.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.debit || 0, l.credit || 0]))) return 'A reversed payment needs a posted reversing journal entry';
       if (p.date && p.date > reversal.invoice_date) return 'Reversal date cannot be before the application date';
       if (p.reversal_date && p.reversal_date !== reversal?.invoice_date) return 'Reversal date must match the posted reversal entry';
     }
@@ -1162,7 +1162,20 @@ export function postMove(db, id, { autoPost = false } = {}) {
     && !(r.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0)) {
     r = { ...r, invoice_line_ids: refreshAdvanceDeductions(db, order, r.invoice_line_ids, id) };
   }
-  if (isInvoice(r)) r = { ...r, invoice_line_ids: ensureInvoiceLineIds(db, r) };
+  if (isInvoice(r)) {
+    const invoiceLines = (r.invoice_line_ids ?? []).map((line) => {
+      if (!Array.isArray(line.tax_breakdown)) return line;
+      const selected = line.tax_ids?.length ? line.tax_ids : [line.tax_id];
+      const expanded = expandTaxIdsWithGroup(db, selected);
+      const breakdown = line.tax_breakdown.map((tax) => {
+        if (tax.group_tax_id != null) return tax;
+        const candidates = expanded.filter((entry) => entry.tax.id === tax.tax_id);
+        return candidates.length === 1 && candidates[0].group_tax_id != null ? { ...tax, group_tax_id: candidates[0].group_tax_id } : tax;
+      });
+      return { ...line, tax_breakdown: breakdown };
+    });
+    r = { ...r, invoice_line_ids: ensureInvoiceLineIds(db, { ...r, invoice_line_ids: invoiceLines }) };
+  }
   validateInvoiceDeferralCredit(db, r);
   const enteredName = r.name && r.name !== '/' ? r.name : null;
   const journalRecord = resolveDocumentJournal(db, r, { required: true });
@@ -1917,17 +1930,17 @@ export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { acc
 }
 
 // useInTaxClosing is true, false, or null for releases posted before the closing flag existed.
-const releasedTaxKey = (account, taxId, name, tags = [], useInTaxClosing = true) => taxId != null
-  ? JSON.stringify([account, taxId, [...tags].sort((a, b) => a - b), useInTaxClosing])
+const releasedTaxKey = (account, taxId, name, tags = [], useInTaxClosing = true, origin = null) => taxId != null
+  ? JSON.stringify([account, taxId, [...tags].sort((a, b) => a - b), useInTaxClosing, origin])
   : `${account}:${name ?? ''}${tags.length ? `:${[...tags].sort((a, b) => a - b).join(',')}` : ''}${useInTaxClosing == null ? '' : `:${useInTaxClosing ? 1 : 0}`}`;
 
 /** Tax and base already released for an invoice. */
-const releasedTaxes = (db, r) => {
+const releasedTaxes = (db, r, excludeMoveId = null) => {
   const taxes = new Map();
   const bases = new Map();
   const legacyTagBases = new Map();
   for (const m of db.records['account.move'] ?? []) {
-    if (m.cash_basis_origin_move_id !== r.id || (m.company_id ?? 1) !== (r.company_id ?? 1) || m.state !== 'posted') continue;
+    if (m.id === excludeMoveId || m.cash_basis_origin_move_id !== r.id || (m.company_id ?? 1) !== (r.company_id ?? 1) || m.state !== 'posted') continue;
     const isLegacyMove = isLegacyCashBasisRelease(m);
     for (const l of m.line_ids ?? []) {
       const code = l.account_id;
@@ -1942,7 +1955,7 @@ const releasedTaxes = (db, r) => {
           bases.set(key, (bases.get(key) ?? 0) + base);
         }
       } else {
-        const key = releasedTaxKey(code, l.tax_id, l.tax_name, l.tax_tag_ids, l.use_in_tax_closing ?? null);
+        const key = releasedTaxKey(code, l.tax_id, l.tax_name, l.tax_tag_ids, l.use_in_tax_closing ?? null, Object.hasOwn(l, 'group_tax_id') ? l.group_tax_id : 'unclassified');
         const previous = taxes.get(key) ?? { amount: 0, base: 0 };
         const amount = ((!isPurchase(r) !== isRefund(r)) ? 1 : -1) * ((Number(l.credit) || 0) - (Number(l.debit) || 0));
         taxes.set(key, { amount: previous.amount + amount, base: previous.base + base });
@@ -1980,29 +1993,78 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     mapAccount: (id) => mapAccount(db, r.fiscal_position_id, id),
   });
   const groups = rawTaxGroups.map((g) => ({ ...g, account: configuredAccount(db, g.account_id, r.company_id, 'tax repartition', g.tax_name || 'the tax', { allowArchived: true }) }));
+  // The posted transition line combines repartition accounts. Allocate its actual amount back to
+  // the release accounts, preserving each child, originator and tag bucket independently.
+  // Historical invoices whose transition account was subsequently changed are not covered here.
+  const bucket = (item) => JSON.stringify([item.tax_id ?? null, item.group_tax_id ?? null, [...(item.tax_tag_ids ?? [])].sort((a, b) => a - b)]);
+  const buckets = new Map();
+  for (const group of groups) {
+    const key = bucket(group);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(group);
+  }
+  for (const [key, entries] of buckets) {
+    const transition = cashBasisTransitionAccount(db, entries[0].tax_id, r.company_id, { allowArchived: true });
+    const posted = (r.line_ids ?? []).filter((line) => line.account_id === transition && line.tax_name && bucket(line) === key);
+    if (!posted.length) continue;
+    const target = companyRound(posted.reduce((sum, line) => sum + ((sale !== refund) ? 1 : -1) * ((Number(line.credit) || 0) - (Number(line.debit) || 0)), 0));
+    // Allocate positive and negative shares separately so offsetting repartitions retain their signs.
+    const positive = entries.filter((entry) => entry.raw_document_amount > 0);
+    const negative = entries.filter((entry) => entry.raw_document_amount < 0);
+    let positiveTotal = companyRound(positive.reduce((sum, entry) => sum + entry.raw_document_amount, 0) / cashBasisRate);
+    let negativeTotal = companyRound(-negative.reduce((sum, entry) => sum + entry.raw_document_amount, 0) / cashBasisRate);
+    const residual = companyRound(target - positiveTotal + negativeTotal);
+    if (residual > 0) {
+      if (positive.length) positiveTotal = companyRound(positiveTotal + residual);
+      else negativeTotal = companyRound(negativeTotal - residual);
+    } else if (residual < 0) {
+      if (negative.length) negativeTotal = companyRound(negativeTotal - residual);
+      else positiveTotal = companyRound(positiveTotal + residual);
+    }
+    for (const [items, amount] of [[positive, positiveTotal], [negative, -negativeTotal]]) {
+      if (!items.length) continue;
+      const portions = allocateCents(amount, items.map((entry) => Math.abs(entry.raw_document_amount)), companyCurrency);
+      items.forEach((entry, index) => { entry.amount = portions[index]; });
+    }
+  }
+  const allocatePrior = (value, matches, current) => {
+    const candidates = groups.filter(matches);
+    const totalAmount = candidates.reduce((sum, item) => sum + item.amount, 0);
+    if (!totalAmount) return candidates[0] === current ? value : 0;
+    let prefix = 0;
+    for (const item of candidates) {
+      const previous = prefix;
+      prefix += item.amount;
+      if (item === current) return companyRound(companyRound(value * prefix / totalAmount) - companyRound(value * previous / totalAmount));
+    }
+    return 0;
+  };
   const due = groups.map((g) => {
-    const accountTotal = groups.filter((x) => x.account === g.account).reduce((s, x) => s + x.amount, 0);
     // Older releases were not tagged; allocate their account total across its taxes.
-    const tagged = final ? released.taxes.get(releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, g.use_in_tax_closing === true)) : null;
+    const origin = g.group_tax_id ?? null;
+    const tagged = final ? released.taxes.get(releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, g.use_in_tax_closing === true, origin)) : null;
     // Releases posted before the closing flag existed carry no flag; share them across the groups that differ only by the flag.
-    const unflaggedKey = releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, null);
+    const unflaggedKey = releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, null, origin);
     const unflagged = final && unflaggedKey !== `${g.account}:` ? released.taxes.get(unflaggedKey) : null;
-    const sameTax = (x) => releasedTaxKey(x.account, x.tax_id, x.tax_name, x.tax_tag_ids, null) === releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, null);
-    const flagTotal = groups.filter(sameTax).reduce((s, x) => s + x.amount, 0);
-    const unflaggedShare = flagTotal ? g.amount / flagTotal : 0;
+    const sameTax = (x) => releasedTaxKey(x.account, x.tax_id, x.tax_name, x.tax_tag_ids, null, x.group_tax_id ?? null) === unflaggedKey;
+    const sameChild = (x) => releasedTaxKey(x.account, x.tax_id, x.tax_name, x.tax_tag_ids, null, 'unclassified') === releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, null, 'unclassified');
+    const sameFlag = (x) => sameChild(x) && (x.use_in_tax_closing === true) === (g.use_in_tax_closing === true);
+    const unclassified = final && g.tax_id != null ? released.taxes.get(releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, g.use_in_tax_closing === true, 'unclassified')) : null;
+    const unclassifiedUnflagged = final && g.tax_id != null ? released.taxes.get(releasedTaxKey(g.account, g.tax_id, g.tax_name, g.tax_tag_ids, null, 'unclassified')) : null;
     const legacy = final ? released.taxes.get(`${g.account}:`) : null;
-    const legacyShare = accountTotal ? g.amount / accountTotal : 0;
-    const prior = (tagged?.amount ?? 0) + (unflagged?.amount ?? 0) * unflaggedShare + (legacy?.amount ?? 0) * legacyShare;
-    const priorBase = (tagged?.base ?? 0) + (unflagged?.base ?? 0) * unflaggedShare + (legacy?.base ?? 0) * legacyShare;
+    const accountMatch = (x) => x.account === g.account;
+    const priorOf = (key) => (tagged?.[key] ?? 0) + allocatePrior(unflagged?.[key] ?? 0, sameTax, g) + allocatePrior(unclassified?.[key] ?? 0, sameFlag, g) + allocatePrior(unclassifiedUnflagged?.[key] ?? 0, sameChild, g) + allocatePrior(legacy?.[key] ?? 0, accountMatch, g);
+    const prior = priorOf('amount');
+    const priorBase = priorOf('base');
     return { ...g, amount: companyRound(final ? g.amount - prior : g.amount * Math.abs(share)), base: companyRound(final ? g.base - priorBase : g.base * share) };
   })
     .filter((g) => g.amount || g.base);
   if (!due.length && !baseGroups.length) return { db, id: null };
   // The released tax lands on the tax account tagged with its tax and base, so the return counts it when paid.
-  const lines = due.flatMap(({ account, amount, base, tax_id, tax_name, tax_tag_ids, use_in_tax_closing }) => {
+  const lines = due.flatMap(({ account, amount, base, tax_id, group_tax_id, tax_name, tax_tag_ids, use_in_tax_closing }) => {
     // The base is signed independently of the tax amount, including reversals and refunds.
     const transition = cashBasisTransitionAccount(db, tax_id, r.company_id, { allowArchived: true });
-    const tax = { account_id: account, partner_id: r.partner_id, name: tax_name, tax_id, tax_name, tax_tag_ids, tax_grid_release: true, tax_base: refund ? -base : base, tax_base_signed: true, tax_side: sale ? 'sale' : 'purchase', use_in_tax_closing: use_in_tax_closing === true };
+    const tax = { account_id: account, partner_id: r.partner_id, name: tax_name, tax_id, group_tax_id: group_tax_id ?? null, tax_name, tax_tag_ids, tax_grid_release: true, tax_base: refund ? -base : base, tax_base_signed: true, tax_side: sale ? 'sale' : 'purchase', use_in_tax_closing: use_in_tax_closing === true };
     const value = Math.abs(amount);
     return ((sale !== refund) === (share > 0)) !== (amount < 0)
       ? [{ account: transition, debit: value, partner_id: r.partner_id, use_in_tax_closing: false }, { ...tax, credit: value }]
@@ -2066,6 +2128,8 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     system_generated: true,
     archivedOriginIds: [r.id],
     includeCashBasisTargets: true,
+    tax_origin_move_id: r.id,
+    cash_basis_origin_move_id: r.id,
   });
   return { ...posted, db: write(posted.db, 'account.move', posted.id, { cash_basis_origin_move_id: r.id, cash_basis_base_grid: true }) };
 }
@@ -2260,7 +2324,7 @@ function discountTaxLines(db, invoice, term, discount) {
   return (invoice.line_ids ?? []).filter((line) => line.tax_name && !line.tax_zero).map((line) => ({
     account_id: line.account_id, partner_id: invoice.partner_id, name: line.tax_name,
     debit: companyRound((Number(line.credit) || 0) * share), credit: companyRound((Number(line.debit) || 0) * share),
-    tax_id: line.tax_id, tax_name: line.tax_name, tax_base: companyRound((isRefund(invoice) ? 1 : -1) * (Number(line.tax_base) || 0) * share), tax_base_signed: true,
+    tax_id: line.tax_id, ...(line.group_tax_id != null ? { group_tax_id: line.group_tax_id } : {}), tax_name: line.tax_name, tax_base: companyRound((isRefund(invoice) ? 1 : -1) * (Number(line.tax_base) || 0) * share), tax_base_signed: true,
     ...(line.tax_tag_ids?.length ? { tax_tag_ids: line.tax_tag_ids } : {}),
     ...(line.tax_side ? { tax_side: line.tax_side } : {}),
   }));
@@ -2306,7 +2370,7 @@ export function bookEarlyDiscount(db, id, discount, date = today(), paymentMoveI
   const foreign = !!r.currency_id && r.currency_id !== companyCurrencyRecord(db, r.company_id)?.id;
   const foreignAmount = (val) => (foreign ? { currency_id: r.currency_id, amount_currency: docRound(val) } : {});
   const { db: booked, id: discountMove } = postEntry(db, {
-    journal: 'MISC', date, ref: `Early payment discount ${r.name}`, company: company?.id ?? null, archivedOriginIds: [r.id],
+    journal: 'MISC', date, ref: `Early payment discount ${r.name}`, company: company?.id ?? null, archivedOriginIds: [r.id], tax_origin_move_id: r.id,
     lines: sale
       ? [{ account: discountAccount, debit: value - taxValue - baseValue, partner_id: r.partner_id }, ...bases, ...taxes, { account: counterpart, credit: value, partner_id: r.partner_id, ...foreignAmount(-discount) }]
       : [{ account: counterpart, debit: value, partner_id: r.partner_id, ...foreignAmount(discount) }, ...bases, ...taxes, { account: discountAccount, credit: value - taxValue - baseValue, partner_id: r.partner_id }],
@@ -2691,6 +2755,118 @@ function updateBaseLineTags(line, move, db) {
 }
 
 /** Compute and sync tax lines on manual journal entry lines (move_type 'entry'). */
+/** The originator group of a tax line is derived: it must be the group a child tax of the move's own taxes came from. */
+function groupTaxLineError(db, move, before) {
+  const taxLines = (m) => (m?.line_ids ?? []).filter((line) => line.tax_name && !line.tax_zero && !line.tax_grid_base && line.tax_id != null);
+  const tuples = (m, lines) => {
+    const companyCurrency = companyCurrencyRecord(db, m.company_id);
+    const currency = documentCurrency(db, m);
+    return lines.map((line) => JSON.stringify([
+      line.account_id ?? null, line.tax_id ?? null, line.group_tax_id ?? null,
+      roundCurrency(Number(line.debit) || 0, companyCurrency), roundCurrency(Number(line.credit) || 0, companyCurrency),
+      roundCurrency(Number(line.amount_currency) || 0, currency),
+    ])).sort();
+  };
+  const incoming = taxLines(move);
+  const previous = taxLines(before);
+  const sourceFields = ['invoice_line_ids', 'company_id', 'currency_id', 'invoice_currency_rate', 'fiscal_position_id', 'move_type', 'invoice_payment_term_id', 'invoice_cash_rounding_id', 'is_storno', 'date', 'invoice_date', 'journal_id', 'partner_id', 'tax_origin_move_id', 'cash_basis_origin_move_id'];
+  if (isInvoice(move) && before && JSON.stringify(incoming) === JSON.stringify(previous)
+    && sourceFields.every((field) => JSON.stringify(move[field] ?? null) === JSON.stringify(before[field] ?? null))) return null;
+  if (!isInvoice(move) && before && JSON.stringify(move.line_ids ?? []) === JSON.stringify(before.line_ids ?? [])
+    && sourceFields.every((field) => JSON.stringify(move[field] ?? null) === JSON.stringify(before[field] ?? null))) return null;
+  const tagged = (move.line_ids ?? []).filter((line) => line.group_tax_id != null);
+  const allowed = new Set();
+  const source = [...(move.invoice_line_ids ?? []), ...(move.line_ids ?? [])];
+  let hasGroup = tagged.length > 0 || previous.some((line) => line.group_tax_id != null);
+  for (const line of source) {
+    const expanded = expandTaxIdsWithGroup(db, lineTaxIds(line), isInvoice(move) ? null : move.fiscal_position_id);
+    if (expanded.some((entry) => entry.group_tax_id != null)) hasGroup = true;
+    if ((move.invoice_line_ids ?? []).includes(line) && Array.isArray(line.tax_breakdown)
+      && (expanded.some((entry) => entry.group_tax_id != null) || line.tax_breakdown.some((entry) => entry.group_tax_id != null))) {
+      const pairs = (items) => items.map(({ tax_id, group_tax_id }) => JSON.stringify([tax_id ?? null, group_tax_id ?? null])).sort();
+      const actual = pairs(line.tax_breakdown);
+      const selected = line.tax_ids?.length ? line.tax_ids : [line.tax_id];
+      const selections = [null, ...(line.tax_source_id ? [] : [move.fiscal_position_id])];
+      const matches = selections.some((fp) => JSON.stringify(actual) === JSON.stringify(pairs(expandTaxIdsWithGroup(db, selected, fp).map(({ tax, group_tax_id }) => ({ tax_id: tax.id, group_tax_id })))));
+      if (!matches) return 'Originator group of taxes must match the group tax that produced the tax line';
+      for (const entry of line.tax_breakdown) if (entry.group_tax_id != null) allowed.add(`${entry.tax_id}|${entry.group_tax_id}`);
+    }
+    for (const entry of expanded) {
+      if (entry.group_tax_id != null) allowed.add(`${entry.tax.id}|${entry.group_tax_id}`);
+    }
+  }
+  if (move.tax_origin_move_id != null) {
+    const origin = read(db, 'account.move', move.tax_origin_move_id);
+    if (!origin || !isInvoice(origin) || origin.state !== 'posted' || (origin.company_id ?? 1) !== (move.company_id ?? 1) || (move.partner_id != null && move.partner_id !== origin.partner_id)) return 'Originator group of taxes must match the group tax that produced the tax line';
+    const inherited = new Set();
+    for (const line of origin.invoice_line_ids ?? []) {
+      const selected = line.tax_ids?.length ? line.tax_ids : [line.tax_id];
+      for (const tax of line.tax_breakdown ?? []) {
+        if (tax.group_tax_id == null || !selected.includes(tax.group_tax_id)) continue;
+        if ((origin.line_ids ?? []).some((item) => item.tax_id === tax.tax_id && item.group_tax_id === tax.group_tax_id)) inherited.add(`${tax.tax_id}|${tax.group_tax_id}`);
+      }
+    }
+    const nettedRelease = (item) => {
+      if (move.cash_basis_origin_move_id !== origin.id || !item.tax_grid_release || item.tax_grid_base) return false;
+      const snapshots = (origin.invoice_line_ids ?? []).filter((line) => (line.tax_ids?.length ? line.tax_ids : [line.tax_id]).includes(item.group_tax_id)
+        && (line.tax_breakdown ?? []).some((tax) => tax.tax_id === item.tax_id && tax.group_tax_id === item.group_tax_id && tax.tax_cash_basis));
+      if (!snapshots.length) return false;
+      const posted = (origin.line_ids ?? []).filter((line) => line.tax_id === item.tax_id && line.group_tax_id === item.group_tax_id);
+      const currency = companyCurrencyRecord(db, origin.company_id);
+      if (roundCurrency(posted.reduce((sum, line) => sum + (Number(line.debit) || 0) - (Number(line.credit) || 0), 0), currency)
+        || roundCurrency(posted.reduce((sum, line) => sum + (Number(line.tax_base) || 0), 0), currency)) return false;
+      const refund = isRefund(origin);
+      const rate = origin.invoice_currency_rate != null && Number(origin.invoice_currency_rate) > 0 ? Number(origin.invoice_currency_rate)
+        : rateAt(db, origin.currency_id, origin.taxable_supply_date || origin.invoice_date || move.date, origin.company_id);
+      const groups = cashBasisGroups(snapshots, rate, documentCurrency(db, origin), currency, {
+        roundingMethod: companyRoundingMethod(db, origin.company_id), side: refund ? 'refund' : 'invoice',
+        lineAccount: (line) => invoiceLineAccount(db, origin, line), mapAccount: (id) => mapAccount(db, origin.fiscal_position_id, id),
+      }).taxes;
+      const original = move.reversed_entry_id && read(db, 'account.move', move.reversed_entry_id);
+      if (original?.state === 'posted' && original.cash_basis_origin_move_id === origin.id && (original.company_id ?? 1) === (move.company_id ?? 1)) {
+        const signature = (line, reverse) => JSON.stringify([
+          line.account_id ?? null, line.partner_id ?? null, line.tax_id ?? null, line.group_tax_id ?? null,
+          Number(reverse ? line.credit : line.debit) || 0, Number(reverse ? line.debit : line.credit) || 0,
+          line.currency_id ?? null, (Number(line.amount_currency) || 0) * (reverse ? -1 : 1),
+          [...(line.tax_ids ?? [])].sort(), [...(line.tax_tag_ids ?? [])].sort(), line.tax_side ?? null, line.use_in_tax_closing ?? null,
+          Boolean(line.tax_zero), Boolean(line.tax_base_signed), Boolean(line.tax_grid_base), Boolean(line.tax_grid_release),
+          (Number(line.tax_base) || 0) * (reverse && (line.tax_base_signed || !(Number(line.debit) || Number(line.credit))) ? -1 : 1),
+        ]);
+        if (JSON.stringify((original.line_ids ?? []).map((line) => signature(line, true)).sort()) === JSON.stringify((move.line_ids ?? []).map((line) => signature(line, false)).sort())) return true;
+      }
+      const direction = (!isPurchase(origin) !== refund) ? 1 : -1;
+      const amount = roundCurrency(direction * ((Number(item.credit) || 0) - (Number(item.debit) || 0)), currency);
+      return amount !== 0 && groups.some((group) => {
+        if (group.tax_id !== item.tax_id || group.group_tax_id !== item.group_tax_id || group.account_id !== item.account_id
+          || JSON.stringify([...(group.tax_tag_ids ?? [])].sort()) !== JSON.stringify([...(item.tax_tag_ids ?? [])].sort())
+          || (group.use_in_tax_closing === true) !== (item.use_in_tax_closing === true)) return false;
+        const prior = releasedTaxes(db, origin, move.id).taxes.get(releasedTaxKey(group.account_id, group.tax_id, group.tax_name, group.tax_tag_ids, group.use_in_tax_closing === true, group.group_tax_id ?? null));
+        const remaining = roundCurrency(group.amount - (prior?.amount ?? 0), currency);
+        return (remaining !== 0 && amount === remaining)
+          || (Math.sign(amount) === Math.sign(group.raw_document_amount) && Math.abs(amount) <= Math.abs(group.amount));
+      });
+    };
+    if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`) && !nettedRelease(line))) return 'Originator group of taxes must match the group tax that produced the tax line';
+    for (const line of tagged) if (nettedRelease(line)) inherited.add(`${line.tax_id}|${line.group_tax_id}`);
+    for (const pair of inherited) allowed.add(pair);
+  }
+  const forged = tagged.some((line) => !line.tax_name || !allowed.has(`${line.tax_id}|${line.group_tax_id}`));
+  if (forged) return 'Originator group of taxes must match the group tax that produced the tax line';
+  if (!hasGroup) return null;
+  if (!isInvoice(move)) {
+    const generated = (m) => (m?.line_ids ?? []).filter((line) => line.tax_base_line_key && (line.tax_id != null || line.tax_repartition_line_id != null));
+    const actual = generated(move);
+    if (!actual.length) return null;
+    const expected = generated({ line_ids: computeEntryTaxLines(move.line_ids, move, db) });
+    return JSON.stringify(tuples(move, actual)) === JSON.stringify(tuples(move, expected))
+      ? null : 'Originator group of taxes must match the group tax that produced the tax line';
+  }
+  if (!incoming.length && move.state === 'draft' && !(move.line_ids ?? []).length) return null;
+  const expected = taxLines({ line_ids: invoiceLines(db, move) });
+  return JSON.stringify(tuples(move, incoming)) === JSON.stringify(tuples(move, expected))
+    ? null : 'Originator group of taxes must match the group tax that produced the tax line';
+}
+
 function computeEntryTaxLines(lines = [], move = {}, db = null) {
   if (!db || !Array.isArray(lines)) return lines;
 
@@ -2802,13 +2978,16 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     let hasPriceInclude = false;
 
     for (const [side, groupTaxIds] of taxesBySide) {
-      const expanded = expandTaxIds(db, groupTaxIds, move.fiscal_position_id);
+      const expanded = expandTaxIdsWithGroup(db, groupTaxIds, move.fiscal_position_id);
       const lineObj = {
         qty: 1,
         price_unit: grossDocAmount,
         discount: 0,
         tax_ids: groupTaxIds,
-        tax_breakdown: expanded.map((t) => taxSnapshot(t, db, move.fiscal_position_id, companyId)),
+        tax_breakdown: expanded.map(({ tax: t, group_tax_id }) => ({
+          ...taxSnapshot(t, db, move.fiscal_position_id, companyId),
+          ...(group_tax_id != null ? { group_tax_id } : {}),
+        })),
       };
 
       const computed = computeLineTaxes(lineObj, { currency: docCurrency, roundingMethod, side });
@@ -2893,7 +3072,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     // Finding 10: aggregate splits sharing taxAccountId, tax_id, taxTagIds, reportingTaxSide
     const splitGroups = new Map();
     for (const split of rawSplits) {
-      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}`;
+      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.t.group_tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}`;
       if (!splitGroups.has(key)) {
         splitGroups.set(key, {
           ...split,
@@ -2948,6 +3127,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
         debit: effectiveSide === 'debit' ? absTaxAmount : 0,
         credit: effectiveSide === 'credit' ? absTaxAmount : 0,
         tax_id: g.t.tax_id,
+        ...(g.t.group_tax_id != null ? { group_tax_id: g.t.group_tax_id } : {}),
         tax_include: Boolean(g.t.tax_include),
         tax_name: g.t.name || g.t.tax_name || taxLabel(g.t),
         tax_repartition_line_id: g.row.id ?? null,
@@ -2961,6 +3141,9 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
           amount_currency: effectiveSide === 'debit' ? absDocAmount : -absDocAmount,
         } : {}),
       };
+      if (g.t.group_tax_id == null) {
+        delete taxLine.group_tax_id;
+      }
       if (!g.analytic || !Object.keys(g.analytic).length) {
         delete taxLine.analytic_distribution;
       }
@@ -3086,6 +3269,7 @@ const lineItem = {
     tax_zero: { type: 'boolean', label: 'Tax', hidden: true },
     tax_side: { type: 'selection', label: 'Tax', hidden: true, options: [['sale', 'Sales'], ['purchase', 'Purchases']] },
     tax_id: { type: 'many2one', relation: 'account.tax', label: 'Tax', hidden: true },
+    group_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Originator Group of Taxes', readonly: true, hidden: true },
     tax_group_id: { type: 'many2one', relation: 'account.tax.group', label: 'Tax Group', hidden: true },
     tax_include: { type: 'boolean', label: 'Included in Price', hidden: true },
     tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Taxes', widget: 'many2many_tags', hidden: true },
@@ -5924,6 +6108,7 @@ export const accountingModels = {
         ],
       },
       restrict_mode_hash_table: { type: 'boolean', label: 'Secure Posted Entries with Hash' },
+      disable_dashboard_graph: { type: 'boolean', label: 'Disable chart to speed up dashboard' },
       invoice_reference_type: {
         type: 'selection', label: 'Communication Type',
         options: [['none', 'None'], ['partner', 'Based on Customer'], ['invoice', 'Based on Invoice']],
@@ -5954,7 +6139,7 @@ export const accountingModels = {
     },
     defaults: () => ({
       type: 'general', active: true, sequence: 10, color: 0, show_on_dashboard: true,
-      refund_sequence: false, payment_sequence: false, restrict_mode_hash_table: false,
+      refund_sequence: false, payment_sequence: false, restrict_mode_hash_table: false, disable_dashboard_graph: false,
       check_manual_sequencing: false, check_printing_layout: 'top',
     }),
     prepareCreate: (db, vals) => {
@@ -6190,6 +6375,7 @@ export const accountingModels = {
               : ['invoice_reference_type', 'invoice_reference_model'],
           }] : []),
           ...(j.type === 'purchase' ? [{ title: 'Email Routing', fields: ['vendor_bill_email_alias'] }] : []),
+          ...(['sale', 'purchase'].includes(j.type) ? [{ title: 'Dashboard', fields: ['disable_dashboard_graph'] }] : []),
         ];
         return [
           { label: 'Journal Entries', groups: entryGroups },
@@ -6449,6 +6635,8 @@ export const accountingModels = {
           return 'A self-billing bill cannot change partner once its number is issued';
         }
       }
+      const groupTaxError = groupTaxLineError(db, after, before);
+      if (groupTaxError) return groupTaxError;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
@@ -6878,6 +7066,7 @@ export const accountingModels = {
       fx_payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Payment Entry', readonly: true },
       fx_invoice_id: { type: 'many2one', relation: 'account.move', label: 'Settlement Invoice', readonly: true },
       cash_basis_origin_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry', readonly: true, hidden: true },
+      tax_origin_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry', readonly: true, hidden: true },
       cash_basis_base_grid: { type: 'boolean', label: 'Cash Basis Base Grid', readonly: true, hidden: true },
       is_storno: { type: 'boolean', label: 'Storno accounting', readonly: true },
       reversed_entry_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true },

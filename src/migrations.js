@@ -15,6 +15,7 @@ import { analyticLinesForMove } from './models/analyticplus.js';
 import { migrateDocumentTags } from './models/signplus.js';
 import { migrateWorkorderTimes } from './models/workorder.js';
 import { ensureQuants } from './models/quant.js';
+import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
@@ -3013,6 +3014,11 @@ function migrateFinancialBudgets(db) {
 MIGRATIONS.push({ version: 100, name: 'financial-budgets', up: migrateFinancialBudgets });
 
 MIGRATIONS.push({ version: 101, name: 'audit-account-status-and-return-payment-fields', up: migrateAuditAccountStatusAndReturnPaymentFields });
+
+// Journals gain disable_dashboard_graph (falsy default) and the standard activity types exist for reconciliation models.
+const migrateActivityTypes = (db) => ensureActivityTypes(db);
+
+MIGRATIONS.push({ version: 102, name: 'activity-types', up: migrateActivityTypes });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

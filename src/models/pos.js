@@ -672,7 +672,13 @@ function postOrderEntries(db, { stocked, lines, refund_of, session, partner_id, 
   const signedAmount = (p) => (refund_of ? -1 : 1) * Number(p.amount);
   const tenders = resolvedPayments.map((p) => ({ p, ...tenderAccounts(db, p, session.company_id ?? 1, counterpart) }));
   const saleLines = [
-    ...sale.filter((l) => l.account_id !== counterpart),
+    ...sale.filter((l) => l.account_id !== counterpart).map((l) => {
+      const groups = (l.invoice_sources ?? []).flatMap(({ index }) => {
+        const source = lines[index];
+        return (source?.tax_ids?.length ? source.tax_ids : [source?.tax_id]).filter((taxId) => read(stocked, 'account.tax', taxId)?.amount_type === 'group');
+      });
+      return groups.length ? { ...l, tax_ids: [...new Set([...(l.tax_ids ?? []), ...groups])] } : l;
+    }),
     ...tenders.map(({ p, receivable }) => {
       const signed = signedAmount(p);
       return {

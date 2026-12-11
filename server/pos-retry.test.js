@@ -104,4 +104,10 @@ test('Odoo 20 receipt labels read mapped root taxes and independent real posting
 
   assert.equal(first.body.receipt_lines[0].tax_receipt_label, 'ROOT');
   assert.equal(order.lines[0].tax_breakdown[0].tax_group_id, childGroup.id);
+  const move = read(first.db, 'account.move', order.accounting_entries[0].move_id);
+  assert.ok(move.line_ids.some((line) => line.tax_id === childTax.id && line.group_tax_id === rootTax.id));
+  assert.ok(move.line_ids.some((line) => line.tax_ids?.includes(rootTax.id)));
+  assert.doesNotThrow(() => applyDiff(db, diffDb(db, first.db), { isAdmin: true }));
+  const forged = { ...first.db, records: { ...first.db.records, 'account.move': first.db.records['account.move'].map((entry) => entry.id === move.id ? { ...entry, line_ids: entry.line_ids.map((line) => line.group_tax_id === rootTax.id ? { ...line, group_tax_id: childTax.id } : line) } : entry) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Originator group of taxes/);
 });

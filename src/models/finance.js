@@ -803,8 +803,8 @@ function hasMatchingPartialLink(db, doc, row, { reversed = false } = {}) {
  */
 function reversesJournalLines(source, reversal) {
   return Array.isArray(source?.line_ids) && source.line_ids.length > 0
-    && JSON.stringify(source.line_ids.map((l) => [l.account_id, l.partner_id ?? null, l.debit || 0, l.credit || 0]))
-      === JSON.stringify((reversal?.line_ids ?? []).map((l) => [l.account_id, l.partner_id ?? null, l.credit || 0, l.debit || 0]));
+    && JSON.stringify(source.line_ids.map((l) => [l.account_id, l.partner_id ?? null, reversal?.is_storno ? -(l.debit || 0) || 0 : l.credit || 0, reversal?.is_storno ? -(l.credit || 0) || 0 : l.debit || 0]))
+      === JSON.stringify((reversal?.line_ids ?? []).map((l) => [l.account_id, l.partner_id ?? null, l.debit || 0, l.credit || 0]));
 }
 
 const DOCUMENT_MOVE_TYPES = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'];
@@ -1648,7 +1648,7 @@ export function taxItems(db, period) {
     if (l.tax_id != null && l.tax_id !== '' && whTaxIds.has(Number(l.tax_id))) return [];
     if (selectedTaxes) {
       if (l.tax_id != null && l.tax_id !== '') {
-        if (!selectedTaxes.has(Number(l.tax_id))) return [];
+        if (!selectedTaxes.has(Number(l.tax_id)) && !(l.group_tax_id != null && selectedTaxes.has(Number(l.group_tax_id)))) return [];
       } else {
         // Tax-less lines follow their move's fiscal position; an explicit tax selection never admits them.
         if (explicitTaxes || !fpScope.active || !fpScope.moveAllowed(moves.get(l.move_id))) return [];
@@ -1667,7 +1667,8 @@ export function taxItems(db, period) {
     const invoiceBase = documentSide && balance && !l.tax_zero
       ? (Number(l.tax_base) || 0) * (move.move_type.endsWith('_refund') ? -1 : 1)
       : null;
-    return [{ ...l, side, tax: l.tax_zero ? 0 : side === 'sale' ? -balance : balance, invoiceBase }];
+    const group_tax_name = l.group_tax_id != null ? read(db, 'account.tax', l.group_tax_id)?.name ?? null : null;
+    return [{ ...l, side, tax: l.tax_zero ? 0 : side === 'sale' ? -balance : balance, invoiceBase, ...(group_tax_name ? { group_tax_name } : {}) }];
   });
 }
 
@@ -2384,7 +2385,9 @@ export const BUCKETS = (interval = 30) => {
 
 /** Per-tax report row a tax item belongs to: its side and tax, or its tax name when it has no tax. */
 export function taxItemKey(l) {
-  return JSON.stringify([l.side, l.tax_id ?? null, l.tax_id == null ? (l.tax_name || 'Untagged') : null]);
+  // Items born from the children of a group tax report under that group, like Odoo's originator group.
+  const taxId = l.group_tax_id ?? l.tax_id ?? null;
+  return JSON.stringify([l.side, taxId, taxId == null ? (l.tax_name || 'Untagged') : null]);
 }
 
 /**
@@ -2392,19 +2395,21 @@ export function taxItemKey(l) {
  * invoices, POS, expenses and cash-basis releases alike, in company currency; refunds come out negative.
  */
 export function taxesByTax(db, period = {}) {
-  return taxRowsFromItems(taxItems(db, period));
+  return taxRowsFromItems(taxItems(db, period), db);
 }
 
 /** Group tax items into per-tax rows (side, tax, base, tax amount), sorted by side then name. */
-export function taxRowsFromItems(items) {
+export function taxRowsFromItems(items, db = null) {
   const rows = new Map();
   for (const l of items) {
-    const name = l.tax_name || 'Untagged';
+    const name = (l.group_tax_id != null && l.group_tax_name) || l.tax_name || 'Untagged';
     const key = taxItemKey(l);
-    const row = rows.get(key) ?? { side: l.side, tax_id: l.tax_id ?? null, name, base: 0, tax: 0 };
+    const row = rows.get(key) ?? { side: l.side, tax_id: l.group_tax_id ?? l.tax_id ?? null, name, base: 0, tax: 0 };
     rows.set(key, { ...row, base: round(row.base + taxItemBase(l)), tax: round(row.tax + l.tax) });
   }
-  return [...rows.values()].sort((a, b) => a.side.localeCompare(b.side) || a.name.localeCompare(b.name));
+  return [...rows.entries()].map(([key, row]) => db && row.tax_id != null && items.some((item) => taxItemKey(item) === key && item.group_tax_id != null)
+    ? { ...row, base: deduplicatedTaxBase(db, items, (item) => taxItemKey(item) === key) }
+    : row).sort((a, b) => a.side.localeCompare(b.side) || a.name.localeCompare(b.name));
 }
 
 /** Resolve originating tax IDs per base tag from an invoice or cash-basis origin's immutable line snapshots. */
@@ -2749,7 +2754,9 @@ export function journalCards(db, at = today()) {
     company_id: l.company_id ?? companyByMove.get(l.move_id),
     balance: (Number(l.debit) || 0) - (Number(l.credit) || 0),
   }));
-  const months = lastMonths(at);
+  const months = journals.some((j) => j.show_on_dashboard !== false && ['sale', 'purchase'].includes(j.type) && !j.disable_dashboard_graph)
+    ? lastMonths(at)
+    : [];
   // Draft invoices count against the journal explicitly configured for their company.
   const draftJournal = (m) => (m.move_type === 'entry' ? null : resolveDocumentJournal(db, m)?.id ?? null);
   const cardOf = (j) => {
@@ -2760,10 +2767,12 @@ export function journalCards(db, at = today()) {
       const posted = documents.filter((m) => m.state === 'posted');
       const unpaid = posted.filter((m) => m.amount_residual > 0);
       const late = unpaid.filter((m) => m.invoice_date_due < at);
-      const monthlyTotals = months.map((month) => ({
-        month,
-        total: companySum(db, posted.filter((m) => (m.invoice_date ?? m.date ?? '').startsWith(month)), 'amount_total', at),
-      }));
+      const monthlyTotals = j.disable_dashboard_graph
+        ? []
+        : months.map((month) => ({
+            month,
+            total: companySum(db, posted.filter((m) => (m.invoice_date ?? m.date ?? '').startsWith(month)), 'amount_total', at),
+          }));
       return {
         journal: j,
         kind: j.type,

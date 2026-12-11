@@ -446,6 +446,20 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 .journal-card dl a { color: inherit; text-decoration: none; }
 .journal-card dl a:hover { color: var(--brand); text-decoration: underline; }
 .journal-card .chart-box { margin: 4px 0 0; padding: 0; border: 0; }
+.journal-options { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.journal-options summary { cursor: pointer; color: var(--muted); }
+.journal-options a, .journal-options button {
+  align-self: flex-start;
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: var(--radius);
+  color: var(--brand);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+.journal-options a:hover, .journal-options button:hover { background: var(--brand-soft); text-decoration: underline; }
 .journal-empty { margin: 0; }
 .journal-card .btn { align-self: flex-start; }
 .journal-card label.btn { cursor: pointer; }

@@ -9,8 +9,8 @@ import { cleanCustomField, installCustomFields } from './models/studio.js';
 import { cleanFavorites, cleanMessage, cleanRecord } from './validate.js';
 import { scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
 import { authorityDeleteRules, authorityRules } from './models/authority.js';
-import { commercialPartnerId } from './models/common.js';
-import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups, selfBillingSequenceName } from './models/accounting.js';
+import { commercialPartnerId, total } from './models/common.js';
+import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups, releaseCashBasis, residual, selfBillingSequenceName } from './models/accounting.js';
 import { moveDate } from './models/finance.js';
 import { isIncomeOrExpenseAccount, isReconcilableAccount, isValidAccrualAccount } from './models/ledger.js';
 import { batchSequencePrefix, generateSepaFile } from './models/payments.js';
@@ -172,13 +172,62 @@ function generatedRevaluationMoves(seen, original, changed) {
 }
 
 /** Only a validated closing/reopening, revaluation pair, or posted asset board line may carry the internal marker. */
+function generatedCashBasisMove(seen, original, move) {
+  const originId = move.cash_basis_origin_move_id;
+  if (!originId || move.tax_origin_move_id !== originId) return false;
+  const after = read(seen, 'account.move', originId);
+  const stored = read(original, 'account.move', originId);
+  const before = stored ?? (after ? { ...after, payments: [], amount_paid: 0 } : null);
+  const payments = after?.payments ?? [];
+  const rowIndex = payments.findIndex((payment) => payment.cash_basis_move_id === move.id && !payment.reversed);
+  const row = payments[rowIndex];
+  if (!before || !row || row.date !== move.date || (before.company_id ?? 1) !== (move.company_id ?? 1)) return false;
+  const amount = Number(row.amount) || 0;
+  const newPriorRows = payments.slice((stored?.payments ?? []).length, rowIndex).filter((payment) => !payment.reversed);
+  const priorMoveIds = new Set(newPriorRows.map((payment) => payment.cash_basis_move_id).filter(Boolean));
+  const priorDoc = { ...before, amount_paid: (Number(before.amount_paid) || 0) + newPriorRows.reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0) };
+  const originalIds = new Set((original.records['account.move'] ?? []).map((entry) => entry.id));
+  const replayMoves = (seen.records['account.move'] ?? []).filter((entry) => originalIds.has(entry.id) || entry.id === originId || priorMoveIds.has(entry.id)).map((entry) => entry.id === originId ? priorDoc : entry);
+  const nextMoveId = (seen.records['account.move'] ?? []).reduce((max, entry) => Math.max(max, Number(entry.id) || 0), 0);
+  const replay = { ...seen, records: { ...seen.records, 'account.move': replayMoves }, seq: { ...seen.seq, 'account.move': Math.max(nextMoveId, Number(seen.seq?.['account.move']) || 0) } };
+  const docTotal = total(priorDoc, replay);
+  if (!(amount > 0) || !(docTotal > 0)) return false;
+  try {
+    const regenerated = releaseCashBasis(replay, priorDoc, amount / docTotal, row.date, { final: amount >= residual(priorDoc, replay) });
+    const expected = read(regenerated.db, 'account.move', regenerated.id);
+    const lines = (record) => (record?.line_ids ?? []).map(({ line_id: _lineId, id: _id, ...line }) => JSON.stringify(line)).sort();
+    return Boolean(expected && expected.journal_id === move.journal_id && JSON.stringify(lines(expected)) === JSON.stringify(lines(move)));
+  } catch {
+    return false;
+  }
+}
+
+function isTaxOriginReversal(db, move) {
+  const source = read(db, 'account.move', move.reversed_entry_id);
+  if (!source || source.state !== 'posted' || (source.company_id ?? 1) !== (move.company_id ?? 1)) return false;
+  const origin = read(db, 'account.move', move.tax_origin_move_id);
+  const legacyOrigin = source.tax_origin_move_id == null && source.cash_basis_origin_move_id === move.tax_origin_move_id
+    && origin && (origin.company_id ?? 1) === (source.company_id ?? 1)
+    && (origin.payments ?? []).some((payment) => payment.cash_basis_move_id === source.id);
+  if (source.tax_origin_move_id !== move.tax_origin_move_id && !legacyOrigin) return false;
+  const key = (line, reverse) => JSON.stringify([
+    line.account_id ?? null, line.partner_id ?? null, line.tax_id ?? null, line.group_tax_id ?? null,
+    Number(reverse ? (move.is_storno ? -line.debit : line.credit) : line.debit) || 0, Number(reverse ? (move.is_storno ? -line.credit : line.debit) : line.credit) || 0,
+    line.currency_id ?? null, (Number(line.amount_currency) || 0) * (reverse ? -1 : 1),
+    [...(line.tax_ids ?? [])].sort(), [...(line.tax_tag_ids ?? [])].sort(), line.tax_side ?? null, line.use_in_tax_closing ?? null,
+    Boolean(line.tax_zero), Boolean(line.tax_base_signed), Boolean(line.tax_grid_base), Boolean(line.tax_grid_release),
+    (Number(line.tax_base) || 0) * (reverse && (line.tax_base_signed || !(Number(line.debit) || Number(line.credit))) ? -1 : 1),
+  ]);
+  return JSON.stringify((source.line_ids ?? []).map((line) => key(line, true)).sort()) === JSON.stringify((move.line_ids ?? []).map((line) => key(line, false)).sort());
+}
+
 function generatedMoveOrigin(seen, original, move, changed, revaluationMoves) {
   if (move.move_type !== 'entry' || move.state !== 'posted') return false;
   const fiscalOrigin = move.is_closing === true && (seen.records['account.fiscal.year'] ?? []).some((year) => (
     changed.some(([model, record]) => model === 'account.fiscal.year' && record.id === year.id)
     && (year.closing_move_id === move.id || year.opening_move_id === move.id)
   ));
-  return fiscalOrigin || (move.inventory_closing === true && !models['account.move'].guard(seen, null, move, { originalDb: original })) || revaluationMoves.has(move.id) || generatedAssetMove(seen, original, move, changed)
+  return fiscalOrigin || generatedCashBasisMove(seen, original, move) || (move.inventory_closing === true && !models['account.move'].guard(seen, null, move, { originalDb: original })) || revaluationMoves.has(move.id) || generatedAssetMove(seen, original, move, changed)
     || generatedAssetCancellationReversal(seen, original, move, changed);
 }
 
@@ -1362,6 +1411,26 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
+    if (model === 'account.move' && !before && rec.reversed_entry_id) {
+      const source = read(seen, 'account.move', rec.reversed_entry_id);
+      if (source?.cash_basis_origin_move_id) {
+        if (rec.cash_basis_origin_move_id !== source.cash_basis_origin_move_id) throw new Error('Cash-basis reversal requires its source origin');
+        const oldInvoice = read(db, 'account.move', rec.cash_basis_origin_move_id);
+        const newInvoice = read(seen, 'account.move', rec.cash_basis_origin_move_id);
+        const active = (oldInvoice?.payments ?? []).filter((row) => row.cash_basis_move_id === source.id && !row.reversed);
+        const undone = active.some((row) => (newInvoice?.payments ?? []).some((updated) => updated.id === row.id && updated.cash_basis_move_id === source.id && updated.reversed));
+        const reversals = (seen.records['account.move'] ?? []).filter((entry) => entry.state === 'posted' && entry.reversed_entry_id === source.id);
+        if (!undone || reversals.length !== 1) throw new Error('Cash-basis reversal requires one reversed settlement and one reversing entry');
+      }
+    }
+    if (model === 'account.move' && !before && rec.cash_basis_origin_move_id && rec.tax_origin_move_id
+      && !generatedMoves.has(rec.id) && !isTaxOriginReversal(seen, rec)) {
+      throw new Error('System-generated status can only come from a generated accounting workflow');
+    }
+    if (model === 'account.move' && !before && rec.tax_origin_move_id != null
+      && !(settlementOrigins.get(rec.id) ?? []).includes(rec.tax_origin_move_id) && !isTaxOriginReversal(seen, rec)) {
+      throw new Error('Originator group of taxes must match the group tax that produced the tax line');
+    }
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange
     // provenance, settlements recorded in this diff, and notes/reversals whose archived-account lines mirror the origin.
     const verifiedGenerated = generatedMoves.has(rec.id);

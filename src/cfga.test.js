@@ -60,7 +60,7 @@ test('tax report keeps same-name tax identities separate', () => {
   assert.deepEqual(taxesByTax(db, { from: '2040-02-01', to: '2040-02-01' }).filter((r) => r.name === 'Same').map((r) => [r.base, r.tax]).sort((a, b) => a[1] - b[1]), [[100, 10], [100, 20]]);
 });
 
-test('two zero-rate component taxes with the same name on one line produce distinct base groups and report rows', () => {
+test('two zero-rate children produce distinct base groups and one originator report row', () => {
   let db = seed();
   const first = create(db, 'account.tax', { name: 'Zero', type_tax_use: 'sale', amount_type: 'percent', amount: 0 }); db = first.db;
   const second = create(db, 'account.tax', { name: 'Zero', type_tax_use: 'sale', amount_type: 'percent', amount: 0 }); db = second.db;
@@ -73,9 +73,8 @@ test('two zero-rate component taxes with the same name on one line produce disti
   db = postMove(move.db, move.id);
   const postedMove = read(db, 'account.move', move.id);
   assert.ok(isBalanced(postedMove.line_ids));
-  const rows = taxesByTax(db, { from: '2040-03-01', to: '2040-03-01' }).filter((r) => r.name === 'Zero').sort((a, b) => a.tax_id - b.tax_id);
+  const rows = taxesByTax(db, { from: '2040-03-01', to: '2040-03-01' });
   assert.deepEqual(rows, [
-    { side: 'sale', tax_id: first.id, name: 'Zero', base: 100, tax: 0 },
-    { side: 'sale', tax_id: second.id, name: 'Zero', base: 100, tax: 0 },
+    { side: 'sale', tax_id: groupTax.id, name: 'Zero Group', base: 100, tax: 0 },
   ]);
 });
