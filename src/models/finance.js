@@ -10,7 +10,7 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
@@ -22,6 +22,7 @@ import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
 import { withholdingPaymentError } from './withholding.js';
+import { auditAccountStatusDeleteGuard } from './auditRules.js';
 
 export { applicationEffectiveDate };
 
@@ -405,7 +406,14 @@ export function accountDeleteGuard(db, account, pending = db) {
   const hasChild = (pending.records['account.account'] ?? []).some((a) => a.id !== account.id && a.parent_id === account.id);
   if (hasChild) return `${account.code} ${account.name} has child accounts and cannot be deleted`;
   const used = [...(db.records['account.move'] ?? []), ...(pending.records['account.move'] ?? [])].some((m) => (m.line_ids ?? []).some((l) => l.account_id === account.id));
-  return used ? `${account.code} ${account.name} has journal items and cannot be deleted` : null;
+  if (used) return `${account.code} ${account.name} has journal items and cannot be deleted`;
+  const statusGuard = models['account.audit.account.status']?.protectDelete;
+  for (const s of [...(db.records['account.audit.account.status'] ?? []), ...(pending.records?.['account.audit.account.status'] ?? [])]) {
+    if (s.account_id !== account.id) continue;
+    const err = statusGuard ? statusGuard(db, s, pending) : auditAccountStatusDeleteGuard(db, s, pending);
+    if (err) return err;
+  }
+  return null;
 }
 
 /** What a posted entry keeps until it is reset to draft. */
@@ -414,7 +422,9 @@ const POSTED_FIELDS = ['name', 'line_ids', 'invoice_line_ids', 'partner_id', 'cu
 const bankStatementMoveIds = new WeakMap();
 const bankRewriteToken = Symbol('bank reconciliation');
 export function writeBankStatementMove(db, id, lineIds, partnerId = undefined) {
-  return write(db, 'account.move', id, { line_ids: lineIds, ...(partnerId !== undefined ? { partner_id: partnerId } : {}) }, { bankRewriteToken });
+  const before = read(db, 'account.move', id);
+  const updated = write(db, 'account.move', id, { line_ids: lineIds, ...(partnerId !== undefined ? { partner_id: partnerId } : {}) }, { bankRewriteToken });
+  return freezeLegacyClosingRefs(updated, before);
 }
 function isBankStatementMove(db, moveId) {
   const lines = db.records?.['account.bank.statement.line'];
@@ -558,9 +568,84 @@ export function bankStatementRewriteAllowed(db, before, after, ctx = null) {
   return isBankStatementMove(db, after.id) && !bankStatementMoveRewriteError(db, before, after, ctx);
 }
 
+// Closing identities ignore derived matching fields, the blocked flag, and a redundant account alias.
+function closingLineIdentity(line) {
+  const value = JSON.parse(journalItemIdentity(line));
+  delete value.blocked;
+  if (value.account === value.account_id) delete value.account;
+  return JSON.stringify(value);
+}
+
+function normalizeClosingRef(key) {
+  try {
+    const [moveId, identity, occurrence] = JSON.parse(key);
+    const normalized = [moveId, closingLineIdentity(JSON.parse(identity))];
+    if (occurrence != null) normalized.push(occurrence);
+    return JSON.stringify(normalized);
+  } catch { return key; }
+}
+
+/** Freeze identity-wide legacy coverage using the source entry before its bank rewrite. */
+export function freezeLegacyClosingRefs(db, source, { originalDb = db } = {}) {
+  if (!source) return db;
+  let changed = false;
+  const companyId = source.company_id ?? 1;
+  const originalClosings = new Map((originalDb.records['account.move'] ?? [])
+    .filter((move) => move.state === 'posted' && move.tax_return_id && (move.company_id ?? 1) === companyId)
+    .map((move) => [move.id, move]));
+  const originalReturns = new Map((originalDb.records['account.return'] ?? []).map((ret) => [ret.id, ret]));
+  const stagedReturns = new Map((db.records['account.return'] ?? []).map((ret) => [ret.id, ret]));
+  const moves = (db.records['account.move'] ?? []).map((closing) => {
+    if (closing.state !== 'posted' || !closing.tax_return_id || (closing.company_id ?? 1) !== companyId
+      || !Array.isArray(closing.tax_closing_lines)) return closing;
+    const originalClosing = originalClosings.get(closing.id);
+    const originalReturn = originalClosing && originalReturns.get(originalClosing.tax_return_id);
+    const ret = stagedReturns.get(closing.tax_return_id);
+    if (!originalClosing || originalClosing.tax_return_id !== closing.tax_return_id
+      || !(originalReturn?.closing_move_ids ?? []).includes(closing.id) || !(ret?.closing_move_ids ?? []).includes(closing.id)) return closing;
+    let closingChanged = false;
+    const refs = closing.tax_closing_lines.flatMap((raw) => {
+      try {
+        const [moveId, rawIdentity, occurrence] = JSON.parse(raw);
+        if (moveId !== source.id || occurrence != null) return [raw];
+        const identity = closingLineIdentity(JSON.parse(rawIdentity));
+        let count = 0;
+        for (const line of source.line_ids ?? []) if (closingLineIdentity(line) === identity) count += 1;
+        if (!count) return [raw];
+        changed = true;
+        closingChanged = true;
+        return Array.from({ length: count }, (_, i) => JSON.stringify([moveId, identity, i]));
+      } catch { return [raw]; }
+    });
+    return closingChanged ? { ...closing, tax_closing_lines: [...new Set(refs)].sort() } : closing;
+  });
+  return changed ? { ...db, records: { ...db.records, 'account.move': moves } } : db;
+}
+
 /** Workflow rules for posted entries that the browser's buttons follow and a forged change must follow too. */
 function postedMoveRule(db, before, after, ctx = null) {
   if (before && changedFields(before, after, ['tax_closing_lines'])) return 'Tax closing line links cannot be changed';
+  if (before?.state === 'posted' && (after.state !== 'posted' || changedFields(before, after, POSTED_FIELDS))) {
+    const references = new Set();
+    for (const closing of db.records['account.move'] ?? []) {
+      if (closing.state !== 'posted' || !closing.tax_return_id || (closing.company_id ?? 1) !== (before.company_id ?? 1)
+        || !(read(db, 'account.return', closing.tax_return_id)?.closing_move_ids ?? []).includes(closing.id)) continue;
+      for (const key of closing.tax_closing_lines ?? []) {
+        try {
+          const [moveId, identity] = JSON.parse(key);
+          if (moveId === before.id) references.add(closingLineIdentity(JSON.parse(identity)));
+        } catch { /* Ignore invalid legacy references. */ }
+      }
+    }
+    if (references.size) {
+      const preserved = after.state === 'posted' && isBankStatementMove(db, before.id)
+        && (before.company_id ?? 1) === (after.company_id ?? 1) && before.date === after.date
+        && [...references].every((key) => (before.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length > 0
+          && (after.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length
+            >= (before.line_ids ?? []).filter((line) => closingLineIdentity(line) === key).length);
+      if (!preserved) return 'Posted entries cannot be edited; reset them to draft first';
+    }
+  }
   if (before?.state === 'posted' && after.state === 'posted') {
     const pinningJournal = before.journal_id == null && !before.inalterable_hash && after.inalterable_hash && after.journal_id === resolveDocumentJournal(db, before)?.id;
     if (isBankStatementMove(db, after.id)) {
@@ -1710,11 +1795,20 @@ export function taxUnitMemberTypeValidation(db, unit, mainTypes = [], requiredCo
  */
 const TAX_CLOSING_ROUNDING_MINOR_UNITS = 5;
 
+function resolveEffectiveReturnType(db, ret, companyId) {
+  const mainType = ret?.type_id ? read(db, 'account.return.type', ret.type_id) : null;
+  if (!mainType) return null;
+  if (!ret?.tax_unit_id || companyId === (ret.company_id ?? 1)) return mainType;
+  const unit = read(db, 'account.tax.unit', ret.tax_unit_id);
+  const line = (unit?.member_return_type_ids ?? []).find((l) => l.company_id === companyId);
+  return line?.type_id ? (read(db, 'account.return.type', line.type_id) ?? mainType) : mainType;
+}
+
 /**
  * Shared read-only closable calculation for one company's period: determines per-line closing eligibility,
- * closable ledger balances by account and tax group, and the matching closable report payable.
+ * closable ledger balances by account and tax group, posted advance downpayments, and the matching net payable.
  */
-function closingPeriodCalculation(db, ret, companyId) {
+function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { useSnapshot = true } = {}) {
   const currency = findCompanyCurrencyRecord(db, companyId);
   const moneyRound = (n) => roundCurrency(n, currency);
   const accounts = taxAccounts(db, companyId);
@@ -1763,35 +1857,54 @@ function closingPeriodCalculation(db, ret, companyId) {
       .find((move) => move?.state === 'posted' && (move.company_id ?? 1) === companyId)
     : null;
   const ref = (line) => {
-    const identity = JSON.parse(line.line_identity);
-    delete identity.blocked;
-    return JSON.stringify([line.move_id, JSON.stringify(identity)]);
+    const identity = closingLineIdentity(JSON.parse(line.line_identity));
+    const preceding = (read(db, 'account.move', line.move_id)?.line_ids ?? []).slice(0, line.line_index);
+    const occurrence = preceding.filter((item) => closingLineIdentity(item) === identity).length;
+    return JSON.stringify([line.move_id, identity, occurrence]);
   };
-  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? new Set(ownClosing.tax_closing_lines) : null;
-  const covered = new Set();
+  const referenceIndex = () => ({ exact: new Set(), legacy: new Map() });
+  const addReference = (index, raw) => {
+    const key = normalizeClosingRef(raw);
+    try {
+      if (JSON.parse(key).length === 2) {
+        index.legacy.set(key, (index.legacy.get(key) ?? 0) + 1);
+        return;
+      }
+    } catch { /* Preserve malformed references without interpreting them. */ }
+    index.exact.add(key);
+  };
+  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? referenceIndex() : null;
+  if (ownRefs) ownClosing.tax_closing_lines.forEach((key) => addReference(ownRefs, key));
+  const covered = referenceIndex();
   const legacyPeriods = [];
   for (const other of db.records['account.return'] ?? []) {
     if (other.id === ret.id) continue;
     for (const id of other.closing_move_ids ?? []) {
       const move = read(db, 'account.move', id);
       if (!move || move.state !== 'posted' || move.tax_return_id !== other.id || (move.company_id ?? 1) !== companyId) continue;
-      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => covered.add(key));
+      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => addReference(covered, key));
       else legacyPeriods.push(other);
     }
   }
+  const hasRef = (refs, line) => {
+    const key = JSON.parse(ref(line));
+    return refs.exact.has(JSON.stringify(key)) || refs.legacy.has(JSON.stringify(key.slice(0, 2)));
+  };
   const isLegacyOwnClosing = Boolean(ownClosing && !Array.isArray(ownClosing.tax_closing_lines));
+  const coveredByLegacyPeriod = (line) => legacyPeriods.some((period) =>
+    (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
   const available = (line) => {
-    if (ownRefs) return ownRefs.has(ref(line));
+    if (ownRefs) return hasRef(ownRefs, line);
     if (isLegacyOwnClosing) return true;
-    return !covered.has(ref(line))
-      && !legacyPeriods.some((period) => (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
+    return !hasRef(covered, line)
+      && !coveredByLegacyPeriod(line);
   };
   const itemScope = isLegacyOwnClosing
     ? { from: ret.date_from, to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true }
     : { to: ret.date_to, company_id: companyId, useTaxableSupplyDate: true };
   const sourceLines = journalItems(db, itemScope)
     .filter((line) => !line.is_closing && !line.is_tax_closing && !line.is_tax_payment && isItemClosable(line) && available(line));
-  const sourceRefs = [...new Set(sourceLines.map(ref))].sort();
+  const rawRefs = sourceLines.map(ref);
   const balances = new Map();
   const groupNets = new Map();
   for (const line of sourceLines) {
@@ -1811,13 +1924,56 @@ function closingPeriodCalculation(db, ret, companyId) {
   const closableInput = moneyRound(closableItems.filter((l) => l.side === 'purchase').reduce((s, l) => s + l.tax, 0));
   const closablePayable = moneyRound(closableOutput - closableInput);
 
-  return { currency, moneyRound, balances, groupNets, closablePayable, sourceRefs };
+  const isSubmittedSnapshot = useSnapshot && ['submitted', 'paid'].includes(ret.state);
+  let advanceAccountId = null;
+  let advanceBalance = 0;
+  if (isSubmittedSnapshot) {
+    const snap = ret.closing_advance_snapshot && typeof ret.closing_advance_snapshot === 'object'
+      ? ret.closing_advance_snapshot[String(companyId)]
+      : null;
+    if (snap) {
+      advanceAccountId = snap.account_id ?? null;
+      advanceBalance = moneyRound(Number(snap.amount) || 0);
+    } else if (ret.closing_advance_account_id !== undefined || ret.closing_advance_amount !== undefined) {
+      advanceAccountId = ret.closing_advance_account_id ?? null;
+      advanceBalance = moneyRound(Number(ret.closing_advance_amount) || 0);
+    }
+  } else {
+    const effectiveType = resolvedType ?? resolveEffectiveReturnType(db, ret, companyId);
+    const configuredAdvanceId = effectiveType?.advance_tax_payment_account_id ?? null;
+    const advanceAccount = configuredAdvanceId ? read(db, 'account.account', configuredAdvanceId) : null;
+    if (advanceAccount && accountInCompany(advanceAccount, companyId)) {
+      advanceAccountId = advanceAccount.id;
+      const sourceLineSet = new Set(rawRefs);
+      const advanceScope = {
+        to: ret.date_to,
+        company_id: companyId,
+      };
+      const advanceLines = journalItems(db, advanceScope).filter((line) => (
+        line.account_id === advanceAccount.id
+        && !line.is_closing
+        && !line.is_tax_closing
+        && !line.is_tax_payment
+        && !hasRef(covered, line)
+        && !(isItemClosable(line) && coveredByLegacyPeriod(line))
+        && !sourceLineSet.has(ref(line))
+      ));
+      for (const line of advanceLines) {
+        advanceBalance = moneyRound(advanceBalance + (Number(line.debit) || 0) - (Number(line.credit) || 0));
+        rawRefs.push(ref(line));
+      }
+    }
+  }
+  const sourceRefs = [...new Set(rawRefs)].sort();
+  const netPayable = moneyRound(closablePayable - advanceBalance);
+
+  return { currency, moneyRound, balances, groupNets, closablePayable, advanceAccountId, advanceBalance, netPayable, sourceRefs };
 }
 
 /** Closable payable/recoverable total for a return (single company or tax unit), without posting a closing entry. */
 export function closableTaxPayable(db, ret) {
   return round(returnCompanies(db, ret).reduce(
-    (sum, companyId) => sum + closingPeriodCalculation(db, ret, companyId).closablePayable,
+    (sum, companyId) => sum + closingPeriodCalculation(db, ret, companyId).netPayable,
     0,
   ));
 }
@@ -1834,9 +1990,24 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
     if (error) throw new Error(error);
     type = types.get(companyId);
   }
+  const isSubmittedSnapshot = ['submitted', 'paid'].includes(ret.state);
   ret = { ...ret, company_id: companyId, tax_unit_id: null };
   validateTaxReturnPeriod(db, ret);
-  const { currency, moneyRound, balances, groupNets, closablePayable, sourceRefs } = closingPeriodCalculation(db, ret, companyId);
+  const { currency, moneyRound, balances, groupNets, closablePayable, advanceAccountId, advanceBalance, netPayable, sourceRefs } = closingPeriodCalculation(
+    db,
+    ret,
+    companyId,
+    type,
+    { useSnapshot: isSubmittedSnapshot },
+  );
+  const advanceAccount = isSubmittedSnapshot
+    ? (advanceAccountId ? read(db, 'account.account', advanceAccountId) : null)
+    : (type?.advance_tax_payment_account_id
+        ? resolveCompanyTaxAccount(db, type, 'advance_tax_payment_account_id', 'Advance Account', companyId)
+        : null);
+  if (isSubmittedSnapshot && advanceAccountId && !advanceAccount) {
+    throw new Error(`Tax return type "${type?.name ?? ''}" has an invalid Advance Account for company ${companyId} (advance_tax_payment_account_id)`);
+  }
   const tolerance = moneyRound(TAX_CLOSING_ROUNDING_MINOR_UNITS * Number(currency?.rounding ?? 0.01));
 
   const lines = [];
@@ -1870,18 +2041,22 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
     )
     : null;
 
-  const obligations = [];
+  // Balance out posted down-payments on the advance account and reduce the tax closing obligation.
+  if (advanceAccount && advanceBalance !== 0) {
+    lines.push(advanceBalance > 0
+      ? { account_id: advanceAccount.id, credit: advanceBalance }
+      : { account_id: advanceAccount.id, debit: -advanceBalance });
+  }
+
+  const accountAmounts = new Map();
+  const resolvedAccounts = new Map();
   let remainingRounding = roundingDiff;
   if (!nonZeroGroups.length && closablePayable) {
     const account = closablePayable > 0 ? payableAccount : receivableAccount;
-    obligations.push({ account_id: account.id, account, amount: closablePayable, partner_id: partner.id });
-    lines.push(closablePayable > 0
-      ? { account_id: account.id, credit: closablePayable, partner_id: partner.id }
-      : { account_id: account.id, debit: -closablePayable, partner_id: partner.id });
+    resolvedAccounts.set(account.id, account);
+    accountAmounts.set(account.id, closablePayable);
   } else {
     // Combine groups that resolve to the exact same payable/receivable account (e.g. default fallback) so one line is posted per account.
-    const accountAmounts = new Map();
-    const resolvedAccounts = new Map();
     for (const groupId of sortedGroupIds) {
       let groupAmount = moneyRound(groupNets.get(groupId) ?? 0);
       if (groupId === largestGroupId && remainingRounding !== 0) {
@@ -1896,14 +2071,59 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
       resolvedAccounts.set(targetAccount.id, targetAccount);
       accountAmounts.set(targetAccount.id, moneyRound((accountAmounts.get(targetAccount.id) ?? 0) + groupAmount));
     }
-    for (const [accountId, amount] of accountAmounts) {
-      if (!amount) continue;
-      const account = resolvedAccounts.get(accountId);
-      obligations.push({ account_id: accountId, account, amount, partner_id: partner.id });
-      lines.push(amount > 0
-        ? { account_id: accountId, credit: amount, partner_id: partner.id }
-        : { account_id: accountId, debit: -amount, partner_id: partner.id });
+  }
+
+  if (advanceBalance !== 0) {
+    if (accountAmounts.size === 0) {
+      if (netPayable !== 0) {
+        const account = netPayable > 0 ? payableAccount : receivableAccount;
+        resolvedAccounts.set(account.id, account);
+        accountAmounts.set(account.id, netPayable);
+      }
+    } else if (accountAmounts.size === 1) {
+      const [[onlyId, onlyAmt]] = [...accountAmounts.entries()];
+      const adjusted = moneyRound(onlyAmt - advanceBalance);
+      accountAmounts.delete(onlyId);
+      if (adjusted !== 0) {
+        const sameSign = (onlyAmt > 0 && adjusted > 0) || (onlyAmt < 0 && adjusted < 0);
+        const targetAcc = sameSign
+          ? resolvedAccounts.get(onlyId)
+          : (adjusted > 0 ? payableAccount : receivableAccount);
+        resolvedAccounts.set(targetAcc.id, targetAcc);
+        accountAmounts.set(targetAcc.id, adjusted);
+      }
+    } else {
+      let rem = advanceBalance;
+      const sortedAccIds = [...accountAmounts.keys()].sort((a, b) => Math.abs(accountAmounts.get(b)) - Math.abs(accountAmounts.get(a)));
+      for (const accId of sortedAccIds) {
+        if (!rem) break;
+        const cur = accountAmounts.get(accId);
+        if (rem > 0 && cur > 0) {
+          const take = Math.min(cur, rem);
+          accountAmounts.set(accId, moneyRound(cur - take));
+          rem = moneyRound(rem - take);
+        } else if (rem < 0 && cur < 0) {
+          const take = Math.max(cur, rem);
+          accountAmounts.set(accId, moneyRound(cur - take));
+          rem = moneyRound(rem - take);
+        }
+      }
+      if (rem !== 0) {
+        const fallback = rem > 0 ? receivableAccount : payableAccount;
+        resolvedAccounts.set(fallback.id, fallback);
+        accountAmounts.set(fallback.id, moneyRound((accountAmounts.get(fallback.id) ?? 0) - rem));
+      }
     }
+  }
+
+  const obligations = [];
+  for (const [accountId, amount] of accountAmounts) {
+    if (!amount) continue;
+    const account = resolvedAccounts.get(accountId);
+    obligations.push({ account_id: accountId, account, amount, partner_id: partner.id });
+    lines.push(amount > 0
+      ? { account_id: accountId, credit: amount, partner_id: partner.id }
+      : { account_id: accountId, debit: -amount, partner_id: partner.id });
   }
   if (roundingDiff > 0) {
     const account = resolveCompanyTaxAccount(db, type, 'rounding_profit_account_id', 'Rounding Profit Account', companyId);
@@ -1915,7 +2135,17 @@ export function taxClosingSpec(db, ret, companyId = ret.company_id ?? 1) {
   if (!lines.length) {
     lines.push({ account_id: payableAccount.id, debit: 0, credit: 0 }, { account_id: receivableAccount.id, debit: 0, credit: 0 });
   }
-  return { lines, obligations, payable: closablePayable, payableAccount, receivableAccount, partner: partner.id, sourceRefs };
+  return {
+    lines,
+    obligations,
+    payable: netPayable,
+    payableAccount,
+    receivableAccount,
+    partner: partner.id,
+    sourceRefs,
+    advanceAccountId: advanceAccount?.id ?? null,
+    advanceBalance,
+  };
 }
 
 /** Build the representative company payment summary and per-company inter-company settlement entries for a tax unit return. */
@@ -2067,11 +2297,39 @@ export function taxClosingMatchesReturn(db, ret, validateCoverage = false, { che
         if (expectedJournalId && move.journal_id !== expectedJournalId) return false;
       }
       const spec = taxClosingSpec(staged, ret, companyId);
-      if (validateCoverage) {
-        const open = closingPeriodCalculation(staged, { ...ret, state: 'reviewed' }, companyId);
-        if (JSON.stringify(move.tax_closing_lines) !== JSON.stringify(open.sourceRefs)) return false;
-      }
       const currency = findCompanyCurrencyRecord(staged, companyId);
+      if (validateCoverage) {
+        const open = taxClosingSpec(
+          staged,
+          { ...ret, state: 'reviewed', closing_advance_snapshot: null, closing_advance_account_id: null, closing_advance_amount: 0 },
+          companyId,
+        );
+        const supplied = move.tax_closing_lines;
+        const legacyRefs = [...new Set(open.sourceRefs.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))].sort();
+        const validLegacy = Array.isArray(supplied) && supplied.every((key) => {
+          try { return JSON.parse(key).length === 2; } catch { return false; }
+        }) && JSON.stringify(supplied.map(normalizeClosingRef).sort()) === JSON.stringify(legacyRefs);
+        if (JSON.stringify(supplied) !== JSON.stringify(open.sourceRefs) && !validLegacy) return false;
+        const companyKeys = new Set(companies.map(String));
+        if (ret.closing_advance_snapshot != null) {
+          if (typeof ret.closing_advance_snapshot !== 'object' || Array.isArray(ret.closing_advance_snapshot)) return false;
+          if (Object.keys(ret.closing_advance_snapshot).some((k) => !companyKeys.has(k))) return false;
+          const snap = ret.closing_advance_snapshot[String(companyId)];
+          if (!snap || (snap.account_id ?? null) !== (open.advanceAccountId ?? null)
+            || roundCurrency(Number(snap.amount) || 0, currency) !== open.advanceBalance) {
+            return false;
+          }
+        } else if (open.advanceAccountId != null || open.advanceBalance !== 0) {
+          return false;
+        }
+        if (companyId === (ret.company_id ?? 1)
+          && (ret.closing_advance_snapshot != null || ret.closing_advance_account_id != null || Number(ret.closing_advance_amount || 0) !== 0)) {
+          if ((ret.closing_advance_account_id ?? null) !== (open.advanceAccountId ?? null)
+            || roundCurrency(Number(ret.closing_advance_amount) || 0, currency) !== open.advanceBalance) {
+            return false;
+          }
+        }
+      }
       payable = round(payable + spec.payable);
       const expected = spec.lines.map((line) => {
         const net = roundCurrency((line.debit ?? 0) - (line.credit ?? 0), currency);
@@ -2101,7 +2359,19 @@ export function postTaxReturnClosing(db, returnId) {
       move.id === entry.id ? { ...move, tax_closing_lines: sourceRefs } : move) } };
     ids.push(entry.id);
   }
-  return { db: next, ids, payable: round(specs.reduce((s, spec) => s + spec.payable, 0)) };
+  const advanceSnapshot = Object.fromEntries(specs.map((s) => [
+    String(s.company),
+    { account_id: s.advanceAccountId ?? null, amount: s.advanceBalance ?? 0 },
+  ]));
+  const mainSpec = specs.find((s) => s.company === (ret.company_id ?? 1)) ?? specs[0];
+  return {
+    db: next,
+    ids,
+    payable: round(specs.reduce((s, spec) => s + spec.payable, 0)),
+    advanceSnapshot,
+    mainAdvanceAccountId: mainSpec?.advanceAccountId ?? null,
+    mainAdvanceAmount: mainSpec?.advanceBalance ?? 0,
+  };
 }
 
 export const BUCKETS = (interval = 30) => {

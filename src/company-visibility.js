@@ -7,7 +7,7 @@ export const sharedCompanyValue = (id) => id == null || id === false || id === '
 // Accounting configuration belongs to its company; other configuration is readable across companies.
 export const COMPANY_CONFIG = new Set(['account.tax', 'account.payment.term', 'account.fiscal.position', 'account.cash.rounding', 'account.analytic.account']);
 export const CONFIG_MODELS = new Set(['account.tax', 'uom.category', 'uom.uom', 'product.packaging', 'account.payment.term', 'account.fiscal.position', 'delivery.carrier', 'crm.team', 'hr.payroll.structure', 'hr.payslip.input.type', 'product.public.category',
-  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.cash.rounding', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'res.partner.category', 'res.partner.industry', 'mail.template', 'sms.template']);
+  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.cash.rounding', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'res.partner.category', 'res.partner.industry', 'mail.template', 'sms.template', 'account.return.audit.cycle']);
 // Mirrors the ORM's shared master data (see orm.js SHARED_MODELS): only these may have no company.
 export const VISIBILITY_SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product', 'account.account', 'account.journal', 'res.currency', 'product.pricelist', 'discuss.channel',
   'mail.activity', 'hr.department', 'website.page', 'mailing.list', 'mailing.contact', 'lunch.product', 'room.room', 'appointment.type', ...CONFIG_MODELS]);
@@ -35,6 +35,10 @@ export function visibleTo(companies, model, r, db = null) {
     if (acc) return visibleTo(companies, 'account.account', acc, db);
     if (sharedCompanyValue(r?.company_id)) return true;
     return companies.has(r.company_id);
+  }
+  if (model === 'account.audit.account.status') {
+    const audit = db && r?.audit_id ? record(db, 'account.return', r.audit_id) : null;
+    return companies.has(audit ? (audit.company_id ?? 1) : (r?.company_id ?? 1));
   }
   if (sharedCompanyValue(r?.company_id)) return VISIBILITY_SHARED_MODELS.has(model) || companies.has(1);
   return companies.has(r.company_id);

@@ -23,7 +23,8 @@ import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
-import { create, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
+import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
+import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
@@ -5134,6 +5135,25 @@ export const accountingModels = {
         currency: 'company',
         compute: (r, db) => openingAmounts(db, r).credit,
       },
+      account_status: {
+        type: 'one2many',
+        label: 'Audit Statuses',
+        relation: 'account.audit.account.status',
+        readonly: true,
+        fields: {
+          audit_id: { type: 'many2one', relation: 'account.return', label: 'Audit' },
+          status: { type: 'selection', label: 'Status', options: AUDIT_ACCOUNT_STATUSES },
+          company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+        },
+        compute: (r, db) => (r?.id == null ? [] : (db?.records?.['account.audit.account.status'] ?? []).filter((s) => s.account_id === r.id)),
+      },
+      audit_status: {
+        type: 'selection',
+        label: 'Audit Status',
+        options: AUDIT_ACCOUNT_STATUSES,
+        readonly: true,
+        compute: (r, db) => accountAuditStatus(db, r?.id, db?.context?.audit_id ?? db?.settings?.audit_id ?? getActiveAudit()),
+      },
     },
     onRead: (r, db, activeCompany) => {
       if (!r?.code_by_company) return r;
@@ -5412,20 +5432,34 @@ export const accountingModels = {
       }
       return syncAccountRates(nextDb, account, vals, before);
     },
-    onUnlink: (db, account) => (db.records['account.account.fiscal.rate']
-      ? {
-          ...db,
-          records: {
-            ...db.records,
-            'account.account.fiscal.rate': db.records['account.account.fiscal.rate'].filter((r) => r.account_id !== account.id),
-          },
-        }
-      : db),
-    invariant: (db, rec) => ((db.records?.['account.account.fiscal.rate'] ?? []).some(
-      (r) => r.account_id === rec.id && r.company_id != null && !accountInCompany(rec, r.company_id),
-    )
-      ? 'Fiscal rate company must match the account'
-      : null),
+    onUnlink: (db, account) => {
+      if (!db.records['account.account.fiscal.rate'] && !db.records['account.audit.account.status']) return db;
+      return {
+        ...db,
+        records: {
+          ...db.records,
+          ...(db.records['account.account.fiscal.rate']
+            ? { 'account.account.fiscal.rate': db.records['account.account.fiscal.rate'].filter((r) => r.account_id !== account.id) }
+            : {}),
+          ...(db.records['account.audit.account.status']
+            ? { 'account.audit.account.status': db.records['account.audit.account.status'].filter((r) => r.account_id !== account.id) }
+            : {}),
+        },
+      };
+    },
+    invariant: (db, rec) => {
+      if ((db.records?.['account.account.fiscal.rate'] ?? []).some(
+        (r) => r.account_id === rec.id && r.company_id != null && !accountInCompany(rec, r.company_id),
+      )) {
+        return 'Fiscal rate company must match the account';
+      }
+      if ((db.records?.['account.audit.account.status'] ?? []).some(
+        (r) => r.account_id === rec.id && !accountInCompany(rec, r.company_id ?? 1),
+      )) {
+        return 'Account must belong to the audit company';
+      }
+      return null;
+    },
     protectDelete: accountDeleteGuard,
     sort: compareAccountHierarchy,
     listHierarchy: (r, db) => accountHierarchyDepth(db, r),
