@@ -1351,6 +1351,14 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     records = { ...records, 'account.move': records['account.move'].map((move) => move.id === rec.id ? restored : move) };
     seen.records = records;
   }
+  // Validate and persist the same server-derived historical coverage. The original
+  // closing record remains the guard's `before` and any submitted edits remain in `rec`.
+  for (const source of legacySources) {
+    const frozen = freezeLegacyClosingRefs({ ...db, records }, source).records;
+    if (frozen !== records) growth += json(frozen['account.move']) - json(records['account.move']);
+    records = frozen;
+    seen.records = records;
+  }
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     // An origin link only unlocks archived accounts for verified workflows: generated moves, server-rebuilt exchange
@@ -1440,11 +1448,6 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         checkMandatoryPlans(seen, rec, { systemGenerated: generated });
       }
     }
-  }
-  for (const source of legacySources) {
-    const frozen = freezeLegacyClosingRefs({ ...db, records }, source).records;
-    if (frozen !== records) growth += json(frozen['account.move']) - json(records['account.move']);
-    records = frozen;
   }
   if (generatedMoves.size) {
     const generatedRecords = new Map((records['account.move'] ?? []).filter((move) => generatedMoves.has(move.id)).map((move) => [move.id, { ...move, system_generated: true }]));

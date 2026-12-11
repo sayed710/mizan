@@ -1351,6 +1351,60 @@ test('equal partial bank advances are each offset once after filing, locally and
   }
 });
 
+test('mixed bank rewrite and return filing validate the newly available advance', () => {
+  for (const [legacy, foreign] of [[true, false], [false, false], [true, true], [false, true]]) {
+    let db = write(seed(), 'res.company', 1, { vat: 'EG-MIXED-ADV', country: 'Egypt' });
+    const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+    const authority = search(db, 'res.partner').find((p) => p.is_company);
+    const advance = create(db, 'account.account', { name: 'Mixed advance', code: '115715', account_type: 'asset_current', company_id: 1 });
+    db = write(advance.db, 'account.return.type', type.id, { advance_tax_payment_account_id: advance.id, payment_partner_id: authority.id });
+    const bank = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+    if (foreign) {
+      const eur = search(db, 'res.currency').find((currency) => currency.name === 'EUR');
+      db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+      db = write(db, 'account.journal', bank.id, { currency_id: eur.id });
+    }
+    const company2 = createCompanyWithDefaultInvoiceJournals(db, { name: 'Other mixed company', vat: 'EG-OTHER-MIXED', country: 'Egypt' });
+    const foreignAdvance = create(company2.db, 'account.account', { name: 'Other advance', code: '115716', account_type: 'asset_current', company_id: company2.id });
+    const foreignJournal = search(foreignAdvance.db, 'account.journal').find((j) => j.type === 'general' && j.company_id === company2.id);
+    const foreignCounterpart = search(foreignAdvance.db, 'account.account').find((account) => accountInCompany(account, company2.id) && account.id !== foreignAdvance.id);
+    db = postEntry(foreignAdvance.db, { journal_id: foreignJournal.id, company: company2.id, date: '2026-02-10', lines: [
+      { account_id: foreignAdvance.id, debit: 999 }, { account_id: foreignCounterpart.id, credit: 999 },
+    ] }).db;
+    const statement = create(db, 'account.bank.statement.line', { journal_id: bank.id, company_id: 1, date: '2026-02-15', payment_ref: 'Mixed advance', amount: -100, counterpart_account_id: advance.id });
+    const initialLine = read(statement.db, 'account.bank.statement.line', statement.id);
+    db = bookToAccount(statement.db, initialLine, { amount: initialLine.open_amount / 2 }).db;
+    const bankMove = read(db, 'account.move', read(db, 'account.bank.statement.line', statement.id).bank_move_id);
+    const offset = bankMove.line_ids.find((line) => line.account_id === advance.id).debit;
+    if (foreign) assert.equal(bankMove.line_ids.find((line) => line.account_id === advance.id).amount_currency, 50);
+    const q1 = create(db, 'account.return', { name: 'Mixed Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+    db = submitReturn(reviewWithSupervisedAnomalies(q1.db, q1.id), q1.id);
+    const closingId = read(db, 'account.return', q1.id).closing_move_ids[0];
+    if (legacy) db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) => move.id === closingId
+      ? { ...move, tax_closing_lines: move.tax_closing_lines.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))) } : move) } };
+    db = postEntry(db, { journal: 'MISC', date: '2026-05-10', company: 1, lines: [
+      { account: '101401', debit: 140 }, { account: '251000', credit: 140, tax_name: 'VAT' },
+    ] }).db;
+    const q2 = create(db, 'account.return', { name: 'Mixed Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+    const base = reviewWithSupervisedAnomalies(q2.db, q2.id);
+    const rewrite = bookToAccount(base, read(base, 'account.bank.statement.line', statement.id)).db;
+    const filed = submitReturn(rewrite, q2.id);
+    assert.equal(read(filed, 'account.return', q2.id).total_amount_to_pay, 140 - offset);
+    const synced = applyDiff(base, diffDb(base, filed), { author: 'acct', isAdmin: false });
+    assert.equal(read(synced, 'account.return', q2.id).total_amount_to_pay, 140 - offset);
+    assert.deepEqual(read(synced, 'account.move', read(synced, 'account.return', q2.id).closing_move_ids[0]).tax_closing_lines,
+      read(filed, 'account.move', read(filed, 'account.return', q2.id).closing_move_ids[0]).tax_closing_lines);
+    const wrong = submitReturn(base, q2.id);
+    const forged = bookToAccount(wrong, read(wrong, 'account.bank.statement.line', statement.id)).db;
+    assert.throws(() => applyDiff(base, diffDb(base, forged), { author: 'acct', isAdmin: false }), /closing|matching amounts/i);
+    const localForged = { ...forged, records: { ...forged.records, 'account.return': forged.records['account.return'].map((ret) =>
+      ret.id === q2.id ? read(base, 'account.return', q2.id) : ret) } };
+    assert.throws(() => write(localForged, 'account.return', q2.id, read(forged, 'account.return', q2.id)), /closing|matching amounts/i);
+    const paid = payReturn(synced, q2.id);
+    assert.equal(read(applyDiff(synced, diffDb(synced, paid), { author: 'acct', isAdmin: false }), 'account.return', q2.id).state, 'paid');
+  }
+});
+
 test('legacy closing references cover all equal advances present before a bank rewrite', () => {
   for (const count of [1, 2]) {
     let db = write(seed(), 'res.company', 1, { vat: 'EG-LEGACY-COUNT', country: 'Egypt' });
