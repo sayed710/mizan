@@ -19,7 +19,7 @@ import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js
 import { isRevaluationMovePair } from './models/closing.js';
 import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
-import { bankStatementRewriteAllowed } from './models/finance.js';
+import { bankStatementRewriteAllowed, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import {
@@ -1372,6 +1372,43 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     snapshotForBatch.records = records;
   }
   const seen = { ...db, records };
+  // Convert historical coverage only for bank rewrites independently validated against the original transaction.
+  const legacySources = [];
+  let frozenOriginal = db;
+  for (const [model, rec] of changed) {
+    const before = model === 'account.move' && stored(model, rec.id);
+    if (!before || JSON.stringify(before.line_ids ?? []) === JSON.stringify(rec.line_ids ?? [])
+      || !bankStatementRewriteAllowed(seen, before, rec, baseCtx)) continue;
+    const oldLine = (db.records['account.bank.statement.line'] ?? []).find((line) => line.bank_move_id === rec.id);
+    const nextLine = oldLine && read(seen, 'account.bank.statement.line', oldLine.id);
+    const checkedLine = nextLine && { ...nextLine, running_balance: oldLine.running_balance };
+    if (!checkedLine || validate('account.bank.statement.line', checkedLine, seen, false, oldLine)
+      || models['account.bank.statement.line'].guard?.(seen, oldLine, checkedLine, { ...baseCtx, ...cashDiffSync.ctx })) continue;
+    legacySources.push(before);
+    frozenOriginal = freezeLegacyClosingRefs(frozenOriginal, before);
+  }
+  const frozenMoves = new Map((frozenOriginal.records['account.move'] ?? []).map((move) => [move.id, move]));
+  for (let i = 0; i < changed.length; i += 1) {
+    const [model, rec] = changed[i];
+    if (model !== 'account.move') continue;
+    const before = stored(model, rec.id);
+    const expected = before && frozenMoves.get(rec.id);
+    if (!before || !expected || JSON.stringify(expected.tax_closing_lines) === JSON.stringify(before.tax_closing_lines)
+      || JSON.stringify(rec.tax_closing_lines) !== JSON.stringify(expected.tax_closing_lines)) continue;
+    const restored = { ...rec, tax_closing_lines: before.tax_closing_lines };
+    changed[i] = [model, restored];
+    growth += json(restored) - json(rec);
+    records = { ...records, 'account.move': records['account.move'].map((move) => move.id === rec.id ? restored : move) };
+    seen.records = records;
+  }
+  // Validate and persist the same server-derived historical coverage. The original
+  // closing record remains the guard's `before` and any submitted edits remain in `rec`.
+  for (const source of legacySources) {
+    const frozen = freezeLegacyClosingRefs({ ...db, records }, source, { originalDb: db }).records;
+    if (frozen !== records) growth += json(frozen['account.move']) - json(records['account.move']);
+    records = frozen;
+    seen.records = records;
+  }
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     if (model === 'account.move' && !before && rec.cash_basis_origin_move_id && rec.tax_origin_move_id
@@ -1412,6 +1449,17 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       ?? authorityRules[model]?.(seen, before, rec, { isAdmin, login, name: author })
       ?? models[model].guard?.(seen, before, rec, { ...baseCtx, ...cashDiffSync.ctx, settings: isAdmin ? d.settings : null, archivedOriginIds, includeCashBasisTargets, verifiedBankRewrite }, submittedByRecord.get(`${model}:${rec.id}`));
     if (err) throw new Error(err);
+    if (model === 'account.return' && before && ['new', 'reviewed'].includes(before.state) && ['submitted', 'paid'].includes(rec.state)) {
+      const closingIds = new Set(rec.closing_move_ids ?? []);
+      records = { ...records, 'account.move': (records['account.move'] ?? []).map((move) => {
+        if (!closingIds.has(move.id)) return move;
+        const open = taxClosingSpec(seen, { ...rec, state: 'reviewed', closing_advance_snapshot: null, closing_advance_account_id: null, closing_advance_amount: 0 }, move.company_id ?? 1);
+        const canonical = { ...move, tax_closing_lines: open.sourceRefs };
+        growth += json(canonical) - json(move);
+        return canonical;
+      }) };
+      seen.records = records;
+    }
     if (model === 'account.journal') {
       const submitted = submittedByRecord.get(`${model}:${rec.id}`);
       const nextDb = syncJournalMethodLines({ ...db, records, seq: stagedSeq }, rec, submitted, before);
@@ -1434,6 +1482,23 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;
+    }
+    if (model === 'account.return' && before && (rec.company_id ?? 1) !== (before.company_id ?? 1) && records['account.audit.account.status']) {
+      const targetCompanyId = rec.company_id ?? 1;
+      let statusUpdated = false;
+      let statusDelta = 0;
+      const nextStatuses = records['account.audit.account.status'].map((s) => {
+        if (s.audit_id !== rec.id || (s.company_id ?? 1) === targetCompanyId) return s;
+        const updated = { ...s, company_id: targetCompanyId };
+        statusDelta += json(updated) - json(s);
+        statusUpdated = true;
+        return updated;
+      });
+      if (statusUpdated) {
+        growth += statusDelta;
+        records = { ...records, 'account.audit.account.status': nextStatuses };
+        seen.records = records;
+      }
     }
     if (model === 'account.move') {
       const generated = generatedMoves.has(rec.id);
@@ -1496,6 +1561,25 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         records = {
           ...records,
           'account.account.fiscal.rate': records['account.account.fiscal.rate'].filter((r) => !drop.has(r.account_id)),
+        };
+      }
+    }
+    if ((model === 'account.account' || model === 'account.return') && (db.records['account.audit.account.status'] || records['account.audit.account.status'])) {
+      const fk = model === 'account.account' ? 'account_id' : 'audit_id';
+      const candidateStatuses = [...(db.records['account.audit.account.status'] ?? []), ...(records['account.audit.account.status'] ?? [])]
+        .filter((r) => drop.has(r[fk]));
+      const statusBlocked = candidateStatuses.map((r) => (
+        companyError('account.audit.account.status', r)
+        ?? models['account.audit.account.status'].protectDelete?.(db, r, { ...db, records: stagedRecords }, { ...baseCtx, finalRecords: stagedRecords })
+        ?? authorityDeleteRules['account.audit.account.status']?.(db, r, { isAdmin, login, name: author })
+      )).find(Boolean);
+      if (statusBlocked) throw new Error(statusBlocked);
+      const removedStatuses = (records['account.audit.account.status'] ?? []).filter((r) => drop.has(r[fk]));
+      if (removedStatuses.length) {
+        growth -= removedStatuses.reduce((n, r) => n + json(r) + 1, 0);
+        records = {
+          ...records,
+          'account.audit.account.status': records['account.audit.account.status'].filter((r) => !drop.has(r[fk])),
         };
       }
     }

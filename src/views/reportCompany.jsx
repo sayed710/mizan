@@ -38,11 +38,11 @@ export function reportMoney(db, companyId = null) {
 }
 
 /** Shared company filter dropdown for multi-company accounting reports. */
-export function CompanySelect({ companies, value, onChange, allowAll = true }) {
+export function CompanySelect({ companies, value, onChange, allowAll = true, disabled = false }) {
   return (
     <label className="inline-select">
       {t('Company')}
-      <select aria-label={t('Company')} value={value} onChange={(e) => onChange(e.target.value)}>
+      <select aria-label={t('Company')} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
         {allowAll && <option value="all">{t('All Companies')}</option>}
         {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
       </select>

@@ -1,9 +1,11 @@
 // Tax Returns and Return Types (Odoo 20 parity).
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { round } from '../money.js';
+import { accountInCompany } from './account-company.js';
+import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus, auditAccountStatusDeleteGuard } from './auditRules.js';
 import { addDays, today } from './common.js';
 import { postPayment } from './pay.js';
-import { postEntry, resolveDocumentJournal } from './ledger.js';
+import { journalItems, postEntry, resolveDocumentJournal } from './ledger.js';
 import { closableTaxPayable, moveDate, postTaxReturnClosing, returnCompanies, returnTaxLock, taxClosingMatchesReturn, taxClosingSpec, taxItems, taxPeriodWithDrafts, taxReport, taxUnitMemberTypeValidation, taxUnitPaymentEntryError, taxUnitSettlementSpec, validateTaxReturnPeriod } from './finance.js';
 import { checkInalterability, sha256 } from './hash_chain.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
@@ -11,9 +13,12 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { isAccountingManager } from './lockexception.js';
 import { lineTaxIds } from './taxes.js';
 import { taxReturnBoxes } from './taxExport.js';
-import { compareConfigurableReport, formatReportColumnValue, isReportAvailable, resolveCompositeSectionTarget } from './configurableReports.js';
+import { compareConfigurableReport, findStatementReport, formatReportColumnValue, isReportAvailable, resolveCompositeSectionTarget } from './configurableReports.js';
+import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './partnerbank.js';
 import { downloadXlsx } from '../xlsx.js';
 import { lang as uiLang, t, translate } from '../i18n.js';
+
+export { AUDIT_ACCOUNT_STATUSES, accountAuditStatus };
 
 /**
  * Submitting a return raises the company tax lock to its period end; resetting it lowers the lock only when that return set it.
@@ -541,6 +546,167 @@ export function setReturnCheckReviewStatus(db, returnId, checkIndex, reviewStatu
   return write(db, 'account.return', ret.id, { checks: nextChecks }, ctx);
 }
 
+export const AUDIT_CYCLES_SEED = [
+  { name: 'Regulatory compliance', code: 'regulatory_compliance' },
+  { name: 'Treasury and financing', code: 'treasury_financing' },
+  { name: 'Purchases', code: 'purchases' },
+  { name: 'Operating expenses', code: 'operating_expenses' },
+  { name: 'Sales', code: 'sales' },
+  { name: 'Inventory', code: 'inventory' },
+  { name: 'Fixed assets', code: 'fixed_assets' },
+  { name: 'Payroll', code: 'payroll' },
+  { name: 'Government', code: 'state' },
+  { name: 'Equity', code: 'equity' },
+  { name: 'Others', code: 'other' },
+];
+
+/** Idempotently seed the standard Odoo 20 audit cycles. */
+export function ensureAuditCycles(db) {
+  let next = db;
+  const existingCodes = new Set((next.records?.['account.return.audit.cycle'] ?? []).map((c) => c.code));
+  for (const cycle of AUDIT_CYCLES_SEED) {
+    if (!existingCodes.has(cycle.code)) {
+      next = create(next, 'account.return.audit.cycle', cycle).db;
+      existingCodes.add(cycle.code);
+    }
+  }
+  return next;
+}
+
+const auditBalanceCountCache = new WeakMap();
+
+/** Count accounts with non-zero balance in the audit report (including opening balances) and how many are reviewed or supervised. */
+export function auditBalanceCounts(db, ret) {
+  if (!ret || !isAuditReturn(ret, db) || !ret.date_from || !ret.date_to) {
+    return { total: 0, completed: 0 };
+  }
+  const companyId = ret.company_id ?? 1;
+  const cacheKey = `${ret.id ?? ''}:${ret.type_id ?? ''}:${ret.date_from}:${ret.date_to}:${companyId}`;
+  const recordsCache = db?.records ? auditBalanceCountCache.get(db.records) : null;
+  if (recordsCache?.has(cacheKey)) return recordsCache.get(cacheKey);
+
+  const type = ret.type_id ? read(db, 'account.return.type', ret.type_id) : null;
+  const custom = type?.report_id ? read(db, 'account.report', type.report_id) : null;
+  const report = (custom && custom.active !== false && isReportAvailable(db, custom, companyId))
+    ? custom
+    : findStatementReport(db, 'balance', companyId);
+
+  const balancedAccountIds = new Set();
+  if (report) {
+    const allowedIds = Array.isArray(db?.settings?.allowed_company_ids)
+      ? [...new Set([...db.settings.allowed_company_ids.map(Number), companyId])]
+      : [companyId];
+    const evalDb = {
+      ...db,
+      settings: { ...db.settings, current_company_id: companyId, allowed_company_ids: allowedIds },
+    };
+    const activeReports = (evalDb.records?.['account.report'] ?? []).filter((r) => r.active !== false);
+    const sections = report.use_sections
+      ? (report.section_report_ids ?? []).map((secId) => activeReports.find((r) => r.id === secId)).filter(Boolean)
+      : [];
+    const targets = sections.length > 0 ? sections : [null];
+    for (const section of targets) {
+      const { effectiveReport, effectiveColumns } = resolveCompositeSectionTarget(evalDb, report, section);
+      const period = { from: effectiveReport.filter_date_range === false ? '' : ret.date_from, to: ret.date_to };
+      const data = compareConfigurableReport(
+        evalDb,
+        effectiveReport,
+        [{ ...period, label: '' }],
+        period,
+        null,
+        {
+          companyIds: [companyId],
+          includeUnposted: false,
+          hideZeroLines: effectiveReport.filter_hide_0_lines === 'by_default',
+          includeZeroRows: false,
+          reportColumns: effectiveColumns,
+          parentReportId: report.id,
+          parentKind: report.kind,
+        },
+      );
+      for (const row of data.rows ?? []) {
+        for (const accRow of row.accountRows ?? []) {
+          if (accRow.account?.id && (accRow.values ?? []).some((v) => round(Number(v) || 0) !== 0)) {
+            balancedAccountIds.add(accRow.account.id);
+          }
+        }
+      }
+    }
+  } else {
+    for (const cid of safeReturnCompanies(db, ret)) {
+      const balancesByAccount = new Map();
+      for (const line of journalItems(db, { to: ret.date_to, company_id: cid })) {
+        const net = (Number(line.debit) || 0) - (Number(line.credit) || 0);
+        balancesByAccount.set(line.account_id, (balancesByAccount.get(line.account_id) ?? 0) + net);
+      }
+      for (const [accId, bal] of balancesByAccount) {
+        if (round(bal) !== 0) balancedAccountIds.add(accId);
+      }
+    }
+  }
+
+  const total = balancedAccountIds.size;
+  let completed = 0;
+  if (total && ret.id != null) {
+    const completedIds = new Set();
+    for (const row of db?.records?.['account.audit.account.status'] ?? []) {
+      if (row.audit_id === ret.id && balancedAccountIds.has(row.account_id) && ['reviewed', 'supervised'].includes(row.status)) {
+        completedIds.add(row.account_id);
+      }
+    }
+    completed = completedIds.size;
+  }
+  const counts = { total, completed };
+  if (db?.records) {
+    const nextCache = recordsCache ?? new Map();
+    nextCache.set(cacheKey, counts);
+    auditBalanceCountCache.set(db.records, nextCache);
+  }
+  return counts;
+}
+
+/** Create or update the audit status row for `(auditId, accountId)`. */
+export function setAccountAuditStatus(db, auditId, accountId, status, ctx = undefined) {
+  const audit = read(db, 'account.return', auditId);
+  if (!audit) throw new Error('Tax return not found');
+  const existing = (db.records?.['account.audit.account.status'] ?? []).find(
+    (s) => s.audit_id === auditId && s.account_id === accountId,
+  );
+  if (existing) {
+    return write(db, 'account.audit.account.status', existing.id, { status }, ctx);
+  }
+  return create(db, 'account.audit.account.status', {
+    audit_id: auditId,
+    account_id: accountId,
+    status,
+    company_id: audit.company_id ?? 1,
+  }, ctx).db;
+}
+
+/** Own-period tax payable for a non-audit return, before carry-over and advance payments. */
+export function computePeriodAmountToPay(db, ret) {
+  if (!ret || isAuditReturn(ret, db) || !ret.date_from || !ret.date_to) return 0;
+  try {
+    const validTaxUnit = ret.tax_unit_id && read(db, 'account.tax.unit', ret.tax_unit_id);
+    return taxReport(db, {
+      from: ret.date_from,
+      to: ret.date_to,
+      company_id: ret.company_id ?? 1,
+      ...(validTaxUnit ? { tax_unit_id: ret.tax_unit_id } : {}),
+    }).payable;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveCompanyAdvanceAccountId(db, type) {
+  if (!type?.advance_tax_payment_account_id) return null;
+  const acc = read(db, 'account.account', type.advance_tax_payment_account_id);
+  if (!acc) return null;
+  const cid = getActiveCompany() ?? type.company_id ?? db?.settings?.current_company_id ?? 1;
+  return accountInCompany(acc, cid) ? acc.id : null;
+}
+
 /** Mark a submitted tax return in the payment step as completed without a payment (paid externally). */
 export function markReturnAsCompleted(db, returnId) {
   const ret = read(db, 'account.return', returnId);
@@ -861,6 +1027,9 @@ export function generateReturns(db, typeId) {
       date_submission: null,
       total_amount_to_pay: toPay,
       closing_move_ids: [],
+      closing_advance_account_id: null,
+      closing_advance_amount: 0,
+      closing_advance_snapshot: null,
       is_completed: false,
       attachment_ids: [],
       ...(isAudit ? { checks: computeAuditChecks(nextDb, { date_from: p.from, date_to: p.to, company_id: companyId }) } : {}),
@@ -945,6 +1114,9 @@ export function submitReturn(db, returnId) {
     date_submission: today(),
     total_amount_to_pay: finalPayable,
     closing_move_ids: moveIds,
+    closing_advance_account_id: closing.mainAdvanceAccountId ?? null,
+    closing_advance_amount: closing.mainAdvanceAmount ?? 0,
+    closing_advance_snapshot: closing.advanceSnapshot ?? null,
     is_completed: false,
   });
 
@@ -996,8 +1168,12 @@ export function payReturn(db, returnId) {
     const settlementDate = today();
     if (netPayable !== 0) {
       const inbound = netPayable < 0;
+      const bankId = !inbound && type?.payment_partner_bank_id
+        ? resolveAndValidateRecipientBank(nextDb, mainSpec.partner, type.payment_partner_bank_id, { companyId: mainCompanyId })
+        : null;
       const created = create(nextDb, 'account.payment', {
         partner_id: mainSpec.partner,
+        ...(bankId ? { partner_bank_id: bankId } : {}),
         partner_type: 'supplier',
         payment_type: inbound ? 'inbound' : 'outbound',
         amount: Math.abs(netPayable),
@@ -1036,8 +1212,12 @@ export function payReturn(db, returnId) {
         if (!obligation.amount) continue;
         const inbound = obligation.amount < 0;
         const targetAccount = obligation.account;
+        const bankId = !inbound && type?.payment_partner_bank_id
+          ? resolveAndValidateRecipientBank(nextDb, obligation.partner_id, type.payment_partner_bank_id, { companyId })
+          : null;
         const created = create(nextDb, 'account.payment', {
           partner_id: obligation.partner_id,
+          ...(bankId ? { partner_bank_id: bankId } : {}),
           partner_type: 'supplier',
           payment_type: inbound ? 'inbound' : 'outbound',
           amount: Math.abs(obligation.amount),
@@ -1108,6 +1288,9 @@ export function resetReturnToDraft(db, returnId) {
     state: 'new',
     date_lock: null,
     date_submission: null,
+    closing_advance_account_id: null,
+    closing_advance_amount: 0,
+    closing_advance_snapshot: null,
     is_completed: false,
   });
 
@@ -1125,6 +1308,7 @@ function taxPaymentsMatchReturn(db, after) {
   const staged = { ...db, records: { ...db.records, 'account.return': (db.records['account.return'] ?? []).map((r) => r.id === after.id ? after : r) } };
   const ids = after.payment_ids?.length ? after.payment_ids : (after.payment_id ? [after.payment_id] : []);
   if ((after.payment_id && !ids.includes(after.payment_id)) || new Set(ids).size !== ids.length) return false;
+  const type = after.type_id ? read(staged, 'account.return.type', after.type_id) : null;
   if (after.tax_unit_id) {
     const { mainCompanyId, mainSpec, destinationAccount, netPayable, entries } = taxUnitSettlementSpec(staged, after);
     if (netPayable === 0) {
@@ -1139,6 +1323,10 @@ function taxPaymentsMatchReturn(db, after) {
         || payment.destination_account_id !== destinationAccount.id
         || payment.payment_type !== (netPayable < 0 ? 'inbound' : 'outbound')
         || round(Number(payment.amount) || 0) !== Math.abs(netPayable)
+        || (netPayable > 0 && type?.payment_partner_bank_id && (
+          payment.partner_bank_id !== type.payment_partner_bank_id
+          || !isEligibleRecipientBank(db, read(db, 'res.partner.bank', type.payment_partner_bank_id), mainSpec.partner, mainCompanyId)
+        ))
         || !payMove
         || taxUnitPaymentEntryError(db, payment, payMove, { mainCompanyId, mainSpec, destinationAccount, netPayable })) {
         return false;
@@ -1165,6 +1353,10 @@ function taxPaymentsMatchReturn(db, after) {
         && p.destination_account_id === obligation.account_id
         && p.partner_id === obligation.partner_id);
       if (!payment || !closing || payment.payment_type !== (obligation.amount < 0 ? 'inbound' : 'outbound')
+        || (obligation.amount > 0 && type?.payment_partner_bank_id && (
+          payment.partner_bank_id !== type.payment_partner_bank_id
+          || !isEligibleRecipientBank(db, read(db, 'res.partner.bank', type.payment_partner_bank_id), obligation.partner_id, companyId)
+        ))
         || round(Number(payment.amount) || 0) !== Math.abs(obligation.amount)
         || !(closing.payments ?? []).some((p) => (
           !p.reversed
@@ -1230,6 +1422,16 @@ function returnGuard(db, before, after, ctx) {
     if (after.audit_status && !['ongoing', 'paused', 'done'].includes(after.audit_status)) {
       return 'Invalid audit status';
     }
+    if (before && (before.company_id ?? 1) !== (after.company_id ?? 1)) {
+      const targetCompany = after.company_id ?? 1;
+      for (const row of db.records?.['account.audit.account.status'] ?? []) {
+        if (row.audit_id !== after.id) continue;
+        const acc = read(db, 'account.account', row.account_id);
+        if (!acc || !accountInCompany(acc, targetCompany)) {
+          return 'Account must belong to the audit company';
+        }
+      }
+    }
     return null;
   }
   if (before?.state === 'paid' && after.state !== 'paid') {
@@ -1267,6 +1469,7 @@ function returnGuard(db, before, after, ctx) {
   if (before && ['submitted', 'paid'].includes(before.state)) {
     const LOCKED = [
       'type_id', 'date_from', 'date_to', 'company_id', 'tax_unit_id', 'total_amount_to_pay', 'checks',
+      ...(after.state !== 'new' ? ['closing_advance_account_id', 'closing_advance_amount', 'closing_advance_snapshot'] : []),
       ...(before.state === 'paid' ? ['payment_id', 'payment_ids', 'is_completed'] : []),
     ];
     if (LOCKED.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) {
@@ -1322,7 +1525,99 @@ export const CHECK_TEMPLATE_MODELS = [
   ['res.company', 'Company'],
 ];
 
+function auditCycleDuplicateError(db, row) {
+  const code = String(row?.code ?? '').trim();
+  if (!code) return null;
+  const dup = (db.records?.['account.return.audit.cycle'] ?? []).some(
+    (c) => c.id !== row.id && String(c.code ?? '').trim() === code,
+  );
+  return dup ? 'Audit cycle code must be unique' : null;
+}
+
+function auditAccountStatusDuplicateError(db, row) {
+  if (!row?.audit_id || !row?.account_id) return null;
+  const dup = (db.records?.['account.audit.account.status'] ?? []).some(
+    (s) => s.id !== row.id && s.audit_id === row.audit_id && s.account_id === row.account_id,
+  );
+  return dup ? 'An audit status already exists for this account in this working file' : null;
+}
+
 export const taxReturnModels = {
+  'account.return.audit.cycle': {
+    label: 'Audit Cycles',
+    fields: {
+      name: { type: 'char', label: 'Cycle', required: true },
+      code: { type: 'char', label: 'Code', required: true },
+    },
+    guard: (db, before, after, ctx) => {
+      if (!String(after?.name ?? '').trim()) return 'Cycle name is required';
+      if (!String(after?.code ?? '').trim()) return 'Cycle code is required';
+      return ctx?.originalDb ? null : auditCycleDuplicateError(db, { ...after, id: before?.id ?? after.id });
+    },
+    invariant: (db, rec) => auditCycleDuplicateError(db, rec),
+    list: ['name', 'code'],
+    form: { title: 'name', groups: [['name', 'code']] },
+  },
+
+  'account.audit.account.status': {
+    label: 'Audit Account Statuses',
+    guardLast: true,
+    fields: {
+      audit_id: { type: 'many2one', relation: 'account.return', label: 'Audit', required: true },
+      account_id: { type: 'many2one', relation: 'account.account', label: 'Account', required: true },
+      status: { type: 'selection', label: 'Status', required: true, options: AUDIT_ACCOUNT_STATUSES },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
+    },
+    defaults: () => ({ status: 'todo' }),
+    createDefaults: (db, vals) => {
+      const audit = vals?.audit_id ? read(db, 'account.return', vals.audit_id) : null;
+      return audit ? { company_id: audit.company_id ?? 1 } : {};
+    },
+    prepareWrite: (db, vals) => {
+      if (vals && 'audit_id' in vals && !('company_id' in vals)) {
+        const audit = vals.audit_id ? read(db, 'account.return', vals.audit_id) : null;
+        if (audit) return { db, vals: { ...vals, company_id: audit.company_id ?? 1 } };
+      }
+      return null;
+    },
+    finalizeWrite: (db, vals, before) => {
+      if (!before && vals && !('company_id' in vals) && vals.audit_id) {
+        const audit = read(db, 'account.return', vals.audit_id);
+        if (audit) return { ...vals, company_id: audit.company_id ?? 1 };
+      }
+      return vals;
+    },
+    guard: (db, before, after, ctx) => {
+      const audit = after.audit_id ? read(db, 'account.return', after.audit_id) : null;
+      if (!audit || !isAuditReturn(audit, db)) return 'Account status rows are only allowed on audit working files';
+      const prevDb = ctx?.originalDb ?? db;
+      const prevAudit = before?.audit_id ? read(prevDb, 'account.return', before.audit_id) : null;
+      const currPrevAudit = before?.audit_id ? read(db, 'account.return', before.audit_id) : null;
+      if (audit.audit_status === 'done' || prevAudit?.audit_status === 'done' || currPrevAudit?.audit_status === 'done') {
+        return 'Done audit files cannot be modified';
+      }
+      if ((after.company_id ?? 1) !== (audit.company_id ?? 1)) return 'Status row company must match the audit company';
+      const account = after.account_id ? read(db, 'account.account', after.account_id) : null;
+      if (!account) return 'Select an existing account';
+      if (!accountInCompany(account, audit.company_id ?? 1)) return 'Account must belong to the audit company';
+      if (!AUDIT_ACCOUNT_STATUSES.some(([value]) => value === after.status)) return 'Select a valid audit account status';
+      return ctx?.originalDb ? null : auditAccountStatusDuplicateError(db, { ...after, id: before?.id ?? after.id });
+    },
+    invariant: (db, rec) => {
+      const dupErr = auditAccountStatusDuplicateError(db, rec);
+      if (dupErr) throw Object.assign(new Error(dupErr), { conflict: true });
+      const audit = rec.audit_id ? read(db, 'account.return', rec.audit_id) : null;
+      if (!audit || !isAuditReturn(audit, db)) return 'Account status rows are only allowed on audit working files';
+      if ((rec.company_id ?? 1) !== (audit.company_id ?? 1)) return 'Status row company must match the audit company';
+      const account = rec.account_id ? read(db, 'account.account', rec.account_id) : null;
+      if (!account || !accountInCompany(account, audit.company_id ?? 1)) return 'Account must belong to the audit company';
+      return null;
+    },
+    protectDelete: (db, r, pending) => auditAccountStatusDeleteGuard(db, r, pending),
+    list: ['audit_id', 'account_id', 'status', 'company_id'],
+    form: { title: 'account_id', groups: [['audit_id', 'account_id', 'status', 'company_id']] },
+  },
+
   'account.return.type': {
     label: 'Return Types',
     // The tax/audit category decides which workflow and guards a return follows, so it is fixed once returns use the type.
@@ -1343,7 +1638,34 @@ export const taxReturnModels = {
           return 'Report is not available for the return type company';
         }
       }
+      const typeCompanyId = after.company_id ?? 1;
+      if (after.advance_tax_payment_account_id) {
+        const advAccount = read(db, 'account.account', after.advance_tax_payment_account_id);
+        if (!advAccount) return 'Select an existing advance account';
+        if (!accountInCompany(advAccount, typeCompanyId)) {
+          return 'Advance account must belong to the return type company';
+        }
+      }
+      if (after.payment_partner_bank_id) {
+        const bank = read(db, 'res.partner.bank', after.payment_partner_bank_id);
+        if (!bank) return 'Select an existing payment partner bank';
+        if (after.payment_partner_id && bank.partner_id !== after.payment_partner_id) {
+          return 'Payment partner bank must belong to the payment partner';
+        }
+        if (bank.company_id && bank.company_id !== typeCompanyId) {
+          return 'Payment partner bank must belong to the return type company';
+        }
+      }
       return null;
+    },
+    onchange: (r, key, db) => {
+      if (key === 'payment_partner_id' && r.payment_partner_bank_id) {
+        const bank = read(db, 'res.partner.bank', r.payment_partner_bank_id);
+        if (bank && bank.partner_id !== r.payment_partner_id) {
+          return { payment_partner_bank_id: null };
+        }
+      }
+      return {};
     },
     fields: {
       name: { type: 'char', label: 'Return Type', required: true },
@@ -1386,8 +1708,31 @@ export const taxReturnModels = {
       deadline_days_delay: { type: 'integer', label: 'Deadline Delay (days)' },
       auto_generate: { type: 'boolean', label: 'Auto Generate' },
       payment_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Payment Partner' },
+      payment_partner_bank_id: {
+        type: 'many2one',
+        relation: 'res.partner.bank',
+        label: 'Payment Partner Bank',
+        help: "The tax authority's bank account used for the payment.",
+        domain: (bank, rt) => bank.active !== false
+          && (!rt?.payment_partner_id || bank.partner_id === rt.payment_partner_id)
+          && (!bank.company_id || !rt?.company_id || bank.company_id === rt.company_id),
+      },
       tax_payable_account_id: { type: 'many2one', relation: 'account.account', label: 'Tax Payable Account' },
       tax_receivable_account_id: { type: 'many2one', relation: 'account.account', label: 'Tax Receivable Account' },
+      advance_tax_payment_account_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Advance Account',
+        help: 'Downpayments posted on this account will be considered by the Tax Closing Entry.',
+        domain: (acc, rt) => acc.active !== false && accountInCompany(acc, rt?.company_id ?? 1),
+      },
+      company_advance_tax_payment_account_id: {
+        type: 'many2one',
+        relation: 'account.account',
+        label: 'Company Advance Account',
+        readonly: true,
+        compute: (r, db) => resolveCompanyAdvanceAccountId(db, r),
+      },
       rounding_profit_account_id: { type: 'many2one', relation: 'account.account', label: 'Rounding Profit Account' },
       rounding_loss_account_id: { type: 'many2one', relation: 'account.account', label: 'Rounding Loss Account' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
@@ -1405,7 +1750,7 @@ export const taxReturnModels = {
       title: 'name',
       groups: [
         ['category', 'states_workflow', 'report_id', 'country_id', 'deadline_periodicity', 'deadline_start_date', 'deadline_days_delay', 'auto_generate'],
-        ['payment_partner_id', 'tax_payable_account_id', 'tax_receivable_account_id', 'rounding_profit_account_id', 'rounding_loss_account_id', 'company_id'],
+        ['payment_partner_id', 'payment_partner_bank_id', 'tax_payable_account_id', 'tax_receivable_account_id', 'advance_tax_payment_account_id', 'rounding_profit_account_id', 'rounding_loss_account_id', 'company_id'],
       ],
       buttons: [
         { label: 'Generate Returns', primary: true, run: (db, r) => generateReturns(db, r.id) },
@@ -1575,13 +1920,49 @@ export const taxReturnModels = {
       date_deadline: { type: 'date', label: 'Deadline' },
       date_lock: { type: 'date', label: 'Lock Date', readonly: true },
       date_submission: { type: 'date', label: 'Submission Date', readonly: true },
+      period_amount_to_pay: {
+        type: 'monetary',
+        label: 'Period Amount to Pay',
+        readonly: true,
+        lazy: true,
+        compute: (r, db) => computePeriodAmountToPay(db, r),
+      },
       total_amount_to_pay: { type: 'monetary', label: 'Amount to Pay' },
       closing_move_ids: { type: 'many2many', relation: 'account.move', label: 'Closing Moves', readonly: true },
+      closing_advance_account_id: { type: 'many2one', relation: 'account.account', label: 'Closing Advance Account', readonly: true, hidden: true },
+      closing_advance_amount: { type: 'monetary', label: 'Closing Advance Amount', readonly: true, hidden: true },
+      closing_advance_snapshot: { type: 'json', label: 'Closing Advance Snapshot', readonly: true, hidden: true },
       payment_id: { type: 'many2one', relation: 'account.payment', label: 'Payment', readonly: true },
       payment_ids: { type: 'many2many', relation: 'account.payment', label: 'Payments', readonly: true },
       is_completed: { type: 'boolean', label: 'Completed', readonly: true },
       tax_return_template: { type: 'selection', label: 'Tax Return Template', options: TAX_RETURN_TEMPLATE_OPTIONS },
       attachment_ids: { type: 'many2many', relation: 'documents.document', label: 'Attachments' },
+      cycle_ids: { type: 'many2many', relation: 'account.return.audit.cycle', label: 'Audit Cycles', widget: 'many2many_tags' },
+      audit_account_status_ids: {
+        type: 'one2many',
+        label: 'Account Statuses',
+        relation: 'account.audit.account.status',
+        readonly: true,
+        fields: {
+          account_id: { type: 'many2one', relation: 'account.account', label: 'Account' },
+          status: { type: 'selection', label: 'Status', options: AUDIT_ACCOUNT_STATUSES },
+        },
+        compute: (r, db) => (r?.id == null ? [] : (db?.records?.['account.audit.account.status'] ?? []).filter((s) => s.audit_id === r.id)),
+      },
+      audit_balances_count: {
+        type: 'integer',
+        label: 'Balances Count',
+        readonly: true,
+        lazy: true,
+        compute: (r, db) => auditBalanceCounts(db, r).total,
+      },
+      audit_balances_completed_count: {
+        type: 'integer',
+        label: 'Completed Balances',
+        readonly: true,
+        lazy: true,
+        compute: (r, db) => auditBalanceCounts(db, r).completed,
+      },
       audit_status: {
         type: 'selection',
         label: 'Audit Status',
@@ -1607,7 +1988,32 @@ export const taxReturnModels = {
         newLine: () => ({ name: '', status: 'pending', review_status: 'todo', message: '' }),
       },
     },
-    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], payment_ids: [], attachment_ids: [], checks: [] }),
+    defaults: () => ({ name_auto: true, state: 'new', is_completed: false, closing_move_ids: [], closing_advance_account_id: null, closing_advance_amount: 0, closing_advance_snapshot: null, payment_ids: [], attachment_ids: [], cycle_ids: [], checks: [] }),
+    protectDelete: (db, r) => (isAuditReturn(r, db) && r.audit_status === 'done' ? 'Done audit files cannot be modified' : null),
+    onWrite: (db, after, before) => {
+      if (before && (before.company_id ?? 1) !== (after.company_id ?? 1) && db.records?.['account.audit.account.status']) {
+        const cid = after.company_id ?? 1;
+        return {
+          ...db,
+          records: {
+            ...db.records,
+            'account.audit.account.status': db.records['account.audit.account.status'].map((s) => (
+              s.audit_id === after.id && (s.company_id ?? 1) !== cid ? { ...s, company_id: cid } : s
+            )),
+          },
+        };
+      }
+      return db;
+    },
+    onUnlink: (db, ret) => (db.records?.['account.audit.account.status']
+      ? {
+          ...db,
+          records: {
+            ...db.records,
+            'account.audit.account.status': db.records['account.audit.account.status'].filter((s) => s.audit_id !== ret.id),
+          },
+        }
+      : db),
     createDefaults: (db, vals) => {
       const companyId = returnCompany(db, vals);
       if (isNewAudit(db, vals)) {
@@ -1685,18 +2091,41 @@ export const taxReturnModels = {
       statusbarFor: (r, db, context) => (auditForm(r, db, context) ? 'audit_status' : 'state'),
       statusbarClickable: false,
       lockedWhen: (r, db) => (isAuditReturn(r, db) ? r?.audit_status === 'done' : ['submitted', 'paid'].includes(r?.state)),
+      smart: [
+        {
+          id: 'audit-balances',
+          label: 'Balances',
+          when: (r, db) => isAuditReturn(r, db) && Boolean(r?.id),
+          value: (_db, r) => `${r.audit_balances_completed_count ?? 0} / ${r.audit_balances_count ?? 0}`,
+          target: (r, db) => {
+            const type = r.type_id ? read(db, 'account.return.type', r.type_id) : null;
+            const custom = type?.report_id ? read(db, 'account.report', type.report_id) : null;
+            if (custom && custom.active !== false && isReportAvailable(db, custom, r.company_id ?? 1)) {
+              return `accounting/configurable-report-view/${custom.id}?audit_id=${r.id}`;
+            }
+            const bs = findStatementReport(db, 'balance', r.company_id ?? 1);
+            return bs
+              ? `accounting/configurable-report-view/${bs.id}?audit_id=${r.id}`
+              : `accounting/balance-sheet?audit_id=${r.id}`;
+          },
+        },
+      ],
       title: 'name',
       groups: (r, db, context) => (auditForm(r, db, context) ? [
         ['type_id', 'date_from', 'date_to', 'company_id', 'company_ids'],
-        ['audit_status', 'date_deadline'],
+        ['audit_status', 'date_deadline', 'cycle_ids', 'audit_balances_completed_count', 'audit_balances_count'],
       ] : [
         ['type_id', 'date_from', 'date_to', 'company_id', 'company_ids', 'tax_unit_id', 'tax_return_template'],
-        ['date_deadline', 'date_lock', 'date_submission', 'total_amount_to_pay', 'is_completed'],
+        ['date_deadline', 'date_lock', 'date_submission', 'period_amount_to_pay', 'total_amount_to_pay', 'is_completed'],
       ]),
       tabs: (r, db, context) => (auditForm(r, db, context) ? [
         {
           label: 'Checks',
           fields: ['checks'],
+        },
+        {
+          label: 'Account Statuses',
+          fields: ['audit_account_status_ids'],
         },
         {
           label: 'Attachments',

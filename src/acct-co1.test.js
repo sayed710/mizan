@@ -220,7 +220,7 @@ test('migration 87 backfills color and show_on_dashboard on existing journals', 
     },
   };
   const migrated = migrate(legacy, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 101);
+  assert.equal(migrated.schema_version, 102);
   for (const j of migrated.records['account.journal']) {
     assert.equal(j.color, 0);
     assert.equal(j.show_on_dashboard, true);
