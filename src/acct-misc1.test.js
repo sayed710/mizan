@@ -688,3 +688,64 @@ test('foreign cash-basis early discount releases tax for direct and grouped orig
   assert.equal(Math.round(balance * 100), 0);
   assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
 });
+
+
+function smallSplitCashFixture(factors, tagged = false) {
+  const base = seed();
+  const eur = create(base, 'res.currency', { name: `Split rate ${tagged ? 3 : 2}`, rate_ids: [{ date: '2026-01-01', rate: tagged ? 3 : 2 }] });
+  const transition = create(eur.db, 'account.account', { code: '251186', name: 'Small split transition', account_type: 'liability_current', company_id: 1 });
+  const tagA = create(transition.db, 'account.account.tag', { name: 'First split tag', applicability: 'taxes' });
+  const tagB = create(tagA.db, 'account.account.tag', { name: 'Other split tag', applicability: 'taxes' });
+  let db = tagB.db;
+  const accounts = factors.map((_, index) => { const made = create(db, 'account.account', { code: `25118${index}`, name: `Small split ${index}`, account_type: 'liability_current', company_id: 1 }); db = made.db; return made.id; });
+  const rows = [{ repartition_type: 'base', factor_percent: 100 }, ...factors.map((factor, index) => ({ repartition_type: 'tax', factor_percent: factor, account_id: accounts[index], tag_ids: tagged ? [index === 0 ? tagA.id : tagB.id] : [] }))];
+  const tax = create(db, 'account.tax', { name: 'Small split cash', type_tax_use: 'sale', amount_type: 'percent', amount: 10, tax_exigibility: 'on_payment', cash_basis_transition_account_id: transition.id, invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows });
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 0.4, tax_ids: [tax.id] }, 'tax_ids', tax.db, { move_type: 'out_invoice', company_id: 1, currency_id: eur.id });
+  const doc = create(tax.db, 'account.move', { move_type: 'out_invoice', partner_id: 5, currency_id: eur.id, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [line] });
+  return { posted: postMove(doc.db, doc.id), id: doc.id, accounts, transition: transition.id, tagB: tagB.id };
+}
+
+test('cash-basis shared-tag zero splits release the posted cent', () => {
+  const { posted, id, transition, tagB } = smallSplitCashFixture([50, 25, 25], true);
+  const paid = payMove(posted, id, read(posted, 'account.move', id).amount_total, '2026-03-02');
+  const releases = paid.records['account.move'].filter((move) => move.cash_basis_origin_move_id === id).flatMap((move) => move.line_ids);
+  assert.equal(Math.round(releases.filter((line) => line.tax_tag_ids?.includes(tagB)).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0) * 100), 1);
+  const balance = [read(paid, 'account.move', id).line_ids, releases].flat().filter((line) => line.account_id === transition).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
+  assert.equal(Math.round(balance * 100), 0);
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
+});
+
+test('cash-basis allocation does not reverse a positive split', () => {
+  const { posted, id, accounts } = smallSplitCashFixture([25, 25, 25, 25]);
+  const paid = payMove(posted, id, read(posted, 'account.move', id).amount_total, '2026-03-02');
+  const lines = paid.records['account.move'].filter((move) => move.cash_basis_origin_move_id === id).flatMap((move) => move.line_ids).filter((line) => accounts.includes(line.account_id));
+  assert.ok(lines.every((line) => !line.debit));
+  assert.equal(Math.round(lines.reduce((sum, line) => sum + (line.credit || 0), 0) * 100), 2);
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
+});
+
+
+test('free grouped fixed cash tax with offsetting splits releases on payment', () => {
+  const base = seed();
+  const positive = accountId(base, '251000');
+  const negative = create(base, 'account.account', { code: '251187', name: 'Free offset tax', account_type: 'liability_current', company_id: 1 });
+  const rows = [{ repartition_type: 'base', factor_percent: 100 }, { repartition_type: 'tax', factor_percent: 100, account_id: positive }, { repartition_type: 'tax', factor_percent: -100, account_id: negative.id }];
+  const child = create(negative.db, 'account.tax', { name: 'Free fixed cash', type_tax_use: 'sale', amount_type: 'fixed', amount: 10, tax_exigibility: 'on_payment', cash_basis_transition_account_id: accountId(base, '251100'), invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows });
+  const group = create(child.db, 'account.tax', { name: 'Free fixed group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  const free = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 0, tax_ids: [group.id] }, 'tax_ids', group.db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(group.db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [free, { qty: 1, price_unit: 100 }] });
+  const posted = postMove(doc.db, doc.id);
+  const paid = payMove(posted, doc.id, 100, '2026-03-02');
+  const release = paid.records['account.move'].find((move) => move.cash_basis_origin_move_id === doc.id);
+  assert.equal(release.line_ids.find((line) => line.account_id === positive).credit, 10);
+  assert.equal(release.line_ids.find((line) => line.account_id === negative.id).debit, 10);
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
+  for (const badLines of [
+    release.line_ids.map((line) => line.group_tax_id === group.id && line.account_id === positive ? { ...line, account_id: accountId(posted, '600000') } : line),
+    release.line_ids.map((line) => line.group_tax_id === group.id ? { ...line, debit: line.credit, credit: line.debit } : line),
+  ]) {
+    assert.throws(() => create(posted, 'account.move', { move_type: 'entry', state: 'draft', company_id: 1, partner_id: 5, cash_basis_origin_move_id: doc.id, tax_origin_move_id: doc.id, line_ids: badLines }), /Originator group of taxes/);
+    const forged = { ...paid, records: { ...paid.records, 'account.move': paid.records['account.move'].map((move) => move.id === release.id ? { ...move, line_ids: badLines } : move) } };
+    assert.throws(() => applyDiff(posted, diffDb(posted, forged), { isAdmin: true }), /Originator group of taxes|System-generated status/);
+  }
+});

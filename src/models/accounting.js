@@ -40,7 +40,7 @@ import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } f
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
-import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
+import { allocateCents, companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
 import { hasMultiCurrency } from './money.js';
 import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
@@ -2008,13 +2008,23 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     const posted = (r.line_ids ?? []).filter((line) => line.account_id === transition && line.tax_name && bucket(line) === key);
     if (!posted.length) continue;
     const target = companyRound(posted.reduce((sum, line) => sum + ((sale !== refund) ? 1 : -1) * ((Number(line.credit) || 0) - (Number(line.debit) || 0)), 0));
-    // Preserve signed repartition amounts, including offsetting rows whose net is zero;
-    // only the rounding difference from the posted transition line needs allocation.
-    const current = companyRound(entries.reduce((sum, entry) => sum + entry.amount, 0));
-    const residual = companyRound(target - current);
-    if (residual) {
-      const recipient = entries.reduce((best, entry) => Math.abs(entry.raw_document_amount) >= Math.abs(best.raw_document_amount) ? entry : best);
-      recipient.amount = companyRound(recipient.amount + residual);
+    // Allocate positive and negative shares separately so offsetting repartitions retain their signs.
+    const positive = entries.filter((entry) => entry.raw_document_amount > 0);
+    const negative = entries.filter((entry) => entry.raw_document_amount < 0);
+    let positiveTotal = companyRound(positive.reduce((sum, entry) => sum + entry.raw_document_amount, 0) / cashBasisRate);
+    let negativeTotal = companyRound(-negative.reduce((sum, entry) => sum + entry.raw_document_amount, 0) / cashBasisRate);
+    const residual = companyRound(target - positiveTotal + negativeTotal);
+    if (residual > 0) {
+      if (positive.length) positiveTotal = companyRound(positiveTotal + residual);
+      else negativeTotal = companyRound(negativeTotal - residual);
+    } else if (residual < 0) {
+      if (negative.length) negativeTotal = companyRound(negativeTotal - residual);
+      else positiveTotal = companyRound(positiveTotal + residual);
+    }
+    for (const [items, amount] of [[positive, positiveTotal], [negative, -negativeTotal]]) {
+      if (!items.length) continue;
+      const portions = allocateCents(amount, items.map((entry) => Math.abs(entry.raw_document_amount)), companyCurrency);
+      items.forEach((entry, index) => { entry.amount = portions[index]; });
     }
   }
   const allocatePrior = (value, matches, current) => {
@@ -2119,6 +2129,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     archivedOriginIds: [r.id],
     includeCashBasisTargets: true,
     tax_origin_move_id: r.id,
+    cash_basis_origin_move_id: r.id,
   });
   return { ...posted, db: write(posted.db, 'account.move', posted.id, { cash_basis_origin_move_id: r.id, cash_basis_base_grid: true }) };
 }
@@ -2758,7 +2769,7 @@ function groupTaxLineError(db, move, before) {
   };
   const incoming = taxLines(move);
   const previous = taxLines(before);
-  const sourceFields = ['invoice_line_ids', 'company_id', 'currency_id', 'invoice_currency_rate', 'fiscal_position_id', 'move_type', 'invoice_payment_term_id', 'invoice_cash_rounding_id', 'is_storno', 'date', 'invoice_date', 'journal_id', 'partner_id', 'tax_origin_move_id'];
+  const sourceFields = ['invoice_line_ids', 'company_id', 'currency_id', 'invoice_currency_rate', 'fiscal_position_id', 'move_type', 'invoice_payment_term_id', 'invoice_cash_rounding_id', 'is_storno', 'date', 'invoice_date', 'journal_id', 'partner_id', 'tax_origin_move_id', 'cash_basis_origin_move_id'];
   if (isInvoice(move) && before && JSON.stringify(incoming) === JSON.stringify(previous)
     && sourceFields.every((field) => JSON.stringify(move[field] ?? null) === JSON.stringify(before[field] ?? null))) return null;
   if (!isInvoice(move) && before && JSON.stringify(move.line_ids ?? []) === JSON.stringify(before.line_ids ?? [])
@@ -2795,7 +2806,28 @@ function groupTaxLineError(db, move, before) {
         if ((origin.line_ids ?? []).some((item) => item.tax_id === tax.tax_id && item.group_tax_id === tax.group_tax_id)) inherited.add(`${tax.tax_id}|${tax.group_tax_id}`);
       }
     }
-    if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`))) return 'Originator group of taxes must match the group tax that produced the tax line';
+    const nettedRelease = (item) => {
+      if (move.cash_basis_origin_move_id !== origin.id || !item.tax_grid_release || item.tax_grid_base) return false;
+      const snapshots = (origin.invoice_line_ids ?? []).filter((line) => (line.tax_ids?.length ? line.tax_ids : [line.tax_id]).includes(item.group_tax_id)
+        && (line.tax_breakdown ?? []).some((tax) => tax.tax_id === item.tax_id && tax.group_tax_id === item.group_tax_id && tax.tax_cash_basis));
+      if (!snapshots.length) return false;
+      const posted = (origin.line_ids ?? []).filter((line) => line.tax_id === item.tax_id && line.group_tax_id === item.group_tax_id);
+      const currency = companyCurrencyRecord(db, origin.company_id);
+      if (roundCurrency(posted.reduce((sum, line) => sum + (Number(line.debit) || 0) - (Number(line.credit) || 0), 0), currency)
+        || roundCurrency(posted.reduce((sum, line) => sum + (Number(line.tax_base) || 0), 0), currency)) return false;
+      const refund = isRefund(origin);
+      const rate = origin.invoice_currency_rate != null && Number(origin.invoice_currency_rate) > 0 ? Number(origin.invoice_currency_rate)
+        : rateAt(db, origin.currency_id, origin.taxable_supply_date || origin.invoice_date || move.date, origin.company_id);
+      const groups = cashBasisGroups(snapshots, rate, documentCurrency(db, origin), currency, {
+        roundingMethod: companyRoundingMethod(db, origin.company_id), side: refund ? 'refund' : 'invoice',
+        lineAccount: (line) => invoiceLineAccount(db, origin, line), mapAccount: (id) => mapAccount(db, origin.fiscal_position_id, id),
+      }).taxes;
+      const sign = Math.sign((Number(item.credit) || 0) - (Number(item.debit) || 0));
+      return sign !== 0 && groups.some((group) => group.tax_id === item.tax_id && group.group_tax_id === item.group_tax_id
+        && group.account_id === item.account_id && sign === Math.sign(group.raw_document_amount) * ((!isPurchase(origin) !== refund) ? 1 : -1));
+    };
+    if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`) && !nettedRelease(line))) return 'Originator group of taxes must match the group tax that produced the tax line';
+    for (const line of tagged) if (nettedRelease(line)) inherited.add(`${line.tax_id}|${line.group_tax_id}`);
     for (const pair of inherited) allowed.add(pair);
   }
   const forged = tagged.some((line) => !line.tax_name || !allowed.has(`${line.tax_id}|${line.group_tax_id}`));

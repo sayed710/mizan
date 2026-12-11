@@ -780,7 +780,7 @@ export function cashBasisGroups(lines, rate = 1, documentCurrency = null, compan
   const taxes = taxGroupsForRelease.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
     const base = roundCurrency(document_base, documentCurrency);
     return { ...group, amount: companyAmounts[index], base: roundCurrency(base / rate, companyCurrency), document_amount: roundedAmounts[index], raw_document_amount: _documentAmount };
-  }).filter((g) => g.amount || g.base);
+  });
   const bases = [...byBase.values()].map(({ document_base, ...group }) => {
     const base = roundCurrency(document_base, documentCurrency);
     return { ...group, base: roundCurrency(base / rate, companyCurrency) };
