@@ -2949,10 +2949,10 @@ function migrateInheritedInventoryValuation(db) {
   return { ...db, records: { ...db.records, 'res.company': companies } };
 }
 MIGRATIONS.push({ version: 99, name: 'preserve-inherited-inventory-valuation', up: migrateInheritedInventoryValuation });
-MIGRATIONS.push({ version: 100, name: 'activity-types', up: migrateActivityTypes });
 
 // Journals gain disable_dashboard_graph (falsy default) and the standard activity types exist for reconciliation models.
 const migrateActivityTypes = (db) => ensureActivityTypes(db);
+MIGRATIONS.push({ version: 100, name: 'activity-types', up: migrateActivityTypes });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
