@@ -12,7 +12,7 @@ import { adjustQuantity, receive } from './models/valuation.js';
 
 test('the registered product model keeps costing method and valuation, so goods bills clear 110200', () => {
   assert.ok(models.product.fields.cost_method && models.product.fields.valuation && models.product.fields.is_published);
-  assert.equal(models.product.defaults(1).valuation, 'real_time');
+  assert.equal(models.product.defaults(1).valuation, null);
   const db = seed();
   const goods = search(db, 'product').find((p) => p.type === 'goods');
   const legacy = write(db, 'product', goods.id, { valuation: undefined });

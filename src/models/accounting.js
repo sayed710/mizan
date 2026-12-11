@@ -32,6 +32,7 @@ import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, pay
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
+import { inventoryClosingMoveError, stockClosingAccountError } from './inventory-closing-guard.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIds, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
@@ -839,7 +840,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'id', 'name', 'ref', 'payment_reference', 'state', 'line_ids', 'payments', 'amount_paid', 'payment_date',
   'fx_payment_move_id', 'fx_invoice_id', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'debit_origin_id',
   'inalterable_hash', 'inalterable_hash_version', 'secure_sequence_number', 'auto_post_origin_id',
-  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options',
+  'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options', 'inventory_closing',
   'deferral_date', 'deferral_kind', 'deferred_entry_type', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
@@ -3359,7 +3360,7 @@ function quickEditWarning(db, r) {
 
 /** Whether a move can be reset back to draft under Mizan's settlement, hash, bank, and lock rules. */
 function canResetMove(r, db, ctx = null) {
-  if (!r || r.state === 'draft' || r.inalterable_hash) return false;
+  if (!r || r.state === 'draft' || r.inalterable_hash || r.inventory_closing) return false;
   if (!isInvoice(r) && Number(r.amount_paid) > 0) return false;
   if (db && !isInvoice(r) && settlingEntries(db).has(r.id)) return false;
   if (r.move_type === 'entry' && db && bookedByBank(db, r.id)) return false;
@@ -3752,6 +3753,7 @@ export const journalEntriesView = {
       { id: 'reversed', label: 'Reversed', fn: (r, db) => Boolean(r.reversed_entry_id || r.reversal_move_id || (db?.records?.['account.move'] ?? []).some((m) => m.state !== 'cancel' && m.reversed_entry_id === r.id)) },
       { id: 'manual', label: 'Manual', fn: (r) => !((r.auto_post && r.auto_post !== 'no') || r.auto_post_origin_id) },
       { id: 'recurring', label: 'Recurring', fn: (r) => Boolean(RECURRENCE_MONTHS[r.auto_post] || r.auto_post_origin_id) },
+      { id: 'inventory_closing', label: 'Inventory Closing', fn: (r) => r.inventory_closing === true },
     ],
     [notSecuredFilter],
     [{ id: 'to_check', label: 'To Check', fn: (r) => r.to_check === true }],
@@ -5081,6 +5083,8 @@ export const accountingModels = {
         }
       }
       if (after.non_trade && !canBeNonTrade(after)) return 'Non Trade requires a receivable or payable account';
+      const stockClosingError = stockClosingAccountError(db, before, after);
+      if (stockClosingError) return stockClosingError;
       const useError = accountTypeGuard(db, before, after);
       if (useError) return useError;
       const codeError = accountCodeGuard(db, before, after);
@@ -6229,7 +6233,7 @@ export const accountingModels = {
           return 'Currency rate must be 1 for company-currency invoices';
         }
       }
-      const baseErr = archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
+      const baseErr = inventoryClosingMoveError(db, before, after, ctx) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
@@ -6285,7 +6289,7 @@ export const accountingModels = {
       }
       return null;
     },
-    protectDelete: (db, m, staged, ctx) => ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
+    protectDelete: (db, m, staged, ctx) => (m.inventory_closing ? 'Inventory closing entries cannot be deleted' : null) ?? ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
     // The restrictive audit trail is a setting of the move's own company.
     audited: (db, move) => read(db, 'res.company', move?.company_id ?? 1)?.audit_trail === true,
     onCreate: (db, after) => ['in_invoice', 'in_refund'].includes(after.move_type) ? syncInvoicedQty(db, after) : db,
@@ -6677,6 +6681,7 @@ export const accountingModels = {
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
+      inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },
       revaluation_date: { type: 'date', label: 'Revaluation Date', readonly: true },
       deferral_date: { type: 'date', label: 'Deferral Date', readonly: true },
       deferral_kind: { type: 'selection', label: 'Deferral Kind', readonly: true, options: [['revenue', 'Deferred Revenue'], ['expense', 'Deferred Expense']] },

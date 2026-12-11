@@ -1125,9 +1125,9 @@ test('Regression: Secured entries, hash chain, edit/delete rejection, tamper det
   assert.ok(sInv3.inalterable_hash, 'Inv 3 is secured on posting');
 
   // Verify hash chain
-  const expectedHash1 = computeMoveHash(sInv1, '', 3);
+  const expectedHash1 = computeMoveHash(sInv1, '', 4);
   assert.equal(sInv1.inalterable_hash, expectedHash1);
-  const expectedHash2 = computeMoveHash(sInv2, sInv1.inalterable_hash, 3);
+  const expectedHash2 = computeMoveHash(sInv2, sInv1.inalterable_hash, 4);
   assert.equal(sInv2.inalterable_hash, expectedHash2);
 
   // Inalterability report

@@ -632,7 +632,7 @@ test('Migration v97 backfills defaults, offline diffDb/applyDiff syncs report op
   };
   const upgraded = migrate(old);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 97);
+  assert.equal(SCHEMA_VERSION, 99);
   assert.equal(migrate(upgraded), upgraded);
   assert.equal(read(upgraded, 'res.company', 1).account_reports_negative_format, 'minus');
 

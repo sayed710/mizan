@@ -1,6 +1,6 @@
 import { read } from '../orm.js';
 import { configuredAccount } from './configured-account.js';
-import { categoryPath, categoryProperty } from './productconfig-helpers.js';
+import { categoryPath, categoryProperty, valuationTransitionError } from './productconfig-helpers.js';
 export { categoryPath, categoryProperty, productProperty, migrateProductCategories } from './productconfig-helpers.js';
 import { ecommerceModels } from './ecommerce.js';
 
@@ -85,7 +85,7 @@ export const productConfigModels = {
     views: ['list'],
     fields: categoryFields,
     createDefaults: (db, vals) => ({ property_cost_method: categoryProperty(db, vals?.parent_id, 'property_cost_method') ?? 'standard' }),
-    guard: guardProductCategory,
+    guard: (db, before, after) => guardProductCategory(db, before, after) ?? valuationTransitionError(db, before, after, 'product.category'),
     list: ['display_name'],
     listLabels: { display_name: 'Product Category' },
     searchFields: ['name', 'parent_id'],
@@ -143,7 +143,7 @@ export const productConfigModels = {
       defaults: (id) => ({ ...base.defaults(id), tag_ids: [], attribute_line_ids: [] }),
       createDefaults: (db, vals) => ({ ...base.createDefaults?.(db, vals), ...(vals?.categ_id ? { cost_method: null, valuation: null } : {}) }),
       onchange: (r, key, db) => ({ ...base.onchange?.(r, key, db), ...(key === 'categ_id' ? { cost_method: null, valuation: null } : {}) }),
-      guard: (db, before, r) => base.guard?.(db, before, r) || ((r.attribute_line_ids ?? []).some((l) => !read(db, 'product.attribute', l.attribute_id) || !l.value_ids?.length || l.value_ids.some((id) => read(db, 'product.attribute.value', id)?.attribute_id !== l.attribute_id)) ? 'Select values belonging to each attribute' : null),
+      guard: (db, before, r) => base.guard?.(db, before, r) || valuationTransitionError(db, before, r, 'product') || ((r.attribute_line_ids ?? []).some((l) => !read(db, 'product.attribute', l.attribute_id) || !l.value_ids?.length || l.value_ids.some((id) => read(db, 'product.attribute.value', id)?.attribute_id !== l.attribute_id)) ? 'Select values belonging to each attribute' : null),
       filters: [...base.filters, [{ id: 'tagged', label: 'Tagged Products', fn: (r) => !!r.tag_ids?.length }]],
       list: (() => {
         const cols = base.list.map((f) => (f === 'categ' ? 'categ_id' : f));
