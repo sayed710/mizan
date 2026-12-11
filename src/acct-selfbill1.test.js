@@ -692,7 +692,7 @@ test('concurrent self-billing posts from one snapshot are rebased to distinct pa
 
 test('migration 94 seeds self-billing mail templates and Arabic translations exist for new labels/messages', () => {
   const db = seed();
-  assert.equal(SCHEMA_VERSION, 100);
+  assert.equal(SCHEMA_VERSION, 101);
   const pre94 = {
     ...db,
     schema_version: 93,
@@ -704,7 +704,7 @@ test('migration 94 seeds self-billing mail templates and Arabic translations exi
     },
   };
   const migrated = migrate(pre94, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 100);
+  assert.equal(migrated.schema_version, 101);
   assert.ok(search(migrated, 'mail.template').some((t) => t.code === 'self_billing_invoice_sending'));
   assert.ok(search(migrated, 'mail.template').some((t) => t.code === 'self_billing_credit_note_sending'));
   assert.equal(migrate(migrated, SCHEMA_VERSION), migrated);

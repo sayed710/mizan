@@ -672,7 +672,7 @@ test('8. Backup validation and CSV export/import cover new models account.audit.
 test('9. Migration 100 upgrades v97 databases, seeds cycles, backfills report/return/type fields, and keeps idempotency', () => {
   const current = ensureStatementReports(seed());
   assert.equal(current.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 100);
+  assert.equal(SCHEMA_VERSION, 101);
 
   const { 'account.audit.account.status': _st, 'account.return.audit.cycle': _cy, ...restRecords } = current.records;
   const legacyV97 = {
@@ -687,7 +687,7 @@ test('9. Migration 100 upgrades v97 databases, seeds cycles, backfills report/re
   };
 
   const migrated = migrate(legacyV97);
-  assert.equal(migrated.schema_version, 100);
+  assert.equal(migrated.schema_version, 101);
   assert.equal(migrated.records['account.return.audit.cycle'].length, AUDIT_CYCLES_SEED.length);
   assert.deepEqual(migrated.records['account.audit.account.status'], []);
 

@@ -2995,8 +2995,24 @@ function migrateInheritedInventoryValuation(db) {
   return { ...db, records: { ...db.records, 'res.company': companies } };
 }
 MIGRATIONS.push({ version: 99, name: 'preserve-inherited-inventory-valuation', up: migrateInheritedInventoryValuation });
-MIGRATIONS.push({ version: 100, name: 'audit-account-status-and-return-payment-fields', up: migrateAuditAccountStatusAndReturnPaymentFields });
 
+/** Financial budgets (account.report.budget): storage, and the Budgets report option (on for P&L and Balance Sheet). */
+function migrateFinancialBudgets(db) {
+  if (!db?.records) return db;
+  const records = { ...db.records };
+  for (const model of ['account.report.budget', 'account.report.budget.item']) {
+    if (!Array.isArray(records[model])) records[model] = [];
+  }
+  if (Array.isArray(records['account.report'])) {
+    records['account.report'] = records['account.report'].map((r) => (r.filter_budgets === undefined
+      ? { ...r, filter_budgets: r.kind === 'balance' || r.kind === 'pnl' }
+      : r));
+  }
+  return { ...db, records };
+}
+MIGRATIONS.push({ version: 100, name: 'financial-budgets', up: migrateFinancialBudgets });
+
+MIGRATIONS.push({ version: 101, name: 'audit-account-status-and-return-payment-fields', up: migrateAuditAccountStatusAndReturnPaymentFields });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

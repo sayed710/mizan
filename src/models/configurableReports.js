@@ -433,7 +433,7 @@ export function targetCompanyIds(db, report, group, options) {
     const companyRules = (group.rule_ids ?? []).filter((r) => r.field === 'company');
     if (companyRules.length) {
       const explicit = companyRules.flatMap((r) => idsFor(r));
-      const baseCompanies = Array.isArray(options?.companyIds) && options.companyIds.length
+      const baseCompanies = Array.isArray(options?.companyIds)
         ? options.companyIds.map(Number).filter((id) => allowedCompanyIds.has(id))
         : options?.companyId != null && allowedCompanyIds.has(Number(options.companyId))
           ? [Number(options.companyId)]
@@ -447,7 +447,7 @@ export function targetCompanyIds(db, report, group, options) {
     }
     return [report.company_id];
   }
-  if (Array.isArray(options?.companyIds) && options.companyIds.length) {
+  if (Array.isArray(options?.companyIds)) {
     return options.companyIds.map(Number).filter((id) => allowedCompanyIds.has(id));
   }
   if (options?.companyId != null) {
@@ -590,6 +590,7 @@ export function configurableReportLegacy(db, report, period, group = null, optio
   const evalDb = companies.length === 1 && db?.settings?.current_company_id !== companies[0]
     ? { ...db, settings: { ...db.settings, current_company_id: companies[0] } }
     : db;
+  const reportingDb = options.reportingCompanyId == null ? evalDb : { ...evalDb, settings: { ...evalDb.settings, current_company_id: options.reportingCompanyId } };
   const analyticIds = options?.analyticAccountIds;
   const reviewMode = reportReviewMode(period, options);
   const useTaxableSupplyDate = Boolean(options.useTaxableSupplyDate || period?.useTaxableSupplyDate);
@@ -611,16 +612,22 @@ export function configurableReportLegacy(db, report, period, group = null, optio
     if (needDebitCredit) {
       for (const item of weightedItems) {
         const entry = debitCreditByAccount.get(item.account_id) ?? { debit: 0, credit: 0 };
-        entry.debit += reportingBookedAmount(evalDb, item, Number(item.debit) || 0);
-        entry.credit += reportingBookedAmount(evalDb, item, Number(item.credit) || 0);
+        entry.debit += reportingBookedAmount(reportingDb, item, Number(item.debit) || 0);
+        entry.credit += reportingBookedAmount(reportingDb, item, Number(item.credit) || 0);
         debitCreditByAccount.set(item.account_id, entry);
+      }
+    }
+    const earnings = needEarnings ? computeEarningsSummary(reportingDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate, cashBasis }) : null;
+    if (earnings && reportingDb !== evalDb) {
+      for (const rows of Object.values(earnings.accounts)) {
+        for (const row of rows) row.account = read(evalDb, 'account.account', row.account.id);
       }
     }
     return {
       bucket,
-      accountRows: balances(evalDb, weightedItems),
+      accountRows: balances(reportingDb, weightedItems).map((row) => ({ ...row, account: read(evalDb, 'account.account', row.account.id) })),
       debitCreditByAccount,
-      earnings: needEarnings ? computeEarningsSummary(evalDb, report, period, weight, companies, { analyticAccountIds: analyticIds, reviewMode, excludeTaxClosing, useTaxableSupplyDate, cashBasis }) : null,
+      earnings,
     };
   });
   const definitions = new Map(report.line_ids.map((line) => [line.code, { ...line, sign: Number(line.sign) || 1, parsed: parseFormula(line.formula) }]));
@@ -744,7 +751,7 @@ export function configurableReport(db, report, period, group = null, options = {
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const evalColumns = hasReportColumns ? ['balance'] : columns;
   const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: options.analyticAccountIds }) : [{ key: 'all', label: '', weight: () => 1 }];
-  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true };
+  const evalOptions = { companyIds: companies, reportingCompanyId: options.reportingCompanyId, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true, allowUndefinedRatios: options.allowUndefinedRatios, ratioDiagnostics: options.ratioDiagnostics };
   const caches = buckets.map(() => new Map());
   const evaluated = buckets.map((bucket, index) => evalColumns.map((column, colIdx) => evaluateStoredReport(db, report, period, { ...evalOptions, column, itemCache: caches[index], weight: group ? bucket.weight : null, skipValidation: index > 0 || colIdx > 0 })));
   const rawLines = evaluated[0]?.[0] ?? evaluateStoredReport(db, report, period, evalOptions);
@@ -966,6 +973,7 @@ export function resolveCompositeSectionTarget(db, report, activeSection = null) 
     filter_line_comparison: report.filter_line_comparison,
     filter_hierarchy: report.filter_hierarchy,
     filter_cash_basis: report.filter_cash_basis,
+    filter_budgets: report.filter_budgets,
     search_bar: report.search_bar,
     filter_aml_ir_filters: report.filter_aml_ir_filters,
     allow_foreign_vat: report.allow_foreign_vat,
@@ -1237,6 +1245,7 @@ export const configurableReportModels = {
       filter_line_comparison: { type: 'boolean', label: 'Line Comparison' },
       filter_hierarchy: { type: 'selection', label: 'Account Parents', options: [['by_default', 'By Default'], ['optional', 'Optional'], ['never', 'Never']] },
       filter_cash_basis: { type: 'boolean', label: 'Cash Basis' },
+      filter_budgets: { type: 'boolean', label: 'Budgets' },
       search_bar: { type: 'boolean', label: 'Search Bar' },
       filter_aml_ir_filters: { type: 'boolean', label: 'Saved Filters' },
       allow_foreign_vat: { type: 'boolean', label: 'Allow Foreign VAT' },
@@ -1321,7 +1330,7 @@ export const configurableReportModels = {
       active: true, kind: '', date_scope: 'range', default_opening_date_filter: 'this_year',
       filter_date_range: true, filter_unfold_all: true, filter_hide_0_lines: 'optional',
       filter_period_comparison: true, filter_growth_comparison: true, filter_line_comparison: true,
-      filter_hierarchy: 'optional', filter_cash_basis: false, search_bar: false, filter_aml_ir_filters: false, allow_foreign_vat: false, exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
+      filter_hierarchy: 'optional', filter_cash_basis: false, filter_budgets: false, search_bar: false, filter_aml_ir_filters: false, allow_foreign_vat: false, exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
       allow_account_audit_status_on_lines: false,
       line_ids: [], root_report_id: null, section_report_ids: [], use_sections: false,
       availability_condition: 'always', country_id: null, use_fiscal_periods: true, currency_translation: 'cta',
@@ -1375,7 +1384,7 @@ export const configurableReportModels = {
         ['root_report_id', 'availability_condition', 'country_id'],
         ['kind', 'date_scope', 'exclude_closing', 'use_fiscal_periods', 'currency_translation'],
         ['show_debit', 'show_credit', 'allow_account_audit_status_on_lines'],
-        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy', 'filter_cash_basis', 'search_bar', 'filter_aml_ir_filters', 'allow_foreign_vat'],
+        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy', 'filter_cash_basis', 'filter_budgets', 'search_bar', 'filter_aml_ir_filters', 'allow_foreign_vat'],
       ],
       tabs: [
         { label: 'Report Lines', fields: ['line_ids'] },

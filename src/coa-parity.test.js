@@ -170,7 +170,7 @@ test('account.account form renders Balance header, code+name title, and Accounti
     assert.equal(models['account.account'].fields.current_balance.readonly, true);
 
     const tabs = allFind(ctx.host, (n) => n.tagName === 'BUTTON' && props(n)?.role === 'tab').map((b) => b.textContent.trim());
-    assert.deepEqual(tabs, ['Accounting', 'Fiscal Rates']);
+    assert.deepEqual(tabs, ['Accounting', 'Fiscal Rates', 'Budget Items']);
 
     const panel = find(ctx.host, (n) => hasClass(n, 'tab-panel'));
     assert.deepEqual(fieldLabelsOf(panel), [
