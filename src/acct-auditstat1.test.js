@@ -669,10 +669,10 @@ test('8. Backup validation and CSV export/import cover new models account.audit.
   assert.ok(search(imported.db, 'account.return.audit.cycle').some((c) => c.code === 'esg_compliance'));
 });
 
-test('9. Migration 98 upgrades v97 databases, seeds cycles, backfills report/return/type fields, and keeps idempotency', () => {
+test('9. Migration 100 upgrades v97 databases, seeds cycles, backfills report/return/type fields, and keeps idempotency', () => {
   const current = ensureStatementReports(seed());
   assert.equal(current.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 98);
+  assert.equal(SCHEMA_VERSION, 100);
 
   const { 'account.audit.account.status': _st, 'account.return.audit.cycle': _cy, ...restRecords } = current.records;
   const legacyV97 = {
@@ -687,7 +687,7 @@ test('9. Migration 98 upgrades v97 databases, seeds cycles, backfills report/ret
   };
 
   const migrated = migrate(legacyV97);
-  assert.equal(migrated.schema_version, 98);
+  assert.equal(migrated.schema_version, 100);
   assert.equal(migrated.records['account.return.audit.cycle'].length, AUDIT_CYCLES_SEED.length);
   assert.deepEqual(migrated.records['account.audit.account.status'], []);
 
@@ -698,6 +698,25 @@ test('9. Migration 98 upgrades v97 databases, seeds cycles, backfills report/ret
   assert.ok(migrated.records['account.return.type'].every((rt) => 'advance_tax_payment_account_id' in rt && 'payment_partner_bank_id' in rt));
   assert.ok(migrated.records['account.return'].every((ret) => Array.isArray(ret.cycle_ids)));
   assert.equal(migrate(migrated), migrated);
+});
+
+test('migration 100 seeds minimal databases without sequence collisions and is idempotent', () => {
+  for (const seq of [undefined, { 'account.return.audit.cycle': 1 }]) {
+    const existing = { id: 50, name: 'Custom cycle', code: 'custom' };
+    const old = { schema_version: 99, records: { 'account.return.audit.cycle': [existing] }, ...(seq ? { seq } : {}) };
+    const upgraded = migrate(old);
+    const cycles = upgraded.records['account.return.audit.cycle'];
+    assert.deepEqual(cycles[0], existing);
+    assert.equal(cycles.length, AUDIT_CYCLES_SEED.length + 1);
+    assert.equal(new Set(cycles.map((cycle) => cycle.id)).size, cycles.length);
+    assert.ok(cycles.slice(1).every((cycle) => cycle.id > existing.id));
+    assert.equal(upgraded.seq['account.return.audit.cycle'], Math.max(...cycles.map((cycle) => cycle.id)));
+    assert.equal(migrate(upgraded), upgraded);
+    assert.equal(old.records['account.return.audit.cycle'].length, 1);
+  }
+  const minimal = migrate({ schema_version: 99, records: {} });
+  assert.equal(minimal.records['account.return.audit.cycle'].length, AUDIT_CYCLES_SEED.length);
+  assert.equal(migrate(minimal), minimal);
 });
 
 test('10. Arabic translations, dark-mode CSS variables, and RTL attributes cover new audit/return UI elements', () => {

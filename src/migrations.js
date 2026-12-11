@@ -2926,7 +2926,16 @@ function migrateReportOptionsAndNegativeFormat(db) {
 }
 MIGRATIONS.push({ version: 97, name: 'report-options-and-negative-format', up: migrateReportOptionsAndNegativeFormat });
 export function migrateAuditAccountStatusAndReturnPaymentFields(db) {
-  let nextDb = ensureAuditCycles(db);
+  const cycleModel = 'account.return.audit.cycle';
+  const maxCycleId = (db.records?.[cycleModel] ?? []).reduce((max, cycle) =>
+    Number.isSafeInteger(cycle.id) && cycle.id > max ? cycle.id : max, 0);
+  const cycleSequence = db.seq?.[cycleModel] ?? 0;
+  const prepared = {
+    ...db,
+    seq: { ...db.seq, [cycleModel]: Math.max(cycleSequence, maxCycleId) },
+    messages: db.messages ?? [],
+  };
+  let nextDb = ensureAuditCycles(prepared);
   if (!Array.isArray(nextDb.records?.['account.audit.account.status'])) {
     nextDb = { ...nextDb, records: { ...nextDb.records, 'account.audit.account.status': [] } };
   }
