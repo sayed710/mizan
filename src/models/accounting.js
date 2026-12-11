@@ -1935,12 +1935,12 @@ const releasedTaxKey = (account, taxId, name, tags = [], useInTaxClosing = true,
   : `${account}:${name ?? ''}${tags.length ? `:${[...tags].sort((a, b) => a - b).join(',')}` : ''}${useInTaxClosing == null ? '' : `:${useInTaxClosing ? 1 : 0}`}`;
 
 /** Tax and base already released for an invoice. */
-const releasedTaxes = (db, r) => {
+const releasedTaxes = (db, r, excludeMoveId = null) => {
   const taxes = new Map();
   const bases = new Map();
   const legacyTagBases = new Map();
   for (const m of db.records['account.move'] ?? []) {
-    if (m.cash_basis_origin_move_id !== r.id || (m.company_id ?? 1) !== (r.company_id ?? 1) || m.state !== 'posted') continue;
+    if (m.id === excludeMoveId || m.cash_basis_origin_move_id !== r.id || (m.company_id ?? 1) !== (r.company_id ?? 1) || m.state !== 'posted') continue;
     const isLegacyMove = isLegacyCashBasisRelease(m);
     for (const l of m.line_ids ?? []) {
       const code = l.account_id;
@@ -2822,9 +2822,29 @@ function groupTaxLineError(db, move, before) {
         roundingMethod: companyRoundingMethod(db, origin.company_id), side: refund ? 'refund' : 'invoice',
         lineAccount: (line) => invoiceLineAccount(db, origin, line), mapAccount: (id) => mapAccount(db, origin.fiscal_position_id, id),
       }).taxes;
-      const sign = Math.sign((Number(item.credit) || 0) - (Number(item.debit) || 0));
-      return sign !== 0 && groups.some((group) => group.tax_id === item.tax_id && group.group_tax_id === item.group_tax_id
-        && group.account_id === item.account_id && sign === Math.sign(group.raw_document_amount) * ((!isPurchase(origin) !== refund) ? 1 : -1));
+      const original = move.reversed_entry_id && read(db, 'account.move', move.reversed_entry_id);
+      if (original?.state === 'posted' && original.cash_basis_origin_move_id === origin.id && (original.company_id ?? 1) === (move.company_id ?? 1)) {
+        const signature = (line, reverse) => JSON.stringify([
+          line.account_id ?? null, line.partner_id ?? null, line.tax_id ?? null, line.group_tax_id ?? null,
+          Number(reverse ? line.credit : line.debit) || 0, Number(reverse ? line.debit : line.credit) || 0,
+          line.currency_id ?? null, (Number(line.amount_currency) || 0) * (reverse ? -1 : 1),
+          [...(line.tax_ids ?? [])].sort(), [...(line.tax_tag_ids ?? [])].sort(), line.tax_side ?? null, line.use_in_tax_closing ?? null,
+          Boolean(line.tax_zero), Boolean(line.tax_base_signed), Boolean(line.tax_grid_base), Boolean(line.tax_grid_release),
+          (Number(line.tax_base) || 0) * (reverse && (line.tax_base_signed || !(Number(line.debit) || Number(line.credit))) ? -1 : 1),
+        ]);
+        if (JSON.stringify((original.line_ids ?? []).map((line) => signature(line, true)).sort()) === JSON.stringify((move.line_ids ?? []).map((line) => signature(line, false)).sort())) return true;
+      }
+      const direction = (!isPurchase(origin) !== refund) ? 1 : -1;
+      const amount = roundCurrency(direction * ((Number(item.credit) || 0) - (Number(item.debit) || 0)), currency);
+      return amount !== 0 && groups.some((group) => {
+        if (group.tax_id !== item.tax_id || group.group_tax_id !== item.group_tax_id || group.account_id !== item.account_id
+          || JSON.stringify([...(group.tax_tag_ids ?? [])].sort()) !== JSON.stringify([...(item.tax_tag_ids ?? [])].sort())
+          || (group.use_in_tax_closing === true) !== (item.use_in_tax_closing === true)) return false;
+        if (Math.sign(amount) === Math.sign(group.raw_document_amount)) return Math.abs(amount) <= Math.abs(group.amount);
+        const prior = releasedTaxes(db, origin, move.id).taxes.get(releasedTaxKey(group.account_id, group.tax_id, group.tax_name, group.tax_tag_ids, group.use_in_tax_closing === true, group.group_tax_id ?? null));
+        const remaining = roundCurrency(group.amount - (prior?.amount ?? 0), currency);
+        return remaining !== 0 && amount === remaining;
+      });
     };
     if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`) && !nettedRelease(line))) return 'Originator group of taxes must match the group tax that produced the tax line';
     for (const line of tagged) if (nettedRelease(line)) inherited.add(`${line.tax_id}|${line.group_tax_id}`);
