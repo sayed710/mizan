@@ -9,7 +9,7 @@ import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
 import { payMove, postMove } from './models/accounting.js';
 import { defaultTaxRepartitionLines, taxSnapshot } from './models/taxes.js';
-import { accountId } from './models/ledger.js';
+import { accountId, invoiceTaxTotals } from './models/ledger.js';
 import { reversePayment } from './models/pay.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -185,12 +185,14 @@ test('Item 3: Cash basis releases post into tax_cash_basis_journal_id', () => {
   db = write(db, 'res.company', 1, { tax_cash_basis_journal_id: customJournal.id });
 
   const taxAcc = accountId(db, '251000');
-  const cashTax = create(db, 'account.tax', {
+  const group = create(db, 'account.tax.group', { name: 'Cash VAT' });
+  const cashTax = create(group.db, 'account.tax', {
     name: 'Test Cash Basis Tax 10%',
     type_tax_use: 'sale',
     amount: 10,
     amount_type: 'percent',
     tax_exigibility: 'on_payment',
+    tax_group_id: group.id,
     cash_basis_transition_account_id: accountId(db, '251100'),
     ...defaultTaxRepartitionLines(taxAcc),
   });
@@ -203,9 +205,17 @@ test('Item 3: Cash basis releases post into tax_cash_basis_journal_id', () => {
     invoice_line_ids: [{ qty: 1, price_unit: 100, ...taxSnapshot(read(db, 'account.tax', cashTax.id)) }],
   });
   db = postMove(inv.db, inv.id);
+  const posted = read(db, 'account.move', inv.id);
+  assert.equal(posted.line_ids.find((l) => l.tax_id === cashTax.id && !l.tax_grid_base).tax_group_id, group.id);
+  const postedGroups = invoiceTaxTotals(db, posted).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount]));
+  assert.deepEqual(postedGroups, [['Cash VAT', 10]]);
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
 
   // Pay invoice: 100 + 10 = 110
   db = payMove(db, inv.id, 110, '2026-06-02');
+  const paidInvoice = read(db, 'account.move', inv.id);
+  assert.equal(paidInvoice.line_ids.find((l) => l.tax_id === cashTax.id && !l.tax_grid_base).tax_group_id, group.id);
+  assert.deepEqual(invoiceTaxTotals(db, paidInvoice).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), postedGroups);
 
   const relMove = search(db, 'account.move').find((m) => m.cash_basis_origin_move_id === inv.id);
   assert.ok(relMove, 'Cash basis release entry generated');

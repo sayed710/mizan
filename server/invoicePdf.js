@@ -2,10 +2,11 @@
 import { read } from '../src/orm.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../src/models/company.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines } from '../src/models/invoicePrint.js';
 import { moveDocumentTitle } from '../src/models/accounting.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
-import { invoiceTaxLegalNotes, isSectionOrNote, lineTaxDisplay } from '../src/models/taxes.js';
+import { invoiceTaxLegalNotes, lineTaxDisplay } from '../src/models/taxes.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../src/models/terms.js';
 import { documentCurrency, formatCurrency } from '../src/money.js';
 import { translate } from '../src/i18n.js';
@@ -14,6 +15,132 @@ import { CONTENT_W, MARGIN_BOTTOM, MARGIN_TOP, MARGIN_X, PAGE_H, PAGE_W, UNSUPPO
 export { UNSUPPORTED_UNICODE_PDF_ERROR };
 
 const WITHOUT_PAYMENT_REPORTS = new Set(['without_payment', 'invoices_without_payment']);
+
+const INVOICE_VERSION_FIELDS = [
+  'name', 'state', 'move_type', 'company_id', 'journal_id', 'partner_id', 'currency_id', 'invoice_currency_rate',
+  'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
+  'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
+  'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
+  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids',
+];
+
+/** Resolve the QR method and payload rendered on `move` for `pdfReportId` (or null when omitted/disabled). */
+export function resolveInvoicePdfQr(db, move, { pdfReportId = null, company = null, currency = undefined } = {}) {
+  const docCompany = company ?? documentCompany(db, move);
+  const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
+  if (WITHOUT_PAYMENT_REPORTS.has(resolvedReportId)) {
+    return { resolvedReportId, qrMethod: null, qrPayload: null, qrError: null };
+  }
+  const qrSettings = invoiceQrSettingsForCompany(db, docCompany, move);
+  let resolvedCurrency = currency;
+  if (resolvedCurrency === undefined) {
+    try {
+      resolvedCurrency = documentCurrency(db, move);
+    } catch {
+      resolvedCurrency = null;
+    }
+  }
+  let qrPayload = null;
+  let qrError = null;
+  try {
+    qrPayload = invoiceQrPayload(qrSettings, docCompany, move, resolvedCurrency?.name ?? null, db);
+  } catch (err) {
+    qrError = err?.message ?? 'QR error';
+  }
+  return { resolvedReportId, qrMethod: qrSettings.invoice_qr ?? null, qrPayload: qrPayload ?? null, qrError };
+}
+
+/**
+ * Fingerprint of every invoice, company, partner, currency, tax, and payment-QR input that renders the PDF
+ * for `pdfReportId`. Used to ensure an in-flight send never archives a PDF whose printed numbers or QR went stale.
+ */
+export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null } = {}) {
+  const rec = read(db, 'account.move', id);
+  if (!rec) return null;
+  const docCompany = documentCompany(db, rec);
+  const partner = rec.partner_id ? read(db, 'res.partner', rec.partner_id) : null;
+  const effectiveLang = lang ?? (partner?.lang === 'ar' ? 'ar' : 'en');
+  let currency = null;
+  let currencyError = null;
+  try {
+    currency = documentCurrency(db, rec);
+  } catch (err) {
+    currencyError = err?.message ?? 'currency error';
+  }
+  const qr = docCompany
+    ? resolveInvoicePdfQr(db, rec, { pdfReportId, company: docCompany, currency })
+    : { resolvedReportId: pdfReportId ?? null, qrMethod: null, qrPayload: null, qrError: null };
+  const lines = rec.invoice_line_ids ?? [];
+  let taxBreakdown;
+  let companyTaxInfo = null;
+  let taxTotals = null;
+  try {
+    taxBreakdown = documentTaxBreakdown(db, rec, lines);
+    companyTaxInfo = docCompany ? invoiceCompanyCurrencyTaxes(db, rec, docCompany, taxBreakdown) : null;
+    taxTotals = invoiceTaxTotals(db, rec);
+  } catch {
+    taxBreakdown = null;
+  }
+  const term = rec.invoice_payment_term_id ? read(db, 'account.payment.term', rec.invoice_payment_term_id) : null;
+  const incotermName = rec.incoterm_id ? (read(db, 'account.incoterm', rec.incoterm_id)?.name ?? null) : null;
+  return JSON.stringify({
+    fields: INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null),
+    effectiveLang,
+    company: docCompany ? {
+      id: docCompany.id,
+      name: docCompany.name ?? null,
+      street: docCompany.street ?? null,
+      zip: docCompany.zip ?? null,
+      city: docCompany.city ?? null,
+      country: docCompany.country ?? null,
+      vat: docCompany.vat ?? null,
+      currency: docCompany.currency ?? null,
+      display_invoice_amount_total_words: Boolean(docCompany.display_invoice_amount_total_words),
+      display_invoice_tax_company_currency: Boolean(docCompany.display_invoice_tax_company_currency),
+      tax_calculation_rounding_method: docCompany.tax_calculation_rounding_method ?? null,
+    } : null,
+    partner: partner ? {
+      id: partner.id,
+      name: partner.name ?? null,
+      email: partner.email ?? null,
+      work_email: partner.work_email ?? null,
+      phone: partner.phone ?? null,
+      work_phone: partner.work_phone ?? null,
+      street: partner.street ?? null,
+      zip: partner.zip ?? null,
+      city: partner.city ?? null,
+      country: partner.country ?? null,
+      vat: partner.vat ?? null,
+      lang: partner.lang ?? null,
+    } : null,
+    currency: currency ? {
+      id: currency.id,
+      name: currency.name ?? null,
+      symbol: currency.symbol ?? null,
+      decimal_places: currency.decimal_places ?? null,
+      rounding: currency.rounding ?? null,
+      position: currency.position ?? null,
+    } : null,
+    currencyError,
+    incotermName,
+    qr,
+    lines: lines.map((l) => ({
+      product: l.product_id ? (read(db, 'product', l.product_id)?.name ?? '') : '',
+      tax: lineTaxDisplay(db, l),
+    })),
+    taxBreakdown,
+    companyTaxInfo: companyTaxInfo ? {
+      currency: companyTaxInfo.companyCurrency?.name ?? null,
+      totalTaxCompany: companyTaxInfo.totalTaxCompany,
+      breakdownCompany: companyTaxInfo.breakdownCompany,
+    } : null,
+    taxTotals,
+    totalWords: docCompany ? invoiceTotalInWords(db, rec, docCompany, effectiveLang) : null,
+    termNote: invoiceTermNote(db, rec),
+    termDisplay: term?.display_on_invoice ? { note: term.note ?? null, line_ids: term.line_ids ?? null } : null,
+    legalNotes: ['out_invoice', 'out_refund'].includes(rec.move_type) ? invoiceTaxLegalNotes(lines) : null,
+  });
+}
 
 function formatMoneyAmount(db, rec, currency, value) {
   const n = Number(value) || 0;
@@ -31,15 +158,16 @@ function moveTitle(rec, tr = (s) => s, db = null) {
 }
 
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
-export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = 'en' } = {}) {
+export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
   const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
-  const isRtl = lang === 'ar';
-  const tr = (label, vars) => translate(label, lang, vars);
+  const partner = move.partner_id ? read(db, 'res.partner', move.partner_id) : null;
+  const effectiveLang = lang ?? (partner?.lang === 'ar' ? 'ar' : 'en');
+  const isRtl = effectiveLang === 'ar';
+  const tr = (label, vars) => translate(label, effectiveLang, vars);
   const currency = documentCurrency(db, move);
   const money = (v) => formatMoneyAmount(db, move, currency, v);
-  const partner = move.partner_id ? read(db, 'res.partner', move.partner_id) : null;
 
   const pdf = createPdfBuilder(`${docCompany.name} · ${tr('Generated by Mizan')}`, isRtl, tr);
   const muted = [0.38, 0.42, 0.49];
@@ -179,19 +307,30 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
   };
   const singlePageLinesCap = PAGE_H - MARGIN_BOTTOM - (MARGIN_TOP + 34);
   const fullRowX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
-  for (const l of lines) {
-    if (isSectionOrNote(l)) {
-      const wrapped = pdf.wrapText(l.name ?? '', CONTENT_W - 8, 9, l.display_type === 'line_section');
-      const rowH = wrapped.length * ROW_LINE_H + ROW_PAD_BOTTOM;
+  const preparedLines = preparePrintInvoiceLines(lines, { db, move });
+  for (const item of preparedLines) {
+    if (!item.visible) continue;
+    const l = item.line;
+    if (item.isSection || item.isSubsection || item.isNote) {
+      const isHeading = item.isSection || item.isSubsection;
+      const textWidth = item.showSubtotal ? CONTENT_W - 8 - 80 : CONTENT_W - 8;
+      const wrapped = pdf.wrapText(l.name ?? '', textWidth, 9, isHeading);
+      const rowH = Math.max(wrapped.length, 1) * ROW_LINE_H + ROW_PAD_BOTTOM;
       pdf.ensureSpace(rowH <= singlePageLinesCap ? rowH : ROW_LINE_H + ROW_PAD_BOTTOM, drawLinesHeader);
-      for (let i = 0; i < wrapped.length; i++) {
+      const lineCount = Math.max(wrapped.length, 1);
+      for (let i = 0; i < lineCount; i++) {
         pdf.ensureSpace(ROW_LINE_H, drawLinesHeader);
-        pdf.drawText(fullRowX, pdf.y, wrapped[i], {
-          size: 9,
-          bold: l.display_type === 'line_section',
-          color: l.display_type === 'line_section' ? dark : muted,
-          align: textAlign,
-        });
+        if (i === 0 && item.showSubtotal) {
+          pdf.drawText(cols.at(-1).x, pdf.y, money(item.subtotalAmount), { size: 9, bold: true, color: dark, align: numAlign });
+        }
+        if (i < wrapped.length) {
+          pdf.drawText(fullRowX, pdf.y, wrapped[i], {
+            size: 9,
+            bold: isHeading,
+            color: isHeading ? dark : muted,
+            align: textAlign,
+          });
+        }
         pdf.y += ROW_LINE_H;
       }
       finishLineRow();
@@ -202,7 +341,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     const descText = prodName && l.name && l.name !== prodName ? `${prodName} - ${l.name}` : (prodName || l.name || '');
     const descWrapped = pdf.wrapText(descText, cols[0].w, 9);
     const taxCol = cols.find((c) => c.key === 'tax');
-    const taxWrapped = pdf.wrapText(lineTaxDisplay(db, l), taxCol.w, 8.5);
+    const taxWrapped = item.hidePrices ? [] : pdf.wrapText(lineTaxDisplay(db, l), taxCol.w, 8.5);
     const lineCount = Math.max(descWrapped.length, taxWrapped.length, 1);
     const rowH = lineCount * ROW_LINE_H + ROW_PAD_BOTTOM;
     pdf.ensureSpace(rowH <= singlePageLinesCap ? rowH : ROW_LINE_H + ROW_PAD_BOTTOM, drawLinesHeader);
@@ -211,11 +350,13 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
       pdf.ensureSpace(ROW_LINE_H, drawLinesHeader);
       if (i === 0) {
         pdf.drawText(cols[1].x, pdf.y, String(l.qty ?? 0), { size: 9, color: dark, align: numAlign });
-        pdf.drawText(cols[2].x, pdf.y, money(l.price_unit ?? 0), { size: 9, color: dark, align: numAlign });
-        if (hasDiscount) {
-          pdf.drawText(cols[3].x, pdf.y, `${Number(l.discount) || 0}%`, { size: 9, color: dark, align: numAlign });
+        if (!item.hidePrices) {
+          pdf.drawText(cols[2].x, pdf.y, money(l.price_unit ?? 0), { size: 9, color: dark, align: numAlign });
+          if (hasDiscount) {
+            pdf.drawText(cols[3].x, pdf.y, `${Number(l.discount) || 0}%`, { size: 9, color: dark, align: numAlign });
+          }
+          pdf.drawText(cols.at(-1).x, pdf.y, money(item.lineAmount ?? subtotal(l)), { size: 9, color: dark, align: numAlign });
         }
-        pdf.drawText(cols.at(-1).x, pdf.y, money(subtotal(l)), { size: 9, color: dark, align: numAlign });
       }
       if (i < descWrapped.length) {
         pdf.drawText(cols[0].x, pdf.y, descWrapped[i], { size: 9, color: dark, align: textAlign });
@@ -232,25 +373,39 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
 
   // Tax Breakdown Table
   const taxBreakdown = documentTaxBreakdown(db, move, lines);
+  const companyTaxInfo = invoiceCompanyCurrencyTaxes(db, move, docCompany, taxBreakdown);
   if (taxBreakdown.length > 0) {
     const tbTaxX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
-    const tbBaseX = isRtl ? MARGIN_X + 130 : MARGIN_X + 380;
-    const tbAmtX = isRtl ? MARGIN_X + 4 : PAGE_W - MARGIN_X - 4;
+    const tbBaseX = companyTaxInfo
+      ? (isRtl ? MARGIN_X + 220 : MARGIN_X + 275)
+      : (isRtl ? MARGIN_X + 130 : MARGIN_X + 380);
+    const tbAmtX = companyTaxInfo
+      ? (isRtl ? MARGIN_X + 115 : MARGIN_X + 395)
+      : (isRtl ? MARGIN_X + 4 : PAGE_W - MARGIN_X - 4);
+    const tbCoAmtX = isRtl ? MARGIN_X + 4 : PAGE_W - MARGIN_X - 4;
     const drawTaxHeader = () => {
       pdf.ensureSpace(24);
       pdf.fillRect(MARGIN_X, pdf.y - 4, CONTENT_W, 18, [0.94, 0.95, 0.97]);
       pdf.drawText(tbTaxX, pdf.y + 8, tr('Tax'), { size: 8.5, bold: true, color: dark, align: textAlign });
       pdf.drawText(tbBaseX, pdf.y + 8, tr('Base'), { size: 8.5, bold: true, color: dark, align: numAlign });
       pdf.drawText(tbAmtX, pdf.y + 8, tr('Amount'), { size: 8.5, bold: true, color: dark, align: numAlign });
+      if (companyTaxInfo) {
+        pdf.drawText(tbCoAmtX, pdf.y + 8, `${tr('Amount')} (${companyTaxInfo.companyCurrency.name})`, { size: 8.5, bold: true, color: dark, align: numAlign });
+      }
       pdf.drawLine(MARGIN_X, pdf.y + 15, PAGE_W - MARGIN_X, pdf.y + 15, { width: 0.75, color: [0.12, 0.14, 0.19] });
       pdf.y += 28;
     };
     drawTaxHeader();
-    for (const row of taxBreakdown) {
+    for (let idx = 0; idx < taxBreakdown.length; idx++) {
+      const row = taxBreakdown[idx];
       pdf.ensureSpace(16, drawTaxHeader);
       pdf.drawText(tbTaxX, pdf.y, row.label || tr('Tax'), { size: 9, color: dark, align: textAlign });
       pdf.drawText(tbBaseX, pdf.y, money(row.base), { size: 9, color: dark, align: numAlign });
       pdf.drawText(tbAmtX, pdf.y, money(row.amount), { size: 9, color: dark, align: numAlign });
+      if (companyTaxInfo) {
+        const coAmt = companyTaxInfo.breakdownCompany[idx]?.companyAmount ?? 0;
+        pdf.drawText(tbCoAmtX, pdf.y, formatMoneyAmount(db, move, companyTaxInfo.companyCurrency, coAmt), { size: 9, color: dark, align: numAlign });
+      }
       pdf.y += 16;
     }
     pdf.y += 8;
@@ -277,9 +432,12 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     totalRows.push([tr('Untaxed Amount'), money(move.amount_untaxed), false]);
     if (move.amount_tax != null) totalRows.push([tr('Taxes'), money(move.amount_tax), false]);
   }
-  if (move.amount_total != null) totalRows.push([tr('Total'), money(move.amount_total), true]);
+  if (move.amount_total != null) totalRows.push([tr('Total'), money(taxTotals?.total ?? move.amount_total), true]);
   if (move.state === 'posted' && move.amount_residual != null) {
     totalRows.push([tr('Amount Due'), money(move.amount_residual), false]);
+  }
+  if (companyTaxInfo && ((move.amount_tax ?? 0) !== 0 || taxBreakdown.length > 0)) {
+    totalRows.push([`${tr('Taxes')} (${companyTaxInfo.companyCurrency.name})`, formatMoneyAmount(db, move, companyTaxInfo.companyCurrency, companyTaxInfo.totalTaxCompany), false]);
   }
 
   if (totalRows.length) {
@@ -300,35 +458,38 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     pdf.y += 8;
   }
 
-  // Payment QR Code (omitted for without_payment / invoices_without_payment reports, matching PrintDoc.jsx)
-  if (!WITHOUT_PAYMENT_REPORTS.has(resolvedReportId)) {
-    const qrSettings = invoiceQrSettingsForCompany(db, docCompany);
-    let qrPayload;
-    try {
-      qrPayload = invoiceQrPayload(qrSettings, docCompany, move, currency?.name ?? null, db);
-    } catch {
-      qrPayload = null;
+  // Total Amount in Words
+  const totalWords = invoiceTotalInWords(db, move, docCompany, effectiveLang);
+  if (totalWords) {
+    for (const line of pdf.wrapText(`${tr('Total amount in words')}: ${totalWords}`, CONTENT_W, 9, true)) {
+      pdf.ensureSpace(14);
+      pdf.drawText(titleX, pdf.y, line, { size: 9, bold: true, color: dark, align: textAlign });
+      pdf.y += 13;
     }
-    if (qrPayload) {
-      const grid = qrMatrix(qrPayload);
-      const qrSize = 90;
-      const cell = qrSize / grid.length;
-      pdf.ensureSpace(qrSize + 24);
-      const qrTop = pdf.y;
-      const qrLeft = isRtl ? PAGE_W - MARGIN_X - qrSize : MARGIN_X;
-      pdf.fillRect(qrLeft - 4, qrTop - 4, qrSize + 8, qrSize + 8, [1, 1, 1]);
-      for (let r = 0; r < grid.length; r++) {
-        for (let c = 0; c < grid[r].length; c++) {
-          if (grid[r][c]) {
-            pdf.fillRect(qrLeft + c * cell, qrTop + r * cell, cell, cell, [0, 0, 0]);
-          }
+    pdf.y += 4;
+  }
+
+  // Payment QR Code (omitted for without_payment / invoices_without_payment reports, matching PrintDoc.jsx)
+  const { qrMethod, qrPayload } = resolveInvoicePdfQr(db, move, { pdfReportId: resolvedReportId, company: docCompany, currency });
+  if (qrPayload) {
+    const grid = qrMatrix(qrPayload);
+    const qrSize = 90;
+    const cell = qrSize / grid.length;
+    pdf.ensureSpace(qrSize + 24);
+    const qrTop = pdf.y;
+    const qrLeft = isRtl ? PAGE_W - MARGIN_X - qrSize : MARGIN_X;
+    pdf.fillRect(qrLeft - 4, qrTop - 4, qrSize + 8, qrSize + 8, [1, 1, 1]);
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < grid[r].length; c++) {
+        if (grid[r][c]) {
+          pdf.fillRect(qrLeft + c * cell, qrTop + r * cell, cell, cell, [0, 0, 0]);
         }
       }
-      const caption = tr(qrSettings.invoice_qr === 'zatca' ? 'Scan to verify this invoice' : 'Scan to pay');
-      const captionX = isRtl ? PAGE_W - MARGIN_X : qrLeft;
-      pdf.drawText(captionX, qrTop + qrSize + 14, caption, { size: 8, color: muted, align: textAlign });
-      pdf.y = qrTop + qrSize + 26;
     }
+    const caption = tr(qrMethod === 'zatca' ? 'Scan to verify this invoice' : 'Scan to pay');
+    const captionX = isRtl ? PAGE_W - MARGIN_X : qrLeft;
+    pdf.drawText(captionX, qrTop + qrSize + 14, caption, { size: 8, color: muted, align: textAlign });
+    pdf.y = qrTop + qrSize + 26;
   }
 
   // Payment Terms & Installments

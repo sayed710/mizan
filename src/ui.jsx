@@ -301,7 +301,32 @@ const MAX_FILE = 2 * 1024 * 1024;
 
 /** File field stored inline as { name, type, size, data(URL) }; capped so the shared database stays small. */
 /** Link to an uploaded file: inline data URL, or the server's stored copy. */
-const fileUrl = (v) => (/^data:/.test(v?.data ?? '') ? v.data : /^[0-9a-f]{32}$/.test(v?.blob ?? '') ? `/api/blob/${v.blob}` : null);
+export const fileUrl = (v) => (/^data:/.test(v?.data ?? '') ? v.data : /^[0-9a-f]{32}$/.test(v?.blob ?? '') ? `/api/blob/${v.blob}` : null);
+
+/** Trigger a browser download for a binary attachment (`{ data | blob }`) or generated text/XML payload (`{ content }`). */
+export function triggerFileDownload(file) {
+  if (!file) return;
+  if (Array.isArray(file)) {
+    for (const item of file) triggerFileDownload(item);
+    return;
+  }
+  const direct = fileUrl(file);
+  if (direct) {
+    const link = document.createElement('a');
+    link.href = direct;
+    link.download = file.name || 'document';
+    link.click();
+    return;
+  }
+  if (file.content != null) {
+    const url = URL.createObjectURL(new Blob([file.content], { type: file.type || 'application/xml' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = file.name;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+}
 
 function FileInput({ id, value, onChange }) {
   const [error, setError] = useState(null);
@@ -455,6 +480,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   const priced = 'price_unit' in field.fields;
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');
+  const hasSubsection = displayOpts.some(([v]) => v === 'line_subsection');
   const hasNote = displayOpts.some(([v]) => v === 'line_note');
   const canDeleteRow = !readonly && !field.noDelete;
   const canAddRow = !readonly && !field.noAdd;
@@ -495,15 +521,35 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
         <tbody>
           {rows.map(([l, i], rowIdx) => {
             const isSection = l.display_type === 'line_section';
+            const isSubsection = l.display_type === 'line_subsection';
             const isNote = l.display_type === 'line_note';
-            if (isSection || isNote) {
+            if (isSection || isSubsection || isNote) {
               const nameField = field.fields.name || { type: 'char', label: 'Label' };
+              const hasCollapse = (isSection || isSubsection) && ('collapse_composition' in field.fields || 'collapse_prices' in field.fields);
               return (
-                <tr key={i} className={isSection ? 'o2m-section' : 'o2m-note'}>
+                <tr key={i} className={isSection ? 'o2m-section' : isSubsection ? 'o2m-section o2m-subsection' : 'o2m-note'}>
                   <td colSpan={cols.length + (priced ? 1 : 0)}>
-                    {readonly
-                      ? <span className="readonly">{l.name ?? ''}</span>
-                      : <FieldInput db={db} field={nameField} value={l.name} record={l} onChange={(v) => set(i, 'name', v)} label={`${t(nameField.label)} ${rowIdx + 1}`} placeholder={isSection ? t('Add a section') : t('Add a note')} />}
+                    <div className="o2m-special-row">
+                      {readonly
+                        ? <span className="readonly">{l.name ?? ''}</span>
+                        : <FieldInput db={db} field={nameField} value={l.name} record={l} onChange={(v) => set(i, 'name', v)} label={`${t(nameField.label)} ${rowIdx + 1}`} placeholder={isSection ? t('Add a section') : isSubsection ? t('Add a subsection') : t('Add a note')} />}
+                      {hasCollapse && (
+                        <span className="o2m-section-opts">
+                          {'collapse_composition' in field.fields && (
+                            <label className="o2m-section-opt">
+                              <input type="checkbox" checked={Boolean(l.collapse_composition)} disabled={readonly} onChange={(e) => set(i, 'collapse_composition', e.target.checked)} />
+                              <span>{t('Hide Composition')}</span>
+                            </label>
+                          )}
+                          {'collapse_prices' in field.fields && (
+                            <label className="o2m-section-opt">
+                              <input type="checkbox" checked={Boolean(l.collapse_prices)} disabled={readonly} onChange={(e) => set(i, 'collapse_prices', e.target.checked)} />
+                              <span>{t('Hide Prices')}</span>
+                            </label>
+                          )}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   {canDeleteRow ? (
                     <td>
@@ -548,6 +594,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                   <button type="button" className="link" onClick={() => onChange([...value, field.newLine?.(record, db) ?? {}])}>{t('Add a line')}</button>
                   {hasSection && (
                     <button type="button" className="link" onClick={() => addSpecialLine('line_section')}>{t('Add a section')}</button>
+                  )}
+                  {hasSubsection && (
+                    <button type="button" className="link" onClick={() => addSpecialLine('line_subsection')}>{t('Add a subsection')}</button>
                   )}
                   {hasNote && (
                     <button type="button" className="link" onClick={() => addSpecialLine('line_note')}>{t('Add a note')}</button>
@@ -1322,7 +1371,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       return (
         <select {...a11y} value={value ?? ''} onChange={(e) => onChange(e.target.value)}>
           {!isRequired && <option value="" />}
-          {field.options.filter(([k]) => !field.legacyOptions?.includes(k) || k === value).map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
+          {field.options.filter(([k]) => (!field.legacyOptions?.includes(k) && (!field.filterOptions || field.filterOptions(k, record, db))) || k === value).map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
         </select>
       );
     case 'many2one': {

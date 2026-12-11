@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { create, read, search, write } from '../src/orm.js';
 import { seed } from '../src/seed.js';
+import { diffDb } from '../src/sync.js';
+import { postMove } from '../src/models/accounting.js';
 import { sendDocument, sendMailing } from './mail.js';
 import { startServer } from './test-server.js';
 
@@ -152,3 +154,105 @@ test('a request with a forged Host header does not persist mail_base_url for fut
 });
 
 
+
+test('a send queued behind another one never reaches SMTP when the data is restored while it waits', async () => {
+  // Hold the first target message at the end of DATA so the second request queues on the document lock
+  // (startup follow-ups to other recipients must pass through without stealing the gate).
+  const targetRcpts = [];
+  let releaseFirst;
+  const firstHeld = new Promise((resolve) => { releaseFirst = resolve; });
+  let markFirstInData;
+  const firstInData = new Promise((resolve) => { markFirstInData = resolve; });
+  let gated = false;
+  const smtp = net.createServer((s) => {
+    s.on('error', () => {});
+    s.write('220 fake\r\n');
+    let inData = false;
+    let isTarget = false;
+    let buf = '';
+    s.on('data', (d) => {
+      buf += d.toString();
+      for (let i; (i = buf.indexOf('\r\n')) >= 0;) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (inData) {
+          if (line === '.') {
+            inData = false;
+            if (isTarget && !gated) {
+              gated = true;
+              markFirstInData();
+              firstHeld.then(() => s.write('250 queued\r\n'));
+            } else {
+              s.write('250 queued\r\n');
+            }
+          }
+          continue;
+        }
+        if (line === 'RCPT TO:<queued@example.com>' || line === 'RCPT TO:<other@example.com>') {
+          targetRcpts.push(line);
+          if (line === 'RCPT TO:<queued@example.com>') isTarget = true;
+        }
+        if (line.startsWith('EHLO')) s.write('250 fake\r\n');
+        else if (line.startsWith('MAIL') || line.startsWith('RCPT')) s.write('250 ok\r\n');
+        else if (line === 'DATA') { inData = true; s.write('354 go\r\n'); } else if (line === 'QUIT') { s.write('221 bye\r\n'); s.end(); }
+      }
+    });
+  });
+  await new Promise((resolve) => smtp.listen(0, '127.0.0.1', resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'mizan-mail-queue-'));
+  const password = 'test-admin-password';
+  let appServer;
+  try {
+    appServer = await startServer({
+      env: {
+        ...process.env, PORT: '0', MIZAN_DB: join(dir, 'test.sqlite'), MIZAN_ADMIN_PASSWORD: password, MIZAN_SECURE_COOKIE: '0',
+        MIZAN_SMTP_HOST: '127.0.0.1', MIZAN_SMTP_PORT: String(smtp.address().port), MIZAN_SMTP_FROM: 'erp@mizan.example',
+      },
+    });
+    const { origin } = appServer;
+    const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'mizan' };
+    const loginRes = await fetch(`${origin}/api/login`, { method: 'POST', headers, body: JSON.stringify({ login: 'admin', password }) });
+    assert.equal(loginRes.status, 200);
+    const auth = { ...headers, Cookie: loginRes.headers.get('set-cookie').split(';')[0] };
+    const call = (path, body) => fetch(`${origin}${path}`, { method: 'POST', headers: auth, body: JSON.stringify(body) });
+
+    const baseBackup = await (await fetch(`${origin}/api/db`, { headers: auth })).json();
+    const partner = create(baseBackup, 'res.partner', { name: 'Queued Client', email: 'queued@example.com' });
+    const invoice = create(partner.db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100 }] });
+    assert.equal((await call('/api/diff', diffDb(baseBackup, postMove(invoice.db, invoice.id)))).status, 200);
+    const stored = await (await fetch(`${origin}/api/db`, { headers: auth })).json();
+    const saved = stored.records['account.move'].find((m) => m.partner_id === partner.id);
+    assert.ok(saved && saved.state === 'posted', 'the posted invoice is stored');
+
+    // Build the restore backup deterministically so it contains a different posted customer invoice under the exact same account.move ID.
+    assert.ok(!baseBackup.records['account.move'].some((m) => m.id === saved.id), 'base backup does not already use the target invoice ID');
+    const otherPartner = create(baseBackup, 'res.partner', { name: 'Other Client', email: 'other@example.com' });
+    const otherSeqDb = { ...otherPartner.db, seq: { ...otherPartner.db.seq, 'account.move': saved.id - 1 } };
+    const otherInv = create(otherSeqDb, 'account.move', { move_type: 'out_invoice', partner_id: otherPartner.id, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 200 }] });
+    const otherBackup = postMove(otherInv.db, otherInv.id);
+    const otherSaved = otherBackup.records['account.move'].find((m) => m.id === saved.id);
+    assert.ok(otherSaved && otherSaved.state === 'posted', 'other posted invoice exists in restore backup');
+    assert.equal(otherSaved.partner_id, otherPartner.id);
+    assert.notEqual(read(otherBackup, 'account.move', saved.id).amount_total, read(stored, 'account.move', saved.id).amount_total);
+    const send = (subject) => ({ model: 'account.move', id: saved.id, send: { mail_partner_ids: [partner.id], subject, body: subject } });
+
+    const first = call('/api/mail/document', send('first'));
+    await firstInData;
+    const queued = call('/api/mail/document', send('queued'));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await call('/api/restore', { backup: otherBackup, confirm: 'RESTORE' })).status, 200);
+    releaseFirst();
+
+    const queuedRes = await queued;
+    assert.equal(queuedRes.status, 409, 'the stale request is refused before touching SMTP or the restored invoice');
+    assert.match((await queuedRes.json()).error, /restored/);
+    assert.deepEqual(targetRcpts, ['RCPT TO:<queued@example.com>'], 'only the first request reached SMTP');
+    const firstRes = await first;
+    assert.equal(firstRes.status, 409, 'the first send reports that it could not be recorded');
+    assert.equal((await firstRes.json()).delivered, true);
+  } finally {
+    await appServer?.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    smtp.close();
+  }
+});

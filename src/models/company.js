@@ -15,9 +15,10 @@ import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { productProperty } from './productconfig-helpers.js';
 import { inventoryCompletionError } from './inventory-closing.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
-import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
+import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, invoiceTaxDisplayGroups, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
+import { INVOICE_QR_OPTIONS } from './qr.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
 // After Confirm returns its new database, call interCompanyRules(next, saleId).
@@ -93,7 +94,17 @@ export function addressLines(record, taxIdLabel = 'Tax ID') {
  */
 export function documentTaxBreakdown(db, record, lines = []) {
   const currency = documentCurrency(db, record);
-  return taxGroups(lines, () => null, 1, currency, currency, { roundingMethod: companyRoundingMethod(db, record?.company_id) })
+  const roundingMethod = companyRoundingMethod(db, record?.company_id);
+  const side = ['out_refund', 'in_refund'].includes(record?.move_type) ? 'refund' : 'invoice';
+  if (db && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(record?.move_type)) {
+    return invoiceTaxDisplayGroups(db, record, lines, { roundingMethod })
+      .rows.map(({ invoice_label, tax_name, document_base, document_amount }) => ({
+        label: invoice_label || tax_name,
+        base: document_base,
+        amount: document_amount,
+      }));
+  }
+  return taxGroups(lines, () => null, 1, currency, currency, { roundingMethod, side })
     .map(({ invoice_label, tax_name, base, amount }) => ({ label: invoice_label || tax_name, base, amount }));
 }
 
@@ -320,6 +331,7 @@ const CONTROL_FIELDS = [
   'use_invoice_terms', 'invoice_terms', 'incoterm_id',
   'chart_template',
   'invoice_send_by_email', 'invoice_send_attach_pdf', 'invoice_pdf_report_id', 'invoice_mail_template_id',
+  'display_invoice_amount_total_words', 'display_invoice_tax_company_currency',
   'extract_in_invoice_digitalization_mode',
   'account_reports_negative_format',
 ];
@@ -506,6 +518,12 @@ function companyGuard(db, before, r, ctx) {
   }
   if (r.invoice_send_attach_pdf != null && typeof r.invoice_send_attach_pdf !== 'boolean') {
     return 'Attach Invoice PDF setting must be a boolean';
+  }
+  if (r.display_invoice_amount_total_words != null && typeof r.display_invoice_amount_total_words !== 'boolean') {
+    return 'Total amount in words setting must be a boolean';
+  }
+  if (r.display_invoice_tax_company_currency != null && typeof r.display_invoice_tax_company_currency !== 'boolean') {
+    return 'Taxes in company currency setting must be a boolean';
   }
   if (r.invoice_pdf_report_id != null && r.invoice_pdf_report_id !== '' && !['invoices', 'invoices_without_payment'].includes(r.invoice_pdf_report_id)) {
     return 'Select a valid default invoice report';
@@ -1046,8 +1064,10 @@ export const companyModels = {
       invoice_send_attach_pdf: { type: 'boolean', label: 'Attach Invoice PDF' },
       invoice_pdf_report_id: { type: 'selection', label: 'Default Invoice Report', options: INVOICE_PDF_REPORTS },
       invoice_mail_template_id: { type: 'many2one', relation: 'mail.template', label: 'Invoice Mail Template' },
+      display_invoice_amount_total_words: { type: 'boolean', label: 'Total amount in words' },
+      display_invoice_tax_company_currency: { type: 'boolean', label: 'Taxes in company currency' },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Default Incoterm', domain: (r) => r.active !== false },
-      invoice_qr: { type: 'selection', label: 'Invoice Payment QR', options: [['zatca', 'ZATCA'], ['epc', 'EPC / SEPA']] },
+      invoice_qr: { type: 'selection', label: 'Invoice Payment QR', options: INVOICE_QR_OPTIONS },
       quick_edit_mode: {
         type: 'selection',
         label: 'Quick encoding',

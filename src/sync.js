@@ -1055,9 +1055,9 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
  * `author` (their name) by the approval rules in authority.js.
  * @param {object} db
  * @param {any} d
- * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null, readable?: Set<string> | null, apps?: string[] | null, uninstalled?: Set<string> | null }} [options]
+ * @param {{ author?: string, isAdmin?: boolean, allowed?: Set<string> | null, login?: string | null, companies?: any, readOnly?: Set<string> | null, readable?: Set<string> | null, apps?: string[] | null, uninstalled?: Set<string> | null, invoicePdfToken?: symbol | null }} [options]
  */
-export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, readable = null, apps = null, uninstalled = null } = {}) {
+export function applyDiff(db, d, { author, isAdmin = false, allowed = null, login = null, companies = null, readOnly = null, readable = null, apps = null, uninstalled = null, invoicePdfToken = null } = {}) {
   isAdmin = isAdmin === true;
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
@@ -1184,7 +1184,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   const stored = (model, id) => (db.records[model] ?? []).find((r) => r.id === id) ?? null;
   const effectiveReadable = readable ?? allowed ?? null;
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db };
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
   const preSeen = { ...db, records };
   for (let i = 0; i < changed.length; i += 1) {
     const [model] = changed[i];

@@ -40,7 +40,7 @@ import { checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, fi
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
 import { hasMultiCurrency } from './money.js';
-import { settlementCompanyAmount } from './settlement.js';
+import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
 import { t } from '../i18n.js';
 import { adjustInvoiceDeferralsForCreditNote, createInvoiceDeferrals, deferralLinksMove, registerDeferredPostMoveHook, reverseInvoiceDeferrals, revertInvoiceDeferralCreditAdjustment, syncDeferralOnMoveStateChange, validateInvoiceDeferralCredit } from './deferred.js';
@@ -62,6 +62,7 @@ import {
   moveTemplateContext,
   renderInvoiceMailTemplate,
   resolveMoveSelection,
+  resolveStoredInvoiceDownloads,
   runSendMoves,
   sendMovesBatchWizard,
   sendMoveSingleWizard,
@@ -72,7 +73,8 @@ import {
 import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
-import { validateVendorBillSourceFile } from './vendorBillMail.js';
+import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
+import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
   computeJournalMethodLines,
@@ -91,6 +93,8 @@ import {
   syncJournalMethodLines,
   unlinkJournalMethodLines,
 } from './paymentmethod.js';
+
+export const invoicePdfRewriteToken = Symbol('invoice pdf issuance');
 
 export {
   invoiceTaxAmount,
@@ -192,6 +196,25 @@ export function moveJournalError(db, move, before = null, { requireActive = fals
   return null;
 }
 
+function invoiceQrCompanyDefault(db, move, previous, context = {}) {
+  if (!['out_invoice', 'out_refund'].includes(move?.move_type)) return {};
+  if (isFieldEdited('qr_code_method', context)) return {};
+  const company = read(db, 'res.company', move.company_id);
+  const oldCompany = previous?.company_id ? read(db, 'res.company', previous.company_id) : null;
+  const oldDefault = oldCompany?.invoice_qr && qrMethodAllowedForMoveType(oldCompany.invoice_qr, previous?.move_type ?? move.move_type)
+    ? oldCompany.invoice_qr
+    : null;
+  const matchesOldDefault = move.qr_code_method === undefined || (previous && oldDefault === (move.qr_code_method ?? null));
+  if (!matchesOldDefault) return {};
+  if (company?.invoice_qr && qrMethodAllowedForMoveType(company.invoice_qr, move.move_type)) {
+    return { qr_code_method: company.invoice_qr };
+  }
+  if (previous && (oldDefault || move.qr_code_method)) {
+    return { qr_code_method: null };
+  }
+  return {};
+}
+
 function companyPurchaseReceiptFiscalPositionId(db, company) {
   const fp = company?.account_purchase_receipt_fiscal_position_id
     ? read(db, 'account.fiscal.position', company.account_purchase_receipt_fiscal_position_id)
@@ -242,7 +265,10 @@ function invoiceCompanyDefaults(db, move, previous, context = {}) {
       result.fiscal_position_id = fiscalPositionFor(db, move.partner_id, move.company_id ?? 1);
     }
   }
-  return result;
+  return {
+    ...result,
+    ...invoiceQrCompanyDefault(db, move, previous, context),
+  };
 }
 export const includeInitialBalance = (account) => !['income', 'income_other', 'expense', 'expense_depreciation', 'expense_direct_cost', 'expense_other', 'off_balance'].includes(account?.account_type);
 const canBeNonTrade = (account) => ['asset_receivable', 'liability_payable'].includes(account?.account_type);
@@ -2678,7 +2704,9 @@ const invoiceLineField = {
     tax: { ...invoiceLineTaxPct, hidden: true },
     ...invoiceLineExtraBase,
     invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
-    display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_note', 'Note']] },
+    display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']] },
+    collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
+    collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
@@ -3188,6 +3216,7 @@ const lineItem = {
     tax_side: { type: 'selection', label: 'Tax', hidden: true, options: [['sale', 'Sales'], ['purchase', 'Purchases']] },
     tax_id: { type: 'many2one', relation: 'account.tax', label: 'Tax', hidden: true },
     group_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Originator Group of Taxes', readonly: true, hidden: true },
+    tax_group_id: { type: 'many2one', relation: 'account.tax.group', label: 'Tax Group', hidden: true },
     tax_include: { type: 'boolean', label: 'Included in Price', hidden: true },
     tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Taxes', widget: 'many2many_tags', hidden: true },
     tax_tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tax Tags', hidden: true },
@@ -3571,6 +3600,7 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
   const draftedDb = write(cancelledDb, 'account.move', fresh.id, {
     state: 'draft',
     is_move_sent: false,
+    invoice_pdf_report_file: null,
     ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
     ...(isInvoice(fresh) ? { line_ids: [] } : {}),
   });
@@ -3749,7 +3779,11 @@ export function resequenceMoves(db, ids, values = {}, ctx = null) {
     if (row.current_name === row.new_name) continue;
     const move = read(nextDb, 'account.move', row.id);
     const renamedLines = (move.line_ids ?? []).map((line) => (line?.name === row.current_name ? { ...line, name: row.new_name } : line));
-    nextDb = write(nextDb, 'account.move', move.id, { name: row.new_name, line_ids: renamedLines });
+    nextDb = write(nextDb, 'account.move', move.id, {
+      name: row.new_name,
+      line_ids: renamedLines,
+      ...(move.invoice_pdf_report_file != null ? { invoice_pdf_report_file: null } : {}),
+    });
     nextDb = postNote(nextDb, 'account.move', move.id, `Resequenced from ${row.current_name} to ${row.new_name}`);
   }
   return { db: nextDb };
@@ -3822,25 +3856,88 @@ function cancelMove(db, r) {
   return { db: syncInvoicedQty(removeAnalytic(next, r.id), r) };
 }
 
+/** Convert a document-currency amount on `r` to company currency at its invoice rate (null without rate or company currency). */
+function convertDocumentAmountToCompany(r, db, amount) {
+  if (amount == null || !db) return amount;
+  const own = findCompanyCurrencyRecord(db, r.company_id ?? 1);
+  if (!own) return null;
+  const doc = documentCurrency(db, r);
+  if (!doc || doc.id === own.id) return roundCurrency(amount, own);
+  const rate = r.invoice_currency_rate != null && Number(r.invoice_currency_rate) > 0
+    ? 1 / Number(r.invoice_currency_rate)
+    : conversionRate(db, doc.id, own.id, invoiceConversionDate(r), r.company_id ?? 1);
+  return rate == null ? null : roundCurrency(amount * rate, own);
+}
+
 /** Company-currency signed total: posted lines when booked, else the document total at its rate (null without one). */
 function signedCompanyTotal(r, db) {
   if (!r || r.move_type === 'entry' || !r.move_type) return total(r, db);
   const sign = isInbound(r) ? 1 : -1;
   if (r.state === 'posted' && (r.line_ids ?? []).length && db) {
     // Receivable/payable lines carry the document total; a zero-total invoice has none and totals 0.
+    const own = findCompanyCurrencyRecord(db, r.company_id ?? 1);
     const counterpartType = ['in_invoice', 'in_refund', 'in_receipt'].includes(r.move_type) ? 'liability_payable' : 'asset_receivable';
     const net = (r.line_ids ?? []).filter((l) => read(db, 'account.account', l.account_id)?.account_type === counterpartType).reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
-    return sign * round2(Math.abs(net));
+    return (sign * (own ? roundCurrency(Math.abs(net), own) : round2(Math.abs(net)))) || 0;
   }
   const base = total(r, db);
   if (base == null || !db) return base == null ? null : sign * base;
-  const own = companyCurrencyRecord(db, r.company_id ?? 1);
-  const doc = documentCurrency(db, r);
-  if (!doc || doc.id === own.id) return sign * base;
-  const rate = r.invoice_currency_rate != null && Number(r.invoice_currency_rate) > 0
-    ? 1 / Number(r.invoice_currency_rate)
-    : conversionRate(db, doc.id, own.id, invoiceConversionDate(r), r.company_id ?? 1);
-  return rate == null ? null : sign * roundCurrency(base * rate, own);
+  const converted = convertDocumentAmountToCompany(r, db, base);
+  return converted == null ? null : ((sign * converted) || 0);
+}
+
+/** Company-currency signed untaxed amount: posted base lines when booked, else document untaxed at invoice rate. */
+function signedCompanyUntaxed(r, db) {
+  if (!r || r.move_type === 'entry' || !r.move_type) return untaxedAmount(r, db);
+  const sign = isInbound(r) ? 1 : -1;
+  if (r.state === 'posted' && (r.line_ids ?? []).length && db) {
+    const own = findCompanyCurrencyRecord(db, r.company_id ?? 1);
+    const baseLines = (r.line_ids ?? []).filter((l) => {
+      const accType = read(db, 'account.account', l.account_id)?.account_type;
+      if (accType === 'asset_receivable' || accType === 'liability_payable') return false;
+      if (l.display_type === 'tax' || l.display_type === 'non_deductible_tax' || l.display_type === 'rounding' || l.name === 'Cash Rounding' || (l.tax_name && !l.tax_grid_base && !l.tax_zero)) return false;
+      return true;
+    });
+    const balance = baseLines.reduce((sum, l) => sum + (Number(l.credit) || 0) - (Number(l.debit) || 0), 0);
+    return (own ? roundCurrency(balance, own) : round2(balance)) || 0;
+  }
+  const base = untaxedAmount(r, db);
+  if (base == null) return null;
+  if (!db) return base === 0 ? 0 : sign * base;
+  const converted = convertDocumentAmountToCompany(r, db, base);
+  return converted == null ? null : ((sign * converted) || 0);
+}
+
+/** Company-currency signed residual amount due, following booked receivable/payable balances and company-currency settlements. */
+function signedCompanyResidual(r, db) {
+  if (!r || r.move_type === 'entry' || !r.move_type) return residual(r, db);
+  if (r.state === 'cancel') return 0;
+  const resDoc = residual(r, db);
+  if (resDoc == null) return null;
+  if (resDoc === 0) return 0;
+  const sign = isInbound(r) ? 1 : -1;
+  if (r.state === 'posted' && (r.line_ids ?? []).length && db) {
+    const own = findCompanyCurrencyRecord(db, r.company_id ?? 1);
+    if (!own) return null;
+    const roundOwn = (n) => roundCurrency(n, own);
+    const counterpartType = ['in_invoice', 'in_refund', 'in_receipt'].includes(r.move_type) ? 'liability_payable' : 'asset_receivable';
+    const booked = roundOwn(Math.abs((r.line_ids ?? [])
+      .filter((l) => read(db, 'account.account', l.account_id)?.account_type === counterpartType)
+      .reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0)));
+    if (booked === 0) return 0;
+    const activeRows = (r.payments ?? []).filter((p) => !p.reversed);
+    const allocations = settlementCompanyAllocations(db, r).filter(({ row }) => !row.reversed);
+    const companyAllocated = roundOwn(allocations.reduce((sum, item) => sum + item.value, 0));
+    const activeDocPaid = activeRows.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const legacyDocPaid = Math.max(0, (Number(r.amount_paid) || 0) - activeDocPaid);
+    const docTotal = Number(r.amount_total) || total(r, db) || 0;
+    const legacyCompanyPaid = legacyDocPaid > 1e-9 && docTotal > 0 ? roundOwn(booked * legacyDocPaid / docTotal) : 0;
+    const remaining = Math.max(0, roundOwn(booked - companyAllocated - legacyCompanyPaid));
+    return remaining === 0 ? 0 : ((sign * remaining) || 0);
+  }
+  if (!db) return sign * resDoc;
+  const converted = convertDocumentAmountToCompany(r, db, resDoc);
+  return converted == null ? null : ((sign * converted) || 0);
 }
 
 /** Comma-separated open activity labels on an account move. */
@@ -3920,10 +4017,12 @@ const INVOICE_LIST_FIELDS = {
   activities: { optional: 'hide' },
   company_id: { optional: 'hide', multiCompanyOnly: true },
   amount_untaxed_in_currency_signed: { optional: 'show', sum: 'Total' },
+  amount_untaxed_signed: { optional: 'hide', sum: 'Total' },
   amount_tax_signed: { optional: 'hide', sum: 'Total' },
   move_sent_values: { optional: 'hide' },
   amount_total_in_currency_signed: { optional: 'show', bold: true, sum: 'Total' },
   amount_residual_in_currency_signed: { optional: 'show', sum: 'Total' },
+  amount_residual_signed: { optional: 'hide', sum: 'Total' },
   currency_id: { optional: 'hide' },
 };
 
@@ -3980,7 +4079,7 @@ function downloadMoves(db, moveOrIds) {
   if (moves.some((m) => !isInvoice(m))) {
     throw new Error('Only invoices, credit notes, bills, and refunds can be downloaded');
   }
-  return { db, go: `#/print/account.move/${moves.map((m) => m.id).join(',')}` };
+  return { db, ...resolveStoredInvoiceDownloads(moves) };
 }
 
 const sendMovesListAction = {
@@ -4489,6 +4588,7 @@ export const salesInvoiceView = {
     'currency_id', 'status_in_payment', 'move_sent_values',
   ],
   listFields: INVOICE_LIST_FIELDS,
+  optionalList: ['amount_untaxed_signed', 'amount_residual_signed'],
   listLabels: { display_name: 'Number', partner_id: 'Customer', invoice_date: 'Invoice Date', currency_id: 'Invoice Currency' },
   groupByLabels: INVOICE_GROUP_BY_LABELS,
   listDecoration: invoiceListDecoration,
@@ -4511,6 +4611,7 @@ export const purchaseInvoiceView = {
     'currency_id', 'status_in_payment', 'should_be_paid',
   ],
   listFields: INVOICE_LIST_FIELDS,
+  optionalList: ['amount_untaxed_signed', 'amount_residual_signed'],
   listLabels: { display_name: 'Number', partner_id: 'Vendor', invoice_date: 'Bill Date', currency_id: 'Bill Currency' },
   groupByLabels: INVOICE_GROUP_BY_LABELS,
   listDecoration: invoiceListDecoration,
@@ -6246,6 +6347,9 @@ export const accountingModels = {
           const defaultRate = defaultInvoiceCurrencyRate(db, wouldBe);
           if (defaultRate != null) nextVals.invoice_currency_rate = defaultRate;
         }
+        if (['out_invoice', 'out_refund'].includes(moveType) && 'company_id' in vals && (vals.company_id ?? null) !== (before.company_id ?? null) && !('qr_code_method' in vals)) {
+          Object.assign(nextVals, invoiceQrCompanyDefault(db, { ...before, ...nextVals, move_type: moveType }, before));
+        }
       }
       if (state === 'draft' && before.posting_order != null && vals.posting_order === undefined) {
         nextVals.posting_order = null;
@@ -6275,6 +6379,30 @@ export const accountingModels = {
         if (!sourceCheck.ok) return sourceCheck.error;
       }
       if (before && !sameSourceDocument(before.vendor_bill_source_file, after.vendor_bill_source_file)) return 'Source document cannot be changed after creation';
+      const beforePdf = before?.invoice_pdf_report_file ?? null;
+      const afterPdf = after.invoice_pdf_report_file === '' ? null : (after.invoice_pdf_report_file ?? null);
+      const pdfChanged = !sameSourceDocument(beforePdf, afterPdf);
+      if (afterPdf != null) {
+        if (!isInvoice(after) || after.state !== 'posted') return 'Stored invoice PDF is only valid on posted invoices';
+        const pdfCheck = validateInvoicePdfFile(afterPdf);
+        if (!pdfCheck.ok) return pdfCheck.error;
+      }
+      if (pdfChanged) {
+        if (afterPdf == null) {
+          if (before?.state === 'posted' && after.state === 'posted' && !resequenceAllowed(before, after)) {
+            return 'Stored invoice PDF cannot be removed while the invoice is posted';
+          }
+        } else {
+          if (before?.state === 'posted' && beforePdf != null && ctx?.invoicePdfToken !== invoicePdfRewriteToken) {
+            return 'Stored invoice PDF cannot be replaced while the invoice is posted';
+          }
+          if (ctx?.invoicePdfToken !== invoicePdfRewriteToken) {
+            return 'Stored invoice PDF can only be generated by the server when sending';
+          }
+        }
+      } else if (before?.state === 'posted' && after.state === 'posted' && beforePdf != null && before.name !== after.name) {
+        return 'Renumbering a posted invoice must discard its stored invoice PDF';
+      }
       if (['in_invoice', 'in_refund'].includes(after.move_type)) {
         const previous = before?.invoice_line_ids ?? [];
         for (const [index, line] of (after.invoice_line_ids ?? []).entries()) {
@@ -6354,6 +6482,10 @@ export const accountingModels = {
       if (after.delivery_date != null && after.delivery_date !== '') {
         if (!['out_invoice', 'out_refund'].includes(after.move_type)) return 'Delivery Date is only valid on customer invoices and credit notes';
         if (!validDate(after.delivery_date)) return 'Enter a valid delivery date';
+      }
+      if (after.qr_code_method != null && after.qr_code_method !== '') {
+        if (!['out_invoice', 'out_refund'].includes(after.move_type)) return 'QR Code Method is only valid on customer invoices and credit notes';
+        if (!qrMethodAllowedForMoveType(after.qr_code_method, after.move_type)) return 'Payment QR codes are only valid on customer invoices';
       }
       if (after.taxable_supply_date != null && after.taxable_supply_date !== '') {
         if (!isInvoice(after)) return 'Taxable Supply Date is only valid on invoices and vendor bills';
@@ -6500,7 +6632,7 @@ export const accountingModels = {
         const previousJournal = resolveDocumentJournal(db, previousContext);
         const linesUpdate = Array.isArray(r.invoice_line_ids)
           ? { invoice_line_ids: r.invoice_line_ids.map((line) => {
-            const remapKey = (key === 'fiscal_position_id' || partnerChange || key === 'company_id') && !['line_section', 'line_note'].includes(line.display_type)
+            const remapKey = (key === 'fiscal_position_id' || partnerChange || key === 'company_id') && !isSectionOrNote(line)
               ? (line.product_id ? 'product_id' : (line.account_id && (read(db, 'account.account', line.account_id)?.tax_ids ?? []).length ? 'account_id' : null))
               : null;
             // A line account still equal to the one this document auto-computed before the change follows the new
@@ -6527,7 +6659,11 @@ export const accountingModels = {
           : {};
         return {
           ...fiscal,
-          ...(key === 'company_id' && !r.id ? invoiceCompanyDefaults(db, r, previous, context) : {}),
+          ...(key === 'company_id'
+            ? (!r.id
+              ? invoiceCompanyDefaults(db, r, previous, context)
+              : (companyChanged && (!r.state || r.state === 'draft') ? invoiceQrCompanyDefault(db, r, previous, context) : {}))
+            : {}),
           ...(partnerChange && isPurchase(r) ? { partner_bank_id: partnerBank } : {}),
           ...rateUpdate,
           ...linesUpdate,
@@ -6673,6 +6809,13 @@ export const accountingModels = {
       invoice_date: { type: 'date', label: 'Date', tracking: true },
       taxable_supply_date: { type: 'date', label: 'Taxable Supply Date', tracking: true, readonly: (r) => r?.state !== 'draft', hideWhen: (r) => !isInvoice(r) },
       delivery_date: { type: 'date', label: 'Delivery Date', readonly: (r) => r?.state !== 'draft', hideWhen: (r) => !['out_invoice', 'out_refund'].includes(r?.move_type) },
+      qr_code_method: {
+        type: 'selection',
+        label: 'QR Code Method',
+        options: INVOICE_QR_OPTIONS,
+        filterOptions: (k, rec) => qrMethodAllowedForMoveType(k, rec?.move_type),
+        hideWhen: (r) => !['out_invoice', 'out_refund'].includes(r?.move_type),
+      },
       invoice_date_due: { type: 'date', label: 'Due Date', tracking: true },
       invoice_origin: { type: 'char', label: 'Source Document', readonly: true },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
@@ -6713,6 +6856,12 @@ export const accountingModels = {
         type: 'monetary',
         label: 'Tax Excluded',
         compute: (r, db) => signedDocumentAmount(r, untaxedAmount(r, db)),
+      },
+      amount_untaxed_signed: {
+        type: 'monetary',
+        label: 'Untaxed Amount Signed',
+        currency: 'company',
+        compute: signedCompanyUntaxed,
       },
       amount_tax: { type: 'monetary', label: 'Taxes', compute: (r, db) => invoiceTaxAmount(r, db) },
       withholding_total_amount_currency: { type: 'monetary', label: 'Withholding Total', lazy: true, compute: (r, db) => moveWithholdingTotal(r, db) },
@@ -6760,6 +6909,12 @@ export const accountingModels = {
         label: 'Amount Due',
         compute: (r, db) => signedDocumentAmount(r, residual(r, db)),
       },
+      amount_residual_signed: {
+        type: 'monetary',
+        label: 'Amount Due Signed',
+        currency: 'company',
+        compute: signedCompanyResidual,
+      },
       payment_state: {
         type: 'selection',
         label: 'Payment Status',
@@ -6803,6 +6958,7 @@ export const accountingModels = {
       // Source document received via the purchase-journal email alias (one per draft).
       // Written once at ingestion time; readonly thereafter so the original is preserved.
       vendor_bill_source_file: { type: 'binary', label: 'Source Document', readonly: true, hidden: true, copy: false },
+      invoice_pdf_report_file: { type: 'binary', label: 'Invoice PDF', readonly: true, hidden: true, copy: false, maxBytes: 3 * 1024 * 1024 },
       posting_order: { type: 'integer', label: 'Posting Order', readonly: true, hidden: true, copy: false },
       should_be_paid: { type: 'selection', label: 'Should Be Paid', compute: (r, db) => shouldBePaid(db, r), options: [['yes', 'Yes'], ['no', 'No'], ['exception', 'Exception']] },
       payment_date: { type: 'date', label: 'Paid on', readonly: true },
@@ -7455,8 +7611,9 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
-                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date'] : []),
+                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method'] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
+                  ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),
                 ],
               },
               {

@@ -9,7 +9,7 @@ import { invoiceTaxTotals } from '../models/ledger.js';
 import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
 import { appOpen, myEmployeeId } from '../access.js';
 import { dateLocale, t } from '../i18n.js';
-import { Avatar, display, FieldInput, isLabelable, money, PagerButtons, SimulatedNote } from '../ui.jsx';
+import { Avatar, display, FieldInput, isLabelable, money, PagerButtons, SimulatedNote, triggerFileDownload } from '../ui.jsx';
 import { currencyCode } from '../models/money.js';
 import { companyCurrencyRecord } from '../money.js';
 import { activeDbCompanyId, explicitAccountCode } from '../models/account-company.js';
@@ -699,14 +699,8 @@ export function FormView({ leaf, id, base, params }) {
       commit(res.db);
       noteUnsent(finalId);
       if (res.message) alert(res.message);
-      if (res.download) {
-        const url = URL.createObjectURL(new Blob([res.download.content], { type: 'application/xml' }));
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = res.download.name;
-        link.click();
-        URL.revokeObjectURL(url);
-      }
+      if (res.downloads) triggerFileDownload(res.downloads);
+      else if (res.download) triggerFileDownload(res.download);
       if (res.go) location.hash = res.go;
     } catch (e) {
       fail(e);
@@ -741,6 +735,7 @@ export function FormView({ leaf, id, base, params }) {
             setWizard(null);
             setError(null);
             if (out?.message) alert(t(out.message));
+            if (out?.downloads || out?.download || res.downloads || res.download) triggerFileDownload(out?.downloads ?? out?.download ?? res.downloads ?? res.download);
             if (out?.go) location.hash = out.go;
             else if (res.go) location.hash = res.go;
             return;
@@ -759,6 +754,8 @@ export function FormView({ leaf, id, base, params }) {
       setError(null);
 
       if (res.message) alert(res.message);
+      if (res.downloads) triggerFileDownload(res.downloads);
+      else if (res.download) triggerFileDownload(res.download);
       if (res.go) location.hash = res.go;
     } catch (e) {
       setWizard((w) => ({ ...w, error: t(e.message) }));
@@ -1112,7 +1109,7 @@ export function FormView({ leaf, id, base, params }) {
                                       {footer.filter((f) => !['amount_untaxed', 'amount_tax'].includes(f)).map((f) => (
                                         <div key={f} className={f === 'amount_total' ? 'grand' : ''}>
                                           <dt>{t(def.fields[f].label)}</dt>
-                                          <dd>{display(db, def.fields[f], current[f], current) || money(0, currencyCode(db, current))}</dd>
+                                          <dd>{display(db, def.fields[f], f === 'amount_total' ? taxTotals.total : current[f], current) || money(0, currencyCode(db, current))}</dd>
                                         </div>
                                       ))}
                                     </>
