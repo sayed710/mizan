@@ -2007,13 +2007,13 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     const posted = (r.line_ids ?? []).filter((line) => line.account_id === transition && line.tax_name && bucket(line) === key);
     if (!posted.length) continue;
     const target = companyRound(posted.reduce((sum, line) => sum + ((sale !== refund) ? 1 : -1) * ((Number(line.credit) || 0) - (Number(line.debit) || 0)), 0));
-    const total = entries.reduce((sum, entry) => sum + entry.raw_document_amount, 0);
-    let prefix = 0, allocated = 0;
-    for (const [index, entry] of entries.entries()) {
-      prefix += entry.raw_document_amount;
-      const cumulative = index === entries.length - 1 ? target : total ? companyRound(target * prefix / total) : 0;
-      entry.amount = companyRound(cumulative - allocated);
-      allocated = cumulative;
+    // Preserve signed repartition amounts, including offsetting rows whose net is zero;
+    // only the rounding difference from the posted transition line needs allocation.
+    const current = companyRound(entries.reduce((sum, entry) => sum + entry.amount, 0));
+    const residual = companyRound(target - current);
+    if (residual) {
+      const recipient = entries.reduce((best, entry) => Math.abs(entry.raw_document_amount) >= Math.abs(best.raw_document_amount) ? entry : best);
+      recipient.amount = companyRound(recipient.amount + residual);
     }
   }
   const allocatePrior = (value, matches, current) => {
