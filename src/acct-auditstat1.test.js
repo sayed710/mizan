@@ -1351,7 +1351,7 @@ test('equal partial bank advances are each offset once after filing, locally and
   }
 });
 
-test('legacy closing references cover exactly their recorded number of equal advances', () => {
+test('legacy closing references cover all equal advances present before a bank rewrite', () => {
   for (const count of [1, 2]) {
     let db = write(seed(), 'res.company', 1, { vat: 'EG-LEGACY-COUNT', country: 'Egypt' });
     const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
@@ -1365,11 +1365,22 @@ test('legacy closing references cover exactly their recorded number of equal adv
     db = submitReturn(reviewWithSupervisedAnomalies(q1.db, q1.id), q1.id);
     const closingId = read(db, 'account.return', q1.id).closing_move_ids[0];
     db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) => move.id === closingId
-      ? { ...move, tax_closing_lines: move.tax_closing_lines.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))) } : move) } };
-    assert.equal(read(db, 'account.move', closingId).tax_closing_lines.length, count);
+      ? { ...move, tax_closing_lines: [...new Set(move.tax_closing_lines.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))] } : move) } };
+    assert.equal(read(db, 'account.move', closingId).tax_closing_lines.length, 1);
     const completed = count === 1 ? bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db : db;
     const synced = count === 1 ? applyDiff(db, diffDb(db, completed), { author: 'acct', isAdmin: false }) : completed;
-    for (const candidate of [completed, synced]) {
+    const oldClientDiff = count === 1 ? diffDb(db, completed) : null;
+    if (oldClientDiff) oldClientDiff.upserts['account.move'] = oldClientDiff.upserts['account.move'].filter((move) => move.id !== closingId);
+    const oldClientSync = oldClientDiff ? applyDiff(db, oldClientDiff, { author: 'acct', isAdmin: false }) : completed;
+    if (count === 1) {
+      const closingOnly = { ...completed, records: { ...db.records, 'account.move': db.records['account.move'].map((move) =>
+        move.id === closingId ? read(completed, 'account.move', closingId) : move) } };
+      assert.throws(() => applyDiff(db, diffDb(db, closingOnly), { author: 'acct', isAdmin: false }), /closing|links/i);
+      const forged = diffDb(db, closingOnly);
+      forged.upserts['account.move'].push(read(db, 'account.move', read(db, 'account.bank.statement.line', statement.id).bank_move_id));
+      assert.throws(() => applyDiff(db, forged, { author: 'acct', isAdmin: false }), /closing|links/i);
+    }
+    for (const candidate of [completed, synced, oldClientSync]) {
       const q2 = create(candidate, 'account.return', { name: 'Legacy Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
       assert.equal(closableTaxPayable(q2.db, read(q2.db, 'account.return', q2.id)), count === 1 ? -50 : 0);
       const reviewed = reviewWithSupervisedAnomalies(q2.db, q2.id);
@@ -1381,6 +1392,48 @@ test('legacy closing references cover exactly their recorded number of equal adv
       }
     }
   }
+});
+
+test('legacy tax references preserve all duplicate lines for later returns and payment', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-OLD-TAX', country: 'Egypt' });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  const authority = search(db, 'res.partner').find((p) => p.is_company);
+  db = write(db, 'account.return.type', type.id, { payment_partner_id: authority.id });
+  db = postEntry(db, { journal: 'MISC', date: '2026-02-10', company: 1, lines: [
+    { account: '101401', debit: 28 }, { account: '251000', credit: 14, tax_name: 'VAT' }, { account: '251000', credit: 14, tax_name: 'VAT' },
+  ] }).db;
+  const q1 = create(db, 'account.return', { name: 'Legacy tax Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  db = submitReturn(reviewWithSupervisedAnomalies(q1.db, q1.id), q1.id);
+  const closingId = read(db, 'account.return', q1.id).closing_move_ids[0];
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) => move.id === closingId
+    ? { ...move, tax_closing_lines: [...new Set(move.tax_closing_lines.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))] } : move) } };
+  assert.equal(read(db, 'account.move', closingId).tax_closing_lines.length, 1);
+  const q2 = create(db, 'account.return', { name: 'Legacy tax Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+  assert.equal(closableTaxPayable(q2.db, read(q2.db, 'account.return', q2.id)), 0);
+  const paid = payReturn(db, q1.id);
+  const synced = applyDiff(db, diffDb(db, paid), { author: 'acct', isAdmin: false });
+  assert.equal(read(paid, 'account.return', q1.id).state, 'paid');
+  assert.equal(read(synced, 'account.return', q1.id).state, 'paid');
+});
+
+test('sync accepts complete legacy submission references and stores occurrence references', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-OLD-CLIENT', country: 'Egypt' });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  db = postEntry(db, { journal: 'MISC', date: '2026-02-10', company: 1, lines: [
+    { account: '101401', debit: 28 }, { account: '251000', credit: 14, tax_name: 'VAT' }, { account: '251000', credit: 14, tax_name: 'VAT' },
+  ] }).db;
+  const q1 = create(db, 'account.return', { name: 'Old client Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  db = reviewWithSupervisedAnomalies(q1.db, q1.id);
+  const filed = submitReturn(db, q1.id);
+  const closingId = read(filed, 'account.return', q1.id).closing_move_ids[0];
+  const replaceRefs = (refs) => ({ ...filed, records: { ...filed.records, 'account.move': filed.records['account.move'].map((move) =>
+    move.id === closingId ? { ...move, tax_closing_lines: refs } : move) } });
+  const actual = read(filed, 'account.move', closingId).tax_closing_lines;
+  const legacy = [...new Set(actual.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))];
+  assert.throws(() => applyDiff(db, diffDb(db, replaceRefs([])), { author: 'acct', isAdmin: false }), /closing/i);
+  assert.throws(() => applyDiff(db, diffDb(db, replaceRefs([JSON.stringify([99999, '{}'])])), { author: 'acct', isAdmin: false }), /closing/i);
+  const synced = applyDiff(db, diffDb(db, replaceRefs(legacy)), { author: 'acct', isAdmin: false });
+  assert.deepEqual(read(synced, 'account.move', closingId).tax_closing_lines, actual);
 });
 
 test('equal foreign-currency bank advances offset once locally and through sync', () => {

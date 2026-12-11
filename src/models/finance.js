@@ -422,7 +422,9 @@ const POSTED_FIELDS = ['name', 'line_ids', 'invoice_line_ids', 'partner_id', 'cu
 const bankStatementMoveIds = new WeakMap();
 const bankRewriteToken = Symbol('bank reconciliation');
 export function writeBankStatementMove(db, id, lineIds, partnerId = undefined) {
-  return write(db, 'account.move', id, { line_ids: lineIds, ...(partnerId !== undefined ? { partner_id: partnerId } : {}) }, { bankRewriteToken });
+  const before = read(db, 'account.move', id);
+  const updated = write(db, 'account.move', id, { line_ids: lineIds, ...(partnerId !== undefined ? { partner_id: partnerId } : {}) }, { bankRewriteToken });
+  return freezeLegacyClosingRefs(updated, before);
 }
 function isBankStatementMove(db, moveId) {
   const lines = db.records?.['account.bank.statement.line'];
@@ -581,6 +583,33 @@ function normalizeClosingRef(key) {
     if (occurrence != null) normalized.push(occurrence);
     return JSON.stringify(normalized);
   } catch { return key; }
+}
+
+/** Freeze identity-wide legacy coverage using the source entry before its bank rewrite. */
+export function freezeLegacyClosingRefs(db, source) {
+  if (!source) return db;
+  let changed = false;
+  const moves = (db.records['account.move'] ?? []).map((closing) => {
+    const ret = closing.tax_return_id && read(db, 'account.return', closing.tax_return_id);
+    if (closing.state !== 'posted' || !(ret?.closing_move_ids ?? []).includes(closing.id)
+      || (closing.company_id ?? 1) !== (source.company_id ?? 1) || !Array.isArray(closing.tax_closing_lines)) return closing;
+    let closingChanged = false;
+    const refs = closing.tax_closing_lines.flatMap((raw) => {
+      try {
+        const [moveId, rawIdentity, occurrence] = JSON.parse(raw);
+        if (moveId !== source.id || occurrence != null) return [raw];
+        const identity = closingLineIdentity(JSON.parse(rawIdentity));
+        let count = 0;
+        for (const line of source.line_ids ?? []) if (closingLineIdentity(line) === identity) count += 1;
+        if (!count) return [raw];
+        changed = true;
+        closingChanged = true;
+        return Array.from({ length: count }, (_, i) => JSON.stringify([moveId, identity, i]));
+      } catch { return [raw]; }
+    });
+    return closingChanged ? { ...closing, tax_closing_lines: [...new Set(refs)].sort() } : closing;
+  });
+  return changed ? { ...db, records: { ...db.records, 'account.move': moves } } : db;
 }
 
 /** Workflow rules for posted entries that the browser's buttons follow and a forged change must follow too. */
@@ -1849,7 +1878,7 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
   }
   const hasRef = (refs, line) => {
     const key = JSON.parse(ref(line));
-    return refs.exact.has(JSON.stringify(key)) || key[2] < (refs.legacy.get(JSON.stringify(key.slice(0, 2))) ?? 0);
+    return refs.exact.has(JSON.stringify(key)) || refs.legacy.has(JSON.stringify(key.slice(0, 2)));
   };
   const isLegacyOwnClosing = Boolean(ownClosing && !Array.isArray(ownClosing.tax_closing_lines));
   const coveredByLegacyPeriod = (line) => legacyPeriods.some((period) =>
@@ -2265,7 +2294,12 @@ export function taxClosingMatchesReturn(db, ret, validateCoverage = false, { che
           { ...ret, state: 'reviewed', closing_advance_snapshot: null, closing_advance_account_id: null, closing_advance_amount: 0 },
           companyId,
         );
-        if (JSON.stringify(move.tax_closing_lines) !== JSON.stringify(open.sourceRefs)) return false;
+        const supplied = move.tax_closing_lines;
+        const legacyRefs = [...new Set(open.sourceRefs.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))].sort();
+        const validLegacy = Array.isArray(supplied) && supplied.every((key) => {
+          try { return JSON.parse(key).length === 2; } catch { return false; }
+        }) && JSON.stringify(supplied.map(normalizeClosingRef).sort()) === JSON.stringify(legacyRefs);
+        if (JSON.stringify(supplied) !== JSON.stringify(open.sourceRefs) && !validLegacy) return false;
         const companyKeys = new Set(companies.map(String));
         if (ret.closing_advance_snapshot != null) {
           if (typeof ret.closing_advance_snapshot !== 'object' || Array.isArray(ret.closing_advance_snapshot)) return false;
