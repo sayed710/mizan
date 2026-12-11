@@ -123,7 +123,7 @@ test('migration preserves all configured methods across pos.config and companies
 });
 
 test('session cash control only counts cash methods in expected drawer cash', () => {
-  let db = startSession(migrate({ ...seed(), schema_version: 5 }), 100).db;
+  let db = startSession(migrate({ ...seed(), schema_version: 5 }), 101).db;
   const session = search(db, 'pos.session').find((s) => s.state === 'opened');
   const cfg = search(db, 'pos.config')[0];
   const cash = search(db, 'pos.payment.method').find((m) => m.type === 'cash');
@@ -910,7 +910,7 @@ test('migration 11 repairs schema 10 databases by resolving tenders within order
     seq: { ...base.seq, 'pos.payment.method': 102, 'pos.config': 2, 'pos.order': 1 },
   };
   const repaired = migrate(schema10Db);
-  assert.equal(repaired.schema_version, 100);
+  assert.equal(repaired.schema_version, 101);
   const order = read(repaired, 'pos.order', 1);
   assert.equal(order.payment_method_id, 102, 'Order tender repaired to match the configuration payment method');
   assert.equal(order.payment_ids[0].payment_method_id, 102);

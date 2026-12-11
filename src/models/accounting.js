@@ -17,6 +17,7 @@ import {
   normalizeCodeByCompany,
   userCompaniesForMapping,
 } from './account-company.js';
+import { accountBudgetItems } from './financial-budget.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
@@ -5099,6 +5100,15 @@ export const accountingModels = {
       name: { type: 'char', label: 'Account Name', required: true, tracking: true, placeholder: 'e.g. Current Assets' },
       display_name: { type: 'char', label: 'Display Name', compute: (r, db) => [r.code || accountPlaceholderCode(db, r), r.name].filter(Boolean).join(' ') },
       code_by_company: { type: 'json', label: 'Codes by Company', tracking: true },
+      budget_item_ids: {
+        type: 'one2many',
+        relation: 'account.report.budget.item',
+        label: 'Budget Items',
+        readonly: true,
+        lazy: true,
+        compute: (r, db) => accountBudgetItems(db, r?.id).map((item) => read(db, 'account.report.budget.item', item.id)),
+        fields: { budget_id: { type: 'many2one', relation: 'account.report.budget', label: 'Budget' }, date: { type: 'date', label: 'Date' }, amount: { type: 'float', label: 'Amount' } },
+      },
       placeholder_code: { type: 'char', label: 'Display code', lazy: true, compute: (r, db) => accountPlaceholderCode(db, r) },
       parent_id: {
         type: 'many2one',
@@ -5414,6 +5424,10 @@ export const accountingModels = {
         }
       }
       if (before && companiesChanged) {
+        if (accountBudgetItems(db, before.id).some((item) => {
+          const budget = read(db, 'account.report.budget', item.budget_id);
+          return budget && !accountInCompany(after, budget.company_id);
+        })) return 'The account of a budget item must be available to the budget company';
         const openingMoveIds = new Set((db.records['res.company'] ?? []).map((c) => c.account_opening_move_id).filter(Boolean));
         const isReferencedInOpeningMove = (db.records['account.move'] ?? []).some(
           (m) => openingMoveIds.has(m.id)
@@ -5612,6 +5626,7 @@ export const accountingModels = {
           label: 'Fiscal Rates',
           fields: ['rate_ids'],
         },
+        { label: 'Budget Items', fields: ['budget_item_ids'], readonly: true },
       ],
     },
   },
