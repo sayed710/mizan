@@ -12,6 +12,8 @@ import { STOCK_CHART_ROLES } from './stock-accounts.js';
 import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
+import { productProperty } from './productconfig-helpers.js';
+import { inventoryCompletionError } from './inventory-closing.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
 import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, invoiceTaxDisplayGroups, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
@@ -322,6 +324,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -334,6 +337,9 @@ const CONTROL_FIELDS = [
 ];
 
 export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
+
+export const INVENTORY_VALUATION_OPTIONS = [['periodic', 'Periodic (at closing)'], ['real_time', 'Perpetual (at invoicing)']];
+export const INVENTORY_PERIOD_OPTIONS = [['manual', 'Manual'], ['daily', 'Daily'], ['monthly', 'Monthly']];
 
 export const BILL_DIGITIZATION_MODES = [
   ['no_send', 'Do not digitize'],
@@ -410,9 +416,21 @@ function canFillSuspenseAccount(db, before, r) {
 }
 
 function companyGuard(db, before, r, ctx) {
+  const completionError = inventoryCompletionError(db, before, r);
+  if (completionError) return completionError;
   if (r.account_check_printing_layout != null && r.account_check_printing_layout !== '' && !['none', 'top', 'middle', 'bottom'].includes(r.account_check_printing_layout)) return 'Select a valid check layout';
   if (r.account_reports_negative_format != null && r.account_reports_negative_format !== '' && !['minus', 'parentheses'].includes(r.account_reports_negative_format)) {
     return 'Select a valid negative number format';
+  }
+  if (r.inventory_valuation != null && r.inventory_valuation !== '' && !INVENTORY_VALUATION_OPTIONS.some(([key]) => key === r.inventory_valuation)) return 'Select a valid inventory valuation';
+  if (before && (before.inventory_valuation ?? 'real_time') !== (r.inventory_valuation ?? 'real_time')) {
+    const affected = (db.records.product ?? []).filter((product) => product.type === 'goods' && (!product.company_id || product.company_id === r.id) && !productProperty(db, product, 'property_valuation', r.id));
+    if (affected.some((product) => (db.records['stock.valuation.layer'] ?? []).some((layer) => layer.product_id === product.id && (layer.company_id ?? 1) === r.id) || (db.records['stock.quant'] ?? []).some((quant) => quant.product_id === product.id && (quant.company_id ?? 1) === r.id && Number(quant.quantity)) || ((product.company_id ?? 1) === r.id && Number(product.qty_available)))) return 'Inventory valuation cannot change while affected stock or valuation history exists';
+  }
+  if (r.inventory_period != null && r.inventory_period !== '' && !INVENTORY_PERIOD_OPTIONS.some(([key]) => key === r.inventory_period)) return 'Select a valid inventory period';
+  if (r.account_stock_journal_id && (before?.account_stock_journal_id ?? null) !== r.account_stock_journal_id) {
+    const journal = record(db, 'account.journal', r.account_stock_journal_id);
+    if (!isValidCompanyJournal(journal, r.id, 'general', { requireActive: true })) return 'Stock Journal must be an active general journal shared with or belonging to this company';
   }
   for (const field of LOCK_DATE_FIELDS) {
     if (r[field] != null && r[field] !== '' && !validDate(r[field])) return `${companyModels['res.company'].fields[field].label} must be a valid date`;
@@ -1010,6 +1028,10 @@ export const companyModels = {
       account_default_payable_id: { type: 'many2one', relation: 'account.account', label: 'Default Payable Account' },
       transfer_account_id: { type: 'many2one', relation: 'account.account', label: 'Internal Transfer Account' },
       ...Object.fromEntries(Object.entries({ account_stock_valuation_id: 'Stock Valuation Account', account_stock_input_id: 'Stock Input Account', account_stock_output_id: 'Stock Output Account', account_cogs_id: 'Cost of Goods Sold Account', account_price_difference_id: 'Price Difference Account', account_production_id: 'Production Cost Account' }).map(([field, label]) => [field, { type: 'many2one', relation: 'account.account', label }])),
+      inventory_valuation: { type: 'selection', label: 'Valuation', options: INVENTORY_VALUATION_OPTIONS },
+      inventory_period: { type: 'selection', label: 'Inventory Period', options: INVENTORY_PERIOD_OPTIONS },
+      inventory_closing_last_date: { type: 'date', label: 'Inventory Closing Date', readonly: true, hidden: true },
+      account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
       domestic_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Domestic Fiscal Position' },
       account_purchase_receipt_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Purchase Receipt Fiscal Position' },
@@ -1172,6 +1194,8 @@ export const companyModels = {
       deferred_revenue_periodicity: 'month',
       deferred_expense_periodicity: 'month',
       account_reports_negative_format: 'minus',
+      inventory_valuation: 'real_time',
+      inventory_period: 'manual',
     }),
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
@@ -1188,7 +1212,7 @@ export const companyModels = {
         if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) throw new Error('Set a valid period end date');
         return { db: postCompanyDeferrals(db, r.id, date) };
       } }],
-      title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
+      title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['inventory_valuation', 'inventory_period', 'account_stock_journal_id'], ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
       tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'Logo', fields: ['logo'] }],
       smart: [{ label: 'Branches', model: 'res.company', field: 'parent_id' }], chatter: true,
     },

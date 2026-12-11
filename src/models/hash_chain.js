@@ -54,10 +54,10 @@ export function computeMoveHash(move, previousHash = '', version = move.inaltera
     const lines = (move.line_ids ?? []).map((l) => [l.account_id ?? null, Number(l.debit || 0), Number(l.credit || 0)]);
     return sha256(JSON.stringify([date, journal, name, company, partner, lines, previousHash]));
   }
-  if (version !== 2 && version !== 3) return null;
+  if (version !== 2 && version !== 3 && version !== 4) return null;
   const lineFields = ['name', 'account_id', 'partner_id', 'debit', 'credit', 'amount_currency', 'currency_id', 'tax_name', 'tax_base', 'tax_side', 'tax_zero', 'tax_id', 'tax_ids', 'tax_tag_ids', 'tag_ids', 'analytic_distribution'];
   const lines = (move.line_ids ?? []).map((line) => lineFields.map((field) => canonical(line[field])));
-  return sha256(JSON.stringify([version, ...(version === 3 ? [move.ref ?? null] : []), move.invoice_date ?? null, move.date ?? null, journal, name, company, partner, move.move_type ?? null, move.reversed_entry_id ?? null, move.reversal_move_id ?? null, move.correction_of_id ?? null, move.is_closing ?? null, move.currency_id ?? null, move.fiscal_position_id ?? null, canonical(move.invoice_line_ids ?? []), lines, previousHash]));
+  return sha256(JSON.stringify([version, ...(version >= 3 ? [move.ref ?? null] : []), ...(version >= 4 ? [Boolean(move.inventory_closing)] : []), move.invoice_date ?? null, move.date ?? null, journal, name, company, partner, move.move_type ?? null, move.reversed_entry_id ?? null, move.reversal_move_id ?? null, move.correction_of_id ?? null, move.is_closing ?? null, move.currency_id ?? null, move.fiscal_position_id ?? null, canonical(move.invoice_line_ids ?? []), lines, previousHash]));
 }
 
 // Early unversioned snapshots used a delimiter-based payload before version 1 was frozen.
@@ -478,12 +478,12 @@ export function secureEntries(db, { companyId = null, hashDate = null, throughMo
     }
     for (const move of unhashed) {
       lastSeqNum += 1;
-      const hash = computeMoveHash({ ...move, journal_id: journal.id }, previousHash, 3);
+      const hash = computeMoveHash({ ...move, journal_id: journal.id }, previousHash, 4);
       next = write(next, 'account.move', move.id, {
         journal_id: journal.id,
         inalterable_hash: hash,
         secure_sequence_number: lastSeqNum,
-        inalterable_hash_version: 3,
+        inalterable_hash_version: 4,
       });
     
       previousHash = hash;

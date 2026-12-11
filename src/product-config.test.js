@@ -66,7 +66,7 @@ test('inherited accounting and periodic valuation drive the existing posting flo
   const entries = invoiceLines(db, { move_type: 'out_invoice', invoice_line_ids: [{ product_id: p.id, qty: 1, price_unit: 10 }] });
   assert.ok(entries.some((l) => l.account_id === income.id && l.credit === 10));
   const periodic = moveValued(db, [{ product_id: p.id, qty: 1 }], 1);
-  assert.equal((periodic.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === p.id).length, 0);
+  assert.equal((periodic.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === p.id && !l.move_id).length, 1);
   db = write(db, 'product.category', cat.id, { property_valuation: 'real_time' });
   const posted = receive(db, p.id, 1, 4);
   const layer = posted.records['stock.valuation.layer'].find((l) => l.product_id === p.id);
