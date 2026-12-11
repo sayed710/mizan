@@ -195,7 +195,7 @@ test('legacy version 1 chain verifies and is anchored before version 2 entries e
   const second = entry(db, 1, '2026-02-01'); db = second.db;
   db = server(db, secureEntries(db, { companyId: 1, hashDate: '2026-02-28' }));
   assert.equal(read(db, 'account.move', first.id).inalterable_hash, legacy.inalterable_hash);
-  assert.equal(read(db, 'account.move', second.id).inalterable_hash_version, 3);
+  assert.equal(read(db, 'account.move', second.id).inalterable_hash_version, 4);
   assert.equal(checkInalterability(db, { journalId: journal })[0].status, 'ok');
 });
 
@@ -376,7 +376,7 @@ test('journal-less secured entries persist their resolved journal and legacy hea
   const original = read(db, 'account.move', result.id);
   const hash = computeMoveHash(original, '', 3);
   const legacy = { ...saved, records: { ...saved.records,
-    'account.move': saved.records['account.move'].map((m) => m.id === result.id ? { ...m, journal_id: null, inalterable_hash: hash } : m),
+    'account.move': saved.records['account.move'].map((m) => m.id === result.id ? { ...m, journal_id: null, inalterable_hash: hash, inalterable_hash_version: 3 } : m),
     'account.journal': saved.records['account.journal'].map((j) => j.id === journal ? { ...j, secure_chain_heads: j.secure_chain_heads.map((h) => ({ ...h, last_hash: hash })) } : j),
   } };
   const other = legacy.records['account.journal'].find((j) => j.id !== journal && j.type === 'general');

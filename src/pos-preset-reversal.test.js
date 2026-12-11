@@ -63,10 +63,10 @@ test('periodic return without stored valuation provenance can be cancelled', () 
     const qty = (state) => (state.records['stock.quant'] ?? []).filter((q) => q.product_id === product.id).reduce((sum, q) => sum + q.quantity, 0);
     const layers = (state) => (state.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === product.id);
     assert.equal(qty(db), 2);
-    assert.equal(layers(db).length, 0);
+    assert.equal(layers(db).reduce((sum, layer) => sum + layer.quantity, 0), 2);
     const reversed = refundOrder(db, read(db, 'pos.order', returned.id));
     assert.equal(qty(reversed.db), 0);
-    assert.equal(layers(reversed.db).length, 0);
+    assert.equal(layers(reversed.db).reduce((sum, layer) => sum + layer.quantity, 0), 0);
     assert.equal(read(reversed.db, 'pos.order', returned.id).state, 'refunded');
     assert.deepEqual(sessionTotals(reversed.db, session), { orders: 2, cash: 0, card: 0, expected: 50 });
   }

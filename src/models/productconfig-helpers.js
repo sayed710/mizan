@@ -43,8 +43,27 @@ export function productProperty(db, product, key, companyId = null) {
   return categoryProperty(db, product?.categ_id, key, companyId);
 }
 
-/** Periodic valuation keeps stock quantity-only (no layers or entries); the category setting is read for the given company. */
-export const isPeriodicValuation = (db, product, companyId = null) => ['manual_periodic', 'periodic'].includes(productProperty(db, product, 'property_valuation', companyId));
+/** Product, then category, then company default determine valuation. */
+export const isPeriodicValuation = (db, product, companyId = null) => ['manual_periodic', 'periodic'].includes(productProperty(db, product, 'property_valuation', companyId) ?? read(db, 'res.company', companyId ?? db.settings?.current_company_id ?? 1)?.inventory_valuation ?? 'real_time');
+
+/** Refuse valuation-mode changes until the affected company's existing stock has been reconciled. */
+export function valuationTransitionError(db, before, after, model) {
+  if (!before) return null;
+  const keys = model === 'product' ? ['valuation', 'categ_id', 'company_id'] : ['property_valuation', 'parent_id', 'company_id'];
+  if (keys.every((key) => (before[key] ?? null) === (after[key] ?? null))) return null;
+  const prior = { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).map((row) => row.id === before.id ? before : row) } };
+  const next = { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).map((row) => row.id === after.id ? after : row) } };
+  const products = model === 'product' ? [after] : (db.records.product ?? []);
+  for (const company of db.records['res.company'] ?? []) for (const product of products) {
+    if (product.type !== 'goods' || (product.company_id && product.company_id !== company.id)) continue;
+    const oldProduct = model === 'product' ? before : product;
+    if (isPeriodicValuation(prior, oldProduct, company.id) === isPeriodicValuation(next, product, company.id)) continue;
+    const history = (db.records['stock.valuation.layer'] ?? []).some((layer) => layer.product_id === product.id && (layer.company_id ?? 1) === company.id);
+    const stock = (db.records['stock.quant'] ?? []).some((quant) => quant.product_id === product.id && (quant.company_id ?? 1) === company.id && Number(quant.quantity));
+    if (history || stock || ((product.company_id ?? 1) === company.id && Number(product.qty_available))) return 'Inventory valuation cannot change while affected stock or valuation history exists';
+  }
+  return null;
+}
 
 export function migrateProductCategories(db) {
   let next = db;

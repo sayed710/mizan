@@ -4,7 +4,7 @@ import { accountCode } from '../models/account-company.js';
 import { companiesOf, currentCompany, addUser, commit, createKey, getDb, getUser, isServer, listKeys, listUsers, logout, resetDemo, restoreBackup, revokeKey, changePassword, revokeOtherSessions, revokeUser, useDb, withRollbackNotice } from '../store.js';
 import { LANGUAGES, lang, setLang, setTheme, t, theme } from '../i18n.js';
 import { CURRENCIES } from '../ui.jsx';
-import { accountInCompany, BILL_DIGITIZATION_MODES, INVOICE_PDF_REPORTS, createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
+import { accountInCompany, BILL_DIGITIZATION_MODES, INVENTORY_PERIOD_OPTIONS, INVENTORY_VALUATION_OPTIONS, INVOICE_PDF_REPORTS, createCompany, ensureCurrencyRecord, renameCompany, setCompanyCurrency } from '../models/company.js';
 import { CHART_TEMPLATE_OPTIONS, hasPostedEntries, installCompanyChartTemplate, isValidChartTemplate } from '../models/chart-template.js';
 import { onlineSyncProviders, syncableOnlineAccountForJournal } from '../models/onlineSync.js';
 import { models } from '../models/index.js';
@@ -264,7 +264,9 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.account_reports_negative_format !== undefined && vals.account_reports_negative_format !== null && vals.account_reports_negative_format !== '' && !['minus', 'parentheses'].includes(vals.account_reports_negative_format)) {
     return 'Select a valid negative number format';
   }
-  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id', 'account_tax_return_journal_id', 'automatic_entry_default_journal_id']) {
+  if (vals.inventory_valuation !== undefined && !INVENTORY_VALUATION_OPTIONS.some(([key]) => key === vals.inventory_valuation)) return 'Select a valid inventory valuation';
+  if (vals.inventory_period !== undefined && !INVENTORY_PERIOD_OPTIONS.some(([key]) => key === vals.inventory_period)) return 'Select a valid inventory period';
+  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id', 'account_tax_return_journal_id', 'automatic_entry_default_journal_id', 'account_stock_journal_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const journal = (db.records['account.journal'] ?? []).find((x) => x.id === vals[field]);
     if (!journal || journal.active === false || journal.type !== 'general' || (journal.company_id && journal.company_id !== company.id)) {
@@ -899,6 +901,37 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               ]).map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
             </select>
           </SettingRow>
+        </div>
+      )}
+
+      {['inventory_valuation', 'inventory_period', 'account_stock_journal_id'].some(hasField) && (
+        <div className="settings-block" data-block="inventory_valuation">
+          <h3>{t('Inventory Valuation')}</h3>
+          {hasField('inventory_valuation') && (
+            <SettingRow id="inventory_valuation" label="Valuation" description="Periodic books the stock value only when the inventory is closed; perpetual books it with every receipt and delivery.">
+              <select id="inventory_valuation" disabled={readOnly || !company} value={company?.inventory_valuation ?? 'real_time'}
+                onChange={(e) => onWriteCompany({ inventory_valuation: e.target.value })}>
+                {INVENTORY_VALUATION_OPTIONS.map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
+              </select>
+            </SettingRow>
+          )}
+          {hasField('inventory_period') && (
+            <SettingRow id="inventory_period" label="Inventory Period" description="How often the periodic inventory is closed automatically; Manual closes only from the Stock Valuation report.">
+              <select id="inventory_period" disabled={readOnly || !company} value={company?.inventory_period ?? 'manual'}
+                onChange={(e) => onWriteCompany({ inventory_period: e.target.value })}>
+                {INVENTORY_PERIOD_OPTIONS.map(([val, label]) => <option key={val} value={val}>{t(label)}</option>)}
+              </select>
+            </SettingRow>
+          )}
+          {hasField('account_stock_journal_id') && (
+            <SettingRow id="account_stock_journal_id" label="Stock Journal" description="General journal that receives the inventory closing entries.">
+              <select id="account_stock_journal_id" disabled={readOnly || !company} value={company?.account_stock_journal_id ?? ''}
+                onChange={(e) => onWriteCompany({ account_stock_journal_id: e.target.value ? Number(e.target.value) : null })}>
+                <option value="">{t('Default general journal')}</option>
+                {generalJournals.map((j) => <option key={j.id} value={j.id}>{j.name || j.code}</option>)}
+              </select>
+            </SettingRow>
+          )}
         </div>
       )}
 

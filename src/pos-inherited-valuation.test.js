@@ -24,17 +24,17 @@ for (const valuation of ['periodic', 'manual_periodic', 'real_time']) {
     const session = startSession(db, 0, config.id); db = session.db;
     const sale = payOrder(db, { lines: [{ product_id: product.id, qty: 2, price_unit: 50, tax: 0 }], method: 'cash' });
     assert.equal(qty(sale.db, product.id), 3);
-    assert.equal(layers(sale.db, product.id).length, initial + (valuation === 'real_time' ? 1 : 0));
+    assert.equal(layers(sale.db, product.id).length, initial + 1);
     const refund = refundOrder(sale.db, read(sale.db, 'pos.order', sale.id));
     assert.equal(qty(refund.db, product.id), 5);
-    assert.equal(layers(refund.db, product.id).length, initial + (valuation === 'real_time' ? 2 : 0));
+    assert.equal(layers(refund.db, product.id).length, initial + 2);
     const returned = payOrder(refund.db, { lines: [{ product_id: product.id, qty: -2, price_unit: 50, tax: 0 }], method: 'cash', preset_id: preset.id });
     assert.equal(qty(returned.db, product.id), 7);
-    assert.equal(layers(returned.db, product.id).length, initial + (valuation === 'real_time' ? 3 : 0));
+    assert.equal(layers(returned.db, product.id).length, initial + 3);
     const cancelled = refundOrder(returned.db, read(returned.db, 'pos.order', returned.id));
     assert.equal(qty(cancelled.db, product.id), 5);
-    assert.equal(layers(cancelled.db, product.id).length, initial + (valuation === 'real_time' ? 4 : 0));
+    assert.equal(layers(cancelled.db, product.id).length, initial + 4);
     const closed = closeSession(cancelled.db, read(cancelled.db, 'pos.session', session.id), 0);
-    assert.equal(layers(closed, product.id).length, initial + (valuation === 'real_time' ? 4 : 0));
+    assert.equal(layers(closed, product.id).length, initial + 4);
   });
 }

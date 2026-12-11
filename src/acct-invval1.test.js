@@ -668,11 +668,21 @@ test('INVVAL-1: Ending Stock links to #/inventory/stock only for matching curren
     // 1. Supported: single-company 1, current date (today), no subset filters -> linked
     await React.act(async () => root.render(React.createElement(Reports, { leaf: { report: 'valuation' } })));
     assert.ok(stockLink(), 'Ending Stock links to #/inventory/stock for matching current whole-company context');
+    const closeButton = () => find(host, (n) => n.tagName === 'BUTTON' && n.textContent.trim() === 'Closing');
+    assert.equal(props(closeButton()).disabled, false);
+    const originalConfirm = globalThis.confirm;
+    let confirmation = '';
+    globalThis.confirm = (message) => { confirmation = message; return false; };
+    try { await React.act(async () => props(closeButton()).onClick()); } finally { globalThis.confirm = originalConfirm; }
+    assert.ok(confirmation.includes(read(db, 'res.company', 1).name));
+    assert.ok(confirmation.includes(today()));
 
     // 2. Subset filter active -> plain text (no link)
     const catSelect = find(host, (n) => props(n)?.['aria-label'] === 'Product Category');
     await React.act(async () => props(catSelect).onChange({ target: { value: String(cat.id) } }));
     assert.equal(stockLink(), null, 'Ending Stock renders as plain text when category filter is active');
+    assert.equal(props(closeButton()).disabled, true);
+    assert.ok(textOf(host).includes('Clear report filters to close inventory for the entire company'));
     await React.act(async () => props(catSelect).onChange({ target: { value: '' } }));
     assert.ok(stockLink(), 'Ending Stock link returns when subset filter is cleared');
 
