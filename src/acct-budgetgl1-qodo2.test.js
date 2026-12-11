@@ -25,11 +25,11 @@ test('legacy branch actuals use owner reporting currency', async () => {
   const eur = search(db, 'res.currency').find((currency) => currency.name === 'EUR');
   db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2025-01-01', rate: 0.5, company_id: null }] });
   const branch = createCompany(db, { name: 'Legacy euro', currency_id: eur.id }); db = branch.db;
-  db = setCompanies(db, { current: 1, allowed: [1, branch.id] });
+  db = setCompanies(db, { current: branch.id, allowed: [1, branch.id] });
   const income = account(db, 'income', branch.id);
   const cash = account(db, 'asset_cash', branch.id);
   db = postEntry(db, { journal: 'MISC', company: branch.id, date: '2026-03-01', lines: [{ account_id: income.id, credit: 100 }, { account_id: cash.id, debit: 100 }] }).db;
-  const created = create(db, 'account.report', { name: 'Legacy', company_id: 1, filter_budgets: true, line_ids: [{ code: 'REV', name: 'Revenue', formula: 'type:income', sign: -1 }] }); db = created.db;
+  const created = create(db, 'account.report', { name: 'Legacy', company_id: 1, filter_budgets: true, line_ids: [{ code: 'REV', name: 'Revenue', formula: 'type:income', sign: -1, foldable: true }] }); db = created.db;
   const report = { ...created.record, ...db.records['account.report'].find((item) => item.id === created.id) };
   db = { ...db, records: { ...db.records, 'account.report.line': db.records['account.report.line'].filter((line) => line.report_id !== created.id) } };
   const data = configurableReportLegacy(db, report, period, null, { companyIds: [branch.id], reportingCompanyId: 1 });
@@ -39,6 +39,7 @@ test('legacy branch actuals use owner reporting currency', async () => {
   const group = create(db, 'account.report.horizontal.group', { name: 'Legacy branch group', company_id: 1, report_ids: [created.id], rule_ids: [{ field: 'company', company_ids: [branch.id] }] }); db = group.db;
   const table = buildReportTable(db, { report: 'configurable', reportId: created.id, companyIds: [1, branch.id], groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] });
   assert.equal(table.rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '100%');
+  assert.ok(table.rows.find((row) => row.cells[0] === 'Revenue').cells.some((cell) => String(cell).includes('$200.00')));
   const shown = compareConfigurableReport(db, report, [period], period, group.record ?? db.records['account.report.horizontal.group'].find((item) => item.id === group.id), { companyIds: [1, branch.id], reportingCompanyId: 1 });
   shown.budgetActuals = budgetActuals(db, report, period, { companyIds: [branch.id], reportingCompanyId: 1 });
   const [column] = financialBudgetColumns(db, { budgetIds: [budget.id], period, companyIds: [branch.id], reportingCompanyId: 1 });
@@ -46,6 +47,7 @@ test('legacy branch actuals use owner reporting currency', async () => {
   const { configurableReportExportRows } = await import('./views/ConfigurableReport.jsx');
   const spreadsheet = configurableReportExportRows(shown, new Set(), 'decimals', { budgetColumns: [column], budgetAmountForLine: resolver.amountForLine });
   assert.equal(spreadsheet.find((row) => row[0].trim() === 'Revenue').at(-1), '100%');
+  assert.ok(spreadsheet.find((row) => row[0].trim() === 'Revenue').some((cell) => Number(cell) === 200));
   const { setupDom, find } = await import('./test-support/dom.js');
   const { makeEl } = setupDom();
   const React = await import('react');
@@ -62,13 +64,36 @@ test('legacy branch actuals use owner reporting currency', async () => {
     await React.act(async () => props(groups).onChange({ target: { value: String(group.id) } }));
     const budgets = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
     await React.act(async () => props(budgets).onChange({ target: { selectedOptions: [{ value: `fin:${budget.id}` }] } }));
-    assert.ok(find(host, (node) => node.tagName === 'TR' && node.textContent.includes('Revenue')).textContent.includes('100%'));
+    const revenueRow = find(host, (node) => node.tagName === 'TR' && node.textContent.includes('Revenue'));
+    const revenue = revenueRow.textContent;
+    assert.ok(revenue.includes('100%'));
+    assert.ok(revenue.includes('$200.00'), revenue);
+    assert.ok(!revenue.includes('€200.00'), revenue);
+    assert.ok((revenue.match(/\$200\.00/g) ?? []).length >= 2, revenue);
+    await React.act(async () => props(revenueRow).onClick());
+    const detail = find(host, (node) => node.tagName === 'TR' && node.textContent.includes(income.code));
+    assert.ok(detail.textContent.includes('$200.00'), detail.textContent);
   } finally { await React.act(async () => root.unmount()); }
   db = postEntry(db, { journal: 'MISC', company: branch.id, date: '2026-04-01', lines: [{ account_id: income.id, debit: 40 }, { account_id: cash.id, credit: 40 }] }).db;
   db = postEntry(db, { journal: 'MISC', company: branch.id, state: 'draft', date: '2026-05-01', lines: [{ account_id: income.id, credit: 40 }, { account_id: cash.id, debit: 40 }] }).db;
   const request = { report: 'configurable', reportId: created.id, companyIds: [1, branch.id], groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] };
   assert.equal(buildReportTable(db, request).rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '60%');
   assert.equal(buildReportTable(db, { ...request, includeUnposted: true }).rows.find((row) => row.cells[0] === 'Revenue').cells.at(-1), '100%');
+});
+
+test('grouped custom PDF accepts an owner foreign VAT position without widening standalone access', () => {
+  let db = seed();
+  const branch = createCompany(db, { name: 'VAT branch' }); db = branch.db;
+  db = setCompanies(db, { current: 1, allowed: [1, branch.id] });
+  const fp = create(db, 'account.fiscal.position', { name: 'Owner foreign VAT', company_id: 1, foreign_vat: 'DE123456789' }); db = fp.db;
+  const report = create(db, 'account.report', { name: 'Owner VAT report', company_id: 1, allow_foreign_vat: true, line_ids: [{ code: 'REV', name: 'Revenue', formula: 'type:income', sign: -1 }] }); db = report.db;
+  const group = create(db, 'account.report.horizontal.group', { name: 'Owner VAT group', company_id: 1, report_ids: [report.id], rule_ids: [{ field: 'company', company_ids: [1] }] }); db = group.db;
+  const options = { companyIds: [1, branch.id], fiscalPositionId: String(fp.id), ...period };
+  assert.doesNotThrow(() => buildReportTable(db, { ...options, report: 'configurable', reportId: report.id, groupId: group.id }));
+  assert.throws(() => buildReportTable(db, { ...options, report: 'pnl' }), /Fiscal position is not available/);
+  const foreign = create(db, 'account.fiscal.position', { name: 'Branch foreign VAT', company_id: branch.id, foreign_vat: 'FR123456789' }); db = foreign.db;
+  assert.throws(() => buildReportTable(db, { ...options, fiscalPositionId: String(foreign.id), report: 'configurable', reportId: report.id, groupId: group.id }), /Fiscal position is not available/);
+  assert.throws(() => buildReportTable(db, { ...options, report: 'configurable', reportId: report.id, companyIds: [branch.id], groupId: group.id }), /another company/);
 });
 
 test('custom grouped PDF request carries the allowed company scope', () => {

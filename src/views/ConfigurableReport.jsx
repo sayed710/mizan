@@ -58,15 +58,15 @@ export function formatReportColumnValue(value, column = {}, options = {}) {
   return formatColumnValue(value, column, { lang: uiLang, ...options, negativeFormat, formatMonetary });
 }
 
-function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive, negativeFormat = 'minus' }) {
-  const fmtMoney = (v) => money(v, null, null, { negativeFormat });
+function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive, currency, negativeFormat = 'minus' }) {
+  const fmtMoney = (v) => money(v, currency?.name, currency, { negativeFormat });
   return (
     <>
       {values.map((value, index) => {
         const col = columnMeta?.[index];
         const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
         const text = col
-          ? formatReportColumnValue(value, col, { unit, negativeFormat })
+          ? formatReportColumnValue(value, col, { unit, negativeFormat, currency, currencyCode: currency?.name })
           : (value == null ? '' : unit === 'decimals' ? fmtMoney(value) : formatScaledNumber(scaledReportAmount(value, unit), negativeFormat));
         return <td className={isNum ? 'num' : undefined} key={index}>{text}</td>;
       })}
@@ -409,9 +409,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
 
   const reportCompany = report.company_id ?? 1;
   const periodCompanyId = statementKind ? primaryCompanyId : reportCompany;
+  const currencyCompany = (companyDb.records['res.company'] ?? []).find((company) => company.id === periodCompanyId);
+  const currency = (companyDb.records['res.currency'] ?? []).find((item) => item.id === (currencyCompany?.currency_id ?? companyDb.settings?.base_currency_id));
   const activeCashBasis = Boolean(report.filter_cash_basis && cashBasis);
   const negativeFormat = companyNegativeFormat(companyDb, statementKind ? selectedCompany : reportCompany);
-  const fmtMoney = (v) => money(v, null, null, { negativeFormat });
+  const fmtMoney = (v) => money(v, currency?.name, currency, { negativeFormat });
   const fmtBudget = (v) => roundingUnit === 'decimals' ? fmtMoney(v) : formatScaledNumber(scaledReportAmount(v, roundingUnit), negativeFormat);
   const foreignVatFps = report.allow_foreign_vat
     ? (statementKind && selectedCompany === 'all'
@@ -680,8 +682,6 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   };
 
   const printCompany = isPrinting ? documentCompany(companyDb, { company_id: statementKind ? primaryCompanyId : reportCompany }) : null;
-  const currencyCompany = (companyDb.records['res.company'] ?? []).find((company) => company.id === (statementKind ? primaryCompanyId : reportCompany));
-  const currency = (companyDb.records['res.currency'] ?? []).find((item) => item.id === (currencyCompany?.currency_id ?? companyDb.settings?.base_currency_id));
   const currencySymbol = currency?.symbol || currency?.name || '';
   const unitLabel = ({ decimals: `.${currencySymbol}`, units: currencySymbol, thousands: `k${currencySymbol}`, millions: `M${currencySymbol}` })[roundingUnit];
   if (data) data.unitLabel = unitLabel;
@@ -1057,7 +1057,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                             ? <a href={line.action_id} onClick={(e) => e.stopPropagation()}>{t(line.name)}</a>
                             : t(line.name)}
                         </td>
-                        <RowCells values={displayPeriodChunks(line.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} negativeFormat={negativeFormat} />
+                        <RowCells values={displayPeriodChunks(line.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={line.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} greenOnPositive={line.green_on_positive} currency={currency} negativeFormat={negativeFormat} />
                         {budgetColumns.map((budget) => {
                           const amount = budgetAmountForLine(budget, line);
                           const percentage = linePercentage(budgetActualFor(data.budgetActuals, line), amount);
@@ -1072,7 +1072,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                       {isOpen && (data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, effectiveOpenCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))).map((acc) => acc.group ? (
                         <tr key={acc.key} className="rep-section" onClick={isPrinting ? undefined : () => toggle(acc.key)} aria-expanded={effectiveOpenCodes.has(acc.key)}>
                           <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
-                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
+                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} currency={currency} negativeFormat={negativeFormat} />
                           {budgetColumns.map((budget) => {
                             const amount = budget.financial ? budgetAmountForLine(budgetForAccounts(budget, groupAccountIds(acc)), line) : groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
                             const percentage = linePercentage(budgetActualFor(data.budgetActuals, line, groupAccountIds(acc)), amount);
@@ -1098,7 +1098,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                               </>
                             )}
                           </td>
-                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
+                          <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} currency={currency} negativeFormat={negativeFormat} />
                           {budgetColumns.map((budget) => {
                             const amount = budget.financial ? budgetAmountForLine(budgetForAccounts(budget, [acc.account.id]), line) : (budget.byAccount.get(acc.account.id) ?? 0);
                             const percentage = linePercentage(budgetActualFor(data.budgetActuals, line, [acc.account.id]), amount);

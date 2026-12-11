@@ -415,7 +415,9 @@ export function buildReportTable(db, options = {}) {
   let subtitle = periodLabel(from, to);
   const resolvedCompanyId = companyId ?? scopeCompanies?.[0] ?? 1;
   // The selector only offers the eligible foreign positions of the report's company; a request cannot widen that.
-  const fpScopeCompanies = scopeCompanies ?? (companyId != null ? [companyId] : (db.records?.['res.company'] ?? []).map((c) => c.id));
+  const fpScopeCompanies = report === 'configurable' && groupId != null && groupId !== ''
+    ? [resolveStatement(scoped, report, reportId, companyId, scopeCompanies)?.company_id ?? resolvedCompanyId]
+    : scopeCompanies ?? (companyId != null ? [companyId] : (db.records?.['res.company'] ?? []).map((c) => c.id));
   if (fiscalPositionId && !fpScopeCompanies.every((id) => isSelectableFiscalPosition(db, id, fiscalPositionId))) {
     throw new Error('Fiscal position is not available for this report');
   }
