@@ -52,6 +52,8 @@
 .paper-lines td { padding: 8px 6px; border-bottom: 1px solid var(--border); }
 .paper-lines .num { text-align: end; }
 .paper-totals { margin-inline-start: auto; }
+.paper-amount-words { margin: 4px 0 0; font-size: 13px; }
+.paper-subsection td { padding-inline-start: 16px; }
 .paper-note { color: var(--muted); white-space: pre-wrap; }
 .paper-qr { margin: 16px 0 0; display: inline-flex; flex-direction: column; align-items: center; gap: 4px; }
 .paper-qr svg { background: #fff; }
@@ -390,7 +392,12 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 .o2m-cols-dropdown button:hover { background: rgba(0, 0, 0, .05); }
 .o2m-cols-dropdown button span:first-child { width: 14px; text-align: center; }
 .o2m-add-actions { display: flex; flex-wrap: wrap; gap: 16px; }
-.o2m-section input { font-weight: 700; }
+.o2m-special-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.o2m-special-row > input, .o2m-special-row > .readonly { flex: 1 1 200px; }
+.o2m-section-opts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.o2m-section-opt { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap; }
+.o2m-section input[type='text'], .o2m-section input:not([type='checkbox']) { font-weight: 700; }
+.o2m-subsection input:not([type='checkbox']) { font-weight: 600; padding-inline-start: 12px; }
 .o2m-note input { font-style: italic; }
 
 /* Analytic Distribution Widget & Popover */

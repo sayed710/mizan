@@ -2,12 +2,23 @@
 import qrcode from 'qrcode-generator';
 import { read } from '../orm.js';
 import { partnerBankBic, sanitizeAccountNumber } from './partnerbank.js';
+import { hasBookedInvoiceTotals, invoiceTaxTotals } from './ledger.js';
 
 qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
 
 const bytes = (s) => new TextEncoder().encode(String(s));
 const base64 = (arr) => btoa(String.fromCharCode(...arr));
 const IBAN_RE = /^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$/;
+
+export const INVOICE_QR_OPTIONS = [['zatca', 'ZATCA'], ['epc', 'EPC / SEPA']];
+
+/** Whether `method` is eligible for `moveType` (ZATCA covers invoices & credit notes; EPC payment QR is invoice-only). */
+export function qrMethodAllowedForMoveType(method, moveType) {
+  if (!method) return true;
+  if (method === 'zatca') return ['out_invoice', 'out_refund'].includes(moveType);
+  if (method === 'epc') return moveType === 'out_invoice';
+  return false;
+}
 
 const resolveCompanyPartnerId = (db, company, move) => {
   if (company?.partner_id != null) return company.partner_id;
@@ -37,11 +48,14 @@ export function epcPayload({ name, iban, bic = '', amount, reference }) {
   return ['BCD', '002', '1', 'SCT', bic, String(name).slice(0, 70), cleanIban, `EUR${Number(amount).toFixed(2)}`, '', '', String(reference ?? '').slice(0, 140)].join('\n');
 }
 
-/** QR payload for a posted customer invoice per the company setting, or null when off / not applicable. */
+/** QR payload for a posted customer invoice or credit note per qr_code_method or company setting, or null when off / not applicable. */
 export function invoiceQrPayload(settings, company, move, invoiceCurrency = move.currency_id ? null : company.currency, db = null) {
-  if (move.move_type !== 'out_invoice' || move.state !== 'posted' || !settings?.invoice_qr) return null;
-  if (settings.invoice_qr === 'zatca') {
-    return zatcaPayload({ seller: company.name, vat: settings.company_vat ?? '', timestamp: `${move.invoice_date}T00:00:00Z`, total: move.amount_total, tax: move.amount_tax });
+  const hasExplicitMethod = Boolean(move && Object.hasOwn(move, 'qr_code_method') && move.qr_code_method !== undefined);
+  const method = hasExplicitMethod ? (move.qr_code_method || null) : (settings?.invoice_qr ?? null);
+  if (move.state !== 'posted' || !method || !qrMethodAllowedForMoveType(method, move.move_type)) return null;
+  if (method === 'zatca') {
+    const totals = hasBookedInvoiceTotals(db, move) ? invoiceTaxTotals(db, move) : null;
+    return zatcaPayload({ seller: company.name, vat: settings.company_vat ?? '', timestamp: `${move.invoice_date}T00:00:00Z`, total: totals?.total ?? move.amount_total, tax: totals?.tax ?? move.amount_tax });
   }
   // EPC is euro-only and needs at least 0.01 to pay.
   if (invoiceCurrency !== 'EUR' || !(move.amount_residual >= 0.01)) return null;
@@ -68,11 +82,12 @@ export function invoiceQrPayload(settings, company, move, invoiceCurrency = move
   return epcPayload({ name: company.name, iban, bic, amount: move.amount_residual, reference: move.payment_reference || move.name });
 }
 
-/** Resolve QR mode and issuer identity from the document company. */
-export function invoiceQrSettingsForCompany(db, company) {
+/** Resolve QR mode (per-invoice choice when set on move, else company default) and issuer identity. */
+export function invoiceQrSettingsForCompany(db, company, move = null) {
   const comp = company ?? {};
+  const hasExplicitMethod = Boolean(move && Object.hasOwn(move, 'qr_code_method') && move.qr_code_method !== undefined);
   return {
-    invoice_qr: comp.invoice_qr ?? null,
+    invoice_qr: hasExplicitMethod ? (move.qr_code_method || null) : (comp.invoice_qr ?? null),
     company_vat: comp.vat ?? '',
     company_iban: comp.company_iban ?? '',
   };

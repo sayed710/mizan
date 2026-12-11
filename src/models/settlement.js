@@ -27,8 +27,8 @@ export function paymentCompanyAmount(db, invoice, row) {
 }
 
 function invoiceCompanyBalance(db, invoice) {
-  const type = ['in_invoice', 'in_refund'].includes(invoice.move_type) ? 'liability_payable' : 'asset_receivable';
-  return Math.abs((invoice.line_ids ?? []).filter((line) => read(db, 'account.account', line.account_id)?.account_type === type && line.partner_id === invoice.partner_id)
+  const type = ['in_invoice', 'in_refund', 'in_receipt'].includes(invoice.move_type) ? 'liability_payable' : 'asset_receivable';
+  return Math.abs((invoice.line_ids ?? []).filter((line) => read(db, 'account.account', line.account_id)?.account_type === type && (!invoice.partner_id || line.partner_id === invoice.partner_id))
     .reduce((sum, line) => sum + (Number(line.debit) || 0) - (Number(line.credit) || 0), 0));
 }
 

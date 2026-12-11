@@ -542,7 +542,7 @@ export function lineTaxDisplay(db, l) {
 }
 
 /** Display-only lines must not contribute to accounting amounts. */
-export const isSectionOrNote = (line) => Boolean(line && ['line_section', 'line_note'].includes(line.display_type));
+export const isSectionOrNote = (line) => Boolean(line && ['line_section', 'line_subsection', 'line_note'].includes(line.display_type));
 
 const gross = (l) => (Number(l.qty) || 0) * (Number(l.price_unit) || 0) * (1 - (Number(l.discount) || 0) / 100);
 
