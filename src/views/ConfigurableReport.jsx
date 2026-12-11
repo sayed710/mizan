@@ -34,7 +34,7 @@ import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../models/analyticplus.js';
 import { availableFinancialBudgets, financialBudgetColumns, FINANCIAL_BUDGET_PREFIX } from '../models/financial-budget.js';
-import { augmentBudgetAccounts, budgetAmount, budgetLineResolver, lineAccountFactor, lineAccountType, formulaTerms, linePercentage } from '../models/budget-lines.js';
+import { augmentBudgetAccounts, budgetAmount, budgetForAccounts, budgetLineResolver, lineAccountFactor, lineAccountType, formulaTerms, linePercentage } from '../models/budget-lines.js';
 import { budgetActualFor, budgetActuals } from '../models/budget-actuals.js';
 
 export { scaledReportAmount };
@@ -198,7 +198,7 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const budgets = options.budgetColumns ?? [];
   const budgetAmountForLine = options.budgetAmountForLine;
   const budgetCells = (line, actual, accountIds = null) => budgets.flatMap((budget) => {
-    const value = accountIds ? budgetAmountForLine({ ...budget, byAccount: new Map(accountIds.map((id) => [id, budget.byAccount.get(id) ?? 0])) }, line) : budgetAmountForLine(budget, line);
+    const value = accountIds ? budgetAmountForLine(budgetForAccounts(budget, accountIds), line) : budgetAmountForLine(budget, line);
     const percent = linePercentage(actual, value);
     return [value == null ? '' : formatCsvNumber(scaledReportAmount(value, unit), unit === 'decimals'), percent == null ? '' : `${percent}${t('%')}`];
   });
@@ -449,14 +449,15 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
   const hasGroupSelection = comparable && String(groupId ?? '').trim() !== '';
   const group = hasGroupSelection ? (groups.find((g) => g.id === Number(groupId)) ?? null) : null;
   const groupSelectionError = hasGroupSelection && !group ? 'Horizontal group is not available for this report' : null;
+  const budgetCompanyIds = targetCompanyIds(db, report, group, { companyIds });
   const analyticAccounts = search(companyDb, 'account.analytic.account').filter(
     (a) => !a.company_id || (statementKind ? companyIds.includes(a.company_id) : a.company_id === reportCompany),
   );
   // Odoo's Profit and Loss "Budgets" option: budget and achievement columns next to the report amounts.
   // The budgets follow the selected companies: an all-company report shows every selected budget.
   const availableBudgets = [
-    ...(statementKind === 'pnl' ? filterReportBudgets(companyDb, { companyIds, includeDraft: false }) : []),
-    ...(report.filter_budgets ? availableFinancialBudgets(companyDb, { companyIds: statementKind ? companyIds : [reportCompany] }).map((budget) => ({ ...budget, id: `${FINANCIAL_BUDGET_PREFIX}${budget.id}` })) : []),
+    ...(statementKind === 'pnl' && budgetCompanyIds.length ? filterReportBudgets(companyDb, { companyIds: budgetCompanyIds, includeDraft: false }) : []),
+    ...(report.filter_budgets && budgetCompanyIds.length ? availableFinancialBudgets(companyDb, { companyIds: budgetCompanyIds }).map((budget) => ({ ...budget, id: `${FINANCIAL_BUDGET_PREFIX}${budget.id}` })) : []),
   ];
   const activeBudgetIds = availableBudgets.filter((budget) => budgetIds.includes(budget.id)).map((budget) => budget.id);
   let data = null;
@@ -483,6 +484,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
         group,
         {
           companyIds,
+          reportingCompanyId: periodCompanyId,
           analyticAccountIds,
           includeUnposted,
           hideZeroLines,
@@ -518,7 +520,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       const analyticIds = activeBudgetIds.filter((id) => !String(id).startsWith(FINANCIAL_BUDGET_PREFIX));
       budgetColumns = [
         ...profitAndLossBudgetColumns(db, { budgetIds: analyticIds, period, company_id: primaryCompanyId, analyticAccountIds }),
-        ...financialBudgetColumns(db, { budgetIds: financialIds, period, companyIds: statementKind ? [primaryCompanyId, ...companyIds.filter((id) => id !== primaryCompanyId)] : [reportCompany] }),
+        ...financialBudgetColumns(db, { budgetIds: financialIds, period, companyIds: budgetCompanyIds, reportingCompanyId: periodCompanyId }),
       ];
     } catch (error) {
       console.error('Could not compute the budget columns:', error, { budgetIds: activeBudgetIds, period });
@@ -526,15 +528,17 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
     }
     budgetError = budgetError ?? budgetColumns.find((budget) => budget.error)?.error ?? null;
   }
-  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError;
-  const budgetCompanyIds = targetCompanyIds(db, report, null, { companyIds });
+  let budgetActualError = null;
   if (data && budgetColumns.length) {
     try {
-      data.budgetActuals = budgetActuals(filteredDb, effectiveReport, period, { companyIds: budgetCompanyIds, analyticAccountIds, includeUnposted, cashBasis: activeCashBasis, parentReportId: report.id, parentKind: report.kind });
-    } catch {
+      data.budgetActuals = budgetActuals(filteredDb, effectiveReport, period, { companyIds: budgetCompanyIds, reportingCompanyId: periodCompanyId, analyticAccountIds, includeUnposted, cashBasis: activeCashBasis, parentReportId: report.id, parentKind: report.kind });
+    } catch (error) {
+      console.error('Could not compute the budget actuals:', error);
+      budgetActualError = error?.message || 'Could not compute the budget';
       data.budgetActuals = new Map();
     }
   }
+  const inlineError = periodError ?? previousPeriodError ?? groupSelectionError ?? computeError ?? budgetError ?? budgetActualError;
   const { accountIds: budgetAccountIds, amountForLine: budgetAmountForLine } = budgetLineResolver({
     db,
     filteredDb,
@@ -708,6 +712,19 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
       )}
     </>
   );
+  const budgetControl = availableBudgets.length > 0 && (
+    <label className="inline-select">
+      {t('Budgets')}
+      <select
+        aria-label={t('Budgets')}
+        multiple
+        value={activeBudgetIds}
+        onChange={(e) => setBudgetIds(Array.from(e.target.selectedOptions).map((option) => option.value.startsWith(FINANCIAL_BUDGET_PREFIX) ? option.value : Number(option.value)))}
+      >
+        {availableBudgets.map((budget) => <option key={budget.id} value={budget.id}>{budget.name}</option>)}
+      </select>
+    </label>
+  );
   const controls = (
     <>
       <div className="control-panel">
@@ -781,19 +798,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                 </select>
               </label>
             )}
-            {availableBudgets.length > 0 && (
-              <label className="inline-select">
-                {t('Budgets')}
-                <select
-                  aria-label={t('Budgets')}
-                  multiple
-                  value={activeBudgetIds}
-                  onChange={(e) => setBudgetIds(Array.from(e.target.selectedOptions).map((option) => option.value.startsWith(FINANCIAL_BUDGET_PREFIX) ? option.value : Number(option.value)))}
-                >
-                  {availableBudgets.map((budget) => <option key={budget.id} value={budget.id}>{budget.name}</option>)}
-                </select>
-              </label>
-            )}
+            {budgetControl}
             {comparable && (report.filter_period_comparison !== false || report.filter_line_comparison) && (
               <label className="inline-select">
                 {t('Comparison')}
@@ -841,6 +846,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
               </label>
             )}
             {periodComparisonControls}
+            {budgetControl}
             {analyticAccounts.length > 0 && (
               <label className="inline-select">
                 {t('Analytic Accounts')}
@@ -1068,7 +1074,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                           <td style={{ paddingInlineStart: `${(line.depth + acc.depth) * 1.5 + 0.75}rem` }}>{acc.group.code_prefix_start} {acc.group.name}</td>
                           <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
                           {budgetColumns.map((budget) => {
-                            const amount = budget.financial ? budgetAmountForLine({ ...budget, byAccount: new Map(groupAccountIds(acc).map((id) => [id, budget.byAccount.get(id) ?? 0])) }, line) : groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
+                            const amount = budget.financial ? budgetAmountForLine(budgetForAccounts(budget, groupAccountIds(acc)), line) : groupAccountIds(acc).reduce((sum, id) => sum + (budget.byAccount.get(id) ?? 0), 0);
                             const percentage = linePercentage(budgetActualFor(data.budgetActuals, line, groupAccountIds(acc)), amount);
                             return (
                               <Fragment key={`budget-${budget.id}`}>
@@ -1094,7 +1100,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
                           </td>
                           <RowCells values={displayPeriodChunks(acc.values, reversePeriods, chunkSize)} columnMeta={displayedColumnMeta} variance={acc.variance} showVariance={data.showVariance} showGrowth={data.showGrowth} growthDisplay={growthDisplay} lineComparison={data.lineComparison} baseValue={data.baseValue} unit={roundingUnit} negativeFormat={negativeFormat} />
                           {budgetColumns.map((budget) => {
-                            const amount = budget.financial ? budgetAmountForLine({ ...budget, byAccount: new Map([[acc.account.id, budget.byAccount.get(acc.account.id) ?? 0]]) }, line) : (budget.byAccount.get(acc.account.id) ?? 0);
+                            const amount = budget.financial ? budgetAmountForLine(budgetForAccounts(budget, [acc.account.id]), line) : (budget.byAccount.get(acc.account.id) ?? 0);
                             const percentage = linePercentage(budgetActualFor(data.budgetActuals, line, [acc.account.id]), amount);
                             return (
                               <Fragment key={`budget-${budget.id}`}>

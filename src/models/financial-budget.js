@@ -119,9 +119,9 @@ const inPeriod = (date, period) => (!period.from || date >= period.from) && (!pe
  * is the sum of the budget's items dated inside the report period (no proration), converted to the currency of the
  * reporting company. Only budgets of the selected companies take part.
  */
-export function financialBudgetColumns(db, { budgetIds = [], period = {}, companyIds = null, atDate = today() } = {}) {
-  const wanted = Array.isArray(companyIds) && companyIds.length ? new Set(companyIds.map(Number)) : null;
-  const reportingCompanyId = wanted ? [...wanted][0] : null;
+export function financialBudgetColumns(db, { budgetIds = [], period = {}, companyIds = null, reportingCompanyId = null, atDate = today() } = {}) {
+  const wanted = Array.isArray(companyIds) ? new Set(companyIds.map(Number)) : null;
+  reportingCompanyId = reportingCompanyId ?? (wanted?.size ? [...wanted][0] : null);
   return budgetIds.map((rawId) => {
     const budgetId = Number(String(rawId).replace(FINANCIAL_BUDGET_PREFIX, ''));
     const budget = read(db, BUDGET_MODEL, budgetId);

@@ -433,7 +433,7 @@ export function targetCompanyIds(db, report, group, options) {
     const companyRules = (group.rule_ids ?? []).filter((r) => r.field === 'company');
     if (companyRules.length) {
       const explicit = companyRules.flatMap((r) => idsFor(r));
-      const baseCompanies = Array.isArray(options?.companyIds) && options.companyIds.length
+      const baseCompanies = Array.isArray(options?.companyIds)
         ? options.companyIds.map(Number).filter((id) => allowedCompanyIds.has(id))
         : options?.companyId != null && allowedCompanyIds.has(Number(options.companyId))
           ? [Number(options.companyId)]
@@ -447,7 +447,7 @@ export function targetCompanyIds(db, report, group, options) {
     }
     return [report.company_id];
   }
-  if (Array.isArray(options?.companyIds) && options.companyIds.length) {
+  if (Array.isArray(options?.companyIds)) {
     return options.companyIds.map(Number).filter((id) => allowedCompanyIds.has(id));
   }
   if (options?.companyId != null) {
@@ -744,7 +744,7 @@ export function configurableReport(db, report, period, group = null, options = {
     : ['balance', ...(report.show_debit ? ['debit'] : []), ...(report.show_credit ? ['credit'] : [])];
   const evalColumns = hasReportColumns ? ['balance'] : columns;
   const buckets = group ? groupBuckets(db, group, items, { analyticAccountIds: options.analyticAccountIds }) : [{ key: 'all', label: '', weight: () => 1 }];
-  const evalOptions = { companyIds: companies, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true };
+  const evalOptions = { companyIds: companies, reportingCompanyId: options.reportingCompanyId, analyticAccountIds: options.analyticAccountIds, reviewMode, useTaxableSupplyDate, excludeTaxClosing, cashBasis, deferHideIfZero: true, includeAccountBreakdown: true };
   const caches = buckets.map(() => new Map());
   const evaluated = buckets.map((bucket, index) => evalColumns.map((column, colIdx) => evaluateStoredReport(db, report, period, { ...evalOptions, column, itemCache: caches[index], weight: group ? bucket.weight : null, skipValidation: index > 0 || colIdx > 0 })));
   const rawLines = evaluated[0]?.[0] ?? evaluateStoredReport(db, report, period, evalOptions);

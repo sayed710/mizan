@@ -207,13 +207,13 @@ export function matchesReportAccount(db, account, selectors) {
 const DEFAULT_ACCOUNT_DOMAIN_FIELDS = new Set(['account_id', 'account_type', 'account_selector', 'company_id']);
 
 /** Return an account predicate for a domain that restricts accounts (or matches all accounts for []), or null when it depends on move-line fields. */
-export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS) {
+export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS, companyId = null) {
   const domain = JSON.parse(formula);
   if (!Array.isArray(domain) || !domain.every((term) => Array.isArray(term) && term.length === 3 && allowedFields.has(term[0]))) {
     return null;
   }
   const predicate = domainPredicate(db, formula);
-  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: account.company_id ?? 1, _account: account }));
+  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: companyId ?? account.company_id ?? 1, _account: account }));
 }
 
 export function domainPredicate(db, formula, companyId = null) {
@@ -368,6 +368,7 @@ export function evaluateStoredReport(db, report, period, options = {}) {
           const scopedDb = db?.settings?.current_company_id === companyId
             ? db
             : { ...db, settings: { ...db.settings, current_company_id: companyId } };
+          const reportingDb = options.reportingCompanyId == null ? scopedDb : { ...scopedDb, settings: { ...scopedDb.settings, current_company_id: options.reportingCompanyId } };
           let items = scopedExpressionItems(scopedDb, report, period, companyId, {
             dateScope: expr.date_scope,
             reviewMode: options.reviewMode ?? 'posted',
@@ -385,7 +386,7 @@ export function evaluateStoredReport(db, report, period, options = {}) {
           for (const row of rows) {
             const factor = factors ? (factors.get(row.account.id) ?? 0) : 1;
             if (!factor) continue;
-            byAccount.set(row.account.id, { account: row.account, balance: row.balance * factor, debit: 0, credit: 0 });
+            byAccount.set(row.account.id, { account: row.account, balance: options.reportingCompanyId == null ? row.balance * factor : 0, debit: 0, credit: 0 });
           }
           for (const item of items) {
             const factor = factors ? (factors.get(item.account_id) ?? 0) : 1;
@@ -395,8 +396,11 @@ export function evaluateStoredReport(db, report, period, options = {}) {
               entry = { account: readAccountInCompany(scopedDb, read, item.account_id, companyId), balance: 0, debit: 0, credit: 0 };
               byAccount.set(item.account_id, entry);
             }
-            entry.debit += reportingBookedAmount(scopedDb, item, Number(item.debit) || 0) * factor;
-            entry.credit += reportingBookedAmount(scopedDb, item, Number(item.credit) || 0) * factor;
+            const debit = reportingBookedAmount(reportingDb, item, Number(item.debit) || 0) * factor;
+            const credit = reportingBookedAmount(reportingDb, item, Number(item.credit) || 0) * factor;
+            entry.debit += debit;
+            entry.credit += credit;
+            if (options.reportingCompanyId != null) entry.balance += debit - credit;
           }
           const totals = { balance: 0, debit: 0, credit: 0 };
           for (const entry of byAccount.values()) {

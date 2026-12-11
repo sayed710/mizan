@@ -5,7 +5,7 @@ import { translate } from '../src/i18n.js';
 import { documentCompany } from '../src/models/company.js';
 import { annualReportSections } from '../src/models/auditreport.js';
 import { agedBalance, filterDbByFiscalPosition, isSelectableFiscalPosition } from '../src/models/finance.js';
-import { cashFlow, generalLedger, partnerLedger, trialBalance } from '../src/models/reports.js';
+import { cashFlow, generalLedger, partnerLedger, reportReviewMode, trialBalance } from '../src/models/reports.js';
 import {
   NUMERIC_FIGURE_TYPES,
   compareConfigurableReport,
@@ -13,11 +13,12 @@ import {
   isReportAvailable,
   resolveCompositeSectionTarget,
   splitReportRows,
+  targetCompanyIds,
 } from '../src/models/configurableReports.js';
 import { findStatementReport } from '../src/models/statementReports.js';
 import { filterReportBudgets, profitAndLossBudgetColumns } from '../src/models/analyticplus.js';
 import { financialBudgetColumns, FINANCIAL_BUDGET_PREFIX } from '../src/models/financial-budget.js';
-import { augmentBudgetAccounts, budgetLineResolver, linePercentage } from '../src/models/budget-lines.js';
+import { augmentBudgetAccounts, budgetForAccounts, budgetLineResolver, linePercentage } from '../src/models/budget-lines.js';
 import { budgetActualFor, budgetActuals } from '../src/models/budget-actuals.js';
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
@@ -90,7 +91,7 @@ function statementRows(data, currency, targetColumns = null, lang = 'en', negati
     : (values ?? []).map((value, index) => formatCell(value, index)));
   const rows = [];
   const budgetCells = (line, actual, id = null) => (data.budgetColumns ?? []).flatMap((budget) => {
-    const scopedBudget = id == null ? budget : { ...budget, byAccount: new Map([[id, budget.byAccount.get(id) ?? 0]]) };
+    const scopedBudget = id == null ? budget : budgetForAccounts(budget, [id]);
     const value = data.budgetAmountForLine(scopedBudget, line);
     const percentage = linePercentage(actual, value);
     return [value == null ? '' : amount(value, currency, negativeFormat), percentage == null ? '' : `${percentage}%`];
@@ -446,6 +447,7 @@ export function buildReportTable(db, options = {}) {
       : scoped;
     const reportOptions = {
       ...(scopeCompanies ? { companyIds: scopeCompanies } : { companyId }),
+      reportingCompanyId: resolvedCompanyId,
       analyticAccountIds,
       includeUnposted,
       reviewMode,
@@ -469,19 +471,20 @@ export function buildReportTable(db, options = {}) {
     if (groupId != null && groupId !== '' && !group) throw new Error('Horizontal group is not available for this report');
     const data = compareConfigurableReport(evalDb, effectiveReport, evalPeriods, period, group, reportOptions);
     const selectedCompanies = scopeCompanies ?? [companyId ?? statement.company_id ?? 1];
+    const budgetCompanyIds = targetCompanyIds(evalDb, effectiveReport, group, reportOptions);
     const financialIds = statement.filter_budgets ? budgetIds.filter((id) => String(id).startsWith(FINANCIAL_BUDGET_PREFIX)) : [];
-    const allowedAnalytic = new Set(report === 'pnl' ? filterReportBudgets(scoped, { companyIds: selectedCompanies, includeDraft: false }).map((budget) => budget.id) : []);
+    const allowedAnalytic = new Set(report === 'pnl' && budgetCompanyIds.length ? filterReportBudgets(scoped, { companyIds: budgetCompanyIds, includeDraft: false }).map((budget) => budget.id) : []);
     const analyticIds = budgetIds.filter((id) => typeof id === 'number' && allowedAnalytic.has(id));
     data.budgetColumns = [
       ...profitAndLossBudgetColumns(scoped, { budgetIds: analyticIds, period, company_id: selectedCompanies[0], analyticAccountIds }),
-      ...financialBudgetColumns(scoped, { budgetIds: financialIds, period, companyIds: selectedCompanies }),
+      ...financialBudgetColumns(scoped, { budgetIds: financialIds, period, companyIds: budgetCompanyIds, reportingCompanyId: resolvedCompanyId }),
     ];
     const budgetError = data.budgetColumns.find((budget) => budget.error)?.error;
     if (budgetError) throw new Error(budgetError);
     if (data.budgetColumns.length) {
-      try { data.budgetActuals = budgetActuals(evalDb, effectiveReport, period, reportOptions); } catch { data.budgetActuals = new Map(); }
+      data.budgetActuals = budgetActuals(evalDb, effectiveReport, period, { ...reportOptions, companyIds: budgetCompanyIds, reportingCompanyId: resolvedCompanyId });
     }
-    const budgetResolver = budgetLineResolver({ db: scoped, filteredDb: evalDb, report: effectiveReport, period, rows: data.rows, companyIds: selectedCompanies, analyticAccountIds, reviewMode, cashBasis });
+    const budgetResolver = budgetLineResolver({ db: scoped, filteredDb: evalDb, report: effectiveReport, period, rows: data.rows, companyIds: budgetCompanyIds, analyticAccountIds, reviewMode: reportReviewMode(period, { includeUnposted, reviewMode }), cashBasis: reportOptions.cashBasis });
     data.budgetAmountForLine = budgetResolver.amountForLine;
     data.rows = data.rows.map((line) => augmentBudgetAccounts(scoped, line, data.budgetColumns, budgetResolver.accountIds));
     const headers = (data.headers ?? []).map((label) => cleanLabel(label));

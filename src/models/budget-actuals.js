@@ -5,7 +5,7 @@ const keyOf = (line) => line?.id != null ? `id:${line.id}` : `code:${line?.code 
 /** Evaluate balance for the selected period and whole company scope, independently of displayed columns and buckets. */
 export function budgetActuals(db, report, period, options = {}) {
   const result = compareConfigurableReport(db, report, [period], period, null, {
-    ...options, reportColumns: [], hideZeroLines: false, includeZeroRows: true,
+    ...options, reportColumns: [], hideZeroLines: false, includeZeroRows: true, deferHideIfZero: true,
   });
   const expressions = db.records?.['account.report.expression'] ?? [];
   const values = new Map();
