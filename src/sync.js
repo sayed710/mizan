@@ -1338,11 +1338,12 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     legacySources.push(before);
     frozenOriginal = freezeLegacyClosingRefs(frozenOriginal, before);
   }
+  const frozenMoves = new Map((frozenOriginal.records['account.move'] ?? []).map((move) => [move.id, move]));
   for (let i = 0; i < changed.length; i += 1) {
     const [model, rec] = changed[i];
     if (model !== 'account.move') continue;
     const before = stored(model, rec.id);
-    const expected = before && read(frozenOriginal, model, rec.id);
+    const expected = before && frozenMoves.get(rec.id);
     if (!before || !expected || JSON.stringify(expected.tax_closing_lines) === JSON.stringify(before.tax_closing_lines)
       || JSON.stringify(rec.tax_closing_lines) !== JSON.stringify(expected.tax_closing_lines)) continue;
     const restored = { ...rec, tax_closing_lines: before.tax_closing_lines };

@@ -589,13 +589,20 @@ function normalizeClosingRef(key) {
 export function freezeLegacyClosingRefs(db, source, { originalDb = db } = {}) {
   if (!source) return db;
   let changed = false;
+  const companyId = source.company_id ?? 1;
+  const originalClosings = new Map((originalDb.records['account.move'] ?? [])
+    .filter((move) => move.state === 'posted' && move.tax_return_id && (move.company_id ?? 1) === companyId)
+    .map((move) => [move.id, move]));
+  const originalReturns = new Map((originalDb.records['account.return'] ?? []).map((ret) => [ret.id, ret]));
+  const stagedReturns = new Map((db.records['account.return'] ?? []).map((ret) => [ret.id, ret]));
   const moves = (db.records['account.move'] ?? []).map((closing) => {
-    const ret = closing.tax_return_id && read(db, 'account.return', closing.tax_return_id);
-    const originalClosing = read(originalDb, 'account.move', closing.id);
-    const originalReturn = originalClosing?.tax_return_id && read(originalDb, 'account.return', originalClosing.tax_return_id);
-    if (originalClosing?.state !== 'posted' || originalClosing.tax_return_id !== closing.tax_return_id
-      || !(originalReturn?.closing_move_ids ?? []).includes(closing.id) || closing.state !== 'posted' || !(ret?.closing_move_ids ?? []).includes(closing.id)
-      || (closing.company_id ?? 1) !== (source.company_id ?? 1) || !Array.isArray(closing.tax_closing_lines)) return closing;
+    if (closing.state !== 'posted' || !closing.tax_return_id || (closing.company_id ?? 1) !== companyId
+      || !Array.isArray(closing.tax_closing_lines)) return closing;
+    const originalClosing = originalClosings.get(closing.id);
+    const originalReturn = originalClosing && originalReturns.get(originalClosing.tax_return_id);
+    const ret = stagedReturns.get(closing.tax_return_id);
+    if (!originalClosing || originalClosing.tax_return_id !== closing.tax_return_id
+      || !(originalReturn?.closing_move_ids ?? []).includes(closing.id) || !(ret?.closing_move_ids ?? []).includes(closing.id)) return closing;
     let closingChanged = false;
     const refs = closing.tax_closing_lines.flatMap((raw) => {
       try {

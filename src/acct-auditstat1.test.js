@@ -10,7 +10,7 @@ import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
 import { journalItems, postEntry } from './models/ledger.js';
 import { bookToAccount } from './models/bank.js';
-import { closableTaxPayable } from './models/finance.js';
+import { closableTaxPayable, freezeLegacyClosingRefs } from './models/finance.js';
 import { postMove } from './models/accounting.js';
 import { taxSnapshot } from './models/taxes.js';
 import { models } from './models/index.js';
@@ -1439,6 +1439,33 @@ test('mixed bank rewrite and return filing validate the newly available advance'
     assert.throws(() => write(localForged, 'account.return', q2.id, read(forged, 'account.return', q2.id)), /closing|matching amounts/i);
     const paid = payReturn(synced, q2.id);
     assert.equal(read(applyDiff(synced, diffDb(synced, paid), { author: 'acct', isAdmin: false }), 'account.return', q2.id).state, 'paid');
+  }
+});
+
+test('freezing bank advances skips unrelated vendor bill computations', () => {
+  const base = seed();
+  const source = { id: 90001, company_id: 1, state: 'posted', line_ids: [{ account_id: 12, debit: 50, credit: 0 }] };
+  const legacy = JSON.stringify([source.id, JSON.stringify(source.line_ids[0])]);
+  const bills = Array.from({ length: 80 }, (_, i) => ({ id: 91000 + i, move_type: 'in_invoice', state: 'posted', company_id: 1, purchase_id: i + 1, line_ids: [] }));
+  const closing = { id: 92001, state: 'posted', move_type: 'entry', company_id: 1, tax_return_id: 93001, tax_closing_lines: [legacy] };
+  const foreign = { ...closing, id: 92002, company_id: 2, tax_return_id: 93002 };
+  const otherClosings = Array.from({ length: 60 }, (_, i) => ({ ...closing, id: 94000 + i, tax_return_id: 95000 + i,
+    tax_closing_lines: [JSON.stringify([96000 + i, JSON.stringify(source.line_ids[0])])] }));
+  const otherReturns = otherClosings.map((move) => ({ id: move.tax_return_id, closing_move_ids: [move.id] }));
+  const db = { ...base, records: { ...base.records, 'account.move': [...base.records['account.move'], source, ...bills, closing, foreign, ...otherClosings],
+    'account.return': [...(base.records['account.return'] ?? []), { id: 93001, closing_move_ids: [closing.id] }, { id: 93002, closing_move_ids: [foreign.id] }, ...otherReturns] } };
+  const field = models['account.move'].fields.should_be_paid;
+  const originalCompute = field.compute;
+  let billReads = 0;
+  field.compute = (move, current) => { if (bills.some((bill) => bill.id === move.id)) billReads += 1; return originalCompute(move, current); };
+  try {
+    const frozen = freezeLegacyClosingRefs(db, source, { originalDb: db });
+    assert.equal(billReads, 0);
+    assert.equal(JSON.parse(frozen.records['account.move'].find((move) => move.id === closing.id).tax_closing_lines[0]).length, 3);
+    assert.deepEqual(frozen.records['account.move'].find((move) => move.id === foreign.id).tax_closing_lines, [legacy]);
+    assert.ok(otherClosings.every((move) => frozen.records['account.move'].find((item) => item.id === move.id) === move));
+  } finally {
+    field.compute = originalCompute;
   }
 });
 
