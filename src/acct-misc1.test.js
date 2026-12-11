@@ -743,6 +743,11 @@ test('free grouped fixed cash tax with offsetting splits releases on payment', (
   const payment = search(paid, 'account.payment').find((item) => item.invoice_id === doc.id && item.state === 'posted');
   const reversed = reversePayment(paid, payment, '2026-03-03');
   assert.doesNotThrow(() => applyDiff(paid, diffDb(paid, reversed), { isAdmin: true }));
+  const taxReversal = reversed.records['account.move'].find((move) => move.reversed_entry_id === release.id);
+  const independent = { ...paid, records: { ...paid.records, 'account.move': [...paid.records['account.move'], taxReversal] } };
+  assert.throws(() => applyDiff(paid, diffDb(paid, independent), { isAdmin: true }), /revers|workflow/i);
+  const duplicate = { ...reversed, records: { ...reversed.records, 'account.move': [...reversed.records['account.move'], { ...taxReversal, id: taxReversal.id + 1000, name: `${taxReversal.name}-duplicate` }] } };
+  assert.throws(() => applyDiff(paid, diffDb(paid, duplicate), { isAdmin: true }), /revers|workflow/i);
   const writtenOff = settleWriteoff(posted, doc.id, 100, 100, '2026-03-02', { accountId: accountId(posted, '600000'), label: 'Netted write-off' });
   const reversedWriteoff = reverseWriteoff(writtenOff.db, doc.id, writtenOff.id, '2026-03-03');
   assert.doesNotThrow(() => applyDiff(writtenOff.db, diffDb(writtenOff.db, reversedWriteoff), { isAdmin: true }));
@@ -778,6 +783,18 @@ test('netted cash-basis installments correct earlier rounding', () => {
   const balance = (id) => Math.round(lines.filter((line) => line.account_id === id).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0) * 100);
   assert.equal(balance(positive), 2);
   assert.equal(balance(negative.id), -2);
+  const payments = search(current, 'account.payment').filter((payment) => payment.invoice_id === doc.id && payment.state === 'posted').slice(0, 3);
+  for (const payment of payments) {
+    const next = reversePayment(current, payment, '2026-03-07');
+    assert.doesNotThrow(() => applyDiff(current, diffDb(current, next), { isAdmin: true }));
+    current = next;
+  }
+  const repaid = payMove(current, doc.id, 75, '2026-03-08');
+  assert.doesNotThrow(() => applyDiff(current, diffDb(current, repaid), { isAdmin: true }));
+  const finalLines = repaid.records['account.move'].filter((move) => move.cash_basis_origin_move_id === doc.id).flatMap((move) => move.line_ids);
+  const finalBalance = (id) => Math.round(finalLines.filter((line) => line.account_id === id).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0) * 100);
+  assert.equal(finalBalance(positive), 2);
+  assert.equal(finalBalance(negative.id), -2);
 });
 
 

@@ -1411,6 +1411,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
+    if (model === 'account.move' && !before && rec.reversed_entry_id) {
+      const source = read(seen, 'account.move', rec.reversed_entry_id);
+      if (source?.cash_basis_origin_move_id) {
+        if (rec.cash_basis_origin_move_id !== source.cash_basis_origin_move_id) throw new Error('Cash-basis reversal requires its source origin');
+        const oldInvoice = read(db, 'account.move', rec.cash_basis_origin_move_id);
+        const newInvoice = read(seen, 'account.move', rec.cash_basis_origin_move_id);
+        const active = (oldInvoice?.payments ?? []).filter((row) => row.cash_basis_move_id === source.id && !row.reversed);
+        const undone = active.some((row) => (newInvoice?.payments ?? []).some((updated) => updated.id === row.id && updated.cash_basis_move_id === source.id && updated.reversed));
+        const reversals = (seen.records['account.move'] ?? []).filter((entry) => entry.state === 'posted' && entry.reversed_entry_id === source.id);
+        if (!undone || reversals.length !== 1) throw new Error('Cash-basis reversal requires one reversed settlement and one reversing entry');
+      }
+    }
     if (model === 'account.move' && !before && rec.cash_basis_origin_move_id && rec.tax_origin_move_id
       && !generatedMoves.has(rec.id) && !isTaxOriginReversal(seen, rec)) {
       throw new Error('System-generated status can only come from a generated accounting workflow');

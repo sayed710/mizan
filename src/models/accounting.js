@@ -2840,10 +2840,10 @@ function groupTaxLineError(db, move, before) {
         if (group.tax_id !== item.tax_id || group.group_tax_id !== item.group_tax_id || group.account_id !== item.account_id
           || JSON.stringify([...(group.tax_tag_ids ?? [])].sort()) !== JSON.stringify([...(item.tax_tag_ids ?? [])].sort())
           || (group.use_in_tax_closing === true) !== (item.use_in_tax_closing === true)) return false;
-        if (Math.sign(amount) === Math.sign(group.raw_document_amount)) return Math.abs(amount) <= Math.abs(group.amount);
         const prior = releasedTaxes(db, origin, move.id).taxes.get(releasedTaxKey(group.account_id, group.tax_id, group.tax_name, group.tax_tag_ids, group.use_in_tax_closing === true, group.group_tax_id ?? null));
         const remaining = roundCurrency(group.amount - (prior?.amount ?? 0), currency);
-        return remaining !== 0 && amount === remaining;
+        return (remaining !== 0 && amount === remaining)
+          || (Math.sign(amount) === Math.sign(group.raw_document_amount) && Math.abs(amount) <= Math.abs(group.amount));
       });
     };
     if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`) && !nettedRelease(line))) return 'Originator group of taxes must match the group tax that produced the tax line';
