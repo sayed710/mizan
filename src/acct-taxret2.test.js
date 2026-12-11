@@ -728,7 +728,7 @@ test('Mark as Completed sets is_completed in the payment step without creating a
 });
 
 test('migration 95 backfills check review_status and return type fields, and Arabic translations exist', () => {
-  assert.equal(SCHEMA_VERSION, 99);
+  assert.equal(SCHEMA_VERSION, 100);
   const base = seed();
   const legacy = {
     ...base,
@@ -758,7 +758,7 @@ test('migration 95 backfills check review_status and return type fields, and Ara
   };
 
   const migrated = migrate(legacy, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 99);
+  assert.equal(migrated.schema_version, 100);
   const migType = migrated.records['account.return.type'][0];
   assert.equal(migType.report_id, null);
   assert.equal(migType.country_id, null);

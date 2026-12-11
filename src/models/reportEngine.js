@@ -135,7 +135,7 @@ function reconcileAccountBreakdown(accValues, total) {
 }
 
 /** Evaluate an aggregation formula and, when purely linear in its references, its per-account attribution. */
-function evaluateAggregation(text, resolveReference, trackLinear) {
+export function evaluateAggregation(text, resolveReference, trackLinear) {
   const tokens = String(text ?? '').match(aggregationTokenPattern) ?? [];
   if (tokens.join('') !== String(text ?? '').replace(/\s/g, '')) throw new Error('Invalid aggregation formula');
   let index = 0;
@@ -207,13 +207,13 @@ export function matchesReportAccount(db, account, selectors) {
 const DEFAULT_ACCOUNT_DOMAIN_FIELDS = new Set(['account_id', 'account_type', 'account_selector', 'company_id']);
 
 /** Return an account predicate for a domain that restricts accounts (or matches all accounts for []), or null when it depends on move-line fields. */
-export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS) {
+export function domainAccountPredicate(db, formula, allowedFields = DEFAULT_ACCOUNT_DOMAIN_FIELDS, companyId = null) {
   const domain = JSON.parse(formula);
   if (!Array.isArray(domain) || !domain.every((term) => Array.isArray(term) && term.length === 3 && allowedFields.has(term[0]))) {
     return null;
   }
   const predicate = domainPredicate(db, formula);
-  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: account.company_id ?? 1, _account: account }));
+  return (account) => Boolean(account && predicate({ account_id: account.id, company_id: companyId ?? account.company_id ?? 1, _account: account }));
 }
 
 export function domainPredicate(db, formula, companyId = null) {
@@ -332,19 +332,29 @@ export function evaluateStoredReport(db, report, period, options = {}) {
       const text = String(expr.formula);
       const unwrapped = isNonBalanceCol ? /^-\((.*)\)$/.exec(text) : null;
       const exprText = unwrapped ? unwrapped[1] : text;
-      const { value: evaluatedValue, linear } = evaluateAggregation(
+      let evaluated;
+      try {
+        evaluated = evaluateAggregation(
         exprText,
         (ref) => {
           const refExpr = lookup.get(ref);
           if (!refExpr) throw new Error(`Unknown report expression: ${ref}`);
           const refValue = evaluate(refExpr);
+          if (refValue == null) throw new Error('Division by zero');
           const refLinear = needAccounts && rawAccountMemo.has(refExpr.id)
             ? { constVal: 0, terms: new Map([[refExpr.id, 1]]) }
             : null;
           return { value: refValue, linear: refLinear };
         },
         needAccounts,
-      );
+        );
+      } catch (error) {
+        if (!options.allowUndefinedRatios || error.message !== 'Division by zero') throw error;
+        options.ratioDiagnostics?.push({ expressionId: expr.id, message: error.message });
+        memo.set(expr.id, null);
+        return null;
+      }
+      const { value: evaluatedValue, linear } = evaluated;
       value = evaluatedValue;
       if (needAccounts) {
         if (!linear || Math.abs(linear.constVal) >= 1e-12) {
@@ -368,6 +378,7 @@ export function evaluateStoredReport(db, report, period, options = {}) {
           const scopedDb = db?.settings?.current_company_id === companyId
             ? db
             : { ...db, settings: { ...db.settings, current_company_id: companyId } };
+          const reportingDb = options.reportingCompanyId == null ? scopedDb : { ...scopedDb, settings: { ...scopedDb.settings, current_company_id: options.reportingCompanyId } };
           let items = scopedExpressionItems(scopedDb, report, period, companyId, {
             dateScope: expr.date_scope,
             reviewMode: options.reviewMode ?? 'posted',
@@ -385,7 +396,7 @@ export function evaluateStoredReport(db, report, period, options = {}) {
           for (const row of rows) {
             const factor = factors ? (factors.get(row.account.id) ?? 0) : 1;
             if (!factor) continue;
-            byAccount.set(row.account.id, { account: row.account, balance: row.balance * factor, debit: 0, credit: 0 });
+            byAccount.set(row.account.id, { account: row.account, balance: options.reportingCompanyId == null ? row.balance * factor : 0, debit: 0, credit: 0 });
           }
           for (const item of items) {
             const factor = factors ? (factors.get(item.account_id) ?? 0) : 1;
@@ -395,8 +406,11 @@ export function evaluateStoredReport(db, report, period, options = {}) {
               entry = { account: readAccountInCompany(scopedDb, read, item.account_id, companyId), balance: 0, debit: 0, credit: 0 };
               byAccount.set(item.account_id, entry);
             }
-            entry.debit += reportingBookedAmount(scopedDb, item, Number(item.debit) || 0) * factor;
-            entry.credit += reportingBookedAmount(scopedDb, item, Number(item.credit) || 0) * factor;
+            const debit = reportingBookedAmount(reportingDb, item, Number(item.debit) || 0) * factor;
+            const credit = reportingBookedAmount(reportingDb, item, Number(item.credit) || 0) * factor;
+            entry.debit += debit;
+            entry.credit += credit;
+            if (options.reportingCompanyId != null) entry.balance += debit - credit;
           }
           const totals = { balance: 0, debit: 0, credit: 0 };
           for (const entry of byAccount.values()) {
