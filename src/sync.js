@@ -204,10 +204,15 @@ function generatedCashBasisMove(seen, original, move) {
 
 function isTaxOriginReversal(db, move) {
   const source = read(db, 'account.move', move.reversed_entry_id);
-  if (!source || source.tax_origin_move_id !== move.tax_origin_move_id || source.state !== 'posted' || (source.company_id ?? 1) !== (move.company_id ?? 1)) return false;
+  if (!source || source.state !== 'posted' || (source.company_id ?? 1) !== (move.company_id ?? 1)) return false;
+  const origin = read(db, 'account.move', move.tax_origin_move_id);
+  const legacyOrigin = source.tax_origin_move_id == null && source.cash_basis_origin_move_id === move.tax_origin_move_id
+    && origin && (origin.company_id ?? 1) === (source.company_id ?? 1)
+    && (origin.payments ?? []).some((payment) => payment.cash_basis_move_id === source.id);
+  if (source.tax_origin_move_id !== move.tax_origin_move_id && !legacyOrigin) return false;
   const key = (line, reverse) => JSON.stringify([
     line.account_id ?? null, line.partner_id ?? null, line.tax_id ?? null, line.group_tax_id ?? null,
-    Number(reverse ? line.credit : line.debit) || 0, Number(reverse ? line.debit : line.credit) || 0,
+    Number(reverse ? (move.is_storno ? -line.debit : line.credit) : line.debit) || 0, Number(reverse ? (move.is_storno ? -line.credit : line.debit) : line.credit) || 0,
     line.currency_id ?? null, (Number(line.amount_currency) || 0) * (reverse ? -1 : 1),
     [...(line.tax_ids ?? [])].sort(), [...(line.tax_tag_ids ?? [])].sort(), line.tax_side ?? null, line.use_in_tax_closing ?? null,
     Boolean(line.tax_zero), Boolean(line.tax_base_signed), Boolean(line.tax_grid_base), Boolean(line.tax_grid_release),

@@ -627,19 +627,21 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
 
   const originGroups = [...by.values()];
   const roundedAmounts = roundOriginatorTaxAmounts(originGroups, docCurrency, roundingMethod);
+  const companyAmounts = roundOriginatorTaxAmounts(originGroups.map((group, index) => ({ ...group, document_amount: roundedAmounts[index] / rate })), ownCurrency, 'round_globally');
   const rawTaxes = originGroups.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
     const tax = roundedAmounts[index];
     const base = docRound(document_base);
-    return { ...group, document_amount: tax, amount: companyRound(tax / rate), base: companyRound(base / rate) };
+    return { ...group, document_amount: tax, amount: companyAmounts[index], base: companyRound(base / rate) };
   }).filter((g) => g.amount || g.base || g.document_amount || g.document_base);
 
   const term = move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
   const discountFactor = mixedDiscountFactor(term);
   if (discountFactor === 1) return rawTaxes;
-  return rawTaxes.map((g) => {
+  const discountedAmounts = roundOriginatorTaxAmounts(rawTaxes.map((g) => ({ ...g, document_amount: g.document_amount * discountFactor })), docCurrency, 'round_globally');
+  const discountedCompanyAmounts = roundOriginatorTaxAmounts(rawTaxes.map((g, index) => ({ ...g, document_amount: discountedAmounts[index] / rate })), ownCurrency, 'round_globally');
+  return rawTaxes.map((g, index) => {
     const docBase = docRound(g.base * rate * discountFactor);
-    const docAmt = docRound(g.document_amount * discountFactor);
-    return { ...g, document_amount: docAmt, amount: companyRound(docAmt / rate), base: companyRound(docBase / rate) };
+    return { ...g, document_amount: discountedAmounts[index], amount: discountedCompanyAmounts[index], base: companyRound(docBase / rate) };
   });
 }
 

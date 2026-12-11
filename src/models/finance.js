@@ -718,8 +718,8 @@ function hasMatchingPartialLink(db, doc, row, { reversed = false } = {}) {
  */
 function reversesJournalLines(source, reversal) {
   return Array.isArray(source?.line_ids) && source.line_ids.length > 0
-    && JSON.stringify(source.line_ids.map((l) => [l.account_id, l.partner_id ?? null, l.debit || 0, l.credit || 0]))
-      === JSON.stringify((reversal?.line_ids ?? []).map((l) => [l.account_id, l.partner_id ?? null, l.credit || 0, l.debit || 0]));
+    && JSON.stringify(source.line_ids.map((l) => [l.account_id, l.partner_id ?? null, reversal?.is_storno ? -(l.debit || 0) || 0 : l.credit || 0, reversal?.is_storno ? -(l.credit || 0) || 0 : l.debit || 0]))
+      === JSON.stringify((reversal?.line_ids ?? []).map((l) => [l.account_id, l.partner_id ?? null, l.debit || 0, l.credit || 0]));
 }
 
 const DOCUMENT_MOVE_TYPES = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'];

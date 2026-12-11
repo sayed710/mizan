@@ -6,14 +6,14 @@ import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from '.
 import { applyDiff, diffDb } from './sync.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 import { translate } from './i18n.js';
-import { postMove, creditNote, payMove, payWithDiscount, resetMove } from './models/accounting.js';
+import { postMove, creditNote, payMove, payWithDiscount, resetMove, settleWriteoff } from './models/accounting.js';
 import { accountId } from './models/ledger.js';
 import { journalCards, taxesByTax } from './models/finance.js';
 import { applyRule, autoReconcile } from './models/reconcile.js';
 import { unreconcile } from './models/bank.js';
 import { defaultTaxRepartitionLines } from './models/taxes.js';
 import { createCompany } from './models/company.js';
-import { reversePayment } from './models/pay.js';
+import { reversePayment, reverseWriteoff } from './models/pay.js';
 import { addDays, today } from './models/common.js';
 import { journalAudit } from './models/journal_audit.js';
 
@@ -410,6 +410,14 @@ test('partial and final payments release cash-basis tax for direct and grouped o
   const repaidBalance = repaidFinal.records['account.move'].filter((move) => move.state === 'posted').flatMap((move) => move.line_ids ?? []).filter((line) => line.account_id === transition.id).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
   assert.equal(Math.round(repaidBalance * 100), 0);
   const legacy = { ...partial, records: { ...partial.records, 'account.move': partial.records['account.move'].map((move) => move.cash_basis_origin_move_id === doc.id ? { ...move, line_ids: move.line_ids.map(({ group_tax_id: _group, ...line }) => line) } : move) } };
+  const preUpgrade = { ...partial, records: { ...partial.records, 'account.move': partial.records['account.move'].map((move) => {
+    if (move.cash_basis_origin_move_id !== doc.id) return move;
+    const { tax_origin_move_id: _origin, ...release } = move;
+    return release;
+  }) } };
+  const preUpgradePayment = search(preUpgrade, 'account.payment').find((entry) => entry.invoice_id === doc.id && entry.state === 'posted');
+  const preUpgradeReversed = reversePayment(preUpgrade, preUpgradePayment, '2026-03-04');
+  assert.doesNotThrow(() => applyDiff(preUpgrade, diffDb(preUpgrade, preUpgradeReversed), { isAdmin: true }));
   const legacyPaid = payMove(legacy, doc.id, 110, '2026-03-03');
   const legacyBalance = legacyPaid.records['account.move'].filter((move) => move.state === 'posted').flatMap((move) => move.line_ids ?? []).filter((line) => line.account_id === transition.id).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
   assert.equal(Math.round(legacyBalance * 100), 0);
@@ -507,4 +515,176 @@ test('an early-payment discount retains and validates the grouped tax origin', (
   assert.doesNotThrow(() => applyDiff(paid, diffDb(paid, reversed), { isAdmin: true }));
   const forged = { ...paid, records: { ...paid.records, 'account.move': paid.records['account.move'].map((move) => move.id === discount.id ? { ...move, line_ids: move.line_ids.map((item) => item.group_tax_id === group ? { ...item, group_tax_id: c1 } : item) } : move) } };
   assert.throws(() => applyDiff(posted, diffDb(posted, forged), { isAdmin: true, internal: true }), /Originator group of taxes/);
+});
+
+
+test('settlement and reversal retain the posted group after its children change', () => {
+  const { db, c2, group } = groupTaxDb();
+  const term = create(db, 'account.payment.term', { name: 'Historical discount', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'included' });
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 100, discount: 0, tax_ids: [group] }, 'tax_ids', term.db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(term.db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_payment_term_id: term.id, invoice_line_ids: [line] });
+  const posted = postMove(doc.db, doc.id);
+  const changed = write(posted, 'account.tax', group, { children_tax_ids: [c2] });
+  const paid = payWithDiscount(changed, doc.id, 107.8, '2026-03-05');
+  assert.doesNotThrow(() => applyDiff(changed, diffDb(changed, paid), { isAdmin: true }));
+  const payment = search(paid, 'account.payment').find((item) => item.invoice_id === doc.id && item.state === 'posted');
+  const reversed = reversePayment(paid, payment, '2026-03-06');
+  assert.doesNotThrow(() => applyDiff(paid, diffDb(paid, reversed), { isAdmin: true }));
+});
+
+
+test('storno payment discount reversal syncs', () => {
+  const fixture = groupTaxDb();
+  const db = write(fixture.db, 'res.company', 1, { account_storno: true });
+  const term = create(db, 'account.payment.term', { name: 'Storno discount', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'included' });
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 100, discount: 0, tax_ids: [fixture.group] }, 'tax_ids', term.db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(term.db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_payment_term_id: term.id, invoice_line_ids: [line] });
+  const posted = postMove(doc.db, doc.id);
+  const paid = payWithDiscount(posted, doc.id, 107.8, '2026-03-05');
+  const payment = search(paid, 'account.payment').find((item) => item.invoice_id === doc.id && item.state === 'posted');
+  const reversed = reversePayment(paid, payment, '2026-03-06');
+  assert.doesNotThrow(() => applyDiff(paid, diffDb(paid, reversed), { isAdmin: true }));
+});
+
+
+test('foreign tax conversion rounds the combined child before allocating origins', () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const eur = create(db, 'res.currency', { name: 'FX allocation EUR', rate_ids: [{ date: '2026-01-01', rate: 2 }] });
+  const child = create(eur.db, 'account.tax', { name: 'FX allocation child', type_tax_use: 'sale', amount_type: 'percent', amount: 10, ...defaultTaxRepartitionLines(accountId(eur.db, '251000'), []) });
+  const group = create(child.db, 'account.tax', { name: 'FX allocation group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  db = group.db;
+  const makeLine = (id) => models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 0.10, discount: 0, tax_ids: [id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1, currency_id: eur.id });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, currency_id: eur.id, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [makeLine(child.id), makeLine(group.id)] });
+  const posted = postMove(doc.db, doc.id);
+  const move = read(posted, 'account.move', doc.id);
+  assert.equal(move.amount_tax, 0.02);
+  assert.equal(Math.round(taxLines(move).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0) * 100), 1);
+  assert.doesNotThrow(() => applyDiff(doc.db, diffDb(doc.db, posted), { isAdmin: true }));
+});
+
+
+test('globally rounded cash basis clears the posted transition cent', () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const transition = create(db, 'account.account', { code: '251198', name: 'Small transition', account_type: 'liability_current', company_id: 1 });
+  const child = create(transition.db, 'account.tax', { name: 'Small cash child', type_tax_use: 'sale', amount_type: 'percent', amount: 10, tax_exigibility: 'on_payment', cash_basis_transition_account_id: transition.id, ...defaultTaxRepartitionLines(accountId(transition.db, '251000'), []) });
+  const group = create(child.db, 'account.tax', { name: 'Small cash group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  db = group.db;
+  const makeLine = (id) => models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 0.04, discount: 0, tax_ids: [id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [makeLine(child.id), makeLine(group.id)] });
+  const posted = postMove(doc.db, doc.id);
+  const paid = payMove(posted, doc.id, 0.09, '2026-03-02');
+  const balance = paid.records['account.move'].filter((move) => move.state === 'posted').flatMap((move) => move.line_ids ?? []).filter((line) => line.account_id === transition.id).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
+  assert.equal(Math.round(balance * 100), 0);
+  assert.equal(Math.round(taxesByTax(paid, { from: '2026-03-01', to: '2026-03-02' }).reduce((sum, row) => sum + row.tax, 0) * 100), 1);
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
+});
+
+
+test('legacy cash-basis write-off release reverses locally and through sync', () => {
+  let db = seed();
+  const cash = search(db, 'account.tax').find((tax) => tax.name === 'VAT 14% (Cash Basis)' && tax.type_tax_use === 'sale');
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 100, tax_ids: [cash.id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [line] });
+  const posted = postMove(doc.db, doc.id);
+  const settled = settleWriteoff(posted, doc.id, 114, 114, '2026-03-02', { accountId: accountId(posted, '600000'), label: 'Write-off' });
+  const legacy = { ...settled.db, records: { ...settled.db.records, 'account.move': settled.db.records['account.move'].map((move) => {
+    if (move.cash_basis_origin_move_id !== doc.id) return move;
+    const { tax_origin_move_id: _origin, ...release } = move;
+    return release;
+  }) } };
+  const reversed = reverseWriteoff(legacy, doc.id, settled.id, '2026-03-03');
+  assert.equal(read(reversed, 'account.move', doc.id).payments[0].reversed, true);
+  assert.doesNotThrow(() => applyDiff(legacy, diffDb(legacy, reversed), { isAdmin: true }));
+});
+
+test('cash-basis settlement and reversal survive a changed tax group', () => {
+  let db = seed();
+  const cash = search(db, 'account.tax').find((tax) => tax.name === 'VAT 14% (Cash Basis)' && tax.type_tax_use === 'sale');
+  const replacement = search(db, 'account.tax').find((tax) => tax.name === 'VAT 14%' && tax.type_tax_use === 'sale');
+  const group = create(db, 'account.tax', { name: 'Historical cash group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [cash.id] });
+  db = group.db;
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 100, tax_ids: [group.id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1 });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [line] });
+  const posted = postMove(doc.db, doc.id);
+  const changed = write(posted, 'account.tax', group.id, { children_tax_ids: [replacement.id] });
+  const paid = payMove(changed, doc.id, 114, '2026-03-02');
+  assert.doesNotThrow(() => applyDiff(changed, diffDb(changed, paid), { isAdmin: true }));
+  const payment = search(paid, 'account.payment').find((item) => item.invoice_id === doc.id && item.state === 'posted');
+  const reversed = reversePayment(paid, payment, '2026-03-03');
+  assert.doesNotThrow(() => applyDiff(paid, diffDb(paid, reversed), { isAdmin: true }));
+});
+
+
+test('foreign cash basis clears transition with two tax repartition accounts', () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const eur = create(db, 'res.currency', { name: 'Split cash EUR', rate_ids: [{ date: '2026-01-01', rate: 2 }] });
+  const transition = create(eur.db, 'account.account', { code: '251198', name: 'Split cash transition', account_type: 'liability_current', company_id: 1 });
+  const second = create(transition.db, 'account.account', { code: '251197', name: 'Split cash second', account_type: 'liability_current', company_id: 1 });
+  const rep = [{ repartition_type: 'base', factor_percent: 100 }, { repartition_type: 'tax', factor_percent: 50, account_id: accountId(second.db, '251000') }, { repartition_type: 'tax', factor_percent: 50, account_id: second.id }];
+  const child = create(second.db, 'account.tax', { name: 'Split cash child', type_tax_use: 'sale', amount_type: 'percent', amount: 20, tax_exigibility: 'on_payment', cash_basis_transition_account_id: transition.id, invoice_repartition_line_ids: rep, refund_repartition_line_ids: rep });
+  const group = create(child.db, 'account.tax', { name: 'Split cash group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  db = group.db;
+  const makeLine = (id, price) => models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: price, tax_ids: [id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1, currency_id: eur.id });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, currency_id: eur.id, invoice_date: '2026-03-01', date: '2026-03-01', invoice_line_ids: [makeLine(child.id, 0.10), makeLine(group.id, 0.10)] });
+  const posted = postMove(doc.db, doc.id);
+  const amount = read(posted, 'account.move', doc.id).amount_total;
+  const partial = payMove(posted, doc.id, amount / 2, '2026-03-02');
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, partial), { isAdmin: true }));
+  const paid = payMove(partial, doc.id, amount / 2, '2026-03-03');
+  const balance = paid.records['account.move'].filter((move) => move.id === doc.id || move.cash_basis_origin_move_id === doc.id).flatMap((move) => move.line_ids ?? []).filter((line) => line.account_id === transition.id).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
+  assert.equal(Math.round(balance * 100), 0);
+  const releases = paid.records['account.move'].filter((move) => move.cash_basis_origin_move_id === doc.id);
+  for (const origin of [null, group.id]) {
+    const actual = releases.flatMap((move) => move.line_ids).filter((line) => line.tax_id === child.id && (line.group_tax_id ?? null) === origin).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0);
+    assert.equal(Math.round(actual * 100), 1);
+  }
+  assert.doesNotThrow(() => applyDiff(partial, diffDb(partial, paid), { isAdmin: true }));
+});
+
+
+test('foreign mixed discount keeps combined tax through posting refund and payment', () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const eur = create(db, 'res.currency', { name: 'Discount FX EUR', rate_ids: [{ date: '2026-01-01', rate: 2 }] });
+  const child = create(eur.db, 'account.tax', { name: 'Discount FX child', type_tax_use: 'sale', amount_type: 'percent', amount: 10, ...defaultTaxRepartitionLines(accountId(eur.db, '251000'), []) });
+  const group = create(child.db, 'account.tax', { name: 'Discount FX group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  const term = create(group.db, 'account.payment.term', { name: 'Mixed FX 10%', early_discount: true, discount_percent: 10, discount_days: 10, discount_tax_computation: 'mixed' });
+  db = term.db;
+  const makeLine = (id) => models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 0.10, tax_ids: [id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1, currency_id: eur.id });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, currency_id: eur.id, invoice_date: '2026-03-01', date: '2026-03-01', invoice_payment_term_id: term.id, invoice_line_ids: [makeLine(child.id), makeLine(group.id)] });
+  const posted = postMove(doc.db, doc.id);
+  const invoice = read(posted, 'account.move', doc.id);
+  assert.equal(Math.round(taxLines(invoice).reduce((sum, line) => sum + (line.credit || 0) - (line.debit || 0), 0) * 100), 1);
+  const note = creditNote(posted, invoice);
+  const refunded = postMove(note.db, note.id);
+  assert.equal(Math.round(taxLines(read(refunded, 'account.move', note.id)).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0) * 100), 1);
+  assert.doesNotThrow(() => applyDiff(note.db, diffDb(note.db, refunded), { isAdmin: true }));
+  const paid = payMove(posted, doc.id, invoice.amount_total, '2026-03-20');
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
+});
+
+
+test('foreign cash-basis early discount releases tax for direct and grouped origins', () => {
+  const base = seed();
+  const eur = create(base, 'res.currency', { name: 'Early cash EUR', rate_ids: [{ date: '2026-01-01', rate: 2 }] });
+  const transition = create(eur.db, 'account.account', { code: '251196', name: 'Early cash transition', account_type: 'liability_current', company_id: 1 });
+  const child = create(transition.db, 'account.tax', { name: 'Early cash child', type_tax_use: 'sale', amount_type: 'percent', amount: 10, tax_exigibility: 'on_payment', cash_basis_transition_account_id: transition.id, ...defaultTaxRepartitionLines(accountId(transition.db, '251000'), []) });
+  const group = create(child.db, 'account.tax', { name: 'Early cash group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  const term = create(group.db, 'account.payment.term', { name: 'Early cash 2%', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'included' });
+  const db = term.db;
+  const makeLine = (id) => models['account.move'].fields.invoice_line_ids.onchange({ qty: 1, price_unit: 100, tax_ids: [id] }, 'tax_ids', db, { move_type: 'out_invoice', company_id: 1, currency_id: eur.id });
+  const doc = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 5, currency_id: eur.id, invoice_date: '2026-03-01', date: '2026-03-01', invoice_payment_term_id: term.id, invoice_line_ids: [makeLine(child.id), makeLine(group.id)] });
+  const posted = postMove(doc.db, doc.id);
+  assert.doesNotThrow(() => applyDiff(doc.db, diffDb(doc.db, posted), { isAdmin: true }));
+  const paid = payWithDiscount(posted, doc.id, 215.6, '2026-03-05');
+  const invoice = read(paid, 'account.move', doc.id);
+  assert.ok(invoice.payments.some((payment) => payment.discount));
+  assert.ok(invoice.payments.some((payment) => payment.cash_basis_move_id));
+  const releases = invoice.payments.map((payment) => read(paid, 'account.move', payment.cash_basis_move_id)).filter(Boolean);
+  for (const origin of [null, group.id]) {
+    assert.ok(releases.some((move) => move.line_ids.some((line) => line.tax_id === child.id && (line.group_tax_id ?? null) === origin && line.tax_grid_release)));
+  }
+  const relatedIds = new Set([doc.id, ...invoice.payments.flatMap((payment) => [payment.move_id, payment.cash_basis_move_id])]);
+  const balance = paid.records['account.move'].filter((move) => relatedIds.has(move.id)).flatMap((move) => move.line_ids ?? []).filter((line) => line.account_id === transition.id).reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0);
+  assert.equal(Math.round(balance * 100), 0);
+  assert.doesNotThrow(() => applyDiff(posted, diffDb(posted, paid), { isAdmin: true }));
 });

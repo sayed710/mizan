@@ -686,10 +686,11 @@ export function taxGroups(lines, accountOf, rate = 1, documentCurrency = null, c
   }
   const groups = [...by.values()];
   const roundedAmounts = roundOriginatorTaxAmounts(groups, documentCurrency, roundingMethod);
+  const companyAmounts = roundOriginatorTaxAmounts(groups.map((group, index) => ({ ...group, document_amount: roundedAmounts[index] / rate })), companyCurrency, 'round_globally');
   return groups.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
     const tax = roundedAmounts[index];
     const base = roundCurrency(document_base, documentCurrency);
-    return { ...group, amount: roundCurrency(tax / rate, companyCurrency), base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
+    return { ...group, amount: companyAmounts[index], base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
   });
 }
 
@@ -773,10 +774,12 @@ export function cashBasisGroups(lines, rate = 1, documentCurrency = null, compan
       }
     }
   }
-  const taxes = [...byTax.values()].map(({ document_base, document_amount, ...group }) => {
-    const tax = roundCurrency(document_amount, documentCurrency);
+  const taxGroupsForRelease = [...byTax.values()];
+  const roundedAmounts = roundOriginatorTaxAmounts(taxGroupsForRelease, documentCurrency, options.roundingMethod);
+  const companyAmounts = roundOriginatorTaxAmounts(taxGroupsForRelease.map((group, index) => ({ ...group, document_amount: roundedAmounts[index] / rate })), companyCurrency, 'round_globally');
+  const taxes = taxGroupsForRelease.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
     const base = roundCurrency(document_base, documentCurrency);
-    return { ...group, amount: roundCurrency(tax / rate, companyCurrency), base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
+    return { ...group, amount: companyAmounts[index], base: roundCurrency(base / rate, companyCurrency), document_amount: roundedAmounts[index], raw_document_amount: _documentAmount };
   }).filter((g) => g.amount || g.base);
   const bases = [...byBase.values()].map(({ document_base, ...group }) => {
     const base = roundCurrency(document_base, documentCurrency);

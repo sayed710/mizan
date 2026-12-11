@@ -810,8 +810,8 @@ export function paymentGuard(db, before, after, ctx) {
       const original = read(db, 'account.move', p.move_id);
       const reversal = read(db, 'account.move', p.reversal_move_id);
       if (!original || reversal?.state !== 'posted' || reversal.reversed_entry_id !== original.id
-        || JSON.stringify((original.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.debit || 0, l.credit || 0]))
-        !== JSON.stringify((reversal.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.credit || 0, l.debit || 0]))) return 'A reversed payment needs a posted reversing journal entry';
+        || JSON.stringify((original.line_ids ?? []).map((l) => [l.account_id, l.partner_id, reversal.is_storno ? -(l.debit || 0) || 0 : l.credit || 0, reversal.is_storno ? -(l.credit || 0) || 0 : l.debit || 0]))
+        !== JSON.stringify((reversal.line_ids ?? []).map((l) => [l.account_id, l.partner_id, l.debit || 0, l.credit || 0]))) return 'A reversed payment needs a posted reversing journal entry';
       if (p.date && p.date > reversal.invoice_date) return 'Reversal date cannot be before the application date';
       if (p.reversal_date && p.reversal_date !== reversal?.invoice_date) return 'Reversal date must match the posted reversal entry';
     }
@@ -1965,6 +1965,30 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     mapAccount: (id) => mapAccount(db, r.fiscal_position_id, id),
   });
   const groups = rawTaxGroups.map((g) => ({ ...g, account: configuredAccount(db, g.account_id, r.company_id, 'tax repartition', g.tax_name || 'the tax', { allowArchived: true }) }));
+  // The posted transition line combines repartition accounts. Allocate its actual amount back to
+  // the release accounts, preserving each child, originator and tag bucket independently.
+  // Historical invoices whose transition account was subsequently changed are not covered here.
+  const bucket = (item) => JSON.stringify([item.tax_id ?? null, item.group_tax_id ?? null, [...(item.tax_tag_ids ?? [])].sort((a, b) => a - b)]);
+  const buckets = new Map();
+  for (const group of groups) {
+    const key = bucket(group);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(group);
+  }
+  for (const [key, entries] of buckets) {
+    const transition = cashBasisTransitionAccount(db, entries[0].tax_id, r.company_id, { allowArchived: true });
+    const posted = (r.line_ids ?? []).filter((line) => line.account_id === transition && line.tax_name && bucket(line) === key);
+    if (!posted.length) continue;
+    const target = companyRound(posted.reduce((sum, line) => sum + ((sale !== refund) ? 1 : -1) * ((Number(line.credit) || 0) - (Number(line.debit) || 0)), 0));
+    const total = entries.reduce((sum, entry) => sum + entry.raw_document_amount, 0);
+    let prefix = 0, allocated = 0;
+    for (const [index, entry] of entries.entries()) {
+      prefix += entry.raw_document_amount;
+      const cumulative = index === entries.length - 1 ? target : total ? companyRound(target * prefix / total) : 0;
+      entry.amount = companyRound(cumulative - allocated);
+      allocated = cumulative;
+    }
+  }
   const allocatePrior = (value, matches, current) => {
     const candidates = groups.filter(matches);
     const totalAmount = candidates.reduce((sum, item) => sum + item.amount, 0);
@@ -2737,9 +2761,8 @@ function groupTaxLineError(db, move, before) {
     for (const line of origin.invoice_line_ids ?? []) {
       const selected = line.tax_ids?.length ? line.tax_ids : [line.tax_id];
       for (const tax of line.tax_breakdown ?? []) {
-        if (tax.group_tax_id == null || !selected.includes(tax.group_tax_id) || read(db, 'account.tax', tax.group_tax_id)?.amount_type !== 'group') continue;
-        if (expandTaxIdsWithGroup(db, [tax.group_tax_id], origin.fiscal_position_id).some((entry) => entry.tax.id === tax.tax_id && entry.group_tax_id === tax.group_tax_id)
-          || expandTaxIdsWithGroup(db, [tax.group_tax_id]).some((entry) => entry.tax.id === tax.tax_id && entry.group_tax_id === tax.group_tax_id)) inherited.add(`${tax.tax_id}|${tax.group_tax_id}`);
+        if (tax.group_tax_id == null || !selected.includes(tax.group_tax_id)) continue;
+        if ((origin.line_ids ?? []).some((item) => item.tax_id === tax.tax_id && item.group_tax_id === tax.group_tax_id)) inherited.add(`${tax.tax_id}|${tax.group_tax_id}`);
       }
     }
     if (tagged.some((line) => !inherited.has(`${line.tax_id}|${line.group_tax_id}`))) return 'Originator group of taxes must match the group tax that produced the tax line';
