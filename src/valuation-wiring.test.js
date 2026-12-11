@@ -215,7 +215,7 @@ test('landed value reaches subsequent FIFO deliveries without a duplicate capita
   assert.throws(() => applyLandedCost(done, read(done, 'stock.landed.cost', lc.id)), /already posted/);
 });
 
-test('periodic receipts, deliveries, production, unbuild and scrap remain quantities-only', () => {
+test('periodic receipts, deliveries, production, unbuild and scrap retain history without journal entries', () => {
   const f = product(seed(), { valuation: 'manual_periodic', qty_available: 10 });
   const start = search(f.db, 'account.move').length;
   let db = picking(f.db, f.id, 3).db;
@@ -232,14 +232,14 @@ test('periodic receipts, deliveries, production, unbuild and scrap remain quanti
   assert.equal(qty(db, f.id), 8);
   assert.equal(qty(db, finished.id), 1);
   assert.equal(search(db, 'account.move').length, start);
-  assert.equal(layers(db, f.id).length, 0);
+  assert.equal(search(db, 'stock.valuation.layer').filter((layer) => layer.product_id === f.id).reduce((sum, layer) => sum + layer.quantity, 0), 8);
   assert.ok(invoiceLines(db, { move_type: 'in_invoice', invoice_line_ids: [line(f.id, 1)] }).some((l) => l.account_id === accountId(db, '600000')));
   db = startSession(db).db;
   const sale = payOrder(db, { lines: [line(f.id, 1)], method: 'cash' });
   const refunded = refundOrder(sale.db, read(sale.db, 'pos.order', sale.id)).db;
   assert.equal(qty(refunded, f.id), 8);
   assert.equal(search(refunded, 'account.move').length, start + 4); // sale and tender, plus their reversals
-  assert.equal(layers(refunded, f.id).length, 0);
+  assert.equal(search(refunded, 'stock.valuation.layer').filter((layer) => layer.product_id === f.id).reduce((sum, layer) => sum + layer.quantity, 0), 8);
   assert.ok(search(refunded, 'account.move').filter((m) => m.state === 'posted').every((m) => isBalanced(m.line_ids)));
 });
 

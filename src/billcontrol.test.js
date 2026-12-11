@@ -160,6 +160,6 @@ test('price adjustments consume receipt values once across partial bills and ign
   const secondRecord = read(second.db, 'account.move', second.id);
   const balance = (db, record) => [...invoiceLines(db, record), ...priceDifferenceLines(db, record)].filter((l) => l.account_id === accountId(db, '110200')).reduce((s, l) => s + l.debit - l.credit, 0);
   assert.equal(balance(first.db, firstRecord) + balance(second.db, secondRecord), 80);
-  const periodic = write(second.db, 'product', 1, { valuation: 'manual_periodic' });
+  const periodic = force(second.db, 'product', 1, { valuation: 'manual_periodic' });
   assert.deepEqual(priceDifferenceLines(periodic, secondRecord), []);
 });
