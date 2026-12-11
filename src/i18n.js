@@ -87,6 +87,16 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'Inventory Closing Date': 'تاريخ إقفال المخزون',
+  'Invalid inventory closing completion date': 'تاريخ إتمام إقفال المخزون غير صالح',
+  'Inventory closing completion does not match the ledger': 'إتمام إقفال المخزون لا يطابق دفتر الأستاذ',
+  'Inventory closing entries must be reversed instead of reset or cancelled': 'يجب عكس قيود إقفال المخزون بدلاً من إعادتها إلى المسودة أو إلغائها',
+  'Inventory closing entries cannot be deleted': 'لا يمكن حذف قيود إقفال المخزون',
+  'Inventory valuation cannot change while affected stock or valuation history exists': 'لا يمكن تغيير تقييم المخزون مع وجود مخزون أو سجل تقييم متأثر',
+  'Historical stock valuation posting is unavailable': 'قيد تقييم المخزون التاريخي غير متاح',
+  'A later inventory closing already exists for this valuation account': 'يوجد بالفعل إقفال مخزون لاحق لحساب التقييم هذا',
+  'Close inventory for {company} on {date}?': 'هل تريد إقفال مخزون {company} بتاريخ {date}؟',
+  'Clear report filters to close inventory for the entire company': 'امسح مرشحات التقرير لإقفال مخزون الشركة بالكامل',
   'Inventory Closing': 'إقفال المخزون',
   'Inventory Period': 'فترة المخزون',
   'Enter a valid closing date': 'أدخل تاريخ إقفال صالحاً',

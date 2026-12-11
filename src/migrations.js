@@ -20,6 +20,7 @@ import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
+import { productProperty } from './models/productconfig-helpers.js';
 import { cents } from './money.js';
 import { today, validDate } from './models/common.js';
 import { CHART, isLiquidityJournal, journalId, STOCK_CHART_ROLES } from './models/ledger.js';
@@ -2937,6 +2938,16 @@ function migrateInventoryClosing(db) {
   return { ...db, records };
 }
 MIGRATIONS.push({ version: 98, name: 'inventory-closing', up: migrateInventoryClosing });
+
+function migrateInheritedInventoryValuation(db) {
+  if (!Array.isArray(db.records?.['res.company'])) return db;
+  const companies = db.records['res.company'].map((company) => {
+    const inherited = (db.records.product ?? []).some((product) => product.type === 'goods' && (!product.company_id || product.company_id === company.id) && !productProperty(db, product, 'property_valuation', company.id));
+    return company.inventory_valuation === 'periodic' && inherited ? { ...company, inventory_valuation: 'real_time' } : company;
+  });
+  return { ...db, records: { ...db.records, 'res.company': companies } };
+}
+MIGRATIONS.push({ version: 99, name: 'preserve-inherited-inventory-valuation', up: migrateInheritedInventoryValuation });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

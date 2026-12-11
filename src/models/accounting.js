@@ -3360,7 +3360,7 @@ function quickEditWarning(db, r) {
 
 /** Whether a move can be reset back to draft under Mizan's settlement, hash, bank, and lock rules. */
 function canResetMove(r, db, ctx = null) {
-  if (!r || r.state === 'draft' || r.inalterable_hash) return false;
+  if (!r || r.state === 'draft' || r.inalterable_hash || r.inventory_closing) return false;
   if (!isInvoice(r) && Number(r.amount_paid) > 0) return false;
   if (db && !isInvoice(r) && settlingEntries(db).has(r.id)) return false;
   if (r.move_type === 'entry' && db && bookedByBank(db, r.id)) return false;
@@ -6223,7 +6223,7 @@ export const accountingModels = {
           return 'Currency rate must be 1 for company-currency invoices';
         }
       }
-      const baseErr = inventoryClosingMoveError(db, before, after) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
+      const baseErr = inventoryClosingMoveError(db, before, after, ctx) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
@@ -6279,7 +6279,7 @@ export const accountingModels = {
       }
       return null;
     },
-    protectDelete: (db, m, staged, ctx) => ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
+    protectDelete: (db, m, staged, ctx) => (m.inventory_closing ? 'Inventory closing entries cannot be deleted' : null) ?? ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
     // The restrictive audit trail is a setting of the move's own company.
     audited: (db, move) => read(db, 'res.company', move?.company_id ?? 1)?.audit_trail === true,
     onCreate: (db, after) => ['in_invoice', 'in_refund'].includes(after.move_type) ? syncInvoicedQty(db, after) : db,

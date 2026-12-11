@@ -296,7 +296,7 @@ test('periodic tracked scrap preserves its generated picking link and consumes l
   assert.equal(lot.qty, 1);
   assert.equal(search(db, 'stock.quant').find((q) => q.product_id === product && q.location_id === location && q.lot_id === lot.id).quantity, 1);
   assert.equal(read(db, 'product', product).qty_available, 1);
-  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).length, 0);
+  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).reduce((sum, layer) => sum + layer.quantity, 0), 1);
 });
 
 test('periodic tracked scrap retains both its source receipt and generated movement', () => {
@@ -321,7 +321,7 @@ test('periodic tracked scrap retains both its source receipt and generated movem
   const lot = search(db, 'stock.lot').find((l) => l.product_id === product && l.name === 'LINKED-LOT');
   assert.equal(lot.qty, 1);
   assert.equal(search(db, 'stock.quant').find((q) => q.product_id === product && q.location_id === location && q.lot_id === lot.id).quantity, 1);
-  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).length, 0);
+  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).reduce((sum, layer) => sum + layer.quantity, 0), 1);
   assert.equal(search(db, 'account.move').length, entriesBefore);
   assert.throws(() => write(db, 'stock.scrap', scrap, { scrap_picking_id: receipt }), /completed|done/i);
 });

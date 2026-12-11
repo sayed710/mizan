@@ -765,7 +765,7 @@ test('landed costs allocate to periodic receipts through the public action with 
   ({ db, id: receipt } = create(db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: product, qty: 10 }] }));
   db = run(db, 'stock.picking', receipt, 'Validate');
 
-  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).length, 0);
+  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product && !l.move_id).length, 1);
 
   ({ db, id: landed } = create(db, 'stock.landed.cost', {
     name: 'Freight Periodic',
@@ -779,7 +779,7 @@ test('landed costs allocate to periodic receipts through the public action with 
   assert.equal(postedLc.state, 'done');
   assert.equal(postedLc.amount_total, 50);
 
-  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product).length, 0);
+  assert.equal(search(db, 'stock.valuation.layer').filter((l) => l.product_id === product && !l.move_id).length, 1);
 
   const entry = search(db, 'account.move').find((m) => m.ref === `Landed costs ${read(db, 'stock.picking', receipt).name}`);
   assert.ok(entry);

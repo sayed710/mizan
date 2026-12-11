@@ -204,7 +204,7 @@ test('seed loads with preserved product fields, defaults, opening quantities and
   const base = seed();
   for (const field of Object.keys(salesModels.product.fields)) assert.ok(valuationModels.product.fields[field]);
   assert.equal(valuationModels.product.defaults(1).cost_method, 'standard');
-  assert.equal(valuationModels.product.defaults(1).valuation, 'real_time');
+  assert.equal(valuationModels.product.defaults(1).valuation, null);
   for (const p of search(base, 'product').filter((p) => p.type === 'goods')) close(report(base, p.id).qty, p.qty_available);
   // Seeded stock is opened and posted: the report total equals the stock account.
   const stock = (d) => search(d, 'account.move').filter((m) => m.state === 'posted').flatMap((m) => m.line_ids).filter((l) => l.account_id === accountId(d, '110100')).reduce((s, l) => s + l.debit - l.credit, 0);

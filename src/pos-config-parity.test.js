@@ -742,7 +742,7 @@ test('reversing a return removes the returned stock and reverses its valuation',
       const move = read(reversed.db, 'account.move', outgoing.move_id);
       assert.ok(move.line_ids.some((l) => l.account_id === accountId(reversed.db, '110100') && l.credit === 40));
       assert.ok(move.line_ids.some((l) => l.account_id === accountId(reversed.db, '500000') && l.debit === 40));
-    } else assert.equal(layers(reversed.db).length, 0);
+    } else assert.deepEqual(layers(reversed.db).map((layer) => [layer.quantity, layer.value]), [[2, 40], [-2, -40]]);
   }
 });
 
@@ -910,7 +910,7 @@ test('migration 11 repairs schema 10 databases by resolving tenders within order
     seq: { ...base.seq, 'pos.payment.method': 102, 'pos.config': 2, 'pos.order': 1 },
   };
   const repaired = migrate(schema10Db);
-  assert.equal(repaired.schema_version, 98);
+  assert.equal(repaired.schema_version, 99);
   const order = read(repaired, 'pos.order', 1);
   assert.equal(order.payment_method_id, 102, 'Order tender repaired to match the configuration payment method');
   assert.equal(order.payment_ids[0].payment_method_id, 102);

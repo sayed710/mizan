@@ -36,7 +36,7 @@ test('JE-7 version 3 includes and protects ref while version 2 remains valid', (
   const posted = postMove(db, id);
   const secured = secureEntries(posted, { throughMoveId: id });
   const move = read(secured, 'account.move', id);
-  assert.equal(move.inalterable_hash_version, 3);
+  assert.equal(move.inalterable_hash_version, 4);
   assert.notEqual(computeMoveHash(move, '', 3), computeMoveHash({ ...move, ref: 'changed' }, '', 3));
   assert.equal(computeMoveHash(move, '', 2), computeMoveHash({ ...move, ref: 'changed' }, '', 2));
   assert.throws(() => server(secured, mutate(secured, id, { ref: 'changed' })), /Secured entries cannot be modified/);
@@ -61,7 +61,7 @@ test('mixed legacy v1 and v2 chains extend with v3 on posting', () => {
   assert.equal(checkInalterability(db, { journalId: journal })[0].status, 'ok');
   const third = create(db, 'account.move', { ...first, id: undefined, name: '/', state: 'draft' });
   const result = server(third.db, postMove(third.db, third.id));
-  assert.equal(read(result, 'account.move', third.id).inalterable_hash_version, 3);
+  assert.equal(read(result, 'account.move', third.id).inalterable_hash_version, 4);
   assert.equal(checkInalterability(result, { journalId: journal })[0].status, 'ok');
 });
 

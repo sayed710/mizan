@@ -4,7 +4,7 @@ import { read } from '../orm.js';
 import { accountInCompany, accountsShareCompany } from './account-company.js';
 import { inventoryClosingPlan } from './inventory-closing.js';
 import { closedYearLock, lockDateFor } from './finance.js';
-import { journalId, resolveDocumentJournal } from './ledger.js';
+import { accountCurrencyFields, journalId, resolveDocumentJournal } from './ledger.js';
 
 /** Counterpart account the closing entry uses for a valuation account: variation first, then expense (as Odoo does). */
 export const closingCounterpartId = (account) => account?.account_stock_variation_id || account?.account_stock_expense_id || null;
@@ -29,10 +29,11 @@ export function stockClosingAccountError(db, before, after) {
  * variation or expense account) or on the account it is booked against. Re-checked on every diff, so a client
  * cannot stamp an arbitrary move.
  */
-export function inventoryClosingMoveError(db, before, after) {
+export function inventoryClosingMoveError(db, before, after, ctx = null) {
   if (before && Boolean(before.inventory_closing) !== Boolean(after.inventory_closing)) return 'Inventory closing cannot be changed on an existing entry';
   if (!after.inventory_closing) return null;
   if (before) {
+    if (before.state === 'posted' && after.state !== 'posted') return 'Inventory closing entries must be reversed instead of reset or cancelled';
     for (const field of ['company_id', 'date', 'invoice_date', 'journal_id', 'move_type', 'line_ids']) {
       if (JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null)) return 'Inventory closing accounting details cannot be changed';
     }
@@ -51,13 +52,17 @@ export function inventoryClosingMoveError(db, before, after) {
   const lock = [lockDateFor(company, { move_type: 'entry' }, journal), closedYearLock(db, companyId)].filter(Boolean).sort().at(-1);
   if (lock && after.date <= lock) return 'The closing date cannot be before the lock date';
   // Sync guards receive the staged database, which already contains this move. Exclude it before computing its balance.
-  const base = { ...db, records: { ...db.records, 'account.move': (db.records['account.move'] ?? []).filter((move) => move.id !== after.id) } };
+  const originalIds = new Set((ctx?.originalDb?.records?.['account.move'] ?? []).map((move) => move.id));
+  const base = { ...db, records: { ...db.records, 'account.move': (db.records['account.move'] ?? []).filter((move) => move.id !== after.id && !(ctx?.originalDb && move.inventory_closing && move.date > after.date && !originalIds.has(move.id))) } };
   let expected;
   try { expected = inventoryClosingPlan(base, companyId, after.date).lines; } catch (error) { return error.message; }
   const amounts = (rows) => rows.map((line) => [line.account_id, Number(line.debit) || 0, Number(line.credit) || 0].join(':')).sort();
   if (!expected.length || JSON.stringify(amounts(lines)) !== JSON.stringify(amounts(expected))) return 'Inventory closing does not match the computed valuation';
   for (const line of lines) {
-    if (line.partner_id || line.product_id || line.tax_id || line.tax_ids?.length || line.tax_tag_ids?.length || line.currency_id || line.amount_currency || line.analytic_account_id || Object.keys(line.analytic_distribution ?? {}).length) return 'Inventory closing does not match the computed valuation';
+    let currency;
+    try { currency = accountCurrencyFields(base, read(base, 'account.account', line.account_id), {}, (Number(line.debit) || 0) - (Number(line.credit) || 0), companyId, after.date); } catch (error) { return error.message; }
+    if ((line.currency_id ?? null) !== (currency.currency_id ?? null) || Number(line.amount_currency ?? 0) !== Number(currency.amount_currency ?? 0)) return 'Inventory closing does not match the computed valuation';
+    if (line.partner_id || line.product_id || line.tax_id || line.tax_ids?.length || line.tax_tag_ids?.length || line.analytic_account_id || Object.keys(line.analytic_distribution ?? {}).length) return 'Inventory closing does not match the computed valuation';
   }
   const valuation = new Set();
   const targets = new Set();

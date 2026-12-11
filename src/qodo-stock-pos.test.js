@@ -22,11 +22,12 @@ test('both POS payment endpoints reject invalid cart quantities and discounts', 
 });
 
 test('a free POS order still processes stock without an empty sale entry', () => {
-  const db = write(session(), 'product', 1, { valuation: 'manual_periodic' });
-  const before = read(db, 'product', 1).qty_available;
-  const out = payOrder(db, { lines: priceLines(db, [{ product_id: 1, qty: 1, discount: 100 }]), method: 'cash' });
+  const product = create(session(), 'product', { name: 'Free periodic item', type: 'goods', valuation: 'manual_periodic', qty_available: 2, cost: 10, list_price: 20, sale_ok: true });
+  const db = product.db;
+  const before = read(db, 'product', product.id).qty_available;
+  const out = payOrder(db, { lines: priceLines(db, [{ product_id: product.id, qty: 1, discount: 100 }]), method: 'cash' });
   assert.equal(read(out.db, 'pos.order', out.id).amount_total, 0);
-  assert.equal(read(out.db, 'product', 1).qty_available, before - 1);
+  assert.equal(read(out.db, 'product', product.id).qty_available, before - 1);
   assert.ok(!out.db.records['account.move'].some((m) => m.ref === read(out.db, 'pos.order', out.id).name));
 });
 

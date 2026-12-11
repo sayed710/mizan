@@ -22,6 +22,7 @@ import { AUDIT_MODELS, auditTrailToCsv, collectAuditTrailRows } from '../models/
 import { PAGE_SIZE, pageWindow } from './paging.js';
 import { valuationAccountingComparison, valuationByCategory, valuationProductLayers, valuationReport } from '../models/valuation.js';
 import { postInventoryClosing } from '../models/inventory-closing.js';
+import { inventoryClosingAccess } from './inventoryClosingAccess.js';
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, fiscalReportExportRows, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, lang as uiLang, t } from '../i18n.js';
@@ -1294,7 +1295,11 @@ const layerDateLabel = (date) => {
 function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, groupBy = '', money: moneyProp }) {
   const [openProducts, setOpenProducts] = useState(() => new Set());
   const [closingNote, setClosingNote] = useState(null);
+  const closingAccess = inventoryClosingAccess({ user: getUser(), server: isServer(), categoryId, productId, warehouseId, locationId });
   const closeInventory = async () => {
+    if (!closingAccess.allowed || closingAccess.filtered || companyId === 'all') return;
+    const company = read(db, 'res.company', Number(companyId) || currentCompany(db));
+    if (!globalThis.confirm(t('Close inventory for {company} on {date}?', { company: company?.name ?? '', date: period.to || today() }))) return;
     setClosingNote(null);
     try {
       const res = postInventoryClosing(getDb(), { companyId: Number(companyId) || undefined, date: period.to || today() });
@@ -1506,10 +1511,11 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
         <td />
         <td className="num">{comparison.comparable ? fmtMoney(comparison.variation) : t('Not comparable')}</td>
       </tr>
-      {companyId !== 'all' && (
+      {companyId !== 'all' && closingAccess.allowed && (
         <tr className="no-export">
           <td colSpan={4}>
-            <button type="button" className="btn sm primary" onClick={closeInventory}>{t('Closing')}</button>
+            <button type="button" className="btn sm primary" disabled={closingAccess.filtered} onClick={closeInventory}>{t('Closing')}</button>
+            {closingAccess.filtered && <span className="muted"> {t('Clear report filters to close inventory for the entire company')}</span>}
             {closingNote && <span className={closingNote.error ? 'muted valuation-closing-error' : 'muted'} role="status" style={{ marginInlineStart: 8, color: closingNote.error ? 'var(--danger)' : undefined }}>{t(closingNote.text)}</span>}
           </td>
         </tr>

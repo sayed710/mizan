@@ -378,7 +378,7 @@ afterEach(() => {
 test('SEND1-1: Invoice and Credit Note sending templates are seeded with EN/AR text and migrated cleanly', () => {
   const db = seed();
   assert.equal(db.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 98);
+  assert.equal(SCHEMA_VERSION, 99);
   const templates = search(db, 'mail.template').filter((t) => t.model === 'account.move');
   const invTpl = templates.find((t) => t.name === 'Invoice: Sending');
   const cnTpl = templates.find((t) => t.name === 'Credit Note: Sending');
@@ -401,7 +401,7 @@ test('SEND1-1: Invoice and Credit Note sending templates are seeded with EN/AR t
     },
   };
   const migrated = migrate(withoutTemplates);
-  assert.equal(migrated.schema_version, 98);
+  assert.equal(migrated.schema_version, 99);
   assert.ok(search(migrated, 'mail.template').some((t) => t.name === 'Invoice: Sending'));
   assert.ok(search(migrated, 'mail.template').some((t) => t.name === 'Credit Note: Sending'));
   assert.equal(migrate(migrated), migrated);

@@ -18,7 +18,7 @@ const layers = (db, id, company = companyOf(db)) => (db.records['stock.valuation
 const quantity = (ls) => ls.reduce((s, l) => s + l.quantity, 0);
 const valueOf = (ls) => round(ls.reduce((s, l) => s + l.value, 0));
 // Product totals are shared across companies; scoped valuation must consume only that company's stock.
-const stockQuantity = (db, p, company = companyOf(db)) => {
+export const stockQuantity = (db, p, company = companyOf(db)) => {
   const qs = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === p.id);
   if (qs.length) return (company === 'all' ? qs : qs.filter((q) => (q.company_id ?? 1) === company)).reduce((s, q) => s + q.quantity, 0);
   // Unlocated legacy stock is attributed in the same way as ensureQuants.
@@ -65,7 +65,7 @@ function openingStock(db, ids, date, company = companyOf(db)) {
   const opened = [];
   for (const { id, p, qty, value, accounts } of plans) {
     const res = create(next, 'stock.valuation.layer', {
-      product_id: id, date: '0001-01-01', quantity: qty, unit_cost: Number(p.cost) || 0,
+      product_id: id, date: isPeriodicValuation(db, p, company) ? date : '0001-01-01', quantity: qty, unit_cost: Number(p.cost) || 0,
       value, remaining_qty: qty, remaining_value: value, kind: 'adjustment',
       description: 'Opening stock', reference: 'Opening stock', opening: true, company_id: company,
     });
@@ -289,11 +289,6 @@ export function moveValued(db, lines, sign, options = {}) {
     const p = read(next, 'product', l.product_id);
     const qty = Number(l.qty) || 0;
     if (!p || p.type !== 'goods' || !qty || !sign) return next;
-    if (isPeriodicValuation(next, p, compId)) {
-      // Periodic products carry no cost layers, but on-hand quantities still cannot go negative.
-      if (sign < 0 && qty * -sign > stockQuantity(next, p, compId) + 1e-8) throw new Error('Not enough stock to deliver');
-      return moveStock(next, [{ ...l, ...options.stockLine, company_id: compId, picking_id: options.pickingId ?? options.stockLine?.picking_id ?? l.picking_id }], sign);
-    }
     const spec = { ...options, company_id: compId, ...l.valuation_options, stockLine: { company_id: compId, ...l, ...options.stockLine } };
     return sign > 0 ? receive(next, p.id, qty, l.unit_cost ?? p.cost ?? 0, spec) : deliver(next, p.id, qty, spec).db;
   }, db);
@@ -477,6 +472,7 @@ export function valuationReport(db, {
     } else {
       const all = layers(db, p.id, comp);
       const ls = all.filter((l) => l.date <= at);
+      if (all.some((l) => l.opening && l.date !== '0001-01-01' && l.date > at)) { rows[p.id] = { qty: null, value: null, unitCost: null }; continue; }
       const legacyQty = all.length ? 0 : stockQuantity(db, p, comp);
       // Unvalued legacy stock has no history, so its quantity at a past date is unknown.
       if (!all.length && legacyQty && at < today()) { rows[p.id] = { qty: null, value: null, unitCost: null }; continue; }
@@ -710,6 +706,11 @@ function resolveLayerPostingAccount(db, layer, move, comp, company, nonValuation
   return { accountId: null, error: 'unreconcilable_layer' };
 }
 
+export function valuationLayerPostingAccount(db, layer, move, companyId) {
+  const config = resolveCompanyValuationConfig(db, companyId);
+  return resolveLayerPostingAccount(db, layer, move, companyId, config.company, config.nonValuationIds);
+}
+
 /**
  * Read-only accounting comparison for the Stock Valuation report: resolves company-scoped valuation
  * accounts (including recorded posting accounts on historical linked layers), computes the dated posted
@@ -926,7 +927,7 @@ export const valuationModels = {
       cost_method: { type: 'selection', label: 'Costing Method', options: [['standard', 'Standard Price'], ['average', 'Average Cost'], ['fifo', 'FIFO']] },
       valuation: { type: 'selection', label: 'Inventory Valuation', options: [['manual_periodic', 'Manual Periodic'], ['real_time', 'Automated']] },
     },
-    defaults: (id) => ({ ...salesModels.product.defaults?.(id), cost_method: 'standard', valuation: 'real_time' }),
+    defaults: (id) => ({ ...salesModels.product.defaults?.(id), cost_method: 'standard', valuation: null }),
     form: { ...salesModels.product.form, groups: [...salesModels.product.form.groups, ['cost_method', 'valuation']] },
     };
   },
