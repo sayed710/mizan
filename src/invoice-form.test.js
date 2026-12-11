@@ -138,7 +138,7 @@ test('customer invoice form matches Odoo 20 main sheet, tabs, and Other Info gro
     const otherPanel = find(ctx.host, (n) => props(n)?.role === 'tabpanel');
     const otherGroups = allFind(otherPanel, (n) => hasClass(n, 'group'));
     const invoiceGroupLabels = fieldLabelsOf(otherGroups[0]);
-    assert.deepEqual(invoiceGroupLabels, ['Customer Reference', 'Recipient Bank Account', 'Payment Reference', 'Delivery Date']);
+    assert.deepEqual(invoiceGroupLabels, ['Customer Reference', 'Recipient Bank Account', 'Payment Reference', 'Delivery Date', 'QR Code Method']);
 
     const accountingGroupLabels = fieldLabelsOf(otherGroups[1]);
     assert.deepEqual(accountingGroupLabels, [
