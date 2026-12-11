@@ -21,6 +21,8 @@ import { appOpen } from '../access.js';
 import { AUDIT_MODELS, auditTrailToCsv, collectAuditTrailRows } from '../models/auditTrail.js';
 import { PAGE_SIZE, pageWindow } from './paging.js';
 import { valuationAccountingComparison, valuationByCategory, valuationProductLayers, valuationReport } from '../models/valuation.js';
+import { postInventoryClosing } from '../models/inventory-closing.js';
+import { inventoryClosingAccess } from './inventoryClosingAccess.js';
 import { CashFlow, CustomerStatement, ExecutiveSummary, FiscalReport, fiscalReportExportRows, PartnerLedger, partnerLedgerExportRows, TrialBalance } from './FinanceReports.jsx';
 import { CashFlowIndirect } from './CashFlowIndirect.jsx';
 import { dateLocale, lang as uiLang, t } from '../i18n.js';
@@ -1292,6 +1294,24 @@ const layerDateLabel = (date) => {
 /** Stock value per product from its valuation layers (revaluations and landed costs included), largest first. */
 function Valuation({ db, period, companyId, categoryId, productId, warehouseId, locationId, groupBy = '', money: moneyProp }) {
   const [openProducts, setOpenProducts] = useState(() => new Set());
+  const [closingNote, setClosingNote] = useState(null);
+  const closingAccess = inventoryClosingAccess({ user: getUser(), server: isServer(), categoryId, productId, warehouseId, locationId });
+  const closeInventory = async () => {
+    if (!closingAccess.allowed || closingAccess.filtered || companyId === 'all') return;
+    const company = read(db, 'res.company', Number(companyId) || currentCompany(db));
+    if (!globalThis.confirm(t('Close inventory for {company} on {date}?', { company: company?.name ?? '', date: period.to || today() }))) return;
+    setClosingNote(null);
+    try {
+      const res = postInventoryClosing(getDb(), { companyId: Number(companyId) || undefined, date: period.to || today() });
+      if (res.id) {
+        const saved = await commit(res.db, { quiet: true });
+        if (saved && saved.ok === false) { setClosingNote({ error: true, text: saved.error ?? 'Could not save changes' }); return; }
+      }
+      setClosingNote({ error: false, text: res.message });
+    } catch (err) {
+      setClosingNote({ error: true, text: err?.message ?? 'Action failed' });
+    }
+  };
   const toggleProduct = (id) => setOpenProducts((prev) => {
     const next = new Set(prev);
     if (next.has(id)) next.delete(id);
@@ -1491,6 +1511,15 @@ function Valuation({ db, period, companyId, categoryId, productId, warehouseId, 
         <td />
         <td className="num">{comparison.comparable ? fmtMoney(comparison.variation) : t('Not comparable')}</td>
       </tr>
+      {companyId !== 'all' && closingAccess.allowed && (
+        <tr className="no-export">
+          <td colSpan={4}>
+            <button type="button" className="btn sm primary" disabled={closingAccess.filtered} onClick={closeInventory}>{t('Closing')}</button>
+            {closingAccess.filtered && <span className="muted"> {t('Clear report filters to close inventory for the entire company')}</span>}
+            {closingNote && <span className={closingNote.error ? 'muted valuation-closing-error' : 'muted'} role="status" style={{ marginInlineStart: 8, color: closingNote.error ? 'var(--danger)' : undefined }}>{t(closingNote.text)}</span>}
+          </td>
+        </tr>
+      )}
     </tbody>
   );
 }

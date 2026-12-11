@@ -37,6 +37,8 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.invoice_mail_template_id, null);
   assert.equal(company.extract_in_invoice_digitalization_mode, 'auto_send');
   assert.equal(company.account_reports_negative_format, 'minus');
+  assert.equal(company.inventory_valuation, 'real_time');
+  assert.equal(company.inventory_period, 'manual');
   const whPayableAcc = db.records['account.account'].find((a) => a.code === '251200');
   assert.ok(whPayableAcc);
   assert.equal(whPayableAcc.name, 'Withholding Tax Payable');
@@ -81,6 +83,8 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 invoice_mail_template_id: _mt,
                 extract_in_invoice_digitalization_mode: _dm,
                 account_reports_negative_format: _nf,
+                inventory_valuation: _iv,
+                inventory_period: _ip,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
               : db.records[key],
@@ -216,7 +220,11 @@ test('migration 87 backfills color and show_on_dashboard on existing journals', 
     },
   };
   const migrated = migrate(legacy, SCHEMA_VERSION);
+<<<<<<< HEAD
   assert.equal(migrated.schema_version, 98);
+=======
+  assert.equal(migrated.schema_version, 100);
+>>>>>>> origin/main
   for (const j of migrated.records['account.journal']) {
     assert.equal(j.color, 0);
     assert.equal(j.show_on_dashboard, true);

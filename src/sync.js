@@ -222,7 +222,7 @@ function generatedMoveOrigin(seen, original, move, changed, revaluationMoves) {
     changed.some(([model, record]) => model === 'account.fiscal.year' && record.id === year.id)
     && (year.closing_move_id === move.id || year.opening_move_id === move.id)
   ));
-  return fiscalOrigin || generatedCashBasisMove(seen, original, move) || revaluationMoves.has(move.id) || generatedAssetMove(seen, original, move, changed)
+  return fiscalOrigin || generatedCashBasisMove(seen, original, move) || (move.inventory_closing === true && !models['account.move'].guard(seen, null, move, { originalDb: original })) || revaluationMoves.has(move.id) || generatedAssetMove(seen, original, move, changed)
     || generatedAssetCancellationReversal(seen, original, move, changed);
 }
 

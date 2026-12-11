@@ -21,6 +21,7 @@ import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
+import { productProperty } from './models/productconfig-helpers.js';
 import { cents } from './money.js';
 import { today, validDate } from './models/common.js';
 import { CHART, isLiquidityJournal, journalId, STOCK_CHART_ROLES } from './models/ledger.js';
@@ -2926,9 +2927,32 @@ function migrateReportOptionsAndNegativeFormat(db) {
 }
 MIGRATIONS.push({ version: 97, name: 'report-options-and-negative-format', up: migrateReportOptionsAndNegativeFormat });
 
+function migrateInventoryClosing(db) {
+  const records = { ...db.records };
+  if (Array.isArray(records['res.company'])) records['res.company'] = records['res.company'].map((company) => ({
+    ...company,
+    inventory_valuation: company.inventory_valuation ?? 'real_time',
+    inventory_period: company.inventory_period ?? 'manual',
+    account_stock_journal_id: company.account_stock_journal_id ?? null,
+  }));
+  // An absent flag is false; preserve historical and secured move payloads byte for byte.
+  return { ...db, records };
+}
+MIGRATIONS.push({ version: 98, name: 'inventory-closing', up: migrateInventoryClosing });
+
+function migrateInheritedInventoryValuation(db) {
+  if (!Array.isArray(db.records?.['res.company'])) return db;
+  const companies = db.records['res.company'].map((company) => {
+    const inherited = (db.records.product ?? []).some((product) => product.type === 'goods' && (!product.company_id || product.company_id === company.id) && !productProperty(db, product, 'property_valuation', company.id));
+    return company.inventory_valuation === 'periodic' && inherited ? { ...company, inventory_valuation: 'real_time' } : company;
+  });
+  return { ...db, records: { ...db.records, 'res.company': companies } };
+}
+MIGRATIONS.push({ version: 99, name: 'preserve-inherited-inventory-valuation', up: migrateInheritedInventoryValuation });
+MIGRATIONS.push({ version: 100, name: 'activity-types', up: migrateActivityTypes });
+
 // Journals gain disable_dashboard_graph (falsy default) and the standard activity types exist for reconciliation models.
 const migrateActivityTypes = (db) => ensureActivityTypes(db);
-MIGRATIONS.push({ version: 98, name: 'activity-types', up: migrateActivityTypes });
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
