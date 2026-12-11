@@ -1409,6 +1409,24 @@ test('mixed bank rewrite and return filing validate the newly available advance'
     const rewrite = bookToAccount(base, read(base, 'account.bank.statement.line', statement.id)).db;
     const filed = submitReturn(rewrite, q2.id);
     assert.equal(read(filed, 'account.return', q2.id).total_amount_to_pay, 140 - offset);
+    const q2ClosingId = read(filed, 'account.return', q2.id).closing_move_ids[0];
+    const occurrenceRefs = read(filed, 'account.move', q2ClosingId).tax_closing_lines;
+    const legacyRefs = [...new Set(occurrenceRefs.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))))].sort();
+    assert.equal(legacyRefs.length, 2);
+    const withRefs = (refs) => ({ ...filed, records: { ...filed.records, 'account.move': filed.records['account.move'].map((move) =>
+      move.id === q2ClosingId ? { ...move, tax_closing_lines: refs } : move) } });
+    const oldClient = withRefs(legacyRefs);
+    const oldClientSync = applyDiff(base, diffDb(base, oldClient), { author: 'acct', isAdmin: false });
+    assert.deepEqual(read(oldClientSync, 'account.move', q2ClosingId).tax_closing_lines, occurrenceRefs);
+    assert.throws(() => applyDiff(base, diffDb(base, withRefs(legacyRefs.slice(0, 1))), { author: 'acct', isAdmin: false }), /closing|matching amounts/i);
+    const oldClientLocal = { ...oldClient, records: { ...oldClient.records, 'account.return': oldClient.records['account.return'].map((ret) =>
+      ret.id === q2.id ? read(base, 'account.return', q2.id) : ret) } };
+    assert.equal(read(write(oldClientLocal, 'account.return', q2.id, read(oldClient, 'account.return', q2.id)), 'account.return', q2.id).state, 'submitted');
+    const missingLocal = withRefs(legacyRefs.slice(0, 1));
+    const missingStaged = { ...missingLocal, records: { ...missingLocal.records, 'account.return': missingLocal.records['account.return'].map((ret) =>
+      ret.id === q2.id ? read(base, 'account.return', q2.id) : ret) } };
+    assert.throws(() => write(missingStaged, 'account.return', q2.id, read(missingLocal, 'account.return', q2.id)), /closing|matching amounts/i);
+    assert.ok(read(oldClientSync, 'account.move', closingId).tax_closing_lines.every((key) => JSON.parse(key).length === 3));
     const synced = applyDiff(base, diffDb(base, filed), { author: 'acct', isAdmin: false });
     assert.equal(read(synced, 'account.return', q2.id).total_amount_to_pay, 140 - offset);
     assert.deepEqual(read(synced, 'account.move', read(synced, 'account.return', q2.id).closing_move_ids[0]).tax_closing_lines,

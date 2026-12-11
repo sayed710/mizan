@@ -1354,7 +1354,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   // Validate and persist the same server-derived historical coverage. The original
   // closing record remains the guard's `before` and any submitted edits remain in `rec`.
   for (const source of legacySources) {
-    const frozen = freezeLegacyClosingRefs({ ...db, records }, source).records;
+    const frozen = freezeLegacyClosingRefs({ ...db, records }, source, { originalDb: db }).records;
     if (frozen !== records) growth += json(frozen['account.move']) - json(records['account.move']);
     records = frozen;
     seen.records = records;
