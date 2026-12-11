@@ -2305,6 +2305,88 @@ test('posted tax detail and totals survive a company rounding method change', as
   assert.equal(invoiceTotalInWords(draftDb, draft, read(draftDb, 'res.company', 1)), amountInWords(0.11, read(draftDb, 'res.currency', draft.currency_id ?? read(draftDb, 'res.company', 1).currency_id), { lang: 'en' }));
 });
 
+test('legacy global-rounding group remains visible when current per-line tax rounds to zero', async () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const old = create(db, 'account.tax.group', { name: 'Small VAT', sequence: 10 });
+  const newer = create(old.db, 'account.tax.group', { name: 'Large VAT', sequence: 20 });
+  const tax = create(newer.db, 'account.tax', { name: 'VAT', amount: 10, type_tax_use: 'sale', tax_group_id: old.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  db = tax.db;
+  const before = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  db = write(db, 'account.tax', tax.id, { tax_group_id: newer.id });
+  const after = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  const line = (price, snapshot) => ({ name: 'Item', account_id: revAcc.id, qty: 1, price_unit: price, ...snapshot });
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [line(0.04, before), line(0.04, before), line(100, after)] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const posted = read(db, 'account.move', inv.id);
+  const legacy = posted.line_ids.map(({ tax_group_id: _group, ...item }) => item);
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: legacy } : m) } };
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const move = read(db, 'account.move', inv.id);
+  assert.deepEqual(invoiceTaxTotals(db, move).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Small VAT', 0.01], ['Large VAT', 10]]);
+  await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => assert.match(host.textContent, /Small VAT.*0\.01.*Large VAT.*10\.00/));
+  assert.match(await renderPrintHtml(db, 'account.move', inv.id), /Small VAT<\/dt><dd>[^<]*0\.01/);
+  assert.match(extractPdfActualTexts(await generateInvoicePdf(db, move)), /Small VAT[\s\S]*0\.01[\s\S]*Large VAT[\s\S]*10\.00/);
+  const restored = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  assert.deepEqual(invoiceTaxTotals(restored, read(restored, 'account.move', inv.id)).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Small VAT', 0.01], ['Large VAT', 10]]);
+  const draftDb = resetMove(restored, inv.id).db;
+  assert.equal(read(draftDb, 'account.move', inv.id).state, 'draft');
+  const reposted = postMove(draftDb, inv.id);
+  const repostedMove = read(reposted, 'account.move', inv.id);
+  assert.deepEqual(repostedMove.line_ids.filter((l) => l.tax_id === tax.id && !l.tax_grid_base).map((l) => l.tax_group_id), [old.id, newer.id]);
+});
+
+test('legacy foreign mixed-discount tax bases retain historical group allocations', async () => {
+  let db = seed();
+  const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const old = create(db, 'account.tax.group', { name: 'First VAT', sequence: 10 });
+  const newer = create(old.db, 'account.tax.group', { name: 'Second VAT', sequence: 20 });
+  const tax = create(newer.db, 'account.tax', { name: 'VAT', amount: 10, type_tax_use: 'sale', tax_group_id: old.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  const term = create(tax.db, 'account.payment.term', { name: 'Mixed 2%', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed', line_ids: [{ value_type: 'percent', value: 100, nb_days: 30 }] });
+  db = term.db;
+  const before = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  db = write(db, 'account.tax', tax.id, { tax_group_id: newer.id });
+  const after = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id, invoice_currency_rate: 2, invoice_date: '2026-06-15', invoice_payment_term_id: term.id, invoice_line_ids: [
+    { name: 'First', account_id: revAcc.id, qty: 1, price_unit: 0.27, ...before },
+    { name: 'Second', account_id: revAcc.id, qty: 1, price_unit: 1, ...after },
+  ] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const move = read(db, 'account.move', inv.id);
+  const legacy = { ...move, line_ids: move.line_ids.map(({ tax_group_id, ...item }) => item.tax_id === tax.id && !item.tax_grid_base ? { ...item, tax_base: tax_group_id === old.id ? 0.14 : item.tax_base } : item) };
+  assert.deepEqual(invoiceTaxTotals(db, legacy).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['First VAT', 0.03], ['Second VAT', 0.1]]);
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: legacy.line_ids } : m) } };
+  await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => assert.match(host.textContent, /First VAT.*0\.03.*Second VAT.*0\.10/));
+  assert.match(await renderPrintHtml(db, 'account.move', inv.id), /First VAT<\/dt><dd>[^<]*0\.03/);
+  assert.match(extractPdfActualTexts(await generateInvoicePdf(db, read(db, 'account.move', inv.id))), /First VAT[\s\S]*0\.03[\s\S]*Second VAT[\s\S]*0\.10/);
+  const credit = create(db, 'account.move', { move_type: 'out_refund', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id, invoice_currency_rate: 2, invoice_date: '2026-06-15', invoice_payment_term_id: term.id, invoice_line_ids: move.invoice_line_ids }, { company_id: 1 });
+  const creditDb = postMove(credit.db, credit.id);
+  const creditMove = read(creditDb, 'account.move', credit.id);
+  const legacyCredit = { ...creditMove, line_ids: creditMove.line_ids.map(({ tax_group_id, ...item }) => item.tax_id === tax.id && !item.tax_grid_base ? { ...item, tax_base: tax_group_id === old.id ? 0.14 : item.tax_base } : item) };
+  assert.deepEqual(invoiceTaxTotals(creditDb, legacyCredit).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['First VAT', 0.03], ['Second VAT', 0.1]]);
+});
+
+test('large dense legacy tax buckets stay unattributed', () => {
+  let db = seed();
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const first = create(db, 'account.tax.group', { name: 'VAT 0' });
+  const tax = create(first.db, 'account.tax', { name: 'VAT', amount: 10, type_tax_use: 'sale', tax_group_id: first.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  db = tax.db;
+  const lines = [];
+  for (let i = 0; i < 9; i += 1) {
+    if (i) { const group = create(db, 'account.tax.group', { name: `VAT ${i}` }); db = write(group.db, 'account.tax', tax.id, { tax_group_id: group.id }); }
+    lines.push({ name: 'Item', account_id: revAcc.id, qty: 1, price_unit: i === 8 ? 200 : 100, ...taxSnapshot(read(db, 'account.tax', tax.id), db) });
+  }
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: lines }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const move = read(db, 'account.move', inv.id);
+  const legacy = { ...move, line_ids: move.line_ids.map(({ tax_group_id: _group, ...item }) => item) };
+  assert.deepEqual(invoiceTaxTotals(db, legacy).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Taxes', 100]]);
+});
+
 test('legacy tax snapshots retain groups when reconstructed amounts cross after rounding changes', async () => {
   let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
   const { partner, saleJournal, revAcc } = findFixtures(db, 1);
