@@ -1,16 +1,19 @@
 // Email actions: send a business document to its partner, or a mailing to its list.
 import { models, modelsForApps, readOnlyForApps, uninstalledModels, writableModelsForApps } from '../src/models/index.js';
 import { postNote, read, write } from '../src/orm.js';
+import { randomBytes } from 'node:crypto';
 import { ConflictError, applyDiff, diffDb } from '../src/sync.js';
 import { sendMail } from './smtp.js';
 import { deliverMailing } from './mailtrack.js';
-import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId, visibleTo } from '../src/models/company.js';
+import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId, restrictRecords, visibleTo } from '../src/models/company.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { customerStatement } from '../src/models/reports.js';
 import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partnerFollowUp } from '../src/models/finance.js';
 import { defaultInvoiceMailTemplate, isValidEmailAddress, renderInvoiceMailTemplate } from '../src/models/invoiceSend.js';
+import { invoicePdfRewriteToken } from '../src/models/accounting.js';
+import { BLOB_ID_RE, safeInvoicePdfFilename } from '../src/models/vendorBillMail.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
-import { generateInvoicePdf } from './invoicePdf.js';
+import { generateInvoicePdf, invoicePdfFingerprint } from './invoicePdf.js';
 import { buildReportTable } from './reportTables.js';
 import { renderReportPdf } from './reportPdf.js';
 
@@ -127,6 +130,33 @@ const DATA_URL_RE = /^data:([^;,]*)(?:;[^;,=]+=[^;,]*)*(;base64)?,(.*)$/s;
 const safeAttachmentFilename = (name) => String(name || 'attachment').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 200) || 'attachment';
 export const MAX_SEND_ATTACHMENTS_BYTES = 3 * 1024 * 1024;
 const VALID_INVOICE_REPORTS = new Set(['invoices', 'invoices_without_payment', 'without_payment']);
+const PDF_MAGIC = Buffer.from('%PDF', 'latin1');
+const trustedSentDbs = new WeakSet();
+const sentPdfContext = new WeakMap();
+const documentSendLocks = new Map();
+
+/** Number of documents with a send queued or running (test hook for the lock map's cleanup). */
+export const documentSendLockCount = () => documentSendLocks.size;
+
+/** Serialize concurrent sends for the same document so the first issuance wins and subsequent sends reuse it. */
+export async function withDocumentSendLock(model, id, fn) {
+  const numId = Number(id);
+  if (!model || !Number.isSafeInteger(numId) || numId < 1) return fn();
+  const key = `${model}:${numId}`;
+  const prev = documentSendLocks.get(key) ?? Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => { release = resolve; });
+  const tail = prev.then(() => next, () => next);
+  documentSendLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    // Compare with the exact stored tail: an earlier waiter must not delete a newer queue tail.
+    if (documentSendLocks.get(key) === tail) documentSendLocks.delete(key);
+  }
+}
 
 const preSmtpTransitionError = (err) => ({
   status: err?.status ?? (/No access|not allowed|read.?only/i.test(String(err?.message ?? '')) ? 403 : 400),
@@ -174,10 +204,25 @@ function decodeDataUrlAttachment(att, authorizedTemplate = null, blobs = null) {
   return null;
 }
 
+function storedInvoicePdfAttachment(rec, blobs = null) {
+  const file = rec?.invoice_pdf_report_file;
+  if (!file || typeof file !== 'object') return null;
+  if (typeof file.blob !== 'string' || !BLOB_ID_RE.test(file.blob) || !blobs) return null;
+  const stored = blobs.get(file.blob);
+  if (!stored || stored.type !== 'application/pdf') return null;
+  const content = Buffer.from(stored.data);
+  if (content.length === 0 || !content.subarray(0, 4).equals(PDF_MAGIC)) return null;
+  return {
+    filename: safeInvoicePdfFilename(file.name || rec.name, rec.id),
+    contentType: 'application/pdf',
+    content,
+  };
+}
+
 /**
  * @returns {Promise<{status: number, body: object, db?: object}>}
  */
-export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null } = {}) {
+export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null, generatePdf = generateInvoicePdf } = {}) {
   const effectiveReadable = readable ?? (user && !user.isAdmin && user.apps?.length ? modelsForApps(user.apps) : null);
   const effectiveCompanies = writeOptions?.companies ?? (user?.companies ? new Set(user.companies) : null);
   const effectiveWriteOpts = writeOptions ?? {
@@ -266,24 +311,34 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     }
     const smtpAttachments = [];
     let decodedAttachmentBytes = 0;
+    let pendingGeneratedPdf = null;
+    let generatedPdfContext = null;
     for (const att of rawAttachments) {
       if (att?.kind === 'invoice_pdf') {
-        const pdfReportId = att.pdf_report_id || send.pdf_report_id || effectiveInvoicePdfReportId(db, rec);
-        if (!VALID_INVOICE_REPORTS.has(pdfReportId)) {
-          return { status: 400, body: { error: 'Invalid invoice report' } };
-        }
+        const existingStored = storedInvoicePdfAttachment(rec, blobs);
         let pdfBytes;
-        try {
-          pdfBytes = await generateInvoicePdf(db, rec, { pdfReportId, company, lang: langCode });
-        } catch (err) {
-          return { status: 400, body: { error: err.message } };
+        let filename;
+        if (existingStored) {
+          pdfBytes = existingStored.content;
+          filename = existingStored.filename;
+        } else {
+          const pdfReportId = att.pdf_report_id || send.pdf_report_id || effectiveInvoicePdfReportId(db, rec);
+          if (!VALID_INVOICE_REPORTS.has(pdfReportId)) {
+            return { status: 400, body: { error: 'Invalid invoice report' } };
+          }
+          try {
+            pdfBytes = await generatePdf(db, rec, { pdfReportId, company, lang: langCode });
+          } catch (err) {
+            return { status: 400, body: { error: err.message } };
+          }
+          filename = safeInvoicePdfFilename(att.name || rec.name, rec.id);
+          pendingGeneratedPdf = { name: filename, bytes: pdfBytes };
+          generatedPdfContext = { pdfReportId, lang: langCode };
         }
         decodedAttachmentBytes += pdfBytes.length;
         if (decodedAttachmentBytes > MAX_SEND_ATTACHMENTS_BYTES) {
           return { status: 400, body: { error: 'Attachments exceed the 3 MB limit' } };
         }
-        const rawBase = String(att.name || rec.name || `invoice-${rec.id}`).replace(/\.html?$/i, '');
-        const filename = safeAttachmentFilename(rawBase.toLowerCase().endsWith('.pdf') ? rawBase : `${rawBase}.pdf`);
         smtpAttachments.push({
           filename,
           contentType: 'application/pdf',
@@ -309,6 +364,19 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
       }
     }
 
+    // The bytes are only staged here: they reach the blobs table in the transaction that commits the sent invoice.
+    let generatedInvoicePdfFile = null;
+    let pendingBlob = null;
+    if (pendingGeneratedPdf && blobs) {
+      pendingBlob = { id: randomBytes(16).toString('hex'), type: 'application/pdf', bytes: pendingGeneratedPdf.bytes };
+      generatedInvoicePdfFile = {
+        name: pendingGeneratedPdf.name,
+        type: 'application/pdf',
+        size: pendingGeneratedPdf.bytes.length,
+        blob: pendingBlob.id,
+      };
+    }
+
     const attMeta = smtpAttachments.map((a) => ({
       name: a.filename,
       type: a.contentType,
@@ -316,13 +384,21 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
     }));
     const attNote = attMeta.length ? `\nAttachments: ${attMeta.map((a) => a.name).join(', ')}` : '';
     const noteBody = `Sent by email to ${recipients.join(', ')}${subject ? ` — ${subject}` : ''}${attNote}`;
-    let next = write(db, model, rec.id, { is_move_sent: true });
+    const pdfWriteCtx = generatedInvoicePdfFile ? { invoicePdfToken: invoicePdfRewriteToken } : undefined;
+    let next = write(db, model, rec.id, {
+      is_move_sent: true,
+      ...(generatedInvoicePdfFile ? { invoice_pdf_report_file: generatedInvoicePdfFile } : {}),
+    }, pdfWriteCtx);
     next = postNote(next, model, rec.id, noteBody, null, attMeta.length ? { attachments: attMeta } : null);
     let validated;
     try {
-      validated = applyDiff(db, diffDb(db, next), effectiveWriteOpts);
+      validated = applyDiff(db, diffDb(db, next), generatedInvoicePdfFile ? { ...effectiveWriteOpts, invoicePdfToken: invoicePdfRewriteToken } : effectiveWriteOpts);
     } catch (err) {
       return preSmtpTransitionError(err);
+    }
+    if (generatedInvoicePdfFile) {
+      trustedSentDbs.add(validated);
+      if (generatedPdfContext) sentPdfContext.set(validated, generatedPdfContext);
     }
 
     await sendMail(cfg, {
@@ -332,7 +408,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
       html,
       ...(smtpAttachments.length ? { attachments: smtpAttachments } : {}),
     });
-    return { status: 200, body: { ok: true }, db: validated };
+    return { status: 200, body: { ok: true }, db: validated, ...(pendingBlob ? { pendingBlob } : {}) };
   }
 
   if (model === 'audit.report' && send && typeof send === 'object') {
@@ -629,27 +705,49 @@ export function reconcileFollowUp(current, snapshot, sent, opts, partnerId, comp
 /**
  * Store the result of a delivered email. The message is already out, so a concurrent edit of the document must not
  * turn the send into a failure: on a conflict only the "sent" note is recorded and the newer state is kept.
- * @returns {{db: object, notice?: string}}
+ * A generated invoice PDF is archived only when the live invoice is still the version it was rendered from;
+ * `keptBlob` is the staged PDF when the stored result references it (the caller writes it with that commit).
+ * @returns {{db: object, notice?: string, keptBlob?: {id: string, type: string, bytes: Buffer}}}
  */
-export function recordSent(current, snapshot, sent, opts, { document = null, reconcile = null } = {}) {
-  const diff = diffDb(snapshot, sent);
+export function recordSent(current, snapshot, sent, opts, { document = null, reconcile = null, pendingBlob = null } = {}) {
+  const applyOpts = trustedSentDbs.has(sent) ? { ...opts, invoicePdfToken: invoicePdfRewriteToken } : opts;
   const original = document?.model === 'account.move' ? read(snapshot, document.model, Number(document.id)) : null;
+  const sentMove = original ? read(sent, 'account.move', original.id) : null;
+  const issuingPdf = Boolean(pendingBlob) || (original != null && sentMove?.invoice_pdf_report_file?.blob !== original.invoice_pdf_report_file?.blob);
+  const pdfAtt = Array.isArray(document?.send?.attachments) ? document.send.attachments.find((a) => a?.kind === 'invoice_pdf') : null;
+  const pdfCtx = sentPdfContext.get(sent) ?? {
+    pdfReportId: pdfAtt?.pdf_report_id || document?.send?.pdf_report_id || null,
+    lang: document?.send?.lang || null,
+  };
+  const scopedCurrent = opts?.companies ? { ...current, records: restrictRecords(current, opts.companies).records } : current;
+  const stale = issuingPdf && original != null && invoicePdfFingerprint(scopedCurrent, original.id, pdfCtx) !== invoicePdfFingerprint(snapshot, original.id, pdfCtx);
+  const keep = (out) => {
+    const ref = document?.model === 'account.move' ? read(out.db, document.model, Number(document.id))?.invoice_pdf_report_file : null;
+    return pendingBlob && ref?.blob === pendingBlob.id ? { ...out, keptBlob: pendingBlob } : out;
+  };
+  const notesOnly = (notice) => {
+    const only = { ...snapshot, messages: sent.messages };
+    return { db: applyDiff(current, diffDb(snapshot, only), opts), notice };
+  };
+  if (stale) return notesOnly('The email was sent, but the invoice changed meanwhile, so its PDF was not stored.');
+  const diff = diffDb(snapshot, sent);
   if (original?.state === 'posted') {
     const rows = (diff.upserts['account.move'] ??= []);
     if (!rows.some((row) => row.id === original.id)) rows.push(read(sent, 'account.move', original.id));
     const base = ((diff.bases['account.move'] ??= {})[original.id] ??= {});
     base.state = original.state;
     base.is_move_sent = original.is_move_sent ?? null;
+    base.invoice_pdf_report_file = original.invoice_pdf_report_file ?? null;
   }
   try {
-    return { db: applyDiff(current, diff, opts) };
+    return keep({ db: applyDiff(current, diff, applyOpts) });
   } catch (e) {
     if (!(e instanceof ConflictError)) throw e;
     if (typeof reconcile === 'function') {
-      return reconcile(current, snapshot, sent, opts, e);
+      return keep(reconcile(current, snapshot, sent, applyOpts, e));
     }
-    const notesOnly = { ...snapshot, messages: sent.messages };
-    return { db: applyDiff(current, diffDb(snapshot, notesOnly), opts), notice: 'The email was sent, but the document changed meanwhile, so its status was left as it is.' };
+    const notes = { ...snapshot, messages: sent.messages };
+    return { db: applyDiff(current, diffDb(snapshot, notes), applyOpts), notice: 'The email was sent, but the document changed meanwhile, so its status was left as it is.' };
   }
 }
 

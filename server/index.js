@@ -31,7 +31,7 @@ import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
 import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
 import { handleVendorBillMail } from './vendorBillMailRoute.js';
-import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement } from './mail.js';
+import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement, withDocumentSendLock } from './mail.js';
 import { renderReportPdf } from './reportPdf.js';
 import { buildReportTable, REPORT_PDF_KINDS } from './reportTables.js';
 import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailtrack.js';
@@ -931,23 +931,31 @@ async function api(req, res, path) {
     const allowed = allowedFor(user);
     if (allowed && !allowed.has(model)) return send(res, 403, { error: `No access to ${model}` });
     let delivered = false;
+    // Captured before queueing: a restore that lands while this request waits for the document lock must still be seen.
+    const at = epoch;
     try {
       const baseUrl = baseUrlOf(req);
-      const snapshot = path.endsWith('statement') ? visibleDb(user, { models: false }) : scopeFor(user);
-      const at = epoch;
-      const out = path.endsWith('mailing')
-        ? await sendMailing(SMTP, storeFor(writeOptions(user, allowed), user.login, () => scopeFor(user)), body, baseUrl)
-        : path.endsWith('statement')
-          ? await sendCustomerStatement(SMTP, snapshot, body)
-          : path.endsWith('followup')
-          ? await sendFollowUp(SMTP, snapshot, user, { partnerId: body.partnerId, companyId: body.companyId, ...(body.joinInvoices !== undefined ? { joinInvoices: Boolean(body.joinInvoices) } : {}), ...(body.pendingLetter !== undefined ? { pendingLetter: Boolean(body.pendingLetter) } : {}) }, undefined, writeOptions(user, allowed))
-          : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user) });
-      delivered = Boolean(out.db);
-      if (!out.db) return send(res, out.status, out.body);
-      if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
-      const stored = recordSent(db, snapshot, out.db, writeOptions(user, allowed), { document: body, reconcile: out.reconcile });
-      commitDb(stored.db, { actor: user.login });
-      return send(res, out.status, stored.notice ? { ...out.body, message: stored.notice } : out.body);
+      const runMail = async () => {
+        if (at !== epoch) return send(res, 409, { error: RESTORED });
+        const snapshot = path.endsWith('statement') ? visibleDb(user, { models: false }) : scopeFor(user);
+        const out = path.endsWith('mailing')
+          ? await sendMailing(SMTP, storeFor(writeOptions(user, allowed), user.login, () => scopeFor(user)), body, baseUrl)
+          : path.endsWith('statement')
+            ? await sendCustomerStatement(SMTP, snapshot, body)
+            : path.endsWith('followup')
+            ? await sendFollowUp(SMTP, snapshot, user, { partnerId: body.partnerId, companyId: body.companyId, ...(body.joinInvoices !== undefined ? { joinInvoices: Boolean(body.joinInvoices) } : {}), ...(body.pendingLetter !== undefined ? { pendingLetter: Boolean(body.pendingLetter) } : {}) }, undefined, writeOptions(user, allowed))
+            : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user) });
+        delivered = Boolean(out.db);
+        if (!out.db) return send(res, out.status, out.body);
+        if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
+        const stored = recordSent(db, snapshot, out.db, writeOptions(user, allowed), { document: body, reconcile: out.reconcile, pendingBlob: out.pendingBlob });
+        // The generated PDF is written in the same transaction as the invoice that keeps its reference.
+        commitDb(stored.db, { actor: user.login, alongside: () => { if (stored.keptBlob) blobs.put(stored.keptBlob.type, stored.keptBlob.bytes, stored.keptBlob.id); } });
+        return send(res, out.status, stored.notice ? { ...out.body, message: stored.notice } : out.body);
+      };
+      return path === '/api/mail/document' && model === 'account.move'
+        ? await withDocumentSendLock(model, body.id, runMail)
+        : await runMail();
     } catch (e) {
       return send(res, 502, { error: delivered ? `The email was sent, but its status could not be recorded: ${e.message}` : `Email could not be sent: ${e.message}`, ...(delivered ? { delivered: true } : {}) });
     }

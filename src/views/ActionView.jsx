@@ -3,7 +3,7 @@ import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
 import { useEffect, useState } from 'react';
 import { canWriteModel, models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
-import { PagerButtons, readOptionalCols, SimulatedNote } from '../ui.jsx';
+import { PagerButtons, readOptionalCols, SimulatedNote, triggerFileDownload } from '../ui.jsx';
 import { commit, getDb, getUser, isServer, serverAction, useDb } from '../store.js';
 import { appOpen } from '../access.js';
 import { FollowUpBatchResultModal, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
@@ -206,6 +206,8 @@ export function ActionView({ leaf, base, params }) {
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
     .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
   const applyActionResult = (res) => {
+    if (res?.downloads) triggerFileDownload(res.downloads);
+    else if (res?.download) triggerFileDownload(res.download);
     if (res?.go) {
       if (res.db) commit(res.db);
       setSelected(new Set());
@@ -296,6 +298,8 @@ export function ActionView({ leaf, base, params }) {
       setSelected(new Set());
       if (res?.results && res?.summary) setBatchReport(res);
       if (res?.message) alert(t(res.message));
+      if (res?.downloads) triggerFileDownload(res.downloads);
+      else if (res?.download) triggerFileDownload(res.download);
       if (go) location.hash = go;
     } catch (e) {
       setWizard((w) => (w ? { ...w, error: t(e.message) } : null));

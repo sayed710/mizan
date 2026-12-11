@@ -148,6 +148,60 @@ export function validateVendorBillSourceFile(value, { fromAdapter = false } = {}
   };
 }
 
+export const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+export const INVOICE_PDF_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Normalize an invoice/attachment name into a valid `.pdf` basename accepted by `validateInvoicePdfFile`
+ * and SMTP attachments (no path separators, no `..`, stem truncated before appending `.pdf`).
+ * @param {unknown} rawName
+ * @param {string | number} [fallbackId]
+ * @returns {string}
+ */
+export function safeInvoicePdfFilename(rawName, fallbackId = 'doc') {
+  const withoutExt = String(rawName || '')
+    .trim()
+    .replace(/\.(html?|pdf)$/i, '');
+  const cleanStem = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 196)
+    .replace(/\.+$/g, '');
+  const fallbackStem = `invoice-${String(fallbackId ?? 'doc').replace(/[^A-Za-z0-9_-]+/g, '_') || 'doc'}`.slice(0, 196);
+  return `${cleanStem || fallbackStem}.pdf`;
+}
+
+/**
+ * Validate a stored/submitted `account.move.invoice_pdf_report_file`
+ * (`{ name, type: 'application/pdf', size, blob }`). Inline base64 `data` is rejected.
+ * @param {any} value
+ * @returns {{ ok: true, file: { name: string, type: string, size: number, blob: string } } | { ok: false, error: string }}
+ */
+export function validateInvoicePdfFile(value) {
+  if (!isPlainObject(value)) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  if (typeof value.name !== 'string' || !value.name || value.name !== value.name.trim()
+    || value.name.length > MAX_FILENAME_LEN || CONTROL_CHAR_RE.test(value.name)
+    || value.name.includes('/') || value.name.includes('\\') || value.name.includes('..') || value.name === '.') {
+    return { ok: false, error: 'File name must be a valid basename' };
+  }
+  if (value.type !== 'application/pdf') {
+    return { ok: false, error: 'Stored invoice PDF must have application/pdf MIME type' };
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 4 || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'type')
+    || !Object.hasOwn(value, 'size') || !Object.hasOwn(value, 'blob')) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  if (typeof value.blob !== 'string' || !BLOB_ID_RE.test(value.blob)
+    || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > INVOICE_PDF_MAX_BYTES) {
+    return { ok: false, error: 'Stored invoice PDF must be a valid PDF attachment' };
+  }
+  return { ok: true, file: { name: value.name, type: value.type, size: value.size, blob: value.blob } };
+}
+
 /**
  * Create an error tagged with HTTP status, machine code, and user-facing detail
  * while preserving the generic Error.message expected by direct callers.
