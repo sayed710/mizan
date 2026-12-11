@@ -23,7 +23,8 @@ import { today } from '../models/common.js';
 import { useDb } from '../store.js';
 import { lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
-import { money } from '../ui.jsx';
+import { money, unconfiguredMoney } from '../ui.jsx';
+import { findCompanyCurrencyRecord } from '../money.js';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
 import { CompanySelect, companyNegativeFormat, reportCompanyScope } from './reportCompany.jsx';
@@ -58,15 +59,19 @@ export function formatReportColumnValue(value, column = {}, options = {}) {
   return formatColumnValue(value, column, { lang: uiLang, ...options, negativeFormat, formatMonetary });
 }
 
+const reportMoney = (value, currency, negativeFormat) => currency
+  ? money(value, currency.name, currency, { negativeFormat })
+  : unconfiguredMoney(value, { negativeFormat });
+
 function RowCells({ values, columnMeta = null, variance, showVariance, showGrowth, growthDisplay, lineComparison, baseValue, unit, greenOnPositive, currency, negativeFormat = 'minus' }) {
-  const fmtMoney = (v) => money(v, currency?.name, currency, { negativeFormat });
+  const fmtMoney = (v) => reportMoney(v, currency, negativeFormat);
   return (
     <>
       {values.map((value, index) => {
         const col = columnMeta?.[index];
         const isNum = !col || NUMERIC_FIGURE_TYPES.has(col.figure_type ?? 'monetary');
         const text = col
-          ? formatReportColumnValue(value, col, { unit, negativeFormat, currency, currencyCode: currency?.name })
+          ? formatReportColumnValue(value, col, { unit, negativeFormat, currency, currencyCode: currency?.name, formatMonetary: fmtMoney })
           : (value == null ? '' : unit === 'decimals' ? fmtMoney(value) : formatScaledNumber(scaledReportAmount(value, unit), negativeFormat));
         return <td className={isNum ? 'num' : undefined} key={index}>{text}</td>;
       })}
@@ -409,11 +414,10 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
 
   const reportCompany = report.company_id ?? 1;
   const periodCompanyId = statementKind ? primaryCompanyId : reportCompany;
-  const currencyCompany = (companyDb.records['res.company'] ?? []).find((company) => company.id === periodCompanyId);
-  const currency = (companyDb.records['res.currency'] ?? []).find((item) => item.id === (currencyCompany?.currency_id ?? companyDb.settings?.base_currency_id));
+  const currency = findCompanyCurrencyRecord(companyDb, periodCompanyId);
   const activeCashBasis = Boolean(report.filter_cash_basis && cashBasis);
   const negativeFormat = companyNegativeFormat(companyDb, statementKind ? selectedCompany : reportCompany);
-  const fmtMoney = (v) => money(v, currency?.name, currency, { negativeFormat });
+  const fmtMoney = (v) => reportMoney(v, currency, negativeFormat);
   const fmtBudget = (v) => roundingUnit === 'decimals' ? fmtMoney(v) : formatScaledNumber(scaledReportAmount(v, roundingUnit), negativeFormat);
   const foreignVatFps = report.allow_foreign_vat
     ? (statementKind && selectedCompany === 'all'
@@ -683,7 +687,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null 
 
   const printCompany = isPrinting ? documentCompany(companyDb, { company_id: statementKind ? primaryCompanyId : reportCompany }) : null;
   const currencySymbol = currency?.symbol || currency?.name || '';
-  const unitLabel = ({ decimals: `.${currencySymbol}`, units: currencySymbol, thousands: `k${currencySymbol}`, millions: `M${currencySymbol}` })[roundingUnit];
+  const unitLabel = ({ decimals: currencySymbol ? `.${currencySymbol}` : '', units: currencySymbol, thousands: `k${currencySymbol}`, millions: `M${currencySymbol}` })[roundingUnit];
   if (data) data.unitLabel = unitLabel;
   const scopedCompanyIds = isPrinting
     ? targetCompanyIds(companyDb, { ...report, company_id: reportCompany }, group, { companyIds })

@@ -57,9 +57,18 @@ test('legacy branch actuals use owner reporting currency', async () => {
   const host = makeEl('div'); host.ownerDocument = globalThis.document;
   const root = createRoot(host);
   const props = (node) => node?.[Object.keys(node).find((key) => key.startsWith('__reactProps$'))];
+  const RealDate = globalThis.Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : ['2028-06-01T12:00:00Z'])); }
+    static now() { return new RealDate('2028-06-01T12:00:00Z').getTime(); }
+  };
   try {
     const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
     await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { id: created.id })));
+    const from = find(host, (node) => node.tagName === 'INPUT' && props(node)?.['aria-label'] === 'From');
+    await React.act(async () => props(from).onChange({ target: { value: period.from } }));
+    const to = find(host, (node) => node.tagName === 'INPUT' && props(node)?.['aria-label'] === 'To');
+    await React.act(async () => props(to).onChange({ target: { value: period.to } }));
     const groups = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Horizontal Group');
     await React.act(async () => props(groups).onChange({ target: { value: String(group.id) } }));
     const budgets = find(host, (node) => node.tagName === 'SELECT' && props(node)?.['aria-label'] === 'Budgets');
@@ -73,7 +82,7 @@ test('legacy branch actuals use owner reporting currency', async () => {
     await React.act(async () => props(revenueRow).onClick());
     const detail = find(host, (node) => node.tagName === 'TR' && node.textContent.includes(income.code));
     assert.ok(detail.textContent.includes('$200.00'), detail.textContent);
-  } finally { await React.act(async () => root.unmount()); }
+  } finally { await React.act(async () => root.unmount()); globalThis.Date = RealDate; }
   db = postEntry(db, { journal: 'MISC', company: branch.id, date: '2026-04-01', lines: [{ account_id: income.id, debit: 40 }, { account_id: cash.id, credit: 40 }] }).db;
   db = postEntry(db, { journal: 'MISC', company: branch.id, state: 'draft', date: '2026-05-01', lines: [{ account_id: income.id, credit: 40 }, { account_id: cash.id, debit: 40 }] }).db;
   const request = { report: 'configurable', reportId: created.id, companyIds: [1, branch.id], groupId: group.id, ...period, budgetIds: [`fin:${budget.id}`] };
@@ -99,6 +108,47 @@ test('grouped custom PDF accepts an owner foreign VAT position without widening 
 test('custom grouped PDF request carries the allowed company scope', () => {
   const source = readFileSync(new URL('./views/ConfigurableReport.jsx', import.meta.url), 'utf8');
   assert.match(source, /!statementKind && group \? \[reportCompany, \.\.\.companies\.map\(\(company\) => company\.id\)/);
+});
+
+test('a report with no company currency marks booked balances as unconfigured', async () => {
+  let db = seed();
+  db = { ...db, records: { ...db.records, 'account.move': [], 'account.move.line': [] } };
+  const income = account(db, 'income');
+  const cash = account(db, 'asset_cash');
+  db = postEntry(db, { journal: 'MISC', company: 1, date: '2026-03-01', lines: [{ account_id: income.id, credit: 100 }, { account_id: cash.id, debit: 100 }] }).db;
+  const created = create(db, 'account.report', { name: 'Unconfigured currency', company_id: 1, line_ids: [{ code: 'REV', name: 'Revenue', formula: 'type:income', sign: -1, foldable: true }] }); db = created.db;
+  db = create(db, 'account.report.column', { report_id: created.id, name: 'Balance', expression_label: 'balance', figure_type: 'monetary' }).db;
+  db = { ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((company) => company.id === 1 ? { ...company, currency_id: null } : company) } };
+  const report = db.records['account.report'].find((item) => item.id === created.id);
+  const pdf = buildReportTable(db, { report: 'configurable', reportId: created.id, companyId: 1, ...period });
+  const pdfRow = pdf.rows.find((row) => row.cells[0] === 'Revenue');
+  assert.ok(pdfRow.cells.some((cell) => String(cell).includes('100.00')));
+  assert.ok(!pdfRow.cells.some((cell) => /[$€]/.test(String(cell))));
+  const compared = compareConfigurableReport(db, report, [period], period, null, { companyIds: [1], reportingCompanyId: 1 });
+  const { configurableReportExportRows } = await import('./views/ConfigurableReport.jsx');
+  const spreadsheet = configurableReportExportRows(compared);
+  assert.ok(spreadsheet.find((row) => row[0].trim() === 'Revenue').some((cell) => Number(cell) === 100));
+  const { setupDom, find } = await import('./test-support/dom.js');
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const store = await import('./store.js');
+  await store.initStore(); await store.commit(db);
+  const host = makeEl('div'); host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const props = (node) => node?.[Object.keys(node).find((key) => key.startsWith('__reactProps$'))];
+  try {
+    const { ConfigurableReportPage } = await import('./views/ConfigurableReport.jsx');
+    await React.act(async () => root.render(React.createElement(ConfigurableReportPage, { id: created.id })));
+    await React.act(async () => props(find(host, (node) => node.tagName === 'INPUT' && props(node)?.['aria-label'] === 'From')).onChange({ target: { value: period.from } }));
+    await React.act(async () => props(find(host, (node) => node.tagName === 'INPUT' && props(node)?.['aria-label'] === 'To')).onChange({ target: { value: period.to } }));
+    const row = find(host, (node) => node.tagName === 'TR' && node.textContent.includes('Revenue'));
+    assert.ok(row.textContent.includes('100.00 (currency not configured)'), row.textContent);
+    assert.ok(!row.textContent.includes('$'), row.textContent);
+    await React.act(async () => props(row).onClick());
+    const detail = find(host, (node) => node.tagName === 'TR' && node.textContent.includes(income.code));
+    assert.ok(detail.textContent.includes('currency not configured'), detail.textContent);
+  } finally { await React.act(async () => root.unmount()); }
 });
 
 test('fixed adjustments do not invent account-level budget details', () => {
