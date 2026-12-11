@@ -576,8 +576,10 @@ function closingLineIdentity(line) {
 
 function normalizeClosingRef(key) {
   try {
-    const [moveId, identity] = JSON.parse(key);
-    return JSON.stringify([moveId, closingLineIdentity(JSON.parse(identity))]);
+    const [moveId, identity, occurrence] = JSON.parse(key);
+    const normalized = [moveId, closingLineIdentity(JSON.parse(identity))];
+    if (occurrence != null) normalized.push(occurrence);
+    return JSON.stringify(normalized);
   } catch { return key; }
 }
 
@@ -1816,27 +1818,46 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
       .find((move) => move?.state === 'posted' && (move.company_id ?? 1) === companyId)
     : null;
   const ref = (line) => {
-    return JSON.stringify([line.move_id, closingLineIdentity(JSON.parse(line.line_identity))]);
+    const identity = closingLineIdentity(JSON.parse(line.line_identity));
+    const preceding = (read(db, 'account.move', line.move_id)?.line_ids ?? []).slice(0, line.line_index);
+    const occurrence = preceding.filter((item) => closingLineIdentity(item) === identity).length;
+    return JSON.stringify([line.move_id, identity, occurrence]);
   };
-  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? new Set(ownClosing.tax_closing_lines.map(normalizeClosingRef)) : null;
-  const covered = new Set();
+  const referenceIndex = () => ({ exact: new Set(), legacy: new Map() });
+  const addReference = (index, raw) => {
+    const key = normalizeClosingRef(raw);
+    try {
+      if (JSON.parse(key).length === 2) {
+        index.legacy.set(key, (index.legacy.get(key) ?? 0) + 1);
+        return;
+      }
+    } catch { /* Preserve malformed references without interpreting them. */ }
+    index.exact.add(key);
+  };
+  const ownRefs = Array.isArray(ownClosing?.tax_closing_lines) ? referenceIndex() : null;
+  if (ownRefs) ownClosing.tax_closing_lines.forEach((key) => addReference(ownRefs, key));
+  const covered = referenceIndex();
   const legacyPeriods = [];
   for (const other of db.records['account.return'] ?? []) {
     if (other.id === ret.id) continue;
     for (const id of other.closing_move_ids ?? []) {
       const move = read(db, 'account.move', id);
       if (!move || move.state !== 'posted' || move.tax_return_id !== other.id || (move.company_id ?? 1) !== companyId) continue;
-      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => covered.add(normalizeClosingRef(key)));
+      if (Array.isArray(move.tax_closing_lines)) move.tax_closing_lines.forEach((key) => addReference(covered, key));
       else legacyPeriods.push(other);
     }
   }
+  const hasRef = (refs, line) => {
+    const key = JSON.parse(ref(line));
+    return refs.exact.has(JSON.stringify(key)) || key[2] < (refs.legacy.get(JSON.stringify(key.slice(0, 2))) ?? 0);
+  };
   const isLegacyOwnClosing = Boolean(ownClosing && !Array.isArray(ownClosing.tax_closing_lines));
   const coveredByLegacyPeriod = (line) => legacyPeriods.some((period) =>
     (line.taxable_supply_date || line.date) >= period.date_from && (line.taxable_supply_date || line.date) <= period.date_to);
   const available = (line) => {
-    if (ownRefs) return ownRefs.has(ref(line));
+    if (ownRefs) return hasRef(ownRefs, line);
     if (isLegacyOwnClosing) return true;
-    return !covered.has(ref(line))
+    return !hasRef(covered, line)
       && !coveredByLegacyPeriod(line);
   };
   const itemScope = isLegacyOwnClosing
@@ -1894,7 +1915,7 @@ function closingPeriodCalculation(db, ret, companyId, resolvedType = null, { use
         && !line.is_closing
         && !line.is_tax_closing
         && !line.is_tax_payment
-        && !covered.has(ref(line))
+        && !hasRef(covered, line)
         && !(isItemClosable(line) && coveredByLegacyPeriod(line))
         && !sourceLineSet.has(ref(line))
       ));

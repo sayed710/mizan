@@ -1323,6 +1323,101 @@ test('a filed advance on a partial bank booking survives further reconciliation 
   assert.throws(() => applyDiff(db, diffDb(db, forged), { author: 'acct', isAdmin: false }), /Posted entries/i);
 });
 
+test('equal partial bank advances are each offset once after filing, locally and through sync', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-EQUAL-ADV', country: 'Egypt' });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  const advance = create(db, 'account.account', { name: 'Equal bank advance', code: '115712', account_type: 'asset_current', company_id: 1 });
+  db = write(advance.db, 'account.return.type', type.id, { advance_tax_payment_account_id: advance.id });
+  const bank = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  const statement = create(db, 'account.bank.statement.line', { journal_id: bank.id, company_id: 1, date: '2026-02-15', payment_ref: 'Equal advance', amount: -100, counterpart_account_id: advance.id });
+  const firstBooking = bookToAccount(statement.db, read(statement.db, 'account.bank.statement.line', statement.id), { amount: 50 }).db;
+  db = applyDiff(statement.db, diffDb(statement.db, firstBooking), { author: 'acct', isAdmin: false });
+  const q1 = create(db, 'account.return', { name: 'Equal Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  const reviewed = reviewWithSupervisedAnomalies(q1.db, q1.id);
+  const filed = submitReturn(reviewed, q1.id);
+  db = applyDiff(reviewed, diffDb(reviewed, filed), { author: 'acct', isAdmin: false });
+  const completed = bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db;
+  const synced = applyDiff(db, diffDb(db, completed), { author: 'acct', isAdmin: false });
+  for (const candidate of [completed, synced]) {
+    const q2 = create(candidate, 'account.return', { name: 'Equal Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+    assert.equal(closableTaxPayable(q2.db, read(q2.db, 'account.return', q2.id)), -50);
+    const submitted = submitReturn(reviewWithSupervisedAnomalies(q2.db, q2.id), q2.id);
+    const q3 = create(submitted, 'account.return', { name: 'Equal Q3', type_id: type.id, company_id: 1, date_from: '2026-07-01', date_to: '2026-09-30' });
+    assert.equal(closableTaxPayable(q3.db, read(q3.db, 'account.return', q3.id)), 0);
+    const reset = resetReturnToDraft(submitted, q2.id);
+    const resetSync = applyDiff(submitted, diffDb(submitted, reset), { author: 'acct', isAdmin: false });
+    assert.equal(closableTaxPayable(reset, read(reset, 'account.return', q2.id)), -50);
+    assert.equal(closableTaxPayable(resetSync, read(resetSync, 'account.return', q2.id)), -50);
+  }
+});
+
+test('legacy closing references cover exactly their recorded number of equal advances', () => {
+  for (const count of [1, 2]) {
+    let db = write(seed(), 'res.company', 1, { vat: 'EG-LEGACY-COUNT', country: 'Egypt' });
+    const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+    const advance = create(db, 'account.account', { name: 'Legacy advance', code: '115713', account_type: 'asset_current', company_id: 1 });
+    db = write(advance.db, 'account.return.type', type.id, { advance_tax_payment_account_id: advance.id });
+    const bank = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+    const statement = create(db, 'account.bank.statement.line', { journal_id: bank.id, company_id: 1, date: '2026-02-15', payment_ref: 'Legacy equal', amount: -100, counterpart_account_id: advance.id });
+    db = bookToAccount(statement.db, read(statement.db, 'account.bank.statement.line', statement.id), { amount: 50 }).db;
+    if (count === 2) db = bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db;
+    const q1 = create(db, 'account.return', { name: 'Legacy Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+    db = submitReturn(reviewWithSupervisedAnomalies(q1.db, q1.id), q1.id);
+    const closingId = read(db, 'account.return', q1.id).closing_move_ids[0];
+    db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((move) => move.id === closingId
+      ? { ...move, tax_closing_lines: move.tax_closing_lines.map((key) => JSON.stringify(JSON.parse(key).slice(0, 2))) } : move) } };
+    assert.equal(read(db, 'account.move', closingId).tax_closing_lines.length, count);
+    const completed = count === 1 ? bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db : db;
+    const synced = count === 1 ? applyDiff(db, diffDb(db, completed), { author: 'acct', isAdmin: false }) : completed;
+    for (const candidate of [completed, synced]) {
+      const q2 = create(candidate, 'account.return', { name: 'Legacy Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+      assert.equal(closableTaxPayable(q2.db, read(q2.db, 'account.return', q2.id)), count === 1 ? -50 : 0);
+      const reviewed = reviewWithSupervisedAnomalies(q2.db, q2.id);
+      const filed = submitReturn(reviewed, q2.id);
+      const filedSync = applyDiff(reviewed, diffDb(reviewed, filed), { author: 'acct', isAdmin: false });
+      for (const result of [filed, filedSync]) {
+        const q3 = create(result, 'account.return', { name: 'Legacy Q3', type_id: type.id, company_id: 1, date_from: '2026-07-01', date_to: '2026-09-30' });
+        assert.equal(closableTaxPayable(q3.db, read(q3.db, 'account.return', q3.id)), 0);
+      }
+    }
+  }
+});
+
+test('equal foreign-currency bank advances offset once locally and through sync', () => {
+  let db = write(seed(), 'res.company', 1, { vat: 'EG-FX-ADV', country: 'Egypt' });
+  const eur = search(db, 'res.currency').find((currency) => currency.name === 'EUR');
+  db = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.8 }] });
+  const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
+  const advance = create(db, 'account.account', { name: 'Foreign advance', code: '115714', account_type: 'asset_current', company_id: 1 });
+  db = write(advance.db, 'account.return.type', type.id, { advance_tax_payment_account_id: advance.id });
+  const bank = search(db, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
+  db = write(db, 'account.journal', bank.id, { currency_id: eur.id });
+  const statement = create(db, 'account.bank.statement.line', { journal_id: bank.id, company_id: 1, date: '2026-02-15', payment_ref: 'FX equal', amount: -100, counterpart_account_id: advance.id });
+  const booked = read(statement.db, 'account.bank.statement.line', statement.id);
+  const first = bookToAccount(statement.db, booked, { amount: booked.open_amount / 2 }).db;
+  db = applyDiff(statement.db, diffDb(statement.db, first), { author: 'acct', isAdmin: false });
+  const q1 = create(db, 'account.return', { name: 'FX Q1', type_id: type.id, company_id: 1, date_from: '2026-01-01', date_to: '2026-03-31' });
+  const reviewed = reviewWithSupervisedAnomalies(q1.db, q1.id);
+  const filed = submitReturn(reviewed, q1.id);
+  db = applyDiff(reviewed, diffDb(reviewed, filed), { author: 'acct', isAdmin: false });
+  const moveId = read(db, 'account.bank.statement.line', statement.id).bank_move_id;
+  const consumed = read(db, 'account.move', moveId).line_ids.find((line) => line.account_id === advance.id);
+  assert.equal(consumed.currency_id, eur.id);
+  assert.equal(consumed.amount_currency, 50);
+  const completed = bookToAccount(db, read(db, 'account.bank.statement.line', statement.id)).db;
+  const synced = applyDiff(db, diffDb(db, completed), { author: 'acct', isAdmin: false });
+  for (const candidate of [completed, synced]) {
+    const q2 = create(candidate, 'account.return', { name: 'FX Q2', type_id: type.id, company_id: 1, date_from: '2026-04-01', date_to: '2026-06-30' });
+    assert.equal(closableTaxPayable(q2.db, read(q2.db, 'account.return', q2.id)), -consumed.debit);
+    const submitted = submitReturn(reviewWithSupervisedAnomalies(q2.db, q2.id), q2.id);
+    const q3 = create(submitted, 'account.return', { name: 'FX Q3', type_id: type.id, company_id: 1, date_from: '2026-07-01', date_to: '2026-09-30' });
+    assert.equal(closableTaxPayable(q3.db, read(q3.db, 'account.return', q3.id)), 0);
+    const reset = resetReturnToDraft(submitted, q2.id);
+    const syncedReset = applyDiff(submitted, diffDb(submitted, reset), { author: 'acct', isAdmin: false });
+    assert.equal(closableTaxPayable(syncedReset, read(syncedReset, 'account.return', q2.id)), -consumed.debit);
+  }
+});
+
 test('a legacy closing does not turn cleared input tax into an advance on the next return', () => {
   let db = write(seed(), 'res.company', 1, { vat: 'EG-LEGACY-INPUT', country: 'Egypt' });
   const type = search(db, 'account.return.type').find((r) => r.name === 'VAT Return' && (r.company_id ?? 1) === 1);
