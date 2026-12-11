@@ -6,6 +6,16 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
+import { recordReadableBy, visibleTo } from './company-visibility.js';
+import {
+  finalizeWriteProperties,
+  onchangePropertiesForParent,
+  prepareCreateProperties,
+  propertiesGuard,
+  propertyListFields,
+  propertyReferencesTarget,
+  propertySearchText,
+} from './properties.js';
 
 export const emptyDb = () => ({ records: {}, seq: {}, messages: [], settings: { company: 'My Company', currency: 'USD', currency_unit: 'Dollars', currency_unit_currency: 'USD', invoice_cash_rounding_enabled: false } });
 
@@ -187,14 +197,14 @@ export function create(db, model, vals, ctx = undefined) {
   const prepared = models[model].prepareCreate?.(db, vals);
   if (prepared) ({ db, vals } = prepared);
   const id = nextId(db, model);
-  const rec = {
+  const rec = prepareCreateProperties(db, model, {
     ...(models[model].defaults?.(id) ?? {}),
     ...(SHARED_MODELS.has(model) ? {} : { company_id: activeCompany ?? 1 }),
     ...(models[model].createDefaults?.(db, vals) ?? {}),
     ...stripComputed(model, vals),
     id,
-  };
-  const err = validate(model, rec, db, true) ?? models[model].guard?.(db, null, rec, ctx, vals);
+  }, vals);
+  const err = validate(model, rec, db, true) ?? propertiesGuard(db, model, null, rec, ctx) ?? models[model].guard?.(db, null, rec, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, rec);
   const res = {
@@ -428,8 +438,11 @@ function writeValues(db, model, before, vals) {
       .flatMap((k) => Object.entries(models[model].onchange?.({ ...before, ...onchangeInput }, k, db, { previous: before }) ?? {}))
       .filter(([k]) => !(k in onchangeInput)),
   );
-  const clean = { ...base, ...stripComputed(model, derived) };
-  const finalClean = models[model].finalizeWrite?.(db, clean, before) ?? clean;
+  const cleanBase = { ...base, ...stripComputed(model, derived) };
+  const propDerived = onchangePropertiesForParent(db, model, before, { ...before, ...cleanBase }, Object.keys(onchangeInput), vals);
+  const clean = { ...cleanBase, ...propDerived };
+  const modelFinalClean = models[model].finalizeWrite?.(db, clean, before) ?? clean;
+  const finalClean = finalizeWriteProperties(db, model, modelFinalClean, before, vals);
   return { after: { ...before, ...finalClean }, clean: finalClean };
 }
 
@@ -438,7 +451,7 @@ function prepareWrite(db, model, before, vals, ctx = undefined) {
   const prepared = models[model].prepareWrite?.(db, vals, before);
   if (prepared) ({ db, vals } = prepared);
   const result = writeValues(db, model, before, vals);
-  const err = validate(model, result.after, db, false, before) ?? models[model].guard?.(db, before, result.after, ctx, vals);
+  const err = validate(model, result.after, db, false, before) ?? propertiesGuard(db, model, before, result.after, ctx) ?? models[model].guard?.(db, before, result.after, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, result.after);
   return { ...result, db, vals };
@@ -474,7 +487,7 @@ export function writeManyAtomic(db, model, updates) {
   }
   let next = { ...db, records: { ...db.records, [model]: list.map((record) => changes.get(record.id)?.after ?? record) } };
   for (const { before, after, vals } of changes.values()) {
-    const error = validate(model, after, next, false, before) ?? models[model].guard?.(next, before, after, undefined, vals);
+    const error = validate(model, after, next, false, before) ?? propertiesGuard(next, model, before, after, undefined) ?? models[model].guard?.(next, before, after, undefined, vals);
     if (error) throw new Error(error);
     checkDeclared(model, after);
   }
@@ -520,28 +533,62 @@ export const postNotes = (db, notes) => (notes.length
 /**
  * The first record that still points at one of `ids` of `model` (a many2one, or a many2one inside one2many lines),
  * described for an error message, or null. Records being deleted themselves don't count.
+ * When `ctx` restricts companies or readable models, hidden references never disclose record names.
  */
-export function referenceTo(db, model, ids) {
+export function referenceTo(db, model, ids, ctx = null) {
   const drop = new Set(ids);
+  let hiddenCompany = false;
+  let hiddenModel = false;
+  const formatHit = (source, rec) => {
+    if (ctx?.companies && !visibleTo(ctx.companies, source, rec, db)) {
+      hiddenCompany = true;
+      return null;
+    }
+    if (!recordReadableBy(ctx, source, rec, db)) {
+      hiddenModel = true;
+      return null;
+    }
+    return `${models[source].label} ${rec.name ?? `#${rec.id}`}`;
+  };
   if (model === 'account.analytic.account') {
-    const line = (db.records['account.analytic.line'] ?? []).find((item) => Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id)));
-    if (line) return `${models['account.analytic.line'].label} ${line.name ?? `#${line.id}`}`;
+    for (const item of db.records['account.analytic.line'] ?? []) {
+      if (Object.values(item.plan_accounts ?? {}).some((id) => drop.has(id))) {
+        const shown = formatHit('account.analytic.line', item);
+        if (shown) return shown;
+      }
+    }
   }
   for (const [source, def] of Object.entries(models)) {
+    const hasPropRefs = Object.values(def.fields).some((f) => f.type === 'properties' || f.type === 'properties_definition');
+    if (hasPropRefs) {
+      for (const r of db.records[source] ?? []) {
+        if (!(source === model && drop.has(r.id)) && propertyReferencesTarget(db, source, r, model, drop)) {
+          const shown = formatHit(source, r);
+          if (shown) return shown;
+        }
+      }
+    }
     for (const [key, f] of Object.entries(def.fields)) {
       const direct = f.type === 'many2one' && f.relation === model && !f.compute;
       const multiple = f.type === 'many2many' && f.relation === model && !f.compute;
       const sub = f.type === 'one2many' && f.fields ? Object.keys(f.fields).filter((k) => ['many2one', 'many2many'].includes(f.fields[k].type) && f.fields[k].relation === model) : [];
       if (!direct && !multiple && !sub.length) continue;
-      const hit = (db.records[source] ?? []).find((r) => !(source === model && drop.has(r.id))
-        && (direct ? drop.has(r[key]) : multiple ? (r[key] ?? []).some((id) => drop.has(id)) : Array.isArray(r[key]) && r[key].some((l) => sub.some((k) => Array.isArray(l?.[k]) ? l[k].some((id) => drop.has(id)) : drop.has(l?.[k])))));
-      if (hit) return `${def.label} ${hit.name ?? `#${hit.id}`}`;
+      for (const r of db.records[source] ?? []) {
+        if (source === model && drop.has(r.id)) continue;
+        const matched = direct ? drop.has(r[key]) : multiple ? (r[key] ?? []).some((id) => drop.has(id)) : Array.isArray(r[key]) && r[key].some((l) => sub.some((k) => Array.isArray(l?.[k]) ? l[k].some((id) => drop.has(id)) : drop.has(l?.[k])));
+        if (matched) {
+          const shown = formatHit(source, r);
+          if (shown) return shown;
+        }
+      }
     }
   }
+  if (hiddenCompany) return 'a record in another company';
+  if (hiddenModel) return 'another record';
   return null;
 }
 
-export function unlink(db, model, ids) {
+export function unlink(db, model, ids, ctx = null) {
   assertWritable(model);
   const drop = new Set(ids);
   const afterDeleteDb = model === 'account.account'
@@ -566,7 +613,7 @@ export function unlink(db, model, ids) {
   };
   const result = removed.reduce((acc, r) => models[model].onUnlink?.(acc, r) ?? acc, next);
   // Checked after onUnlink, so records it removes along with these don't block the delete.
-  const used = referenceTo(result, model, ids);
+  const used = referenceTo(result, model, ids, ctx);
   if (used) throw new Error(`This record is still used by ${used}; archive it instead`);
   return result;
 }
@@ -644,7 +691,8 @@ export function groupLabel(db, field, key) {
  * @returns {{key: any, label: string, records: object[]}[]}
  */
 export function groupRecords(db, model, records, name, context = {}) {
-  const field = models[model].fields[name] ?? (model === 'account.analytic.line' && analyticPlanField(db, name));
+  const field = models[model].fields[name] ?? (model === 'account.analytic.line' ? analyticPlanField(db, name) : null) ?? propertyListFields(db, model)[name];
+  if (!field) return records.length ? [{ key: false, label: 'None', records: [...records] }] : [];
   const isStageRel = field.type === 'many2one' && ['crm.stage', 'project.task.type'].includes(field.relation);
   let stageList = isStageRel
     ? (db?.records?.[field.relation] ?? []).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)
@@ -753,6 +801,7 @@ export function matches(db, model, rec, terms, searchFields = null, extraFields 
         return relationText(f.relation, Array.isArray(rec[k]) ? rec[k] : [], true);
       }
       if (f.type === 'tags') return (rec[k] ?? []).join(' ');
+      if (f.type === 'properties') return propertySearchText(db, model, k, rec);
       if (explicitSearch && (f.type === 'date' || f.type === 'datetime')) return String(rec[k] ?? '');
       if (explicitSearch && ['monetary', 'float', 'integer'].includes(f.type)) {
         const val = f.compute ? f.compute(rec, db) : rec[k];

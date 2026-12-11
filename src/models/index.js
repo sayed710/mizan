@@ -951,6 +951,16 @@ export function canWriteModel(user, model, { server = false } = {}) {
   return !server || user?.isAdmin === true;
 }
 
+/** Whether `user` has edit rights on a parent model (e.g. to edit property definitions from a child form). */
+export function canEditPropertyDefinitions(user, parentModel, { server = false } = {}) {
+  if (!models[parentModel] || models[parentModel].readonly) return false;
+  if (!canWriteModel(user, parentModel, { server })) return false;
+  if (user && user.isAdmin !== true && Array.isArray(user.apps) && user.apps.length > 0) {
+    return writableModelsForApps(user.apps).has(parentModel) && !readOnlyForApps(user.apps)?.has(parentModel);
+  }
+  return true;
+}
+
 /**
  * Models a user restricted to `appIds` may write for a specific diff: extends writable models
  * with narrowly scoped models (such as validated follow-up SMS campaigns/traces for accounting users).

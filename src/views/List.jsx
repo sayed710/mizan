@@ -230,6 +230,9 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
           </td>
         </tr>];
     }
+    if (!fields[levels[0]] && !models[model].fields[levels[0]] && !(model === 'account.analytic.line' && /^analytic_plan_\d+$/.test(levels[0]))) {
+      return groupRows(recs, levels.slice(1), path, depth);
+    }
     return groupRecords(db, model, recs, levels[0])
       .filter((g) => g.records.length)
       .flatMap((g) => {
