@@ -754,8 +754,10 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
         const candidates = expected.map((line, i) => ({ line, i })).filter(({ line, i }) => !usedExpected.has(i)
           && line.account_id === bl.account_id && line.tax_id === bl.tax_id && tagKey(line.tax_tag_ids) === blTags
           && matches.some(({ g }) => g.tax_group_id === line.tax_group_id));
+        const baseMatches = bl.tax_base != null ? candidates.filter(({ line }) => line.tax_base != null && companyRound(line.tax_base) === companyRound(bl.tax_base)) : [];
+        const baseGroups = new Set(baseMatches.map(({ line }) => line.tax_group_id));
         const exact = candidates.find(({ line }) => docRound(!foreign ? creditSign * ((Number(line.credit) || 0) - (Number(line.debit) || 0)) : creditSign * -(Number(line.amount_currency) || 0)) === docAmt);
-        const choice = exact ?? (candidates.length === 1 ? candidates[0] : null);
+        const choice = (baseGroups.size === 1 ? baseMatches[0] : null) ?? exact ?? (candidates.length === 1 ? candidates[0] : null);
         if (choice) {
           usedExpected.add(choice.i);
           idx = matches.find(({ g }) => g.tax_group_id === choice.line.tax_group_id)?.i;
@@ -858,6 +860,11 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
     companyCurrency: hasCompany ? own : null,
     rate: hasCompany ? 1 / effRate : null,
   };
+}
+
+/** Whether a posted invoice has a booked receivable or payable for its display total. */
+export function hasBookedInvoiceTotals(db, move) {
+  return Boolean(db && move?.state === 'posted' && (move.line_ids ?? []).some((line) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', line.account_id)?.account_type)));
 }
 
 /**

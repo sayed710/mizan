@@ -1,6 +1,6 @@
 // Shared invoice print & PDF formatting helpers used by both PrintDoc.jsx and server/invoicePdf.js.
 import { companyRoundingMethod, subtotal, total } from './common.js';
-import { invoiceTaxDisplayGroups } from './ledger.js';
+import { hasBookedInvoiceTotals, invoiceTaxDisplayGroups, invoiceTaxTotals } from './ledger.js';
 import { amountInWords } from './payments.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
 import { documentCurrency, roundCurrency } from '../money.js';
@@ -121,7 +121,7 @@ export function preparePrintInvoiceLines(lines = [], { db = null, move = null, c
  */
 export function invoiceTotalInWords(db, move, company, lang = 'en') {
   if (!company?.display_invoice_amount_total_words || !move) return null;
-  const rawTotal = move.amount_total ?? (db ? total(move, db) : null);
+  const rawTotal = (hasBookedInvoiceTotals(db, move) ? invoiceTaxTotals(db, move)?.total : null) ?? move.amount_total ?? (db ? total(move, db) : null);
   if (rawTotal == null || !Number.isFinite(Number(rawTotal))) return null;
   let currency;
   try {

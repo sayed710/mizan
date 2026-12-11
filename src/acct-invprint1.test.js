@@ -50,7 +50,7 @@ const sendDocument = async (cfg, db, user, payload, opts) => {
   if (out.pendingBlob) opts.blobs.put(out.pendingBlob.type, out.pendingBlob.bytes, out.pendingBlob.id);
   return out;
 };
-const { generateInvoicePdf } = await import('../server/invoicePdf.js');
+const { generateInvoicePdf, invoicePdfFingerprint, resolveInvoicePdfQr } = await import('../server/invoicePdf.js');
 const { openInstallments } = await import('./models/finance.js');
 const downloadMoves = salesInvoiceView.listActions.find((a) => a.label === 'Download').run;
 const reactProps = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
@@ -2251,9 +2251,9 @@ test('posted tax group snapshots retain booked identity, including legacy journa
 });
 
 test('posted tax detail and totals survive a company rounding method change', async () => {
-  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line', display_invoice_amount_total_words: true });
   const { partner, saleJournal, revAcc } = findFixtures(db, 1);
-  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', qr_code_method: 'zatca', invoice_line_ids: [
     { name: 'A', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
     { name: 'B', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
   ] }, { company_id: 1 });
@@ -2271,11 +2271,104 @@ test('posted tax detail and totals survive a company rounding method change', as
   assert.equal(totals.total, 0.12);
   assert.equal(refreshed.amount_total, 0.11);
   assert.equal(totals.rounding_amount, 0);
+  const payload = invoiceQrPayload(invoiceQrSettingsForCompany(db, read(db, 'res.company', 1), refreshed), read(db, 'res.company', 1), refreshed, null, db);
+  const data = Buffer.from(payload, 'base64');
+  const fields = {};
+  for (let pos = 0; pos < data.length;) { const tag = data[pos++]; const length = data[pos++]; fields[tag] = data.subarray(pos, pos + length).toString('utf8'); pos += length; }
+  assert.equal(fields[4], '0.12');
+  assert.equal(fields[5], '0.02');
   assert.deepEqual(read(db, 'account.move', inv.id).line_ids, journal);
   await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => {
     assert.match(find(host, (n) => n.className === 'grand').textContent, /0\.12/);
   });
   const html = await renderPrintHtml(db, 'account.move', inv.id);
   assert.match(html, /class="grand"[^>]*><dt>[^<]*<\/dt><dd>[^<]*0\.12/);
-  assert.ok(extractPdfActualTexts(await generateInvoicePdf(db, refreshed)).includes('0.12'));
+  const words = amountInWords(0.12, read(db, 'res.currency', refreshed.currency_id ?? read(db, 'res.company', 1).currency_id), { lang: 'en' });
+  assert.ok(html.includes(words));
+  const pdfText = extractPdfActualTexts(await generateInvoicePdf(db, refreshed));
+  assert.ok(pdfText.includes('0.12'));
+  assert.ok(pdfText.includes(words));
+  assert.equal(JSON.parse(invoicePdfFingerprint(db, inv.id)).totalWords, words);
+  assert.equal(resolveInvoicePdfQr(db, refreshed).qrPayload, payload);
+  const draftDb = resetMove(db, inv.id).db;
+  const draft = read(draftDb, 'account.move', inv.id);
+  assert.equal(draft.state, 'draft');
+  assert.equal(invoiceQrPayload(invoiceQrSettingsForCompany(draftDb, read(draftDb, 'res.company', 1), draft), read(draftDb, 'res.company', 1), draft, null, draftDb), null);
+  assert.equal(invoiceTotalInWords(draftDb, draft, read(draftDb, 'res.company', 1)), amountInWords(0.11, read(draftDb, 'res.currency', draft.currency_id ?? read(draftDb, 'res.company', 1).currency_id), { lang: 'en' }));
+});
+
+test('legacy tax snapshots retain groups when reconstructed amounts cross after rounding changes', async () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const { partner, saleJournal, revAcc } = findFixtures(db, 1);
+  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
+  const oldGroup = create(db, 'account.tax.group', { name: 'Old VAT', sequence: 10 });
+  const newGroup = create(oldGroup.db, 'account.tax.group', { name: 'New VAT', sequence: 20 });
+  const tax = create(newGroup.db, 'account.tax', { name: 'Snapshot VAT', amount: 10, type_tax_use: 'sale', tax_group_id: oldGroup.id, ...defaultTaxRepartitionLines(taxAcc.id) });
+  db = tax.db;
+  const before = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  db = write(db, 'account.tax', tax.id, { tax_group_id: newGroup.id });
+  const after = taxSnapshot(read(db, 'account.tax', tax.id), db);
+  const line = (snapshot) => ({ name: 'Small', account_id: revAcc.id, qty: 1, price_unit: 0.05, ...snapshot });
+  const inv = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, invoice_date: '2026-06-15', invoice_line_ids: [line(before), line(before), line(after), line(after), line(after)] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  const posted = read(db, 'account.move', inv.id);
+  const legacyLines = posted.line_ids.map(({ tax_group_id: _group, ...item }) => item);
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: legacyLines } : m) } };
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const legacy = read(db, 'account.move', inv.id);
+  assert.deepEqual(invoiceTaxTotals(db, legacy).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.02], ['New VAT', 0.03]]);
+  const forgedLines = legacy.line_ids.map((l) => l.tax_id === tax.id && !l.tax_grid_base ? { ...l, tax_base: 999 } : l);
+  assert.throws(() => write(db, 'account.move', inv.id, { line_ids: forgedLines }), /posted|edit|draft/i);
+  const forged = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === inv.id ? { ...m, line_ids: forgedLines } : m) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { user: read(db, 'res.users', 1) }), /posted|edit|draft/i);
+  await mountComponent(db, React.createElement(FormView, { leaf: { key: 'invoices', model: 'account.move', ...salesInvoiceView }, id: inv.id, base: '#/accounting/invoices', params: new URLSearchParams('view=form') }), async ({ host }) => {
+    assert.match(host.textContent, /Old VAT.*0\.02.*New VAT.*0\.03/);
+  });
+  const html = await renderPrintHtml(db, 'account.move', inv.id);
+  assert.match(html, /Old VAT<\/dt><dd>[^<]*0\.02/);
+  assert.match(html, /New VAT<\/dt><dd>[^<]*0\.03/);
+  const pdf = extractPdfActualTexts(await generateInvoicePdf(db, legacy));
+  assert.match(pdf, /Old VAT[\s\S]*0\.02[\s\S]*New VAT[\s\S]*0\.03/);
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line' });
+  const { foreignCur } = foreignFixtures(db);
+  const credit = create(db, 'account.move', { move_type: 'out_refund', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id, invoice_currency_rate: 2, invoice_date: '2026-06-15', invoice_line_ids: [line(before), line(before), line(after), line(after), line(after)] }, { company_id: 1 });
+  db = postMove(credit.db, credit.id);
+  const creditMove = read(db, 'account.move', credit.id);
+  const legacyCreditLines = creditMove.line_ids.map(({ tax_group_id: _group, ...item }) => item);
+  db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => m.id === credit.id ? { ...m, line_ids: legacyCreditLines } : m) } };
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  assert.deepEqual(invoiceTaxTotals(db, read(db, 'account.move', credit.id)).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.02], ['New VAT', 0.03]]);
+  const reset = resetMove(db, credit.id).db;
+  assert.deepEqual(invoiceTaxTotals(reset, read(reset, 'account.move', credit.id)).subtotals.flatMap((s) => s.groups.map((g) => [g.name, g.amount])), [['Old VAT', 0.01], ['New VAT', 0.02]]);
+});
+
+test('foreign credit note verification and words use posted document amounts and draft fallback', async () => {
+  let db = write(seed(), 'res.company', 1, { tax_calculation_rounding_method: 'round_per_line', display_invoice_amount_total_words: true });
+  const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
+  const inv = create(db, 'account.move', { move_type: 'out_refund', company_id: 1, partner_id: partner.id, journal_id: saleJournal.id, currency_id: foreignCur.id, invoice_currency_rate: 2, invoice_date: '2026-06-15', qr_code_method: 'zatca', invoice_line_ids: [
+    { name: 'A', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
+    { name: 'B', account_id: revAcc.id, qty: 1, price_unit: 0.05, tax: 10 },
+  ] }, { company_id: 1 });
+  db = postMove(inv.db, inv.id);
+  db = write(db, 'res.company', 1, { tax_calculation_rounding_method: 'round_globally' });
+  const move = read(db, 'account.move', inv.id);
+  const company = read(db, 'res.company', 1);
+  const payload = invoiceQrPayload(invoiceQrSettingsForCompany(db, company, move), company, move, foreignCur.name, db);
+  const data = Buffer.from(payload, 'base64');
+  const fields = {};
+  for (let pos = 0; pos < data.length;) { const tag = data[pos++]; const length = data[pos++]; fields[tag] = data.subarray(pos, pos + length).toString('utf8'); pos += length; }
+  assert.equal(fields[4], '0.12');
+  assert.equal(fields[5], '0.02');
+  const words = amountInWords(0.12, foreignCur, { lang: 'en' });
+  assert.equal(invoiceTotalInWords(db, move, company), words);
+  const html = await renderPrintHtml(db, 'account.move', inv.id);
+  assert.ok(html.includes(words));
+  assert.ok(extractPdfActualTexts(await generateInvoicePdf(db, move)).includes(words));
+  const withoutLedger = { ...move, line_ids: [] };
+  assert.equal(invoiceQrPayload(invoiceQrSettingsForCompany(db, company, withoutLedger), company, withoutLedger, foreignCur.name, db), invoiceQrPayload(invoiceQrSettingsForCompany(db, company, withoutLedger), company, withoutLedger, foreignCur.name));
+  assert.equal(invoiceTotalInWords(db, withoutLedger, company), amountInWords(withoutLedger.amount_total, foreignCur, { lang: 'en' }));
+  const draftDb = resetMove(db, inv.id).db;
+  const draft = read(draftDb, 'account.move', inv.id);
+  assert.equal(invoiceTotalInWords(draftDb, draft, company), amountInWords(0.11, foreignCur, { lang: 'en' }));
+  assert.equal(invoiceQrPayload(invoiceQrSettingsForCompany(draftDb, company, draft), company, draft, foreignCur.name, draftDb), null);
 });

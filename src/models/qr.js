@@ -2,6 +2,7 @@
 import qrcode from 'qrcode-generator';
 import { read } from '../orm.js';
 import { partnerBankBic, sanitizeAccountNumber } from './partnerbank.js';
+import { hasBookedInvoiceTotals, invoiceTaxTotals } from './ledger.js';
 
 qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
 
@@ -53,7 +54,8 @@ export function invoiceQrPayload(settings, company, move, invoiceCurrency = move
   const method = hasExplicitMethod ? (move.qr_code_method || null) : (settings?.invoice_qr ?? null);
   if (move.state !== 'posted' || !method || !qrMethodAllowedForMoveType(method, move.move_type)) return null;
   if (method === 'zatca') {
-    return zatcaPayload({ seller: company.name, vat: settings.company_vat ?? '', timestamp: `${move.invoice_date}T00:00:00Z`, total: move.amount_total, tax: move.amount_tax });
+    const totals = hasBookedInvoiceTotals(db, move) ? invoiceTaxTotals(db, move) : null;
+    return zatcaPayload({ seller: company.name, vat: settings.company_vat ?? '', timestamp: `${move.invoice_date}T00:00:00Z`, total: totals?.total ?? move.amount_total, tax: totals?.tax ?? move.amount_tax });
   }
   // EPC is euro-only and needs at least 0.01 to pay.
   if (invoiceCurrency !== 'EUR' || !(move.amount_residual >= 0.01)) return null;
