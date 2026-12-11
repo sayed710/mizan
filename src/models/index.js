@@ -923,7 +923,11 @@ export const ACCOUNTING_CONFIG = ['account.account', 'account.account.fiscal.rat
   'account.incoterm', 'account.tax.unit', 'account.account.tag', 'account.asset.model', 'account.asset.group', 'account.payment.method', 'account.payment.method.line', 'account.return.check.template', 'payment.method', 'res.country.group'];
 
 /** Models a user restricted to `appIds` may read but not write (null when nothing is held back). */
-export const readOnlyForApps = (appIds) => (appIds.includes('accounting') ? null : new Set(ACCOUNTING_CONFIG));
+export const readOnlyForApps = (appIds) => {
+  const readonly = new Set(appIds.includes('accounting') ? [] : ACCOUNTING_CONFIG);
+  if (!appIds.includes('settings')) readonly.add('mail.activity.type');
+  return readonly.size ? readonly : null;
+};
 
 /** Models on the menus of `appIds`, plus the shared basics. */
 export function menuModelsForApps(appIds) {
@@ -939,7 +943,7 @@ export function writableModelsForApps(appIds) {
   const base = menuModelsForApps(appIds);
   if (base.has('account.online.link')) base.add('account.online.account');
   const owned = new Set(appIds.flatMap((id) => OWNED_PROTECTED[id] ?? []));
-  return new Set([...modelsForApps(appIds)].filter((m) => base.has(m) || owned.has(m) || !PROTECTED.includes(m)));
+  return new Set([...modelsForApps(appIds)].filter((m) => (m !== 'mail.activity.type' || appIds.includes('settings')) && (base.has(m) || owned.has(m) || !PROTECTED.includes(m))));
 }
 
 /**

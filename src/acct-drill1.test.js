@@ -14,6 +14,21 @@ import { payMove, postMove } from './models/accounting.js';
 import { taxSnapshot } from './models/taxes.js';
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
+test('group tax amount drill selects its child but excludes a standalone copy', async () => {
+  const initial = seed();
+  const child = search(initial, 'account.tax').find((tax) => tax.name === 'VAT 14%' && tax.type_tax_use === 'sale');
+  const group = create(initial, 'account.tax', { name: 'Drill group', type_tax_use: 'sale', amount_type: 'group', children_tax_ids: [child.id] });
+  const move = { id: 999999, move_type: 'out_invoice', state: 'posted', company_id: 1, date: '2026-06-01', invoice_date: '2026-06-01', line_ids: [
+    { account_id: accountId(group.db, '251000'), tax_id: child.id, group_tax_id: group.id, tax_name: child.name, credit: 14, tax_base: 100 },
+    { account_id: accountId(group.db, '251000'), tax_id: child.id, tax_name: child.name, credit: 7, tax_base: 50 },
+  ] };
+  const db = { ...group.db, records: { ...group.db.records, 'account.move': [...group.db.records['account.move'], move] } };
+  const items = journalItems(db, { from: '2026-06-01', to: '2026-06-30', company_id: 1 });
+  const { selectTaxDrillLines } = await import('./views/JournalItems.jsx');
+  const selected = selectTaxDrillLines(db, db, items, { taxId: group.id, taxKind: 'tax', from: '2026-06-01', to: '2026-06-30', companyId: 1 });
+  assert.deepEqual([...selected].filter((line) => line.move_id === move.id).map((line) => line.line_index), [0]);
+});
+
 test('aged balances include draft entries only in review mode', () => {
   const db = { records: {
     'res.company': [{ id: 1, currency_id: 1 }],

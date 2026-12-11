@@ -1788,6 +1788,7 @@ const ar = {
   'Default Summary': 'الملخص الافتراضي', Phonecall: 'مكالمة هاتفية', 'Delay Unit': 'وحدة المهلة', weeks: 'أسابيع', months: 'أشهر',
   'after completion date': 'بعد تاريخ الإكمال', 'after previous activity deadline': 'بعد موعد النشاط السابق', 'Next Activity': 'النشاط التالي',
   'Enable Chart': 'تفعيل الرسم', 'Disable Chart': 'تعطيل الرسم', 'Selected activity type cannot be used on journal entries': 'لا يمكن استخدام نوع النشاط المحدد في قيود اليومية',
+  'Originator group of taxes must match the group tax that produced the tax line': 'يجب أن تطابق مجموعة الضرائب الأصلية المجموعة التي أنشأت سطر الضريبة',
   'Activity Type': 'نوع النشاط', 'To-Do': 'مهمة', Call: 'مكالمة', Meeting: 'اجتماع', 'Upload Document': 'رفع مستند', Planned: 'مخطط',
   Actions: 'إجراءات', Duplicate: 'تكرار', Archive: 'أرشفة', Unarchive: 'إلغاء الأرشفة', Import: 'استيراد',
   '{n} record(s) imported.': 'تم استيراد {n} سجل.', 'Import failed': 'فشل الاستيراد', Document: 'المستند',

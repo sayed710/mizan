@@ -2125,11 +2125,11 @@ export function taxItemKey(l) {
  * invoices, POS, expenses and cash-basis releases alike, in company currency; refunds come out negative.
  */
 export function taxesByTax(db, period = {}) {
-  return taxRowsFromItems(taxItems(db, period));
+  return taxRowsFromItems(taxItems(db, period), db);
 }
 
 /** Group tax items into per-tax rows (side, tax, base, tax amount), sorted by side then name. */
-export function taxRowsFromItems(items) {
+export function taxRowsFromItems(items, db = null) {
   const rows = new Map();
   for (const l of items) {
     const name = (l.group_tax_id != null && l.group_tax_name) || l.tax_name || 'Untagged';
@@ -2137,7 +2137,9 @@ export function taxRowsFromItems(items) {
     const row = rows.get(key) ?? { side: l.side, tax_id: l.group_tax_id ?? l.tax_id ?? null, name, base: 0, tax: 0 };
     rows.set(key, { ...row, base: round(row.base + taxItemBase(l)), tax: round(row.tax + l.tax) });
   }
-  return [...rows.values()].sort((a, b) => a.side.localeCompare(b.side) || a.name.localeCompare(b.name));
+  return [...rows.entries()].map(([key, row]) => db && row.tax_id != null && items.some((item) => taxItemKey(item) === key && item.group_tax_id != null)
+    ? { ...row, base: deduplicatedTaxBase(db, items, (item) => taxItemKey(item) === key) }
+    : row).sort((a, b) => a.side.localeCompare(b.side) || a.name.localeCompare(b.name));
 }
 
 /** Resolve originating tax IDs per base tag from an invoice or cash-basis origin's immutable line snapshots. */

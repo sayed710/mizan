@@ -632,6 +632,9 @@ function scheduleReconcileModelActivity(db, rule, moveId) {
   const move = read(db, 'account.move', moveId);
   if (!move) return db;
   const userId = employeeFor(db, currentActor()?.login)?.id ?? null;
+  const previousDeadline = actType.delay_from === 'previous_activity'
+    ? (db.records['mail.activity'] ?? []).filter((a) => a.res_model === 'account.move' && a.res_id === moveId && a.active !== false && !a.done && a.date_deadline).map((a) => a.date_deadline).sort().at(-1)
+    : null;
   return create(db, 'mail.activity', {
     res_model: 'account.move',
     res_id: moveId,
@@ -639,7 +642,7 @@ function scheduleReconcileModelActivity(db, rule, moveId) {
     activity_type_id: actType.id,
     activity_type: activitySelectionType(actType),
     summary: actType.summary || actType.name || '',
-    date_deadline: activityDeadline(actType),
+    date_deadline: activityDeadline(actType, previousDeadline || today()),
     user_id: userId,
     company_id: move.company_id ?? 1,
   }).db;

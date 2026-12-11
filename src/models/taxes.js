@@ -647,6 +647,20 @@ export function computeLineTaxes(l, { currency = null, roundingMethod = null, si
   return { untaxed: base0, tax: totalTax, total, taxes };
 }
 
+/** Round each tax as a whole and distribute its residual across its originator buckets. */
+export function roundOriginatorTaxAmounts(groups, currency, roundingMethod) {
+  if (roundingMethod !== 'round_globally') return groups.map((group) => roundCurrency(group.document_amount, currency));
+  const running = new Map();
+  return groups.map((group) => {
+    const key = JSON.stringify([group.account_id ?? null, group.tax_id ?? null, group.tax_name ?? '', group.tax_tag_ids ?? []]);
+    const prior = running.get(key) ?? { raw: 0, rounded: 0 };
+    const raw = prior.raw + group.document_amount;
+    const rounded = roundCurrency(raw, currency);
+    running.set(key, { raw, rounded });
+    return roundCurrency(rounded - prior.rounded, currency);
+  });
+}
+
 /** Tax and base per (account, tax) in company currency; `accountOf(line)` picks each line's tax account. */
 export function taxGroups(lines, accountOf, rate = 1, documentCurrency = null, companyCurrency = null, { roundingMethod = null, taxFilter = () => true, side = 'invoice' } = {}) {
   const by = new Map();
@@ -670,8 +684,10 @@ export function taxGroups(lines, accountOf, rate = 1, documentCurrency = null, c
       }
     }
   }
-  return [...by.values()].map(({ document_base, document_amount, ...group }) => {
-    const tax = roundCurrency(document_amount, documentCurrency);
+  const groups = [...by.values()];
+  const roundedAmounts = roundOriginatorTaxAmounts(groups, documentCurrency, roundingMethod);
+  return groups.map(({ document_base, document_amount: _documentAmount, ...group }, index) => {
+    const tax = roundedAmounts[index];
     const base = roundCurrency(document_base, documentCurrency);
     return { ...group, amount: roundCurrency(tax / rate, companyCurrency), base: roundCurrency(base / rate, companyCurrency), document_amount: tax };
   });

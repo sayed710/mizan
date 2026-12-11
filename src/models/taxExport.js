@@ -178,7 +178,7 @@ export function taxBoxItems(db, ret, code) {
       isNetPayable = true;
       matcher = () => true;
     } else {
-      const targetRow = genericTaxRows(taxRowsFromItems(allItems)).find((row) => row.code === code);
+      const targetRow = genericTaxRows(taxRowsFromItems(allItems, db)).find((row) => row.code === code);
       if (!targetRow) return { items: [], tax: 0, base: 0 };
       const targetKey = taxItemKey({ side: targetRow.side, tax_id: targetRow.tax_id, tax_name: targetRow.name });
       matcher = (item) => taxItemKey(item) === targetKey;

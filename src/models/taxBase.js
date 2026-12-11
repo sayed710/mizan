@@ -5,10 +5,10 @@ import { computeLineTaxes, isSectionOrNote, resolveLineTaxes, taxLabel } from '.
 import { currencyUnits, documentCurrency, findCompanyCurrencyRecord, round } from '../money.js';
 
 const INVOICE_TYPES = ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'];
-const taxKey = (ref) => (ref.tax_id != null ? `id:${ref.tax_id}` : `name:${ref.tax_name || ''}`);
+const taxKey = (ref) => (ref.tax_id != null ? `id:${ref.tax_id}:group:${ref.group_tax_id ?? ''}` : `name:${ref.tax_name || ''}`);
 const sumTaxBases = (items) => items.reduce((s, item) => round(s + taxItemBase(item)), 0);
 const taxRefMatchesItem = (ref, item) => ((ref.tax_id != null || item.tax_id != null)
-  ? (ref.tax_id ?? null) === (item.tax_id ?? null)
+  ? (ref.tax_id ?? null) === (item.tax_id ?? null) && (ref.group_tax_id ?? null) === (item.group_tax_id ?? null)
   : (ref.tax_name || '') === (item.tax_name || ''));
 
 /** Return the signed company-currency base carried by a single tax journal item (matching taxesByTax). */
@@ -44,7 +44,7 @@ function lineTaxRefs(line, computed, cashBasis) {
   if (computed.taxes.length) {
     return computed.taxes
       .filter((t) => Boolean(t.tax_cash_basis) === cashBasis)
-      .map((t) => ({ tax_id: t.tax_id ?? null, tax_name: taxLabel(t), isUntaxedBase: Math.abs((t.base ?? computed.untaxed) - computed.untaxed) < 1e-9 }));
+      .map((t) => ({ tax_id: t.tax_id ?? null, group_tax_id: t.group_tax_id ?? null, tax_name: taxLabel(t), isUntaxedBase: Math.abs((t.base ?? computed.untaxed) - computed.untaxed) < 1e-9 }));
   }
   const lineTaxes = resolveLineTaxes(line);
   if (lineTaxes.length && lineTaxes.every((t) => t.tax_is_withholding)) return [];
