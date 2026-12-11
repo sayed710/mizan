@@ -12,6 +12,7 @@ import { defaultTaxRepartitionLines } from './models/taxes.js';
 import { journalItemIdentity, resolveDocumentJournal, partnerAccount } from './models/ledger.js';
 import { today } from './models/common.js';
 import { models } from './models/index.js';
+import { applyDiff, diffDb } from './sync.js';
 
 test('Qodo 1: unapplied rows on posted invoices are accepted without reversing entries', () => {
   let db = seed();
@@ -442,6 +443,11 @@ test('Qodo 70: reconciliation models with group taxes write off without error', 
   const entry = read(result, 'account.move', reconciled.move_id);
   assert.ok(entry.line_ids.some((l) => l.account_id === taxAccount.id && l.credit === 10));
   assert.ok(entry.line_ids.some((l) => l.account_id === counterpartAccount.id && l.credit === 100));
+  assert.ok(entry.line_ids.some((l) => l.tax_id === childTax.id && l.group_tax_id === groupTax.id));
+  assert.ok(entry.line_ids.some((l) => l.tax_ids?.includes(groupTax.id)));
+  assert.doesNotThrow(() => applyDiff(line.db, diffDb(line.db, result), { isAdmin: true }));
+  const forged = { ...result, records: { ...result.records, 'account.move': result.records['account.move'].map((move) => move.id === entry.id ? { ...move, line_ids: move.line_ids.map((l) => l.group_tax_id === groupTax.id ? { ...l, group_tax_id: childTax.id } : l) } : move) } };
+  assert.throws(() => applyDiff(line.db, diffDb(line.db, forged), { isAdmin: true }), /Originator group of taxes/);
 });
 
 test('Qodo 71: reconciliation models with tax having null account in repartition write off to counterpart', () => {

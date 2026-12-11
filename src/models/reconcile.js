@@ -333,6 +333,7 @@ export function counterpartTaxLines(db, {
     taxRecs
       .filter((t) => (taxRepartitionLines(t, 'invoice').find((r) => r.repartition_type === 'base')?.tag_ids ?? []).length > 0)
       .map((t) => t.id)
+      .concat(expandedTaxes.map((entry) => entry.group_tax_id).filter((id) => id != null))
   )].sort((a, b) => a - b);
 
   const taxLines = [];

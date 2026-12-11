@@ -61,7 +61,6 @@ const ITEM_COLUMNS = [
   { key: 'discount_date', label: 'Discount Date', optional: 'hide' },
   { key: 'discount_amount_currency', label: 'Discount Amount', numeric: true, optional: 'hide' },
   { key: 'tax_line_id', label: 'Originator Tax', optional: 'hide' },
-  { key: 'group_tax_id', label: 'Originator Group of Taxes', optional: 'hide' },
   { key: 'date_maturity', label: 'Due Date', optional: 'hide' },
   { key: 'balance', label: 'Balance', numeric: true, optional: 'hide', sum: 'Total Balance' },
   { key: 'matching', label: 'Matching', optional: 'show' },
