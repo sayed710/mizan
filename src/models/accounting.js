@@ -1585,11 +1585,30 @@ function draftAssetsFromBill(db, bill) {
       assetId = created.id;
       nextDb = created.db;
     }
-    for (const modelId of account?.ledger_depreciation_model_ids ?? []) {
+    const selectedModels = new Set(account?.ledger_depreciation_model_ids ?? []);
+    const staleVariants = (nextDb.records['account.asset'] ?? []).filter((v) => v.main_variant_id === assetId && v.state === 'draft' && v.ledger_model_id && !selectedModels.has(v.ledger_model_id)).map((v) => v.id);
+    if (staleVariants.length) nextDb = unlink(nextDb, 'account.asset', staleVariants);
+    for (const modelId of selectedModels) {
       const model = read(nextDb, 'account.asset.model', modelId);
       if (!model?.ledger_group_id || !model.ledger_journal_id || (model.company_id ?? 1) !== (bill.company_id ?? 1)) throw new Error('Invalid ledger depreciation model');
       const main = read(nextDb, 'account.asset', assetId);
-      if (!(nextDb.records['account.asset'] ?? []).some((v) => v.main_variant_id === assetId && v.ledger_group_id === model.ledger_group_id && v.state !== 'cancel')) {
+      const currentVariant = (nextDb.records['account.asset'] ?? []).find((v) => v.main_variant_id === assetId && v.ledger_group_id === model.ledger_group_id && v.state !== 'cancel');
+      if (currentVariant?.state === 'draft' && currentVariant.ledger_model_id === model.id) {
+        const period = model.method_period ?? '12';
+        const computation = assetProrataComputation(model);
+        nextDb = write(nextDb, 'account.asset', currentVariant.id, {
+          name: main.name, account_asset_id: main.account_asset_id, partner_id: main.partner_id ?? null,
+          non_deductible_tax_value: main.non_deductible_tax_value ?? 0,
+          ledger_journal_id: model.ledger_journal_id, journal_id: model.ledger_journal_id,
+          account_depreciation_id: model.account_depreciation_id ?? main.account_depreciation_id ?? null,
+          account_depreciation_expense_id: model.account_depreciation_expense_id ?? main.account_depreciation_expense_id ?? null,
+          method: model.method ?? 'linear', method_mode: model.method_mode ?? 'duration', method_rate: model.method_rate ?? 0.2,
+          method_number: model.method_number ?? 5, method_period: period, method_progress_factor: model.method_progress_factor ?? 0.3,
+          prorata_computation_type: computation, prorata: computation !== 'none',
+          prorata_date: model.prorata_date || defaultProrataDate(main.acquisition_date, period, computation),
+          analytic_distribution: model.analytic_distribution ?? null, depreciation_ids: [],
+        });
+      } else if (!currentVariant) {
         nextDb = createLedgerVariant(nextDb, main, { ledgerModelId: model.id, ledgerGroupId: model.ledger_group_id, ledgerJournalId: model.ledger_journal_id, accountDepreciationId: model.account_depreciation_id, accountExpenseId: model.account_depreciation_expense_id, method: model.method, methodNumber: model.method_number, methodPeriod: model.method_period, methodMode: model.method_mode, methodRate: model.method_rate, methodProgressFactor: model.method_progress_factor, prorataComputationType: assetProrataComputation(model), prorataDate: model.prorata_date, analyticDistribution: model.analytic_distribution });
       }
     }
@@ -1605,7 +1624,9 @@ function draftAssetsFromBill(db, bill) {
     return nextDb;
   }, db);
   const obsolete = existing.filter((asset) => !retained.has(asset.id)).map((asset) => asset.id);
-  return obsolete.length ? unlink(result, 'account.asset', obsolete) : result;
+  const obsoleteIds = new Set(obsolete);
+  const obsoleteVariants = (result.records['account.asset'] ?? []).filter((v) => obsoleteIds.has(v.main_variant_id) && v.state === 'draft').map((v) => v.id);
+  return obsolete.length ? unlink(result, 'account.asset', [...obsoleteVariants, ...obsolete]) : result;
 }
 
 /**
@@ -6680,8 +6701,6 @@ export const accountingModels = {
         const originalMains = originalAssets.filter((a) => a.bill_id === before.id);
         const mainIds = new Set(originalMains.map((a) => a.id));
         if (originalAssets.some((a) => (mainIds.has(a.id) || mainIds.has(a.main_variant_id)) && ['open', 'paused', 'close'].includes(a.state))) return 'Handle the bill\'s running or depreciated assets before resetting it';
-        const draftIds = new Set(originalMains.filter((a) => a.state === 'draft').map((a) => a.id));
-        if ((db.records['account.asset'] ?? []).some((a) => draftIds.has(a.id) || (draftIds.has(a.main_variant_id) && a.state === 'draft'))) return 'Handle the bill\'s draft assets before resetting it';
       }
       if (before?.state === 'posted' && after.state !== 'posted'
         && (db.records['account.asset'] ?? []).some((a) => a.source_move_id === after.id && a.state !== 'cancel')) {
@@ -6704,10 +6723,6 @@ export const accountingModels = {
         if (bill?.state === 'draft') db = write(db, 'account.move', bill.id, { state: 'cancel' });
       }
       if (before.state === 'posted' && after.state !== 'posted') {
-        const mains = (db.records['account.asset'] ?? []).filter((a) => a.bill_id === before.id && a.state === 'draft');
-        const ids = new Set(mains.map((a) => a.id));
-        const variants = (db.records['account.asset'] ?? []).filter((a) => ids.has(a.main_variant_id) && a.state === 'draft');
-        if (mains.length) db = unlink(db, 'account.asset', [...variants.map((a) => a.id), ...ids]);
         db = reverseInvoiceDeferrals(db, before);
         db = revertInvoiceDeferralCreditAdjustment(db, before, reverseEntry, attemptAutoPostMove);
         const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => a.source_move_id === before.id && a.state === 'draft');
@@ -6719,7 +6734,9 @@ export const accountingModels = {
         const moveId = before?.id ?? after.id;
         const draftAssets = (db.records['account.asset'] ?? []).filter((a) => a.bill_id === moveId && a.state === 'draft').map((a) => a.id);
         if (draftAssets.length) {
-          db = unlink(db, 'account.asset', draftAssets);
+          const draftIds = new Set(draftAssets);
+          const variants = (db.records['account.asset'] ?? []).filter((a) => draftIds.has(a.main_variant_id) && a.state === 'draft').map((a) => a.id);
+          db = unlink(db, 'account.asset', [...variants, ...draftAssets]);
         }
         const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => a.source_move_id === moveId && a.state === 'draft');
         for (const asset of draftSourceAssets) {
