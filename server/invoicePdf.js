@@ -77,7 +77,7 @@ export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null 
   const qr = docCompany
     ? resolveInvoicePdfQr(db, rec, { pdfReportId, company: docCompany, currency })
     : { resolvedReportId: pdfReportId ?? null, qrMethod: null, qrPayload: null, qrError: null };
-  const lines = rec.invoice_line_ids ?? [];
+  const lines = (rec.invoice_line_ids ?? []).filter((line) => line.display_type !== 'cogs');
   let taxBreakdown;
   let companyTaxInfo = null;
   let taxTotals = null;
@@ -258,7 +258,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
   }
 
   // Invoice Lines Table
-  const lines = move.invoice_line_ids ?? [];
+  const lines = (move.invoice_line_ids ?? []).filter((line) => line.display_type !== 'cogs');
   const hasDiscount = lines.some((l) => Number(l.discount) > 0);
   const numAlign = isRtl ? 'left' : 'right';
   const cols = isRtl

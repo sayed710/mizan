@@ -11,7 +11,7 @@ import { documentCurrency, roundCurrency } from '../money.js';
  * (hide component line prices, show section subtotal). Only affects printing.
  */
 export function preparePrintInvoiceLines(lines = [], { db = null, move = null, currency = null, roundingMethod = null, side = null } = {}) {
-  const list = Array.isArray(lines) ? lines : [];
+  const list = Array.isArray(lines) ? lines.filter((line) => line?.display_type !== 'cogs') : [];
   let docCurrency = currency;
   if (!docCurrency && db && move) {
     try {

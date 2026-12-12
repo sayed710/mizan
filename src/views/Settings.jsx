@@ -929,9 +929,15 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
         </div>
       )}
 
-      {['inventory_valuation', 'inventory_period', 'account_stock_journal_id'].some(hasField) && (
+      {['inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'anglo_saxon_accounting'].some(hasField) && (
         <div className="settings-block" data-block="inventory_valuation">
           <h3>{t('Inventory Valuation')}</h3>
+          {hasField('anglo_saxon_accounting') && (
+            <SettingRow id="anglo_saxon_accounting" label="Use Anglo-Saxon accounting" description="Recognize the cost of delivered goods when invoicing customers.">
+              <input id="anglo_saxon_accounting" type="checkbox" checked={!!company?.anglo_saxon_accounting} disabled={readOnly || !company}
+                onChange={(e) => onWriteCompany({ anglo_saxon_accounting: e.target.checked })} />
+            </SettingRow>
+          )}
           {hasField('inventory_valuation') && (
             <SettingRow id="inventory_valuation" label="Valuation" description="Periodic books the stock value only when the inventory is closed; perpetual books it with every receipt and delivery.">
               <select id="inventory_valuation" disabled={readOnly || !company} value={company?.inventory_valuation ?? 'real_time'}

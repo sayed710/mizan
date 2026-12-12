@@ -237,3 +237,15 @@ test('large-journal posting extends chain using chain head and detects trust bou
   };
   assert.throws(() => postMove(corruptedDb, nextDraft.id), /Cannot extend a corrupted secure entry chain/);
 });
+
+
+test('a journal line with a COGS origin uses version 5 even without the COGS display type', () => {
+  const { db, id, journal } = setup();
+  const posted = postMove(write(db, 'account.journal', journal, { restrict_mode_hash_table: false }), id);
+  const move = read(posted, 'account.move', id);
+  const withOrigin = mutate(posted, id, { line_ids: move.line_ids.map((line, index) => index ? line : { ...line, cogs_origin_id: 'source-line' }) });
+  const secured = secureEntries(withOrigin, { throughMoveId: id, moveIds: [id] });
+  const result = read(secured, 'account.move', id);
+  assert.equal(result.inalterable_hash_version, 5);
+  assert.ok(checkInalterability(secured, { journalId: result.journal_id }).every((row) => row.status === 'ok'));
+});

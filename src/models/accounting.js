@@ -1,4 +1,6 @@
 import { assetHasSourceMove, assetTaxSourceError, ledgerModelSettings, nonDeductibleBillLineTax } from './assetLedger.js';
+import { cogsLineError, cogsLinesFor } from './angloSaxon.js';
+import { reconcileSaleInterim } from './cogsReconcile.js';
 import {
   accountCode,
   accountCodeMappings,
@@ -769,6 +771,8 @@ export const settlingEntries = (db) => {
  * entries that pay it stay posted, so the books and the payment status cannot drift apart.
  */
 export function paymentGuard(db, before, after, ctx) {
+  const cogsError = cogsLineError(db, before, after, ctx?.originalDb);
+  if (cogsError) return cogsError;
   const assetTaxError = assetTaxSourceError(db, before, after);
   if (assetTaxError) return assetTaxError;
   const docRound = (n) => roundCurrency(n, documentCurrency(db, after));
@@ -959,10 +963,11 @@ export function postAutoPostMoves(db, at = today(), { onError = null } = {}) {
       .filter(({ move, date }) => date <= at && (!move.auto_post_until || date <= move.auto_post_until))
       .sort((a, b) => a.date.localeCompare(b.date) || a.move.id - b.move.id);
     if (!due.length) break;
-    for (const { move } of due) {
-      attempted.add(move.id);
-      next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
-    }
+    // One at a time: a recurrence spawned by this posting may be due before the rest (sync replays this order).
+    // ponytail: rescans drafts per posting; batch by date if catch-up runs get large.
+    const { move } = due[0];
+    attempted.add(move.id);
+    next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
   }
   return next;
 }
@@ -1119,7 +1124,7 @@ export function postedInvoiceLines(db, move, name = move.name) {
     return Object.keys(dist).length ? { ...line, analytic_distribution: dist } : line;
   });
   const updatedR = { ...move, journal_id: journal, invoice_line_ids: resolvedLines };
-  let line_ids = [...invoiceLines(db, { ...updatedR, name }), ...priceDifferenceLines(db, { ...updatedR, name })];
+  let line_ids = [...invoiceLines(db, { ...updatedR, name }), ...priceDifferenceLines(db, { ...updatedR, name }), ...cogsLinesFor(db, updatedR)];
   if (line_ids.some((line) => {
     const account = read(db, 'account.account', line.account_id);
     return account && !accountInCompany(account, move.company_id ?? 1);
@@ -1360,6 +1365,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
   const signerId = ['out_invoice', 'out_refund'].includes(r.move_type) ? postingSigner(db, r, postingContext) : null;
   const signer = signerId ? read(db, 'hr.employee', signerId) : null;
   let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ? structuredClone(signer.sign_signature) : null } : {}), line_ids, invoice_line_ids: resolvedLines }, { ...postingContext, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
+  if (['out_invoice', 'out_refund'].includes(r.move_type)) posted = reconcileSaleInterim(posted, r.sale_id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
     const bill = create(posted, 'account.move', counterpart);
@@ -2285,7 +2291,7 @@ export function correctCreditNote(db, note) {
     partner_id: note.partner_id, currency_id: note.currency_id ?? null, fiscal_position_id: note.fiscal_position_id ?? null,
     invoice_origin: note.name, ref: `Correction of ${note.name}`, invoice_date: today(), invoice_date_due: today(),
     invoice_line_ids: copyInvoiceLines(note.invoice_line_ids, {
-      stripOrderLinks: true,
+      sourceCredit: true, stripOrderLinks: true,
     }),
   }, { archivedOriginIds: [note.id] });
   return { db: postNote(out.db, 'account.move', note.id, `Correction invoice drafted for ${note.name}`), go: `#/accounting/${purchase ? 'bills' : 'invoices'}/${out.id}` };
@@ -2773,6 +2779,7 @@ const invoiceLineField = {
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
+    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
@@ -3289,7 +3296,7 @@ export function revalueForeignLine(db, line, entryDate, companyId) {
 }
 
 const lineItem = {
-  type: 'one2many',
+  type: 'one2many', maxItems: 10000,
   label: 'Journal Items',
   fields: {
     account_id: {
@@ -3299,6 +3306,10 @@ const lineItem = {
       domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
     },
     partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner' },
+    cogs_origin_id: { type: 'many2one', relation: 'account.move.line', label: 'COGS Origin', readonly: true, hidden: true, identityReference: true },
+    cogs_role: { type: 'selection', label: 'COGS Role', hidden: true, options: [['expense', 'Expense'], ['interim', 'Interim']] },
+    display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['product', 'Product'], ['tax', 'Tax'], ['payment_term', 'Payment Term'], ['rounding', 'Rounding'], ['cogs', 'COGS'], ['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']] },
+    product_id: { type: 'many2one', relation: 'product', label: 'Product', hidden: true },
     name: { type: 'char', label: 'Label' },
     debit: { type: 'monetary', label: 'Debit', currency: 'company' },
     credit: { type: 'monetary', label: 'Credit', currency: 'company' },
@@ -3962,7 +3973,7 @@ function canLockEntry(r, db) {
 
 /** Cancel a draft move and clear any dangling reversal link on its source entry. */
 function cancelMove(db, r) {
-  let next = write(db, 'account.move', r.id, { state: 'cancel' });
+  let next = write(db, 'account.move', r.id, { state: 'cancel', line_ids: (r.line_ids ?? []).filter((line) => line.display_type !== 'cogs') });
   const source = r.reversed_entry_id && read(next, 'account.move', r.reversed_entry_id);
   if (source?.reversal_move_id === r.id) next = write(next, 'account.move', source.id, { reversal_move_id: null });
   return { db: syncInvoicedQty(removeAnalytic(next, r.id), r) };
@@ -5201,6 +5212,21 @@ function cashDifferenceAccountDefaults(db, companyId, current = {}) {
 }
 
 export const accountingModels = {
+  'account.move.line': {
+    label: 'Journal Item',
+    readonly: true,
+    records: (db) => (db.records['account.move'] ?? []).flatMap((move) => [
+      ...(move.invoice_line_ids ?? []).filter((line) => line.line_id).map((line) => ({ ...line, id: line.line_id, move_id: move.id, company_id: move.company_id ?? 1 })),
+      ...(move.line_ids ?? []).map((line, index) => ({ ...line, id: `move:${move.id}:${index}`, move_id: move.id, company_id: move.company_id ?? 1 })),
+    ]),
+    fields: {
+      name: { type: 'char', label: 'Label' },
+      move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry', readonly: true },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
+      cogs_origin_id: { type: 'many2one', relation: 'account.move.line', label: 'COGS Origin', readonly: true },
+    },
+    form: { title: 'name', groups: [['move_id', 'company_id', 'cogs_origin_id']] },
+  },
   'account.account': {
     label: 'Chart of Accounts',
     auditDelete: true,

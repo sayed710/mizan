@@ -658,6 +658,7 @@ export function JournalItems({ leaf = {} } = {}) {
         ? <a href="#" onClick={(event) => { event.preventDefault(); setMatchingGroup(matchingGroupKey(line)); setSelected([]); }}>{line.matchingText}</a>
         : line.matchingText;
       case 'move_id': return line.move_id ? <a href={`#/accounting/entries/${line.move_id}`}>{line.move_name}</a> : line.move_name;
+      case 'name': return line.cogs_origin_id && line.move_id ? <>{line.name ?? ''} <a href={`#/accounting/invoices/${line.move_id}`}>{t('COGS Origin')}</a></> : line.name ?? '';
       case 'status': return line.status ? <span className={`badge badge-${stateField.badge[line.move_state] ?? 'info'}`}>{t(line.status)}</span> : '';
       case 'amount_currency': return line._isForeign && line.amount_currency != null ? money(line.amount_currency, null, line._currency, fmt) : '';
       case 'debit': return money(line.debit || 0, null, line._companyCurrency, fmt);

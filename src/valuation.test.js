@@ -18,6 +18,16 @@ const entryFor = (db, layer) => read(db, 'account.move', layer.move_id);
 const balance = (db, entry, code) => entry.line_ids.filter((l) => l.account_id === accountId(db, code)).reduce((s, l) => s + l.debit - l.credit, 0);
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-8, `${actual} != ${expected}`);
 
+test('valuation layers retain and protect their source order-line index', () => {
+  const { db: base, id } = setup();
+  const received = receive(base, id, 2, 10, { date, stockLine: { so_line: 0 } });
+  const delivered = deliver(received, id, 1, { date, stockLine: { so_line: 1 } }).db;
+  const [incoming, outgoing] = layers(delivered, id);
+  assert.equal(incoming.so_line, 0);
+  assert.equal(outgoing.so_line, 1);
+  assert.throws(() => write(delivered, 'stock.valuation.layer', outgoing.id, { so_line: 0 }), /history cannot be changed/);
+});
+
 test('FIFO consumes two receipts in date/id order over three deliveries with a partial remaining layer', () => {
   const { db: base, id } = setup();
   const original = structuredClone(base);

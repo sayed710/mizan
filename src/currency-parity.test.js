@@ -363,8 +363,8 @@ test('migration 43 renames unit_name to currency_unit_label, preserves checkAmou
     },
   };
   const migrated = migrate(legacy);
-  assert.equal(migrated.schema_version, 104);
-  assert.equal(SCHEMA_VERSION, 104);
+  assert.equal(migrated.schema_version, 105);
+  assert.equal(SCHEMA_VERSION, 105);
 
   const migratedEur = read(migrated, 'res.currency', eur.id);
   assert.equal(migratedEur.currency_unit_label, 'Dinars');

@@ -718,6 +718,7 @@ export function invoiceTaxDisplayGroups(db, move, lines = move?.invoice_line_ids
       && !l.tax_zero
       && !l.tax_grid_base
       && l.display_type !== 'rounding'
+      && l.display_type !== 'cogs'
       && !['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', l.account_id)?.account_type),
     );
     const foreign = Boolean(own && move.currency_id && move.currency_id !== own.id);
@@ -1982,7 +1983,7 @@ function computeReconciledItems(db, move, index) {
   const rawLines = move.line_ids ?? [];
   // Targeted installment rows settle their specific line; untargeted payments settle earliest due date first.
   const { docResidual, docLineTotal, remainingByIndex, fullyReconciledByIndex } = installmentSettlementState(db, move);
-  const entryMatched = !document && posted ? entryMatchedAmounts(db, move, index) : [];
+  const entryMatched = posted && (!document || rawLines.some((line) => line.display_type === 'cogs')) ? entryMatchedAmounts(db, move, index) : [];
   const roundOwn = (v) => cleanSignedZero(ownCurrency ? roundCurrency(v, ownCurrency) : round(v));
   /** Scale a line's residuals by the share still open, rounded in each amount's own currency. */
   const scaleResidual = (line, residual, residualCurrency, ratio) => {
@@ -2013,7 +2014,7 @@ function computeReconciledItems(db, move, index) {
           reconciled = !isCurrencyZero(matchedInfo.absBal, ownCurrency)
             && (matchedInfo.matchedTotal >= matchedInfo.absBal || isCurrencyZero(matchedInfo.absBal - matchedInfo.matchedTotal, ownCurrency));
         }
-      } else if (account?.reconcile === true && !document && matchedInfo?.hasAnyLink) {
+      } else if (account?.reconcile === true && (!document || line.display_type === 'cogs') && matchedInfo?.hasAnyLink) {
         reconciled = !isCurrencyZero(matchedInfo.absBal, ownCurrency)
           && (matchedInfo.matchedTotal >= matchedInfo.absBal || isCurrencyZero(matchedInfo.absBal - matchedInfo.matchedTotal, ownCurrency));
       }
@@ -2043,7 +2044,7 @@ function computeReconciledItems(db, move, index) {
         const share = Math.min(unappliedLeft, Math.abs(amount_residual));
         unappliedLeft -= share;
         ({ amount_residual, amount_residual_currency } = scaleResidual(line, amount_residual, amount_residual_currency, share / Math.abs(amount_residual)));
-      } else if (posted && !document && matchedInfo?.hasAnyLink && matchedInfo.absBal > 1e-9) {
+      } else if (posted && (!document || line.display_type === 'cogs') && matchedInfo?.hasAnyLink && matchedInfo.absBal > 1e-9) {
         const remaining = Math.max(0, roundOwn(matchedInfo.absBal - matchedInfo.matchedTotal));
         const sign = amount_residual >= 0 ? 1 : -1;
         if (matchedInfo.hasCurrencyLinks && line.currency_id && ownCurrency && line.currency_id !== ownCurrency.id) {

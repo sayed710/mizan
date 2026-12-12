@@ -16,6 +16,7 @@ import { productProperty } from './productconfig-helpers.js';
 import { inventoryCompletionError } from './inventory-closing.js';
 import { refreshDraftEntryTaxes, taxUnitCompatibilityError } from './accounting.js';
 import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, createCompanyFreeCodeAccount, fiscalYearStart, invoiceTaxDisplayGroups, isValidAccrualAccount, journalBooksCompanySuspense, nextPrefixedAccountCode, suspenseAccountNeedsRepair, usableSuspenseAccount } from './ledger.js';
+import { deliveredInterimAccountIds } from './angloSaxonAccounts.js';
 import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 import { INVOICE_QR_OPTIONS } from './qr.js';
@@ -324,7 +325,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -762,6 +763,12 @@ function legacyDeferredFieldPatch(after, vals = {}) {
 /** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
   let next = db;
+  if (after.anglo_saxon_accounting && (!before?.anglo_saxon_accounting || after.account_stock_output_id !== before?.account_stock_output_id)) {
+    for (const id of deliveredInterimAccountIds(next.records, after)) {
+      const account = record(next, 'account.account', id);
+      if (account && accountInCompany(account, after.id) && !account.reconcile) next = write(next, 'account.account', id, { reconcile: true });
+    }
+  }
   if (
     before
     && vals
@@ -1030,6 +1037,7 @@ export const companyModels = {
       transfer_account_id: { type: 'many2one', relation: 'account.account', label: 'Internal Transfer Account' },
       ...Object.fromEntries(Object.entries({ account_stock_valuation_id: 'Stock Valuation Account', account_stock_input_id: 'Stock Input Account', account_stock_output_id: 'Stock Output Account', account_cogs_id: 'Cost of Goods Sold Account', account_price_difference_id: 'Price Difference Account', account_production_id: 'Production Cost Account' }).map(([field, label]) => [field, { type: 'many2one', relation: 'account.account', label }])),
       inventory_valuation: { type: 'selection', label: 'Valuation', options: INVENTORY_VALUATION_OPTIONS },
+      anglo_saxon_accounting: { type: 'boolean', label: 'Use Anglo-Saxon accounting', default: false },
       inventory_period: { type: 'selection', label: 'Inventory Period', options: INVENTORY_PERIOD_OPTIONS },
       inventory_closing_last_date: { type: 'date', label: 'Inventory Closing Date', readonly: true, hidden: true },
       account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
@@ -1198,6 +1206,7 @@ export const companyModels = {
       deferred_expense_periodicity: 'month',
       account_reports_negative_format: 'minus',
       inventory_valuation: 'real_time',
+      anglo_saxon_accounting: false,
       inventory_period: 'manual',
     }),
     prepareWrite: prepareCompanyWrite,

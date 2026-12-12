@@ -1,4 +1,5 @@
-import { read } from '../orm.js';
+import { read, write } from '../orm.js';
+import { accountInCompany } from './account-company.js';
 import { configuredAccount } from './configured-account.js';
 import { categoryPath, categoryProperty, valuationTransitionError } from './productconfig-helpers.js';
 export { categoryPath, categoryProperty, productProperty, migrateProductCategories } from './productconfig-helpers.js';
@@ -77,6 +78,14 @@ function guardProductCategory(db, before, r) {
   return null;
 }
 
+function provisionCategoryOutput(db, after, before) {
+      if (!after.property_stock_account_output_categ_id || after.property_stock_account_output_categ_id === before?.property_stock_account_output_categ_id) return db;
+      const account = read(db, 'account.account', after.property_stock_account_output_categ_id);
+      const eligible = (db.records['res.company'] ?? []).some((company) => company.anglo_saxon_accounting
+        && (!after.company_id || after.company_id === company.id) && accountInCompany(account, company.id));
+      return eligible && account && !account.reconcile ? write(db, 'account.account', account.id, { reconcile: true }) : db;
+}
+
 const lineFields = { attribute_id: { ...relation('product.attribute', 'Attribute'), required: true }, value_ids: { ...many('product.attribute.value', 'Values'), domain: (v, line) => v.attribute_id === line?.attribute_id }, sequence: { type: 'integer', label: 'Sequence' } };
 
 export const productConfigModels = {
@@ -86,6 +95,8 @@ export const productConfigModels = {
     fields: categoryFields,
     createDefaults: (db, vals) => ({ property_cost_method: categoryProperty(db, vals?.parent_id, 'property_cost_method') ?? 'standard' }),
     guard: (db, before, after) => guardProductCategory(db, before, after) ?? valuationTransitionError(db, before, after, 'product.category'),
+    onWrite: provisionCategoryOutput,
+    onCreate: provisionCategoryOutput,
     list: ['display_name'],
     listLabels: { display_name: 'Product Category' },
     searchFields: ['name', 'parent_id'],

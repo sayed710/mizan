@@ -366,7 +366,7 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
       });
     }
   }
-  return (move.invoice_line_ids ?? []).flatMap((line, index) => {
+  const commercial = (move.invoice_line_ids ?? []).flatMap((line, index) => {
     if (isSectionOrNote(line)) return [];
     const product = read(db, 'product', line.product_id);
     const allocation = allocations.get(index);
@@ -384,6 +384,18 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
       };
     });
   });
+  const costs = journalLines.flatMap((line, lineIndex) => {
+    if (line.display_type !== 'cogs' || line.cogs_role !== 'expense') return [];
+    const base = (Number(line.credit) || 0) - (Number(line.debit) || 0);
+    return allocatedShares(db, distributionOfLine(line), base).map(([id, amount]) => ({
+      name: line.name || move.name || '/', date: move.date ?? move.invoice_date ?? today(),
+      ...analyticLineAccounts(db, id), amount, general_account: line.account_id ?? null,
+      move_id: move.id, move_line_index: lineIndex, partner_id: move.partner_id ?? null,
+      product_id: line.product_id ?? null, category, employee_id: null, unit_amount: 0,
+      company_id: move.company_id ?? 1,
+    }));
+  });
+  return [...commercial, ...costs];
 }
 
 /** Resolve the source journal line index for an analytic line, using persisted index or matching the move's expected allocations. */

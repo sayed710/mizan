@@ -100,7 +100,7 @@ function documentPage(db, model, r, url, query, env) {
   const docCurrency = currency.name;
   const documentMoney = (value) => money(value, currency);
   const token = new URL(url, 'http://x').searchParams.get('access_token');
-  const lines = r[isOrder ? 'order_line' : 'invoice_line_ids'] ?? [];
+  const lines = (r[isOrder ? 'order_line' : 'invoice_line_ids'] ?? []).filter((line) => line.display_type !== 'cogs');
   const printing = query.has('print') || query.has('download');
   let controls = '';
   if (isOrder && editable(r) && !printing) {

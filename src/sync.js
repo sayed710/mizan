@@ -1,5 +1,7 @@
 import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
+import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
+import { returnSourceLayers } from './models/valuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -305,6 +307,9 @@ function danglingLink(records, upserts, stored) {
   const ids = new Map();
   const exists = (model, id) => {
     if (!models[model]) return true;
+    if (model === 'account.move.line' && typeof id === 'string') {
+      return (records['account.move'] ?? []).some((move) => (move.invoice_line_ids ?? []).some((line) => line.line_id === id));
+    }
     if (!ids.has(model)) ids.set(model, new Set((records[model] ?? []).map((r) => r.id)));
     return ids.get(model).has(id);
   };
@@ -1001,6 +1006,13 @@ function pairedChangePeriodAdjustments(seen, original, rec, changed) {
  * Authorize archived-account origins for automatic entries only when the diff matches Move to Account
  * (opposite-side transfer with partial reconciliation on reconcilable accounts) or a paired Change Period run.
  */
+/** A new customer-return valuation entry may reuse accounts of the stored delivery entries it reverses. */
+function returnValuationOrigins(seen, original, move) {
+  const layer = (seen.records['stock.valuation.layer'] ?? []).find((item) => item.move_id === move.id);
+  if (!layer || !read(seen, 'res.company', layer.company_id ?? 1)?.anglo_saxon_accounting) return [];
+  return returnSourceLayers(seen, layer, original).map((source) => source.move_id);
+}
+
 function verifiedAutomaticEntryOrigins(seen, original, rec, changed) {
   const sourceIds = rec?.automatic_entry_source_move_ids;
   if (!Array.isArray(sourceIds) || !sourceIds.length) return [];
@@ -1230,6 +1242,26 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         preSeen.records = records;
       }
     }
+  }
+  const provisioningChanged = changed.some(([model, rec]) => (model === 'product.category' && rec.property_stock_account_output_categ_id !== stored(model, rec.id)?.property_stock_account_output_categ_id)
+    || (model === 'res.company' && rec.anglo_saxon_accounting && (!stored(model, rec.id)?.anglo_saxon_accounting || rec.account_stock_output_id !== stored(model, rec.id)?.account_stock_output_id)));
+  const newlyAngloSaxon = provisioningChanged ? (records['res.company'] ?? []).filter((company) => company.anglo_saxon_accounting && visibleTo(companies, 'res.company', company, db)) : [];
+  const accountRecords = enableDeliveredInterimReconciliation(records, newlyAngloSaxon);
+  if (accountRecords !== records) {
+    for (const account of accountRecords['account.account'] ?? []) {
+      const prior = (records['account.account'] ?? []).find((item) => item.id === account.id);
+      if (prior !== account) {
+        check('account.account');
+        const denied = companyError('account.account', account, prior);
+        if (denied) throw new Error(denied);
+      }
+    }
+    records = accountRecords;
+    for (let i = 0; i < changed.length; i += 1) {
+      const [model, account] = changed[i];
+      if (model === 'account.account') changed[i] = [model, records['account.account'].find((item) => item.id === account.id) ?? account];
+    }
+    preSeen.records = records;
   }
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
@@ -1466,6 +1498,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       ...(settlementOrigins.get(rec.id) ?? []),
       // Move to Account / Change Period entries may book on a source account archived since only when verified against the workflow.
       ...(!before ? verifiedAutomaticEntryOrigins(seen, db, rec, changed) : []),
+      ...(!before ? returnValuationOrigins(seen, db, rec) : []),
       ...((seen.records['account.fiscal.year'] ?? []).filter((y) => y.opening_move_id === rec.id).map((y) => y.closing_move_id)),
     ].filter(Number.isInteger) : [];
     const includeCashBasisTargets = model === 'account.move' && Boolean(rec.cash_basis_origin_move_id);
