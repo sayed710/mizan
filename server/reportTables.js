@@ -45,7 +45,7 @@ export function snapshotReportTable(snapshot, company) {
     split,
     subtitle: `${snapshot.date_from ?? ''} - ${snapshot.date_to ?? ''}${snapshot.options?.unitLabel ? ` (${snapshot.options.unitLabel})` : ''}`, 
     company,
-    columns: data.headers.map((label) => ({ label: String(label ?? '') })),
+    columns: data.headers.map((label) => ({ label: String(label ?? '').slice(0, 256).replace(/[\uD800-\uDBFF]$/, '') })),
     rows: data.rows.map(rowFor),
   };
 }

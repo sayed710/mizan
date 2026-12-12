@@ -533,3 +533,42 @@ test('snapshot work limit rejects excessive columns and permits a large ordinary
   const pdf = await renderReportPdf(table);
   assert.equal(Buffer.from(pdf).subarray(0, 5).toString(), '%PDF-');
 });
+
+
+test('snapshot PDF bounds header text without altering stored structured or legacy snapshots', async () => {
+  const longHeader = 'Snapshot header '.repeat(5000);
+  const dataRows = Array.from({ length: 160 }, (_, i) => ({ label: `Row ${i}`, cells: [i] }));
+  for (const lines of [
+    { headers: ['Line', longHeader], rows: dataRows },
+    [['Line', longHeader], ...dataRows.map((row) => [row.label, ...row.cells])],
+    dataRows.map((row) => ({ name: row.label, values: row.cells })),
+  ]) {
+    const options = { periods: [{ label: longHeader }] };
+    const before = structuredClone(lines);
+    const table = snapshotReportTable({ name: 'Snapshot', lines, options }, null);
+    assert.ok(table.columns[1].label.length <= 256);
+    assert.deepEqual(lines, before);
+    const pdf = await renderReportPdf(table);
+    assert.equal(Buffer.from(pdf).subarray(0, 5).toString(), '%PDF-');
+  }
+});
+
+
+test('PDF header wrapping is reused on every page in flat and split snapshots', async () => {
+  const { createPdfBuilder } = await import('../server/pdfKit.js');
+  const label = 'Unique snapshot header';
+  const lines = { headers: ['Line', label], rows: Array.from({ length: 160 }, (_, i) => ({ label: `Row ${i}`, cells: [i] })) };
+  for (const split of [false, true]) {
+    const table = snapshotReportTable({ name: 'Snapshot', lines: split ? { ...lines, rows: lines.rows.map((row, i) => ({ ...row, side: i % 2 ? 'right' : 'left' })) } : lines }, null);
+    let wraps = 0;
+    const builderFactory = (...args) => {
+      const pdf = createPdfBuilder(...args);
+      const wrap = pdf.wrapText;
+      pdf.wrapText = (text, ...rest) => { if (text === label) wraps += 1; return wrap(text, ...rest); };
+      return pdf;
+    };
+    const pdf = await renderReportPdf(table, builderFactory);
+    assert.ok(Buffer.from(pdf).length > 1000);
+    assert.equal(wraps, split ? 2 : 1);
+  }
+});
