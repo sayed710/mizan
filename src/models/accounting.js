@@ -3003,7 +3003,14 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     const includedNet = includedLines.reduce((sum, el) => sum + (isForeign
       ? Number(el.amount_currency) || 0
       : (Number(el.debit) || 0) - (Number(el.credit) || 0)), 0);
-    const existingPriceInclDoc = baseSide === 'debit' ? includedNet : -includedNet;
+    // A zero base is a recomputation only for a full-price (100% included) tax, whose base is always zero; on any other
+    // line it means the user cleared the amount, so its old splits are dropped rather than added back.
+    // ponytail: a cleared full-price line keeps its amount until its tax or tax line is removed.
+    const fullPriceBase = docAmount === 0 && activeTaxIds.some((id) => {
+      const tax = read(db, 'account.tax', id);
+      return tax?.amount_type === 'division' && Number(tax.amount) === 100;
+    });
+    const existingPriceInclDoc = docAmount === 0 && !fullPriceBase ? 0 : (baseSide === 'debit' ? includedNet : -includedNet);
     const grossDocAmount = docAmount + existingPriceInclDoc;
 
     if (!activeTaxIds.length || grossDocAmount === 0) {

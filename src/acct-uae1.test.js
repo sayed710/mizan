@@ -512,3 +512,21 @@ test('UAE-1 review 6: recomputing a full-price entry keeps its gross with offset
   const r = create(ctx.db, 'account.move', again);
   assert.doesNotThrow(() => postMove(r.db, r.id));
 });
+
+test('UAE-1 review 7: clearing an included-tax journal line drops its old tax split', () => {
+  const ctx = uaeCompany();
+  const included = create(ctx.db, 'account.tax', {
+    name: 'Included 10%', type_tax_use: 'purchase', amount: 10, amount_type: 'percent', price_include_override: 'tax_included', company_id: ctx.co,
+  });
+  ctx.db = included.db;
+  const expense = accountId(ctx, '420400');
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const entry = {
+    move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+    line_ids: [{ account_id: expense, debit: 110, credit: 0, tax_ids: [included.id] }, { account_id: accountId(ctx, '121000'), debit: 0, credit: 110 }],
+  };
+  const first = { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) };
+  const cleared = { ...first, line_ids: first.line_ids.map((l) => (l.tax_ids?.length ? { ...l, debit: 0, credit: 0 } : l.tax_id ? l : { ...l, credit: 0 })) };
+  const again = { ...cleared, ...models['account.move'].onchange(cleared, 'line_ids', ctx.db) };
+  assert.deepEqual(again.line_ids.filter((l) => (Number(l.debit) || 0) || (Number(l.credit) || 0)), []);
+});
