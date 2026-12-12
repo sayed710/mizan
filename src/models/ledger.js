@@ -176,6 +176,7 @@ export function resolveCompanyAccount(db, accountId, companyId) {
 /** Verify storno provenance from the linked posted source and validate reversal lines. */
 /** Tax reporting a storno line must keep from its source line (signed bases negate, as `reverseEntry` builds them). */
 const stornoTaxKey = (line, negateBase) => JSON.stringify([
+  line.display_type ?? null, [...new Set((line.tax_ids ?? []).map(Number))].sort((x, y) => x - y),
   line.tax_id ?? null, line.tax_repartition_line_id ?? null, line.group_tax_id ?? null, line.tax_side ?? null, line.tax_name ?? null,
   [...(line.tax_tag_ids ?? [])].sort((x, y) => x - y), line.use_in_tax_closing ?? null, line.tax_zero_base ?? null,
   Boolean(line.tax_grid_base), Boolean(line.tax_grid_release), Boolean(line.tax_zero), Boolean(line.tax_base_signed),

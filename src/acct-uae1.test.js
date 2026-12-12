@@ -631,3 +631,19 @@ test('UAE-1 review 11: storno reversals keep VAT201 tax flags and adjustment box
   assert.notEqual(stornoOf(ctx, adjustment(ctx), (l) => ((l.tax_tag_ids ?? []).length ? { ...l, tax_tag_ids: [other] } : l)).state, 'posted');
   assert.throws(() => postMove(ctx.db, search(ctx.db, 'account.move').find((m) => m.is_storno && m.state === 'draft').id), /must keep the taxes and tax grids/);
 });
+
+test('UAE-1 review 12: storno reversals keep line classification and base-line taxes', () => {
+  const vatLine = (ctx) => [[accountId(ctx, '251000'), 0, 5, { tax_name: '5% DU', tax_side: 'sale', tax_tag_ids: [gridTag(ctx, 'VAT201 1b Tax')] }], [accountId(ctx, '121000'), 5, 0]];
+  let ctx = uaeCompany();
+  // Reclassifying a reversal line as COGS is refused (on the entry itself, and by the storno mirror check).
+  assert.throws(() => stornoOf(ctx, vatLine(ctx), (l) => (l.tax_name ? { ...l, display_type: 'cogs' } : l)), /COGS lines|must keep the taxes/);
+  assert.ok(!(ctx.db.records['account.move'] ?? []).some((m) => m.is_storno && m.state === 'posted'));
+  // A taxed manual entry: unedited, the reversal nets the base to zero; with another base-line tax it cannot post.
+  const taxed = (ctx) => [[accountId(ctx, '420400'), 100, 0, { tax_ids: [ctx.tax('purchase', '5%')] }], [accountId(ctx, '121000'), 0, 105]];
+  ctx = uaeCompany();
+  assert.equal(stornoOf(ctx, taxed(ctx)).state, 'posted');
+  assert.equal(boxesOf(ctx.db, ctx.co)['9'].base, 0);
+  ctx = uaeCompany();
+  const other = ctx.tax('purchase', '5% R C');
+  assert.notEqual(stornoOf(ctx, taxed(ctx), (l) => ((l.tax_ids ?? []).length ? { ...l, tax_ids: [other] } : l)).state, 'posted');
+});
