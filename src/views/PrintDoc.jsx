@@ -10,7 +10,7 @@ import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
-import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines } from '../models/invoicePrint.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines, printableInvoiceSigner } from '../models/invoicePrint.js';
 import { moveDocumentTitle } from '../models/accounting.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
@@ -295,7 +295,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
   const docLang = partner?.lang === 'ar' ? 'ar' : partner?.lang === 'en' ? 'en' : lang;
   const taxBreakdown = model === 'account.move' ? documentTaxBreakdown(db, rec, rec[layout.lines] ?? []) : [];
   const companyTaxInfo = model === 'account.move' ? invoiceCompanyCurrencyTaxes(db, rec, company, taxBreakdown) : null;
-  const signer = model === 'account.move' && ['out_invoice', 'out_refund'].includes(rec.move_type) && company?.sign_invoice ? read(db, 'hr.employee', rec.signing_user) : null;
+  const signer = model === 'account.move' ? printableInvoiceSigner(db, rec, company, { proforma: isProformaInvoice }) : null;
   const signatureUrl = fileUrl(signer?.sign_signature);
   const totalWords = model === 'account.move' ? invoiceTotalInWords(db, rec, company, docLang) : null;
   const lineDef = def.fields[layout.lines];

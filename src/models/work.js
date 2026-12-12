@@ -1,3 +1,4 @@
+import { validSignatureImage } from './signatureImage.js';
 // Project, Helpdesk, Employees and Calendar.
 import { create, read, write } from '../orm.js';
 import { addDays, today } from './common.js';
@@ -69,6 +70,10 @@ export const workModels = {
 
   'hr.employee': {
     label: 'Employees',
+    guard: (_db, before, after) => {
+      if (JSON.stringify(before?.sign_signature ?? null) === JSON.stringify(after.sign_signature ?? null) || after.sign_signature == null) return null;
+      return validSignatureImage(after.sign_signature) ? null : 'Signature must be a PNG or JPEG image';
+    },
     fields: {
       name: { type: 'char', label: 'Employee Name', required: true },
       job_title: { type: 'char', label: 'Job Title' },
@@ -76,7 +81,7 @@ export const workModels = {
       parent_id: employee('Manager'),
       work_email: { type: 'char', label: 'Work Email' },
       user_login: { type: 'char', label: 'Related User (login)' },
-      sign_signature: { type: 'binary', label: 'Signature', maxBytes: 512 * 1024 },
+      sign_signature: { type: 'binary', label: 'Signature', maxBytes: 512 * 1024, copy: false },
       referral_token: { type: 'char', label: 'Source Token', readonly: true, hidden: true },
       work_phone: { type: 'char', label: 'Work Phone' },
       mobile_phone: { type: 'char', label: 'Work Mobile' },

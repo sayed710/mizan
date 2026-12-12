@@ -29,7 +29,7 @@ const file = (bytes, type = 'png') => ({ name: `signature.${type}`, type: `image
 
 test('posting, reposting and refunds choose and freeze the employee signer through sync', () => {
   let db = seed();
-  setActor({ login: 'poster', name: 'Poster' });
+  setActor({ login: 'poster', name: 'Poster', isAdmin: true });
   try { db = write(db, 'hr.employee', 1, { user_login: 'poster' });
     let inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 });
     const before = db; const posted = postMove(db, inv.id);
@@ -45,6 +45,7 @@ test('posting, reposting and refunds choose and freeze the employee signer throu
     assert.equal(read(db, 'account.move', inv.id).signing_user, 3);
     const refund = creditNote(db, read(db, 'account.move', inv.id));
     db = postMove(refund.db, refund.id); assert.equal(read(db, 'account.move', refund.id).signing_user, 1);
+    assert.equal(read(applyDiff(refund.db, diffDb(refund.db, db), { isAdmin: true, login: 'poster' }), 'account.move', refund.id).signing_user, 1);
     inv = invoice(db); const fallbackDraft = write(inv.db, 'account.move', inv.id, { invoice_user_id: null }); db = postMove(fallbackDraft, inv.id); assert.equal(read(db, 'account.move', inv.id).signing_user, 1);
     assert.equal(read(applyDiff(fallbackDraft, diffDb(fallbackDraft, db), { isAdmin: true, login: 'poster' }), 'account.move', inv.id).signing_user, 1);
     assert.throws(() => applyDiff(fallbackDraft, diffDb(fallbackDraft, rawMove(db, inv.id, { signing_user: 2 })), { isAdmin: true, login: 'poster' }), /Signing User/);
@@ -71,8 +72,12 @@ test('PDF embeds bounded PNG with alpha, skips invalid images and respects compa
   const pdf = await generateInvoicePdf(db, move, { lang: 'en' }); const source = pdf.toString('latin1');
   assert.match(source, /\/Subtype\s*\/Image/); assert.match(source, /\/SMask/);
   assert.equal(validPdfImage(png()), true); assert.equal(validPdfImage(Buffer.alloc(600000)), false); assert.equal(validPdfImage(Buffer.from('invalid')), false);
-  db = write(db, 'hr.employee', 2, { sign_signature: file(Buffer.from('invalid')) });
-  const invalid = await generateInvoicePdf(db, move, { lang: 'en' }); assert.doesNotMatch(invalid.toString('latin1'), /\/Subtype\s*\/Image/);
+  assert.throws(() => write(db, 'hr.employee', 2, { sign_signature: file(Buffer.from('invalid')) }), /Signature must be a PNG or JPEG image/);
+  const originalWarn = console.warn; const warnings = [];
+  let invalid;
+  try { console.warn = (message) => warnings.push(message); invalid = await generateInvoicePdf(db, { ...move, signing_signature: file(Buffer.from('invalid')) }, { lang: 'en' }); }
+  finally { console.warn = originalWarn; }
+  assert.equal(warnings.length, 1); assert.doesNotMatch(invalid.toString('latin1'), /\/Subtype\s*\/Image/);
   db = write(db, 'hr.employee', 2, { sign_signature: null });
   await generateInvoicePdf(db, move, { lang: 'en' });
   db = write(db, 'hr.employee', 2, { sign_signature: file(png()) }); db = write(db, 'res.company', 1, { sign_invoice: false });
@@ -84,7 +89,7 @@ test('JPEG signature embeds directly and stored blobs are resolved', async () =>
   const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==', 'base64');
   assert.equal(validPdfImage(jpeg), true);
   let db = seed(); db = write(db, 'res.company', 1, { sign_invoice: true });
-  db = write(db, 'hr.employee', 2, { sign_signature: { name: 'sig.jpg', type: 'image/jpeg', size: jpeg.length, blob: 'a'.repeat(32) } });
+  db = { ...db, records: { ...db.records, 'hr.employee': db.records['hr.employee'].map((e) => e.id === 2 ? { ...e, sign_signature: { name: 'sig.jpg', type: 'image/jpeg', size: jpeg.length, blob: 'a'.repeat(32) } } : e) } };
   const inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id);
   const pdf = await generateInvoicePdf(db, read(db, 'account.move', inv.id), { blobs: { get: () => ({ data: jpeg }) } });
   assert.match(pdf.toString('latin1'), /\/DCTDecode/);
@@ -118,7 +123,7 @@ test('browser print shows the signer only for enabled customer invoices with an 
   assert.doesNotMatch(renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id })), /paper-signature/);
   db = write(db, 'res.company', 1, { sign_invoice: true });
   db = write(db, 'hr.employee', 2, { sign_signature: null }); await commit(db);
-  assert.doesNotMatch(renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id })), /paper-signature/);
+  assert.match(renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id })), /paper-signature/);
 });
 
 test('unsupported and oversized raster inputs are rejected before embedding', () => {
@@ -129,3 +134,25 @@ test('unsupported and oversized raster inputs are rejected before embedding', ()
   for (const bytes of [palette, interlaced, oversized, corrupt, Buffer.alloc(512 * 1024 + 1)]) assert.equal(validPdfImage(bytes), false);
 });
 
+
+
+test('indexed PNG saves and remains visible in HTML while the PDF warns once', async () => {
+  const crc32 = (bytes) => {
+    let crc = 0xffffffff;
+    for (const byte of bytes) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1)); }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => { const out = Buffer.alloc(data.length + 12); out.writeUInt32BE(data.length); out.write(type, 4); data.copy(out, 8); out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length); return out; };
+  const header = Buffer.alloc(13); header.writeUInt32BE(1); header.writeUInt32BE(1, 4); header[8] = 8; header[9] = 3;
+  const indexed = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('PLTE', Buffer.from([255, 0, 0])), chunk('IDAT', deflateSync(Buffer.from([0, 0]))), chunk('IEND', Buffer.alloc(0))]);
+  let db = write(seed(), 'res.company', 1, { sign_invoice: true });
+  db = write(db, 'hr.employee', 2, { sign_signature: file(indexed) });
+  const inv = invoice(db); db = postMove(write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }), inv.id);
+  const { commit } = await import('./store.js'); const { PrintDoc } = await import('./views/PrintDoc.jsx');
+  await commit(db);
+  assert.match(renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id })), /paper-signature/);
+  const previous = console.warn; const warnings = []; let pdf;
+  try { console.warn = (message) => warnings.push(message); pdf = await generateInvoicePdf(db, read(db, 'account.move', inv.id)); }
+  finally { console.warn = previous; }
+  assert.equal(warnings.length, 1); assert.doesNotMatch(pdf.toString('latin1'), /\/Subtype\s*\/Image/);
+});

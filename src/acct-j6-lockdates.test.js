@@ -30,10 +30,12 @@ const postInvoice = (db, id, ctx = {}) => {
     { account_id: receivable, debit: 100, credit: 0, partner_id: inv.partner_id },
     { account_id: revenue, debit: 0, credit: 100, partner_id: inv.partner_id },
   ];
+  const signerId = inv.invoice_user_id ?? employeeFor(db, ctx.login)?.id ?? null;
+  const signer = signerId ? read(db, 'hr.employee', signerId) : null;
   const posted = {
     ...inv,
     state: 'posted',
-    ...(['out_invoice', 'out_refund'].includes(inv.move_type) ? { signing_user: inv.invoice_user_id ?? employeeFor(db, ctx.login)?.id ?? null } : {}),
+    ...(['out_invoice', 'out_refund'].includes(inv.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ?? null } : {}),
     name: inv.name && inv.name !== '/' ? inv.name : 'INV/2026/9999',
     line_ids: lines,
   };

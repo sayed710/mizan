@@ -2444,6 +2444,8 @@ const ar = {
   'Signed On': 'تاريخ التوقيع',
   'Signature': 'التوقيع',
   "Signing User": "الموقّع",
+  'Signature must be a PNG or JPEG image': 'يجب أن يكون التوقيع صورة PNG أو JPEG',
+  'Signing User is managed automatically': 'يتم تحديد الموقّع تلقائياً',
   "Signature on Invoices": "التوقيع على الفواتير",
   "Show the signing employee's signature on customer invoices and credit notes.": "إظهار توقيع الموظف على فواتير العملاء والإشعارات الدائنة.",
   "Signature on Invoices setting must be a boolean": "يجب أن يكون إعداد التوقيع قيمة منطقية",

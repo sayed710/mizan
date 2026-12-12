@@ -2,7 +2,7 @@
 import { read } from '../src/orm.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../src/models/company.js';
-import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines } from '../src/models/invoicePrint.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines, printableInvoiceSigner } from '../src/models/invoicePrint.js';
 import { moveDocumentTitle } from '../src/models/accounting.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
@@ -14,6 +14,13 @@ import { CONTENT_W, MARGIN_BOTTOM, MARGIN_TOP, MARGIN_X, PAGE_H, PAGE_W, UNSUPPO
 
 export { UNSUPPORTED_UNICODE_PDF_ERROR };
 
+/** Keep the signature image and its label inside the content area in either direction. */
+export const invoiceSignaturePosition = (isRtl) => ({
+  imageX: isRtl ? PAGE_W - MARGIN_X - 150 : MARGIN_X,
+  textX: isRtl ? PAGE_W - MARGIN_X : MARGIN_X,
+  align: isRtl ? 'right' : 'left',
+});
+
 const WITHOUT_PAYMENT_REPORTS = new Set(['without_payment', 'invoices_without_payment']);
 
 const INVOICE_VERSION_FIELDS = [
@@ -21,7 +28,7 @@ const INVOICE_VERSION_FIELDS = [
   'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
   'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
   'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
-  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids', 'signing_user',
+  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids',
 ];
 
 /** Resolve the QR method and payload rendered on `move` for `pdfReportId` (or null when omitted/disabled). */
@@ -86,8 +93,7 @@ export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null 
   return JSON.stringify({
     fields: INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null),
     effectiveLang,
-    signer: rec.signing_user ? (() => { const person = read(db, 'hr.employee', rec.signing_user); return person ? { name: person.name, sign_signature: person.sign_signature } : null; })() : null,
-    sign_invoice: Boolean(docCompany?.sign_invoice),
+    signer: printableInvoiceSigner(db, rec, docCompany),
     company: docCompany ? {
       id: docCompany.id,
       name: docCompany.name ?? null,
@@ -547,8 +553,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     }
   }
 
-  const signer = ['out_invoice', 'out_refund'].includes(move.move_type) && docCompany.sign_invoice
-    ? read(db, 'hr.employee', move.signing_user) : null;
+  const signer = printableInvoiceSigner(db, move, docCompany);
   if (signer?.sign_signature) {
     const file = signer.sign_signature;
     let bytes = null;
@@ -557,10 +562,16 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
       else if (typeof file.data === 'string' && file.data.length <= 700000 && /^data:image\/(?:png|jpeg);base64,/i.test(file.data)) bytes = Buffer.from(file.data.split(',')[1], 'base64');
       if (bytes && !Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes);
     } catch { bytes = null; }
-    pdf.ensureSpace(90);
-    if (bytes && pdf.drawImage(bytes, MARGIN_X, pdf.y, 150, 60)) pdf.y += 65;
-    pdf.drawText(MARGIN_X, pdf.y + 10, signer.name ?? '', { size: 9, color: dark });
-    pdf.y += 16;
+    const position = invoiceSignaturePosition(isRtl);
+    const nameLines = pdf.wrapText(signer.name ?? '', 150, 9);
+    pdf.ensureSpace(65 + nameLines.length * 14);
+    if (bytes && pdf.drawImage(bytes, position.imageX, pdf.y, 150, 60)) pdf.y += 65;
+    else console.warn('Invoice signature image could not be embedded');
+    for (const line of nameLines) {
+      pdf.ensureSpace(14);
+      pdf.drawText(position.textX, pdf.y + 10, line, { size: 9, color: dark, align: position.align });
+      pdf.y += 14;
+    }
   }
   return pdf.finish();
 }
