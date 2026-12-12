@@ -806,3 +806,16 @@ test('stale matching labels without active reconciliation do not link unrelated 
     assert.ok(!find(ui.host, (n) => n.tagName === 'A' && n.textContent === 'P987'));
   } finally { await ui.done(); }
 });
+
+
+test('COGS journal item links to its originating invoice', async () => {
+  let db = write(seed(), 'res.company', 1, { anglo_saxon_accounting: true });
+  const product = create(db, 'product', { name: 'Origin product', type: 'goods', cost: 10, valuation: 'real_time' });
+  const invoice = create(product.db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_line_ids: [{ name: 'Origin item', product_id: product.id, qty: 1, price_unit: 20, tax: 0 }] });
+  db = postMove(invoice.db, invoice.id);
+  const ctx = await mountJournalItems(db);
+  try {
+    const links = allFind(ctx.host, (node) => node.tagName === 'A' && props(node)?.href === `#/accounting/invoices/${invoice.id}`);
+    assert.ok(links.length >= 1);
+  } finally { await ctx.done(); }
+});

@@ -2,6 +2,7 @@ import { read } from '../orm.js';
 import { findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { stockAccount } from './stock-accounts.js';
+import { lineToStockQty } from './uom.js';
 
 const number = (value) => Number(value) || 0;
 const origin = (line, index) => line.line_id ?? line.id ?? `index:${index}`;
@@ -18,7 +19,8 @@ function saleLink(db, line, move) {
 
 function layerTotals(db, line, move, link) {
   const company = move.company_id ?? 1;
-  let qty = 0, value = 0;
+  let qty = 0, value = 0, expensedQty = 0, legacyQty = 0, indexedQty = 0, legacy = false, outputAccount = null;
+  const accounts = new Map();
   for (const layer of db.records['stock.valuation.layer'] ?? []) {
     if (layer.product_id !== line.product_id || (layer.company_id ?? 1) !== company) continue;
     const picking = read(db, 'stock.picking', layer.picking_id);
@@ -28,54 +30,113 @@ function layerTotals(db, line, move, link) {
     const isReturn = Boolean(picking.return_of && original?.picking_type === 'outgoing' && layer.kind === 'in');
     if (!isDelivery && !isReturn) continue;
     // Older layers lack an order-line index; their only available attribution is the product on the order.
+    if (layer.so_line == null) legacy = true;
     if (layer.so_line != null && layer.so_line !== link.index) continue;
+    const entry = layer.move_id && read(db, 'account.move', layer.move_id);
+    const counterpart = (entry?.line_ids ?? []).find((item) => (number(item.debit) - number(item.credit)) * number(layer.value) < 0);
+    const account = counterpart && read(db, 'account.account', counterpart.account_id);
+    if (counterpart && String(account?.account_type ?? '').startsWith('expense')) {
+      expensedQty -= number(layer.quantity);
+      continue;
+    }
+    if (counterpart) outputAccount ??= counterpart.account_id;
+    const accountId = counterpart?.account_id ?? stockAccount(db, read(db, 'product', line.product_id), 'output', company);
+    const pool = accounts.get(accountId) ?? { qty: 0, value: 0 };
+    pool.qty -= number(layer.quantity);
+    pool.value -= number(layer.value);
+    accounts.set(accountId, pool);
     qty -= number(layer.quantity);
+    if (layer.so_line == null) legacyQty -= number(layer.quantity);
+    else indexedQty -= number(layer.quantity);
     value -= number(layer.value);
   }
-  return { qty, value };
+  return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts };
 }
 
-function consumed(db, line, move, link) {
+function consumed(db, line, move, link, sharedLegacy = false) {
   let qty = 0, value = 0;
+  const accounts = new Map();
   for (const other of db.records['account.move'] ?? []) {
     if (other.id === move.id || other.state !== 'posted' || !['out_invoice', 'out_refund'].includes(other.move_type)
       || (other.company_id ?? 1) !== (move.company_id ?? 1)) continue;
     for (const [index, item] of (other.invoice_line_ids ?? []).entries()) {
       const itemLink = saleLink(db, item, other);
-      if (!itemLink || itemLink.order.id !== link.order.id || itemLink.index !== link.index) continue;
+      if (!itemLink || item.product_id !== line.product_id || itemLink.order.id !== link.order.id || (!sharedLegacy && itemLink.index !== link.index)) continue;
       const expense = (other.line_ids ?? []).find((entry) => entry.display_type === 'cogs'
         && entry.cogs_origin_id === origin(item, index) && entry.cogs_role === 'expense');
-      if (!expense) continue;
       const sign = other.move_type === 'out_refund' ? -1 : 1;
-      qty += sign * number(item.qty);
-      value += number(expense.debit) - number(expense.credit);
+      qty += sign * lineToStockQty(db, item, read(db, 'product', item.product_id));
+      value += number(expense?.debit) - number(expense?.credit);
+      for (const entry of other.line_ids ?? []) {
+        if (entry.display_type !== 'cogs' || entry.cogs_role !== 'interim' || entry.cogs_origin_id !== origin(item, index)) continue;
+        accounts.set(entry.account_id, (accounts.get(entry.account_id) ?? 0) + number(entry.credit) - number(entry.debit));
+      }
     }
   }
-  return { qty, value };
+  return { qty, value, accounts };
 }
 
-/** Company-currency cost per invoice unit, including current cost for quantities not yet delivered. */
-export function angloSaxonUnitCost(db, invoiceLine, move) {
+function costBreakdown(db, invoiceLine, move) {
   const product = read(db, 'product', invoiceLine.product_id);
   const current = number(product?.standard_price ?? product?.cost);
-  const quantity = Math.abs(number(invoiceLine.qty));
-  if (!quantity) return current;
+  const invoiceQuantity = Math.abs(number(invoiceLine.qty));
+  if (!invoiceQuantity) return { unitCost: current, deliveredAmount: 0, accounts: new Map() };
+  const quantity = Math.abs(lineToStockQty(db, invoiceLine, product));
+  const perInvoiceUnit = quantity / invoiceQuantity;
   const link = saleLink(db, invoiceLine, move);
-  if (move.move_type === 'out_refund' && move.reversed_entry_id && invoiceLine.source_line_id) {
-    const source = read(db, 'account.move', move.reversed_entry_id);
+  const sourceId = move.move_type === 'out_refund' ? move.reversed_entry_id : move.correction_of_id;
+  if (sourceId && invoiceLine.source_line_id) {
+    const source = read(db, 'account.move', sourceId);
     const index = (source?.invoice_line_ids ?? []).findIndex((item) => item.line_id === invoiceLine.source_line_id);
     const item = source?.invoice_line_ids?.[index];
     const expense = (source?.line_ids ?? []).find((entry) => entry.display_type === 'cogs'
       && entry.cogs_role === 'expense' && entry.cogs_origin_id === origin(item ?? {}, index));
-    if (item && expense && number(item.qty)) return Math.abs((number(expense.debit) - number(expense.credit)) / number(item.qty));
+    if (item && expense && number(item.qty)) return { unitCost: Math.abs((number(expense.debit) - number(expense.credit)) / number(item.qty)), deliveredAmount: 0, accounts: new Map() };
   }
-  if (!link) return current;
+  if (!link) return { unitCost: current * perInvoiceUnit, deliveredAmount: 0, accounts: new Map() };
   const delivered = layerTotals(db, invoiceLine, move, link);
   const used = consumed(db, invoiceLine, move, link);
-  const remainingQty = Math.max(0, delivered.qty - used.qty);
-  const take = Math.min(quantity, remainingQty);
-  const remainingValue = delivered.value - used.value;
-  return (take * (remainingQty ? remainingValue / remainingQty : 0) + (quantity - take) * current) / quantity;
+  let sharedUsed = 0;
+  if (delivered.legacy) {
+    for (const [index, item] of (link.order.order_line ?? []).entries()) {
+      if (item.product_id !== invoiceLine.product_id) continue;
+      const otherLink = { order: link.order, index };
+      const pool = layerTotals(db, invoiceLine, move, otherLink);
+      const prior = consumed(db, invoiceLine, move, otherLink);
+      sharedUsed += Math.max(0, prior.qty - Math.max(0, pool.expensedQty) - Math.max(0, pool.indexedQty));
+    }
+  }
+  const excluded = Math.min(quantity, Math.max(0, delivered.expensedQty - used.qty));
+  const eligible = quantity - excluded;
+  const usedAfterOld = Math.max(0, used.qty - delivered.expensedQty);
+  const remainingQty = delivered.legacy
+    ? Math.max(0, delivered.indexedQty - usedAfterOld) + Math.max(0, delivered.legacyQty - sharedUsed)
+    : Math.max(0, delivered.qty - usedAfterOld);
+  const take = Math.min(eligible, remainingQty);
+  // Provisional cost differences remain in interim; they do not change later layer costs.
+  const average = delivered.qty > 0 ? delivered.value / delivered.qty : 0;
+  const accounts = new Map([...delivered.accounts].map(([id, pool]) => [id, { ...pool }]));
+  let budget = Math.max(0, Math.min(delivered.qty, usedAfterOld)) * average;
+  const priorTotal = [...used.accounts.values()].reduce((sum, value) => sum + Math.max(0, value), 0);
+  if (priorTotal > 0 && budget > 0) {
+    const initial = budget;
+    for (const [id, pool] of accounts) {
+      const usedValue = Math.min(Math.max(0, pool.value), initial * Math.max(0, used.accounts.get(id) ?? 0) / priorTotal);
+      pool.value -= usedValue;
+      budget -= usedValue;
+    }
+  }
+  if (budget > 0) {
+    const remaining = [...accounts.values()].reduce((sum, pool) => sum + Math.max(0, pool.value), 0);
+    if (remaining > 0) for (const pool of accounts.values()) pool.value -= Math.min(Math.max(0, pool.value), budget * Math.max(0, pool.value) / remaining);
+  }
+  return { unitCost: (take * average + (eligible - take) * current) / invoiceQuantity,
+    deliveredAmount: take * average, accounts };
+}
+
+/** Company-currency cost per invoice unit; stock and invoice UoMs may differ. Mizan has no phantom-kit BoM. */
+export function angloSaxonUnitCost(db, invoiceLine, move) {
+  return costBreakdown(db, invoiceLine, move).unitCost;
 }
 
 /** Build balanced, company-currency cost lines without mutating the move or database. */
@@ -88,21 +149,48 @@ export function cogsLinesFor(db, move) {
   return (move.invoice_line_ids ?? []).flatMap((line, index) => {
     const product = read(db, 'product', line.product_id);
     if (product?.type !== 'goods' || (line.display_type && line.display_type !== 'product') || isPeriodicValuation(db, product, company)) return [];
+    const link = saleLink(db, line, move);
+    if (link?.order.order_line?.[link.index]?.procurement_route === 'dropship') return [];
     const qty = number(line.qty);
     const context = earlierItems.length ? { ...db, records: { ...db.records, 'account.move': [
       ...(db.records['account.move'] ?? []), { ...move, id: Symbol('earlier lines'), state: 'posted', invoice_line_ids: earlierItems, line_ids: earlierLines },
     ] } } : db;
-    const amount = roundCurrency(qty * angloSaxonUnitCost(context, line, move), currency);
-    const source = move.move_type === 'out_refund' && move.reversed_entry_id && line.source_line_id
-      ? read(db, 'account.move', move.reversed_entry_id) : null;
+    const breakdown = costBreakdown(context, line, move);
+    const amount = roundCurrency(qty * breakdown.unitCost, currency);
+    if (!amount) {
+      earlierItems.push({ ...line, line_id: origin(line, index) });
+      return [];
+    }
+    const sourceId = move.move_type === 'out_refund' ? move.reversed_entry_id : move.correction_of_id;
+    const source = sourceId && line.source_line_id ? read(db, 'account.move', sourceId) : null;
     const originalLines = (source?.line_ids ?? []).filter((item) => item.display_type === 'cogs' && item.cogs_origin_id === line.source_line_id);
+    if (source && (!originalLines.some((item) => item.cogs_role === 'expense') || !originalLines.some((item) => item.cogs_role === 'interim'))) return [];
     const expense = originalLines.find((item) => item.cogs_role === 'expense')?.account_id ?? stockAccount(db, product, 'cogs', company);
-    const output = originalLines.find((item) => item.cogs_role === 'interim')?.account_id ?? stockAccount(db, product, 'output', company);
+    const portions = new Map();
+    const addPortion = (accountId, value) => portions.set(accountId, (portions.get(accountId) ?? 0) + value);
+    const originalInterim = originalLines.filter((item) => item.cogs_role === 'interim');
+    if (originalInterim.length) {
+      for (const item of originalInterim) addPortion(item.account_id, Math.abs(number(item.debit) - number(item.credit)));
+    } else {
+      const pools = [...breakdown.accounts].filter(([, pool]) => pool.qty > 0 && pool.value > 0);
+      const totalValue = pools.reduce((sum, [, pool]) => sum + pool.value, 0);
+      if (totalValue > 0) for (const [accountId, pool] of pools) addPortion(accountId, breakdown.deliveredAmount * pool.value / totalValue);
+      const provisional = Math.max(0, Math.abs(amount) - breakdown.deliveredAmount);
+      if (provisional || !portions.size) addPortion(stockAccount(db, product, 'output', company), provisional || Math.abs(amount));
+    }
+    const weights = [...portions].filter(([, value]) => value > 0);
+    const totalWeight = weights.reduce((sum, [, value]) => sum + value, 0);
+    let left = Math.abs(amount);
     const signed = move.move_type === 'out_refund' ? -amount : amount;
     const common = { display_type: 'cogs', cogs_origin_id: origin(line, index), product_id: product.id, partner_id: move.partner_id ?? null };
+    const interim = weights.map(([accountId, weight], i) => {
+      const share = i === weights.length - 1 ? left : Math.min(left, roundCurrency(Math.abs(amount) * weight / totalWeight, currency));
+      left = roundCurrency(left - share, currency);
+      return { ...common, cogs_role: 'interim', account_id: accountId, debit: signed < 0 ? share : 0, credit: signed > 0 ? share : 0 };
+    });
     const result = [
       { ...common, cogs_role: 'expense', account_id: expense, debit: Math.max(0, signed), credit: Math.max(0, -signed), ...(line.analytic_distribution ? { analytic_distribution: line.analytic_distribution } : {}) },
-      { ...common, cogs_role: 'interim', account_id: output, debit: Math.max(0, -signed), credit: Math.max(0, signed) },
+      ...interim,
     ];
     earlierItems.push({ ...line, line_id: origin(line, index) });
     earlierLines.push(...result);
@@ -122,9 +210,11 @@ export function cogsLineError(db, before, move, originalDb = null) {
   const matches = (source) => {
     try { return signature(actual) === signature(cogsLinesFor(source, move)); } catch { return false; }
   };
-  const companyId = move.company_id ?? 1;
-  const priorComparable = originalDb && read(originalDb, 'res.company', companyId)
-    && Boolean(read(originalDb, 'res.company', companyId)?.anglo_saxon_accounting) === Boolean(read(db, 'res.company', companyId)?.anglo_saxon_accounting)
-    && (move.invoice_line_ids ?? []).every((line) => !line.product_id || read(originalDb, 'product', line.product_id));
-  return matches(db) || (priorComparable && matches(originalDb)) ? null : 'Invalid generated COGS lines';
+  // Only fulfillment can be ordered on either side of posting in a single diff.
+  // Product, company and account configuration always come from the staged state.
+  const beforeFulfillment = originalDb && { ...db, records: { ...db.records,
+    'stock.picking': originalDb.records['stock.picking'] ?? [],
+    'stock.valuation.layer': originalDb.records['stock.valuation.layer'] ?? [],
+  } };
+  return matches(db) || (beforeFulfillment && matches(beforeFulfillment)) ? null : 'Invalid generated COGS lines';
 }

@@ -762,10 +762,10 @@ function legacyDeferredFieldPatch(after, vals = {}) {
 /** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
   let next = db;
-  if (after.anglo_saxon_accounting && !before?.anglo_saxon_accounting) {
+  if (after.anglo_saxon_accounting && (!before?.anglo_saxon_accounting || after.account_stock_output_id !== before?.account_stock_output_id)) {
     for (const id of deliveredInterimAccountIds(next.records, after)) {
       const account = record(next, 'account.account', id);
-      if (account && !account.reconcile) next = write(next, 'account.account', id, { reconcile: true });
+      if (account && accountInCompany(account, after.id) && !account.reconcile) next = write(next, 'account.account', id, { reconcile: true });
     }
   }
   if (

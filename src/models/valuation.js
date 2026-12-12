@@ -116,12 +116,11 @@ export function postValuation(db, layerId, counterpartRole) {
   const defaultOutRole = productProperty(db, p, 'property_stock_account_output_categ_id', compId) ? 'output' : 'cogs';
   const picking = l.picking_id && read(db, 'stock.picking', l.picking_id);
   const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
-  const customerFlow = (l.kind === 'out' && ((picking?.picking_type === 'outgoing' && !picking.return_of)
-      || (!picking && !counterpartRole && !l.counterpart)))
-    || (l.kind === 'in' && original?.picking_type === 'outgoing');
+  const customerFlow = (l.kind === 'out' && picking?.picking_type === 'outgoing' && !picking.return_of && picking.sale_id)
+    || (l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id);
   const angloSaxon = customerFlow && read(db, 'res.company', compId)?.anglo_saxon_accounting;
-  if (angloSaxon && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
   if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
+  if (angloSaxon && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
   const { account: valuation, journal } = valuationAccounts(db, p, compId);
   const valuationAcc = read(db, 'account.account', valuation);
   let counterpart = l.counterpart;

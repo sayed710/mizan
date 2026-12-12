@@ -1220,9 +1220,19 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       }
     }
   }
-  const newlyAngloSaxon = changed.filter(([model, company]) => model === 'res.company' && company.anglo_saxon_accounting && !stored(model, company.id)?.anglo_saxon_accounting).map(([, company]) => company);
+  const provisioningChanged = changed.some(([model, rec]) => (model === 'product.category' && rec.property_stock_account_output_categ_id !== stored(model, rec.id)?.property_stock_account_output_categ_id)
+    || (model === 'res.company' && rec.anglo_saxon_accounting && (!stored(model, rec.id)?.anglo_saxon_accounting || rec.account_stock_output_id !== stored(model, rec.id)?.account_stock_output_id)));
+  const newlyAngloSaxon = provisioningChanged ? (records['res.company'] ?? []).filter((company) => company.anglo_saxon_accounting && visibleTo(companies, 'res.company', company, db)) : [];
   const accountRecords = enableDeliveredInterimReconciliation(records, newlyAngloSaxon);
   if (accountRecords !== records) {
+    for (const account of accountRecords['account.account'] ?? []) {
+      const prior = (records['account.account'] ?? []).find((item) => item.id === account.id);
+      if (prior !== account) {
+        check('account.account');
+        const denied = companyError('account.account', account, prior);
+        if (denied) throw new Error(denied);
+      }
+    }
     records = accountRecords;
     for (let i = 0; i < changed.length; i += 1) {
       const [model, account] = changed[i];

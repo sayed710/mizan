@@ -13,6 +13,7 @@ import { confirmMo, produce } from './models/more.js';
 import { unbuild, validateScrap } from './models/mrp.js';
 import { applyLandedCost } from './models/routes.js';
 import { postOperationCost, workorderModels } from './models/workorder.js';
+import { applyDiff, diffDb } from './sync.js';
 
 const run = (db, model, id, label) => salesModels[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 const balance = (db, code) => journalItems(db).filter((l) => l.account_id === accountId(db, code)).reduce((s, l) => s + l.debit - l.credit, 0);
@@ -282,4 +283,23 @@ test('bill-before-receipt and invoice-before-delivery show interim account nets 
   assert.equal(delta(f.db, db, '110200'), 0);
   assert.equal(delta(f.db, db, '500000'), 30);
   assert.equal(delta(f.db, db, '110100'), 30);
+});
+
+
+test('POS sales and refunds recognize cost directly with Anglo-Saxon accounting enabled', () => {
+  const f = product();
+  let db = receive(f.db, f.id, 3, 10);
+  db = write(db, 'res.company', 1, { anglo_saxon_accounting: true });
+  db = startSession(db, 100).db;
+  const before = db;
+  const sale = payOrder(db, { lines: [line(f.id, 2)], method: 'cash' });
+  assert.equal(delta(before, sale.db, '500000'), 20);
+  const output = read(db, 'res.company', 1).account_stock_output_id;
+  const interimBalance = (state) => journalItems(state).filter((item) => item.account_id === output).reduce((sum, item) => sum + item.debit - item.credit, 0);
+  assert.equal(interimBalance(sale.db), interimBalance(before));
+  const refund = refundOrder(sale.db, read(sale.db, 'pos.order', sale.id));
+  assert.equal(delta(before, refund.db, '500000'), 0);
+  assert.equal(interimBalance(refund.db), interimBalance(before));
+  const synced = applyDiff(before, diffDb(before, sale.db));
+  assert.equal(delta(before, synced, '500000'), 20);
 });

@@ -121,7 +121,7 @@ export function cleanValue(field, value, where) {
     case 'properties':
       return cleanPropertyValues(value, where);
     case 'one2many':
-      if (!Array.isArray(value) || value.length > MAX_ITEMS || !value.every(isPlain)) fail(where);
+      if (!Array.isArray(value) || value.length > (field.maxItems ?? MAX_ITEMS) || !value.every(isPlain)) fail(where);
       return value.map((line, i) => Object.fromEntries(
         Object.entries(line).filter(([k]) => field.fields[k]).map(([k, v]) => [k, cleanValue(field.fields[k], v, `${where}[${i}].${k}`)]),
       ));

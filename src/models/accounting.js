@@ -2276,7 +2276,7 @@ export function correctCreditNote(db, note) {
     partner_id: note.partner_id, currency_id: note.currency_id ?? null, fiscal_position_id: note.fiscal_position_id ?? null,
     invoice_origin: note.name, ref: `Correction of ${note.name}`, invoice_date: today(), invoice_date_due: today(),
     invoice_line_ids: copyInvoiceLines(note.invoice_line_ids, {
-      stripOrderLinks: true,
+      sourceCredit: true, stripOrderLinks: true,
     }),
   }, { archivedOriginIds: [note.id] });
   return { db: postNote(out.db, 'account.move', note.id, `Correction invoice drafted for ${note.name}`), go: `#/accounting/${purchase ? 'bills' : 'invoices'}/${out.id}` };
@@ -2764,6 +2764,7 @@ const invoiceLineField = {
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
+    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
@@ -3280,7 +3281,7 @@ export function revalueForeignLine(db, line, entryDate, companyId) {
 }
 
 const lineItem = {
-  type: 'one2many',
+  type: 'one2many', maxItems: 10000,
   label: 'Journal Items',
   fields: {
     account_id: {

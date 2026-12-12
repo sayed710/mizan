@@ -357,6 +357,14 @@ function documentLineAmount(db, move, line) {
 export function validateInvoiceDeferralCredit(db, note, invoice = read(db, 'account.move', note.reversed_entry_id)) {
   const linkedLines = (note.invoice_line_ids ?? []).filter((line) => line.source_line_id != null && line.source_line_id !== '');
   if (!linkedLines.length) return [];
+  if (!isRefund(note) && note.correction_of_id) {
+    const credit = read(db, 'account.move', note.correction_of_id);
+    if (!credit || credit.state !== 'posted' || !isRefund(credit) || (credit.company_id ?? 1) !== (note.company_id ?? 1)) throw new Error('The source invoice for this credit note is not posted');
+    for (const line of linkedLines) {
+      if ((credit.invoice_line_ids ?? []).filter((item) => String(item.line_id ?? '') === String(line.source_line_id)).length !== 1) throw new Error('A credit note line points to a source invoice line that is missing or ambiguous');
+    }
+    return [];
+  }
   if (!isRefund(note) || !note.reversed_entry_id) throw new Error('A source invoice line reference requires a linked credit note');
   if (!invoice || invoice.state !== 'posted') throw new Error('The source invoice for this credit note is not posted');
 

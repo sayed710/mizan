@@ -1,9 +1,12 @@
 import { models } from './models/index.js';
 import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
-import { creditNote, postMove, resetMove } from './models/accounting.js';
+import { correctCreditNote, creditNote, postMove, resetMove } from './models/accounting.js';
 import { salesModels } from './models/sales.js';
-import { receive } from './models/valuation.js';
+import { receive, postValuation } from './models/valuation.js';
+import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
+import { computeMoveHash } from './models/hash_chain.js';
+import { analyticLinesForMove } from './models/analyticplus.js';
 import { amounts } from './models/common.js';
 import { preparePrintInvoiceLines } from './models/invoicePrint.js';
 import { duplicateValues } from './duplicate.js';
@@ -11,8 +14,9 @@ import { applyDiff, diffDb } from './sync.js';
 import { reconciledJournalItems } from './models/ledger.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { angloSaxonUnitCost, cogsLinesFor } from './models/angloSaxon.js';
+import { angloSaxonUnitCost, cogsLineError, cogsLinesFor } from './models/angloSaxon.js';
 import { migrate } from './migrations.js';
+import { cleanValue } from './validate.js';
 
 function fixture() {
   const db = { records: {
@@ -353,4 +357,360 @@ test('matching skips an output account that has subsequently become non-reconcil
   db = postMove(db, invoice.id);
   assert.equal(read(db, 'account.account', output).reconcile, false);
   assert.equal((db.records['account.partial.reconcile'] ?? []).filter((partial) => partial.account_id === output && partial.active !== false && !partial.reversed).length, 0);
+});
+
+
+test('linked legacy credit does not invent a COGS reversal', () => {
+  const { db, line, move } = fixture();
+  db.records['account.move'].push({ ...move, id: 4, state: 'posted', line_ids: [] });
+  const refund = { ...move, id: 6, move_type: 'out_refund', reversed_entry_id: 4, invoice_line_ids: [{ ...line, line_id: 'refund', source_line_id: 'line' }] };
+  assert.deepEqual(cogsLinesFor(db, refund), []);
+});
+
+test('interim provisioning does not alter accounts restricted to another company', () => {
+  const records = { 'account.account': [{ id: 11, company_id: 2, reconcile: false }], 'product.category': [{ property_stock_account_output_categ_id: 11 }] };
+  const result = enableDeliveredInterimReconciliation(records, [{ id: 1, anglo_saxon_accounting: true }]);
+  assert.equal(result['account.account'][0].reconcile, false);
+});
+
+test('periodic and zero value layers do not require an interim account', () => {
+  const { db } = fixture();
+  delete db.records['res.company'][0].account_stock_output_id;
+  db.records.product[0].valuation = 'manual_periodic';
+  const layer = db.records['stock.valuation.layer'][0];
+  assert.equal(postValuation(db, layer.id), db);
+  layer.kind = 'in';
+  db.records['stock.picking'].push({ id: 2, state: 'done', return_of: 1, picking_type: 'incoming' });
+  layer.picking_id = 2;
+  assert.equal(postValuation(db, layer.id), db);
+  db.records.product[0].valuation = 'real_time';
+  layer.value = 0;
+  assert.equal(postValuation(db, layer.id), db);
+});
+
+test('version 5 hashes authenticate cost line semantics without changing version 4', () => {
+  const move = { line_ids: [{ display_type: 'cogs', cogs_role: 'expense', cogs_origin_id: 'a', product_id: 1, debit: 10 }] };
+  for (const [field, value] of Object.entries({ display_type: 'product', cogs_role: 'interim', cogs_origin_id: 'b', product_id: 2 })) {
+    const changed = { ...move, line_ids: [{ ...move.line_ids[0], [field]: value }] };
+    assert.notEqual(computeMoveHash(move, '', 5), computeMoveHash(changed, '', 5));
+    assert.equal(computeMoveHash(move, '', 4), computeMoveHash(changed, '', 4));
+  }
+});
+
+
+test('a dozen invoice consumes twelve stock units and a partial refund mirrors the cost', () => {
+  const { db, line, move } = fixture();
+  db.records['uom.uom'] = [{ id: 1, category_id: 1, ratio: 1, rounding: 0.01 }, { id: 2, category_id: 1, ratio: 12, rounding: 0.01 }];
+  db.records.product[0].uom_id = 1;
+  db.records['stock.valuation.layer'][0].quantity = -12;
+  db.records['stock.valuation.layer'][0].value = -120;
+  line.uom_id = 2;
+  line.qty = 1;
+  assert.equal(cogsLinesFor(db, move)[0].debit, 120);
+  db.records['account.move'].push({ ...move, id: 4, state: 'posted', line_ids: cogsLinesFor(db, move) });
+  const refund = { ...move, id: 6, move_type: 'out_refund', reversed_entry_id: 4, invoice_line_ids: [{ ...line, line_id: 'refund', source_line_id: 'line', qty: 0.5 }] };
+  assert.equal(cogsLinesFor(db, refund)[0].credit, 60);
+});
+
+
+test('analytic allocations include signed cost expense but not interim', () => {
+  const { db, move } = fixture();
+  db.records['account.analytic.account'] = [{ id: 7, name: 'Project', plan_id: 1 }];
+  move.line_ids = cogsLinesFor(db, move);
+  const allocations = analyticLinesForMove(db, move, { historical: true });
+  assert.deepEqual(allocations.filter((line) => line.general_account === 10).map((line) => [line.general_account, line.amount, line.move_line_index]), [[10, -40, 0]]);
+});
+
+
+test('posting guard rejects stale product eligibility despite pre-diff state', () => {
+  const { db, move } = fixture();
+  db.records.product[0].type = 'service';
+  const before = { ...move, state: 'draft' };
+  const posted = { ...move, state: 'posted', line_ids: [] };
+  const staged = structuredClone(db);
+  staged.records.product[0].type = 'goods';
+  assert.match(cogsLineError(staged, before, posted, db), /COGS/);
+});
+
+
+test('large invoices retain all cost origins when posted and synced', () => {
+  const f = postingFixture();
+  let draft = run(f.db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(draft, 'account.move').find((move) => move.sale_id === f.sale);
+  const line = invoice.invoice_line_ids[0];
+  draft = write(draft, 'account.move', invoice.id, { invoice_line_ids: Array.from({ length: 500 }, (_, i) => ({ ...line, line_id: `large-${i}`, qty: 1 })) });
+  const posted = postMove(draft, invoice.id);
+  assert.equal(read(posted, 'account.move', invoice.id).line_ids.filter((item) => item.display_type === 'cogs').length, 1000);
+  const synced = applyDiff(draft, diffDb(draft, posted));
+  assert.equal(read(synced, 'account.move', invoice.id).line_ids.filter((item) => item.display_type === 'cogs').length, 1000);
+});
+
+
+test('a mixed sale does not create stock COGS for its drop-shipped line', () => {
+  const { db, line, move } = fixture();
+  db.records.product.push({ id: 2, type: 'goods', cost: 12, valuation: 'real_time' });
+  db.records['sale.order'][0].order_line.push({ product_id: 2, sale_line_key: 'drop', procurement_route: 'dropship' });
+  move.invoice_line_ids = [line, { line_id: 'drop-line', product_id: 2, sale_line_key: 'drop', qty: 1 }];
+  assert.deepEqual(cogsLinesFor(db, move).map((entry) => entry.product_id), [1, 1]);
+});
+
+
+test('advance invoicing does not subtract estimated expense from later delivery cost', () => {
+  const { db, line, move } = fixture();
+  const prior = { ...line, line_id: 'prior', qty: 6 };
+  const priorMove = { ...move, id: 4, invoice_line_ids: [prior] };
+  db.records['account.move'].push({ ...priorMove, state: 'posted', line_ids: cogsLinesFor(db, priorMove) });
+  db.records['stock.valuation.layer'].push({ id: 2, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -4, value: -40 });
+  line.qty = 2;
+  assert.equal(cogsLinesFor(db, move)[0].debit, 20);
+});
+
+
+test('delivery expensed before enabling is not costed again by its invoice', () => {
+  const f = postingFixture();
+  let db = write(f.db, 'res.company', 1, { anglo_saxon_accounting: false });
+  db = run(db, 'stock.picking', f.pick, 'Validate');
+  db = write(db, 'res.company', 1, { anglo_saxon_accounting: true });
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  const posted = postMove(db, invoice.id);
+  assert.equal(read(posted, 'account.move', invoice.id).line_ids.filter((item) => item.display_type === 'cogs').length, 0);
+});
+
+
+test('correcting a credit preserves its booked cost and accounts', () => {
+  const f = postingFixture();
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  let invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  db = postMove(db, invoice.id);
+  invoice = read(db, 'account.move', invoice.id);
+  const credit = creditNote(db, invoice, { reason: 'Correction' });
+  const creditId = credit.id ?? credit.credit_note_id;
+  db = postMove(credit.db, creditId);
+  const note = read(db, 'account.move', creditId);
+  const original = note.line_ids.filter((item) => item.display_type === 'cogs');
+  db = write(db, 'product', f.product, { cost: 99 });
+  const account = create(db, 'account.account', { code: '119983', name: 'New interim', account_type: 'asset_current', company_id: 1, reconcile: false });
+  db = write(account.db, 'res.company', 1, { account_stock_output_id: account.id });
+  const replacement = correctCreditNote(db, note);
+  const draft = search(replacement.db, 'account.move').find((item) => item.correction_of_id === note.id);
+  const expected = cogsLinesFor(replacement.db, draft);
+  assert.deepEqual(expected.map((item) => [item.account_id, item.debit, item.credit]), original.map((item) => [item.account_id, item.credit, item.debit]));
+  const posted = postMove(replacement.db, draft.id);
+  assert.equal(read(applyDiff(replacement.db, diffDb(replacement.db, posted)), 'account.move', draft.id).state, 'posted');
+});
+
+
+test('replacing delivered interim accounts provisions reconciliation locally and in sync', () => {
+  let db = write(seed(), 'res.company', 1, { anglo_saxon_accounting: true });
+  const a = create(db, 'account.account', { code: '119981', name: 'Company output', account_type: 'asset_current', company_id: 1, reconcile: false });
+  const b = create(a.db, 'account.account', { code: '119982', name: 'Category output', account_type: 'asset_current', company_id: 1, reconcile: false });
+  const cat = create(b.db, 'product.category', { name: 'Replacement category', company_id: 1 });
+  db = cat.db;
+  let changed = write(db, 'res.company', 1, { account_stock_output_id: a.id });
+  changed = write(changed, 'product.category', cat.id, { property_stock_account_output_categ_id: b.id });
+  assert.equal(read(changed, 'account.account', a.id).reconcile, true);
+  assert.equal(read(changed, 'account.account', b.id).reconcile, true);
+  const synced = applyDiff(db, diffDb(db, changed), { isAdmin: true });
+  assert.equal(read(synced, 'account.account', a.id).reconcile, true);
+  assert.equal(read(synced, 'account.account', b.id).reconcile, true);
+});
+
+
+test('legacy delivery pool is shared between duplicate sale lines', () => {
+  const { db, line, move } = fixture();
+  delete db.records['stock.valuation.layer'][0].so_line;
+  db.records['sale.order'][0].order_line.push({ product_id: 1, sale_line_key: 'two' });
+  move.invoice_line_ids = [{ ...line, qty: 3 }, { ...line, line_id: 'second', sale_line_key: 'two', qty: 3 }];
+  assert.deepEqual(cogsLinesFor(db, move).filter((entry) => entry.cogs_role === 'expense').map((entry) => entry.debit), [30, 60]);
+});
+
+
+test('mixed indexed and legacy layers reserve the shared legacy quantity once', () => {
+  const { db, line, move } = fixture();
+  delete db.records['stock.valuation.layer'][0].so_line;
+  db.records['stock.valuation.layer'].push({ id: 2, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -2, value: -20 });
+  db.records['sale.order'][0].order_line.push({ product_id: 1, sale_line_key: 'two' });
+  move.invoice_line_ids = [{ ...line, qty: 3 }, { ...line, line_id: 'second', sale_line_key: 'two', qty: 4 }];
+  assert.deepEqual(cogsLinesFor(db, move).filter((entry) => entry.cogs_role === 'expense').map((entry) => entry.debit), [30, 55]);
+});
+
+
+test('posted sale and refund persist signed analytic costs and reset removes them', () => {
+  const f = postingFixture();
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  const analytic = search(db, 'account.analytic.account')[0];
+  db = write(db, 'account.move', invoice.id, { invoice_line_ids: invoice.invoice_line_ids.map((line) => ({ ...line, analytic_distribution: { [analytic.id]: 100 } })) });
+  db = postMove(db, invoice.id);
+  const posted = read(db, 'account.move', invoice.id);
+  const costIndex = posted.line_ids.findIndex((line) => line.cogs_role === 'expense');
+  assert.equal(search(db, 'account.analytic.line').find((line) => line.move_id === invoice.id && line.move_line_index === costIndex)?.amount, -40);
+  const credit = creditNote(db, posted, { reason: 'Refund' });
+  db = postMove(credit.db, credit.id ?? credit.credit_note_id);
+  const note = read(db, 'account.move', credit.id ?? credit.credit_note_id);
+  const refundIndex = note.line_ids.findIndex((line) => line.cogs_role === 'expense');
+  assert.equal(search(db, 'account.analytic.line').find((line) => line.move_id === note.id && line.move_line_index === refundIndex)?.amount, 40);
+  db = resetMove(db, note.id).db;
+  assert.equal(search(db, 'account.analytic.line').some((line) => line.move_id === note.id), false);
+});
+
+
+test('migration-enabled company credits a legacy invoice without inventing cost, including sync', () => {
+  const f = postingFixture();
+  let db = write(f.db, 'res.company', 1, { anglo_saxon_accounting: false });
+  db = run(db, 'stock.picking', f.pick, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  db = postMove(db, invoice.id);
+  const output = read(db, 'res.company', 1).account_stock_output_id;
+  const category = create(db, 'product.category', { name: 'Legacy output', company_id: 1, property_stock_account_output_categ_id: output });
+  const old = structuredClone(category.db);
+  old.schema_version = 104;
+  delete old.records['res.company'].find((company) => company.id === 1).anglo_saxon_accounting;
+  db = migrate(old);
+  assert.equal(read(db, 'res.company', 1).anglo_saxon_accounting, true);
+  const credit = creditNote(db, read(db, 'account.move', invoice.id), { reason: 'Legacy' });
+  const id = credit.id ?? credit.credit_note_id;
+  const posted = postMove(credit.db, id);
+  assert.equal(read(posted, 'account.move', id).line_ids.some((line) => line.display_type === 'cogs'), false);
+  const full = diffDb(credit.db, posted);
+  assert.equal(read(applyDiff(credit.db, full), 'account.move', id).state, 'posted');
+  const forged = structuredClone(posted);
+  forged.records['account.move'].find((item) => item.id === invoice.id).payments.at(-1).amount += 1;
+  assert.throws(() => applyDiff(credit.db, diffDb(credit.db, forged)), /payment|amount|settle|credit|reconcil/i);
+});
+
+
+test('periodic customer delivery and return validate without an output account or valuation entry', () => {
+  let db = write(seed(), 'res.company', 1, { anglo_saxon_accounting: true, account_stock_output_id: null });
+  const product = create(db, 'product', { name: 'Periodic delivery', type: 'goods', cost: 10, valuation: 'manual_periodic', qty_available: 0 });
+  db = receive(product.db, product.id, 4, 10);
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: product.id, qty: 2, price_unit: 20, tax: 0 }] });
+  db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  const picking = search(db, 'stock.picking').find((item) => item.sale_id === sale.id);
+  db = run(db, 'stock.picking', picking.id, 'Validate');
+  db = run(db, 'stock.picking', picking.id, 'Return');
+  const returned = search(db, 'stock.picking').find((item) => item.return_of === picking.id);
+  db = run(db, 'stock.picking', returned.id, 'Validate');
+  assert.ok(search(db, 'stock.valuation.layer').filter((layer) => [picking.id, returned.id].includes(layer.picking_id)).every((layer) => !layer.move_id));
+});
+
+
+test('plain posted documents skip the general-entry matching scan', () => {
+  const db = seed();
+  for (const moveType of ['out_invoice', 'in_invoice']) {
+    const lines = [{ account_id: 1, debit: 0, credit: 1 }];
+    const move = { id: 9999, company_id: 1, move_type: moveType, state: 'posted', line_ids: lines, invoice_line_ids: [] };
+    const originalMap = Array.prototype.map;
+    let calls = 0;
+    Array.prototype.map = function (...args) {
+      if (this === lines) calls += 1;
+      return originalMap.apply(this, args);
+    };
+    try { reconciledJournalItems(db, move); } finally { Array.prototype.map = originalMap; }
+    assert.equal(calls, moveType === 'out_invoice' ? 2 : 1);
+  }
+});
+
+
+test('mixed stocked and dropship order posts and syncs cost only for stocked goods', () => {
+  const f = postingFixture();
+  let db = receive(f.db, f.product, 1, 10);
+  db = write(db, 'product', 3, { route: 'dropship', vendor_id: 7, invoice_policy: 'delivery' });
+  const sale = create(db, 'sale.order', { partner_id: 6, order_line: [{ product_id: f.product, qty: 1, price_unit: 20, tax: 0 }, { product_id: 3, qty: 1, price_unit: 1250, tax: 0 }] });
+  db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  const po = search(db, 'purchase.order').find((item) => item.sale_id === sale.id);
+  db = run(db, 'purchase.order', po.id, 'Confirm Order');
+  const direct = search(db, 'stock.picking').find((item) => item.purchase_id === po.id);
+  const stocked = search(db, 'stock.picking').find((item) => item.sale_id === sale.id && item.picking_type === 'outgoing');
+  db = run(db, 'stock.picking', direct.id, 'Validate');
+  db = run(db, 'stock.picking', stocked.id, 'Validate');
+  db = run(db, 'sale.order', sale.id, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === sale.id);
+  const posted = postMove(db, invoice.id);
+  assert.deepEqual(read(posted, 'account.move', invoice.id).line_ids.filter((line) => line.display_type === 'cogs').map((line) => line.product_id), [f.product, f.product]);
+  assert.equal(read(applyDiff(db, diffDb(db, posted)), 'account.move', invoice.id).state, 'posted');
+});
+
+
+test('shared category provisioning respects another company account and actor scope', () => {
+  let db = seed();
+  const other = create(db, 'res.company', { name: 'Other company', anglo_saxon_accounting: false });
+  const account = create(other.db, 'account.account', { code: '119984', name: 'Other output', account_type: 'asset_current', company_id: other.id, reconcile: false });
+  const category = create(account.db, 'product.category', { name: 'Shared output' });
+  db = structuredClone(category.db);
+  Object.assign(db.records['product.category'].find((item) => item.id === category.id), { company_id: null, property_stock_account_output_categ_id: account.id });
+  const local = write(db, 'res.company', 1, { anglo_saxon_accounting: true });
+  assert.equal(read(local, 'account.account', account.id).reconcile, false);
+  const submitted = { ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((company) => company.id === 1 ? { ...company, anglo_saxon_accounting: true } : company) } };
+  const synced = applyDiff(db, diffDb(db, submitted), { isAdmin: true, companies: new Set([1]) });
+  assert.equal(read(synced, 'account.account', account.id).reconcile, false);
+});
+
+
+test('replacing the configured output does not reclassify an earlier interim delivery as expensed', () => {
+  const f = postingFixture();
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  const account = create(db, 'account.account', { code: '119985', name: 'Replacement interim', account_type: 'asset_current', company_id: 1, reconcile: false });
+  db = write(account.db, 'res.company', 1, { account_stock_output_id: account.id });
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  const posted = postMove(db, invoice.id);
+  assert.equal(read(posted, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense')?.debit, 40);
+});
+
+
+test('invoice and refund split interim cost across the delivery accounts and reconcile each', () => {
+  const f = postingFixture();
+  const originalOutput = read(f.db, 'res.company', 1).account_stock_output_id;
+  const picking = read(f.db, 'stock.picking', f.pick);
+  let db = write(f.db, 'stock.picking', f.pick, { move_ids: picking.move_ids.map((line) => ({ ...line, quantity: 2 })) });
+  db = run(db, 'stock.picking', f.pick, 'Validate');
+  const replacement = create(db, 'account.account', { code: '119986', name: 'Second output', account_type: 'asset_current', company_id: 1, reconcile: false });
+  db = write(replacement.db, 'res.company', 1, { account_stock_output_id: replacement.id });
+  const backorder = search(db, 'stock.picking').find((item) => item.backorder_id === f.pick);
+  db = run(db, 'stock.picking', backorder.id, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  const posted = postMove(db, invoice.id);
+  const costs = read(posted, 'account.move', invoice.id).line_ids.filter((line) => line.display_type === 'cogs');
+  assert.deepEqual(costs.filter((line) => line.cogs_role === 'interim').map((line) => [line.account_id, line.credit]).sort((a, b) => a[0] - b[0]), [[originalOutput, 20], [replacement.id, 20]].sort((a, b) => a[0] - b[0]));
+  for (const account of [originalOutput, replacement.id]) assert.equal((posted.records['account.partial.reconcile'] ?? []).filter((item) => item.account_id === account && item.active !== false && !item.reversed && (item.debit_move_id === invoice.id || item.credit_move_id === invoice.id)).reduce((sum, item) => sum + item.amount, 0), 20);
+  assert.equal(read(applyDiff(db, diffDb(db, posted)), 'account.move', invoice.id).state, 'posted');
+  const forged = structuredClone(posted);
+  const invalidMove = forged.records['account.move'].find((item) => item.id === invoice.id);
+  const split = invalidMove.line_ids.filter((item) => item.cogs_role === 'interim');
+  split[0].credit += 1;
+  split[1].credit -= 1;
+  assert.throws(() => applyDiff(db, diffDb(db, forged)), /COGS/);
+  assert.throws(() => write(db, 'account.move', invoice.id, { state: 'posted', name: invalidMove.name, journal_id: invalidMove.journal_id, invoice_line_ids: invalidMove.invoice_line_ids, line_ids: invalidMove.line_ids }), /COGS/);
+  const credit = creditNote(posted, read(posted, 'account.move', invoice.id), { reason: 'Refund' });
+  const refundId = credit.id ?? credit.credit_note_id;
+  const refunded = postMove(credit.db, refundId);
+  assert.deepEqual(read(refunded, 'account.move', refundId).line_ids.filter((line) => line.cogs_role === 'interim').map((line) => [line.account_id, line.debit]).sort((a, b) => a[0] - b[0]), [[originalOutput, 20], [replacement.id, 20]].sort((a, b) => a[0] - b[0]));
+  assert.equal(read(applyDiff(credit.db, diffDb(credit.db, refunded)), 'account.move', refundId).state, 'posted');
+});
+
+
+test('later invoice allocates to the remaining delivery interim account', () => {
+  const { db, line, move } = fixture();
+  db.records['account.account'].push({ id: 12, company_id: 1, account_type: 'asset_current' });
+  db.records['stock.valuation.layer'][0] = { ...db.records['stock.valuation.layer'][0], quantity: -2, value: -20, move_id: 100 };
+  db.records['account.move'].push({ id: 100, line_ids: [{ account_id: 11, debit: 20, credit: 0 }] });
+  const prior = { ...move, id: 4, invoice_line_ids: [{ ...line, line_id: 'prior', qty: 2 }] };
+  db.records['account.move'].push({ ...prior, state: 'posted', line_ids: cogsLinesFor(db, prior) });
+  db.records['stock.valuation.layer'].push({ id: 2, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -2, value: -20, move_id: 101 });
+  db.records['account.move'].push({ id: 101, line_ids: [{ account_id: 12, debit: 20, credit: 0 }] });
+  line.qty = 2;
+  assert.deepEqual(cogsLinesFor(db, move).filter((entry) => entry.cogs_role === 'interim').map((entry) => [entry.account_id, entry.credit]), [[12, 20]]);
+});
+
+
+test('expanded journal item limit remains bounded for sync input', () => {
+  const field = models['account.move'].fields.line_ids;
+  assert.equal(cleanValue(field, Array.from({ length: 10000 }, () => ({})), 'account.move.line_ids').length, 10000);
+  assert.throws(() => cleanValue(field, Array.from({ length: 10001 }, () => ({})), 'account.move.line_ids'), /Invalid value/);
 });

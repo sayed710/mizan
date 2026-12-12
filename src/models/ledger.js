@@ -1983,7 +1983,7 @@ function computeReconciledItems(db, move, index) {
   const rawLines = move.line_ids ?? [];
   // Targeted installment rows settle their specific line; untargeted payments settle earliest due date first.
   const { docResidual, docLineTotal, remainingByIndex, fullyReconciledByIndex } = installmentSettlementState(db, move);
-  const entryMatched = posted ? entryMatchedAmounts(db, move, index) : [];
+  const entryMatched = posted && (!document || rawLines.some((line) => line.display_type === 'cogs')) ? entryMatchedAmounts(db, move, index) : [];
   const roundOwn = (v) => cleanSignedZero(ownCurrency ? roundCurrency(v, ownCurrency) : round(v));
   /** Scale a line's residuals by the share still open, rounded in each amount's own currency. */
   const scaleResidual = (line, residual, residualCurrency, ratio) => {
