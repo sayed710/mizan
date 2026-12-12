@@ -108,16 +108,24 @@ function valuationAccounts(db, p, company) {
 export function postValuation(db, layerId, counterpartRole) {
   const l = read(db, 'stock.valuation.layer', layerId);
   if (!l) throw new Error('Valuation layer not found');
-  if (l.move_id || l.opening || isPeriodicValuation(db, product(db, l.product_id), l.company_id ?? companyOf(db))) return db;
+  if (l.move_id || l.opening) return db;
   const diff = Number(l.price_difference) || 0;
-  if (!l.value && !diff) return db;
   const compId = l.company_id ?? getActiveCompany() ?? 1;
   const line = (account, amount) => ({ account, ...(amount >= 0 ? { debit: amount } : { credit: -amount }) });
   const p = product(db, l.product_id);
   const defaultOutRole = productProperty(db, p, 'property_stock_account_output_categ_id', compId) ? 'output' : 'cogs';
+  const picking = l.picking_id && read(db, 'stock.picking', l.picking_id);
+  const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
+  const customerFlow = (l.kind === 'out' && ((picking?.picking_type === 'outgoing' && !picking.return_of)
+      || (!picking && !counterpartRole && !l.counterpart)))
+    || (l.kind === 'in' && original?.picking_type === 'outgoing');
+  const angloSaxon = customerFlow && read(db, 'res.company', compId)?.anglo_saxon_accounting;
+  if (angloSaxon && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
+  if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
   const { account: valuation, journal } = valuationAccounts(db, p, compId);
   const valuationAcc = read(db, 'account.account', valuation);
   let counterpart = l.counterpart;
+  if (angloSaxon) counterpart = stockAccount(db, p, 'output', compId);
   if (!counterpart && !counterpartRole) {
     if (l.kind === 'adjustment' && valuationAcc?.account_stock_expense_id) {
       counterpart = configuredAccount(db, valuationAcc.account_stock_expense_id, compId, 'stock expense', valuationAcc.name || valuationAcc.code || 'the valuation account');
@@ -210,7 +218,7 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   next = moveStock(next, [{ ...stockLine, product_id: productId, qty, company_id: compId }], 1);
   return addLayer(next, { product_id: productId, date, reference, description: reference || 'Receipt',
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
-    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, company_id: compId }, counterpart_role);
+    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role);
 }
 
 function consume(db, productId, qty, method, company = companyOf(db)) {
@@ -250,7 +258,7 @@ export function deliver(db, productId, qty, { date = today(), reference = '', co
   const value = used.value;
   const stocked = moveStock(used.db, [{ ...stockLine, product_id: productId, qty, company_id: compId }], -1);
   return { db: addLayer(stocked, { product_id: productId, date, reference, description: reference || 'Delivery',
-    quantity: -qty, unit_cost: value / qty, value: -value, kind: 'out', counterpart, picking_id: pickingId, company_id: compId }, counterpart_role), value };
+    quantity: -qty, unit_cost: value / qty, value: -value, kind: 'out', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role), value };
 }
 
 /** Undo a particular receipt, not whichever stock FIFO or average costing would deliver today.
@@ -939,6 +947,7 @@ export const valuationModels = {
       date: { type: 'date', label: 'Date' }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
       remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
+      so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
       reference: { type: 'char', label: 'Reference' }, move_id: { ...relation('account.move', 'Journal Entry'), readonly: true },
       reversed_layer_id: { type: 'many2one', relation: 'stock.valuation.layer', ref: 'stock.valuation.layer', label: 'Reversed Layer', readonly: true },
       counterpart: { type: 'many2one', relation: 'account.account', label: 'Counterpart Account', readonly: true, hidden: true },
@@ -946,7 +955,7 @@ export const valuationModels = {
       kind: { type: 'selection', label: 'Kind', options: [['in', 'Receipt'], ['out', 'Delivery'], ['adjustment', 'Inventory Adjustment'], ['revaluation', 'Revaluation'], ['landed', 'Landed Cost']] },
     },
     defaults: () => ({ date: today(), remaining_qty: 0, remaining_value: 0 }),
-    guard: (db, before, layer) => before && ['product_id', 'company_id', 'picking_id', 'date', 'quantity', 'value', 'unit_cost', 'kind', 'opening'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null)) ? 'Stock valuation history cannot be changed' : null,
+    guard: (db, before, layer) => before && ['product_id', 'company_id', 'picking_id', 'so_line', 'date', 'quantity', 'value', 'unit_cost', 'kind', 'opening'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null)) ? 'Stock valuation history cannot be changed' : null,
     protectDelete: () => 'Stock valuation history cannot be deleted',
     list: ['date', 'product_id', 'quantity', 'unit_cost', 'value', 'remaining_qty', 'remaining_value', 'reference', 'move_id'],
     groupBys: ['product_categ_id', 'product_id'],

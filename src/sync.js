@@ -1,4 +1,5 @@
 import { assetHasSourceMove } from './models/assetLedger.js';
+import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -304,6 +305,9 @@ function danglingLink(records, upserts, stored) {
   const ids = new Map();
   const exists = (model, id) => {
     if (!models[model]) return true;
+    if (model === 'account.move.line' && typeof id === 'string') {
+      return (records['account.move'] ?? []).some((move) => (move.invoice_line_ids ?? []).some((line) => line.line_id === id));
+    }
     if (!ids.has(model)) ids.set(model, new Set((records[model] ?? []).map((r) => r.id)));
     return ids.get(model).has(id);
   };
@@ -1215,6 +1219,16 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         preSeen.records = records;
       }
     }
+  }
+  const newlyAngloSaxon = changed.filter(([model, company]) => model === 'res.company' && company.anglo_saxon_accounting && !stored(model, company.id)?.anglo_saxon_accounting).map(([, company]) => company);
+  const accountRecords = enableDeliveredInterimReconciliation(records, newlyAngloSaxon);
+  if (accountRecords !== records) {
+    records = accountRecords;
+    for (let i = 0; i < changed.length; i += 1) {
+      const [model, account] = changed[i];
+      if (model === 'account.account') changed[i] = [model, records['account.account'].find((item) => item.id === account.id) ?? account];
+    }
+    preSeen.records = records;
   }
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));

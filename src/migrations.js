@@ -1,4 +1,5 @@
 import { accountCompanyIds } from './models/account-company.js';
+import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { analyticRootPlanId, isRootAnalyticPlan, projectPlanId } from './analytic_distribution.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
@@ -3036,6 +3037,15 @@ MIGRATIONS.push({ version: 104, name: 'report-snapshots', up: (db) => ({
     'account.report.snapshot': db.records['account.report.snapshot'] ?? [],
   },
 }) });
+MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
+  const companies = (db.records['res.company'] ?? []).map((company) => ({
+    ...company,
+    anglo_saxon_accounting: company.anglo_saxon_accounting ?? (db.records['product.category'] ?? []).some((category) =>
+      (!category.company_id || category.company_id === company.id) && Boolean(category.property_stock_account_output_categ_id)),
+  }));
+  const enabled = companies.filter((company) => company.anglo_saxon_accounting && !(db.records['res.company'] ?? []).find((before) => before.id === company.id)?.anglo_saxon_accounting);
+  return { ...db, records: enableDeliveredInterimReconciliation({ ...db.records, 'res.company': companies }, enabled) };
+} });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

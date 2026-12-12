@@ -1645,7 +1645,7 @@ export function taxItems(db, period) {
   const explicitTaxes = normalizeTaxIds(period?.taxIds).length > 0;
   const whTaxIds = new Set((db.records['account.tax'] ?? []).filter((t) => t.is_withholding_tax).map((t) => Number(t.id)));
   return journalItems(db, taxPeriodWithDrafts(period)).flatMap((l) => {
-    if (l.is_closing || !isNonTaxSettlementItem(l) || isNonZeroBaseGridLine(l)) return [];
+    if (l.display_type === 'cogs' || l.is_closing || !isNonTaxSettlementItem(l) || isNonZeroBaseGridLine(l)) return [];
     if (l.tax_id != null && l.tax_id !== '' && whTaxIds.has(Number(l.tax_id))) return [];
     if (selectedTaxes) {
       if (l.tax_id != null && l.tax_id !== '') {
@@ -2500,7 +2500,7 @@ function matchingBaseGridTagIds(db, moves, move, line, selectedTaxes) {
 
 /** Tax-grid contributions for a journal item under `taxesByGrid`'s side-specific sign and eligibility rules. */
 export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null) {
-  if (line.is_closing || line.is_tax_closing || line.is_tax_payment) return [];
+  if (line.display_type === 'cogs' || line.is_closing || line.is_tax_closing || line.is_tax_payment) return [];
   if (selectedTaxes) {
     if (line.tax_id != null) {
       if (!selectedTaxes.has(Number(line.tax_id))) return [];

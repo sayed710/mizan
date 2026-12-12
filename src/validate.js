@@ -70,6 +70,7 @@ export function cleanValue(field, value, where) {
       return value;
     case 'many2one':
       if (typeof value === 'string') {
+        if (field.identityReference && value.length <= 1000) return value;
         if (field.relation === 'crm.stage' && ['new', 'qualified', 'proposition', 'won'].includes(value)) return value;
         if (field.relation === 'project.task.type' && ['todo', 'progress', 'review', 'done'].includes(value)) return value;
         fail(where);

@@ -47,6 +47,7 @@ export { isExchangeEntry };
 /** Resolve the effective currency id for a journal item or document line. */
 export function itemCurrencyId(db, it, ownCurrency) {
   if (it.line?.currency_id) return it.line.currency_id;
+  if (it.line?.display_type === 'cogs') return ownCurrency?.id ?? null;
   if (DOCUMENT_TYPES.includes(it.move?.move_type) && it.move?.currency_id) return it.move.currency_id;
   return ownCurrency?.id ?? null;
 }

@@ -1,4 +1,5 @@
 import { accountInCompany } from './account-company.js';
+import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
@@ -739,7 +740,7 @@ export const salesModels = {
                   for (const waiting of search(next, 'stock.picking').filter((p) => p.sale_id === updated.sale_id && p.state === 'waiting' && !p.move_orig_picking_id)) next = reservePicking(next, waiting);
                 }
               }
-              return { db: next };
+              return { db: reconcileSaleInterim(next, r.sale_id) };
             } finally { setActiveCompany(previousCompany); }
           },
         },

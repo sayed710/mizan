@@ -104,6 +104,20 @@ test('sales deliveries book FIFO/average COGS and customer returns reverse deliv
   }
 });
 
+test('sales valuation layers retain the source line for duplicate products and returns', () => {
+  const f = product();
+  let db = receive(f.db, f.id, 5, 10);
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [line(f.id, 2), line(f.id, 3)] });
+  db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  const pick = search(db, 'stock.picking').find((p) => p.sale_id === sale.id);
+  db = run(db, 'stock.picking', pick.id, 'Validate');
+  assert.deepEqual(layers(db, f.id).filter((layer) => layer.picking_id === pick.id).map((layer) => layer.so_line), [0, 1]);
+  db = run(db, 'stock.picking', pick.id, 'Return');
+  const returned = search(db, 'stock.picking').find((p) => p.return_of === pick.id);
+  db = run(db, 'stock.picking', returned.id, 'Validate');
+  assert.deepEqual(layers(db, f.id).filter((layer) => layer.picking_id === returned.id).map((layer) => layer.so_line), [0, 1]);
+});
+
 test('partial receipts value only done quantities; backorders and vendor returns never double stock', () => {
   const f = product();
   const pick = create(f.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: f.id, qty: 5, quantity: 2 }] });
