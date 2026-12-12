@@ -1,3 +1,4 @@
+import { reportSnapshotModels, reportSnapshotsFor } from './reportSnapshots.js';
 import { accountInCompany } from './account-company.js';
 import { evaluateStoredReport, matchesReportAccount } from './reportEngine.js';
 import { FIGURE_TYPE_OPTIONS, isValidReportLineAction, REPORT_LINE_ACTION_OPTIONS, REPORT_LINE_SPLIT_SIDES, reportRecordModels, validateReportColumn } from './reportRecords.js';
@@ -1230,6 +1231,7 @@ export function reportAccountHierarchy(db, accounts) {
 const company = { type: 'many2one', relation: 'res.company', label: 'Company', required: true };
 export const configurableReportModels = {
   ...reportRecordModels,
+  ...reportSnapshotModels,
   'account.report': {
     label: 'Accounting Reports',
     fields: {
@@ -1246,6 +1248,7 @@ export const configurableReportModels = {
       filter_hierarchy: { type: 'selection', label: 'Account Parents', options: [['by_default', 'By Default'], ['optional', 'Optional'], ['never', 'Never']] },
       filter_cash_basis: { type: 'boolean', label: 'Cash Basis' },
       filter_budgets: { type: 'boolean', label: 'Budgets' },
+      enable_snapshots: { type: 'boolean', label: 'Enable Snapshots' },
       search_bar: { type: 'boolean', label: 'Search Bar' },
       filter_aml_ir_filters: { type: 'boolean', label: 'Saved Filters' },
       allow_foreign_vat: { type: 'boolean', label: 'Allow Foreign VAT' },
@@ -1253,6 +1256,7 @@ export const configurableReportModels = {
       sequence: { type: 'integer', label: 'Sequence' }, active: { type: 'boolean', label: 'Active' },
       show_debit: { type: 'boolean', label: 'Debit' }, show_credit: { type: 'boolean', label: 'Credit' },
       allow_account_audit_status_on_lines: { type: 'boolean', label: 'Allow Account Audit Status on Lines' },
+      snapshot_ids: { type: 'one2many', label: 'Report Snapshots', relation: 'account.report.snapshot', fields: { name: { type: 'char', label: 'Name' }, create_date: { type: 'datetime', label: 'Created on' } }, compute: (report, db) => reportSnapshotsFor(db, report.id, db.settings?.current_company_id ?? 1) },
       stored_line_ids: { type: 'one2many', label: 'Accounting Report Lines', relation: 'account.report.line', openRelated: true, fields: { name: { type: 'char', label: 'Name' }, code: { type: 'char', label: 'Code' } }, compute: (report, db) => (report?.id == null ? [] : (db.records['account.report.line'] ?? []).filter((line) => line.report_id === report.id)) },
       line_ids: { type: 'one2many', label: 'Report Lines', fields: {
         name: { type: 'char', label: 'Name' }, code: { type: 'char', label: 'Code' }, sequence: { type: 'integer', label: 'Sequence' },
@@ -1331,7 +1335,7 @@ export const configurableReportModels = {
       filter_date_range: true, filter_unfold_all: true, filter_hide_0_lines: 'optional',
       filter_period_comparison: true, filter_growth_comparison: true, filter_line_comparison: true,
       filter_hierarchy: 'optional', filter_cash_basis: false, filter_budgets: false, search_bar: false, filter_aml_ir_filters: false, allow_foreign_vat: false, exclude_closing: false, sequence: 10, show_debit: false, show_credit: false,
-      allow_account_audit_status_on_lines: false,
+      enable_snapshots: false, allow_account_audit_status_on_lines: false,
       line_ids: [], root_report_id: null, section_report_ids: [], use_sections: false,
       availability_condition: 'always', country_id: null, use_fiscal_periods: true, currency_translation: 'cta',
     }),
@@ -1359,6 +1363,7 @@ export const configurableReportModels = {
     protectDelete: (db, report, afterDeleteDb = null) => {
       const err = statementReportGuard(db, report);
       if (err) return err;
+      if ((db.records['account.report.snapshot'] ?? []).some((snapshot) => snapshot.report_id === report.id)) return "You cannot delete a report with snapshots";
       const source = afterDeleteDb ?? db;
       if ((source.records?.['account.report'] ?? []).some((item) => item.root_report_id === report.id)) {
         return "You can't delete a report that has variants.";
@@ -1384,12 +1389,13 @@ export const configurableReportModels = {
         ['root_report_id', 'availability_condition', 'country_id'],
         ['kind', 'date_scope', 'exclude_closing', 'use_fiscal_periods', 'currency_translation'],
         ['show_debit', 'show_credit', 'allow_account_audit_status_on_lines'],
-        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy', 'filter_cash_basis', 'filter_budgets', 'search_bar', 'filter_aml_ir_filters', 'allow_foreign_vat'],
+        ['default_opening_date_filter', 'filter_date_range', 'filter_unfold_all', 'filter_hide_0_lines', 'filter_period_comparison', 'filter_growth_comparison', 'filter_line_comparison', 'filter_hierarchy', 'filter_cash_basis', 'filter_budgets', 'enable_snapshots', 'search_bar', 'filter_aml_ir_filters', 'allow_foreign_vat'],
       ],
       tabs: [
         { label: 'Report Lines', fields: ['line_ids'] },
         { label: 'Accounting Report Lines', fields: ['stored_line_ids'] },
         { label: 'Columns', fields: ['column_ids'] },
+        { label: 'Report Snapshots', fields: ['snapshot_ids'] },
         { label: 'Variants', fields: ['variant_report_ids'] },
         { label: 'Sections', fields: ['use_sections', 'section_report_ids'] },
       ],

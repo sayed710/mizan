@@ -1,3 +1,4 @@
+import { snapshotTableData } from '../src/models/reportSnapshots.js';
 // Server-side report tables: the same accounting model functions the report screens use, shaped for the PDF renderer.
 import { read } from '../src/orm.js';
 import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
@@ -23,8 +24,21 @@ import { budgetActualFor, budgetActuals } from '../src/models/budget-actuals.js'
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
 
+/** Shape the frozen snapshot payload for PDF without consulting ledger data. */
+export function snapshotReportTable(snapshot, company) {
+  const data = snapshotTableData(snapshot.lines);
+  return {
+    title: snapshot.name,
+    subtitle: `${snapshot.date_from ?? ''} - ${snapshot.date_to ?? ''}`,
+    company,
+    columns: data.headers.map((label) => ({ label: String(label ?? '') })),
+    rows: data.rows.map((row) => ({ kind: row.strong ? 'total' : 'detail', indent: Math.max(0, Number(row.level) || 0) * 14, cells: [row.label, ...row.cells] })),
+  };
+}
+
 /** Report kinds the PDF route can render. */
 export const REPORT_PDF_KINDS = [
+  'snapshot',
   'pnl',
   'balance',
   'configurable',

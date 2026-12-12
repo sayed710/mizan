@@ -3026,6 +3026,16 @@ MIGRATIONS.push({ version: 103, name: 'asset-ledger-models-and-source-items', up
     original_move_line_ids: asset.original_move_line_ids ?? (asset.source_move_id && asset.source_line_identity ? [{ move_id: asset.source_move_id, line_identity: asset.source_line_identity }] : []),
   })) },
 }) });
+MIGRATIONS.push({ version: 104, name: 'report-snapshots', up: (db) => ({
+  ...db,
+  records: {
+    ...db.records,
+    'account.report': (db.records['account.report'] ?? []).map((report) => ({
+      ...report, enable_snapshots: report.enable_snapshots ?? false,
+    })),
+    'account.report.snapshot': db.records['account.report.snapshot'] ?? [],
+  },
+}) });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
