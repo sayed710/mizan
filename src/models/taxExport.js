@@ -206,7 +206,8 @@ function gridTotals(db, period, templateSpec, boxes, ledger) {
   const taxKeys = new Set(templateSpec.boxes.flatMap((b) => [...(b.tax ?? []), ...(b.adjustment ?? [])].map(([key]) => key)));
   const keys = gridKeys(db, templateSpec);
   const unreported = taxItems(db, period)
-    .filter((item) => item.tax && !(item.tax_tag_ids ?? []).some((id) => taxKeys.has(keys.get(id))))
+    // Tax kept out of the closing (use_in_tax_closing false, e.g. customs VAT booked as a cost) is not VAT due or recoverable.
+    .filter((item) => item.tax && item.use_in_tax_closing !== false && !(item.tax_tag_ids ?? []).some((id) => taxKeys.has(keys.get(id))))
     .reduce((sum, item) => sum + Math.abs(item.tax), 0);
   return { output: roleTax('output'), input: roleTax('input'), payable: roleTax('payable'), ledger, unreported: round(unreported) };
 }

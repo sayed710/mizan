@@ -19,7 +19,8 @@ export const uaeEmirateTaxName = (stateCode) => (UAE_EMIRATES.some(([code]) => c
 
 /**
  * UAE tax set. `tax` rows are [factor %, account role, grid box]; account roles are resolved by the chart
- * installer ('output' = VAT output, 'input' = VAT input, 'rc_input' = recoverable reverse-charge VAT).
+ * installer ('output' = VAT output, 'input' = VAT input, 'rc_input' = recoverable reverse-charge VAT, 'customs' = Customs
+ * expense). `amount_type` defaults to percent; `priceIncluded` marks a price-included tax.
  * Reverse charge books +100% recoverable input and -100% output, so the bill total excludes the tax.
  */
 export const UAE_TAX_SPECS = [
@@ -33,6 +34,8 @@ export const UAE_TAX_SPECS = [
   { name: '0%', type_tax_use: 'purchase', amount: 0, label: '0%', base: [], tax: [[100, null, null]] },
   { name: '0% EXT', type_tax_use: 'purchase', amount: 0, label: 'Exempt', base: [], tax: [[100, null, null]] },
   { name: '5% R C', type_tax_use: 'purchase', amount: 5, label: '5% Reverse Charge', base: ['3', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '3']] },
+  // Non-VAT-registered importers: the customs VAT paid is the whole line price, booked to Customs and kept out of VAT closing.
+  { name: '5% EX ONLY', type_tax_use: 'purchase', amount: 100, amount_type: 'division', priceIncluded: true, label: '5% Import', base: [], tax: [[100, 'customs', null]] },
   { name: '5% EX P', type_tax_use: 'purchase', amount: 5, label: '5% Import Postponed', base: ['6', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '6']] },
 ];
 

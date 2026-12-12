@@ -470,15 +470,18 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
 }
 
 const RC_INPUT_CODE = '131300';
+const CUSTOMS_CODE = '420400';
 
-/** The company's recoverable reverse-charge VAT account: an active current asset holding the code, or a new one. */
-function uaeReverseChargeAccount(db, add, companyId) {
+/** The company's account holding a UAE package code: an active account of the expected type, or a new one. */
+function uaePackageAccount(db, add, companyId, { code, name, account_type }) {
   const holder = (db.records['account.account'] ?? []).find((a) => (
-    (codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)) === RC_INPUT_CODE && accountInCompany(a, companyId, { allowShared: false })
+    (codeForUniqueness(db, a, companyId) ?? accountCode(db, a, companyId)) === code && accountInCompany(a, companyId, { allowShared: false })
   ));
-  if (!holder) return add('account.account', { code: RC_INPUT_CODE, name: 'Recoverable VAT (Reverse Charge)', account_type: 'asset_current', reconcile: false });
-  if (holder.account_type !== 'asset_current' || holder.active === false || holder.deprecated) {
-    throw new Error(`Account ${RC_INPUT_CODE} must be an active current asset for recoverable reverse-charge VAT; change or free that code before installing the UAE package.`);
+  if (!holder) return add('account.account', { code, name, account_type, reconcile: false });
+  if (holder.account_type !== account_type || holder.active === false || holder.deprecated) {
+    throw new Error(account_type === 'expense'
+      ? `Account ${code} must be an active expense for customs VAT of non-registered importers; change or free that code before installing the UAE package.`
+      : `Account ${code} must be an active current asset for recoverable reverse-charge VAT; change or free that code before installing the UAE package.`);
   }
   return holder.id;
 }
@@ -497,8 +500,8 @@ function uaeDefaultSaleTaxName(db, company, cfg) {
 
 /** Whether an existing tax computes and reports exactly like a UAE package tax (rate, method, timing, both repartitions). */
 const matchesUaeSpec = (t, spec, rows) => Number(t.amount) === spec.amount
-  && (t.amount_type ?? 'percent') === 'percent'
-  && !t.price_include && t.price_include_override !== 'tax_included'
+  && (t.amount_type ?? 'percent') === (spec.amount_type ?? 'percent')
+  && (spec.priceIncluded ? t.price_include_override === 'tax_included' : !t.price_include && t.price_include_override !== 'tax_included')
   && (t.tax_exigibility ?? 'on_invoice') === 'on_invoice'
   && repartitionShape(t.invoice_repartition_line_ids) === repartitionShape(rows)
   && repartitionShape(t.refund_repartition_line_ids) === repartitionShape(rows);
@@ -518,12 +521,21 @@ function installUaeTaxes(cfg, { db, add, writeRec, tax, installedByCode, company
     }
     return [key, add('account.account.tag', { name: key, grid_key: key, applicability: 'taxes', country_id: aeCountryId })];
   }));
-  const roleAccount = { output: installedByCode['251000'], input: installedByCode['131000'], rc_input: uaeReverseChargeAccount(db(), add, companyId) };
+  const roleAccount = {
+    output: installedByCode['251000'],
+    input: installedByCode['131000'],
+    rc_input: uaePackageAccount(db(), add, companyId, { code: RC_INPUT_CODE, name: 'Recoverable VAT (Reverse Charge)', account_type: 'asset_current' }),
+    customs: uaePackageAccount(db(), add, companyId, { code: CUSTOMS_CODE, name: 'Customs', account_type: 'expense' }),
+  };
   const ids = {};
   for (const spec of UAE_TAX_SPECS) {
     const rows = [
-      { repartition_type: 'base', factor_percent: 100, account_id: null, tag_ids: spec.base.map((box) => gridIds[uaeGrid(box, 'base')]) },
-      ...spec.tax.map(([factor, role, box]) => ({ repartition_type: 'tax', factor_percent: factor, account_id: role ? roleAccount[role] : null, tag_ids: box ? [gridIds[uaeGrid(box, 'tax')]] : [] })),
+      { repartition_type: 'base', factor_percent: 100, account_id: null, tag_ids: spec.base.map((box) => gridIds[uaeGrid(box, 'base')]), use_in_tax_closing: false },
+      // Customs VAT of a non-registered importer is a cost, not VAT due or recoverable.
+      ...spec.tax.map(([factor, role, box]) => ({
+        repartition_type: 'tax', factor_percent: factor, account_id: role ? roleAccount[role] : null,
+        tag_ids: box ? [gridIds[uaeGrid(box, 'tax')]] : [], use_in_tax_closing: role !== 'customs',
+      })),
     ];
     const clash = (db().records['account.tax'] ?? []).find((t) => t.company_id === companyId && t.name === spec.name && t.type_tax_use === spec.type_tax_use
       && !matchesUaeSpec(t, spec, rows));
@@ -535,6 +547,8 @@ function installUaeTaxes(cfg, { db, add, writeRec, tax, installedByCode, company
       : {};
     ids[`${spec.type_tax_use}|${spec.name}`] = tax(spec.name, spec.type_tax_use, spec.amount, null, {
       invoice_label: spec.label, invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows, ...exportMap,
+      ...(spec.amount_type ? { amount_type: spec.amount_type } : {}),
+      ...(spec.priceIncluded ? { price_include_override: 'tax_included', include_base_amount: true } : {}),
     });
   }
   // The default sale tax follows the company's emirate (Odoo's package default, Dubai, otherwise).

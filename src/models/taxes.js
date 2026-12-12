@@ -594,6 +594,14 @@ export function computeLineTaxes(l, { currency = null, roundingMethod = null, si
     const base = roundPerLine ? roundCurrency(g, currency) : g;
     return { untaxed: base, tax: 0, total: base, taxes: [] };
   }
+  // A price-included 100% division tax makes the whole price tax and the base zero (Odoo: tax = price * amount / 100).
+  const fullPrice = specs.find((t) => t.tax_type === 'division' && Number(t.tax) === 100);
+  if (fullPrice) {
+    if (specs.length > 1 || !fullPrice.tax_include) throw new Error('A 100% price-included tax must be the only tax on its line');
+    const amount = roundPerLine ? roundCurrency(g, currency) : g;
+    const tax = amount * taxRowsFactor(fullPrice, side);
+    return { untaxed: 0, tax, total: roundPerLine ? roundCurrency(tax, currency) : tax, taxes: [{ ...fullPrice, base: 0, amount }] };
+  }
   // 1. Solve the exact affine relation G = a * B0 + c for price-included taxes in sequence.
   let inclA = 1;
   let inclC = 0;
@@ -1023,7 +1031,9 @@ export const taxModels = {
       if (after.withholding_sequence_next_number != null && (!Number.isInteger(Number(after.withholding_sequence_next_number)) || Number(after.withholding_sequence_next_number) < 1)) {
         return 'Next withholding sequence number must be at least 1';
       }
-      if (after.amount_type === 'division' && !(Number(after.amount) < 100)) return 'A percentage of price tax included must be below 100%';
+      // Odoo allows a 100% division tax only when it is included in the price (the whole price is tax, e.g. UAE "5% EX ONLY").
+      if (after.amount_type === 'division' && !(Number(after.amount) < 100)
+        && !(Number(after.amount) === 100 && taxPriceInclude(db, after, after.company_id ?? 1))) return 'A percentage of price tax included must be below 100%';
       if (after.amount_type === 'group') {
         const children = after.children_tax_ids ?? [];
         if (after.id && children.includes(after.id)) return 'A group tax cannot include itself';

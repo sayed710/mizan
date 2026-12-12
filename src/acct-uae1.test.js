@@ -98,7 +98,7 @@ test('UAE-1: ae chart installs the FTA tax set with VAT201 grids and the ae_vat 
   assert.equal(read(ctx.db, 'account.tax', ctx.company.account_sale_tax_id).name, '5% DU');
   assert.equal(read(ctx.db, 'account.tax', ctx.company.account_purchase_tax_id).name, '5%');
   const names = search(ctx.db, 'account.tax').filter((t) => t.company_id === ctx.co && t.active !== false).map((t) => `${t.type_tax_use}|${t.name}`).sort();
-  const expected = golden.taxes.filter(([name]) => name !== '5% EX ONLY').map(([name, use]) => `${use}|${name}`).sort();
+  const expected = golden.taxes.map(([name, use]) => `${use}|${name}`).sort();
   assert.deepEqual(names, expected);
   const rc = read(ctx.db, 'account.tax', ctx.tax('purchase', '5% R C'));
   assert.deepEqual(rc.invoice_repartition_line_ids.filter((r) => r.repartition_type === 'tax').map((r) => r.factor_percent), [100, -100]);
@@ -379,4 +379,26 @@ test('UAE-1 review 3: the chart invariant wants the company emirate tax; reused 
   const purchase5 = db.records['account.tax'].find((t) => t.company_id === co.id && t.type_tax_use === 'purchase' && t.name === '5%');
   db = write(db, 'account.tax', purchase5.id, { invoice_repartition_line_ids: purchase5.invoice_repartition_line_ids.map((r) => ({ ...r, use_in_tax_closing: false })) });
   assert.throws(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), /already exists with a different setup/);
+});
+
+test('UAE-1 review 4: 5% EX ONLY books the whole customs VAT to Customs, outside VAT closing and the VAT201', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const exOnly = read(ctx.db, 'account.tax', ctx.tax('purchase', '5% EX ONLY'));
+  assert.deepEqual([exOnly.amount_type, Number(exOnly.amount), exOnly.price_include_override, exOnly.include_base_amount], ['division', 100, 'tax_included', true]);
+  const customs = search(ctx.db, 'account.account').find((a) => a.company_id === ctx.co && a.code === '420400');
+  assert.equal(customs.account_type, 'expense');
+  const before = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  const bill = invoice(ctx, 'in_invoice', ctx.p.vendX, '2026-01-25', 500, exOnly.id);
+  ctx.db = postMove(bill.db, bill.id);
+  const move = read(ctx.db, 'account.move', bill.id);
+  const taxLine = move.line_ids.find((l) => l.account_id === customs.id);
+  assert.equal(taxLine.debit, 500);
+  assert.equal(taxLine.use_in_tax_closing ?? false, false);
+  assert.equal(move.line_ids.reduce((s, l) => s + (Number(l.credit) || 0), 0), 500);
+  const after = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  assert.deepEqual(after.boxes.map((b) => [b.code, b.base, b.tax]), before.boxes.map((b) => [b.code, b.base, b.tax]));
+  assert.equal(after.totals.unreported, 0);
+  // Odoo only accepts a 100% division tax when it is included in the price, and alone on its line.
+  assert.throws(() => write(ctx.db, 'account.tax', exOnly.id, { price_include_override: 'tax_excluded' }), /below 100%/);
 });
