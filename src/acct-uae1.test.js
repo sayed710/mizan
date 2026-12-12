@@ -575,4 +575,28 @@ test('UAE-1 review 9: a scheduled storno reversal of a customs entry posts as th
   assert.equal(reversal.state, 'posted');
   const cols = (m) => m.line_ids.map((l) => [l.account_id, Number(l.debit) || 0, Number(l.credit) || 0]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   assert.deepEqual(cols(reversal), cols(read(ctx.db, 'account.move', r.id)).map(([a, d, c]) => [a, -d || 0, -c || 0]).sort((a, b) => a[0] - b[0] || a[1] - b[1]));
+  const meta = (m) => m.line_ids.map((l) => JSON.stringify([l.account_id, l.tax_id ?? null, [...(l.tax_tag_ids ?? [])].sort(), l.use_in_tax_closing ?? null])).sort();
+  assert.deepEqual(meta(reversal), meta(read(ctx.db, 'account.move', r.id)));
+});
+
+test('UAE-1 review 10: a storno reversal whose tax grids were changed does not post with them', () => {
+  const ctx = uaeCompany();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { account_storno: true });
+  const customs = accountId(ctx, '420400');
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const entry = {
+    move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+    line_ids: [{ account_id: customs, debit: 300, credit: 0, tax_ids: [ctx.tax('purchase', '5% EX ONLY')] }, { account_id: accountId(ctx, '121000'), debit: 0, credit: 300 }],
+  };
+  const r = create(ctx.db, 'account.move', { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) });
+  ctx.db = postMove(r.db, r.id);
+  const rev = reverseEntry(ctx.db, read(ctx.db, 'account.move', r.id), { date: '2026-02-05', scheduled: true });
+  const wrongGrid = gridTag(ctx, 'VAT201 9 Tax');
+  const draft = read(rev.db, 'account.move', rev.id);
+  ctx.db = write(rev.db, 'account.move', rev.id, {
+    line_ids: draft.line_ids.map((l) => (l.tax_id != null && !l.tax_ids?.length ? { ...l, tax_tag_ids: [wrongGrid] } : l)),
+  });
+  ctx.db = postAutoPostMoves(ctx.db, '2026-02-05', { onError: () => {} });
+  const posted = (ctx.db.records['account.move'] ?? []).filter((m) => m.state === 'posted' && m.reversed_entry_id === r.id);
+  assert.ok(!posted.some((m) => m.line_ids.some((l) => (l.tax_tag_ids ?? []).includes(wrongGrid))));
 });

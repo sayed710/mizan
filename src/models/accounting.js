@@ -2926,11 +2926,33 @@ function groupTaxLineError(db, move, before) {
     ? null : 'Originator group of taxes must match the group tax that produced the tax line';
 }
 
+/** Tax metadata a storno line must keep from its source line (signed bases negate, as `reverseEntry` builds them). */
+const stornoTaxKey = (line, negateBase) => JSON.stringify([
+  line.tax_id ?? null, line.tax_repartition_line_id ?? null, line.group_tax_id ?? null, line.tax_side ?? null,
+  [...(line.tax_tag_ids ?? [])].sort((x, y) => x - y), line.use_in_tax_closing ?? null, line.tax_zero_base ?? null,
+  Boolean(line.tax_grid_base), negateBase && (line.tax_zero || line.tax_base_signed) ? -(Number(line.tax_base) || 0) : Number(line.tax_base) || 0,
+]);
+
+/** A valid storno reversal whose lines also carry their source lines' exact tax metadata (grids, taxes, closing flag, bases). */
+function stornoMirrorsSourceTaxes(db, move) {
+  if (!validStornoMove(db, move) || move.move_type !== 'entry') return false;
+  const remaining = [...(read(db, 'account.move', move.reversed_entry_id)?.line_ids ?? [])];
+  return move.line_ids.every((line) => {
+    const idx = remaining.findIndex((s) => s.account_id === line.account_id
+      && Math.abs((Number(line.debit) || 0) + (Number(s.debit) || 0)) < 1e-6
+      && Math.abs((Number(line.credit) || 0) + (Number(s.credit) || 0)) < 1e-6
+      && stornoTaxKey(s, true) === stornoTaxKey(line, false));
+    if (idx < 0) return false;
+    remaining.splice(idx, 1);
+    return true;
+  });
+}
+
 function computeEntryTaxLines(lines = [], move = {}, db = null) {
   if (!db || !Array.isArray(lines)) return lines;
   // A verified storno reversal mirrors its posted source line by line (tax splits included, negated), so recomputing
   // its taxes would only re-orient those negative amounts.
-  if (validStornoMove(db, { ...move, line_ids: lines })) return lines;
+  if (stornoMirrorsSourceTaxes(db, { ...move, line_ids: lines })) return lines;
 
   const companyId = move.company_id ?? db?.settings?.current_company_id ?? 1;
   const companyCurrencyRec = companyCurrencyRecord(db, companyId);
