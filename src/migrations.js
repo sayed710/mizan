@@ -3019,6 +3019,13 @@ MIGRATIONS.push({ version: 101, name: 'audit-account-status-and-return-payment-f
 const migrateActivityTypes = (db) => ensureActivityTypes(db);
 
 MIGRATIONS.push({ version: 102, name: 'activity-types', up: migrateActivityTypes });
+MIGRATIONS.push({ version: 103, name: 'asset-ledger-models-and-source-items', up: (db) => ({
+  ...db,
+  records: { ...db.records, 'account.asset': (db.records['account.asset'] ?? []).map((asset) => ({
+    ...asset,
+    original_move_line_ids: asset.original_move_line_ids ?? (asset.source_move_id && asset.source_line_identity ? [{ move_id: asset.source_move_id, line_identity: asset.source_line_identity }] : []),
+  })) },
+}) });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
