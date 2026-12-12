@@ -479,12 +479,13 @@ export function secureEntries(db, { companyId = null, hashDate = null, throughMo
     }
     for (const move of unhashed) {
       lastSeqNum += 1;
-      const hash = computeMoveHash({ ...move, journal_id: journal.id }, previousHash, 5);
+      const version = (move.line_ids ?? []).some((line) => line.display_type === 'cogs' || Boolean(line.cogs_origin_id)) ? 5 : 4;
+      const hash = computeMoveHash({ ...move, journal_id: journal.id }, previousHash, version);
       next = write(next, 'account.move', move.id, {
         journal_id: journal.id,
         inalterable_hash: hash,
         secure_sequence_number: lastSeqNum,
-        inalterable_hash_version: 5,
+        inalterable_hash_version: version,
       });
     
       previousHash = hash;

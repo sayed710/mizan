@@ -135,7 +135,7 @@ test('secured closing detects tampering with inventory provenance', () => {
   const result = postInventoryClosing(db, { companyId: 1, date });
   const secured = secureEntries(result.db, { throughMoveId: result.id, moveIds: [result.id] });
   const move = read(secured, 'account.move', result.id);
-  assert.equal(move.inalterable_hash_version, 5);
+  assert.equal(move.inalterable_hash_version, 4);
   assert.equal(checkInalterability(secured, { journalId: move.journal_id, companyId: 1 })[0].status, 'ok');
   const forged = structuredClone(secured);
   forged.records['account.move'].find((entry) => entry.id === result.id).inventory_closing = false;

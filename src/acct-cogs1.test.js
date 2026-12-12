@@ -5,7 +5,7 @@ import { correctCreditNote, creditNote, postMove, resetMove } from './models/acc
 import { salesModels } from './models/sales.js';
 import { receive, postValuation } from './models/valuation.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
-import { computeMoveHash } from './models/hash_chain.js';
+import { checkInalterability, computeMoveHash, secureEntries } from './models/hash_chain.js';
 import { analyticLinesForMove } from './models/analyticplus.js';
 import { amounts } from './models/common.js';
 import { preparePrintInvoiceLines } from './models/invoicePrint.js';
@@ -713,4 +713,22 @@ test('expanded journal item limit remains bounded for sync input', () => {
   const field = models['account.move'].fields.line_ids;
   assert.equal(cleanValue(field, Array.from({ length: 10000 }, () => ({})), 'account.move.line_ids').length, 10000);
   assert.throws(() => cleanValue(field, Array.from({ length: 10001 }, () => ({})), 'account.move.line_ids'), /Invalid value/);
+});
+
+
+test('securing a COGS invoice uses version 5 and detects changes to its source semantics', () => {
+  const f = postingFixture();
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((item) => item.sale_id === f.sale);
+  db = postMove(db, invoice.id);
+  const secured = secureEntries(db, { throughMoveId: invoice.id, moveIds: [invoice.id] });
+  const move = read(secured, 'account.move', invoice.id);
+  assert.equal(move.inalterable_hash_version, 5);
+  assert.ok(checkInalterability(secured, { journalId: move.journal_id, companyId: 1 }).every((entry) => entry.status === 'ok'));
+  for (const [field, value] of Object.entries({ display_type: 'product', cogs_role: 'interim', cogs_origin_id: 'other', product_id: 1234 })) {
+    const changed = structuredClone(secured);
+    changed.records['account.move'].find((item) => item.id === invoice.id).line_ids.find((line) => line.cogs_role === 'expense')[field] = value;
+    assert.ok(checkInalterability(changed, { journalId: move.journal_id, companyId: 1 }).some((entry) => entry.status === 'corrupted'));
+  }
 });
