@@ -1826,14 +1826,18 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
     : Math.max(0, docRound((value + excess) - (isForeignPayment ? invoiceCurrencyAmount(dbAfterWh, r, whTotalDoc, date, payCurrId) : whTotalDoc)));
   const foreign = !!r.currency_id && r.currency_id !== companyCurrencyRecord(dbAfterWh, r.company_id)?.id;
   const foreignAmount = (val) => foreign ? { currency_id: r.currency_id, amount_currency: docRound(val) } : {};
+  // Like Odoo, an outstanding receipts/payments line is in the payment currency (the journal's, else the one paid in);
+  // a direct bank line keeps the journal's currency only, so company-currency bank balances are never revalued.
+  const paidCurrencyId = isForeignPayment ? payCurrId : (foreign ? r.currency_id : null);
+  const liquidityCurrencyId = journal?.currency_id ?? (outstanding && liquidity === outstanding ? paidCurrencyId : null);
   const liquidityForeignAmount = (sign, docVal) => liquidityForeignFields(dbAfterWh, {
-    currencyId: journal?.currency_id ?? null,
+    currencyId: liquidityCurrencyId,
     companyAmount: netBankComp * sign,
     date,
     companyId: r.company_id,
-    docAmount: isForeignPayment && journal?.currency_id === payCurrId
+    docAmount: isForeignPayment && liquidityCurrencyId === payCurrId
       ? roundCurrency(sign * netDocTotal, payCurr)
-      : (foreign && journal?.currency_id === r.currency_id ? docRound(sign * docVal) : null),
+      : (foreign && liquidityCurrencyId === r.currency_id ? docRound(sign * docVal) : null),
   });
   const credit = excess > 0 ? [sale ? { account: counterpartCode, credit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(-excess) } : { account: counterpartCode, debit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(excess) }] : [];
   const liquidityLines = (withholdOnly || netBankComp <= 0)

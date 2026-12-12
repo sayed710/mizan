@@ -11,7 +11,7 @@ import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { creditNote, postMove, registerPayment, residual, reverseEntries, statusInPayment } from './models/accounting.js';
 import { trialBalance } from './models/reports.js';
-import { taxReport } from './models/finance.js';
+import { taxReport, taxesByTax } from './models/finance.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 
@@ -20,11 +20,15 @@ const A = BATCH_A.scenarios;
 
 const ODOO_ROLE = {
   '150100': 'receivable', '220100': 'payable', '220300': 'output', '151100': 'input', '500100': 'income', '424800': 'expense',
-  '150800': 'bank', '150900': 'bank', '160100': 'bank', '430800': 'discount', '430700': 'fx_loss', '220399': 'caba_transition',
+  '150800': 'outstanding_in', '150900': 'outstanding_out', '160100': 'bank', '430800': 'discount', '430700': 'fx_loss', '220399': 'caba_transition',
 };
 
 // Known difference: an early-payment discount is its own entry beside the payment (Odoo puts it in the payment
 // entry), so payments compare the net per role over every entry the payment created.
+// Known difference: Odoo dates the A8 exchange difference entry 2026-02-28 (month end); Mizan books the loss on the
+// payment date (2026-02-10). The A8 test pins both dates so the difference cannot change unnoticed.
+// Known difference: Odoo's cash-basis entry also books a net-zero 'Base Tax Received' (210802) debit/credit pair;
+// Mizan does not, so that account is left out of the trial balance comparison.
 
 function egCompany() {
   let db = seed();
@@ -39,7 +43,7 @@ function egCompany() {
     [company.account_default_receivable_id]: 'receivable', [company.account_default_payable_id]: 'payable',
     [code('251000')]: 'output', [code('131000')]: 'input', [code('251100')]: 'caba_transition',
     [company.expense_early_payment_discount_account_id]: 'discount', [company.expense_currency_exchange_account_id]: 'fx_loss',
-    [company.outstanding_receipts_account_id]: 'bank', [company.outstanding_payments_account_id]: 'bank',
+    [company.outstanding_receipts_account_id]: 'outstanding_in', [company.outstanding_payments_account_id]: 'outstanding_out',
   };
   const tax = (use, name) => search(db, 'account.tax').find((t) => t.company_id === co && t.type_tax_use === use && t.name === name && t.active !== false).id;
   const term = (name) => search(db, 'account.payment.term').find((t) => t.company_id === co && t.name === name).id;
@@ -119,9 +123,12 @@ test('parity A3/A4: full and two partial payments settle the invoice like Odoo',
   const a4 = post(ctx, 'out_invoice', '2026-01-12', 900);
   before = lastId(ctx);
   pay(ctx, a4, 600, '2026-01-20');
+  assert.deepEqual(roleNet(ctx, newEntries(ctx, before)), odooNet(A.A4.payment1), 'A4 first payment');
   assert.equal(read(ctx.db, 'account.move', a4).payment_state, 'partial');
+  assert.equal(residual(read(ctx.db, 'account.move', a4), ctx.db), 426);
+  before = lastId(ctx);
   pay(ctx, a4, 426, '2026-01-25');
-  assert.deepEqual(roleNet(ctx, newEntries(ctx, before)), { receivable: -1026, bank: 1026 });
+  assert.deepEqual(roleNet(ctx, newEntries(ctx, before)), odooNet(A.A4.payment2), 'A4 second payment');
   assert.equal(residual(read(ctx.db, 'account.move', a4), ctx.db), A.A4.invoice.residual);
   assert.equal(statusInPayment(read(ctx.db, 'account.move', a4), ctx.db), A.A4.invoice.ps);
 });
@@ -153,6 +160,9 @@ test('parity A5: a full credit note mirrors the invoice and settles it', () => {
   refund = read(ctx.db, 'account.move', refund.id);
   assert.deepEqual(mizanLines(ctx, refund.id), odooLines(A.A5.credit));
   assert.equal(refund.amount_total, A.A5.credit.total);
+  assert.equal(residual(refund, ctx.db), A.A5.credit.residual);
+  assert.equal(residual(read(ctx.db, 'account.move', a7), ctx.db), A.A5.original.residual);
+  assert.equal(statusInPayment(read(ctx.db, 'account.move', a7), ctx.db), A.A5.original.ps);
 });
 
 test('parity A12: a manual entry and its reversal equal Odoo', () => {
@@ -176,9 +186,8 @@ test('parity A11: cash-basis VAT moves the paid share from the transition accoun
   assert.deepEqual(mizanLines(ctx, id, { due: true }), odooLines(A.A11.invoice, { due: true }));
   const before = lastId(ctx);
   pay(ctx, id, 570, '2026-01-22');
-  const net = roleNet(ctx, newEntries(ctx, before));
-  const want = odooNet({ lines: [...A.A11.payment.lines, ...A.A11.caba.lines] });
-  for (const r of ['receivable', 'bank', 'output', 'caba_transition']) assert.equal(net[r] ?? 0, want[r] ?? 0, r);
+  const nonZero = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v).sort());
+  assert.deepEqual(nonZero(roleNet(ctx, newEntries(ctx, before))), nonZero(odooNet({ lines: [...A.A11.payment.lines, ...A.A11.caba.lines] })));
   assert.equal(residual(read(ctx.db, 'account.move', id), ctx.db), A.A11.after.residual);
 });
 
@@ -188,13 +197,21 @@ test('parity A8: a USD invoice paid at a lower rate books Odoo\'s exchange loss'
   const egp = read(ctx.db, 'res.company', ctx.co).currency_id;
   ctx.db = write(ctx.db, 'res.currency', egp, { rate_ids: [{ date: '2026-01-01', rate: 50, company_id: null }, { date: '2026-02-01', rate: 48, company_id: null }] });
   const id = post(ctx, 'out_invoice', '2026-01-16', 1000, { currency_id: usd.id }, '0% Exports');
-  assert.deepEqual(mizanLines(ctx, id).map(([r, d, c]) => [r, d, c]), odooLines(A.A8.invoice).map(([r, d, c]) => [r, d, c]));
+  const withCurrency = (lines) => sorted(lines.map(([r, d, c, cur]) => [r, d, c, cur]));
+  const invoiceLines = read(ctx.db, 'account.move', id).line_ids.filter((l) => l.debit || l.credit)
+    .map((l) => [role(ctx, l.account_id), l.debit || 0, l.credit || 0, l.amount_currency]);
+  assert.deepEqual(withCurrency(invoiceLines), withCurrency(A.A8.invoice.lines.map(([code, , d, c, cur]) => [ODOO_ROLE[code], d, c, cur])));
   const before = lastId(ctx);
   const r = registerPayment(ctx.db, read(ctx.db, 'account.move', id), { amount: '1000', date: '2026-02-10', journal_id: ctx.bank.id, currency_id: usd.id });
   ctx.db = r.db ?? r;
-  const net = roleNet(ctx, newEntries(ctx, before));
+  const entries = newEntries(ctx, before);
+  const net = roleNet(ctx, entries);
   const want = odooNet({ lines: [...A.A8.payment.lines, ...A.A8.exchange.lines] });
   assert.deepEqual(net, want);
+  // Payment and exchange loss both dated 2026-02-10 in Mizan (Odoo: payment 02-10, exchange 02-28; see the known difference).
+  assert.deepEqual([...new Set(entries.map((e) => read(ctx.db, 'account.move', e).date))], [A.A8.payment.date]);
+  const outstanding = read(ctx.db, 'account.move', entries[0]).line_ids.find((l) => role(ctx, l.account_id) === 'outstanding_in');
+  assert.equal(outstanding.amount_currency, A.A8.payment.lines.find(([code]) => code === '150800')[4]);
   assert.equal(residual(read(ctx.db, 'account.move', id), ctx.db), 0);
 });
 
@@ -230,28 +247,20 @@ function batchA(ctx) {
   ctx.db = r.db ?? r;
 }
 
-/** Odoo's report lines that name an account, as balance per role (balance sheet sign: debit positive). */
-function odooReportRoles(date) {
-  const { pl, bs } = BATCH_A.reports[date];
+/** Odoo trial balance per role: [initial, debit, credit, end] summed over its leaf accounts. */
+function odooTrialRoles(date) {
   const roles = {};
-  const add = (lines, sign) => {
-    for (const [name, amount] of lines) {
-      const code = /^(\d{6}) /.exec(name)?.[1];
-      if (!code || !ODOO_ROLE[code]) continue;
-      const role = ODOO_ROLE[code];
-      roles[role] = Math.round(((roles[role] ?? 0) + sign * amount) * 100) / 100;
-    }
-  };
-  add(pl.lines.filter(([n]) => /^5/.test(n)), -1);
-  add(pl.lines.filter(([n]) => /^4/.test(n)), 1);
-  const liability = bs.lines.findIndex(([n]) => n === 'LIABILITIES');
-  add(bs.lines.slice(0, liability), 1);
-  add(bs.lines.slice(liability), -1);
+  for (const [name, ...cols] of BATCH_A.reports[date].tb.lines) {
+    const code = /^(\d{6}) /.exec(name)?.[1];
+    if (!code || !ODOO_ROLE[code] || /0000$/.test(code)) continue;
+    const role = ODOO_ROLE[code];
+    roles[role] = (roles[role] ?? [0, 0, 0, 0]).map((v, i) => Math.round((v + cols[i]) * 100) / 100);
+  }
   return roles;
 }
 
 for (const date of ['2026-01-31', '2026-02-28']) {
-  test(`parity batch A reports: trial balance by role and the VAT return at ${date} equal Odoo`, () => {
+  test(`parity batch A reports: trial balance columns by role and the VAT return at ${date} equal Odoo`, () => {
     const ctx = egCompany();
     batchA(ctx);
     // Reports convert to the active company's currency, as Odoo's do.
@@ -260,12 +269,16 @@ for (const date of ['2026-01-31', '2026-02-28']) {
     const mizan = {};
     for (const row of rows) {
       const r = role(ctx, row.account.id);
-      const end = Math.round((row.initial + row.debit - row.credit) * 100) / 100;
-      if (end) mizan[r] = Math.round(((mizan[r] ?? 0) + end) * 100) / 100;
+      mizan[r] = (mizan[r] ?? [0, 0, 0, 0]).map((v, i) => Math.round((v + [row.initial, row.debit, row.credit, row.end][i]) * 100) / 100);
     }
-    assert.deepEqual(Object.fromEntries(Object.entries(mizan).sort()), Object.fromEntries(Object.entries(odooReportRoles(date)).sort()));
-    const vat = taxReport(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
+    const shown = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v.some(Boolean)).sort());
+    assert.deepEqual(shown(mizan), shown(odooTrialRoles(date)));
     const odooTax = Object.fromEntries(BATCH_A.reports[date].tax.lines.map(([name, base, tax]) => [name.split('.')[0], { base, tax }]));
+    const vat = taxReport(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
     assert.deepEqual([vat.output, vat.input, vat.payable], [odooTax['11'].tax, odooTax['12'].tax, odooTax['13'].tax]);
+    // Odoo's lines 1 and 6 are the standard-rated (14%) bases; zero-rated exports sit on their own tax.
+    const taxRows = taxesByTax(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
+    const base14 = (side) => Math.round(taxRows.filter((r) => r.side === side && read(ctx.db, 'account.tax', r.tax_id)?.amount === 14).reduce((s, r) => s + r.base, 0) * 100) / 100;
+    assert.deepEqual([base14('sale'), base14('purchase')], [odooTax['1'].base, odooTax['6'].base], 'standard-rated bases');
   });
 }
