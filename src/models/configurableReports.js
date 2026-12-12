@@ -1335,7 +1335,7 @@ export const configurableReportModels = {
     protectDelete: (db, report, afterDeleteDb = null) => {
       const err = statementReportGuard(db, report);
       if (err) return err;
-      if ((db.records['account.report.snapshot'] ?? []).some((snapshot) => snapshot.report_id === report.id)) return "You cannot delete a report with snapshots";
+      if (((afterDeleteDb ?? db).records['account.report.snapshot'] ?? []).some((snapshot) => snapshot.report_id === report.id)) return "You cannot delete a report with snapshots";
       const source = afterDeleteDb ?? db;
       if ((source.records?.['account.report'] ?? []).some((item) => item.root_report_id === report.id)) {
         return "You can't delete a report that has variants.";

@@ -252,6 +252,7 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   for (const line of data.rows) {
     const depth = Number(line.depth) || 0;
     const lineValues = displayPeriodChunks(line.values, reversePeriods, chunkSize);
+    options.rowMetadata?.push({ code: line.code ?? '', level: depth, strong: Boolean(line.strong), side: line.snapshotSide });
     rows.push([
       indent(depth, t(line.name)),
       ...lineValues.map((v, idx) => formatExportCell(v, idx)),
@@ -262,6 +263,7 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
     if (isExpandableLine(line) && openCodes?.has(reportLineKey(line))) {
       for (const acc of data.hierarchyDb ? reportHierarchyRows(data.hierarchyDb, line, openCodes) : line.accountRows.map((item) => ({ ...item, depth: 1 }))) {
         const accValues = displayPeriodChunks(acc.values, reversePeriods, chunkSize);
+        options.rowMetadata?.push({ code: acc.account?.code ?? acc.group?.code_prefix_start ?? '', level: depth + acc.depth, strong: false, side: line.snapshotSide });
         rows.push([
           indent(depth + acc.depth, acc.group ? `${acc.group.code_prefix_start ?? ''} ${acc.group.name}` : `${acc.account.code} ${acc.account.name}`),
           ...accValues.map((v, idx) => formatExportCell(v, idx)),
@@ -363,7 +365,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     ...availableVariants,
   ].filter((item, idx, arr) => arr.findIndex((other) => other.id === item.id) === idx);
   const report = (selectedReportId != null && variantOptions.find((r) => r.id === selectedReportId)) || baseReport;
-  const snapshots = reportSnapshotsFor(sourceDb, report.id, primaryCompanyId);
+  const snapshotCompanyId = statementKind ? primaryCompanyId : (report.company_id ?? auditRecord?.company_id ?? 1);
+  const snapshots = reportSnapshotsFor(sourceDb, report.id, snapshotCompanyId);
   const snapshot = snapshots.find((item) => item.id === snapshotId);
   if (snapshot) return <SnapshotView snapshot={snapshot} db={sourceDb} onBack={() => setSnapshotId(null)} />;
   const showVariantSelector = Boolean((baseReport.root_report_id && variantOptions.length > 1) || availableVariants.length > 0);
@@ -649,12 +652,8 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     downloadCsv(`${String(baseName).toLowerCase().replace(/\s+/g, '_')}.csv`, configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, formatCsvNegatives: true, budgetColumns, budgetAmountForLine }));
   };
 
-  const exportXlsx = () => {
-    if (!data) return;
-    const baseName = statementKind || report.code || report.name || 'report';
-    const sheetName = title || report.name || baseName;
-    const xlsxCols = displayedColumnMeta;
-    const columnTypes = [
+  const xlsxCols = displayedColumnMeta;
+  const columnTypes = [
       'text',
       ...(xlsxCols
         ? xlsxCols.map((col) => (['monetary', 'integer', 'float'].includes(col.figure_type ?? 'monetary') ? 'number' : 'text'))
@@ -663,6 +662,11 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
       ...(data.showVariance ? ['number', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'number' : 'text'] : [])] : []),
       ...budgetColumns.flatMap(() => ['number', 'text']),
     ];
+
+  const exportXlsx = () => {
+    if (!data) return;
+    const baseName = statementKind || report.code || report.name || 'report';
+    const sheetName = title || report.name || baseName;
     downloadXlsx(
       `${String(baseName).toLowerCase().replace(/\s+/g, '_')}.xlsx`,
       configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine }),
@@ -985,10 +989,12 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
         {(report.enable_snapshots || snapshots.length > 0) && <button type="button" className="btn sm" onClick={() => setSnapshotsOpen(!snapshotsOpen)}>{t('Snapshots')}</button>}
         {report.enable_snapshots && <button type="button" className="btn sm" disabled={!data} onClick={async () => {
           try {
-            const options = { company_id: primaryCompanyId, date_from: period.from, date_to: period.to, periods, comparison, periodOrder, roundingUnit, negativeFormat, hierarchy, openCodes: [...effectiveOpenCodes], hideZeroLines, includeUnposted, cashBasis: activeCashBasis, analyticAccountIds, companyIds: [...new Set([primaryCompanyId, ...budgetCompanyIds])], budgetIds: activeBudgetIds, groupId, ledgerId, journalIds: targetJournalIds, fiscalPositionId: activeFiscalPositionId, searchQuery, shownRows: displayedRows.map((line) => ({ name: line.name, code: line.code, level: line.depth, values: line.values, variance: line.variance, strong: line.strong })), currency_id: currency?.id ?? null };
-            const rows = configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine });
-            const visibleRows = configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine, currency, displayCells: true });
-            const result = createReportSnapshot(getDb(), report, structuredSnapshotLines(rows, displayedRows, t, visibleRows), options, { login: getUser()?.login ?? 'local' });
+            const options = { company_id: snapshotCompanyId, unitLabel, columnTypes, date_from: period.from, date_to: period.to, periods, comparison, periodOrder, roundingUnit, negativeFormat, hierarchy, openCodes: [...effectiveOpenCodes], hideZeroLines, includeUnposted, cashBasis: activeCashBasis, analyticAccountIds, companyIds: [...new Set([snapshotCompanyId, ...budgetCompanyIds])], budgetIds: activeBudgetIds, groupId, ledgerId, journalIds: targetJournalIds, fiscalPositionId: activeFiscalPositionId, searchQuery, currency_id: currency?.id ?? null };
+            const rowMetadata = [];
+            const snapshotRows = splitRowsResult.hasSplit ? [...splitRowsResult.left.map((line) => ({ ...line, snapshotSide: 'left' })), ...splitRowsResult.unsplit.map((line) => ({ ...line, snapshotSide: 'left' })), ...splitRowsResult.right.map((line) => ({ ...line, snapshotSide: 'right' }))] : displayedRows;
+            const rows = configurableReportExportRows({ ...data, rows: snapshotRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine, rowMetadata });
+            const visibleRows = configurableReportExportRows({ ...data, rows: snapshotRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine, currency, displayCells: true });
+            const result = createReportSnapshot(getDb(), report, structuredSnapshotLines(rows, displayedRows, t, visibleRows, rowMetadata, { compact: true }), options, { login: getUser()?.login ?? 'local' });
             const saved = await commit(result.db);
             if (saved?.ok === false) throw new Error(saved.error);
             setSnapshotError('');

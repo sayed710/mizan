@@ -436,6 +436,8 @@ const allApps = [
         ] },
                 { label: 'Accounting', children: [
           { key: 'accounting-reports', label: 'Accounting Reports', model: 'account.report' },
+          { key: 'report-snapshots', label: 'Report Snapshots', model: 'account.report.snapshot' },
+          { key: 'report-snapshot-view', label: 'Report Snapshots', type: 'report', report: 'snapshot', hidden: true },
           { key: 'accounting-report-lines', label: 'Accounting Report Lines', model: 'account.report.line', hidden: true },
           { key: 'accounting-report-expressions', label: 'Accounting Report Expressions', model: 'account.report.expression', hidden: true },
           { key: 'accounting-report-columns', label: 'Accounting Report Columns', model: 'account.report.column', hidden: true },

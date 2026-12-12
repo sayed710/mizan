@@ -24,15 +24,28 @@ import { budgetActualFor, budgetActuals } from '../src/models/budget-actuals.js'
 import { taxReturnBoxes } from '../src/models/taxExport.js';
 import { reportMaxValueColumns } from './reportPdf.js';
 
+/** Match the requested PDF scope against the immutable snapshot scope. */
+export function snapshotPdfScopeMatches(snapshot, requested, scopeIds, allowedIds) {
+  if (!snapshot) return false;
+  const frozen = Array.isArray(snapshot.options?.companyIds) && snapshot.options.companyIds.length ? snapshot.options.companyIds : [snapshot.company_id];
+  if (!allowedIds.includes(snapshot.company_id) || !frozen.every((id) => allowedIds.includes(id))) return false;
+  if (!scopeIds) return snapshot.company_id === requested;
+  const requestedIds = new Set(scopeIds);
+  return requestedIds.size === new Set(frozen).size && frozen.every((id) => requestedIds.has(id));
+}
+
 /** Shape the frozen snapshot payload for PDF without consulting ledger data. */
 export function snapshotReportTable(snapshot, company) {
-  const data = snapshotTableData(snapshot.lines);
+  const data = snapshotTableData(snapshot.lines, snapshot.options);
+  const rowFor = (row) => ({ kind: row.strong ? 'total' : 'detail', indent: Math.max(0, Number(row.level) || 0) * 14, cells: [row.label, ...row.cells] });
+  const split = data.rows.some((row) => row.side) ? { leftRows: data.rows.filter((row) => row.side !== 'right').map(rowFor), rightRows: data.rows.filter((row) => row.side === 'right').map(rowFor) } : null;
   return {
     title: snapshot.name,
-    subtitle: `${snapshot.date_from ?? ''} - ${snapshot.date_to ?? ''}`,
+    split,
+    subtitle: `${snapshot.date_from ?? ''} - ${snapshot.date_to ?? ''}${snapshot.options?.unitLabel ? ` (${snapshot.options.unitLabel})` : ''}`, 
     company,
     columns: data.headers.map((label) => ({ label: String(label ?? '') })),
-    rows: data.rows.map((row) => ({ kind: row.strong ? 'total' : 'detail', indent: Math.max(0, Number(row.level) || 0) * 14, cells: [row.label, ...row.cells] })),
+    rows: data.rows.map(rowFor),
   };
 }
 

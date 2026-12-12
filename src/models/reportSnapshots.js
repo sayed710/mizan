@@ -1,8 +1,10 @@
 import { create } from '../orm.js';
 import { isReportAvailable } from './reportAvailability.js';
 
+export const SNAPSHOT_LINES_MAX = 2000000;
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const allowedCompany = (db, companyId, ctx) => {
+  if (ctx && Object.hasOwn(ctx, 'companies') && ctx.companies === null) return true;
   const ids = ctx?.companies ?? db.settings?.allowed_company_ids ?? [db.settings?.current_company_id ?? 1];
   return new Set(ids).has(companyId);
 };
@@ -29,6 +31,32 @@ function validTimestamp(value) {
     && Number.isFinite(Date.parse(value)) && Date.parse(value) <= Date.now() + 300000;
 }
 
+const scalar = (value) => value == null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+const scalarArray = (value) => Array.isArray(value) && value.every(scalar);
+function validLines(lines) {
+  if (Array.isArray(lines)) {
+    if (!lines.length) return true;
+    if (Array.isArray(lines[0])) return lines.every(scalarArray);
+    return lines.every((row) => row && typeof row === 'object' && !Array.isArray(row)
+      && (row.name == null || typeof row.name === 'string') && (row.label == null || typeof row.label === 'string')
+      && (row.code == null || typeof row.code === 'string')
+      && (row.values == null || scalarArray(row.values)) && (row.cells == null || scalarArray(row.cells))
+      && (row.depth == null || (Number.isSafeInteger(row.depth) && row.depth >= 0 && row.depth <= 100))
+      && (row.level == null || (Number.isSafeInteger(row.level) && row.level >= 0 && row.level <= 100))
+      && (row.strong == null || typeof row.strong === 'boolean'));
+  }
+  return Boolean(lines && typeof lines === 'object' && scalarArray(lines.headers)
+    && (lines.exportRows == null || (Array.isArray(lines.exportRows) && lines.exportRows.every(scalarArray)))
+    && (lines.displayFormatted == null || typeof lines.displayFormatted === 'boolean')
+    && (lines.exportHeaders == null || scalarArray(lines.exportHeaders))
+    && Array.isArray(lines.rows) && lines.rows.every((row) => row && typeof row === 'object' && !Array.isArray(row)
+      && typeof row.label === 'string' && (row.code == null || typeof row.code === 'string')
+      && (row.level == null || (Number.isSafeInteger(row.level) && row.level >= 0 && row.level <= 100))
+      && (row.strong == null || typeof row.strong === 'boolean') && scalarArray(row.cells)
+      && row.cells.length <= Math.max(0, lines.headers.length - 1)
+      && (row.rawCells == null || (scalarArray(row.rawCells) && row.rawCells.length === row.cells.length)) && (row.side == null || ['left', 'right'].includes(row.side))));
+}
+
 function snapshotGuard(db, before, after, ctx) {
   const original = ctx?.originalDb ?? db;
   if (!String(after.name ?? '').trim()) return 'Name is required';
@@ -42,10 +70,11 @@ function snapshotGuard(db, before, after, ctx) {
   if (!report) return 'Select an existing report';
   if (!report.enable_snapshots) return 'Snapshots are disabled for this report';
   if (!after.options || typeof after.options !== 'object' || Array.isArray(after.options)
-      || !(Array.isArray(after.lines) || (after.lines && Array.isArray(after.lines.rows) && Array.isArray(after.lines.headers) && Array.isArray(after.lines.exportRows)))) return 'Snapshot data is invalid';
+      || !validLines(after.lines)) return 'Snapshot data is invalid';
+  if (JSON.stringify(after.lines).length > SNAPSHOT_LINES_MAX) return 'This report is too large to save as a snapshot';
   if (after.options.companyIds != null && (!Array.isArray(after.options.companyIds) || !after.options.companyIds.length)) return 'Snapshot data is invalid';
   if (!scope.includes(after.company_id) || scope.some((id) => !Number.isSafeInteger(id) || !(original.records['res.company'] ?? []).some((company) => company.id === id))) return 'No access to that company';
-  if (scope.some((id) => !isReportAvailable(original, report, id))) return 'Report is not available for this company';
+  if (!isReportAvailable(original, report, after.company_id)) return 'Report is not available for this company';
   if (after.create_uid !== (ctx?.login ?? 'local')) return 'Snapshot author must be the current user';
   if (!validTimestamp(after.create_date)) return 'Snapshot date must be a valid timestamp';
   if (after.options.date_from && after.options.date_to && after.options.date_from > after.options.date_to) return 'Start date must not be after end date';
@@ -53,13 +82,15 @@ function snapshotGuard(db, before, after, ctx) {
 }
 
 /** Preserve the visible cells and the structural metadata used by the report layout. */
-export function structuredSnapshotLines(exportRows, reportRows = [], translate = (value) => value, displayRows = null) {
+export function structuredSnapshotLines(exportRows, reportRows = [], translate = (value) => value, displayRows = null, orderedMetadata = null, { compact = false } = {}) {
   const metadata = new Map();
   for (const line of reportRows) {
-    metadata.set(String(translate(line.name ?? '')), { code: line.code ?? '', level: Number(line.depth) || 0, strong: Boolean(line.strong) });
+    const key = String(translate(line.name ?? ''));
+    if (!metadata.has(key)) metadata.set(key, []);
+    metadata.get(key).push({ code: line.code ?? '', level: Number(line.depth) || 0, strong: Boolean(line.strong) });
     for (const account of line.accountRows ?? []) {
       const label = `${account.account?.code ?? ''} ${account.account?.name ?? ''}`.trim();
-      if (label) metadata.set(label, { code: account.account?.code ?? '', strong: false });
+      if (label) { if (!metadata.has(label)) metadata.set(label, []); metadata.get(label).push({ code: account.account?.code ?? '', strong: false }); }
     }
   }
   return {
@@ -68,19 +99,22 @@ export function structuredSnapshotLines(exportRows, reportRows = [], translate =
     rows: exportRows.slice(1).map((cells, index) => {
       const raw = String(cells[0] ?? '');
       const label = raw.trimStart();
-      const info = metadata.get(label) ?? {};
-      return { label, code: info.code ?? '', level: info.level ?? Math.floor((raw.length - label.length) / 2), strong: Boolean(info.strong), cells: (displayRows?.[index + 1] ?? cells).slice(1) };
+      const info = orderedMetadata?.[index] ?? metadata.get(label)?.shift() ?? {};
+      const visible = (displayRows?.[index + 1] ?? cells).slice(1);
+      const rawCells = cells.slice(1);
+      return { label, code: info.code ?? '', level: info.level ?? Math.floor((raw.length - label.length) / 2), strong: Boolean(info.strong), ...(info.side ? { side: info.side } : {}), cells: visible, ...(compact && JSON.stringify(visible) !== JSON.stringify(rawCells) ? { rawCells } : {}) }; 
     }),
-    exportRows,
+    ...(compact ? { exportHeaders: exportRows[0] ?? [] } : { exportRows }),
   };
 }
 
 /** Read old array snapshots without changing their immutable contents. */
-export function snapshotTableData(lines) {
-  if (!Array.isArray(lines)) return lines;
+export function snapshotTableData(lines, options = {}) {
+  if (!Array.isArray(lines)) return lines.exportRows ? lines : { ...lines, exportRows: [lines.exportHeaders ?? lines.headers, ...lines.rows.map((row) => [`${'  '.repeat(Math.max(0, row.level || 0))}${row.label}`, ...(row.rawCells ?? row.cells)])] };
   if (!lines.length || Array.isArray(lines[0])) return structuredSnapshotLines(lines);
   const rows = lines.map((line) => ({ label: line.name ?? line.label ?? '', code: line.code ?? '', level: line.depth ?? line.level ?? 0, strong: Boolean(line.strong), cells: line.values ?? line.cells ?? [] }));
-  const headers = ['Report Lines'];
+  const width = Math.max(0, ...rows.map((row) => row.cells.length));
+  const headers = ['Report Lines', ...Array.from({ length: width }, (_, index) => options.periods?.[index]?.label ?? (options.periods?.[index]?.to ? `${options.periods[index].from ?? ''} - ${options.periods[index].to}` : `Value ${index + 1}`))];
   return { headers, rows, exportRows: [headers, ...rows.map((row) => [row.label, ...row.cells])] };
 }
 
@@ -103,13 +137,14 @@ export const reportSnapshotModels = {
       name: { type: 'char', label: 'Name', required: true },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', required: true },
       date_from: { type: 'date', label: 'Start Date' }, date_to: { type: 'date', label: 'End Date' },
-      options: { type: 'json', label: 'Options', required: true }, lines: { type: 'json', label: 'Report Lines', required: true },
+      options: { type: 'json', label: 'Options', required: true }, lines: { type: 'json', label: 'Report Lines', required: true, maxLength: SNAPSHOT_LINES_MAX },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency' },
       create_uid: { type: 'char', label: 'Created By', required: true }, create_date: { type: 'datetime', label: 'Created on', required: true },
     },
     guard: snapshotGuard,
     protectDelete: (db, snapshot, _staged, ctx) => snapshotCompanies(snapshot).every((id) => allowedCompany(db, id, ctx)) && allowedCompany(db, snapshot.company_id, ctx) ? null : 'No access to that company',
     list: ['name', 'report_id', 'company_id', 'date_from', 'date_to', 'create_uid', 'create_date'],
-    form: { title: 'name', groups: [['report_id', 'company_id', 'date_from', 'date_to', 'create_uid', 'create_date']] },
+    form: { title: 'name', groups: [['report_id', 'company_id', 'date_from', 'date_to', 'create_uid', 'create_date']], buttons: [{ label: 'Open Snapshot', run: (db, snapshot) => ({ db, go: `#/accounting/report-snapshot-view/${snapshot.id}` }) }] },
   },
 };
+

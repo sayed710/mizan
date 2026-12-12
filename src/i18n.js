@@ -1405,6 +1405,8 @@ const ar = {
   'Default Payroll Structure': 'هيكل الرواتب الافتراضي',
   'Download CSV': 'تنزيل CSV',
   'Report not found': 'لم يتم العثور على التقرير',
+  'Open Snapshot': 'فتح اللقطة',
+  'This report is too large to save as a snapshot': 'هذا التقرير كبير جدًا لحفظه كلقطة',
   'Accounting Reports': 'التقارير المحاسبية', 'Accounting Report': 'التقرير المحاسبي', 'Horizontal Groups': 'المجموعات الأفقية',
   'Report Lines': 'بنود التقرير', 'Parent Code': 'رمز البند الأصلي', 'Open Report': 'فتح التقرير',
   'Group Rules': 'قواعد المجموعة', 'IDs (comma-separated)': 'المعرفات (مفصولة بفواصل)', 'Horizontal Group': 'المجموعة الأفقية', 'Others': 'أخرى', 'No Group': 'بدون مجموعة',
