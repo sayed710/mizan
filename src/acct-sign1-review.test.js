@@ -5,6 +5,8 @@ import { duplicateValues } from './duplicate.js';
 import { create, read, write } from './orm.js';
 import { postAutoPostMoves, postMove, resetMove } from './models/accounting.js';
 import { runScheduledJobs } from './models/scheduler.js';
+import { createLockException, lockActorLogin } from './models/lockexception.js';
+import { addDays, shiftMonth, today } from './models/common.js';
 import { diffDb, applyDiff } from './sync.js';
 import { createCompany, restrictRecords } from './models/company.js';
 import { setActor } from './models/actor.js';
@@ -226,5 +228,66 @@ test('scheduled invoices remain unsigned even with an assigned salesperson and a
     const unattended = postAutoPostMoves(made.db, '2026-01-01');
     assert.equal(read(unattended, 'account.move', made.id).signing_user, null);
     assert.equal(read(applyDiff(made.db, diffDb(made.db, unattended), { isAdmin: true }), 'account.move', made.id).signing_user ?? null, null);
+  } finally { setActor(null); }
+});
+
+
+test('posting dates and signatures use the explicit user or anonymous scheduler, not the ambient exception', () => {
+  const invoiceDate = shiftMonth(today(), -2);
+  const saleLock = addDays(invoiceDate, 5);
+  let db = setStoredSignature(seed(), 2, { sign_signature: blob, user_login: 'salesperson' });
+  db = write(db, 'hr.employee', 1, { user_login: 'ambient' });
+  db = write(db, 'res.company', 1, { sale_lock_date: saleLock });
+  db = createLockException(db, { company_id: 1, user_id: 1, lock_field: 'sale', lock_date: addDays(invoiceDate, -1), end_datetime: new Date(Date.now() + 86400000).toISOString(), reason: 'Personal exception' });
+  const draft = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 2, invoice_date: invoiceDate, auto_post: 'at_date', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 0 }] });
+  setActor({ login: 'ambient', isAdmin: false });
+  try {
+    for (const context of [{ login: 'salesperson', isAdmin: false }, { login: 'manager', isAdmin: true }]) {
+      const posted = postMove(draft.db, draft.id, context);
+      const move = read(posted, 'account.move', draft.id);
+      assert.ok(move.date > saleLock);
+      assert.equal(move.invoice_date, invoiceDate);
+      assert.equal(move.signing_user, 2);
+      assert.deepEqual(move.signing_signature, blob);
+      const synced = read(applyDiff(draft.db, diffDb(draft.db, posted), context), 'account.move', draft.id);
+      assert.equal(synced.date, move.date);
+      assert.equal(synced.signing_user, 2);
+    }
+    assert.equal(lockActorLogin({ login: null }), null);
+    assert.equal(lockActorLogin({}), 'ambient');
+    const ordinary = read(postMove(draft.db, draft.id), 'account.move', draft.id);
+    assert.equal(ordinary.date ?? ordinary.invoice_date, invoiceDate);
+    assert.equal(ordinary.signing_user, 1);
+    const scheduled = postAutoPostMoves(draft.db, today());
+    const scheduledMove = read(scheduled, 'account.move', draft.id);
+    assert.equal(scheduledMove.state, 'posted');
+    assert.ok(scheduledMove.date > saleLock);
+    assert.equal(scheduledMove.signing_user, null);
+    assert.equal(scheduledMove.signing_signature, null);
+    const synced = read(applyDiff(draft.db, diffDb(draft.db, scheduled), { author: 'Scheduler', isAdmin: true }), 'account.move', draft.id);
+    assert.equal(synced.date, scheduledMove.date);
+    assert.equal(synced.signing_user ?? null, null);
+  } finally { setActor(null); }
+});
+
+
+test('hard tax lock uses the explicit poster and an anonymous scheduler', () => {
+  const invoiceDate = shiftMonth(today(), -2);
+  const taxLock = addDays(invoiceDate, 5);
+  let db = seed();
+  db = write(db, 'hr.employee', 1, { user_login: 'ambient' });
+  db = write(db, 'res.company', 1, { tax_lock_date: taxLock });
+  db = createLockException(db, { company_id: 1, user_id: 1, lock_field: 'tax', lock_date: addDays(invoiceDate, -1), end_datetime: new Date(Date.now() + 86400000).toISOString(), reason: 'Personal tax exception' });
+  const draft = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 1, invoice_date: invoiceDate, auto_post: 'at_date', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 14 }] });
+  setActor({ login: 'ambient', isAdmin: false });
+  try {
+    const ambientPost = postMove(draft.db, draft.id);
+    assert.equal(read(ambientPost, 'account.move', draft.id).state, 'posted');
+    assert.equal(read(applyDiff(draft.db, diffDb(draft.db, ambientPost), { login: 'ambient', isAdmin: false }), 'account.move', draft.id).state, 'posted');
+    assert.throws(() => postMove(draft.db, draft.id, { login: 'manager', isAdmin: true }), /locked/i);
+    assert.throws(() => applyDiff(draft.db, diffDb(draft.db, ambientPost), { login: 'manager', isAdmin: true, internal: true }), /locked/i);
+    const scheduled = postAutoPostMoves(draft.db, today());
+    assert.equal(read(scheduled, 'account.move', draft.id).state, 'draft');
+    assert.equal(read(scheduled, 'account.move', draft.id).signing_user ?? null, null);
   } finally { setActor(null); }
 });

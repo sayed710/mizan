@@ -1169,6 +1169,7 @@ export function suggestBillAutopost(db, bill) {
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
 export function postMove(db, id, { autoPost = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
+  const postingContext = autoPost ? { login: null, isAdmin: false } : { login, isAdmin };
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
   if (!autoPost && r?.state === 'draft' && r.auto_post === 'at_date' && scheduledDate > today()) {
@@ -1256,7 +1257,7 @@ export function postMove(db, id, { autoPost = false, login = currentActor()?.log
       return { ...line, analytic_distribution: normalizeDistribution(distribution, db) };
     });
     checkMandatoryPlans(db, { ...r, line_ids });
-    let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, line_ids }), id);
+    let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, line_ids }, postingContext), id);
     if (r.reversed_entry_id && !isExchangeEntry(posted, id) && !r.reconciliation_reversal) {
       const source = read(posted, 'account.move', r.reversed_entry_id);
       if (source?.state === 'posted') {
@@ -1316,9 +1317,9 @@ export function postMove(db, id, { autoPost = false, login = currentActor()?.log
   const matchWarnings = checkBillMatch(db, r);
   const moveWithJournal = { ...r, journal_id: journal };
   const currentAccountingDate = moveDate(moveWithJournal);
-  const hardLock = hardBlockingLockDate(db, moveWithJournal);
+  const hardLock = hardBlockingLockDate(db, moveWithJournal, postingContext);
   if (hardLock && currentAccountingDate <= hardLock) throw new Error(`The period up to ${hardLock} is locked`);
-  const effectiveAccountingDate = accountingDateForPost(db, moveWithJournal);
+  const effectiveAccountingDate = accountingDateForPost(db, moveWithJournal, { ctx: postingContext });
   const dateUpdate = effectiveAccountingDate !== currentAccountingDate ? { date: effectiveAccountingDate } : {};
   if (dateUpdate.date) r = { ...r, ...dateUpdate };
   const sequence = journalInvoiceSequence(journalRecord, r, db);
@@ -1356,7 +1357,6 @@ export function postMove(db, id, { autoPost = false, login = currentActor()?.log
         return deliveryDate ? { delivery_date: deliveryDate } : {};
       })()
     : {};
-  const postingContext = autoPost ? { login: null, isAdmin: false } : { login, isAdmin };
   const signerId = ['out_invoice', 'out_refund'].includes(r.move_type) ? postingSigner(db, r, postingContext) : null;
   const signer = signerId ? read(db, 'hr.employee', signerId) : null;
   let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ? structuredClone(signer.sign_signature) : null } : {}), line_ids, invoice_line_ids: resolvedLines }, { ...postingContext, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
