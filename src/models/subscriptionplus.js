@@ -50,12 +50,12 @@ function refresh(db, sub, date) {
 }
 
 /** Bill the period starting on `period`; a late (catch-up) period is issued on `issued`, never back-dated. */
-function billPeriod(db, sub, period, issued = period) {
+function billPeriod(db, sub, period, issued = period, { anonymous = false } = {}) {
   const following = nextDate(period, planFor(db, sub));
   const generated = base.form.buttons.find((b) => b.label === 'Generate Invoice').run(db, sub);
   const id = Number(generated.go.split('/').at(-1));
   let next = write(generated.db, 'account.move', id, { invoice_date: issued, invoice_date_due: addDays(issued, 15), subscription_period: period, company_id: sub.company_id });
-  next = postMove(next, id);
+  next = postMove(next, id, { anonymous });
   next = write(next, 'sale.subscription', sub.id, { next_invoice_date: following, stage: sub.stage, close_reason: sub.close_reason });
   return { db: next, id };
 }
@@ -81,13 +81,13 @@ function generateInvoice(db, sub) {
 }
 
 /** Post each due period once, with an exclusive contract end date. */
-export function invoiceDue(db, date = today()) {
+export function invoiceDue(db, date = today(), { anonymous = false } = {}) {
   checkDate(date);
   let next = db;
   for (const initial of search(db, 'sale.subscription')) {
     const before = next;
     try {
-      next = invoiceOne(next, initial.id, date);
+      next = invoiceOne(next, initial.id, date, { anonymous });
     } catch (e) {
       // One failing contract (e.g. a locked period) must not stop the others; say why on the contract, once.
       const body = `Recurring invoicing failed: ${e.message}`;
@@ -98,10 +98,10 @@ export function invoiceDue(db, date = today()) {
 }
 
 /** Bill every due period of one contract. */
-function invoiceOne(db, id, date) {
+function invoiceOne(db, id, date, { anonymous = false } = {}) {
   let next = db;
   let sub = read(next, 'sale.subscription', id);
-  next = startRenewal(next, sub, date);
+  next = startRenewal(next, sub, date, { anonymous });
   sub = read(next, 'sale.subscription', id);
   while (sub.stage === 'progress' && sub.next_invoice_date && sub.next_invoice_date <= date) {
     const at = sub.next_invoice_date;
@@ -111,7 +111,7 @@ function invoiceOne(db, id, date) {
     }
     const following = nextDate(at, planFor(next, sub));
     if (!invoicesFor(next, sub.id).some((r) => (r.subscription_period ?? r.invoice_date) === at && r.state !== 'cancel')) {
-      const billed = billPeriod(next, sub, at, date);
+      const billed = billPeriod(next, sub, at, date, { anonymous });
       next = billed.db;
       next = collectNote(next, sub, billed.id);
     }
@@ -122,11 +122,11 @@ function invoiceOne(db, id, date) {
 }
 
 /** Start a confirmed renewal only on its effective date, after billing the preceding term. */
-function startRenewal(db, sub, date) {
+function startRenewal(db, sub, date, { anonymous = false } = {}) {
   if (sub.stage !== 'progress' || sub.is_upsell || !sub.origin_id || !sub.start_date || sub.start_date > date) return db;
   const original = read(db, 'sale.subscription', sub.origin_id);
   if (!original || original.renewal_id !== sub.id || !['progress', 'paused'].includes(original.stage)) return db;
-  const next = original.stage === 'progress' ? invoiceOne(db, original.id, addDays(sub.start_date, -1)) : db;
+  const next = original.stage === 'progress' ? invoiceOne(db, original.id, addDays(sub.start_date, -1), { anonymous }) : db;
   const current = read(next, 'sale.subscription', original.id);
   return current.stage === 'closed' ? next : write(next, 'sale.subscription', original.id, { stage: 'closed', closed_date: sub.start_date, close_reason: 'other' });
 }
@@ -213,7 +213,7 @@ export function kpis(db, date = today()) {
 }
 
 /** Scheduler entry point: bill due periods, then enforce unpaid closure policy. */
-export const subscriptionJobs = (db, date = today()) => autoClose(invoiceDue(db, date), date);
+export const subscriptionJobs = (db, date = today()) => autoClose(invoiceDue(db, date, { anonymous: true }), date);
 
 const relationLines = (model, key, label) => ({ type: 'one2many', label, readonly: true, fields: { [key]: { type: 'many2one', relation: model, label } } });
 

@@ -120,11 +120,23 @@ export function postValuation(db, layerId, counterpartRole) {
     || (l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id);
   const angloSaxon = customerFlow && read(db, 'res.company', compId)?.anglo_saxon_accounting;
   if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
-  if (angloSaxon && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
+  // A customer return reverses the counterpart actually booked by its original delivery.
+  const returnAccounts = new Map();
+  if (angloSaxon && l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id) {
+    for (const source of db.records['stock.valuation.layer'] ?? []) {
+      if (source.picking_id !== original.id || source.product_id !== l.product_id || (source.company_id ?? 1) !== compId
+        || (l.so_line != null && source.so_line != null && l.so_line !== source.so_line) || !source.move_id) continue;
+      const entry = read(db, 'account.move', source.move_id);
+      const target = (entry?.line_ids ?? []).find((item) => (Number(item.debit) || 0) - (Number(item.credit) || 0) > 0);
+      if (target?.account_id) returnAccounts.set(target.account_id, (returnAccounts.get(target.account_id) ?? 0) + Math.abs(Number(source.value) || 0));
+    }
+  }
+  if (angloSaxon && !returnAccounts.size && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
   const { account: valuation, journal } = valuationAccounts(db, p, compId);
   const valuationAcc = read(db, 'account.account', valuation);
   let counterpart = l.counterpart;
-  if (angloSaxon) counterpart = stockAccount(db, p, 'output', compId);
+  if (angloSaxon && !returnAccounts.size) counterpart = stockAccount(db, p, 'output', compId);
+  if (returnAccounts.size) counterpart = returnAccounts.keys().next().value;
   if (!counterpart && !counterpartRole) {
     if (l.kind === 'adjustment' && valuationAcc?.account_stock_expense_id) {
       counterpart = configuredAccount(db, valuationAcc.account_stock_expense_id, compId, 'stock expense', valuationAcc.name || valuationAcc.code || 'the valuation account');
@@ -133,7 +145,11 @@ export function postValuation(db, layerId, counterpartRole) {
     }
   }
   counterpart ??= stockAccount(db, p, counterpartRole || (l.kind === 'in' ? 'input' : l.kind === 'out' ? defaultOutRole : 'price_difference'), compId);
-  const lines = [line(valuation, l.value), line(counterpart, -round(l.value + diff)), ...(diff ? [line(stockAccount(db, p, 'price_difference', compId), diff)] : [])];
+  const totalCounterpart = -round(l.value + diff);
+  const accounts = [...returnAccounts.entries()].filter(([, weight]) => weight > 0);
+  const shares = accounts.length ? allocateCents(Math.abs(totalCounterpart), accounts.map(([, weight]) => weight)) : [];
+  const counterpartLines = accounts.length ? accounts.map(([id], index) => line(id, Math.sign(totalCounterpart) * shares[index])) : [line(counterpart, totalCounterpart)];
+  const lines = [line(valuation, l.value), ...counterpartLines, ...(diff ? [line(stockAccount(db, p, 'price_difference', compId), diff)] : [])];
   const entry = postEntry(db, { journal, company: compId, date: l.date, ref: l.reference || l.description, lines });
   return write(entry.db, 'stock.valuation.layer', l.id, { move_id: entry.id });
 }

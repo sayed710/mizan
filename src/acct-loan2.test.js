@@ -9,6 +9,9 @@ import { seed } from './seed.js';
 import { accountId, postEntry } from './models/ledger.js';
 import { confirmLoan, computeLoan, closeLoan, earlyRepayment, loanModels, loanSchedule, loanYearFraction, postDueLines } from './models/loans.js';
 import { runScheduledJobs } from './models/scheduler.js';
+import { createLockException } from './models/lockexception.js';
+import { setActor } from './models/actor.js';
+import { addDays, shiftMonth, today } from './models/common.js';
 import { migrate } from './migrations.js';
 import { diffDb, applyDiff } from './sync.js';
 
@@ -503,4 +506,65 @@ test('two same-date same-amount instalments confirm and post distinct payments, 
   const legacyLoanRec = read(legacyClosed, 'account.loan', legacy.id);
   assert.equal(legacyLoanRec.state, 'closed');
   assert.notEqual(legacyLoanRec.line_ids[0].move_id, legacyLoanRec.line_ids[1].move_id);
+});
+
+
+test('manual loan posting uses the accountant exception but scheduled posting does not', () => {
+  let db = seed();
+  db = write(db, 'hr.employee', 1, { user_login: 'loan-accountant' });
+  const short = create(db, 'account.account', { code: '260198', name: 'Loan short-term', account_type: 'liability_current', company_id: 1 });
+  const made = create(short.db, 'account.loan', {
+    name: 'Exception loan', amount: 1200, duration: 1, interest_rate: 0, method: 'linear', start_date: shiftMonth(today(), -3),
+    journal_id: search(db, 'account.journal').find((j) => j.code === 'BNK1').id, bank_account_id: accountId(db, '101401'),
+    long_term_account_id: accountId(db, '260000'), short_term_account_id: short.id, expense_account_id: accountId(db, '690400'),
+  });
+  db = confirmLoan(made.db, read(made.db, 'account.loan', made.id));
+  const loan = read(db, 'account.loan', made.id);
+  const dueDate = loan.line_ids[0].date;
+  assert.ok(dueDate < today());
+  db = write(db, 'res.company', 1, { lock_date: addDays(dueDate, 1) });
+  db = createLockException(db, { company_id: 1, user_id: 1, lock_field: 'global', lock_date: addDays(dueDate, -1), end_datetime: new Date(Date.now() + 86400000).toISOString(), reason: 'Personal loan exception' });
+  setActor({ login: 'loan-accountant', isAdmin: false });
+  try {
+    const button = loanModels['account.loan'].form.buttons.find((b) => b.label === 'Post Due Lines');
+    const posted = button.run(db, read(db, 'account.loan', made.id)).db;
+    assert.equal(read(posted, 'account.loan', made.id).line_ids[0].posted, true);
+    for (const moveId of loan.line_ids[0].generated_move_ids) assert.equal(read(posted, 'account.move', moveId).state, 'posted');
+    const synced = applyDiff(db, diffDb(db, posted), { login: 'loan-accountant', isAdmin: false });
+    assert.equal(read(synced, 'account.loan', made.id).line_ids[0].posted, true);
+    assert.throws(() => applyDiff(db, diffDb(db, posted), { login: 'other', isAdmin: false, internal: true }), /locked/i);
+    setActor({ login: 'other', isAdmin: false });
+    assert.throws(() => button.run(db, read(db, 'account.loan', made.id)), /locked/i);
+    setActor({ login: 'loan-accountant', isAdmin: false });
+    const scheduled = runScheduledJobs(db, today());
+    assert.equal(read(scheduled, 'account.loan', made.id).line_ids[0].posted, false);
+    for (const moveId of loan.line_ids[0].generated_move_ids) assert.equal(read(scheduled, 'account.move', moveId).state, 'draft');
+    const priorIds = new Set(db.records['account.move'].map((move) => move.id));
+    const subscriptions = scheduled.records['account.move'].filter((move) => !priorIds.has(move.id) && move.move_type === 'out_invoice' && move.state === 'posted');
+    assert.ok(subscriptions.length > 0);
+    assert.ok(subscriptions.every((move) => !move.signing_user && !move.signing_signature));
+    const syncedScheduled = applyDiff(db, diffDb(db, scheduled), { author: 'Scheduler', isAdmin: true });
+    assert.equal(read(syncedScheduled, 'account.loan', made.id).line_ids[0].posted, false);
+  } finally { setActor(null); }
+});
+
+
+test('legacy loan postings honor manual exceptions and scheduler anonymity', () => {
+  let db = seed(); db = write(db, 'hr.employee', 1, { user_login: 'loan-accountant' });
+  const made = legacyLoan(db, { amount: 1200, duration: 1, interest_rate: 0, start_date: shiftMonth(today(), -3) });
+  db = confirmLoan(made.db, read(made.db, 'account.loan', made.id));
+  const dueDate = read(db, 'account.loan', made.id).line_ids[0].date;
+  db = write(db, 'res.company', 1, { lock_date: addDays(dueDate, 1) });
+  db = createLockException(db, { company_id: 1, user_id: 1, lock_field: 'global', lock_date: addDays(dueDate, -1), end_datetime: new Date(Date.now() + 86400000).toISOString() });
+  setActor({ login: 'loan-accountant', isAdmin: false });
+  try {
+    const posted = postDueLines(db, read(db, 'account.loan', made.id));
+    assert.equal(read(posted, 'account.loan', made.id).line_ids[0].posted, true);
+    assert.equal(read(applyDiff(db, diffDb(db, posted), { login: 'loan-accountant', isAdmin: false }), 'account.loan', made.id).line_ids[0].posted, true);
+    assert.throws(() => applyDiff(db, diffDb(db, posted), { login: 'other', isAdmin: false, internal: true }), /locked/i);
+    const scheduled = runScheduledJobs(db, today());
+    assert.equal(read(scheduled, 'account.loan', made.id).line_ids[0].posted, false);
+    const syncedScheduled = applyDiff(db, diffDb(db, scheduled), { author: 'Scheduler', isAdmin: true });
+    assert.equal(read(syncedScheduled, 'account.loan', made.id).line_ids[0].posted, false);
+  } finally { setActor(null); }
 });

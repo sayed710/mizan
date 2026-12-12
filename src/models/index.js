@@ -983,13 +983,28 @@ export function scopedWritableModels(appIds, diff, db) {
 }
 
 /** `db` without the private employee fields the apps in `appIds` may not see. */
-export function redactForApps(db, appIds) {
+export function redactForApps(db, appIds, login = null) {
   const base = menuModelsForApps(appIds);
   let records = db.records;
   for (const [model, fields] of Object.entries(PRIVATE_FIELDS)) {
     const hidden = Object.keys(fields).filter((f) => !fields[f].some((m) => base.has(m)));
     if (!hidden.length || !records[model]) continue;
     records = { ...records, [model]: records[model].map((r) => Object.fromEntries(Object.entries(r).filter(([k]) => !hidden.includes(k)))) };
+  }
+  if (!HR_OWNERS.some((model) => base.has(model)) && records['hr.employee']) {
+    records = { ...records, 'hr.employee': records['hr.employee'].map((employee) => {
+      if (login && employee.user_login === login) return employee;
+      const { sign_signature: _signature, ...redacted } = employee;
+      return redacted;
+    }) };
+  }
+  if (!HR_OWNERS.some((model) => base.has(model)) && records['account.move']) {
+    records = { ...records, 'account.move': records['account.move'].map((move) => {
+      const company = (records['res.company'] ?? []).find((item) => item.id === (move.company_id ?? 1));
+      if (move.state === 'posted' && ['out_invoice', 'out_refund'].includes(move.move_type) && company?.sign_invoice) return move;
+      const { signing_signature: _signature, ...redacted } = move;
+      return redacted;
+    }) };
   }
   if (appIds && !appIds.includes('sms') && appIds.includes('accounting')) {
     if (records['sms.campaign']) {

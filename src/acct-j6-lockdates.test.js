@@ -9,6 +9,7 @@ import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
 import { accountingDateForPost, deduceSequenceNumberReset, lockDateFor, moveDeleteGuard } from './models/finance.js';
 import { postMove } from './models/accounting.js';
+import { employeeFor } from './models/actor.js';
 import { reconcileWith } from './models/bank.js';
 import { createCompany } from './models/company.js';
 import { addDays, shiftMonth, today } from './models/common.js';
@@ -19,7 +20,8 @@ const managerCtx = { author: 'Admin', isAdmin: true };
 const clerkCtx = { author: 'Clerk', isAdmin: false, login: 'clerk' };
 const user3Ctx = { author: 'OtherUser', isAdmin: false, login: 'other' };
 
-const postInvoice = (db, id) => {
+// This synthetic diff must carry the signer that the actual posting user would set.
+const postInvoice = (db, id, ctx = {}) => {
   const inv = read(db, 'account.move', id);
   const accounts = search(db, 'account.account');
   const receivable = accounts.find((a) => a.code === '121000')?.id ?? 1;
@@ -28,9 +30,12 @@ const postInvoice = (db, id) => {
     { account_id: receivable, debit: 100, credit: 0, partner_id: inv.partner_id },
     { account_id: revenue, debit: 0, credit: 100, partner_id: inv.partner_id },
   ];
+  const signerId = inv.invoice_user_id ?? employeeFor(db, ctx.login)?.id ?? null;
+  const signer = signerId ? read(db, 'hr.employee', signerId) : null;
   const posted = {
     ...inv,
     state: 'posted',
+    ...(['out_invoice', 'out_refund'].includes(inv.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ?? null } : {}),
     name: inv.name && inv.name !== '/' ? inv.name : 'INV/2026/9999',
     line_ids: lines,
   };
@@ -420,14 +425,14 @@ test('JE-15: active exception replaces lock date for the designated user', async
   db = draft.db;
 
   // 1. User 2 (clerkCtx, login: 'clerk', employee 2) CAN post this move because the exception relaxed the lock to 2026-01-31
-  const postedClerk = postInvoice(db, draft.id);
+  const postedClerk = postInvoice(db, draft.id, clerkCtx);
   assert.doesNotThrow(() => {
     applyDiff(db, diffDb(db, postedClerk), clerkCtx);
   });
 
   // 2. User 3 (user3Ctx, login: 'other', employee 3) CANNOT post this move because the exception does not apply to them
   assert.throws(() => {
-    applyDiff(db, diffDb(db, postedClerk), user3Ctx);
+    applyDiff(db, diffDb(db, postInvoice(db, draft.id, user3Ctx)), user3Ctx);
   }, /locked/i);
 
   // 3. User 2 CANNOT post a move dated 2026-01-10 (still locked by the exception date 2026-01-31)
@@ -438,7 +443,7 @@ test('JE-15: active exception replaces lock date for the designated user', async
     partner_id: 1,
     invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }],
   });
-  const postedEarlier = postInvoice(earlierDraft.db, earlierDraft.id);
+  const postedEarlier = postInvoice(earlierDraft.db, earlierDraft.id, clerkCtx);
   assert.throws(() => {
     applyDiff(earlierDraft.db, diffDb(earlierDraft.db, postedEarlier), clerkCtx);
   }, /locked/i);
@@ -472,14 +477,13 @@ test('JE-15: active exception for everyone (empty user_id) applies to all users'
   });
   db = draft.db;
 
-  const posted = postInvoice(db, draft.id);
+  const posted = postInvoice(db, draft.id, clerkCtx);
   // Both user 2 and user 3 can post
-  assert.doesNotThrow(() => {
-    applyDiff(db, diffDb(db, posted), clerkCtx);
-  });
-  assert.doesNotThrow(() => {
-    applyDiff(db, diffDb(db, posted), user3Ctx);
-  });
+  const clerkPosted = applyDiff(db, diffDb(db, posted), clerkCtx);
+  assert.equal(read(clerkPosted, 'account.move', draft.id).signing_user, 2);
+  const otherPosted = applyDiff(db, diffDb(db, postInvoice(db, draft.id, user3Ctx)), user3Ctx);
+  assert.equal(read(otherPosted, 'account.move', draft.id).signing_user, 3);
+  assert.throws(() => applyDiff(db, diffDb(db, posted), user3Ctx), /Signing User/);
 });
 
 test('JE-15: hard_lock_date cannot be bypassed by any exception', async () => {
@@ -545,7 +549,7 @@ test('JE-15: revoking an exception immediately restores the strict lock', async 
     invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }],
   });
 
-  const posted = postInvoice(draft.db, draft.id);
+  const posted = postInvoice(draft.db, draft.id, clerkCtx);
   assert.throws(() => {
     applyDiff(draft.db, diffDb(draft.db, posted), clerkCtx);
   }, /locked/i);

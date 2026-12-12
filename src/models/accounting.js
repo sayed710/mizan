@@ -54,7 +54,7 @@ import { exchangeAccount } from './exchange-account.js';
 import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, assetReferencesUnlinkedCompany, confirmAsset, createLedgerVariant, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingDeducted, moveWithholdingNetResidual, moveWithholdingResidual, moveWithholdingTotal, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingTaxUseFor } from './withholding.js';
 import { productProperty } from './productconfig-helpers.js';
-import { companyModels, currentCompany, recipientBankCompanyError } from './company.js';
+import { companyModels, currentCompany, recipientBankCompanyError, visibleTo } from './company.js';
 import { INVOICE_PDF_REPORTS } from './invoiceReports.js';
 import { openActivitiesText } from './mail.js';
 import {
@@ -673,6 +673,16 @@ export const paymentState = (r, db) => {
 /** Resolve the signed-in user's linked employee id from hr.employee.user_login, or null when unlinked. */
 const currentUserId = (db) => (db ? employeeFor(db, currentActor()?.login)?.id ?? null : null);
 
+const postingSigner = (db, move, ctx) => {
+  if (typeof ctx?.login !== 'string' || !ctx.login.trim()) return null;
+  const companyId = move.company_id ?? 1;
+  const eligible = (employee) => employee && (employee.company_id ?? 1) === companyId && visibleTo(ctx?.companies, 'hr.employee', employee, db);
+  const salesperson = (db.records['hr.employee'] ?? []).find((employee) => employee.id === move.invoice_user_id);
+  if (eligible(salesperson) && (salesperson.user_login && salesperson.user_login === ctx?.login || (ctx?.isAdmin === true && isAccountingManager(ctx)))) return salesperson.id;
+  const employee = employeeFor(db, ctx?.login);
+  return eligible(employee) ? employee.id : null;
+};
+
 /** Compute the unsigned untaxed subtotal in the document's own currency, or null if unconfigured. */
 const untaxedAmount = (r, db) => {
   let curr;
@@ -885,6 +895,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
+  'signing_user', 'signing_user_name', 'signing_signature',
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -928,9 +939,9 @@ function spawnRecurringMove(db, move) {
   }).db;
 }
 
-function attemptAutoPostMove(db, moveId, onError = null) {
+function attemptAutoPostMove(db, moveId, onError = null, { anonymous = false } = {}) {
   try {
-    return postMove(db, moveId, { autoPost: true });
+    return postMove(db, moveId, { autoPost: true, anonymous });
   } catch (e) {
     onError?.(`auto-post move ${moveId}`, e);
     const body = `Auto-post failed: ${e.message}`;
@@ -954,7 +965,7 @@ export function postAutoPostMoves(db, at = today(), { onError = null } = {}) {
     if (!due.length) break;
     for (const { move } of due) {
       attempted.add(move.id);
-      next = attemptAutoPostMove(next, move.id, onError);
+      next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
     }
   }
   return next;
@@ -1161,7 +1172,8 @@ export function suggestBillAutopost(db, bill) {
 }
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
-export function postMove(db, id, { autoPost = false } = {}) {
+export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
+  const postingContext = anonymous ? { login: null, isAdmin: false } : { login, isAdmin };
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
   if (!autoPost && r?.state === 'draft' && r.auto_post === 'at_date' && scheduledDate > today()) {
@@ -1249,7 +1261,7 @@ export function postMove(db, id, { autoPost = false } = {}) {
       return { ...line, analytic_distribution: normalizeDistribution(distribution, db) };
     });
     checkMandatoryPlans(db, { ...r, line_ids });
-    let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, line_ids }), id);
+    let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, line_ids }, postingContext), id);
     if (r.reversed_entry_id && !isExchangeEntry(posted, id) && !r.reconciliation_reversal) {
       const source = read(posted, 'account.move', r.reversed_entry_id);
       if (source?.state === 'posted') {
@@ -1309,9 +1321,9 @@ export function postMove(db, id, { autoPost = false } = {}) {
   const matchWarnings = checkBillMatch(db, r);
   const moveWithJournal = { ...r, journal_id: journal };
   const currentAccountingDate = moveDate(moveWithJournal);
-  const hardLock = hardBlockingLockDate(db, moveWithJournal);
+  const hardLock = hardBlockingLockDate(db, moveWithJournal, postingContext);
   if (hardLock && currentAccountingDate <= hardLock) throw new Error(`The period up to ${hardLock} is locked`);
-  const effectiveAccountingDate = accountingDateForPost(db, moveWithJournal);
+  const effectiveAccountingDate = accountingDateForPost(db, moveWithJournal, { ctx: postingContext });
   const dateUpdate = effectiveAccountingDate !== currentAccountingDate ? { date: effectiveAccountingDate } : {};
   if (dateUpdate.date) r = { ...r, ...dateUpdate };
   const sequence = journalInvoiceSequence(journalRecord, r, db);
@@ -1349,7 +1361,9 @@ export function postMove(db, id, { autoPost = false } = {}) {
         return deliveryDate ? { delivery_date: deliveryDate } : {};
       })()
     : {};
-  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
+  const signerId = ['out_invoice', 'out_refund'].includes(r.move_type) ? postingSigner(db, r, postingContext) : null;
+  const signer = signerId ? read(db, 'hr.employee', signerId) : null;
+  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ? structuredClone(signer.sign_signature) : null } : {}), line_ids, invoice_line_ids: resolvedLines }, { ...postingContext, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
   if (['out_invoice', 'out_refund'].includes(r.move_type)) posted = reconcileSaleInterim(posted, r.sale_id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
@@ -3706,6 +3720,9 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
     state: 'draft',
     is_move_sent: false,
     invoice_pdf_report_file: null,
+    signing_user: null,
+    signing_user_name: null,
+    signing_signature: null,
     ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
     ...(isInvoice(fresh) ? { line_ids: [] } : {}),
   });
@@ -6545,6 +6562,17 @@ export const accountingModels = {
       return { db, vals: nextVals };
     },
     guard: (db, before, after, ctx) => {
+      const customerMove = ['out_invoice', 'out_refund'].includes(after.move_type);
+      const signerFields = ['signing_user', 'signing_user_name', 'signing_signature'];
+      const signerChanged = signerFields.some((field) => JSON.stringify(after[field] ?? null) !== JSON.stringify(before?.[field] ?? null));
+      if (before?.state === 'posted' && signerChanged && !(after.state === 'draft' && signerFields.every((field) => after[field] == null))) return 'Signing User cannot be changed after posting';
+      if (after.state === 'draft' && before?.state !== 'posted' && signerChanged) return 'Signing User is managed automatically';
+      if (customerMove && after.state === 'posted' && before?.state !== 'posted') {
+        const expected = postingSigner(ctx?.originalDb ?? db, after, ctx ?? currentActor());
+        const person = expected ? read(ctx?.originalDb ?? db, 'hr.employee', expected) : null;
+        if ((after.signing_user ?? null) !== expected || (after.signing_user_name ?? null) !== (person?.name ?? null)
+          || JSON.stringify(after.signing_signature ?? null) !== JSON.stringify(person?.sign_signature ?? null)) return 'Signing User must match the salesperson or posting user';
+      }
       if (before?.state === 'draft' && before.digitized_unedited && after.state === 'draft' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.state === 'draft' && before.digitized_unedited && after.state === 'posted' && after.digitized_unedited && digitizedPostingChanged(before, after)) return 'Edited digitized bill must be marked as changed';
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
@@ -6986,6 +7014,9 @@ export const accountingModels = {
       },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', tracking: true },
       invoice_user_id: { type: 'many2one', relation: 'hr.employee', label: 'Salesperson' },
+      signing_user: { type: 'many2one', relation: 'hr.employee', label: 'Signing User', readonly: true, copy: false },
+      signing_user_name: { type: 'char', label: 'Signing User', readonly: true, hidden: true, copy: false },
+      signing_signature: { type: 'binary', label: 'Signature', readonly: true, hidden: true, copy: false, maxBytes: 512 * 1024 },
       partner_bank_id: {
         type: 'many2one',
         relation: 'res.partner.bank',
@@ -7786,7 +7817,7 @@ export const accountingModels = {
           ['ref'],
           ['date', 'journal_id'],
         ]),
-      tabs: (r) => (isInvoice(r)
+      tabs: (r, db) => (isInvoice(r)
         ? [
           { label: 'Invoice Lines', fields: ['invoice_line_ids'], aside: ['narration'] },
           { label: 'Journal Items', fields: ['line_ids'], readonly: true },
@@ -7800,7 +7831,7 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
-                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method'] : []),
+                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),
                 ],

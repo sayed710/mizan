@@ -21,6 +21,7 @@ function layerTotals(db, line, move, link) {
   const company = move.company_id ?? 1;
   let qty = 0, value = 0, expensedQty = 0, legacyQty = 0, indexedQty = 0, legacy = false, outputAccount = null;
   const accounts = new Map();
+  const chunks = [];
   for (const layer of db.records['stock.valuation.layer'] ?? []) {
     if (layer.product_id !== line.product_id || (layer.company_id ?? 1) !== company) continue;
     const picking = read(db, 'stock.picking', layer.picking_id);
@@ -45,12 +46,49 @@ function layerTotals(db, line, move, link) {
     pool.qty -= number(layer.quantity);
     pool.value -= number(layer.value);
     accounts.set(accountId, pool);
+    chunks.push({ qty: -number(layer.quantity), value: -number(layer.value), account: accountId });
     qty -= number(layer.quantity);
     if (layer.so_line == null) legacyQty -= number(layer.quantity);
     else indexedQty -= number(layer.quantity);
     value -= number(layer.value);
   }
-  return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts };
+  return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts, chunks };
+}
+
+/** Delivered units in delivery order; a return removes the most recently delivered units. */
+function deliveredUnits(chunks) {
+  const open = [];
+  for (const chunk of chunks) {
+    if (chunk.qty > 0) { open.push({ ...chunk }); continue; }
+    let qty = -chunk.qty;
+    while (qty > 0 && open.length) {
+      const last = open.at(-1);
+      const part = Math.min(qty, last.qty);
+      last.value -= last.value * part / last.qty;
+      last.qty -= part;
+      qty -= part;
+      if (last.qty <= 1e-9) open.pop();
+    }
+  }
+  return open;
+}
+
+/** Value and interim accounts of `take` units after skipping the first `skip` delivered units (Odoo FIFO). */
+function takeUnits(chunks, skip, take) {
+  const accounts = new Map();
+  let amount = 0;
+  for (const chunk of deliveredUnits(chunks)) {
+    const skipped = Math.min(skip, chunk.qty);
+    skip -= skipped;
+    const part = Math.min(take, chunk.qty - skipped);
+    if (part <= 0) continue;
+    take -= part;
+    const value = chunk.value * part / chunk.qty;
+    amount += value;
+    const pool = accounts.get(chunk.account) ?? { qty: 0, value: 0 };
+    accounts.set(chunk.account, { qty: pool.qty + part, value: pool.value + value });
+  }
+  return { amount, accounts };
 }
 
 function consumed(db, line, move, link, sharedLegacy = false) {
@@ -114,24 +152,9 @@ function costBreakdown(db, invoiceLine, move) {
     : Math.max(0, delivered.qty - usedAfterOld);
   const take = Math.min(eligible, remainingQty);
   // Provisional cost differences remain in interim; they do not change later layer costs.
-  const average = delivered.qty > 0 ? delivered.value / delivered.qty : 0;
-  const accounts = new Map([...delivered.accounts].map(([id, pool]) => [id, { ...pool }]));
-  let budget = Math.max(0, Math.min(delivered.qty, usedAfterOld)) * average;
-  const priorTotal = [...used.accounts.values()].reduce((sum, value) => sum + Math.max(0, value), 0);
-  if (priorTotal > 0 && budget > 0) {
-    const initial = budget;
-    for (const [id, pool] of accounts) {
-      const usedValue = Math.min(Math.max(0, pool.value), initial * Math.max(0, used.accounts.get(id) ?? 0) / priorTotal);
-      pool.value -= usedValue;
-      budget -= usedValue;
-    }
-  }
-  if (budget > 0) {
-    const remaining = [...accounts.values()].reduce((sum, pool) => sum + Math.max(0, pool.value), 0);
-    if (remaining > 0) for (const pool of accounts.values()) pool.value -= Math.min(Math.max(0, pool.value), budget * Math.max(0, pool.value) / remaining);
-  }
-  return { unitCost: (take * average + (eligible - take) * current) / invoiceQuantity,
-    deliveredAmount: take * average, accounts };
+  const taken = takeUnits(delivered.chunks, Math.max(0, delivered.qty - remainingQty), take);
+  return { unitCost: (taken.amount + (eligible - take) * current) / invoiceQuantity,
+    deliveredAmount: taken.amount, accounts: taken.accounts };
 }
 
 /** Company-currency cost per invoice unit; stock and invoice UoMs may differ. Mizan has no phantom-kit BoM. */
@@ -198,6 +221,23 @@ export function cogsLinesFor(db, move) {
   });
 }
 
+const postingDate = (move) => (move.move_type === 'entry' && move.date ? move.date : move.invoice_date ?? move.date ?? '');
+
+/**
+ * Invoices posted in the same diff are posted one by one in scheduler order (date, then id).
+ * Hide the ones posted after `move` so it is checked against what it saw when it posted.
+ */
+function beforeLaterPostings(db, move, originalDb) {
+  if (!originalDb) return null;
+  const wasPosted = new Set((originalDb.records['account.move'] ?? []).filter((m) => m.state === 'posted').map((m) => m.id));
+  const key = postingDate(move);
+  const later = (m) => m.id !== move.id && m.state === 'posted' && !wasPosted.has(m.id)
+    && (postingDate(m).localeCompare(key) || Number(m.id) - Number(move.id)) > 0;
+  const moves = db.records['account.move'] ?? [];
+  if (!moves.some(later)) return null;
+  return { ...db, records: { ...db.records, 'account.move': moves.map((m) => (later(m) ? { ...m, state: 'draft' } : m)) } };
+}
+
 /** Validate generated cost lines at posting and preserve them for the life of a posted move. */
 export function cogsLineError(db, before, move, originalDb = null) {
   const lines = (record) => (record?.line_ids ?? []).filter((line) => line.display_type === 'cogs');
@@ -212,9 +252,11 @@ export function cogsLineError(db, before, move, originalDb = null) {
   };
   // Only fulfillment can be ordered on either side of posting in a single diff.
   // Product, company and account configuration always come from the staged state.
-  const beforeFulfillment = originalDb && { ...db, records: { ...db.records,
+  const beforeFulfillment = (source) => originalDb && { ...source, records: { ...source.records,
     'stock.picking': originalDb.records['stock.picking'] ?? [],
     'stock.valuation.layer': originalDb.records['stock.valuation.layer'] ?? [],
   } };
-  return matches(db) || (beforeFulfillment && matches(beforeFulfillment)) ? null : 'Invalid generated COGS lines';
+  const ordered = beforeLaterPostings(db, move, originalDb);
+  const sources = [db, beforeFulfillment(db), ordered, ordered && beforeFulfillment(ordered)];
+  return sources.some((source) => source && matches(source)) ? null : 'Invalid generated COGS lines';
 }

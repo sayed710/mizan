@@ -332,7 +332,7 @@ const CONTROL_FIELDS = [
   'use_invoice_terms', 'invoice_terms', 'incoterm_id',
   'chart_template',
   'invoice_send_by_email', 'invoice_send_attach_pdf', 'invoice_pdf_report_id', 'invoice_mail_template_id',
-  'display_invoice_amount_total_words', 'display_invoice_tax_company_currency',
+  'display_invoice_amount_total_words', 'display_invoice_tax_company_currency', 'sign_invoice',
   'extract_in_invoice_digitalization_mode',
   'account_reports_negative_format',
 ];
@@ -520,6 +520,7 @@ function companyGuard(db, before, r, ctx) {
   if (r.invoice_send_attach_pdf != null && typeof r.invoice_send_attach_pdf !== 'boolean') {
     return 'Attach Invoice PDF setting must be a boolean';
   }
+  if (r.sign_invoice != null && typeof r.sign_invoice !== 'boolean') return 'Signature on Invoices setting must be a boolean';
   if (r.display_invoice_amount_total_words != null && typeof r.display_invoice_amount_total_words !== 'boolean') {
     return 'Total amount in words setting must be a boolean';
   }
@@ -1072,6 +1073,7 @@ export const companyModels = {
       invoice_send_attach_pdf: { type: 'boolean', label: 'Attach Invoice PDF' },
       invoice_pdf_report_id: { type: 'selection', label: 'Default Invoice Report', options: INVOICE_PDF_REPORTS },
       invoice_mail_template_id: { type: 'many2one', relation: 'mail.template', label: 'Invoice Mail Template' },
+      sign_invoice: { type: 'boolean', label: 'Signature on Invoices' },
       display_invoice_amount_total_words: { type: 'boolean', label: 'Total amount in words' },
       display_invoice_tax_company_currency: { type: 'boolean', label: 'Taxes in company currency' },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Default Incoterm', domain: (r) => r.active !== false },
@@ -1189,6 +1191,7 @@ export const companyModels = {
       intercompany_rule: 'none',
       account_price_include: 'tax_excluded',
       tax_periodicity: 'monthly',
+      sign_invoice: false,
       invoice_send_by_email: true,
       invoice_send_attach_pdf: true,
       invoice_pdf_report_id: 'invoices',
