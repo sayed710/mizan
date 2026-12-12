@@ -1,4 +1,4 @@
-import { snapshotTableData } from '../src/models/reportSnapshots.js';
+import { snapshotTableData, snapshotTableWithinWorkLimit } from '../src/models/reportSnapshots.js';
 // Server-side report tables: the same accounting model functions the report screens use, shaped for the PDF renderer.
 import { read } from '../src/orm.js';
 import { formatCurrency, findCompanyCurrencyRecord } from '../src/money.js';
@@ -36,6 +36,7 @@ export function snapshotPdfScopeMatches(snapshot, requested, scopeIds, allowedId
 
 /** Shape the frozen snapshot payload for PDF without consulting ledger data. */
 export function snapshotReportTable(snapshot, company) {
+  if (!snapshotTableWithinWorkLimit(snapshot.lines)) throw new Error('This report is too large to save as a snapshot');
   const data = snapshotTableData(snapshot.lines, snapshot.options);
   const rowFor = (row) => ({ kind: row.strong ? 'total' : 'detail', indent: Math.max(0, Number(row.level) || 0) * 14, cells: [row.label, ...row.cells] });
   const split = data.rows.some((row) => row.side) ? { leftRows: data.rows.filter((row) => row.side !== 'right').map(rowFor), rightRows: data.rows.filter((row) => row.side === 'right').map(rowFor) } : null;

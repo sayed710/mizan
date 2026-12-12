@@ -2,6 +2,27 @@ import { create } from '../orm.js';
 import { isReportAvailable } from './reportAvailability.js';
 
 export const SNAPSHOT_LINES_MAX = 2000000;
+// Bound both the number of PDF sections and the row/column scans they require.
+export const SNAPSHOT_MAX_VALUE_COLUMNS = 256;
+export const SNAPSHOT_MAX_TABLE_WORK = 200000;
+export function snapshotTableWithinWorkLimit(lines) {
+  let rows;
+  let columns = 0;
+  if (Array.isArray(lines)) {
+    if (Array.isArray(lines[0])) {
+      rows = Math.max(0, lines.length - 1);
+      for (const row of lines) columns = Math.max(columns, Math.max(0, (row?.length ?? 0) - 1));
+    } else {
+      rows = lines.length;
+      for (const row of lines) columns = Math.max(columns, row?.values?.length ?? row?.cells?.length ?? 0);
+    }
+  } else {
+    rows = lines?.rows?.length ?? 0;
+    columns = Math.max(0, (lines?.headers?.length ?? 0) - 1);
+  }
+  return columns <= SNAPSHOT_MAX_VALUE_COLUMNS && rows * Math.max(1, columns) <= SNAPSHOT_MAX_TABLE_WORK;
+}
+
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const allowedCompany = (db, companyId, ctx) => {
   if (ctx && Object.hasOwn(ctx, 'companies') && ctx.companies === null) return true;
@@ -71,7 +92,7 @@ function snapshotGuard(db, before, after, ctx) {
   if (!report.enable_snapshots) return 'Snapshots are disabled for this report';
   if (!after.options || typeof after.options !== 'object' || Array.isArray(after.options)
       || !validLines(after.lines)) return 'Snapshot data is invalid';
-  if (JSON.stringify(after.lines).length > SNAPSHOT_LINES_MAX) return 'This report is too large to save as a snapshot';
+  if (!snapshotTableWithinWorkLimit(after.lines) || JSON.stringify(after.lines).length > SNAPSHOT_LINES_MAX) return 'This report is too large to save as a snapshot';
   if (after.options.companyIds != null && (!Array.isArray(after.options.companyIds) || !after.options.companyIds.length)) return 'Snapshot data is invalid';
   if (!scope.includes(after.company_id) || scope.some((id) => !Number.isSafeInteger(id) || !(original.records['res.company'] ?? []).some((company) => company.id === id))) return 'No access to that company';
   if (!isReportAvailable(original, report, after.company_id)) return 'Report is not available for this company';

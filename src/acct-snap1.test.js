@@ -497,3 +497,39 @@ test('snapshot viewer renders split sections in frozen order', async () => {
     assert.ok(grid.childNodes[1].textContent.includes('Right'));
   } finally { await React.act(async () => root.unmount()); }
 });
+
+
+test('sparse snapshot tables exceeding PDF work limits are rejected locally, by sync, and on PDF export', () => {
+  const { db, report } = fixture();
+  const allowed = createReportSnapshot(db, report, rows, options, ctx);
+  const stored = read(allowed.db, 'account.report.snapshot', allowed.id);
+  const headers = ['Line', ...Array.from({ length: 200 }, (_, i) => `Column ${i}`)];
+  const sparse = { headers, rows: Array.from({ length: 1100 }, (_, i) => ({ label: `Row ${i}`, cells: [] })) };
+  const shapes = [sparse, [headers, ...sparse.rows.map((row) => [row.label])], sparse.rows.map((row, i) => ({ name: row.label, values: i === 0 ? Array(200).fill(0) : [] }))];
+  for (const lines of shapes) {
+    assert.ok(JSON.stringify(lines).length < 2000000);
+    const record = { ...stored, lines };
+    assert.throws(() => create(db, 'account.report.snapshot', record, ctx), /too large/i);
+    const forged = { ...allowed.db, records: { ...allowed.db.records, 'account.report.snapshot': [record] } };
+    assert.throws(() => applyDiff(db, diffDb(db, forged), ctx), /too large/i);
+    assert.throws(() => snapshotReportTable(record, null), /too large/i);
+  }
+});
+
+
+test('snapshot work limit rejects excessive columns and permits a large ordinary PDF', async () => {
+  const { db, report } = fixture();
+  const wide = { headers: ['Line', ...Array.from({ length: 257 }, (_, i) => `Column ${i}`)], rows: [{ label: 'Row', cells: [] }] };
+  assert.throws(() => createReportSnapshot(db, report, wide, options, ctx), /too large/i);
+  const valid = createReportSnapshot(db, report, rows, options, ctx);
+  const forged = { ...valid.db, records: { ...valid.db.records, 'account.report.snapshot': [{ ...read(valid.db, 'account.report.snapshot', valid.id), lines: wide }] } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), ctx), /too large/i);
+  assert.throws(() => snapshotReportTable(read(forged, 'account.report.snapshot', valid.id), null), /too large/i);
+  const normal = { headers: ['Line', 'Current', 'Prior'], rows: Array.from({ length: 1400 }, (_, i) => ({ label: `Account ${i}`, cells: [i, i + 1] })) };
+  const saved = createReportSnapshot(db, report, normal, options, ctx);
+  const synced = applyDiff(db, diffDb(db, saved.db), ctx);
+  const table = snapshotReportTable(read(synced, 'account.report.snapshot', saved.id), null);
+  assert.equal(table.rows.length, 1400);
+  const pdf = await renderReportPdf(table);
+  assert.equal(Buffer.from(pdf).subarray(0, 5).toString(), '%PDF-');
+});
