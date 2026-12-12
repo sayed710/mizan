@@ -216,8 +216,11 @@ test('scheduled invoices remain unsigned even with an assigned salesperson and a
       const forged = { ...posted, records: { ...posted.records, 'account.move': posted.records['account.move'].map((r) => r.id === made.id ? { ...r, signing_user: 2, signing_user_name: read(db, 'hr.employee', 2).name, signing_signature: blob } : r) } };
       assert.throws(() => applyDiff(made.db, diffDb(made.db, forged), { author: 'Scheduler', isAdmin: true, internal: true }), /Signing User/);
     }
-    const forced = postMove(made.db, made.id, { autoPost: true, login: 'salesperson', isAdmin: true });
+    const forced = postMove(made.db, made.id, { autoPost: true, anonymous: true, login: 'salesperson', isAdmin: true });
     assert.equal(read(forced, 'account.move', made.id).signing_user, null);
+    const manualOverride = postMove(made.db, made.id, { autoPost: true, login: 'salesperson', isAdmin: false });
+    assert.equal(read(manualOverride, 'account.move', made.id).signing_user, 2);
+    assert.equal(read(applyDiff(made.db, diffDb(made.db, manualOverride), { login: 'salesperson', isAdmin: false }), 'account.move', made.id).signing_user, 2);
     for (const context of [{ login: 'salesperson', isAdmin: false }, { login: 'manager', isAdmin: true }]) {
       const manual = postMove(made.db, made.id, context);
       assert.equal(read(manual, 'account.move', made.id).signing_user, 2);

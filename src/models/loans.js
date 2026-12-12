@@ -337,7 +337,7 @@ function confirmModernLoan(db, loan) {
 }
 
 /** Post every unposted line dated on or before `upTo`; the loan closes once all lines are paid. */
-export function postDueLines(db, loan, upTo = today()) {
+export function postDueLines(db, loan, upTo = today(), { anonymous = false } = {}) {
   if (loan.state !== 'running') return db;
   postingConfig(db, loan);
   if (modern(loan)) {
@@ -347,7 +347,7 @@ export function postDueLines(db, loan, upTo = today()) {
       for (const id of line.generated_move_ids ?? []) {
         const move = read(next, 'account.move', id);
         if (!move || move.state === 'cancel') throw new Error('A generated loan entry is missing or cancelled');
-        if (move.state === 'draft') next = postMove(next, id, { autoPost: true });
+        if (move.state === 'draft') next = postMove(next, id, { autoPost: true, anonymous });
       }
       if (!line.move_id || read(next, 'account.move', line.move_id)?.state !== 'posted') throw new Error('A generated loan entry is missing or cancelled');
       changed = true; return { ...line, posted: true };
@@ -361,6 +361,7 @@ export function postDueLines(db, loan, upTo = today()) {
     if (l.posted || l.date > upTo) return { ...acc, line_ids: [...acc.line_ids, l] };
     const { db: booked, id } = postEntry(acc.db, {
       journal: loan.journal_id, company: loan.company_id, date: l.date, ref: `${loan.name} ${l.date.slice(0, 7)}`,
+      ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
       lines: [
         { account: loan.principal_account_id, debit: l.principal, partner_id: loan.lender_id ?? undefined },
         { account: loan.interest_account_id, debit: l.interest, partner_id: loan.lender_id ?? undefined, ...(dist ? { analytic_distribution: dist } : {}) },

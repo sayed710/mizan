@@ -935,9 +935,9 @@ function spawnRecurringMove(db, move) {
   }).db;
 }
 
-function attemptAutoPostMove(db, moveId, onError = null) {
+function attemptAutoPostMove(db, moveId, onError = null, { anonymous = false } = {}) {
   try {
-    return postMove(db, moveId, { autoPost: true });
+    return postMove(db, moveId, { autoPost: true, anonymous });
   } catch (e) {
     onError?.(`auto-post move ${moveId}`, e);
     const body = `Auto-post failed: ${e.message}`;
@@ -961,7 +961,7 @@ export function postAutoPostMoves(db, at = today(), { onError = null } = {}) {
     if (!due.length) break;
     for (const { move } of due) {
       attempted.add(move.id);
-      next = attemptAutoPostMove(next, move.id, onError);
+      next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
     }
   }
   return next;
@@ -1168,8 +1168,8 @@ export function suggestBillAutopost(db, bill) {
 }
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
-export function postMove(db, id, { autoPost = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
-  const postingContext = autoPost ? { login: null, isAdmin: false } : { login, isAdmin };
+export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
+  const postingContext = anonymous ? { login: null, isAdmin: false } : { login, isAdmin };
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
   if (!autoPost && r?.state === 'draft' && r.auto_post === 'at_date' && scheduledDate > today()) {
