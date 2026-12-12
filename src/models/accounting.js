@@ -672,6 +672,7 @@ export const paymentState = (r, db) => {
 const currentUserId = (db) => (db ? employeeFor(db, currentActor()?.login)?.id ?? null : null);
 
 const postingSigner = (db, move, ctx) => {
+  if (typeof ctx?.login !== 'string' || !ctx.login.trim()) return null;
   const companyId = move.company_id ?? 1;
   const eligible = (employee) => employee && (employee.company_id ?? 1) === companyId && visibleTo(ctx?.companies, 'hr.employee', employee, db);
   const salesperson = (db.records['hr.employee'] ?? []).find((employee) => employee.id === move.invoice_user_id);
@@ -1355,9 +1356,10 @@ export function postMove(db, id, { autoPost = false, login = currentActor()?.log
         return deliveryDate ? { delivery_date: deliveryDate } : {};
       })()
     : {};
-  const signerId = ['out_invoice', 'out_refund'].includes(r.move_type) ? postingSigner(db, r, { login, isAdmin }) : null;
+  const postingContext = autoPost ? { login: null, isAdmin: false } : { login, isAdmin };
+  const signerId = ['out_invoice', 'out_refund'].includes(r.move_type) ? postingSigner(db, r, postingContext) : null;
   const signer = signerId ? read(db, 'hr.employee', signerId) : null;
-  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ? structuredClone(signer.sign_signature) : null } : {}), line_ids, invoice_line_ids: resolvedLines }, { login, isAdmin, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
+  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: signerId, signing_user_name: signer?.name ?? null, signing_signature: signer?.sign_signature ? structuredClone(signer.sign_signature) : null } : {}), line_ids, invoice_line_ids: resolvedLines }, { ...postingContext, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
     const bill = create(posted, 'account.move', counterpart);

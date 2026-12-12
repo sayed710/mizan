@@ -2510,7 +2510,7 @@ test('Arabic invoice PDF contains the complete frozen signer name and signature 
   const name = '\u0645\u062d\u0645\u062f \u0623\u062d\u0645\u062f \u0627\u0644\u0633\u064a\u062f \u0639\u0628\u062f \u0627\u0644\u0631\u062d\u0645\u0646';
   db = write(db, 'hr.employee', 2, { name, sign_signature: reviewSignaturePng() });
   const invoice = createOutInvoice(db);
-  db = postMove(write(invoice.db, 'account.move', invoice.id, { invoice_user_id: 2 }), invoice.id);
+  db = postMove(write(invoice.db, 'account.move', invoice.id, { invoice_user_id: 2 }), invoice.id, { login: 'manager', isAdmin: true });
   const pdf = await generateInvoicePdf(db, read(db, 'account.move', invoice.id), { lang: 'ar' });
   assert.match(pdf.toString('latin1'), /\/Subtype\s*\/Image/);
   const actual = extractPdfActualTexts(pdf).replace(/\s+/g, '');

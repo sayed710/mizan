@@ -37,7 +37,7 @@ test('employee signature and blob access follow user and invoice visibility', as
     assert.equal((await view(clerk)).sign_signature, undefined);
     assert.equal((await clerk('GET', `/api/blob/${blob}`)).status, 404);
     const invoice = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 2, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 0 }] });
-    const posted = postMove(invoice.db, invoice.id);
+    const posted = postMove(invoice.db, invoice.id, { login: 'admin', isAdmin: true });
     const response = await admin('POST', '/api/diff', diffDb(db, posted)); assert.equal(response.status, 200); db = await response.json();
     assert.equal((await clerk('GET', `/api/blob/${blob}`)).status, 404);
     const enabled = write(db, 'res.company', 1, { sign_invoice: true });

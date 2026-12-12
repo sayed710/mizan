@@ -67,7 +67,7 @@ test('signature setting, employee field and form visibility use the document com
 test('PDF embeds bounded PNG with alpha, skips invalid images and respects company and move type', async () => {
   let db = seed(); db = write(db, 'res.company', 1, { sign_invoice: true });
   db = write(db, 'hr.employee', 2, { sign_signature: file(png()) });
-  let inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id);
+  let inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id, { login: 'manager', isAdmin: true });
   const move = read(db, 'account.move', inv.id);
   const pdf = await generateInvoicePdf(db, move, { lang: 'en' }); const source = pdf.toString('latin1');
   assert.match(source, /\/Subtype\s*\/Image/); assert.match(source, /\/SMask/);
@@ -90,7 +90,7 @@ test('JPEG signature embeds directly and stored blobs are resolved', async () =>
   assert.equal(validPdfImage(jpeg), true);
   let db = seed(); db = write(db, 'res.company', 1, { sign_invoice: true });
   db = { ...db, records: { ...db.records, 'hr.employee': db.records['hr.employee'].map((e) => e.id === 2 ? { ...e, sign_signature: { name: 'sig.jpg', type: 'image/jpeg', size: jpeg.length, blob: 'a'.repeat(32) } } : e) } };
-  const inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id);
+  const inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id, { login: 'manager', isAdmin: true });
   const pdf = await generateInvoicePdf(db, read(db, 'account.move', inv.id), { blobs: { get: () => ({ data: jpeg }) } });
   assert.match(pdf.toString('latin1'), /\/DCTDecode/);
 });
@@ -98,7 +98,7 @@ test('JPEG signature embeds directly and stored blobs are resolved', async () =>
 test('company isolation and non-customer reports omit the image', async () => {
   let db = seed(); db = write(db, 'res.company', 1, { sign_invoice: true }); db = write(db, 'hr.employee', 2, { sign_signature: file(png()) });
   const branch = createCompany(db, { name: 'Branch' }); db = branch.db;
-  const inv = invoice(db, branch.id); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id);
+  const inv = invoice(db, branch.id); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id, { login: 'manager', isAdmin: true });
   const move = read(db, 'account.move', inv.id);
   assert.doesNotMatch((await generateInvoicePdf(db, move)).toString('latin1'), /\/Subtype\s*\/Image/);
   const vendor = { ...move, company_id: 1, move_type: 'in_invoice' };
@@ -115,7 +115,7 @@ test('browser print shows the signer only for enabled customer invoices with an 
   await initStore();
   let db = seed(); db = write(db, 'res.company', 1, { sign_invoice: true });
   db = write(db, 'hr.employee', 2, { sign_signature: file(png()) });
-  const inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id);
+  const inv = invoice(db); db = write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }); db = postMove(db, inv.id, { login: 'manager', isAdmin: true });
   await commit(db);
   const html = renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id }));
   assert.match(html, /paper-signature/); assert.ok(html.includes(read(db, 'hr.employee', 2).name));
@@ -147,7 +147,7 @@ test('indexed PNG saves and remains visible in HTML while the PDF warns once', a
   const indexed = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('PLTE', Buffer.from([255, 0, 0])), chunk('IDAT', deflateSync(Buffer.from([0, 0]))), chunk('IEND', Buffer.alloc(0))]);
   let db = write(seed(), 'res.company', 1, { sign_invoice: true });
   db = write(db, 'hr.employee', 2, { sign_signature: file(indexed) });
-  const inv = invoice(db); db = postMove(write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }), inv.id);
+  const inv = invoice(db); db = postMove(write(inv.db, 'account.move', inv.id, { invoice_user_id: 2 }), inv.id, { login: 'manager', isAdmin: true });
   const { commit } = await import('./store.js'); const { PrintDoc } = await import('./views/PrintDoc.jsx');
   await commit(db);
   assert.match(renderToStaticMarkup(React.createElement(PrintDoc, { model: 'account.move', id: inv.id })), /paper-signature/);

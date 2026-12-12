@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
 import { create, read, write } from './orm.js';
-import { postMove, resetMove } from './models/accounting.js';
+import { postAutoPostMoves, postMove, resetMove } from './models/accounting.js';
+import { runScheduledJobs } from './models/scheduler.js';
 import { diffDb, applyDiff } from './sync.js';
 import { createCompany, restrictRecords } from './models/company.js';
 import { setActor } from './models/actor.js';
@@ -119,22 +120,22 @@ test('a clerk cannot choose a different employee as signer, while a manager may'
 test('posted signature and name are frozen, guarded, and cleared on reset', () => {
   let db = seed(); db = setStoredSignature(db, 2, { sign_signature: blob });
   const made = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 2, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 0 }] });
-  const posted = postMove(made.db, made.id);
+  const posted = postMove(made.db, made.id, { login: 'manager', isAdmin: true });
   const move = read(posted, 'account.move', made.id);
   assert.equal(move.signing_user_name, read(db, 'hr.employee', 2).name);
   assert.deepEqual(move.signing_signature, blob);
   assert.notStrictEqual(move.signing_signature, read(db, 'hr.employee', 2).sign_signature);
-  const synced = applyDiff(made.db, diffDb(made.db, posted), { isAdmin: true });
+  const synced = applyDiff(made.db, diffDb(made.db, posted), { isAdmin: true, login: 'manager' });
   assert.deepEqual(read(synced, 'account.move', made.id).signing_signature, blob);
   const changedProfile = write(posted, 'hr.employee', 2, { name: 'Renamed', sign_signature: null });
   assert.deepEqual(printableInvoiceSigner(changedProfile, read(changedProfile, 'account.move', made.id), { sign_invoice: true }), { name: move.signing_user_name, sign_signature: blob });
   const repostDraft = resetMove(changedProfile, made.id).db;
-  const repost = postMove(repostDraft, made.id);
+  const repost = postMove(repostDraft, made.id, { login: 'manager', isAdmin: true });
   assert.equal(read(repost, 'account.move', made.id).signing_user_name, 'Renamed');
   assert.equal(read(repost, 'account.move', made.id).signing_signature, null);
   assert.throws(() => write(posted, 'account.move', made.id, { signing_user_name: 'Forged' }), /Signing User/);
   const fake = { ...posted, records: { ...posted.records, 'account.move': posted.records['account.move'].map((r) => r.id === made.id ? { ...r, signing_user_name: 'Forged' } : r) } };
-  assert.throws(() => applyDiff(made.db, diffDb(made.db, fake), { isAdmin: true }), /Signing User/);
+  assert.throws(() => applyDiff(made.db, diffDb(made.db, fake), { isAdmin: true, login: 'manager' }), /Signing User/);
   const reset = resetMove(posted, made.id).db;
   assert.equal(read(reset, 'account.move', made.id).signing_user_name, null);
   assert.equal(read(reset, 'account.move', made.id).signing_signature, null);
@@ -185,10 +186,45 @@ test('a manager cannot sign with a salesperson from another invoice company', ()
 test('a redacted client can reset a signed invoice while the setting is off', () => {
   let db = setStoredSignature(seed(), 2, { sign_signature: blob });
   const made = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 2, invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 0 }] });
-  db = postMove(made.db, made.id);
+  db = postMove(made.db, made.id, { login: 'manager', isAdmin: true });
   const client = redactForApps(db, ['accounting'], 'other');
   assert.equal(read(client, 'account.move', made.id).signing_signature, undefined);
   const reset = resetMove(client, made.id).db;
   const synced = applyDiff(db, diffDb(client, reset), { isAdmin: false, login: 'other' });
   assert.equal(read(synced, 'account.move', made.id).signing_signature, null);
+});
+
+
+test('scheduled invoices remain unsigned even with an assigned salesperson and a live actor', () => {
+  let db = setStoredSignature(seed(), 2, { sign_signature: blob, user_login: 'salesperson' });
+  db = write(db, 'hr.employee', 1, { user_login: 'clerk' });
+  db = write(db, 'res.company', 1, { sign_invoice: true });
+  const made = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_user_id: 2, invoice_date: '2026-01-01', auto_post: 'at_date', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 10, tax: 0 }] });
+  setActor({ login: 'clerk', isAdmin: false });
+  try {
+    for (const posted of [postAutoPostMoves(made.db, '2026-01-01'), runScheduledJobs(made.db, '2026-01-01')]) {
+      const move = read(posted, 'account.move', made.id);
+      assert.equal(move.state, 'posted');
+      assert.equal(move.signing_user ?? null, null);
+      assert.equal(move.signing_user_name ?? null, null);
+      assert.equal(move.signing_signature ?? null, null);
+      const synced = applyDiff(made.db, diffDb(made.db, posted), { author: 'Scheduler', isAdmin: true });
+      assert.equal(read(synced, 'account.move', made.id).signing_user ?? null, null);
+      assert.equal(read(synced, 'account.move', made.id).signing_signature ?? null, null);
+      const forged = { ...posted, records: { ...posted.records, 'account.move': posted.records['account.move'].map((r) => r.id === made.id ? { ...r, signing_user: 2, signing_user_name: read(db, 'hr.employee', 2).name, signing_signature: blob } : r) } };
+      assert.throws(() => applyDiff(made.db, diffDb(made.db, forged), { author: 'Scheduler', isAdmin: true, internal: true }), /Signing User/);
+    }
+    const forced = postMove(made.db, made.id, { autoPost: true, login: 'salesperson', isAdmin: true });
+    assert.equal(read(forced, 'account.move', made.id).signing_user, null);
+    for (const context of [{ login: 'salesperson', isAdmin: false }, { login: 'manager', isAdmin: true }]) {
+      const manual = postMove(made.db, made.id, context);
+      assert.equal(read(manual, 'account.move', made.id).signing_user, 2);
+      assert.deepEqual(read(manual, 'account.move', made.id).signing_signature, blob);
+      assert.equal(read(applyDiff(made.db, diffDb(made.db, manual), context), 'account.move', made.id).signing_user, 2);
+    }
+    setActor(null);
+    const unattended = postAutoPostMoves(made.db, '2026-01-01');
+    assert.equal(read(unattended, 'account.move', made.id).signing_user, null);
+    assert.equal(read(applyDiff(made.db, diffDb(made.db, unattended), { isAdmin: true }), 'account.move', made.id).signing_user ?? null, null);
+  } finally { setActor(null); }
 });
