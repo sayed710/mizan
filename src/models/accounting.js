@@ -2928,6 +2928,9 @@ function groupTaxLineError(db, move, before) {
 
 function computeEntryTaxLines(lines = [], move = {}, db = null) {
   if (!db || !Array.isArray(lines)) return lines;
+  // A verified storno reversal mirrors its posted source line by line (tax splits included, negated), so recomputing
+  // its taxes would only re-orient those negative amounts.
+  if (validStornoMove(db, { ...move, line_ids: lines })) return lines;
 
   const companyId = move.company_id ?? db?.settings?.current_company_id ?? 1;
   const companyCurrencyRec = companyCurrencyRecord(db, companyId);

@@ -7,7 +7,8 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
-import { postMove, resetMove } from './models/accounting.js';
+import { postAutoPostMoves, postMove, resetMove } from './models/accounting.js';
+import { reverseEntry } from './models/pay.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { chartTemplateInvariantError } from './models/chart-template.js';
@@ -555,4 +556,23 @@ test('UAE-1 review 8: lines the tax computation zeroed keep their split on save 
     const posted = postMove(r.db, r.id);
     assert.equal(debits(read(posted, 'account.move', r.id)), amount);
   }
+});
+
+test('UAE-1 review 9: a scheduled storno reversal of a customs entry posts as the negated source', () => {
+  const ctx = uaeCompany();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { account_storno: true });
+  const customs = accountId(ctx, '420400');
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const entry = {
+    move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+    line_ids: [{ account_id: customs, debit: 300, credit: 0, tax_ids: [ctx.tax('purchase', '5% EX ONLY')] }, { account_id: accountId(ctx, '121000'), debit: 0, credit: 300 }],
+  };
+  const r = create(ctx.db, 'account.move', { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) });
+  ctx.db = postMove(r.db, r.id);
+  ctx.db = reverseEntry(ctx.db, read(ctx.db, 'account.move', r.id), { date: '2026-02-05', scheduled: true }).db;
+  ctx.db = postAutoPostMoves(ctx.db, '2026-02-05');
+  const reversal = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === r.id);
+  assert.equal(reversal.state, 'posted');
+  const cols = (m) => m.line_ids.map((l) => [l.account_id, Number(l.debit) || 0, Number(l.credit) || 0]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  assert.deepEqual(cols(reversal), cols(read(ctx.db, 'account.move', r.id)).map(([a, d, c]) => [a, -d || 0, -c || 0]).sort((a, b) => a[0] - b[0] || a[1] - b[1]));
 });
