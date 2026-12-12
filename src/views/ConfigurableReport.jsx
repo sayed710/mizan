@@ -653,7 +653,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   };
 
   const xlsxCols = displayedColumnMeta;
-  const columnTypes = [
+  const columnTypes = data ? [
       'text',
       ...(xlsxCols
         ? xlsxCols.map((col) => (['monetary', 'integer', 'float'].includes(col.figure_type ?? 'monetary') ? 'number' : 'text'))
@@ -661,7 +661,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
       ...(data.lineComparison ? ['text'] : []),
       ...(data.showVariance ? ['number', ...(data.showGrowth ? [growthDisplay === 'amount' ? 'number' : 'text'] : [])] : []),
       ...budgetColumns.flatMap(() => ['number', 'text']),
-    ];
+    ] : [];
 
   const exportXlsx = () => {
     if (!data) return;
