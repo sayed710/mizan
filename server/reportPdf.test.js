@@ -11,7 +11,8 @@ import { inflateSync } from 'node:zlib';
 import { postEntry } from '../src/models/ledger.js';
 import { accountingCompany } from '../src/test-support/accounting-company.js';
 import { diffDb } from '../src/sync.js';
-import { create, search } from '../src/orm.js';
+import { create, search, write } from '../src/orm.js';
+import { createReportSnapshot } from '../src/models/reportSnapshots.js';
 import { seed } from '../src/seed.js';
 import { postMove } from '../src/models/accounting.js';
 import { compareConfigurableReport, configurableReport } from '../src/models/configurableReports.js';
@@ -244,8 +245,14 @@ test('the PDF route answers every report type with a real PDF', async () => {
   try {
     const admin = client(url);
     await admin('POST', '/api/login', { login: 'admin', password: PASSWORD });
+    const { body: db } = await admin('GET', '/api/db');
+    const statement = findStatementReport(db, 'pnl', 1);
+    const enabled = write(db, 'account.report', statement.id, { enable_snapshots: true });
+    assert.equal((await admin('POST', '/api/diff', diffDb(db, enabled))).status, 200);
+    const saved = createReportSnapshot(enabled, statement, [['Report Lines', 'Balance'], ['Revenue', 100]], { company_id: 1, companyIds: [1], date_from: FROM, date_to: TO }, { login: 'admin' });
+    assert.equal((await admin('POST', '/api/diff', diffDb(enabled, saved.db))).status, 200);
     for (const report of REPORT_PDF_KINDS.filter((kind) => kind !== 'annualReport')) {
-      const res = await admin('POST', '/api/report/pdf', { report, from: FROM, to: TO, company_id: 1 });
+      const res = await admin('POST', '/api/report/pdf', { report, from: FROM, to: TO, company_id: 1, ...(report === 'snapshot' ? { snapshotId: saved.id } : {}) });
       assert.equal(res.status, 200, report);
       assert.equal(res.type, 'application/pdf', report);
       assert.ok(res.body.length > 1000, report);

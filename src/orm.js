@@ -594,7 +594,7 @@ export function unlink(db, model, ids, ctx = null) {
   const afterDeleteDb = model === 'account.account'
     ? { ...db, records: { ...db.records, [model]: (db.records[model] ?? []).filter((r) => !drop.has(r.id)) } }
     : undefined;
-  const blocked = (db.records[model] ?? []).filter((r) => drop.has(r.id)).map((r) => models[model].protectDelete?.(db, r, afterDeleteDb)).find(Boolean);
+  const blocked = (db.records[model] ?? []).filter((r) => drop.has(r.id)).map((r) => models[model].protectDelete?.(db, r, afterDeleteDb, ctx)).find(Boolean);
   if (blocked) throw new Error(blocked);
   const removed = (db.records[model] ?? []).filter((r) => drop.has(r.id));
   const retainAuditOnDelete = Boolean(models[model].auditDelete);

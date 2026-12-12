@@ -1,5 +1,7 @@
 import { Fragment, useState } from 'react';
-import { read, search } from '../orm.js';
+import { read, search, unlink } from '../orm.js';
+import { createReportSnapshot, reportSnapshotsFor, structuredSnapshotLines } from '../models/reportSnapshots.js';
+import { SnapshotView } from './SnapshotView.jsx';
 import {
   NUMERIC_FIGURE_TYPES,
   accountJournalItemsHref,
@@ -20,11 +22,11 @@ import {
 import { filterDbByFiscalPosition, foreignVatFiscalPositions } from '../models/finance.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
-import { commit, useDb } from '../store.js';
+import { commit, getDb, getUser, useDb } from '../store.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus, isAuditReturn, setAccountAuditStatus } from '../models/taxreturn.js';
 import { lang as uiLang, t } from '../i18n.js';
 import { downloadReportPdf } from '../reportPdf.js';
-import { money, unconfiguredMoney } from '../ui.jsx';
+import { display, formatDate, money, unconfiguredMoney } from '../ui.jsx';
 import { findCompanyCurrencyRecord } from '../money.js';
 import { downloadCsv } from '../csv.js';
 import { downloadXlsx } from '../xlsx.js';
@@ -185,6 +187,8 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   if (!data) return [];
   const negativeFormat = options.negativeFormat ?? 'minus';
   const formatCsvNegatives = Boolean(options.formatCsvNegatives);
+  const displayCells = Boolean(options.displayCells);
+  const formatAmount = (value) => value == null ? '' : unit === 'decimals' ? reportMoney(value, options.currency, negativeFormat) : formatScaledNumber(scaledReportAmount(value, unit), negativeFormat);
   const formatCsvNumber = (num, hasDecimals = true) => {
     if (formatCsvNegatives && negativeFormat === 'parentheses' && Number.isFinite(num) && num < 0) {
       return hasDecimals ? `(${Math.abs(num).toFixed(2)})` : `(${Math.abs(num)})`;
@@ -197,7 +201,7 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const columnMeta = data.columnMeta?.length ? displayPeriodChunks(data.columnMeta, reversePeriods, chunkSize) : null;
   const headerLabels = [...headers, ...(data.lineComparison ? ['%'] : []), ...(data.showVariance ? ['Variance', ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? 'Amount' : '%'] : [])] : [])]
     .map((header) => (data.rawHeaders ? t(header) : header.split(' ').map((part) => t(part)).join(' ')));
-  if (data.unitLabel) for (let index = 0; index < headers.length; index++) {
+  if (data.unitLabel && !displayCells) for (let index = 0; index < headers.length; index++) {
     const col = columnMeta?.[index];
     if (!col || (col.figure_type ?? 'monetary') === 'monetary') headerLabels[index] += ` (${data.unitLabel})`;
   }
@@ -206,12 +210,13 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const budgetCells = (line, actual, accountIds = null) => budgets.flatMap((budget) => {
     const value = accountIds ? budgetAmountForLine(budgetForAccounts(budget, accountIds), line) : budgetAmountForLine(budget, line);
     const percent = linePercentage(actual, value);
-    return [value == null ? '' : formatCsvNumber(scaledReportAmount(value, unit), unit === 'decimals'), percent == null ? '' : `${percent}${t('%')}`];
+    return [displayCells ? (value ? formatAmount(value) : '') : (value == null ? '' : formatCsvNumber(scaledReportAmount(value, unit), unit === 'decimals')), percent == null ? '' : `${percent}${t('%')}`];
   });
   const rows = [[t('Report Lines'), ...headerLabels, ...budgets.flatMap((budget) => [`${t('Budget')} ${budget.name}`, t('% of Budget')])]];
   const formatExportCell = (v, index) => {
     if (v == null || v === '') return '';
     const col = columnMeta?.[index];
+    if (displayCells) return col ? formatReportColumnValue(v, col, { unit, negativeFormat, currency: options.currency, currencyCode: options.currency?.name, formatMonetary: (value) => reportMoney(value, options.currency, negativeFormat) }) : formatAmount(v);
     if (!col) {
       const num = Number(v);
       return Number.isFinite(num) ? formatCsvNumber(scaledReportAmount(num, unit), unit === 'decimals') : String(v);
@@ -238,8 +243,8 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const formatVariance = (variance) => (
     data.showVariance
       ? [
-          variance?.amount == null ? '' : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals'),
-          ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? (variance?.amount == null ? '' : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals')) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)] : []),
+          variance?.amount == null ? '' : displayCells ? formatAmount(variance.amount) : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals'),
+          ...(data.showGrowth !== false ? [data.growthDisplay === 'amount' ? (variance?.amount == null ? '' : displayCells ? formatAmount(variance.amount) : formatCsvNumber(scaledReportAmount(variance.amount, unit), unit === 'decimals')) : (variance?.pct == null ? '' : `${variance.pct}${t('%')}`)] : []),
         ]
       : []
   );
@@ -270,11 +275,11 @@ export function configurableReportExportRows(data, openCodes = new Set(), unit =
   const blankActuals = Array(headerLabels.length).fill('');
   if (budgets.some((budget) => budget.unmatched)) rows.push([
     t('Plans without a profit and loss account'), ...blankActuals,
-    ...budgets.flatMap((budget) => [budget.unmatched ? formatCsvNumber(scaledReportAmount(budget.unmatched, unit), unit === 'decimals') : '', '']),
+    ...budgets.flatMap((budget) => [budget.unmatched ? (displayCells ? formatAmount(budget.unmatched) : formatCsvNumber(scaledReportAmount(budget.unmatched, unit), unit === 'decimals')) : '', '']),
   ]);
   if (budgets.length) rows.push([
     t('Total'), ...blankActuals,
-    ...budgets.flatMap((budget) => [formatCsvNumber(scaledReportAmount(budget.planned, unit), unit === 'decimals'), '']),
+    ...budgets.flatMap((budget) => [displayCells ? formatAmount(budget.planned) : formatCsvNumber(scaledReportAmount(budget.planned, unit), unit === 'decimals'), '']),
   ]);
   return rows;
 }
@@ -318,6 +323,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
   const [pdfError, setPdfError] = useState('');
   const [pdfBusy, setPdfBusy] = useState(false);
   const [auditError, setAuditError] = useState('');
+  const [snapshotId, setSnapshotId] = useState(null);
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+  const [snapshotError, setSnapshotError] = useState('');
 
   const { companyDb, availableCompanies, companies, selectedCompany } = reportCompanyScope(sourceDb, companyId, { allowAll: true });
   const primaryCompanyId = selectedCompany === 'all' ? currentCompany(companyDb) : Number(selectedCompany);
@@ -355,6 +363,9 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
     ...availableVariants,
   ].filter((item, idx, arr) => arr.findIndex((other) => other.id === item.id) === idx);
   const report = (selectedReportId != null && variantOptions.find((r) => r.id === selectedReportId)) || baseReport;
+  const snapshots = reportSnapshotsFor(sourceDb, report.id, primaryCompanyId);
+  const snapshot = snapshots.find((item) => item.id === snapshotId);
+  if (snapshot) return <SnapshotView snapshot={snapshot} db={sourceDb} onBack={() => setSnapshotId(null)} />;
   const showVariantSelector = Boolean((baseReport.root_report_id && variantOptions.length > 1) || availableVariants.length > 0);
   const variantLabel = (r) => {
     const country = r.country_id ? read(companyDb, 'res.country', r.country_id) : null;
@@ -971,6 +982,19 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
             }}
           />
         )}
+        {(report.enable_snapshots || snapshots.length > 0) && <button type="button" className="btn sm" onClick={() => setSnapshotsOpen(!snapshotsOpen)}>{t('Snapshots')}</button>}
+        {report.enable_snapshots && <button type="button" className="btn sm" disabled={!data} onClick={async () => {
+          try {
+            const options = { company_id: primaryCompanyId, date_from: period.from, date_to: period.to, periods, comparison, periodOrder, roundingUnit, negativeFormat, hierarchy, openCodes: [...effectiveOpenCodes], hideZeroLines, includeUnposted, cashBasis: activeCashBasis, analyticAccountIds, companyIds: [...new Set([primaryCompanyId, ...budgetCompanyIds])], budgetIds: activeBudgetIds, groupId, ledgerId, journalIds: targetJournalIds, fiscalPositionId: activeFiscalPositionId, searchQuery, shownRows: displayedRows.map((line) => ({ name: line.name, code: line.code, level: line.depth, values: line.values, variance: line.variance, strong: line.strong })), currency_id: currency?.id ?? null };
+            const rows = configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine });
+            const visibleRows = configurableReportExportRows({ ...data, rows: displayedRows }, effectiveOpenCodes, roundingUnit, { negativeFormat, budgetColumns, budgetAmountForLine, currency, displayCells: true });
+            const result = createReportSnapshot(getDb(), report, structuredSnapshotLines(rows, displayedRows, t, visibleRows), options, { login: getUser()?.login ?? 'local' });
+            const saved = await commit(result.db);
+            if (saved?.ok === false) throw new Error(saved.error);
+            setSnapshotError('');
+          } catch (error) { setSnapshotError(error.message); }
+        }}>{t('Save Snapshot')}</button>}
+        {snapshotError && <span role="alert">{t(snapshotError)}</span>}
         <span className="spacer" />
         {report.filter_unfold_all !== false && <ReportFoldAll keys={expandableCodes} open={openCodes} onToggle={() => setOpenCodes((prev) => toggleAllReportFolds(prev, expandableCodes))} />}
         {pdfKind && <button type="button" className="btn sm" disabled={!data || pdfBusy} onClick={downloadPdf}>{t('PDF')}</button>}
@@ -979,6 +1003,7 @@ export function ConfigurableReportPage({ id, statementKind = null, title = null,
         <button type="button" className="btn sm" disabled={!data} onClick={exportCsv}>{t('Download CSV')}</button>
         <button type="button" className="btn sm" disabled={!data} onClick={exportXlsx}>{t('Export XLSX')}</button>
       </div>
+      {snapshotsOpen && <div className="list-wrap"><table className="list"><thead><tr><th>{t('Name')}</th><th>{t('Period')}</th><th>{t('Created By')}</th><th>{t('Created on')}</th><th /></tr></thead><tbody>{snapshots.map((item) => <tr key={item.id}><td>{item.name}</td><td>{item.date_from ? formatDate(item.date_from) : ''} - {item.date_to ? formatDate(item.date_to) : ''}</td><td>{item.create_uid}</td><td>{display(sourceDb, { type: 'datetime' }, item.create_date)}</td><td><button type="button" onClick={() => setSnapshotId(item.id)}>{t('Open')}</button> <button type="button" onClick={async () => { if (!window.confirm(t('Delete this snapshot?'))) return; try { const result = await commit(unlink(getDb(), 'account.report.snapshot', [item.id])); if (result?.ok === false) throw new Error(result.error); } catch (error) { setSnapshotError(error.message); } }}>{t('Delete')}</button></td></tr>)}</tbody></table></div>}
       {inlineError && (
         <div className="alert" role="alert" style={{ margin: '0 16px 12px' }}>
           {t(inlineError)}

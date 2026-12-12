@@ -33,7 +33,7 @@ import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
 import { handleVendorBillMail } from './vendorBillMailRoute.js';
 import { recordSent, sendDocument, sendFollowUp, sendMailing, sendCustomerStatement, withDocumentSendLock } from './mail.js';
 import { renderReportPdf } from './reportPdf.js';
-import { buildReportTable, REPORT_PDF_KINDS } from './reportTables.js';
+import { buildReportTable, snapshotReportTable, REPORT_PDF_KINDS } from './reportTables.js';
 import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailtrack.js';
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
 import { handleWebhook, MAX_WEBHOOK_BODY, readRaw, verifyWebhook, WEBHOOK_WRITE } from './whatsapp.js';
@@ -986,6 +986,7 @@ async function api(req, res, path) {
     }
     const allowed = allowedFor(user);
     if (allowed && !allowed.has('account.move')) return send(res, 403, { error: 'No access to account.move' });
+    if (report === 'snapshot' && readableFor(user) && !readableFor(user).has('account.report.snapshot')) return send(res, 403, { error: 'No access to account.report.snapshot' });
     // An annual report may only be exported for a company the user may work in.
     if (body.annualReportId != null) {
       const record = read(scopeFor(user), 'audit.report', Number(body.annualReportId));
@@ -1004,7 +1005,9 @@ async function api(req, res, path) {
       };
     }
     try {
-      const table = buildReportTable(scope, {
+      const snapshot = report === 'snapshot' ? read(scope, 'account.report.snapshot', Number(body.snapshotId)) : null;
+      if (report === 'snapshot' && (!snapshot || snapshot.company_id !== requested || !selection.allowed_company_ids.includes(snapshot.company_id) || (Array.isArray(snapshot.options?.companyIds) && !snapshot.options.companyIds.every((id) => selection.allowed_company_ids.includes(id))))) return send(res, 404, { error: 'Record not found' });
+      const table = snapshot ? snapshotReportTable(snapshot, read(scope, 'res.company', snapshot.company_id)) : buildReportTable(scope, {
         report,
         from: body.from ? String(body.from) : '',
         to: body.to ? String(body.to) : '',

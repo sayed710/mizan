@@ -230,7 +230,7 @@ test('options: availability_condition, country_id, use_fiscal_periods, currency_
   };
   const migrated = migrate(legacy);
   assert.equal(migrated.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 103);
+  assert.equal(SCHEMA_VERSION, 104);
   assert.equal(migrated.records['account.report'][0].availability_condition, 'always');
   assert.equal(migrated.records['account.report'][0].use_fiscal_periods, true);
   assert.equal(migrated.records['account.report'][0].currency_translation, 'cta');
