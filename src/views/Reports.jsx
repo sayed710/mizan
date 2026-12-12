@@ -508,6 +508,18 @@ function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = 
   );
 }
 
+/** Statutory boxes for `spec`, or the model's error (e.g. a scope mixing company currencies) for the report to show. */
+function statutoryReturn(db, spec) {
+  try {
+    return { ...taxReturnBoxes(db, spec), error: null };
+  } catch (error) {
+    return { boxes: [], totals: {}, error: error.message };
+  }
+}
+
+/** A report body row that explains why the statutory boxes could not be built. */
+const StatutoryError = ({ message, colSpan }) => <tbody><tr><td colSpan={colSpan} className="text-warning">{t(message)}</td></tr></tbody>;
+
 /** A box amount that toggles its drill-down row. */
 function TaxAmountToggle({ value, open, onToggle, money: fmtMoney = money }) {
   return <button type="button" className="tax-drill-toggle" aria-expanded={open} onClick={onToggle}>{fmtMoney(value)}</button>;
@@ -533,7 +545,10 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
       ...(period?.fiscalPositionId && period.fiscalPositionId !== 'all' ? { fiscalPositionId: period.fiscalPositionId } : {}),
     };
     const specs = periods.map((p) => ({ ...p, reviewMode: period?.reviewMode, journalIds: period?.journalIds, ...(effectiveCompanyId ? { company_id: effectiveCompanyId } : {}), ...taxFilter, tax_return_template: activeVariant }));
-    const reports = specs.map((spec) => activeVariant === 'generic' ? genericTaxRows(taxesByTax(db, spec)) : taxReturnBoxes(db, spec).boxes);
+    const statutory = activeVariant === 'generic' ? [] : specs.map((spec) => statutoryReturn(db, spec));
+    const failed = statutory.find((r) => r.error);
+    if (failed) return <StatutoryError message={failed.error} colSpan={2 + specs.length * 2} />;
+    const reports = activeVariant === 'generic' ? specs.map((spec) => genericTaxRows(taxesByTax(db, spec))) : statutory.map((r) => r.boxes);
     const rowKey = (row) => activeVariant === 'generic' ? taxItemKey({ ...row, tax_name: row.name }) : row.code;
     const rowsByReport = reports.map((rows) => new Map(rows.map((row) => [rowKey(row), row])));
     const keys = new Map(reports.flatMap((rows) => rows.map((row) => [rowKey(row), row])));
@@ -554,7 +569,8 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
 
   if (activeVariant !== 'generic') {
     const returnSpec = { ...effectivePeriod, tax_return_template: activeVariant };
-    const { boxes, totals: returnTotals } = taxReturnBoxes(db, returnSpec);
+    const { boxes, totals: returnTotals, error } = statutoryReturn(db, returnSpec);
+    if (error) return <StatutoryError message={error} colSpan={4} />;
     const templateSpec = TAX_RETURN_TEMPLATES[activeVariant];
     const payableCode = templateSpec?.boxes?.find((b) => b.kind === 'net_payable' || b.netPayable)?.code;
     const adjusted = boxes.some((b) => b.adjustment !== undefined);
@@ -2118,8 +2134,15 @@ function ReportPage({ leaf, params }) {
           })
           : null
   );
-  const detailComparison = !periodError && periods && leaf.report === 'tax'
-    ? detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds, fiscalPositionId: foreignVatFps.length > 0 ? activeFiscalPositionId : null }) : null;
+  // A comparison the model rejects (e.g. companies in different currencies) falls back to the tax body, which shows why.
+  const detailComparison = (() => {
+    if (periodError || !periods || leaf.report !== 'tax') return null;
+    try {
+      return detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds, fiscalPositionId: foreignVatFps.length > 0 ? activeFiscalPositionId : null });
+    } catch {
+      return null;
+    }
+  })();
   const tableRef = useRef(null);
   const isAudit = leaf.report === 'audit';
   const [auditUser, setAuditUser] = useState('');

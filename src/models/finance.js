@@ -1719,7 +1719,8 @@ export function validateTaxReturnPeriod(db, ret) {
   const items = journalItems(db, { from: ret.date_from, to: ret.date_to, company_id: ret.company_id, useTaxableSupplyDate: true })
     .filter((l) => taxAccountIds.has(l.account_id) && !l.is_closing && !l.is_tax_closing && !l.is_tax_payment);
 
-  if (items.some((l) => !l.tax_name)) {
+  // A manual item carrying tax grids (e.g. a VAT201 adjustment) is reported through those grids, so it is not untagged.
+  if (items.some((l) => !l.tax_name && !(l.tax_tag_ids ?? []).length)) {
     throw new Error('Unbalanced tax account: untagged entry exists on tax account');
   }
 
@@ -2504,12 +2505,12 @@ function matchingBaseGridTagIds(db, moves, move, line, selectedTaxes) {
 }
 
 /** Tax-grid contributions for a journal item under `taxesByGrid`'s side-specific sign and eligibility rules. */
-export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null, { adjustments = false } = {}) {
+export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null, { adjustments = false, adjustmentInScope = null } = {}) {
   if (line.display_type === 'cogs' || line.is_closing || line.is_tax_closing || line.is_tax_payment) return [];
   if (selectedTaxes) {
     if (line.tax_id != null) {
       if (!selectedTaxes.has(Number(line.tax_id))) return [];
-    } else if (!line.tax_grid_base) {
+    } else if (!line.tax_grid_base && !(adjustments && !line.tax_name && adjustmentInScope?.(move))) {
       return [];
     }
   }
@@ -2555,9 +2556,13 @@ export function taxGridItems(db, period = {}, { adjustments = false } = {}) {
   const items = period.tax_unit_id
     ? returnCompanies(db, period).flatMap((company_id) => journalItems(db, { ...taxPeriod, tax_unit_id: null, company_id }))
     : journalItems(db, taxPeriod);
+  // Like taxless items in taxItems, adjustments follow their move's fiscal position; an explicit tax selection excludes them.
+  const fpScope = adjustments && selectedTaxes ? fiscalPositionScope(db, period) : null;
+  const explicitTaxes = normalizeTaxIds(period?.taxIds).length > 0;
+  const adjustmentInScope = (move) => !explicitTaxes && Boolean(fpScope?.active) && fpScope.moveAllowed(move);
   return items.flatMap((line) => {
     const move = moves.get(line.move_id);
-    return taxGridLineContributions(db, moves, move, line, selectedTaxes, { adjustments }).map((c) => ({ line, move, ...c }));
+    return taxGridLineContributions(db, moves, move, line, selectedTaxes, { adjustments, adjustmentInScope }).map((c) => ({ line, move, ...c }));
   });
 }
 

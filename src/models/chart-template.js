@@ -101,7 +101,9 @@ export function chartTemplateInvariantError(db, rec, before) {
     return 'Changing the fiscal localization package must install the package tax return template';
   }
   const saleTax = rec.account_sale_tax_id ? read(db, 'account.tax', rec.account_sale_tax_id) : null;
-  if (!saleTax || saleTax.active === false || saleTax.type_tax_use !== 'sale' || saleTax.name !== cfg.vatSaleName) {
+  // The UAE package defaults to the company emirate's sales tax.
+  const saleNames = cfg.uae ? UAE_EMIRATES.map(([code]) => `5% ${code}`) : [cfg.vatSaleName];
+  if (!saleTax || saleTax.active === false || saleTax.type_tax_use !== 'sale' || !saleNames.includes(saleTax.name)) {
     return 'Changing the fiscal localization package must install the package sales tax';
   }
   const purchaseTax = rec.account_purchase_tax_id ? read(db, 'account.tax', rec.account_purchase_tax_id) : null;
@@ -393,7 +395,7 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       tax('3% WH S D', 'purchase', -3, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
       tax('5% WH CB D', 'purchase', -5, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
     } else if (cfg.uae) {
-      ({ vatSale, vatPurchase } = installUaeTaxes(cfg, { db: () => db, add, tax, installedByCode, companyId, exportFp }));
+      ({ vatSale, vatPurchase } = installUaeTaxes(cfg, { db: () => db, add, writeRec: (model, id, vals) => { db = write(db, model, id, vals); }, tax, installedByCode, companyId, exportFp }));
     } else {
       vatSale = tax(cfg.vatSaleName, 'sale', cfg.vatRate, '251000');
       vatPurchase = tax(cfg.vatPurchaseName, 'purchase', cfg.vatRate, '131000');
@@ -483,12 +485,28 @@ function uaeReverseChargeAccount(db, add, companyId) {
 /** Comparable shape of a tax's repartition rows (type, factor, account, sorted grid tags). */
 const repartitionShape = (rows) => JSON.stringify((rows ?? []).map((r) => [r.repartition_type, Number(r.factor_percent), r.account_id ?? null, [...(r.tag_ids ?? [])].sort((a, b) => a - b)]));
 
+/** Whether an existing tax computes and reports exactly like a UAE package tax (rate, method, timing, both repartitions). */
+const matchesUaeSpec = (t, spec, rows) => Number(t.amount) === spec.amount
+  && (t.amount_type ?? 'percent') === 'percent'
+  && !t.price_include && t.price_include_override !== 'tax_included'
+  && (t.tax_exigibility ?? 'on_invoice') === 'on_invoice'
+  && repartitionShape(t.invoice_repartition_line_ids) === repartitionShape(rows)
+  && repartitionShape(t.refund_repartition_line_ids) === repartitionShape(rows);
+
 /** UAE tax set with VAT201 grids on its repartition lines; returns the package default sale and purchase taxes. */
-function installUaeTaxes(cfg, { db, add, tax, installedByCode, companyId, exportFp }) {
+function installUaeTaxes(cfg, { db, add, writeRec, tax, installedByCode, companyId, exportFp }) {
   const aeCountryId = countryIdFor(db(), 'AE');
   const gridIds = Object.fromEntries(UAE_GRID_NAMES.map((key) => {
-    const existing = (db().records['account.account.tag'] ?? []).find((t) => t.grid_key === key && t.applicability === 'taxes' && t.country_id === aeCountryId);
-    return [key, existing ? existing.id : add('account.account.tag', { name: key, grid_key: key, applicability: 'taxes', country_id: aeCountryId })];
+    const tags = (db().records['account.account.tag'] ?? []).filter((t) => t.applicability === 'taxes' && t.country_id === aeCountryId);
+    const existing = tags.find((t) => t.grid_key === key);
+    if (existing) return [key, existing.id];
+    // A same-named tag without a grid key (an earlier install) is adopted rather than duplicated.
+    const unkeyed = tags.find((t) => !t.grid_key && t.name === key);
+    if (unkeyed) {
+      writeRec('account.account.tag', unkeyed.id, { grid_key: key });
+      return [key, unkeyed.id];
+    }
+    return [key, add('account.account.tag', { name: key, grid_key: key, applicability: 'taxes', country_id: aeCountryId })];
   }));
   const roleAccount = { output: installedByCode['251000'], input: installedByCode['131000'], rc_input: uaeReverseChargeAccount(db(), add, companyId) };
   const ids = {};
@@ -498,7 +516,7 @@ function installUaeTaxes(cfg, { db, add, tax, installedByCode, companyId, export
       ...spec.tax.map(([factor, role, box]) => ({ repartition_type: 'tax', factor_percent: factor, account_id: role ? roleAccount[role] : null, tag_ids: box ? [gridIds[uaeGrid(box, 'tax')]] : [] })),
     ];
     const clash = (db().records['account.tax'] ?? []).find((t) => t.company_id === companyId && t.name === spec.name && t.type_tax_use === spec.type_tax_use
-      && (Number(t.amount) !== spec.amount || repartitionShape(t.invoice_repartition_line_ids) !== repartitionShape(rows)));
+      && !matchesUaeSpec(t, spec, rows));
     if (clash) {
       throw new Error(`Tax "${spec.name}" (${spec.type_tax_use}) already exists with a different setup; rename it before installing the UAE package.`);
     }

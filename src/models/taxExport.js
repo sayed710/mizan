@@ -126,11 +126,15 @@ function buildTemplateBoxes(db, period, templateSpec, taxRows, totals) {
  * Grid contributions of a grid-mode template, keyed by the installed tag's stable `grid_key`: a renamed tag keeps
  * counting and a same-named tag of another country never does.
  */
-function gridContributions(db, period, templateSpec) {
+function gridKeys(db, templateSpec) {
   const countryId = templateSpec.countryCode ? countryIdFor(db, templateSpec.countryCode) : null;
-  const keys = new Map((db.records['account.account.tag'] ?? [])
+  return new Map((db.records['account.account.tag'] ?? [])
     .filter((t) => t.grid_key && (!countryId || t.country_id === countryId))
     .map((t) => [t.id, t.grid_key]));
+}
+
+function gridContributions(db, period, templateSpec) {
+  const keys = gridKeys(db, templateSpec);
   const items = taxGridItems(db, period, { adjustments: true }).flatMap((c) => (keys.has(c.id) ? [{ ...c, key: keys.get(c.id) }] : []));
   const currencies = new Set(items.map(({ line, move }) => findCompanyCurrencyRecord(db, move?.company_id ?? line.company_id ?? 1)?.id));
   if (currencies.size > 1) throw new Error('This tax return adds companies with different currencies; select a single company');
@@ -192,11 +196,17 @@ function gridBoxItems(db, period, templateSpec, code) {
   return { items, tax: sum('tax'), base: sum('base'), ...(hasAdjustment(spec) ? { adjustment: sum('adjustment') } : {}) };
 }
 
-/** Statutory output/input/payable of grid boxes, and the booked tax payable they leave unreported. */
-function gridTotals(boxes, ledger) {
+/**
+ * Statutory output/input/payable of grid boxes, and `unreported`: the gross booked tax on items that carry none of the
+ * template's grids (output and input omissions add up rather than cancel).
+ */
+function gridTotals(db, period, templateSpec, boxes, ledger) {
   const roleTax = (role) => boxes.find((b) => b.role === role)?.tax ?? 0;
-  const payable = roleTax('payable');
-  return { output: roleTax('output'), input: roleTax('input'), payable, ledger, unreported: round(ledger.payable - payable) };
+  const keys = gridKeys(db, templateSpec);
+  const unreported = taxItems(db, period)
+    .filter((item) => item.tax && !(item.tax_tag_ids ?? []).some((id) => keys.has(id)))
+    .reduce((sum, item) => sum + Math.abs(item.tax), 0);
+  return { output: roleTax('output'), input: roleTax('input'), payable: roleTax('payable'), ledger, unreported: round(unreported) };
 }
 
 /** Build structured return boxes and reconciled totals equal to `taxReport(db, period)`. */
@@ -223,7 +233,7 @@ export function taxReturnBoxes(db, ret) {
     company_id: resolvedCompanyId,
     boxes,
     // Grid templates report the statutory boxes' totals; `totals.unreported` is booked tax no box carries.
-    totals: spec.mode === 'grids' ? gridTotals(boxes, totals) : totals,
+    totals: spec.mode === 'grids' ? gridTotals(db, period, spec, boxes, totals) : totals,
   };
 }
 

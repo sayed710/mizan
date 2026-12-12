@@ -12,7 +12,7 @@ import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { countryIdFor, stateIdFor } from './models/country.js';
 import { taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from './models/taxExport.js';
-import { taxAccounts, taxReport } from './models/finance.js';
+import { taxAccounts, taxReport, validateTaxReturnPeriod } from './models/finance.js';
 import { diffDb, applyDiff } from './sync.js';
 import { migrate } from './migrations.js';
 
@@ -302,4 +302,52 @@ test('UAE-1 review: a VAT201 scope with companies in different currencies is rej
   const db = postMove(inv.db, inv.id);
   assert.throws(() => taxReturnBoxes(db, { date_from: '2026-01-01', date_to: '2026-01-31', company_id: null, tax_return_template: 'ae_vat' }), /different currencies/);
   assert.equal(taxReturnBoxes(db, PERIOD(ctx.co)).boxes.find((b) => b.code === '14').tax, 15);
+});
+
+test('UAE-1 review 2: grid keys survive sync; non-Dubai companies switch through the server guard', () => {
+  let db = seed();
+  const ae = countryIdFor(db, 'AE');
+  const co = createCompany(db, { name: 'Abu Dhabi Co', chart_template: 'eg', country_id: ae, state_id: stateIdFor(db, 'AZ', ae) });
+  const switched = write(co.db, 'res.company', co.id, { chart_template: 'ae' });
+  assert.equal(read(switched, 'account.tax', read(switched, 'res.company', co.id).account_sale_tax_id).name, '5% AZ');
+  const synced = applyDiff(co.db, diffDb(co.db, switched), { isAdmin: true });
+  const syncedDb = synced.db ?? synced;
+  const keyed = search(syncedDb, 'account.account.tag').filter((t) => t.grid_key?.startsWith('VAT201 '));
+  assert.ok(keyed.length >= 30, 'installed grid tags keep their grid_key through applyDiff');
+});
+
+test('UAE-1 review 2: adjustments pass return review; gross reverse-charge omissions block the export', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const output = accountId(ctx, '251000');
+  manualEntry(ctx, '2026-01-29', [[output, 10, 0, { tax_tag_ids: [gridTag(ctx, 'VAT201 1b Adjustment')] }], [accountId(ctx, '121000'), 0, 10]]);
+  assert.doesNotThrow(() => validateTaxReturnPeriod(ctx.db, { date_from: '2026-01-01', date_to: '2026-01-31', company_id: ctx.co }));
+  // A reverse charge typed by hand without VAT201 grids: output and input cancel in the net payable.
+  manualEntry(ctx, '2026-01-30', [
+    [accountId(ctx, '131300'), 30, 0, { tax_side: 'purchase', tax_name: 'Manual RC' }],
+    [output, 0, 30, { tax_side: 'sale', tax_name: 'Manual RC' }],
+  ]);
+  assert.equal(taxReturnBoxes(ctx.db, PERIOD(ctx.co)).totals.unreported, 60);
+  assert.throws(() => taxReturnToXml(ctx.db, { ...PERIOD(ctx.co), name: 'VAT201 Jan' }), /on no return box/);
+});
+
+test('UAE-1 review 2: a Domestic-filtered VAT201 keeps domestic adjustments', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const fp = create(ctx.db, 'account.fiscal.position', { name: 'KSA VAT', company_id: ctx.co, foreign_vat: 'SA300000000000003', country_id: countryIdFor(ctx.db, 'SA') });
+  ctx.db = fp.db;
+  manualEntry(ctx, '2026-01-29', [[accountId(ctx, '251000'), 10, 0, { tax_tag_ids: [gridTag(ctx, 'VAT201 1b Adjustment')] }], [accountId(ctx, '121000'), 0, 10]]);
+  const domestic = taxReturnBoxes(ctx.db, { ...PERIOD(ctx.co), fiscalPositionId: 'domestic' }).boxes.find((b) => b.code === '1b');
+  assert.equal(domestic.adjustment, -10);
+});
+
+test('UAE-1 review 2: a same-named tax that computes differently is not adopted', () => {
+  let db = seed();
+  const co = createCompany(db, { name: 'Round Trip Co', chart_template: 'ae' });
+  db = write(co.db, 'res.company', co.id, { chart_template: 'eg' });
+  const purchase5 = db.records['account.tax'].find((t) => t.company_id === co.id && t.type_tax_use === 'purchase' && t.name === '5%');
+  assert.equal(purchase5.active, false, 'UAE taxes archived on leaving the package');
+  assert.doesNotThrow(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), 'an unchanged archived UAE tax is reused');
+  db = write(db, 'account.tax', purchase5.id, { amount_type: 'division' });
+  assert.throws(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), /already exists with a different setup/);
 });

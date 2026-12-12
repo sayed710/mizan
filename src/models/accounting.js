@@ -8120,6 +8120,7 @@ Object.assign(accountingModels, {
         ],
       },
       color: { type: 'integer', label: 'Color' },
+      grid_key: { type: 'char', label: 'Report Grid', readonly: true, hidden: true, help: 'Stable tax report grid this tag feeds, set by the fiscal localization package.' },
       cash_flow_activity: { type: 'selection', label: 'Cash Flow Activity', options: [['operating', 'Operating'], ['investing', 'Investing'], ['financing', 'Financing']] },
       active: { type: 'boolean', label: 'Active', help: 'Set active to false to hide the Account Tag without removing it.' },
       country_id: { type: 'many2one', relation: 'res.country', label: 'Country', help: 'Country for which this tag is available, when applied on taxes.' },
