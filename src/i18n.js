@@ -3447,6 +3447,7 @@ const ar = {
   'United Arab Emirates': 'الإمارات العربية المتحدة',
   'UAE VAT 201': 'إقرار ضريبة القيمة المضافة الإماراتي (201)',
   'Report Grid': 'شبكة التقرير',
+  'A storno reversal must keep the taxes and tax grids of the entry it reverses': 'يجب أن يحتفظ العكس السالب (ستورنو) بضرائب وشبكات ضريبة القيد الذي يعكسه',
   'A 100% price-included tax must be the only tax on its line': 'الضريبة المضمّنة في السعر بنسبة 100% يجب أن تكون الضريبة الوحيدة على البند',
   'A 100% price-included tax must book exactly 100% of the price': 'الضريبة المضمّنة في السعر بنسبة 100% يجب أن تقيّد 100% من السعر بالضبط',
   'The report grid of a tax tag cannot be changed': 'لا يمكن تغيير شبكة التقرير لوسم ضريبي',

@@ -174,7 +174,21 @@ export function resolveCompanyAccount(db, accountId, companyId) {
 }
 
 /** Verify storno provenance from the linked posted source and validate reversal lines. */
-export function validStornoMove(db, move) {
+/** Tax reporting a storno line must keep from its source line (signed bases negate, as `reverseEntry` builds them). */
+const stornoTaxKey = (line, negateBase) => JSON.stringify([
+  line.tax_id ?? null, line.tax_repartition_line_id ?? null, line.group_tax_id ?? null, line.tax_side ?? null, line.tax_name ?? null,
+  [...(line.tax_tag_ids ?? [])].sort((x, y) => x - y), line.use_in_tax_closing ?? null, line.tax_zero_base ?? null,
+  Boolean(line.tax_grid_base), Boolean(line.tax_grid_release), Boolean(line.tax_zero), Boolean(line.tax_base_signed),
+  negateBase && (line.tax_zero || line.tax_base_signed) ? -(Number(line.tax_base) || 0) : Number(line.tax_base) || 0,
+]);
+
+export const STORNO_TAX_MISMATCH = 'A storno reversal must keep the taxes and tax grids of the entry it reverses';
+
+/** A journal-entry storno whose amounts mirror its source but whose tax reporting was changed. */
+export const stornoTaxMismatch = (db, move) => move?.move_type === 'entry'
+  && validStornoMove(db, move, { taxes: false }) && !validStornoMove(db, move);
+
+export function validStornoMove(db, move, { taxes = true } = {}) {
   if (!move?.is_storno || !move?.reversed_entry_id) return false;
   const source = read(db, 'account.move', move.reversed_entry_id);
   const expected = { entry: 'entry', out_refund: 'out_invoice', in_refund: 'in_invoice' };
@@ -201,6 +215,7 @@ export function validStornoMove(db, move) {
         && Math.abs((Number(line.credit) || 0) - (-(Number(s.credit) || 0))) < 1e-6
         && (s.currency_id ?? null) === (line.currency_id ?? null)
         && Math.abs((Number(line.amount_currency) || 0) - (s.currency_id ? -(Number(s.amount_currency) || 0) : 0)) < 1e-6
+        && (!taxes || stornoTaxKey(s, true) === stornoTaxKey(line, false))
       );
       if (idx === -1) return false;
       remaining.splice(idx, 1);

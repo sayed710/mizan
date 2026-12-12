@@ -600,3 +600,34 @@ test('UAE-1 review 10: a storno reversal whose tax grids were changed does not p
   const posted = (ctx.db.records['account.move'] ?? []).filter((m) => m.state === 'posted' && m.reversed_entry_id === r.id);
   assert.ok(!posted.some((m) => m.line_ids.some((l) => (l.tax_tag_ids ?? []).includes(wrongGrid))));
 });
+
+/** Post `lines` as a manual entry, schedule its storno reversal, apply `tamper` to the draft lines, auto-post; returns the reversal. */
+function stornoOf(ctx, lines, tamper = (l) => l) {
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { account_storno: true });
+  const id = manualEntry(ctx, '2026-01-28', lines);
+  const rev = reverseEntry(ctx.db, read(ctx.db, 'account.move', id), { date: '2026-01-30', scheduled: true });
+  const draft = read(rev.db, 'account.move', rev.id);
+  const tampered = draft.line_ids.map(tamper);
+  ctx.db = JSON.stringify(tampered) === JSON.stringify(draft.line_ids) ? rev.db : write(rev.db, 'account.move', rev.id, { line_ids: tampered });
+  ctx.db = postAutoPostMoves(ctx.db, '2026-01-30', { onError: () => {} });
+  return read(ctx.db, 'account.move', rev.id);
+}
+
+test('UAE-1 review 11: storno reversals keep VAT201 tax flags and adjustment boxes of their source', () => {
+  // A taxed VAT line: an unedited reversal cancels its box; a changed zero-tax flag cannot post.
+  const vatLine = (ctx) => [[accountId(ctx, '251000'), 0, 5, { tax_name: '5% DU', tax_side: 'sale', tax_tag_ids: [gridTag(ctx, 'VAT201 1b Tax')] }], [accountId(ctx, '121000'), 5, 0]];
+  let ctx = uaeCompany();
+  assert.equal(stornoOf(ctx, vatLine(ctx)).state, 'posted');
+  assert.equal(boxesOf(ctx.db, ctx.co)['1b'].tax, 0);
+  ctx = uaeCompany();
+  assert.notEqual(stornoOf(ctx, vatLine(ctx), (l) => (l.tax_name ? { ...l, tax_zero: true } : l)).state, 'posted');
+  // A manual adjustment: unchanged it reverses in its own box; with another adjustment grid it cannot post.
+  const adjustment = (ctx) => [[accountId(ctx, '251000'), 7, 0, { tax_tag_ids: [gridTag(ctx, 'VAT201 1b Adjustment')] }], [accountId(ctx, '121000'), 0, 7]];
+  ctx = uaeCompany();
+  assert.equal(stornoOf(ctx, adjustment(ctx)).state, 'posted');
+  assert.equal(boxesOf(ctx.db, ctx.co)['1b'].adjustment, 0);
+  ctx = uaeCompany();
+  const other = gridTag(ctx, 'VAT201 1a Adjustment');
+  assert.notEqual(stornoOf(ctx, adjustment(ctx), (l) => ((l.tax_tag_ids ?? []).length ? { ...l, tax_tag_ids: [other] } : l)).state, 'posted');
+  assert.throws(() => postMove(ctx.db, search(ctx.db, 'account.move').find((m) => m.is_storno && m.state === 'draft').id), /must keep the taxes and tax grids/);
+});

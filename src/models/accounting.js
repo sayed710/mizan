@@ -29,7 +29,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
 import { unreconcileLedgerItems } from './glReconcile.js';
@@ -1237,7 +1237,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
       const account = read(db, 'account.account', line.account_id);
       return account && !accountInCompany(account, r.company_id ?? 1);
     })) throw new Error('Journal account belongs to another company');
-    if (badLineSign(r.line_ids) && !validStornoMove(db, r)) throw new Error('Debits and credits cannot be negative');
+    if (badLineSign(r.line_ids) && !validStornoMove(db, r)) throw new Error(stornoTaxMismatch(db, r) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative');
     const companyCurrency = companyCurrencyRecord(db, r.company_id);
     if (badCurrencyAmountSign(r.line_ids, companyCurrency)) throw new Error(CURRENCY_AMOUNT_SIGN_ERROR);
     if (!isBalanced(r.line_ids, companyCurrency)) throw new Error((r.line_ids ?? []).length ? 'The entry is not balanced.' : "Even magicians can't post nothing!");
@@ -2926,33 +2926,11 @@ function groupTaxLineError(db, move, before) {
     ? null : 'Originator group of taxes must match the group tax that produced the tax line';
 }
 
-/** Tax metadata a storno line must keep from its source line (signed bases negate, as `reverseEntry` builds them). */
-const stornoTaxKey = (line, negateBase) => JSON.stringify([
-  line.tax_id ?? null, line.tax_repartition_line_id ?? null, line.group_tax_id ?? null, line.tax_side ?? null,
-  [...(line.tax_tag_ids ?? [])].sort((x, y) => x - y), line.use_in_tax_closing ?? null, line.tax_zero_base ?? null,
-  Boolean(line.tax_grid_base), negateBase && (line.tax_zero || line.tax_base_signed) ? -(Number(line.tax_base) || 0) : Number(line.tax_base) || 0,
-]);
-
-/** A valid storno reversal whose lines also carry their source lines' exact tax metadata (grids, taxes, closing flag, bases). */
-function stornoMirrorsSourceTaxes(db, move) {
-  if (!validStornoMove(db, move) || move.move_type !== 'entry') return false;
-  const remaining = [...(read(db, 'account.move', move.reversed_entry_id)?.line_ids ?? [])];
-  return move.line_ids.every((line) => {
-    const idx = remaining.findIndex((s) => s.account_id === line.account_id
-      && Math.abs((Number(line.debit) || 0) + (Number(s.debit) || 0)) < 1e-6
-      && Math.abs((Number(line.credit) || 0) + (Number(s.credit) || 0)) < 1e-6
-      && stornoTaxKey(s, true) === stornoTaxKey(line, false));
-    if (idx < 0) return false;
-    remaining.splice(idx, 1);
-    return true;
-  });
-}
-
 function computeEntryTaxLines(lines = [], move = {}, db = null) {
   if (!db || !Array.isArray(lines)) return lines;
   // A verified storno reversal mirrors its posted source line by line (tax splits included, negated), so recomputing
   // its taxes would only re-orient those negative amounts.
-  if (stornoMirrorsSourceTaxes(db, { ...move, line_ids: lines })) return lines;
+  if (move.move_type === 'entry' && validStornoMove(db, { ...move, line_ids: lines })) return lines;
 
   const companyId = move.company_id ?? db?.settings?.current_company_id ?? 1;
   const companyCurrencyRec = companyCurrencyRecord(db, companyId);
@@ -6774,7 +6752,7 @@ export const accountingModels = {
       if (groupTaxError) return groupTaxError;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
-      return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
+      return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? (stornoTaxMismatch(db, after) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative') : null)
         ?? (after.state === 'posted' && badCurrencyAmountSign(after.line_ids, findCompanyCurrencyRecord(db, after.company_id)) ? CURRENCY_AMOUNT_SIGN_ERROR : null);
     },
     invariant: (db, after, before, stored, ctx) => {
