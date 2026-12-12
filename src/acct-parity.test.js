@@ -9,11 +9,14 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
-import { creditNote, postMove, registerPayment, residual, statusInPayment } from './models/accounting.js';
+import { creditNote, postMove, registerPayment, residual, reverseEntries, statusInPayment } from './models/accounting.js';
+import { trialBalance } from './models/reports.js';
+import { taxReport } from './models/finance.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 
-const A = JSON.parse(readFileSync(new URL('./fixtures/odoo-parity/batchA.json', import.meta.url), 'utf8')).scenarios;
+const BATCH_A = JSON.parse(readFileSync(new URL('./fixtures/odoo-parity/batchA.json', import.meta.url), 'utf8'));
+const A = BATCH_A.scenarios;
 
 const ODOO_ROLE = {
   '150100': 'receivable', '220100': 'payable', '220300': 'output', '151100': 'input', '500100': 'income', '424800': 'expense',
@@ -161,6 +164,10 @@ test('parity A12: a manual entry and its reversal equal Odoo', () => {
     line_ids: [{ account_id: expense, debit: 300, credit: 0, name: 'Cost' }, { account_id: cash, debit: 0, credit: 300, name: 'Cost' }] });
   ctx.db = postMove(r.db, r.id);
   assert.deepEqual(mizanLines(ctx, r.id), odooLines(A.A12.entry));
+  const reversed = reverseEntries(ctx.db, [r.id], { date: '2026-01-31' });
+  ctx.db = reversed.db;
+  assert.equal(read(ctx.db, 'account.move', reversed.ids[0]).date, A.A12.reversal.date);
+  assert.deepEqual(mizanLines(ctx, reversed.ids[0]), odooLines(A.A12.reversal));
 });
 
 test('parity A11: cash-basis VAT moves the paid share from the transition account to output VAT', () => {
@@ -190,3 +197,75 @@ test('parity A8: a USD invoice paid at a lower rate books Odoo\'s exchange loss'
   assert.deepEqual(net, want);
   assert.equal(residual(read(ctx.db, 'account.move', id), ctx.db), 0);
 });
+
+/** Every batch A scenario in one company, in the order and on the dates they were captured in Odoo. */
+function batchA(ctx) {
+  const usd = ctx.db.records['res.currency'].find((c) => c.name === 'USD');
+  const egp = read(ctx.db, 'res.company', ctx.co).currency_id;
+  ctx.db = write(ctx.db, 'res.currency', egp, { rate_ids: [{ date: '2026-01-01', rate: 50, company_id: null }, { date: '2026-02-01', rate: 48, company_id: null }] });
+  const a1 = post(ctx, 'out_invoice', '2026-01-10', 1000);
+  post(ctx, 'in_invoice', '2026-01-11', 500);
+  const a6 = post(ctx, 'out_invoice', '2026-01-12', 900);
+  const a7 = post(ctx, 'out_invoice', '2026-01-13', 1000);
+  post(ctx, 'out_invoice', '2026-01-14', 1000, { invoice_payment_term_id: ctx.term('30% Now, Balance 60 Days') });
+  const a10 = post(ctx, 'out_invoice', '2026-01-15', 1000, { invoice_payment_term_id: ctx.term('2/7 Net 30') });
+  const a8 = post(ctx, 'out_invoice', '2026-01-16', 1000, { currency_id: usd.id }, '0% Exports');
+  const a11 = post(ctx, 'out_invoice', '2026-01-17', 1000, {}, 'VAT 14% (Cash Basis)');
+  const company = read(ctx.db, 'res.company', ctx.co);
+  const expense = search(ctx.db, 'account.account').find((a) => a.company_id === ctx.co && a.account_type === 'expense').id;
+  const entry = create(ctx.db, 'account.move', { move_type: 'entry', date: '2026-01-18', company_id: ctx.co, journal_id: company.default_general_journal_id,
+    line_ids: [{ account_id: expense, debit: 300, credit: 0, name: 'Cost' }, { account_id: ctx.bank.default_account_id, debit: 0, credit: 300, name: 'Cost' }] });
+  ctx.db = postMove(entry.db, entry.id);
+  ctx.db = reverseEntries(ctx.db, [entry.id], { date: '2026-01-31' }).db;
+  pay(ctx, a1, 1140, '2026-01-20');
+  pay(ctx, a6, 600, '2026-01-20');
+  pay(ctx, a6, 426, '2026-01-25');
+  pay(ctx, a10, 1117.2, '2026-01-20');
+  const cn = creditNote(ctx.db, read(ctx.db, 'account.move', a7), { date: '2026-01-21', post: true });
+  ctx.db = cn.db ?? cn;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === a7 && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+  pay(ctx, a11, 570, '2026-01-22');
+  const r = registerPayment(ctx.db, read(ctx.db, 'account.move', a8), { amount: '1000', date: '2026-02-10', journal_id: ctx.bank.id, currency_id: usd.id });
+  ctx.db = r.db ?? r;
+}
+
+/** Odoo's report lines that name an account, as balance per role (balance sheet sign: debit positive). */
+function odooReportRoles(date) {
+  const { pl, bs } = BATCH_A.reports[date];
+  const roles = {};
+  const add = (lines, sign) => {
+    for (const [name, amount] of lines) {
+      const code = /^(\d{6}) /.exec(name)?.[1];
+      if (!code || !ODOO_ROLE[code]) continue;
+      const role = ODOO_ROLE[code];
+      roles[role] = Math.round(((roles[role] ?? 0) + sign * amount) * 100) / 100;
+    }
+  };
+  add(pl.lines.filter(([n]) => /^5/.test(n)), -1);
+  add(pl.lines.filter(([n]) => /^4/.test(n)), 1);
+  const liability = bs.lines.findIndex(([n]) => n === 'LIABILITIES');
+  add(bs.lines.slice(0, liability), 1);
+  add(bs.lines.slice(liability), -1);
+  return roles;
+}
+
+for (const date of ['2026-01-31', '2026-02-28']) {
+  test(`parity batch A reports: trial balance by role and the VAT return at ${date} equal Odoo`, () => {
+    const ctx = egCompany();
+    batchA(ctx);
+    // Reports convert to the active company's currency, as Odoo's do.
+    ctx.db = { ...ctx.db, settings: { ...ctx.db.settings, current_company_id: ctx.co } };
+    const { rows } = trialBalance(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
+    const mizan = {};
+    for (const row of rows) {
+      const r = role(ctx, row.account.id);
+      const end = Math.round((row.initial + row.debit - row.credit) * 100) / 100;
+      if (end) mizan[r] = Math.round(((mizan[r] ?? 0) + end) * 100) / 100;
+    }
+    assert.deepEqual(Object.fromEntries(Object.entries(mizan).sort()), Object.fromEntries(Object.entries(odooReportRoles(date)).sort()));
+    const vat = taxReport(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
+    const odooTax = Object.fromEntries(BATCH_A.reports[date].tax.lines.map(([name, base, tax]) => [name.split('.')[0], { base, tax }]));
+    assert.deepEqual([vat.output, vat.input, vat.payable], [odooTax['11'].tax, odooTax['12'].tax, odooTax['13'].tax]);
+  });
+}
