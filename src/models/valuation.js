@@ -105,6 +105,20 @@ function valuationAccounts(db, p, company) {
 }
 
 /** Post a layer once; periodic valuation creates no entry, and opening layers are posted when they are opened. */
+/**
+ * Posted valuation layers of the customer delivery that a return layer reverses (same product and sale line).
+ * Source pickings and layers are read from `sourceDb`, so sync can resolve them from the stored state only.
+ */
+export function returnSourceLayers(db, layer, sourceDb = db) {
+  const picking = layer?.picking_id && read(db, 'stock.picking', layer.picking_id);
+  const original = picking?.return_of && read(sourceDb, 'stock.picking', picking.return_of);
+  if (layer?.kind !== 'in' || original?.picking_type !== 'outgoing' || !original.sale_id) return [];
+  const company = layer.company_id ?? 1;
+  return (sourceDb.records['stock.valuation.layer'] ?? []).filter((source) => source.picking_id === original.id
+    && source.product_id === layer.product_id && (source.company_id ?? 1) === company && source.move_id
+    && !(layer.so_line != null && source.so_line != null && layer.so_line !== source.so_line));
+}
+
 export function postValuation(db, layerId, counterpartRole) {
   const l = read(db, 'stock.valuation.layer', layerId);
   if (!l) throw new Error('Valuation layer not found');
@@ -122,14 +136,11 @@ export function postValuation(db, layerId, counterpartRole) {
   if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
   // A customer return reverses the counterpart actually booked by its original delivery.
   const returnAccounts = new Map();
-  if (angloSaxon && l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id) {
-    for (const source of db.records['stock.valuation.layer'] ?? []) {
-      if (source.picking_id !== original.id || source.product_id !== l.product_id || (source.company_id ?? 1) !== compId
-        || (l.so_line != null && source.so_line != null && l.so_line !== source.so_line) || !source.move_id) continue;
-      const entry = read(db, 'account.move', source.move_id);
-      const target = (entry?.line_ids ?? []).find((item) => (Number(item.debit) || 0) - (Number(item.credit) || 0) > 0);
-      if (target?.account_id) returnAccounts.set(target.account_id, (returnAccounts.get(target.account_id) ?? 0) + Math.abs(Number(source.value) || 0));
-    }
+  const sources = angloSaxon ? returnSourceLayers(db, l) : [];
+  for (const source of sources) {
+    const entry = read(db, 'account.move', source.move_id);
+    const target = (entry?.line_ids ?? []).find((item) => (Number(item.debit) || 0) - (Number(item.credit) || 0) > 0);
+    if (target?.account_id) returnAccounts.set(target.account_id, (returnAccounts.get(target.account_id) ?? 0) + Math.abs(Number(source.value) || 0));
   }
   if (angloSaxon && !returnAccounts.size && resolveStockAccount(db, p, 'output', compId).error) throw new Error('Configure a Stock Interim (Delivered) account for anglo-saxon accounting');
   const { account: valuation, journal } = valuationAccounts(db, p, compId);
@@ -150,7 +161,9 @@ export function postValuation(db, layerId, counterpartRole) {
   const shares = accounts.length ? allocateCents(Math.abs(totalCounterpart), accounts.map(([, weight]) => weight)) : [];
   const counterpartLines = accounts.length ? accounts.map(([id], index) => line(id, Math.sign(totalCounterpart) * shares[index])) : [line(counterpart, totalCounterpart)];
   const lines = [line(valuation, l.value), ...counterpartLines, ...(diff ? [line(stockAccount(db, p, 'price_difference', compId), diff)] : [])];
-  const entry = postEntry(db, { journal, company: compId, date: l.date, ref: l.reference || l.description, lines });
+  // The original delivery entries justify reusing an interim account archived since.
+  const archivedOriginIds = returnAccounts.size ? sources.map((source) => source.move_id) : [];
+  const entry = postEntry(db, { journal, company: compId, date: l.date, ref: l.reference || l.description, lines, archivedOriginIds });
   return write(entry.db, 'stock.valuation.layer', l.id, { move_id: entry.id });
 }
 

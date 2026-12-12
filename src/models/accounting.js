@@ -963,10 +963,11 @@ export function postAutoPostMoves(db, at = today(), { onError = null } = {}) {
       .filter(({ move, date }) => date <= at && (!move.auto_post_until || date <= move.auto_post_until))
       .sort((a, b) => a.date.localeCompare(b.date) || a.move.id - b.move.id);
     if (!due.length) break;
-    for (const { move } of due) {
-      attempted.add(move.id);
-      next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
-    }
+    // One at a time: a recurrence spawned by this posting may be due before the rest (sync replays this order).
+    // ponytail: rescans drafts per posting; batch by date if catch-up runs get large.
+    const { move } = due[0];
+    attempted.add(move.id);
+    next = attemptAutoPostMove(next, move.id, onError, { anonymous: true });
   }
   return next;
 }

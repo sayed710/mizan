@@ -46,7 +46,8 @@ function layerTotals(db, line, move, link) {
     pool.qty -= number(layer.quantity);
     pool.value -= number(layer.value);
     accounts.set(accountId, pool);
-    chunks.push({ qty: -number(layer.quantity), value: -number(layer.value), account: accountId });
+    chunks.push({ qty: -number(layer.quantity), value: -number(layer.value), account: accountId,
+      picking: picking.id, source: picking.return_of ?? null, shared: layer.so_line == null });
     qty -= number(layer.quantity);
     if (layer.so_line == null) legacyQty -= number(layer.quantity);
     else indexedQty -= number(layer.quantity);
@@ -55,20 +56,25 @@ function layerTotals(db, line, move, link) {
   return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts, chunks };
 }
 
-/** Delivered units in delivery order; a return removes the most recently delivered units. */
+/** Delivered units in delivery order; a return removes units from the delivery it returns, newest first. */
 function deliveredUnits(chunks) {
   const open = [];
+  const remove = (qty, matches) => {
+    for (let i = open.length - 1; i >= 0 && qty > 1e-9; i -= 1) {
+      const chunk = open[i];
+      if (!matches(chunk)) continue;
+      const part = Math.min(qty, chunk.qty);
+      chunk.value -= chunk.value * part / chunk.qty;
+      chunk.qty -= part;
+      qty -= part;
+      if (chunk.qty <= 1e-9) open.splice(i, 1);
+    }
+    return qty;
+  };
   for (const chunk of chunks) {
     if (chunk.qty > 0) { open.push({ ...chunk }); continue; }
-    let qty = -chunk.qty;
-    while (qty > 0 && open.length) {
-      const last = open.at(-1);
-      const part = Math.min(qty, last.qty);
-      last.value -= last.value * part / last.qty;
-      last.qty -= part;
-      qty -= part;
-      if (last.qty <= 1e-9) open.pop();
-    }
+    const left = remove(-chunk.qty, (item) => item.picking === chunk.source);
+    remove(left, () => true);
   }
   return open;
 }
@@ -152,9 +158,17 @@ function costBreakdown(db, invoiceLine, move) {
     : Math.max(0, delivered.qty - usedAfterOld);
   const take = Math.min(eligible, remainingQty);
   // Provisional cost differences remain in interim; they do not change later layer costs.
-  const taken = takeUnits(delivered.chunks, Math.max(0, delivered.qty - remainingQty), take);
-  return { unitCost: (taken.amount + (eligible - take) * current) / invoiceQuantity,
-    deliveredAmount: taken.amount, accounts: taken.accounts };
+  // Invoices use line-specific deliveries before the shared legacy pool, as remainingQty assumes.
+  const indexedLeft = Math.max(0, delivered.indexedQty - usedAfterOld);
+  const fromIndexed = takeUnits(delivered.chunks.filter((chunk) => !chunk.shared), delivered.indexedQty - indexedLeft, Math.min(take, indexedLeft));
+  const fromShared = takeUnits(delivered.chunks.filter((chunk) => chunk.shared), Math.min(delivered.legacyQty, sharedUsed), take - Math.min(take, indexedLeft));
+  const accounts = new Map(fromIndexed.accounts);
+  for (const [id, pool] of fromShared.accounts) {
+    const prior = accounts.get(id) ?? { qty: 0, value: 0 };
+    accounts.set(id, { qty: prior.qty + pool.qty, value: prior.value + pool.value });
+  }
+  const deliveredAmount = fromIndexed.amount + fromShared.amount;
+  return { unitCost: (deliveredAmount + (eligible - take) * current) / invoiceQuantity, deliveredAmount, accounts };
 }
 
 /** Company-currency cost per invoice unit; stock and invoice UoMs may differ. Mizan has no phantom-kit BoM. */

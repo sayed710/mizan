@@ -1,6 +1,7 @@
 import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
+import { returnSourceLayers } from './models/valuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -1005,6 +1006,13 @@ function pairedChangePeriodAdjustments(seen, original, rec, changed) {
  * Authorize archived-account origins for automatic entries only when the diff matches Move to Account
  * (opposite-side transfer with partial reconciliation on reconcilable accounts) or a paired Change Period run.
  */
+/** A new customer-return valuation entry may reuse accounts of the stored delivery entries it reverses. */
+function returnValuationOrigins(seen, original, move) {
+  const layer = (seen.records['stock.valuation.layer'] ?? []).find((item) => item.move_id === move.id);
+  if (!layer || !read(seen, 'res.company', layer.company_id ?? 1)?.anglo_saxon_accounting) return [];
+  return returnSourceLayers(seen, layer, original).map((source) => source.move_id);
+}
+
 function verifiedAutomaticEntryOrigins(seen, original, rec, changed) {
   const sourceIds = rec?.automatic_entry_source_move_ids;
   if (!Array.isArray(sourceIds) || !sourceIds.length) return [];
@@ -1490,6 +1498,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       ...(settlementOrigins.get(rec.id) ?? []),
       // Move to Account / Change Period entries may book on a source account archived since only when verified against the workflow.
       ...(!before ? verifiedAutomaticEntryOrigins(seen, db, rec, changed) : []),
+      ...(!before ? returnValuationOrigins(seen, db, rec) : []),
       ...((seen.records['account.fiscal.year'] ?? []).filter((y) => y.opening_move_id === rec.id).map((y) => y.closing_move_id)),
     ].filter(Number.isInteger) : [];
     const includeCashBasisTargets = model === 'account.move' && Boolean(rec.cash_basis_origin_move_id);

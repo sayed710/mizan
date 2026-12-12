@@ -796,3 +796,64 @@ test('scheduler posting two partial invoices for one line validates in posting o
   const synced = applyDiff(draft, diffDb(draft, posted));
   assert.deepEqual([read(synced, 'account.move', first.id).state, read(synced, 'account.move', second.id).state], ['posted', 'posted']);
 });
+
+test('returning an earlier shipment leaves the later shipment cost for the next invoice', () => {
+  const { db, line, move } = fixture();
+  db.records['stock.picking'].push({ id: 2, sale_id: 1, state: 'done', picking_type: 'outgoing' }, { id: 3, sale_id: 1, state: 'done', picking_type: 'incoming', return_of: 1 });
+  db.records['stock.valuation.layer'] = [
+    { id: 1, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -1, value: -50 },
+    { id: 2, company_id: 1, product_id: 1, picking_id: 2, so_line: 0, kind: 'out', quantity: -1, value: -100 },
+    { id: 3, company_id: 1, product_id: 1, picking_id: 3, so_line: 0, kind: 'in', quantity: 1, value: 50 },
+  ];
+  line.qty = 1;
+  assert.equal(cogsLinesFor(db, move).find((entry) => entry.cogs_role === 'expense').debit, 100);
+});
+
+test('an older shared delivery and a newer line delivery are each costed once across two lines', () => {
+  const { db, line, move } = fixture();
+  db.records['stock.valuation.layer'] = [
+    { id: 1, company_id: 1, product_id: 1, picking_id: 1, kind: 'out', quantity: -1, value: -10 },
+    { id: 2, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -1, value: -30 },
+  ];
+  db.records['sale.order'][0].order_line.push({ product_id: 1, sale_line_key: 'two' });
+  move.invoice_line_ids = [{ ...line, qty: 1 }, { ...line, line_id: 'second', sale_line_key: 'two', qty: 1 }];
+  assert.deepEqual(cogsLinesFor(db, move).filter((entry) => entry.cogs_role === 'expense').map((entry) => entry.debit), [30, 10]);
+});
+
+test('catch-up posting costs a spawned recurrence before a later due invoice, also through sync', () => {
+  const f = postingFixture();
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  db = write(db, 'product', f.product, { cost: 25, standard_price: 25 });
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const first = search(db, 'account.move').find((move) => move.sale_id === f.sale);
+  const lines = first.invoice_line_ids.map((line) => ({ ...line, qty: 2 }));
+  db = write(db, 'account.move', first.id, { invoice_line_ids: lines, invoice_date: '2026-01-10', auto_post: 'monthly', auto_post_until: '2026-02-28' });
+  const { id: _id, name: _name, ...copy } = read(db, 'account.move', first.id);
+  const later = create(db, 'account.move', { ...copy, auto_post: 'at_date', auto_post_until: null, invoice_line_ids: lines.map(({ id: _lineId, line_id: _key, ...line }) => line), invoice_date: '2026-02-15' });
+  const draft = later.db;
+  const posted = postAutoPostMoves(draft, '2026-02-28');
+  const recurrence = search(posted, 'account.move').find((move) => move.sale_id === f.sale && move.invoice_date === '2026-02-10');
+  assert.ok(recurrence, 'monthly recurrence was generated');
+  const expense = (id) => read(posted, 'account.move', id).line_ids.find((line) => line.cogs_role === 'expense')?.debit;
+  assert.deepEqual([expense(first.id), expense(recurrence.id), expense(later.id)], [20, 20, 50]);
+  const synced = applyDiff(draft, diffDb(draft, posted));
+  assert.equal(read(synced, 'account.move', later.id).state, 'posted');
+});
+
+test('return reuses the original delivery account after it is archived, locally and through sync', () => {
+  const f = postingFixture();
+  const output = read(f.db, 'res.company', 1).account_stock_output_id;
+  let db = run(f.db, 'stock.picking', f.pick, 'Validate');
+  db = run(db, 'sale.order', f.sale, 'Create Invoice');
+  const invoice = search(db, 'account.move').find((move) => move.sale_id === f.sale);
+  db = postMove(db, invoice.id);
+  const account = create(db, 'account.account', { code: '119988', name: 'Replacement output', account_type: 'asset_current', company_id: 1, reconcile: true });
+  db = write(account.db, 'res.company', 1, { account_stock_output_id: account.id });
+  db = write(db, 'account.account', output, { active: false });
+  db = run(db, 'stock.picking', f.pick, 'Return');
+  const picking = search(db, 'stock.picking').find((item) => item.return_of === f.pick);
+  const returned = run(db, 'stock.picking', picking.id, 'Validate');
+  const layer = search(returned, 'stock.valuation.layer').find((item) => item.picking_id === picking.id);
+  assert.equal(read(returned, 'account.move', layer.move_id).line_ids.find((line) => line.credit > 0).account_id, output);
+  assert.equal(read(applyDiff(db, diffDb(db, returned), { isAdmin: true }), 'stock.picking', picking.id).state, 'done');
+});
