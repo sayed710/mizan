@@ -1,0 +1,184 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
+
+import { seed } from './seed.js';
+import { create, read, search, write } from './orm.js';
+import { postMove, resetMove } from './models/accounting.js';
+import { models } from './models/index.js';
+import { createCompany } from './models/company.js';
+import { countryIdFor, stateIdFor } from './models/country.js';
+import { taxBoxItems, taxReturnBoxes } from './models/taxExport.js';
+import { taxReport } from './models/finance.js';
+import { diffDb, applyDiff } from './sync.js';
+import { migrate } from './migrations.js';
+
+const golden = JSON.parse(readFileSync(new URL('./fixtures/odoo-parity/uae.json', import.meta.url), 'utf8'));
+
+/** Role of an Odoo golden account code, so Mizan's own codes can be compared. */
+const ODOO_ROLE = { '150100': 'receivable', '230100': 'payable', '220200': 'output', '151100': 'input', '151102': 'rc_input', '500100': 'income', '400100': 'expense' };
+
+function uaeCompany() {
+  let db = seed();
+  const aed = db.records['res.currency'].find((c) => c.name === 'AED');
+  db = write(db, 'res.currency', aed.id, { active: true });
+  const ae = countryIdFor(db, 'AE');
+  const res = createCompany(db, { name: 'Parity UAE LLC', chart_template: 'ae', currency_id: aed.id, country_id: ae, state_id: stateIdFor(db, 'DU', ae) });
+  db = res.db;
+  const co = res.id;
+  const code = (c) => search(db, 'account.account').find((a) => a.company_id === co && a.code === c)?.id;
+  const company = read(db, 'res.company', co);
+  const roles = {
+    [company.account_default_receivable_id]: 'receivable', [company.account_default_payable_id]: 'payable',
+    [code('251000')]: 'output', [code('131000')]: 'input', [code('131300')]: 'rc_input',
+  };
+  const tax = (use, name) => search(db, 'account.tax').find((t) => t.company_id === co && t.type_tax_use === use && t.name === name).id;
+  const partner = (vals) => { const r = create(db, 'res.partner', vals); db = r.db; return r.id; };
+  const us = countryIdFor(db, 'US');
+  const p = {
+    cust: partner({ name: 'UAE Cust Dubai', is_company: true, country_id: ae }),
+    custAZ: partner({ name: 'UAE Cust Abu Dhabi', is_company: true, country_id: ae }),
+    custX: partner({ name: 'Export Cust US', is_company: true, country_id: us }),
+    vend: partner({ name: 'UAE Vendor', is_company: true, country_id: ae }),
+    vendX: partner({ name: 'Foreign Service Vendor', is_company: true, country_id: us }),
+  };
+  return { get db() { return db; }, set db(v) { db = v; }, co, roles, tax, p, company };
+}
+
+function invoice(ctx, move_type, partner_id, date, price_unit, taxId) {
+  const line = models['account.move'].fields.invoice_line_ids.onchange(
+    { name: 'UAE Service', qty: 1, price_unit, tax_ids: [taxId] }, 'tax_ids', ctx.db, { move_type, company_id: ctx.co },
+  );
+  const r = create(ctx.db, 'account.move', { move_type, partner_id, invoice_date: date, date, company_id: ctx.co, invoice_line_ids: [line] });
+  return { id: r.id, db: r.db };
+}
+
+const CASES = {
+  U1: ['out_invoice', 'cust', ['sale', '5% DU']],
+  U2: ['out_invoice', 'custAZ', ['sale', '5% AZ']],
+  U3: ['out_invoice', 'custX', ['sale', '0%']],
+  U4: ['out_invoice', 'cust', ['sale', '0% EX']],
+  U5: ['in_invoice', 'vend', ['purchase', '5%']],
+  U6: ['in_invoice', 'vendX', ['purchase', '5% R C']],
+  U7: ['out_refund', 'cust', ['sale', '5% DU']],
+  U8: ['out_invoice', 'cust', ['sale', 'Out of Scope']],
+  U9: ['out_invoice', 'cust', ['sale', '0% EXT']],
+};
+
+function postAll(ctx) {
+  const ids = {};
+  for (const [key, [type, who, [use, name]]] of Object.entries(CASES)) {
+    const g = golden.moves[key];
+    const r = invoice(ctx, type, ctx.p[who], g.date, g.amount_untaxed, ctx.tax(use, name));
+    ctx.db = postMove(r.db, r.id);
+    ids[key] = r.id;
+  }
+  return ids;
+}
+
+/** Sorted [role, debit, credit] lines of a move; product lines are 'income' / 'expense'. */
+function roleLines(ctx, move) {
+  return move.line_ids.filter((l) => (l.debit || 0) || (l.credit || 0)).map((l) => {
+    const acc = read(ctx.db, 'account.account', l.account_id);
+    const role = ctx.roles[l.account_id] ?? (acc.account_type.startsWith('income') ? 'income' : acc.account_type.startsWith('expense') ? 'expense' : acc.code);
+    return [role, l.debit || 0, l.credit || 0];
+  }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+
+const PERIOD = (co) => ({ from: '2026-01-01', to: '2026-01-31', company_id: co });
+
+test('UAE-1: ae chart installs the FTA tax set with VAT201 grids and the ae_vat return template', () => {
+  const ctx = uaeCompany();
+  assert.equal(ctx.company.chart_template, 'ae');
+  assert.equal(ctx.company.tax_return_template, 'ae_vat');
+  assert.equal(read(ctx.db, 'account.tax', ctx.company.account_sale_tax_id).name, '5% DU');
+  assert.equal(read(ctx.db, 'account.tax', ctx.company.account_purchase_tax_id).name, '5%');
+  const names = search(ctx.db, 'account.tax').filter((t) => t.company_id === ctx.co && t.active !== false).map((t) => `${t.type_tax_use}|${t.name}`).sort();
+  const expected = golden.taxes.filter(([name]) => name !== '5% EX ONLY').map(([name, use]) => `${use}|${name}`).sort();
+  assert.deepEqual(names, expected);
+  const rc = read(ctx.db, 'account.tax', ctx.tax('purchase', '5% R C'));
+  assert.deepEqual(rc.invoice_repartition_line_ids.filter((r) => r.repartition_type === 'tax').map((r) => r.factor_percent), [100, -100]);
+  assert.equal(search(ctx.db, 'res.country.state').filter((s) => s.country_id === countryIdFor(ctx.db, 'AE')).length, 7);
+});
+
+test('UAE-1: U1-U9 entries and the January 2026 VAT201 equal Odoo 20', () => {
+  const ctx = uaeCompany();
+  const ids = postAll(ctx);
+  for (const [key, id] of Object.entries(ids)) {
+    const move = read(ctx.db, 'account.move', id);
+    const g = golden.moves[key];
+    assert.equal(move.amount_total, g.amount_total, `${key} total`);
+    assert.equal(move.amount_tax, g.amount_tax, `${key} tax`);
+    const want = g.lines.map(([codeOdoo, , d, c]) => [ODOO_ROLE[codeOdoo], d, c]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    assert.deepEqual(roleLines(ctx, move), want, `${key} lines`);
+  }
+  const { boxes, totals } = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  const byCode = Object.fromEntries(boxes.map((b) => [b.code, b]));
+  for (const [label, amount, vat] of golden.vat201_2026_01.lines) {
+    const code = label.split('.')[0];
+    assert.equal(byCode[code].base, amount ?? 0, `box ${code} amount`);
+    assert.equal(byCode[code].tax, vat ?? 0, `box ${code} VAT`);
+  }
+  assert.equal(totals.payable, byCode['14'].tax);
+  const drill = taxBoxItems(ctx.db, PERIOD(ctx.co), '1b');
+  assert.equal(drill.base, 800);
+  assert.equal(drill.tax, 40);
+  assert.equal(taxBoxItems(ctx.db, PERIOD(ctx.co), '3').tax, 60);
+});
+
+test('UAE-1: drafts, reset-to-draft and the other company stay out of the VAT201', () => {
+  const ctx = uaeCompany();
+  const draft = invoice(ctx, 'out_invoice', ctx.p.cust, '2026-01-11', 1000, ctx.tax('sale', '5% DU'));
+  ctx.db = draft.db;
+  const posted = invoice(ctx, 'out_invoice', ctx.p.cust, '2026-01-12', 2000, ctx.tax('sale', '5% DU'));
+  ctx.db = postMove(posted.db, posted.id);
+  // Egypt company 1 sale in the same month must not reach the UAE return.
+  const egVat = read(ctx.db, 'res.company', 1).account_sale_tax_id;
+  const eg = invoice({ db: ctx.db, co: 1 }, 'out_invoice', 1, '2026-01-12', 500, egVat);
+  ctx.db = postMove(eg.db, eg.id);
+  const box = (code) => taxReturnBoxes(ctx.db, PERIOD(ctx.co)).boxes.find((b) => b.code === code);
+  assert.deepEqual([box('1b').base, box('1b').tax], [2000, 100]);
+  assert.equal(taxReport(ctx.db, PERIOD(1)).output, 70);
+  assert.equal(taxReport(ctx.db, PERIOD(ctx.co)).output, 100);
+  const reset = resetMove(ctx.db, posted.id);
+  const resetDb = reset?.db ?? reset;
+  assert.deepEqual([taxReturnBoxes(resetDb, PERIOD(ctx.co)).boxes.find((b) => b.code === '1b').base], [0]);
+});
+
+test('UAE-1: posting through sync is accepted and a reverse-charge credit note nets boxes 3 and 10', () => {
+  const ctx = uaeCompany();
+  const bill = invoice(ctx, 'in_invoice', ctx.p.vendX, '2026-01-18', 1200, ctx.tax('purchase', '5% R C'));
+  const before = bill.db;
+  const after = postMove(bill.db, bill.id);
+  assert.doesNotThrow(() => applyDiff(before, diffDb(before, after), { isAdmin: true }));
+  ctx.db = after;
+  const refund = invoice(ctx, 'in_refund', ctx.p.vendX, '2026-01-25', 200, ctx.tax('purchase', '5% R C'));
+  ctx.db = postMove(refund.db, refund.id);
+  const byCode = Object.fromEntries(taxReturnBoxes(ctx.db, PERIOD(ctx.co)).boxes.map((b) => [b.code, b]));
+  assert.deepEqual([byCode['3'].base, byCode['3'].tax, byCode['10'].base, byCode['10'].tax, byCode['14'].tax], [1000, 50, 1000, 50, 0]);
+});
+
+test('UAE-1: choosing the UAE package activates AED as the company currency', () => {
+  let db = seed();
+  const created = createCompany(db, { name: 'Dubai Branch', chart_template: 'ae' });
+  db = created.db;
+  const aed = db.records['res.currency'].find((c) => c.name === 'AED');
+  assert.equal(aed.active, true);
+  assert.equal(read(db, 'res.company', created.id).currency_id, aed.id);
+  const plain = createCompany(db, { name: 'Plain Co' });
+  const switched = write(plain.db, 'res.company', plain.id, { chart_template: 'ae' });
+  const after = read(switched, 'res.company', plain.id);
+  assert.deepEqual([after.chart_template, after.tax_return_template, after.currency_id], ['ae', 'ae_vat', aed.id]);
+  assert.doesNotThrow(() => applyDiff(plain.db, diffDb(plain.db, switched), { isAdmin: true }));
+});
+
+test('UAE-1: migration 106 adds the emirates to an existing database', () => {
+  const db = seed();
+  const ae = countryIdFor(db, 'AE');
+  const stripped = { ...db, schema_version: 105, records: { ...db.records, 'res.country.state': db.records['res.country.state'].filter((s) => s.country_id !== ae) } };
+  const migrated = migrate(stripped);
+  assert.equal(migrated.records['res.country.state'].filter((s) => s.country_id === ae).length, 7);
+});

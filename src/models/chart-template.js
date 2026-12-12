@@ -5,10 +5,12 @@ import { defaultCashFlowActivity } from './reports.js';
 import { ensurePaymentMethods } from './paymentmethod.js';
 import { countryIdFor } from './country.js';
 import { ensureIndirectCashFlowTags, indirectTagIdsByName } from './cashFlowIndirect.js';
+import { UAE_GRID_NAMES, UAE_TAX_SPECS, uaeGrid } from './uaeTaxes.js';
 
 export const CHART_TEMPLATE_OPTIONS = [
   ['eg', 'Egypt (Standard)'],
   ['sa', 'Saudi Arabia (ZATCA)'],
+  ['ae', 'United Arab Emirates'],
   ['generic_coa', 'Generic Chart of Accounts'],
 ];
 
@@ -31,6 +33,16 @@ const CHART_TEMPLATE_CONFIG = {
     invoiceQr: 'zatca',
     includeStamp: false,
   },
+  ae: {
+    countryCode: 'AE',
+    vatRate: 5,
+    vatSaleName: '5% DU',
+    vatPurchaseName: '5%',
+    taxReturnTemplate: 'ae_vat',
+    includeStamp: false,
+    currencyCode: 'AED',
+    uae: true,
+  },
   generic_coa: {
     countryCode: null,
     vatRate: 15,
@@ -43,9 +55,18 @@ const CHART_TEMPLATE_CONFIG = {
 
 export const isValidChartTemplate = (code) => Object.hasOwn(CHART_TEMPLATE_CONFIG, code);
 
+/** The package's own currency, activated when needed (Odoo sets it when a chart loads on a company without entries). */
+export function templateCurrency(db, template) {
+  const code = CHART_TEMPLATE_CONFIG[template]?.currencyCode;
+  const currency = code && (db.records['res.currency'] ?? []).find((c) => c.name === code);
+  if (!currency) return { db, id: null };
+  return { db: currency.active === false ? write(db, 'res.currency', currency.id, { active: true }) : db, id: currency.id };
+}
+
 function templateTaxSpecs(template) {
   const cfg = CHART_TEMPLATE_CONFIG[template];
   if (!cfg) return [];
+  if (cfg.uae) return UAE_TAX_SPECS.map(({ name, type_tax_use }) => ({ name, type_tax_use }));
   const specs = [
     { name: cfg.vatSaleName, type_tax_use: 'sale' },
     { name: cfg.vatPurchaseName, type_tax_use: 'purchase' },
@@ -371,6 +392,8 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       tax('1% WH C D', 'purchase', -1, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
       tax('3% WH S D', 'purchase', -3, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
       tax('5% WH CB D', 'purchase', -5, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
+    } else if (cfg.uae) {
+      ({ vatSale, vatPurchase } = installUaeTaxes(cfg, { db: () => db, add, tax, installedByCode, companyId }));
     } else {
       vatSale = tax(cfg.vatSaleName, 'sale', cfg.vatRate, '251000');
       vatPurchase = tax(cfg.vatPurchaseName, 'purchase', cfg.vatRate, '131000');
@@ -440,6 +463,29 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
   };
 }
 
+/** UAE tax set with VAT201 grids on its repartition lines; returns the package default sale and purchase taxes. */
+function installUaeTaxes(cfg, { db, add, tax, installedByCode, companyId }) {
+  const aeCountryId = countryIdFor(db(), 'AE');
+  const gridIds = Object.fromEntries(UAE_GRID_NAMES.map((name) => {
+    const existing = (db().records['account.account.tag'] ?? []).find((t) => t.name === name && t.applicability === 'taxes' && t.country_id === aeCountryId);
+    return [name, existing ? existing.id : add('account.account.tag', { name, applicability: 'taxes', country_id: aeCountryId })];
+  }));
+  const rcInput = (db().records['account.account'] ?? []).find((a) => a.code === '131300' && a.company_id === companyId)?.id
+    ?? add('account.account', { code: '131300', name: 'Recoverable VAT (Reverse Charge)', account_type: 'asset_current', reconcile: false });
+  const roleAccount = { output: installedByCode['251000'], input: installedByCode['131000'], rc_input: rcInput };
+  const ids = {};
+  for (const spec of UAE_TAX_SPECS) {
+    const rows = [
+      { repartition_type: 'base', factor_percent: 100, account_id: null, tag_ids: spec.base.map((box) => gridIds[uaeGrid(box, 'base')]) },
+      ...spec.tax.map(([factor, role, box]) => ({ repartition_type: 'tax', factor_percent: factor, account_id: role ? roleAccount[role] : null, tag_ids: box ? [gridIds[uaeGrid(box, 'tax')]] : [] })),
+    ];
+    ids[`${spec.type_tax_use}|${spec.name}`] = tax(spec.name, spec.type_tax_use, spec.amount, null, {
+      invoice_label: spec.label, invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows,
+    });
+  }
+  return { vatSale: ids[`sale|${cfg.vatSaleName}`], vatPurchase: ids[`purchase|${cfg.vatPurchaseName}`] };
+}
+
 /**
  * Install or switch the fiscal localization chart template on `companyId` while no posted entries exist.
  */
@@ -457,11 +503,13 @@ export function installCompanyChartTemplate(db, companyId, template, { previousT
     bankCodePrefix: company.bank_account_code_prefix,
     cashCodePrefix: company.cash_account_code_prefix,
   });
+  const currency = templateCurrency(chart.db, template);
   const qrPatch = chart.invoiceQr !== undefined
     ? { invoice_qr: chart.invoiceQr }
     : (company.invoice_qr === 'zatca' ? { invoice_qr: null } : {});
-  const nextDb = write(chart.db, 'res.company', companyId, {
+  const nextDb = write(currency.db, 'res.company', companyId, {
     chart_template: template,
+    ...(currency.id ? { currency_id: currency.id } : {}),
     account_sale_tax_id: chart.vatSale,
     account_purchase_tax_id: chart.vatPurchase,
     tax_return_template: chart.taxReturnTemplate,

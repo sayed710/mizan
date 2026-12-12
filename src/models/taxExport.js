@@ -2,7 +2,7 @@
 import { read } from '../orm.js';
 import { toCsv } from '../csv.js';
 import { round } from '../money.js';
-import { isSelectableFiscalPosition, taxBaseTotal, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
+import { isSelectableFiscalPosition, taxBaseTotal, taxGridItems, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';
 
@@ -121,6 +121,42 @@ function buildTemplateBoxes(db, period, templateSpec, taxRows, totals) {
   });
 }
 
+/** Signed amount of one grid-mode box term list ([[grid name, sign]]) over grid contributions. */
+const gridTerms = (terms, contributions, column) => round((terms ?? []).reduce((sum, [name, sign]) => (
+  sum + sign * contributions.filter((c) => c.name === name).reduce((s, c) => s + (c[column] || 0), 0)
+), 0));
+
+/** Boxes of a grid-mode template (tax grids per detail box, totals as sums of earlier boxes). */
+function buildGridBoxes(db, period, templateSpec) {
+  const contributions = taxGridItems(db, period);
+  const done = new Map();
+  for (const spec of templateSpec.boxes) {
+    const total = (key) => (spec.sum ?? []).reduce((s, c) => s + done.get(c)[key], 0) - (spec.minus ?? []).reduce((s, c) => s + done.get(c)[key], 0);
+    done.set(spec.code, spec.sum
+      ? { code: spec.code, label: spec.label, base: spec.taxOnly ? 0 : round(total('base')), tax: round(total('tax')), kind: 'total' }
+      : { code: spec.code, label: spec.label, base: gridTerms(spec.base, contributions, 'base'), tax: gridTerms(spec.tax, contributions, 'tax'), kind: 'detail' });
+  }
+  return [...done.values()];
+}
+
+/** Journal items behind one grid-mode detail box; totals have no single grid, so they drill into nothing. */
+function gridBoxItems(db, period, templateSpec, code) {
+  const spec = templateSpec.boxes.find((b) => b.code === code);
+  if (!spec || spec.sum) return { items: [], tax: 0, base: 0 };
+  const signs = new Map([...(spec.base ?? []).map(([n, s]) => [`${n}|base`, s]), ...(spec.tax ?? []).map(([n, s]) => [`${n}|tax`, s])]);
+  const items = taxGridItems(db, period).flatMap(({ line, move, name, base, tax }) => {
+    const baseSign = signs.get(`${name}|base`) ?? 0;
+    const taxSign = signs.get(`${name}|tax`) ?? 0;
+    if (!(baseSign && base) && !(taxSign && tax)) return [];
+    return [{
+      move_id: line.move_id, move_name: line.move_name, date: line.date, taxable_supply_date: line.taxable_supply_date ?? null,
+      account_id: line.account_id, partner_id: line.partner_id ?? move?.partner_id ?? null, name: line.name,
+      base: round(baseSign * base), tax: round(taxSign * tax),
+    }];
+  });
+  return { items, tax: round(items.reduce((s, it) => s + it.tax, 0)), base: round(items.reduce((s, it) => s + it.base, 0)) };
+}
+
 /** Build structured return boxes and reconciled totals equal to `taxReport(db, period)`. */
 export function taxReturnBoxes(db, ret) {
   const period = taxReturnPeriod(db, ret);
@@ -128,9 +164,11 @@ export function taxReturnBoxes(db, ret) {
   const taxRows = taxesByTax(db, period);
   const template = resolveTaxReturnTemplate(db, ret);
   const spec = TAX_RETURN_TEMPLATES[template];
-  const boxes = spec.mode === 'boxes'
-    ? buildTemplateBoxes(db, period, spec, taxRows, totals)
-    : buildGenericBoxes(db, period, taxRows, totals);
+  const boxes = spec.mode === 'grids'
+    ? buildGridBoxes(db, period, spec)
+    : spec.mode === 'boxes'
+      ? buildTemplateBoxes(db, period, spec, taxRows, totals)
+      : buildGenericBoxes(db, period, taxRows, totals);
   const companies = db?.records?.['res.company'] ?? [];
   const explicitCompanyId = period.company_id !== undefined ? period.company_id : ret?.company_id;
   const resolvedCompanyId = explicitCompanyId !== undefined
@@ -151,6 +189,7 @@ export function taxBoxItems(db, ret, code) {
   const period = taxReturnPeriod(db, ret);
   const template = resolveTaxReturnTemplate(db, ret);
   const spec = TAX_RETURN_TEMPLATES[template];
+  if (spec.mode === 'grids') return gridBoxItems(db, period, spec, code);
   const allItems = taxItems(db, period);
 
   let matcher;

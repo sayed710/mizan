@@ -1,5 +1,5 @@
 import { accountCode, accountCompanyIds, accountInCompany, codeForUniqueness } from './account-company.js';
-import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate } from './chart-template.js';
+import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate, templateCurrency } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
@@ -800,6 +800,11 @@ export function createCompany(db, vals, legacyMain = false) {
   let next = db;
   const parent = vals.parent_id && record(next, 'res.company', vals.parent_id);
   let currencyId = parent ? parent.currency_id : (vals.currency_id ?? null);
+  if (!currencyId && vals.chart_template) {
+    const currency = templateCurrency(next, vals.chart_template);
+    next = currency.db;
+    currencyId = currency.id;
+  }
   if (!currencyId) {
     try {
       currencyId = companyCurrencyRecord(next, null)?.id;

@@ -311,10 +311,13 @@ function Ledger({ db, period, companyId, analyticAccountIds, groupByPartner = fa
 
 const partnerName = (db, id) => read(db, 'res.partner', id)?.name ?? '—';
 
+/** Box-based statutory return templates (side/scope boxes or tax-grid boxes), as opposed to the generic per-tax return. */
+const isStatutoryTaxTemplate = (key) => ['boxes', 'grids'].includes(TAX_RETURN_TEMPLATES[key]?.mode);
+
 export function resolveTaxReportTemplate(db, companyId, companies = null) {
   if (companyId && companyId !== 'all') {
     const template = resolveTaxReturnTemplate(db, { company_id: Number(companyId) });
-    return TAX_RETURN_TEMPLATES[template]?.mode === 'boxes' ? template : null;
+    return isStatutoryTaxTemplate(template) ? template : null;
   }
   const scopeCompanies = companies ?? (db.settings?.allowed_company_ids
     ? companiesOf(db).filter((c) => db.settings.allowed_company_ids.includes(c.id))
@@ -322,7 +325,7 @@ export function resolveTaxReportTemplate(db, companyId, companies = null) {
   const templates = new Set(scopeCompanies.map((c) => resolveTaxReturnTemplate(db, { company_id: c.id })));
   if (templates.size === 1) {
     const single = [...templates][0];
-    return TAX_RETURN_TEMPLATES[single]?.mode === 'boxes' ? single : null;
+    return isStatutoryTaxTemplate(single) ? single : null;
   }
   return null;
 }
@@ -415,7 +418,7 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
     );
   }
   const template = returnRecord?.tax_return_template;
-  const isStatutory = Boolean(template && Object.hasOwn(TAX_RETURN_TEMPLATES, template) && TAX_RETURN_TEMPLATES[template].mode === 'boxes');
+  const isStatutory = Boolean(template && Object.hasOwn(TAX_RETURN_TEMPLATES, template) && isStatutoryTaxTemplate(template));
   const variant = isStatutory ? template : 'generic';
   return (
     <div className="list-wrap">
@@ -547,7 +550,7 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
     const returnSpec = { ...effectivePeriod, tax_return_template: activeVariant };
     const { boxes } = taxReturnBoxes(db, returnSpec);
     const templateSpec = TAX_RETURN_TEMPLATES[activeVariant];
-    const payableCode = templateSpec?.boxes?.find((b) => b.kind === 'net_payable')?.code;
+    const payableCode = templateSpec?.boxes?.find((b) => b.kind === 'net_payable' || b.netPayable)?.code;
     return (
       <tbody>
         {boxes.map((b) => (

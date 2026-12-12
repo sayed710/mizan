@@ -2535,23 +2535,28 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
   return entries;
 }
 
-/** Tax grid amounts from tags on posted journal items. */
-export function taxesByGrid(db, period = {}) {
-  const rows = new Map();
+/** Per-line tax grid contributions of the period's journal items: { line, move, id, name, base, tax }. */
+export function taxGridItems(db, period = {}) {
   const moves = new Map((db.records['account.move'] ?? []).map((m) => [m.id, m]));
   const selectedTaxes = selectedTaxIdSet(db, period);
   const taxPeriod = taxPeriodWithDrafts(period);
   const items = period.tax_unit_id
     ? returnCompanies(db, period).flatMap((company_id) => journalItems(db, { ...taxPeriod, tax_unit_id: null, company_id }))
     : journalItems(db, taxPeriod);
-  for (const line of items) {
+  return items.flatMap((line) => {
     const move = moves.get(line.move_id);
-    for (const { id, name, base, tax } of taxGridLineContributions(db, moves, move, line, selectedTaxes)) {
-      const row = rows.get(id) ?? { id, name, base: 0, tax: 0 };
-      if (base) row.base = round(row.base + base);
-      if (tax) row.tax = round(row.tax + tax);
-      rows.set(id, row);
-    }
+    return taxGridLineContributions(db, moves, move, line, selectedTaxes).map((c) => ({ line, move, ...c }));
+  });
+}
+
+/** Tax grid amounts from tags on posted journal items. */
+export function taxesByGrid(db, period = {}) {
+  const rows = new Map();
+  for (const { id, name, base, tax } of taxGridItems(db, period)) {
+    const row = rows.get(id) ?? { id, name, base: 0, tax: 0 };
+    if (base) row.base = round(row.base + base);
+    if (tax) row.tax = round(row.tax + tax);
+    rows.set(id, row);
   }
   return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
 }
