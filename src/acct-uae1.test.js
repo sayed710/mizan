@@ -10,6 +10,7 @@ import { create, read, search, write } from './orm.js';
 import { postMove, resetMove } from './models/accounting.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
+import { chartTemplateInvariantError } from './models/chart-template.js';
 import { countryIdFor, stateIdFor } from './models/country.js';
 import { taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from './models/taxExport.js';
 import { taxAccounts, taxReport, validateTaxReturnPeriod } from './models/finance.js';
@@ -349,5 +350,33 @@ test('UAE-1 review 2: a same-named tax that computes differently is not adopted'
   assert.equal(purchase5.active, false, 'UAE taxes archived on leaving the package');
   assert.doesNotThrow(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), 'an unchanged archived UAE tax is reused');
   db = write(db, 'account.tax', purchase5.id, { amount_type: 'division' });
+  assert.throws(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), /already exists with a different setup/);
+});
+
+test('UAE-1 review 3: a base-only grid does not report booked VAT; grid keys are fixed', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  manualEntry(ctx, '2026-01-29', [[accountId(ctx, '251000'), 0, 7, { tax_tag_ids: [gridTag(ctx, 'VAT201 1b Base')] }], [accountId(ctx, '121000'), 7, 0]]);
+  assert.equal(taxReturnBoxes(ctx.db, PERIOD(ctx.co)).totals.unreported, 7);
+  const tag = gridTag(ctx, 'VAT201 1b Tax');
+  assert.throws(() => write(ctx.db, 'account.account.tag', tag, { grid_key: 'VAT201 1a Tax' }), /cannot be changed/);
+  const plain = create(ctx.db, 'account.account.tag', { name: 'Plain tag', applicability: 'taxes' });
+  assert.throws(() => write(plain.db, 'account.account.tag', plain.id, { grid_key: 'VAT201 1b Tax' }), /must match the tag name/);
+});
+
+test('UAE-1 review 3: the chart invariant wants the company emirate tax; reused taxes must keep closing rows', () => {
+  let db = seed();
+  const ae = countryIdFor(db, 'AE');
+  const co = createCompany(db, { name: 'Sharjah Switch', chart_template: 'eg', country_id: ae, state_id: stateIdFor(db, 'SH', ae) });
+  db = write(co.db, 'res.company', co.id, { chart_template: 'ae' });
+  const company = read(db, 'res.company', co.id);
+  const dubai = search(db, 'account.tax').find((t) => t.company_id === co.id && t.name === '5% DU').id;
+  const before = { ...company, chart_template: 'eg' };
+  assert.match(chartTemplateInvariantError(db, { ...company, account_sale_tax_id: dubai }, before), /package sales tax/);
+  assert.equal(chartTemplateInvariantError(db, company, before), null);
+  // A UAE tax whose rows were taken out of the closing is not silently reused.
+  db = write(db, 'res.company', co.id, { chart_template: 'eg' });
+  const purchase5 = db.records['account.tax'].find((t) => t.company_id === co.id && t.type_tax_use === 'purchase' && t.name === '5%');
+  db = write(db, 'account.tax', purchase5.id, { invoice_repartition_line_ids: purchase5.invoice_repartition_line_ids.map((r) => ({ ...r, use_in_tax_closing: false })) });
   assert.throws(() => write(db, 'res.company', co.id, { chart_template: 'ae' }), /already exists with a different setup/);
 });

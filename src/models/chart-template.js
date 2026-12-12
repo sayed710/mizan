@@ -102,8 +102,9 @@ export function chartTemplateInvariantError(db, rec, before) {
   }
   const saleTax = rec.account_sale_tax_id ? read(db, 'account.tax', rec.account_sale_tax_id) : null;
   // The UAE package defaults to the company emirate's sales tax.
-  const saleNames = cfg.uae ? UAE_EMIRATES.map(([code]) => `5% ${code}`) : [cfg.vatSaleName];
-  if (!saleTax || saleTax.active === false || saleTax.type_tax_use !== 'sale' || !saleNames.includes(saleTax.name)) {
+  const saleName = cfg.uae ? uaeDefaultSaleTaxName(db, rec, cfg) : cfg.vatSaleName;
+  if (!saleTax || saleTax.active === false || saleTax.type_tax_use !== 'sale' || saleTax.name !== saleName
+    || (rec.id != null && saleTax.company_id != null && saleTax.company_id !== rec.id)) {
     return 'Changing the fiscal localization package must install the package sales tax';
   }
   const purchaseTax = rec.account_purchase_tax_id ? read(db, 'account.tax', rec.account_purchase_tax_id) : null;
@@ -482,8 +483,17 @@ function uaeReverseChargeAccount(db, add, companyId) {
   return holder.id;
 }
 
-/** Comparable shape of a tax's repartition rows (type, factor, account, sorted grid tags). */
-const repartitionShape = (rows) => JSON.stringify((rows ?? []).map((r) => [r.repartition_type, Number(r.factor_percent), r.account_id ?? null, [...(r.tag_ids ?? [])].sort((a, b) => a - b)]));
+/** Comparable shape of a tax's repartition rows (type, factor, account, closing flag, sorted grid tags). */
+const repartitionShape = (rows) => JSON.stringify((rows ?? []).map((r) => [
+  r.repartition_type, Number(r.factor_percent), r.account_id ?? null,
+  r.use_in_tax_closing ?? r.repartition_type === 'tax', [...(r.tag_ids ?? [])].sort((a, b) => a - b),
+]));
+
+/** The UAE package default sales tax name for a company: its emirate's, else the package default (Dubai). */
+function uaeDefaultSaleTaxName(db, company, cfg) {
+  const stateId = company?.state_id ?? (company?.partner_id ? read(db, 'res.partner', company.partner_id)?.state_id : null);
+  return uaeEmirateTaxName(stateId ? read(db, 'res.country.state', stateId)?.code : null) ?? cfg.vatSaleName;
+}
 
 /** Whether an existing tax computes and reports exactly like a UAE package tax (rate, method, timing, both repartitions). */
 const matchesUaeSpec = (t, spec, rows) => Number(t.amount) === spec.amount
@@ -528,10 +538,8 @@ function installUaeTaxes(cfg, { db, add, writeRec, tax, installedByCode, company
     });
   }
   // The default sale tax follows the company's emirate (Odoo's package default, Dubai, otherwise).
-  const company = read(db(), 'res.company', companyId);
-  const stateId = company?.state_id ?? (company?.partner_id ? read(db(), 'res.partner', company.partner_id)?.state_id : null);
-  const emirateTax = uaeEmirateTaxName(stateId ? read(db(), 'res.country.state', stateId)?.code : null);
-  return { vatSale: ids[`sale|${emirateTax ?? cfg.vatSaleName}`], vatPurchase: ids[`purchase|${cfg.vatPurchaseName}`] };
+  const saleName = uaeDefaultSaleTaxName(db(), read(db(), 'res.company', companyId), cfg);
+  return { vatSale: ids[`sale|${saleName}`], vatPurchase: ids[`purchase|${cfg.vatPurchaseName}`] };
 }
 
 /**

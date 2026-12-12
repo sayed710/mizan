@@ -8100,6 +8100,9 @@ Object.assign(accountingModels, {
         && r.country_id === after.country_id,
       );
       if (duplicate) return 'A tag with the same name and applicability already exists in this country.';
+      // A report grid key classifies posted items in every company's return: it is fixed once set, and only ever names the tag itself.
+      if (before?.grid_key && (after.grid_key ?? null) !== before.grid_key) return 'The report grid of a tax tag cannot be changed';
+      if (after.grid_key && !before?.grid_key && after.grid_key !== after.name) return 'A report grid must match the tag name when it is set';
       if (!before || before.applicability === after.applicability) return null;
       const inAccounts = (db.records['account.account'] ?? []).some((r) => (r.tag_ids ?? []).includes(after.id));
       const inTaxes = (db.records['account.tax'] ?? []).some((r) =>

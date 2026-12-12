@@ -202,9 +202,11 @@ function gridBoxItems(db, period, templateSpec, code) {
  */
 function gridTotals(db, period, templateSpec, boxes, ledger) {
   const roleTax = (role) => boxes.find((b) => b.role === role)?.tax ?? 0;
+  // Only tax and adjustment terms report booked tax; a base grid alone does not.
+  const taxKeys = new Set(templateSpec.boxes.flatMap((b) => [...(b.tax ?? []), ...(b.adjustment ?? [])].map(([key]) => key)));
   const keys = gridKeys(db, templateSpec);
   const unreported = taxItems(db, period)
-    .filter((item) => item.tax && !(item.tax_tag_ids ?? []).some((id) => keys.has(id)))
+    .filter((item) => item.tax && !(item.tax_tag_ids ?? []).some((id) => taxKeys.has(keys.get(id))))
     .reduce((sum, item) => sum + Math.abs(item.tax), 0);
   return { output: roleTax('output'), input: roleTax('input'), payable: roleTax('payable'), ledger, unreported: round(unreported) };
 }

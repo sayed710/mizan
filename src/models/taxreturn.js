@@ -1057,6 +1057,14 @@ export function generateReturns(db, typeId) {
 }
 
 /** Review a draft return: checks for anomalies, draft entries, and unbalanced tax accounts. */
+/** A grid-template return (VAT201) cannot be reviewed while booked tax sits on no tax or adjustment box. */
+function assertReturnBoxesComplete(db, ret) {
+  const { totals } = taxReturnBoxes(db, ret);
+  if (totals.unreported) {
+    throw new Error(`Booked tax of ${round(totals.unreported).toFixed(2)} is on no return box; fix the taxes or tax grids of those journal items before exporting`);
+  }
+}
+
 export function reviewReturn(db, returnId) {
   const ret = read(db, 'account.return', returnId);
   if (!ret) throw new Error('Tax return not found');
@@ -1065,6 +1073,7 @@ export function reviewReturn(db, returnId) {
   }
   const checks = evaluateReturnChecksForTransition(db, ret);
   validateTaxReturnPeriod(db, ret);
+  assertReturnBoxesComplete(db, ret);
   if (hasAnomalyCheck(checks)) {
     throw new Error('Resolve or approve all anomaly checks before validating the return');
   }
@@ -1100,6 +1109,7 @@ export function submitReturn(db, returnId) {
   const currentRet = read(currentDb, 'account.return', returnId);
   const checks = evaluateReturnChecksForTransition(currentDb, currentRet);
   validateTaxReturnPeriod(currentDb, currentRet);
+  assertReturnBoxesComplete(currentDb, currentRet);
   if (hasAnomalyCheck(checks)) {
     throw new Error('Resolve or approve all anomaly checks before validating the return');
   }

@@ -3447,6 +3447,8 @@ const ar = {
   'United Arab Emirates': 'الإمارات العربية المتحدة',
   'UAE VAT 201': 'إقرار ضريبة القيمة المضافة الإماراتي (201)',
   'Report Grid': 'شبكة التقرير',
+  'The report grid of a tax tag cannot be changed': 'لا يمكن تغيير شبكة التقرير لوسم ضريبي',
+  'A report grid must match the tag name when it is set': 'يجب أن تطابق شبكة التقرير اسم الوسم عند تعيينها',
   'Stable tax report grid this tag feeds, set by the fiscal localization package.': 'شبكة تقرير الضريبة الثابتة التي يغذيها هذا الوسم، وتحددها باقة التوطين المالي.',
   Adjustment: 'التسوية',
   'Booked tax of {amount} is on no return box; fix the taxes or tax grids of those journal items.': 'ضريبة مسجلة بقيمة {amount} لا تظهر في أي خانة من الإقرار؛ صحح الضرائب أو شبكات الضريبة لقيود اليومية هذه.',
