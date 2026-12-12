@@ -3003,14 +3003,12 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     const includedNet = includedLines.reduce((sum, el) => sum + (isForeign
       ? Number(el.amount_currency) || 0
       : (Number(el.debit) || 0) - (Number(el.credit) || 0)), 0);
-    // A zero base is a recomputation only for a full-price (100% included) tax, whose base is always zero; on any other
-    // line it means the user cleared the amount, so its old splits are dropped rather than added back.
-    // ponytail: a cleared full-price line keeps its amount until its tax or tax line is removed.
-    const fullPriceBase = docAmount === 0 && activeTaxIds.some((id) => {
-      const tax = read(db, 'account.tax', id);
-      return tax?.amount_type === 'division' && Number(tax.amount) === 100;
-    });
-    const existingPriceInclDoc = docAmount === 0 && !fullPriceBase ? 0 : (baseSide === 'debit' ? includedNet : -includedNet);
+    // A zero base is a recomputation only when the last tax computation itself left it at zero (`tax_zero_base`: a
+    // 100% included tax, an included fixed levy equal to the price...); otherwise the user cleared the amount, so its
+    // old splits are dropped rather than added back.
+    // ponytail: a line the computation zeroed keeps its amount until its tax or tax line is removed.
+    const keepZeroBase = docAmount === 0 && baseLine.tax_zero_base === true;
+    const existingPriceInclDoc = docAmount === 0 && !keepZeroBase ? 0 : (baseSide === 'debit' ? includedNet : -includedNet);
     const grossDocAmount = docAmount + existingPriceInclDoc;
 
     if (!activeTaxIds.length || grossDocAmount === 0) {
@@ -3019,6 +3017,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
         ...baseLine,
         tax_tag_ids: hadTaxGeneratedTags ? [] : (baseLine.tax_tag_ids ?? []),
         tax_grid_base: hadTaxGeneratedTags ? false : (baseLine.tax_grid_base ?? false),
+        tax_zero_base: false,
       };
       resultLines.push(updatedBase);
       continue;
@@ -3125,6 +3124,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
       tax_tag_ids: baseTags,
       tax_grid_base: baseTags.length > 0,
       tax_side: baseReportingSide,
+      tax_zero_base: rewriteBase && roundedUntaxedDoc === 0,
       ...(isForeign && rewriteBase ? {
         amount_currency: baseSide === 'debit' ? roundedUntaxedDoc : -roundedUntaxedDoc,
       } : {}),
@@ -3345,6 +3345,7 @@ const lineItem = {
     tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Taxes', widget: 'many2many_tags', hidden: true },
     tax_tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tax Tags', hidden: true },
     tax_grid_base: { type: 'boolean', label: 'Tax Grid Base', hidden: true },
+    tax_zero_base: { type: 'boolean', label: 'Tax Zero Base', hidden: true },
     tax_grid_release: { type: 'boolean', label: 'Tax Grid Release', hidden: true },
     use_in_tax_closing: { type: 'boolean', label: 'Use in Tax Closing', hidden: true },
     tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', hidden: true },

@@ -530,3 +530,29 @@ test('UAE-1 review 7: clearing an included-tax journal line drops its old tax sp
   const again = { ...cleared, ...models['account.move'].onchange(cleared, 'line_ids', ctx.db) };
   assert.deepEqual(again.line_ids.filter((l) => (Number(l.debit) || 0) || (Number(l.credit) || 0)), []);
 });
+
+test('UAE-1 review 8: lines the tax computation zeroed keep their split on save and post', () => {
+  const ctx = uaeCompany();
+  const expense = accountId(ctx, '420400');
+  const levy = create(ctx.db, 'account.tax', { name: 'Included levy', type_tax_use: 'purchase', amount: 50, amount_type: 'fixed', price_include_override: 'tax_included', company_id: ctx.co });
+  ctx.db = levy.db;
+  const group = create(ctx.db, 'account.tax', {
+    name: 'Customs group', type_tax_use: 'purchase', amount: 0, amount_type: 'group', company_id: ctx.co, children_tax_ids: [ctx.tax('purchase', '5% EX ONLY')],
+  });
+  ctx.db = group.db;
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  for (const [taxId, amount] of [[levy.id, 50], [group.id, 70]]) {
+    const entry = {
+      move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+      line_ids: [{ account_id: expense, debit: amount, credit: 0, tax_ids: [taxId] }, { account_id: accountId(ctx, '121000'), debit: 0, credit: amount }],
+    };
+    const first = { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) };
+    const again = { ...first, ...models['account.move'].onchange(first, 'line_ids', ctx.db) };
+    const debits = (m) => m.line_ids.reduce((s, l) => s + (Number(l.debit) || 0), 0);
+    assert.equal(debits(first), amount);
+    assert.equal(debits(again), amount);
+    const r = create(ctx.db, 'account.move', again);
+    const posted = postMove(r.db, r.id);
+    assert.equal(debits(read(posted, 'account.move', r.id)), amount);
+  }
+});
