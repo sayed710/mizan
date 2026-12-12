@@ -38,6 +38,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.extract_in_invoice_digitalization_mode, 'auto_send');
   assert.equal(company.account_reports_negative_format, 'minus');
   assert.equal(company.inventory_valuation, 'real_time');
+  assert.equal(company.anglo_saxon_accounting, false);
   assert.equal(company.inventory_period, 'manual');
   const whPayableAcc = db.records['account.account'].find((a) => a.code === '251200');
   assert.ok(whPayableAcc);
@@ -84,6 +85,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 extract_in_invoice_digitalization_mode: _dm,
                 account_reports_negative_format: _nf,
                 inventory_valuation: _iv,
+                anglo_saxon_accounting: _as,
                 inventory_period: _ip,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))

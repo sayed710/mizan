@@ -50,7 +50,6 @@ const ITEM_COLUMNS = [
   { key: 'partner_id', label: 'Partner', optional: 'show' },
   { key: 'ref', label: 'Reference', optional: 'hide' },
   { key: 'product_id', label: 'Product', optional: 'hide' },
-  { key: 'cogs_origin_id', label: 'COGS Origin', optional: 'hide' },
   { key: 'name', label: 'Label', optional: 'show' },
   { key: 'analytic_distribution', label: 'Analytic Distribution', optional: 'hide' },
   { key: 'taxes', label: 'Taxes', optional: 'hide' },
@@ -629,7 +628,6 @@ export function JournalItems({ leaf = {} } = {}) {
       case 'partner_id': return line.partner;
       case 'ref': return line.ref ?? '';
       case 'product_id': return line.product;
-      case 'cogs_origin_id': return line.cogs_origin_id ?? '';
       case 'name': return line.name ?? '';
       case 'analytic_distribution': return line.analytic_distribution_label;
       case 'taxes': return line.taxes;

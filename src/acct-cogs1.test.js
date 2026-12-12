@@ -136,7 +136,9 @@ test('posted customer invoice adds COGS and reset and repost do not duplicate it
   const active = db.records['account.partial.reconcile'].filter((partial) => partial.active !== false && !partial.reversed && (partial.debit_move_id === invoice.id || partial.credit_move_id === invoice.id));
   assert.equal(active.length, 1);
   assert.equal(active[0].amount, 40);
-  assert.equal(models['account.move'].fields.line_ids.fields.cogs_origin_id.optional, 'hide');
+  assert.equal(models['account.move'].fields.line_ids.fields.cogs_origin_id.hidden, true);
+  assert.equal(models['account.move.line'].fields.cogs_origin_id.readonly, true);
+  assert.ok(models['account.move.line'].form.groups.flat().includes('cogs_origin_id'));
   const generated = posted.line_ids.find((line) => line.cogs_role === 'expense');
   assert.equal(read(db, 'account.move.line', generated.cogs_origin_id).product_id, f.product);
   db = resetMove(db, invoice.id).db;
