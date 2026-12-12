@@ -1824,16 +1824,20 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
   const netInvDocTotal = withholdOnly
     ? 0
     : Math.max(0, docRound((value + excess) - (isForeignPayment ? invoiceCurrencyAmount(dbAfterWh, r, whTotalDoc, date, payCurrId) : whTotalDoc)));
-  const foreign = !!r.currency_id && r.currency_id !== companyCurrencyRecord(dbAfterWh, r.company_id)?.id;
+  const companyCurrId = companyCurrencyRecord(dbAfterWh, r.company_id)?.id;
+  const foreign = !!r.currency_id && r.currency_id !== companyCurrId;
   const foreignAmount = (val) => foreign ? { currency_id: r.currency_id, amount_currency: docRound(val) } : {};
+  const isForeignPayCurr = Boolean(payCurrId && companyCurrId && payCurrId !== companyCurrId);
+  const usePayCurrOnOutstanding = Boolean(!journal?.currency_id && outstanding && liquidity === outstanding && isForeignPayCurr);
+  const liquidityCurrId = journal?.currency_id ?? (usePayCurrOnOutstanding ? payCurrId : null);
   const liquidityForeignAmount = (sign, docVal) => liquidityForeignFields(dbAfterWh, {
-    currencyId: journal?.currency_id ?? null,
+    currencyId: liquidityCurrId,
     companyAmount: netBankComp * sign,
     date,
     companyId: r.company_id,
-    docAmount: isForeignPayment && journal?.currency_id === payCurrId
+    docAmount: (usePayCurrOnOutstanding || isForeignPayment) && liquidityCurrId === payCurrId
       ? roundCurrency(sign * netDocTotal, payCurr)
-      : (foreign && journal?.currency_id === r.currency_id ? docRound(sign * docVal) : null),
+      : (foreign && liquidityCurrId === r.currency_id ? docRound(sign * docVal) : null),
   });
   const credit = excess > 0 ? [sale ? { account: counterpartCode, credit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(-excess) } : { account: counterpartCode, debit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(excess) }] : [];
   const liquidityLines = (withholdOnly || netBankComp <= 0)

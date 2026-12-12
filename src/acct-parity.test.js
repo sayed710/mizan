@@ -210,8 +210,10 @@ test('parity A8: a USD invoice paid at a lower rate books Odoo\'s exchange loss'
   assert.deepEqual(net, want);
   // Payment and exchange loss both dated 2026-02-10 in Mizan (Odoo: payment 02-10, exchange 02-28; see the known difference).
   assert.deepEqual([...new Set(entries.map((e) => read(ctx.db, 'account.move', e).date))], [A.A8.payment.date]);
-  // Known difference: Odoo keeps USD 1000 on the outstanding receipts line; Mizan books it in EGP only when the bank
-  // journal has no currency (tracked as its own package: statement matching and revaluation must follow it).
+  // Mizan matches Odoo: the outstanding receipts line carries USD 1000 even when the bank journal has no currency.
+  const outLine = entries.flatMap((e) => read(ctx.db, 'account.move', e).line_ids).find((l) => role(ctx, l.account_id) === 'outstanding_in');
+  assert.equal(outLine?.currency_id, usd.id);
+  assert.equal(outLine?.amount_currency, 1000);
   assert.equal(residual(read(ctx.db, 'account.move', id), ctx.db), 0);
 });
 

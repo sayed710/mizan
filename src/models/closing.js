@@ -241,7 +241,7 @@ function foreignJournalPositions(db, date, { accountTypes = null, excludedLines 
   // A company-scoped run reads that company's moves directly, whichever company is active.
   const moves = companyId ? (db.records['account.move'] ?? []).filter((m) => (m.company_id ?? 1) === companyId) : search(db, 'account.move');
   for (const move of moves) {
-    if (move.state !== 'posted' || (move.date ?? move.invoice_date ?? '') > date) continue;
+    if (move.state !== 'posted' || (move.date ?? move.invoice_date ?? '') > date || move.revaluation_date === date) continue;
     const company = move.company_id ?? 1;
     (move.line_ids ?? []).forEach((line, index) => {
       if (excludedLines.has(journalLineKey(move.id, index))) return;
