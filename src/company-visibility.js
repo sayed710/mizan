@@ -22,6 +22,7 @@ export const GROUP_WIDE_MODELS = new Set(['consolidation.chart', 'consolidation.
 export function visibleTo(companies, model, r, db = null) {
   if (!companies) return true;
   if (model === 'res.company') return companies.has(r?.id);
+  if (model === 'account.report.snapshot') return companies.has(r?.company_id) && (Array.isArray(r?.options?.companyIds) ? r.options.companyIds : [r?.company_id]).every((id) => companies.has(id));
   if (GROUP_WIDE_MODELS.has(model)) return false;
   if (CONFIG_MODELS.has(model)) return !COMPANY_CONFIG.has(model) || sharedCompanyValue(r?.company_id) || companies.has(r?.company_id);
   if (model === 'res.partner' && db && r && (db.records['res.company'] ?? []).some((c) => c.partner_id === r.id && !companies.has(c.id))) return false;

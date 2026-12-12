@@ -22,9 +22,18 @@ test('migration output follows the latest registered schema version', () => {
   assert.equal(migrate(migrated).schema_version, MIGRATIONS.at(-1).version);
 });
 
+test('migration 104 initializes report snapshots without overwriting existing values', () => {
+  const db = migrate({ schema_version: 103, records: {
+    'account.report': [{ id: 1 }, { id: 2, enable_snapshots: true }],
+  } });
+  assert.deepEqual(db.records['account.report'].map((report) => report.enable_snapshots), [false, true]);
+  assert.deepEqual(db.records['account.report.snapshot'], []);
+  assert.equal(migrate(db), db);
+});
+
 test('the shipped seed is current and every seeded record can be saved again unchanged', () => {
   const db = seed();
-  assert.equal(db.schema_version, 103);
+  assert.equal(db.schema_version, 104);
   assert.equal(migrate(db), db);
   for (const [model, recs] of Object.entries(db.records)) {
     for (const r of recs) {
@@ -54,7 +63,7 @@ function legacyDb() {
 test('older data is migrated once, then saves cleanly', () => {
   const old = legacyDb();
   const db = migrate(old);
-  assert.equal(db.schema_version, 103);
+  assert.equal(db.schema_version, 104);
   assert.equal(migrate(db), db, 'a migrated database is left alone');
 
   const doc = db.records['documents.document'][0];
@@ -117,7 +126,7 @@ test('the migrated data and its version are persisted', () => {
   const db = migrate(loaded);
   storage.save(loaded, db);
   const again = storage.load();
-  assert.equal(again.schema_version, 103);
+  assert.equal(again.schema_version, 104);
   assert.equal(migrate(again), again, 'nothing left to run after a restart');
   assert.deepEqual(again.records['documents.document'][0].tag_ids, db.records['documents.document'][0].tag_ids);
 });

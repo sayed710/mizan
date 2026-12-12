@@ -99,7 +99,7 @@ test('sync recomputes a closing and rejects forged amounts and an arbitrary flag
 
 test('migration 98 backfills company settings without rewriting historical moves', () => {
   const db = migrate({ schema_version: 97, records: { 'res.company': [{ id: 1 }], 'account.move': [{ id: 1 }] } });
-  assert.equal(SCHEMA_VERSION, 103);
+  assert.equal(SCHEMA_VERSION, 104);
   assert.equal(db.records['res.company'][0].inventory_period, 'manual');
   assert.deepEqual(db.records['account.move'][0], { id: 1 });
 });

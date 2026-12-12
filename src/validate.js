@@ -112,7 +112,7 @@ export function cleanValue(field, value, where) {
       // client's local copy and the synchronized one would disagree.
       if (!(isPlain(value) || Array.isArray(value)) || !losslessJson(value)) fail(where);
       const text = JSON.stringify(value);
-      if (text.length > MAX_TEXT * 5) fail(where);
+      if (text.length > (field.maxLength ?? MAX_TEXT * 5)) fail(where);
       return JSON.parse(text);
     }
     case 'properties_definition':
