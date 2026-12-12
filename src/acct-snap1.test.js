@@ -251,6 +251,12 @@ test('snapshot display cells match live currency formatting while exports stay n
   try {
     await React.act(async () => root.render(React.createElement(SnapshotView, { snapshot, db, onBack() {} })));
     assert.ok(host.textContent.includes(expected));
+    const amountHeader = find(host, (node) => node.tagName === 'TH' && node.textContent === 'Balance');
+    const headerProps = amountHeader[Object.keys(amountHeader).find((key) => key.startsWith('__reactProps$'))];
+    assert.equal(headerProps.className, 'num');
+    const banner = find(host, (node) => node.tagName === 'P' && node.textContent.includes('Snapshot:'));
+    const bannerProps = banner[Object.keys(banner).find((key) => key.startsWith('__reactProps$'))];
+    assert.equal(bannerProps.style.paddingInline, 16);
     assert.ok(host.textContent.includes(display(db, { type: 'datetime' }, snapshot.create_date)));
     assert.ok(!host.textContent.includes('Balance (.$)'));
     const old = { ...snapshot, lines: exports };

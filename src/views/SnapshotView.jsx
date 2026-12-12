@@ -33,7 +33,7 @@ export function SnapshotView({ snapshot, db, onBack }) {
     {error && <span role="alert">{t(error)}</span>}
   </div>;
   return <ReportPrintView active={printing} company={company} title={snapshot.name} controls={controls} onBack={() => setPrinting(false)}>
-    <p><strong>{t('Snapshot')}: {snapshot.name}</strong> ({t('Saved')} {display(db, { type: 'datetime' }, snapshot.create_date)} {t('by')} {snapshot.create_uid})</p>
-    <div className="list-wrap"><table className="list report"><thead><tr>{headers.map((cell, i) => <th key={i}>{!displayFormatted && typeof cell === 'string' ? cell.replace(/ \(\.[^)]*\)$/, '') : cell}</th>)}</tr></thead><tbody>{rows.map((row, i) => <tr key={i} className={row.strong ? 'rep-total strong' : undefined}><td style={{ paddingInlineStart: `${(Number(row.level) || 0) * 1.5 + 0.75}rem` }}>{row.label}</td>{row.cells.map((cell, j) => <td className="num" key={j}>{formatCell(cell)}</td>)}</tr>)}</tbody></table></div>
+    <p style={{ paddingInline: 16 }}><strong>{t('Snapshot')}: {snapshot.name}</strong> ({t('Saved')} {display(db, { type: 'datetime' }, snapshot.create_date)} {t('by')} {snapshot.create_uid})</p>
+    <div className="list-wrap"><table className="list report"><thead><tr>{headers.map((cell, i) => <th className={i ? 'num' : undefined} key={i}>{!displayFormatted && typeof cell === 'string' ? cell.replace(/ \(\.[^)]*\)$/, '') : cell}</th>)}</tr></thead><tbody>{rows.map((row, i) => <tr key={i} className={row.strong ? 'rep-total strong' : undefined}><td style={{ paddingInlineStart: `${(Number(row.level) || 0) * 1.5 + 0.75}rem` }}>{row.label}</td>{row.cells.map((cell, j) => <td className="num" key={j}>{formatCell(cell)}</td>)}</tr>)}</tbody></table></div>
   </ReportPrintView>;
 }

@@ -1,5 +1,5 @@
 import { create } from '../orm.js';
-import { isReportAvailable } from './configurableReports.js';
+import { isReportAvailable } from './reportAvailability.js';
 
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const allowedCompany = (db, companyId, ctx) => {
