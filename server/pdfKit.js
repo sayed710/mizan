@@ -2,6 +2,7 @@
 // Used by the invoice PDF (server/invoicePdf.js) and the report PDFs (server/reportPdf.js) so both share one
 // font/RTL implementation instead of two copies that can drift apart.
 import { createRequire } from 'node:module';
+import { inflateSync } from 'node:zlib';
 import PDFDocument from 'pdfkit';
 import bidiFactory from 'bidi-js';
 
@@ -31,6 +32,52 @@ const FONT_PATHS = {
 const bidi = bidiFactory();
 
 export const UNSUPPORTED_UNICODE_PDF_ERROR = 'The invoice PDF cannot render some characters. Attach a PDF or remove the generated attachment.';
+
+/** Reject oversized or unsupported raster files before PDFKit decodes them. */
+export function validPdfImage(bytes) {
+  try {
+    if (!Buffer.isBuffer(bytes) || bytes.length < 16 || bytes.length > 512 * 1024) return false;
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      let p = 2;
+      while (p + 4 <= bytes.length) {
+        if (bytes[p++] !== 0xff) return false;
+        while (bytes[p] === 0xff) p++;
+        const marker = bytes[p++];
+        if (marker === 0xd9 || marker === 0xda) return false;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        const len = bytes.readUInt16BE(p);
+        if (len < 2 || p + len > bytes.length) return false;
+        if ([0xc0, 0xc1, 0xc2].includes(marker)) {
+          if (len < 8) return false;
+          const h = bytes.readUInt16BE(p + 3), w = bytes.readUInt16BE(p + 5);
+          return w > 0 && h > 0 && w <= 2000 && h <= 2000 && bytes.includes(Buffer.from([0xff, 0xd9]), p + len);
+        }
+        p += len;
+      }
+      return false;
+    }
+    if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || bytes.length < 45) return false;
+    if (bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR') return false;
+    const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20), depth = bytes[24], type = bytes[25];
+    const depths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 4: [8, 16], 6: [8, 16] };
+    if (!w || !h || w > 2000 || h > 2000 || !depths[type]?.includes(depth) || bytes[26] || bytes[27] || bytes[28]) return false;
+    const parts = []; let p = 8; let ended = false;
+    while (p + 12 <= bytes.length) {
+      const len = bytes.readUInt32BE(p), end = p + 12 + len;
+      if (end > bytes.length) return false;
+      const tag = bytes.toString('ascii', p + 4, p + 8);
+      if (tag === 'IDAT') parts.push(bytes.subarray(p + 8, p + 8 + len));
+      if (tag === 'IEND') { ended = true; break; }
+      p = end;
+    }
+    if (!ended || !parts.length) return false;
+    const stride = Math.ceil(w * ({ 0: 1, 2: 3, 4: 2, 6: 4 }[type]) * depth / 8);
+    const raw = inflateSync(Buffer.concat(parts), { maxOutputLength: (stride + 1) * h });
+    if (raw.length !== (stride + 1) * h) return false;
+    for (let y = 0; y < h; y++) if (raw[y * (stride + 1)] > 4) return false;
+    return true;
+  } catch { return false; }
+}
 
 export const toHexColor = ([r, g, b]) =>
   '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
@@ -267,6 +314,12 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
     doc.save().fillColor(toHexColor(color)).rect(x, rectY, w, h).fill().restore();
   };
 
+  const drawImage = (bytes, x, imageY, width, height) => {
+    if (!validPdfImage(bytes)) return false;
+    try { doc.image(bytes, x, imageY, { fit: [width, height] }); return true; }
+    catch { return false; }
+  };
+
   const finish = () => {
     const range = doc.bufferedPageRange();
     const total = range.count;
@@ -299,6 +352,7 @@ export function createPdfBuilder(footerLeft, isRtl, tr, { unsupportedFallback = 
     drawText,
     drawLine,
     fillRect,
+    drawImage,
     finish,
   };
 }

@@ -21,7 +21,7 @@ const INVOICE_VERSION_FIELDS = [
   'invoice_date', 'invoice_date_due', 'delivery_date', 'invoice_payment_term_id', 'invoice_cash_rounding_id',
   'fiscal_position_id', 'qr_code_method', 'partner_bank_id', 'payment_reference', 'invoice_origin',
   'incoterm_id', 'incoterm_location', 'ref', 'narration', 'amount_untaxed', 'amount_tax', 'amount_total',
-  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids',
+  'amount_paid', 'amount_residual', 'invoice_line_ids', 'line_ids', 'signing_user',
 ];
 
 /** Resolve the QR method and payload rendered on `move` for `pdfReportId` (or null when omitted/disabled). */
@@ -86,6 +86,8 @@ export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null 
   return JSON.stringify({
     fields: INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null),
     effectiveLang,
+    signer: rec.signing_user ? (() => { const person = read(db, 'hr.employee', rec.signing_user); return person ? { name: person.name, sign_signature: person.sign_signature } : null; })() : null,
+    sign_invoice: Boolean(docCompany?.sign_invoice),
     company: docCompany ? {
       id: docCompany.id,
       name: docCompany.name ?? null,
@@ -158,7 +160,7 @@ function moveTitle(rec, tr = (s) => s, db = null) {
 }
 
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
-export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null } = {}) {
+export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null, blobs = null } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
   const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
@@ -545,5 +547,20 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     }
   }
 
+  const signer = ['out_invoice', 'out_refund'].includes(move.move_type) && docCompany.sign_invoice
+    ? read(db, 'hr.employee', move.signing_user) : null;
+  if (signer?.sign_signature) {
+    const file = signer.sign_signature;
+    let bytes = null;
+    try {
+      if (file.blob && file.size <= 512 * 1024) bytes = blobs?.get(file.blob)?.data ?? null;
+      else if (typeof file.data === 'string' && file.data.length <= 700000 && /^data:image\/(?:png|jpeg);base64,/i.test(file.data)) bytes = Buffer.from(file.data.split(',')[1], 'base64');
+      if (bytes && !Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes);
+    } catch { bytes = null; }
+    pdf.ensureSpace(90);
+    if (bytes && pdf.drawImage(bytes, MARGIN_X, pdf.y, 150, 60)) pdf.y += 65;
+    pdf.drawText(MARGIN_X, pdf.y + 10, signer.name ?? '', { size: 9, color: dark });
+    pdf.y += 16;
+  }
   return pdf.finish();
 }

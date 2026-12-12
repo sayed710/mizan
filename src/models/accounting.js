@@ -1157,7 +1157,7 @@ export function suggestBillAutopost(db, bill) {
 }
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
-export function postMove(db, id, { autoPost = false } = {}) {
+export function postMove(db, id, { autoPost = false, login = currentActor()?.login ?? null } = {}) {
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
   if (!autoPost && r?.state === 'draft' && r.auto_post === 'at_date' && scheduledDate > today()) {
@@ -1345,7 +1345,7 @@ export function postMove(db, id, { autoPost = false } = {}) {
         return deliveryDate ? { delivery_date: deliveryDate } : {};
       })()
     : {};
-  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, line_ids, invoice_line_ids: resolvedLines }, originIds.length ? { archivedOriginIds: originIds } : {}), id);
+  let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, ...invoiceDateUpdate, ...dateUpdate, ...deliveryDateUpdate, ...paymentReferenceUpdate, ...dueUpdate, ...rateUpdate, ...postingOrderUpdate, ...(['out_invoice', 'out_refund'].includes(r.move_type) ? { signing_user: r.invoice_user_id ?? employeeFor(db, login)?.id ?? null } : {}), line_ids, invoice_line_ids: resolvedLines }, { login, ...(originIds.length ? { archivedOriginIds: originIds } : {}) }), id);
   if (r.move_type === 'out_invoice' || r.move_type === 'in_invoice') posted = incrementPartnerRank(posted, r.partner_id, r.move_type === 'out_invoice' ? 'customer_rank' : 'supplier_rank');
   if (counterpart) {
     const bill = create(posted, 'account.move', counterpart);
@@ -6520,6 +6520,12 @@ export const accountingModels = {
       return { db, vals: nextVals };
     },
     guard: (db, before, after, ctx) => {
+      const customerMove = ['out_invoice', 'out_refund'].includes(after.move_type);
+      if (before?.state === 'posted' && (after.signing_user ?? null) !== (before.signing_user ?? null)) return 'Signing User cannot be changed after posting';
+      if (customerMove && after.state === 'posted' && before?.state !== 'posted') {
+        const expected = after.invoice_user_id ?? employeeFor(ctx?.originalDb ?? db, ctx ? ctx.login : currentActor()?.login)?.id ?? null;
+        if ((after.signing_user ?? null) !== expected) return 'Signing User must match the salesperson or posting user';
+      }
       if (before?.state === 'draft' && before.digitized_unedited && after.state === 'draft' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
       if (before?.state === 'draft' && before.digitized_unedited && after.state === 'posted' && after.digitized_unedited && digitizedPostingChanged(before, after)) return 'Edited digitized bill must be marked as changed';
       if (before?.state === 'posted' && before.digitized_unedited && after.state === 'posted' && digitizedChanged(before, after) && after.digitized_unedited) return 'Edited digitized bill must be marked as changed';
@@ -6961,6 +6967,7 @@ export const accountingModels = {
       },
       partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner', tracking: true },
       invoice_user_id: { type: 'many2one', relation: 'hr.employee', label: 'Salesperson' },
+      signing_user: { type: 'many2one', relation: 'hr.employee', label: 'Signing User', readonly: (r) => r?.state !== 'draft', copy: false },
       partner_bank_id: {
         type: 'many2one',
         relation: 'res.partner.bank',
@@ -7761,7 +7768,7 @@ export const accountingModels = {
           ['ref'],
           ['date', 'journal_id'],
         ]),
-      tabs: (r) => (isInvoice(r)
+      tabs: (r, db) => (isInvoice(r)
         ? [
           { label: 'Invoice Lines', fields: ['invoice_line_ids'], aside: ['narration'] },
           { label: 'Journal Items', fields: ['line_ids'], readonly: true },
@@ -7775,7 +7782,7 @@ export const accountingModels = {
                   ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
-                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method'] : []),
+                  ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),
                 ],
