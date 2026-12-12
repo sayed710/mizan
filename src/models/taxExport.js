@@ -1,7 +1,8 @@
 // Data-driven tax return box templates and pure CSV / XML export builders.
 import { read } from '../orm.js';
+import { countryIdFor } from './country.js';
 import { toCsv } from '../csv.js';
-import { round } from '../money.js';
+import { findCompanyCurrencyRecord, round } from '../money.js';
 import { isSelectableFiscalPosition, taxBaseTotal, taxGridItems, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';
@@ -121,40 +122,81 @@ function buildTemplateBoxes(db, period, templateSpec, taxRows, totals) {
   });
 }
 
-/** Signed amount of one grid-mode box term list ([[grid name, sign]]) over grid contributions. */
-const gridTerms = (terms, contributions, column) => round((terms ?? []).reduce((sum, [name, sign]) => (
-  sum + sign * contributions.filter((c) => c.name === name).reduce((s, c) => s + (c[column] || 0), 0)
-), 0));
-
-/** Boxes of a grid-mode template (tax grids per detail box, totals as sums of earlier boxes). */
-function buildGridBoxes(db, period, templateSpec) {
-  const contributions = taxGridItems(db, period);
-  const done = new Map();
-  for (const spec of templateSpec.boxes) {
-    const total = (key) => (spec.sum ?? []).reduce((s, c) => s + done.get(c)[key], 0) - (spec.minus ?? []).reduce((s, c) => s + done.get(c)[key], 0);
-    done.set(spec.code, spec.sum
-      ? { code: spec.code, label: spec.label, base: spec.taxOnly ? 0 : round(total('base')), tax: round(total('tax')), kind: 'total' }
-      : { code: spec.code, label: spec.label, base: gridTerms(spec.base, contributions, 'base'), tax: gridTerms(spec.tax, contributions, 'tax'), kind: 'detail' });
-  }
-  return [...done.values()];
+/**
+ * Grid contributions of a grid-mode template, keyed by the installed tag's stable `grid_key`: a renamed tag keeps
+ * counting and a same-named tag of another country never does.
+ */
+function gridContributions(db, period, templateSpec) {
+  const countryId = templateSpec.countryCode ? countryIdFor(db, templateSpec.countryCode) : null;
+  const keys = new Map((db.records['account.account.tag'] ?? [])
+    .filter((t) => t.grid_key && (!countryId || t.country_id === countryId))
+    .map((t) => [t.id, t.grid_key]));
+  const items = taxGridItems(db, period, { adjustments: true }).flatMap((c) => (keys.has(c.id) ? [{ ...c, key: keys.get(c.id) }] : []));
+  const currencies = new Set(items.map(({ line, move }) => findCompanyCurrencyRecord(db, move?.company_id ?? line.company_id ?? 1)?.id));
+  if (currencies.size > 1) throw new Error('This tax return adds companies with different currencies; select a single company');
+  return items;
 }
 
-/** Journal items behind one grid-mode detail box; totals have no single grid, so they drill into nothing. */
+const termAmount = (terms, c, column) => (terms ?? []).reduce((s, [key, sign]) => s + (c.key === key ? sign * (Number(c[column]) || 0) : 0), 0);
+const hasAdjustment = (spec) => Boolean(spec.adjustment || spec.adjustable);
+
+/** One contribution's { base, tax, adjustment } in a box; totals recurse into their boxes, tax-only totals fold adjustments into tax. */
+function boxValue(byCode, spec, c) {
+  if (!spec.sum) return { base: termAmount(spec.base, c, 'base'), tax: termAmount(spec.tax, c, 'tax'), adjustment: termAmount(spec.adjustment, c, 'adjustment') };
+  const acc = { base: 0, tax: 0, adjustment: 0 };
+  for (const [codes, sign] of [[spec.sum, 1], [spec.minus ?? [], -1]]) {
+    for (const code of codes) {
+      const v = boxValue(byCode, byCode.get(code), c);
+      acc.base += sign * v.base;
+      acc.tax += sign * v.tax;
+      acc.adjustment += sign * v.adjustment;
+    }
+  }
+  return spec.taxOnly ? { base: 0, tax: acc.tax + acc.adjustment, adjustment: 0 } : acc;
+}
+
+/** Boxes of a grid-mode template; boxes with the Adjustment column carry `adjustment`. */
+function buildGridBoxes(db, period, templateSpec) {
+  const contributions = gridContributions(db, period, templateSpec);
+  const byCode = new Map(templateSpec.boxes.map((b) => [b.code, b]));
+  return templateSpec.boxes.map((spec) => {
+    const total = contributions.reduce((acc, c) => {
+      const v = boxValue(byCode, spec, c);
+      return { base: acc.base + v.base, tax: acc.tax + v.tax, adjustment: acc.adjustment + v.adjustment };
+    }, { base: 0, tax: 0, adjustment: 0 });
+    return {
+      code: spec.code, label: spec.label, base: round(total.base), tax: round(total.tax),
+      ...(hasAdjustment(spec) ? { adjustment: round(total.adjustment) } : {}),
+      kind: spec.sum ? 'total' : 'detail',
+      ...(spec.role ? { role: spec.role } : {}),
+    };
+  });
+}
+
+/** Journal items behind one grid-mode box, signed as the box reads them (totals drill into every box they add). */
 function gridBoxItems(db, period, templateSpec, code) {
   const spec = templateSpec.boxes.find((b) => b.code === code);
-  if (!spec || spec.sum) return { items: [], tax: 0, base: 0 };
-  const signs = new Map([...(spec.base ?? []).map(([n, s]) => [`${n}|base`, s]), ...(spec.tax ?? []).map(([n, s]) => [`${n}|tax`, s])]);
-  const items = taxGridItems(db, period).flatMap(({ line, move, name, base, tax }) => {
-    const baseSign = signs.get(`${name}|base`) ?? 0;
-    const taxSign = signs.get(`${name}|tax`) ?? 0;
-    if (!(baseSign && base) && !(taxSign && tax)) return [];
+  if (!spec) return { items: [], tax: 0, base: 0 };
+  const byCode = new Map(templateSpec.boxes.map((b) => [b.code, b]));
+  const items = gridContributions(db, period, templateSpec).flatMap((c) => {
+    const v = boxValue(byCode, spec, c);
+    if (!v.base && !v.tax && !v.adjustment) return [];
+    const { line, move } = c;
     return [{
       move_id: line.move_id, move_name: line.move_name, date: line.date, taxable_supply_date: line.taxable_supply_date ?? null,
       account_id: line.account_id, partner_id: line.partner_id ?? move?.partner_id ?? null, name: line.name,
-      base: round(baseSign * base), tax: round(taxSign * tax),
+      base: round(v.base), tax: round(v.tax), ...(hasAdjustment(spec) ? { adjustment: round(v.adjustment) } : {}),
     }];
   });
-  return { items, tax: round(items.reduce((s, it) => s + it.tax, 0)), base: round(items.reduce((s, it) => s + it.base, 0)) };
+  const sum = (key) => round(items.reduce((s, it) => s + (it[key] ?? 0), 0));
+  return { items, tax: sum('tax'), base: sum('base'), ...(hasAdjustment(spec) ? { adjustment: sum('adjustment') } : {}) };
+}
+
+/** Statutory output/input/payable of grid boxes, and the booked tax payable they leave unreported. */
+function gridTotals(boxes, ledger) {
+  const roleTax = (role) => boxes.find((b) => b.role === role)?.tax ?? 0;
+  const payable = roleTax('payable');
+  return { output: roleTax('output'), input: roleTax('input'), payable, ledger, unreported: round(ledger.payable - payable) };
 }
 
 /** Build structured return boxes and reconciled totals equal to `taxReport(db, period)`. */
@@ -180,7 +222,8 @@ export function taxReturnBoxes(db, ret) {
     period,
     company_id: resolvedCompanyId,
     boxes,
-    totals,
+    // Grid templates report the statutory boxes' totals; `totals.unreported` is booked tax no box carries.
+    totals: spec.mode === 'grids' ? gridTotals(boxes, totals) : totals,
   };
 }
 
@@ -259,9 +302,10 @@ export function taxReturnToCsv(db, ret) {
     if (negativeFormat === 'parentheses' && num < 0) return `(${Math.abs(num).toFixed(2)})`;
     return num.toFixed(2);
   };
+  const adjusted = boxes.some((b) => b.adjustment !== undefined);
   const rows = [
-    ['Box Code', 'Label', 'Base', 'Tax'],
-    ...boxes.map((b) => [b.code, b.label, fmtNum(b.base), fmtNum(b.tax)]),
+    ['Box Code', 'Label', 'Base', 'Tax', ...(adjusted ? ['Adjustment'] : [])],
+    ...boxes.map((b) => [b.code, b.label, fmtNum(b.base), fmtNum(b.tax), ...(adjusted ? [b.adjustment === undefined ? '' : fmtNum(b.adjustment)] : [])]),
   ];
   return toCsv(rows);
 }
@@ -278,9 +322,12 @@ export function taxReturnToXml(db, ret) {
   if (period.taxIds?.length) {
     throw new Error('Clear the tax filter before exporting a statutory tax return XML');
   }
+  if (totals.unreported) {
+    throw new Error(`Booked tax of ${round(totals.unreported).toFixed(2)} is on no return box; fix the taxes or tax grids of those journal items before exporting`);
+  }
   const returnName = ret?.name ?? 'Tax Return';
   const boxXml = boxes.map((b) => (
-    `    <box code="${escapeXml(b.code, { attribute: true })}" label="${escapeXml(b.label, { attribute: true })}" base="${round(b.base).toFixed(2)}" tax="${round(b.tax).toFixed(2)}" kind="${escapeXml(b.kind, { attribute: true })}"/>`
+    `    <box code="${escapeXml(b.code, { attribute: true })}" label="${escapeXml(b.label, { attribute: true })}" base="${round(b.base).toFixed(2)}" tax="${round(b.tax).toFixed(2)}"${b.adjustment === undefined ? '' : ` adjustment="${round(b.adjustment).toFixed(2)}"`} kind="${escapeXml(b.kind, { attribute: true })}"/>`
   )).join('\n');
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',

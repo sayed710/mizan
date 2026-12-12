@@ -1485,6 +1485,11 @@ export function isClosableRepartitionLine(line) {
   return line?.use_in_tax_closing === true;
 }
 
+/** Side a tax repartition row books: a negative row of a purchase tax (reverse charge) is output tax, and vice versa. */
+const repartitionSide = (tax, line) => (Number(line.factor_percent) < 0
+  ? ({ sale: 'purchase', purchase: 'sale' }[tax.type_tax_use] ?? tax.type_tax_use)
+  : tax.type_tax_use);
+
 /** Tax accounts per side: the default VAT accounts plus every account a sale / purchase tax books to. */
 export function taxAccounts(db, companyId) {
   // Tax accounts come from repartition lines and from the return types' explicit payable/receivable accounts.
@@ -1493,7 +1498,7 @@ export function taxAccounts(db, companyId) {
   const rows = companyTaxRepartitionRows(db, companyId);
   const of = (use) => new Set([
     ...returnTypes.map((t) => t[returnField[use]]),
-    ...rows.filter(({ tax }) => !tax.is_withholding_tax && tax.type_tax_use === use).map(({ line }) => line.account_id),
+    ...rows.filter(({ tax, line }) => !tax.is_withholding_tax && repartitionSide(tax, line) === use).map(({ line }) => line.account_id),
   ].filter(Boolean));
   return { sale: of('sale'), purchase: of('purchase') };
 }
@@ -2499,7 +2504,7 @@ function matchingBaseGridTagIds(db, moves, move, line, selectedTaxes) {
 }
 
 /** Tax-grid contributions for a journal item under `taxesByGrid`'s side-specific sign and eligibility rules. */
-export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null) {
+export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null, { adjustments = false } = {}) {
   if (line.display_type === 'cogs' || line.is_closing || line.is_tax_closing || line.is_tax_payment) return [];
   if (selectedTaxes) {
     if (line.tax_id != null) {
@@ -2509,7 +2514,9 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
     }
   }
   const side = line.tax_side || (['out_invoice', 'out_refund'].includes(move?.move_type) ? 'sale' : ['in_invoice', 'in_refund'].includes(move?.move_type) ? 'purchase' : null);
-  if (!side) return [];
+  // Only callers that read an Adjustment column (VAT201) take untaxed manual items' grids.
+  const isAdjustment = adjustments && !line.tax_grid_base && !line.tax_name;
+  if (!side && !isAdjustment) return [];
   const allowedBaseTags = selectedTaxes && line.tax_grid_base && line.tax_id == null
     ? matchingBaseGridTagIds(db, moves, move, line, selectedTaxes)
     : null;
@@ -2524,6 +2531,11 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
     if (!tag) continue;
     let base = 0;
     let tax = 0;
+    // Untaxed manual items carry adjustment grids (e.g. VAT201's Adjustment column) as a raw debit-positive balance.
+    if (isAdjustment) {
+      entries.push({ id, name: tag.name, base, tax, adjustment: balance });
+      continue;
+    }
     if (line.tax_grid_base) {
       base = line.tax_grid_release ? (Number(line.tax_base) || 0) : value;
     } else if (line.tax_name && !line.tax_zero && line.tax_side) {
@@ -2536,7 +2548,7 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
 }
 
 /** Per-line tax grid contributions of the period's journal items: { line, move, id, name, base, tax }. */
-export function taxGridItems(db, period = {}) {
+export function taxGridItems(db, period = {}, { adjustments = false } = {}) {
   const moves = new Map((db.records['account.move'] ?? []).map((m) => [m.id, m]));
   const selectedTaxes = selectedTaxIdSet(db, period);
   const taxPeriod = taxPeriodWithDrafts(period);
@@ -2545,7 +2557,7 @@ export function taxGridItems(db, period = {}) {
     : journalItems(db, taxPeriod);
   return items.flatMap((line) => {
     const move = moves.get(line.move_id);
-    return taxGridLineContributions(db, moves, move, line, selectedTaxes).map((c) => ({ line, move, ...c }));
+    return taxGridLineContributions(db, moves, move, line, selectedTaxes, { adjustments }).map((c) => ({ line, move, ...c }));
   });
 }
 

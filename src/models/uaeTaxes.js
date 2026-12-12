@@ -12,7 +12,10 @@ export const UAE_EMIRATES = [
 ];
 
 /** Tax grid (account tag) name for a VAT201 box and column. */
-export const uaeGrid = (box, kind) => `VAT201 ${box} ${kind === 'base' ? 'Base' : 'Tax'}`;
+export const uaeGrid = (box, kind) => `VAT201 ${box} ${{ base: 'Base', tax: 'Tax', adjustment: 'Adjustment' }[kind]}`;
+
+/** Emirate sale tax name for a res.country.state code, or null outside the UAE emirates. */
+export const uaeEmirateTaxName = (stateCode) => (UAE_EMIRATES.some(([code]) => code === stateCode) ? `5% ${stateCode}` : null);
 
 /**
  * UAE tax set. `tax` rows are [factor %, account role, grid box]; account roles are resolved by the chart
@@ -34,27 +37,33 @@ export const UAE_TAX_SPECS = [
 ];
 
 const grids = (box, base = 1, tax = 1) => ({ base: [[uaeGrid(box, 'base'), base]], tax: [[uaeGrid(box, 'tax'), tax]] });
+/**
+ * Detail box with the FTA Adjustment column, read from manual items tagged with the box's adjustment grid. Their
+ * contribution is the raw debit-positive balance, so output boxes negate it (a debit to output VAT lowers tax due).
+ */
+const withAdjustment = (box, sign) => ({ ...grids(box), adjustment: [[uaeGrid(box, 'adjustment'), sign]] });
 
 /**
  * VAT201 boxes. Detail boxes read tax grids (sign 1 for the side's natural direction; reverse-charge output rows
- * sit on purchase documents, so their output grid is negated). Totals sum other boxes.
+ * sit on purchase documents, so their output grid is negated). Totals sum other boxes; tax-only totals (12-14) add
+ * the summed boxes' adjustments to their tax, as on the FTA form. `role` marks the statutory output/input/payable.
  */
 export const UAE_VAT201_BOXES = [
-  ...UAE_EMIRATES.map(([, name, box]) => ({ code: box, label: `1${box.slice(1)}. Standard rated supplies in ${name}`, ...grids(box) })),
+  ...UAE_EMIRATES.map(([, name, box]) => ({ code: box, label: `1${box.slice(1)}. Standard rated supplies in ${name}`, ...withAdjustment(box, -1) })),
   { code: '2', label: '2. Tax refunds provided to tourists', ...grids('2') },
   { code: '3', label: '3. Supplies subject to reverse charge provisions', ...grids('3', 1, -1) },
   { code: '4', label: '4. Zero-rated supplies', base: [[uaeGrid('4', 'base'), 1]], tax: [] },
   { code: '5', label: '5. Exempt supplies', base: [[uaeGrid('5', 'base'), 1]], tax: [] },
   { code: '6', label: '6. Goods imported into the UAE', ...grids('6', 1, -1) },
   { code: '7', label: '7. Adjustments to goods imported into the UAE', ...grids('7', 1, -1) },
-  { code: '8', label: '8. Totals', sum: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7'] },
-  { code: '9', label: '9. Standard rated expenses', ...grids('9') },
+  { code: '8', label: '8. Totals', sum: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7'], adjustable: true },
+  { code: '9', label: '9. Standard rated expenses', ...withAdjustment('9', 1) },
   { code: '10', label: '10. Supplies subject to the reverse charge provisions', ...grids('10') },
-  { code: '11', label: '11. Totals', sum: ['9', '10'] },
-  { code: '12', label: '12. Total value of due tax for the period', sum: ['8'], taxOnly: true },
-  { code: '13', label: '13. Total value of recoverable tax for the period', sum: ['11'], taxOnly: true },
-  { code: '14', label: '14. Payable tax for the period', sum: ['12'], minus: ['13'], taxOnly: true, netPayable: true },
+  { code: '11', label: '11. Totals', sum: ['9', '10'], adjustable: true },
+  { code: '12', label: '12. Total value of due tax for the period', sum: ['8'], taxOnly: true, role: 'output' },
+  { code: '13', label: '13. Total value of recoverable tax for the period', sum: ['11'], taxOnly: true, role: 'input' },
+  { code: '14', label: '14. Payable tax for the period', sum: ['12'], minus: ['13'], taxOnly: true, netPayable: true, role: 'payable' },
 ];
 
 /** Every grid name the VAT201 reads, for installing the tags. */
-export const UAE_GRID_NAMES = [...new Set(UAE_VAT201_BOXES.flatMap((b) => [...(b.base ?? []), ...(b.tax ?? [])].map(([name]) => name)))];
+export const UAE_GRID_NAMES = [...new Set(UAE_VAT201_BOXES.flatMap((b) => [...(b.base ?? []), ...(b.tax ?? []), ...(b.adjustment ?? [])].map(([name]) => name)))];

@@ -11,8 +11,8 @@ import { postMove, resetMove } from './models/accounting.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { countryIdFor, stateIdFor } from './models/country.js';
-import { taxBoxItems, taxReturnBoxes } from './models/taxExport.js';
-import { taxReport } from './models/finance.js';
+import { taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from './models/taxExport.js';
+import { taxAccounts, taxReport } from './models/finance.js';
 import { diffDb, applyDiff } from './sync.js';
 import { migrate } from './migrations.js';
 
@@ -181,4 +181,125 @@ test('UAE-1: migration 106 adds the emirates to an existing database', () => {
   const stripped = { ...db, schema_version: 105, records: { ...db.records, 'res.country.state': db.records['res.country.state'].filter((s) => s.country_id !== ae) } };
   const migrated = migrate(stripped);
   assert.equal(migrated.records['res.country.state'].filter((s) => s.country_id === ae).length, 7);
+});
+
+/** Posted manual entry of the UAE company: lines are [account id, debit, credit, extra fields]. */
+function manualEntry(ctx, date, lines) {
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const r = create(ctx.db, 'account.move', {
+    move_type: 'entry', date, company_id: ctx.co, journal_id: journal.id,
+    line_ids: lines.map(([account_id, debit, credit, extra = {}]) => ({ account_id, debit, credit, name: 'Manual VAT', ...extra })),
+  });
+  ctx.db = postMove(r.db, r.id);
+  return r.id;
+}
+const accountId = (ctx, code) => search(ctx.db, 'account.account').find((a) => a.company_id === ctx.co && a.code === code).id;
+const gridTag = (ctx, key) => search(ctx.db, 'account.account.tag').find((t) => t.grid_key === key).id;
+const boxesOf = (db, co) => Object.fromEntries(taxReturnBoxes(db, PERIOD(co)).boxes.map((b) => [b.code, b]));
+
+test('UAE-1 review: reverse-charge exports report gross output and input; totals drill into their journal items', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const xml = taxReturnToXml(ctx.db, { ...PERIOD(ctx.co), name: 'VAT201 Jan' });
+  assert.match(xml, /output="115\.00" input="100\.00" payable="15\.00"/);
+  for (const code of ['8', '11', '12', '13', '14']) {
+    const box = boxesOf(ctx.db, ctx.co)[code];
+    const drill = taxBoxItems(ctx.db, PERIOD(ctx.co), code);
+    assert.deepEqual([drill.base, drill.tax], [box.base, box.tax], `box ${code} drill-down`);
+    assert.ok(drill.items.length > 0, `box ${code} has items`);
+  }
+});
+
+test('UAE-1 review: booked VAT on no VAT201 box is reported and blocks the XML export', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  // A plain tax booked to the output VAT account without VAT201 grids.
+  manualEntry(ctx, '2026-01-28', [[accountId(ctx, '121000'), 105, 0], [accountId(ctx, '251000'), 0, 5, { tax_side: 'sale', tax_name: 'Custom 5%' }], [accountId(ctx, '410000') ?? accountId(ctx, '400000'), 0, 100]]);
+  const { totals } = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  assert.equal(totals.unreported, 5);
+  assert.throws(() => taxReturnToXml(ctx.db, { ...PERIOD(ctx.co), name: 'VAT201 Jan' }), /on no return box/);
+});
+
+test('UAE-1 review: the Adjustment column reads manual items and changes tax due; output VAT keeps its side', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const output = accountId(ctx, '251000');
+  assert.equal(taxAccounts(ctx.db, ctx.co).purchase.has(output), false, 'reverse-charge output rows keep the account on the sales side');
+  // Bad-debt relief of 10 VAT in Dubai: debit output VAT, tagged with the 1b adjustment grid.
+  manualEntry(ctx, '2026-01-29', [[output, 10, 0, { tax_tag_ids: [gridTag(ctx, 'VAT201 1b Adjustment')] }], [accountId(ctx, '121000'), 0, 10]]);
+  const box = boxesOf(ctx.db, ctx.co);
+  assert.deepEqual([box['1b'].tax, box['1b'].adjustment, box['8'].adjustment, box['12'].tax, box['14'].tax], [40, -10, -10, 105, 5]);
+  assert.equal(taxReturnBoxes(ctx.db, PERIOD(ctx.co)).totals.unreported, 0, 'the manual output adjustment stays in the tax stream');
+  assert.equal(taxBoxItems(ctx.db, PERIOD(ctx.co), '1b').adjustment, -10);
+  assert.match(taxReturnToCsv(ctx.db, PERIOD(ctx.co)).split('\n')[0], /Adjustment/);
+});
+
+test('UAE-1 review: renamed grids keep counting; another country\'s same-named tag never does', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const tag = gridTag(ctx, 'VAT201 1b Base');
+  ctx.db = write(ctx.db, 'account.account.tag', tag, { name: 'Dubai sales (renamed)' });
+  const r = create(ctx.db, 'account.account.tag', { name: 'VAT201 1b Base', applicability: 'taxes', country_id: countryIdFor(ctx.db, 'EG') });
+  ctx.db = r.db;
+  assert.equal(boxesOf(ctx.db, ctx.co)['1b'].base, 800);
+});
+
+test('UAE-1 review: export position zero-rates emirate sales; default sale tax follows the company emirate', () => {
+  let db = seed();
+  const ae = countryIdFor(db, 'AE');
+  const res = createCompany(db, { name: 'Sharjah Trading', chart_template: 'ae', country_id: ae, state_id: stateIdFor(db, 'SH', ae) });
+  db = res.db;
+  const company = read(db, 'res.company', res.id);
+  assert.equal(read(db, 'account.tax', company.account_sale_tax_id).name, '5% SH');
+  assert.equal(read(db, 'res.partner', company.partner_id).state_id, stateIdFor(db, 'SH', ae));
+  const zeroEx = search(db, 'account.tax').find((t) => t.company_id === res.id && t.name === '0% EX');
+  const exportFp = search(db, 'account.fiscal.position').find((fp) => fp.company_id === res.id && fp.name === 'Export');
+  assert.ok(zeroEx.fiscal_position_ids.includes(exportFp.id));
+  assert.deepEqual(zeroEx.original_tax_ids.map((id) => read(db, 'account.tax', id).name).sort(), ['5% AJ', '5% AZ', '5% DU', '5% FU', '5% RK', '5% SH', '5% UQ']);
+});
+
+test('UAE-1 review: switching to UAE archives the previous package taxes and rejects clashing or unfit records', () => {
+  let db = seed();
+  const plain = createCompany(db, { name: 'Switch Co', chart_template: 'eg' });
+  db = write(plain.db, 'res.company', plain.id, { chart_template: 'ae' });
+  const active = search(db, 'account.tax').filter((t) => t.company_id === plain.id && t.active !== false).map((t) => t.name);
+  assert.ok(!active.includes('VAT 14%') && !active.includes('Stamp Duty'), 'Egyptian taxes archived');
+  assert.ok(active.includes('5% DU'));
+  // Same-name purchase tax with a different setup.
+  const other = createCompany(db, { name: 'Clash Co', chart_template: 'eg' });
+  let clashDb = create(other.db, 'account.tax', { name: '5%', type_tax_use: 'purchase', amount: 5, amount_type: 'percent', company_id: other.id }).db;
+  assert.throws(() => write(clashDb, 'res.company', other.id, { chart_template: 'ae' }), /already exists with a different setup/);
+  // Code 131300 held by an expense account.
+  const third = createCompany(other.db, { name: 'Code Co', chart_template: 'eg' });
+  clashDb = create(third.db, 'account.account', { code: '131300', name: 'Misc expense', account_type: 'expense', company_id: third.id }).db;
+  assert.throws(() => write(clashDb, 'res.company', third.id, { chart_template: 'ae' }), /must be an active current asset/);
+});
+
+test('UAE-1 review: switching keeps the currency of branches and of companies with draft entries', () => {
+  let db = seed();
+  const parent = createCompany(db, { name: 'Parent EG', chart_template: 'eg' });
+  const branch = createCompany(parent.db, { name: 'Branch', chart_template: 'eg', parent_id: parent.id });
+  db = branch.db;
+  const egp = read(db, 'res.company', branch.id).currency_id;
+  db = write(db, 'res.company', branch.id, { chart_template: 'ae' });
+  assert.equal(read(db, 'res.company', branch.id).currency_id, egp);
+  const solo = createCompany(db, { name: 'Draft Co', chart_template: 'eg' });
+  db = solo.db;
+  const ctx = { db, co: solo.id };
+  const draft = invoice(ctx, 'out_invoice', 1, '2026-01-05', 100, read(db, 'res.company', solo.id).account_sale_tax_id);
+  db = write(draft.db, 'res.company', solo.id, { chart_template: 'ae' });
+  assert.equal(read(db, 'res.company', solo.id).currency_id, egp);
+});
+
+test('UAE-1 review: a VAT201 scope with companies in different currencies is rejected', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const egp = ctx.db.records['res.currency'].find((c) => c.name === 'EGP');
+  const ae = countryIdFor(ctx.db, 'AE');
+  const other = createCompany(ctx.db, { name: 'UAE in EGP', chart_template: 'ae', currency_id: egp.id, country_id: ae });
+  const octx = { db: other.db, co: other.id };
+  const inv = invoice(octx, 'out_invoice', ctx.p.cust, '2026-01-10', 100, read(other.db, 'res.company', other.id).account_sale_tax_id);
+  const db = postMove(inv.db, inv.id);
+  assert.throws(() => taxReturnBoxes(db, { date_from: '2026-01-01', date_to: '2026-01-31', company_id: null, tax_return_template: 'ae_vat' }), /different currencies/);
+  assert.equal(taxReturnBoxes(db, PERIOD(ctx.co)).boxes.find((b) => b.code === '14').tax, 15);
 });

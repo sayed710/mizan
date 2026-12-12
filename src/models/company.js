@@ -818,7 +818,7 @@ export function createCompany(db, vals, legacyMain = false) {
   const values = { ...baseValues, ...legacyPatch };
   if (!values.partner_id) {
     const partner = create(next, 'res.partner', { name: values.name, is_company: true,
-      ...Object.fromEntries(['email', 'phone', 'vat', 'street', 'city', 'country'].filter((k) => k in values).map((k) => [k, values[k]])) });
+      ...Object.fromEntries(['email', 'phone', 'vat', 'street', 'city', 'country', 'country_id', 'state_id'].filter((k) => k in values).map((k) => [k, values[k]])) });
     next = partner.db;
     values.partner_id = partner.id;
   }

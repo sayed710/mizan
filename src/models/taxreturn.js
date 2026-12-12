@@ -777,14 +777,15 @@ export function buildReturnAllXlsxRows(db, ret) {
       columnTypes = sectionXlsxColumnTypes(sections[0]?.data);
     } else {
       const { boxes } = taxReturnBoxes(db, current);
-      const boxHeader = [t('Box Code'), t('Label'), t('Base'), t('Tax')];
+      const adjusted = boxes.some((b) => b.adjustment !== undefined);
+      const boxHeader = [t('Box Code'), t('Label'), t('Base'), t('Tax'), ...(adjusted ? [t('Adjustment')] : [])];
       rows.push(boxHeader);
       cellTypes.push(boxHeader.map(() => 'text'));
+      columnTypes = ['text', 'text', 'number', 'number', ...(adjusted ? ['number'] : [])];
       for (const b of boxes) {
-        rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2)]);
-        cellTypes.push(['text', 'text', 'number', 'number']);
+        rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2), ...(adjusted ? [b.adjustment === undefined ? '' : round(b.adjustment).toFixed(2)] : [])]);
+        cellTypes.push(columnTypes);
       }
-      columnTypes = ['text', 'text', 'number', 'number'];
     }
     rows.push([]);
     cellTypes.push([]);

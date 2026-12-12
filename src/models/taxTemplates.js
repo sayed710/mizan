@@ -52,6 +52,7 @@ export const TAX_RETURN_TEMPLATES = {
   ae_vat: {
     label: 'UAE VAT 201',
     mode: 'grids',
+    countryCode: 'AE',
     boxes: UAE_VAT201_BOXES,
   },
 };
