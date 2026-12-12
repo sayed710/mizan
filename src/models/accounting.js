@@ -2998,10 +2998,12 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     const docCurrency = (isForeign && baseLine.currency_id) ? read(db, 'res.currency', baseLine.currency_id) : companyCurrencyRec;
     const foreignAmount = isForeign && baseLine.amount_currency != null ? Math.abs(Number(baseLine.amount_currency) || 0) : null;
     const docAmount = (isForeign && foreignAmount != null) ? foreignAmount : baseAmount;
-    // Included tax amounts already split off this base are added back to rebuild the entered gross.
-    const existingPriceInclDoc = includedLines.reduce((sum, el) => sum + (isForeign
-      ? Math.abs(Number(el.amount_currency) || 0)
-      : (Number(el.debit) || Number(el.credit) || 0)), 0);
+    // Included tax amounts already split off this base are added back to rebuild the entered gross: their signed net,
+    // oriented to the base side, so offsetting splits (e.g. +150% / -50%) cancel instead of adding up.
+    const includedNet = includedLines.reduce((sum, el) => sum + (isForeign
+      ? Number(el.amount_currency) || 0
+      : (Number(el.debit) || 0) - (Number(el.credit) || 0)), 0);
+    const existingPriceInclDoc = baseSide === 'debit' ? includedNet : -includedNet;
     const grossDocAmount = docAmount + existingPriceInclDoc;
 
     if (!activeTaxIds.length || grossDocAmount === 0) {

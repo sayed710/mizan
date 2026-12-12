@@ -480,3 +480,35 @@ test('UAE-1 review 5: a 100% division tax needs its own inclusion and 100% repar
   const move = read(bill.db, 'account.move', bill.id);
   assert.equal(move.amount_total, 120);
 });
+
+test('UAE-1 review 6: recomputing a full-price entry keeps its gross with offsetting splits', () => {
+  const ctx = uaeCompany();
+  const customs = accountId(ctx, '420400');
+  const other = accountId(ctx, '121000');
+  const split = create(ctx.db, 'account.tax', {
+    name: 'Split customs', type_tax_use: 'purchase', amount: 100, amount_type: 'division', price_include_override: 'tax_included', company_id: ctx.co,
+    invoice_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 150, account_id: customs },
+      { repartition_type: 'tax', factor_percent: -50, account_id: accountId(ctx, '131000') },
+    ],
+    refund_repartition_line_ids: [
+      { repartition_type: 'base', factor_percent: 100 },
+      { repartition_type: 'tax', factor_percent: 150, account_id: customs },
+      { repartition_type: 'tax', factor_percent: -50, account_id: accountId(ctx, '131000') },
+    ],
+  });
+  ctx.db = split.db;
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const entry = {
+    move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+    line_ids: [{ account_id: customs, debit: 100, credit: 0, tax_ids: [split.id] }, { account_id: other, debit: 0, credit: 100 }],
+  };
+  const first = { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) };
+  const again = { ...first, ...models['account.move'].onchange(first, 'line_ids', ctx.db) };
+  const net = (m) => m.line_ids.reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
+  assert.equal(net(first), 0);
+  assert.equal(net(again), 0);
+  const r = create(ctx.db, 'account.move', again);
+  assert.doesNotThrow(() => postMove(r.db, r.id));
+});
