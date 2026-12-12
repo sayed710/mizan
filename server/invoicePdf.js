@@ -2,7 +2,7 @@
 import { read } from '../src/orm.js';
 import { subtotal, today, validDate } from '../src/models/common.js';
 import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../src/models/company.js';
-import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines } from '../src/models/invoicePrint.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines, printableInvoiceSigner } from '../src/models/invoicePrint.js';
 import { moveDocumentTitle } from '../src/models/accounting.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
@@ -13,6 +13,13 @@ import { translate } from '../src/i18n.js';
 import { CONTENT_W, MARGIN_BOTTOM, MARGIN_TOP, MARGIN_X, PAGE_H, PAGE_W, UNSUPPORTED_UNICODE_PDF_ERROR, createPdfBuilder } from './pdfKit.js';
 
 export { UNSUPPORTED_UNICODE_PDF_ERROR };
+
+/** Keep the signature image and its label inside the content area in either direction. */
+export const invoiceSignaturePosition = (isRtl) => ({
+  imageX: isRtl ? PAGE_W - MARGIN_X - 150 : MARGIN_X,
+  textX: isRtl ? PAGE_W - MARGIN_X : MARGIN_X,
+  align: isRtl ? 'right' : 'left',
+});
 
 const WITHOUT_PAYMENT_REPORTS = new Set(['without_payment', 'invoices_without_payment']);
 
@@ -86,6 +93,7 @@ export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null 
   return JSON.stringify({
     fields: INVOICE_VERSION_FIELDS.map((f) => rec[f] ?? null),
     effectiveLang,
+    signer: printableInvoiceSigner(db, rec, docCompany),
     company: docCompany ? {
       id: docCompany.id,
       name: docCompany.name ?? null,
@@ -158,7 +166,7 @@ function moveTitle(rec, tr = (s) => s, db = null) {
 }
 
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
-export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null } = {}) {
+export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null, blobs = null } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
   const resolvedReportId = effectiveInvoicePdfReportId(db, move, pdfReportId);
@@ -545,5 +553,25 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
     }
   }
 
+  const signer = printableInvoiceSigner(db, move, docCompany);
+  if (signer?.sign_signature) {
+    const file = signer.sign_signature;
+    let bytes = null;
+    try {
+      if (file.blob && file.size <= 512 * 1024) bytes = blobs?.get(file.blob)?.data ?? null;
+      else if (typeof file.data === 'string' && file.data.length <= 700000 && /^data:image\/(?:png|jpeg);base64,/i.test(file.data)) bytes = Buffer.from(file.data.split(',')[1], 'base64');
+      if (bytes && !Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes);
+    } catch { bytes = null; }
+    const position = invoiceSignaturePosition(isRtl);
+    const nameLines = pdf.wrapText(signer.name ?? '', 150, 9);
+    pdf.ensureSpace(65 + nameLines.length * 14);
+    if (bytes && pdf.drawImage(bytes, position.imageX, pdf.y, 150, 60)) pdf.y += 65;
+    else console.warn('Invoice signature image could not be embedded');
+    for (const line of nameLines) {
+      pdf.ensureSpace(14);
+      pdf.drawText(position.textX, pdf.y + 10, line, { size: 9, color: dark, align: position.align });
+      pdf.y += 14;
+    }
+  }
   return pdf.finish();
 }

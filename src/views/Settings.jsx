@@ -224,6 +224,7 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.invoice_send_attach_pdf !== undefined && typeof vals.invoice_send_attach_pdf !== 'boolean') {
     return 'Attach Invoice PDF setting must be a boolean';
   }
+  if (vals.sign_invoice !== undefined && typeof vals.sign_invoice !== 'boolean') return 'Signature on Invoices setting must be a boolean';
   if (vals.display_invoice_amount_total_words !== undefined && typeof vals.display_invoice_amount_total_words !== 'boolean') {
     return 'Total amount in words setting must be a boolean';
   }
@@ -755,6 +756,12 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
                 <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
               ))}
             </select>
+          </SettingRow>
+        )}
+        {hasField('sign_invoice') && (
+          <SettingRow id="sign_invoice" label="Signature on Invoices" description="Show the signing employee's signature on customer invoices and credit notes.">
+            <input id="sign_invoice" type="checkbox" checked={Boolean(company?.sign_invoice)} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ sign_invoice: e.target.checked })} />
           </SettingRow>
         )}
         {hasField('display_invoice_amount_total_words') && (

@@ -327,7 +327,7 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
             return { status: 400, body: { error: 'Invalid invoice report' } };
           }
           try {
-            pdfBytes = await generatePdf(db, rec, { pdfReportId, company, lang: langCode });
+            pdfBytes = await generatePdf(db, rec, { pdfReportId, company, lang: langCode, blobs });
           } catch (err) {
             return { status: 400, body: { error: err.message } };
           }

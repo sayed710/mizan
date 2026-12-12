@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import fs from 'node:fs';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { register } from 'node:module';
 import React, { act } from 'react';
@@ -2495,4 +2495,41 @@ test('foreign credit note verification and words use posted document amounts and
   const draft = read(draftDb, 'account.move', inv.id);
   assert.equal(invoiceTotalInWords(draftDb, draft, company), amountInWords(0.11, foreignCur, { lang: 'en' }));
   assert.equal(invoiceQrPayload(invoiceQrSettingsForCompany(draftDb, company, draft), company, draft, foreignCur.name, draftDb), null);
+});
+
+
+function reviewSignaturePng() {
+  const chunk = (type, data) => { const out = Buffer.alloc(data.length + 12); out.writeUInt32BE(data.length); out.write(type, 4); data.copy(out, 8); return out; };
+  const header = Buffer.alloc(13); header.writeUInt32BE(1); header.writeUInt32BE(1, 4); header[8] = 8; header[9] = 6;
+  const bytes = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.from([0, 255, 0, 0, 128]))), chunk('IEND', Buffer.alloc(0))]);
+  return { name: 'signature.png', type: 'image/png', size: bytes.length, data: `data:image/png;base64,${bytes.toString('base64')}` };
+}
+
+test('Arabic invoice PDF contains the complete frozen signer name and signature image', async () => {
+  let db = write(seed(), 'res.company', 1, { sign_invoice: true });
+  const name = '\u0645\u062d\u0645\u062f \u0623\u062d\u0645\u062f \u0627\u0644\u0633\u064a\u062f \u0639\u0628\u062f \u0627\u0644\u0631\u062d\u0645\u0646';
+  db = write(db, 'hr.employee', 2, { name, sign_signature: reviewSignaturePng() });
+  const invoice = createOutInvoice(db);
+  db = postMove(write(invoice.db, 'account.move', invoice.id, { invoice_user_id: 2 }), invoice.id, { login: 'manager', isAdmin: true });
+  const pdf = await generateInvoicePdf(db, read(db, 'account.move', invoice.id), { lang: 'ar' });
+  assert.match(pdf.toString('latin1'), /\/Subtype\s*\/Image/);
+  const actual = extractPdfActualTexts(pdf).replace(/\s+/g, '');
+  assert.ok(actual.includes(name.replace(/\s+/g, '')));
+});
+
+test('inactive signature profile edits do not prevent archival after a concurrent send', async () => {
+  const { setActor } = await import('./models/actor.js');
+  const smtp = fakeSmtp(); const port = await smtp.listen();
+  const sql = new DatabaseSync(':memory:'); const blobs = openBlobs(sql);
+  const cfg = { host: '127.0.0.1', port, secure: false, user: 'mailer@example.com', pass: 'secret', from: 'mailer@example.com' };
+  try {
+    let base = seed(); base = write(base, 'hr.employee', 2, { user_login: 'review-manager', sign_signature: reviewSignaturePng() });
+    setActor({ login: 'review-manager', isAdmin: true });
+    const { db, id, send } = postedInvoiceToSend(base);
+    const out = await sendDocumentRaw(cfg, db, { name: 'Admin', isAdmin: true }, { model: 'account.move', id, send }, { blobs, writeOptions: ADMIN_OPTS, generatePdf: async () => FAKE_PDF });
+    const edited = write(db, 'hr.employee', 2, { name: 'Changed Later', sign_signature: null });
+    const result = recordSent(edited, db, out.db, ADMIN_OPTS, { document: { model: 'account.move', id }, pendingBlob: out.pendingBlob });
+    assert.equal(result.keptBlob?.id, out.pendingBlob.id);
+    assert.equal(read(result.db, 'account.move', id).is_move_sent, true);
+  } finally { setActor(null); sql.close(); await smtp.close(); }
 });

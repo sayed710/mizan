@@ -31,6 +31,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.account_revaluation_income_provision_account_id, accountId(db, '450100'));
   assert.equal(company.account_revaluation_expense_provision_account_id, accountId(db, '690100'));
   assert.equal(company.chart_template, 'eg');
+  assert.equal(company.sign_invoice, false);
   assert.equal(company.invoice_send_by_email, true);
   assert.equal(company.invoice_send_attach_pdf, true);
   assert.equal(company.invoice_pdf_report_id, 'invoices');
@@ -77,6 +78,7 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 account_revaluation_income_provision_account_id: _ri,
                 account_revaluation_expense_provision_account_id: _re,
                 chart_template: _ct,
+                sign_invoice: _si,
                 invoice_send_by_email: _sbe,
                 invoice_send_attach_pdf: _sap,
                 invoice_pdf_report_id: _pr,

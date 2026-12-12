@@ -1653,7 +1653,7 @@ export function hasDueDepreciation(asset, upTo = today()) {
 }
 
 /** Post each unposted board line dated on or before `upTo`; the asset closes once all are posted. */
-export function postDepreciation(db, asset, upTo = today()) {
+export function postDepreciation(db, asset, upTo = today(), { anonymous = false } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'open' || asset.method === 'no_depreciation') return db;
   validate(db, asset);
@@ -1671,6 +1671,7 @@ export function postDepreciation(db, asset, upTo = today()) {
     if (l.posted || l.date > upTo) return { ...acc, lines: [...acc.lines, l] };
     const { db: booked, id } = postEntry(acc.db, {
       journal, date: l.date, ref: `${asset.name} depreciation ${l.date}`,
+      ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
       lines: [{ account: expAcc, debit: l.amount, analytic_distribution: asset.analytic_distribution }, { account: depAcc, credit: l.amount }],
       company,
       system_generated: true,

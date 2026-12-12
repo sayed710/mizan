@@ -497,7 +497,7 @@ const visibleDb = (u, { models = true } = {}) => {
       .filter((m) => !allowed || allowed.has(m.model)),
     settings: { ...db.settings, ...identity, ...selection },
   };
-  return models && allowed ? redactForApps(visible, u.apps) : visible;
+  return models && allowed ? redactForApps(visible, u.apps, u.login) : visible;
 };
 /** The database as a user may read it for server-side work: other companies' records are left out. */
 const scopeFor = (u) => (companiesFor(u) ? visibleDb(u, { models: false }) : db);

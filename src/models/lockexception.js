@@ -20,7 +20,7 @@ export const LOCK_EXCEPTION_TARGET = {
 /**
  * Resolve the acting user login from sync ctx (server) or current client actor.
  */
-export const lockActorLogin = (ctx) => ctx?.login ?? currentActor()?.login ?? null;
+export const lockActorLogin = (ctx) => ctx?.login !== undefined ? ctx.login : currentActor()?.login ?? null;
 
 /**
  * Check whether the given context belongs to an accounting manager or admin.

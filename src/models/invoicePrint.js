@@ -186,3 +186,9 @@ export function invoiceCompanyCurrencyTaxes(db, move, company, taxBreakdown = []
     breakdownCompany,
   };
 }
+
+/** Resolve a signature only when this customer document may display it. */
+export function printableInvoiceSigner(_db, move, company, { proforma = false } = {}) {
+  if (proforma || move?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(move.move_type) || !company?.sign_invoice) return null;
+  return move.signing_signature ? { name: move.signing_user_name, sign_signature: move.signing_signature } : null;
+}

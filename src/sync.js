@@ -1,3 +1,4 @@
+import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
@@ -1137,6 +1138,9 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         }
         if (!prior && submitted.system_generated === true) requestedGeneratedMoves.add(submitted.id);
       }
+      if (model === 'hr.employee' && submitted.sign_signature != null
+        && JSON.stringify(submitted.sign_signature) !== JSON.stringify(prior?.sign_signature ?? null)
+        && !validSignatureImage(submitted.sign_signature)) throw new Error('Signature must be a PNG or JPEG image');
       if (model === 'account.bank.statement.line') {
         if (prior && submitted.is_cash_difference !== undefined && Boolean(submitted.is_cash_difference) !== Boolean(prior.is_cash_difference)) {
           throw new Error('Cash difference provenance cannot be changed');
@@ -1204,6 +1208,17 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === kept.id ? kept : r)) };
       preSeen.records = records;
       rec = kept;
+    }
+    // A restricted client may not receive the frozen image while signing is disabled.
+    // Clear a missing or null image on reset; non-null submissions remain guarded.
+    if (model === 'account.move' && before?.state === 'posted' && rec.state === 'draft'
+      && (submittedByRecord.get(`${model}:${rec.id}`)?.signing_signature == null)) {
+      const cleared = { ...rec, signing_signature: null };
+      growth += json(cleared) - json(rec);
+      changed[i] = [model, cleared];
+      records = { ...records, [model]: (records[model] ?? []).map((r) => (r.id === rec.id ? cleared : r)) };
+      preSeen.records = records;
+      rec = cleared;
     }
     if (before && base && typeof base === 'object' && !Array.isArray(base)) {
       const companyChanged = (before.company_id ?? 1) !== (rec.company_id ?? 1);

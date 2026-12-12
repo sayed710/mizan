@@ -49,9 +49,9 @@ export function runScheduledJobs(db, at = today(), { onError = () => {}, deliver
   const JOBS = [
     ['timeoff', (db, at) => (db.records['hr.leave.allocation'] ?? []).filter((a) => a.state === 'validate' && a.allocation_type === 'accrual').reduce((acc, a) => accrue(acc, a, at), db)],
     ['accounting', (db, at) => (db.records['account.asset'] ?? []).filter((a) => a.state === 'open')
-      .reduce((acc, a) => tolerant(postDepreciation)(acc, acc.records['account.asset'].find((x) => x.id === a.id), at), db)],
+      .reduce((acc, a) => tolerant(postDepreciation)(acc, acc.records['account.asset'].find((x) => x.id === a.id), at, { anonymous: true }), db)],
     ['accounting', (db, at) => (db.records['account.loan'] ?? []).filter((loan) => loan.state === 'running' && (loan.line_ids ?? []).some((line) => !line.posted && line.date <= at && (!loan.skip_until_date || line.date >= loan.skip_until_date)))
-      .reduce((acc, loan) => tolerant(postDueLines)(acc, acc.records['account.loan'].find((x) => x.id === loan.id), at), db)],
+      .reduce((acc, loan) => tolerant(postDueLines)(acc, acc.records['account.loan'].find((x) => x.id === loan.id), at, { anonymous: true }), db)],
     ['accounting', tolerant(function postAutoPostMovesJob(d, when) {
       return postAutoPostMoves(d, when, { onError: (job, e) => { try { onError(job, e); } catch (reporter) { console.error(`Scheduler error reporter failed for ${job}:`, reporter); } } });
     })],
