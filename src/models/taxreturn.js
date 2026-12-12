@@ -1056,14 +1056,20 @@ export function generateReturns(db, typeId) {
   return { db: nextDb, created };
 }
 
-/** Review a draft return: checks for anomalies, draft entries, and unbalanced tax accounts. */
-/** A grid-template return (VAT201) cannot be reviewed while booked tax sits on no tax or adjustment box. */
-function assertReturnBoxesComplete(db, ret) {
+/** Why a grid-template return (VAT201) is incomplete: booked tax on no tax or adjustment box; null when complete. */
+function returnBoxesIncompleteError(db, ret) {
   const { totals } = taxReturnBoxes(db, ret);
-  if (totals.unreported) {
-    throw new Error(`Booked tax of ${round(totals.unreported).toFixed(2)} is on no return box; fix the taxes or tax grids of those journal items before exporting`);
-  }
+  return totals.unreported
+    ? `Booked tax of ${round(totals.unreported).toFixed(2)} is on no return box; fix the taxes or tax grids of those journal items before exporting`
+    : null;
 }
+
+function assertReturnBoxesComplete(db, ret) {
+  const error = returnBoxesIncompleteError(db, ret);
+  if (error) throw new Error(error);
+}
+
+/** Review a draft return: checks for anomalies, draft entries, and unbalanced tax accounts. */
 
 export function reviewReturn(db, returnId) {
   const ret = read(db, 'account.return', returnId);
@@ -1465,6 +1471,8 @@ function returnGuard(db, before, after, ctx) {
     if (hasAnomalyCheck(effectiveChecks)) {
       return 'Resolve or approve all anomaly checks before validating the return';
     }
+    const incomplete = returnBoxesIncompleteError(stagedForChecks, after);
+    if (incomplete) return incomplete;
   }
   if (after.is_completed && !['submitted', 'paid'].includes(after.state)) {
     return 'Only submitted or paid tax returns can be marked as completed';

@@ -1001,7 +1001,9 @@ function purchaseLine(db, line, fpId, companyId) {
   // A price-included tax is part of the price: a percentage or division tax adds its amount on the net price, a fixed amount per unit is added back (it sits
   // inside the discounted price, so the discount is undone for it).
   const kept_share = 1 - (Number(line.discount) || 0) / 100;
-  const price_unit = !tax.tax_include ? net
+  // A 100% price-included tax (customs VAT only) makes the whole price tax, so no gross keeps the net: the transferred amount is kept as the price.
+  const fullPrice = tax.tax_type === 'division' && Number(tax.tax) === 100;
+  const price_unit = !tax.tax_include || fullPrice ? net
     : tax.tax_type === 'fixed' ? Math.round((net + (kept_share > 0 ? (Number(tax.tax) || 0) / kept_share : 0)) * 1e6) / 1e6
       : Math.round((net + taxAmount(net, tax)) * 1e6) / 1e6;
   return { ...kept, price_unit, ...tax };

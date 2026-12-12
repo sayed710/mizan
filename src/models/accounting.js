@@ -2987,15 +2987,24 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
 
     const debit = Number(baseLine.debit) || 0;
     const credit = Number(baseLine.credit) || 0;
-    const baseSide = debit >= credit ? 'debit' : 'credit';
+    const isForeign = Boolean(baseLine.currency_id && companyCurrencyRec && baseLine.currency_id !== companyCurrencyRec.id);
+    const isIncludedLine = (el) => (el.tax_include !== undefined ? Boolean(el.tax_include) : Boolean(read(db, 'account.tax', el.tax_id)?.price_include));
+    const includedLines = existingForBase.filter(isIncludedLine);
+    // A line whose whole price is a 100% included tax keeps a zero base, so its side comes from its included tax lines.
+    const includedSide = includedLines.reduce((sum, el) => sum + (Number(el.debit) || 0) - (Number(el.credit) || 0), 0);
+    const baseSide = debit !== credit ? (debit > credit ? 'debit' : 'credit') : (includedSide < 0 ? 'credit' : 'debit');
     const baseAmount = Math.max(debit, credit);
 
-    const isForeign = Boolean(baseLine.currency_id && companyCurrencyRec && baseLine.currency_id !== companyCurrencyRec.id);
     const docCurrency = (isForeign && baseLine.currency_id) ? read(db, 'res.currency', baseLine.currency_id) : companyCurrencyRec;
     const foreignAmount = isForeign && baseLine.amount_currency != null ? Math.abs(Number(baseLine.amount_currency) || 0) : null;
     const docAmount = (isForeign && foreignAmount != null) ? foreignAmount : baseAmount;
+    // Included tax amounts already split off this base are added back to rebuild the entered gross.
+    const existingPriceInclDoc = includedLines.reduce((sum, el) => sum + (isForeign
+      ? Math.abs(Number(el.amount_currency) || 0)
+      : (Number(el.debit) || Number(el.credit) || 0)), 0);
+    const grossDocAmount = docAmount + existingPriceInclDoc;
 
-    if (!activeTaxIds.length || docAmount === 0) {
+    if (!activeTaxIds.length || grossDocAmount === 0) {
       const hadTaxGeneratedTags = existingForBase.length > 0;
       const updatedBase = {
         ...baseLine,
@@ -3004,21 +3013,6 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
       };
       resultLines.push(updatedBase);
       continue;
-    }
-
-    let grossDocAmount = docAmount;
-    if (existingForBase.length) {
-      const existingPriceInclDoc = existingForBase.reduce((sum, el) => {
-        const isIncl = el.tax_include !== undefined
-          ? Boolean(el.tax_include)
-          : Boolean(read(db, 'account.tax', el.tax_id)?.price_include);
-        if (!isIncl) return sum;
-        const amt = isForeign
-          ? Math.abs(Number(el.amount_currency) || 0)
-          : (Number(el.debit) || Number(el.credit) || 0);
-        return sum + amt;
-      }, 0);
-      grossDocAmount += existingPriceInclDoc;
     }
 
     // Finding 9: group taxes by resolved side
@@ -3131,7 +3125,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     // Finding 10: aggregate splits sharing taxAccountId, tax_id, taxTagIds, reportingTaxSide
     const splitGroups = new Map();
     for (const split of rawSplits) {
-      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.t.group_tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}`;
+      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.t.group_tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}|${split.row.use_in_tax_closing !== false}`;
       if (!splitGroups.has(key)) {
         splitGroups.set(key, {
           ...split,
@@ -3194,6 +3188,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
         tax_tag_ids: g.taxTagIds,
         tax_side: g.reportingTaxSide,
         tax_base_line_key: baseKey, // Finding 4: explicit provenance
+        use_in_tax_closing: g.row.use_in_tax_closing !== false,
         ...(g.analytic && Object.keys(g.analytic).length ? { analytic_distribution: g.analytic } : {}),
         ...(isForeign ? {
           currency_id: baseLine.currency_id,

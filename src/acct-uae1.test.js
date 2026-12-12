@@ -16,6 +16,7 @@ import { taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from './m
 import { taxAccounts, taxReport, validateTaxReturnPeriod } from './models/finance.js';
 import { diffDb, applyDiff } from './sync.js';
 import { migrate } from './migrations.js';
+import { refreshReturnChecks } from './models/taxreturn.js';
 
 const golden = JSON.parse(readFileSync(new URL('./fixtures/odoo-parity/uae.json', import.meta.url), 'utf8'));
 
@@ -401,4 +402,81 @@ test('UAE-1 review 4: 5% EX ONLY books the whole customs VAT to Customs, outside
   assert.equal(after.totals.unreported, 0);
   // Odoo only accepts a 100% division tax when it is included in the price, and alone on its line.
   assert.throws(() => write(ctx.db, 'account.tax', exOnly.id, { price_include_override: 'tax_excluded' }), /below 100%/);
+});
+
+test('UAE-1 review 5: only cost tax is exempt from the box check; adjustment grids do not report booked tax', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  // Output VAT on a liability account with closing disabled and no grid still needs a box.
+  const vat = accountId(ctx, '251000');
+  const hidden = create(ctx.db, 'account.tax', {
+    name: 'Hidden 5%', type_tax_use: 'sale', amount: 5, amount_type: 'percent', company_id: ctx.co,
+    invoice_repartition_line_ids: [{ repartition_type: 'base', factor_percent: 100 }, { repartition_type: 'tax', factor_percent: 100, account_id: vat, use_in_tax_closing: false }],
+    refund_repartition_line_ids: [{ repartition_type: 'base', factor_percent: 100 }, { repartition_type: 'tax', factor_percent: 100, account_id: vat, use_in_tax_closing: false }],
+  });
+  ctx.db = hidden.db;
+  const inv = invoice(ctx, 'out_invoice', ctx.p.cust, '2026-01-26', 200, hidden.id);
+  ctx.db = postMove(inv.db, inv.id);
+  assert.equal(taxReturnBoxes(ctx.db, PERIOD(ctx.co)).totals.unreported, 10);
+  // A booked tax item tagged only with an adjustment grid reaches no box either.
+  const ctx2 = uaeCompany();
+  postAll(ctx2);
+  manualEntry(ctx2, '2026-01-27', [
+    [accountId(ctx2, '251000'), 0, 4, { tax_name: '5% DU', tax_side: 'sale', tax_tag_ids: [gridTag(ctx2, 'VAT201 1b Adjustment')] }],
+    [accountId(ctx2, '121000'), 4, 0],
+  ]);
+  assert.equal(taxReturnBoxes(ctx2.db, PERIOD(ctx2.co)).totals.unreported, 4);
+});
+
+test('UAE-1 review 5: manual customs entries and direct duties stay out of VAT201 checks', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const before = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  const exOnly = ctx.tax('purchase', '5% EX ONLY');
+  const customs = accountId(ctx, '420400');
+  const journal = search(ctx.db, 'account.journal').find((j) => j.company_id === ctx.co && j.type === 'general');
+  const entry = {
+    move_type: 'entry', date: '2026-01-28', company_id: ctx.co, journal_id: journal.id,
+    line_ids: [{ account_id: customs, debit: 300, credit: 0, tax_ids: [exOnly] }, { account_id: accountId(ctx, '121000'), debit: 0, credit: 300 }],
+  };
+  const draft = { ...entry, ...models['account.move'].onchange(entry, 'line_ids', ctx.db) };
+  const taxLine = draft.line_ids.find((l) => l.tax_repartition_line_id != null || l.tax_id === exOnly && !l.tax_ids?.length);
+  assert.equal(taxLine.use_in_tax_closing, false);
+  const r = create(ctx.db, 'account.move', draft);
+  ctx.db = postMove(r.db, r.id);
+  // A customs duty booked straight to the Customs account, with no tax.
+  manualEntry(ctx, '2026-01-29', [[customs, 80, 0], [accountId(ctx, '121000'), 0, 80]]);
+  const after = taxReturnBoxes(ctx.db, PERIOD(ctx.co));
+  assert.deepEqual(after.boxes.map((b) => [b.code, b.base, b.tax]), before.boxes.map((b) => [b.code, b.base, b.tax]));
+  assert.equal(after.totals.unreported, 0);
+  assert.doesNotThrow(() => validateTaxReturnPeriod(ctx.db, { date_from: '2026-01-01', date_to: '2026-01-31', company_id: ctx.co }));
+});
+
+test('UAE-1 review 5: a synced review of an incomplete VAT201 return is rejected', () => {
+  const ctx = uaeCompany();
+  postAll(ctx);
+  const type = search(ctx.db, 'account.return.type').find((t) => (t.company_id ?? 1) === ctx.co) ?? search(ctx.db, 'account.return.type')[0];
+  const ret = create(ctx.db, 'account.return', { type_id: type.id, company_id: ctx.co, date_from: '2026-01-01', date_to: '2026-01-31', state: 'new' });
+  ctx.db = ret.db;
+  // Booked VAT tagged only with a base grid passes the anomaly checks but reaches no box.
+  manualEntry(ctx, '2026-01-30', [[accountId(ctx, '251000'), 0, 6, { tax_name: '5% DU', tax_side: 'sale', tax_tag_ids: [gridTag(ctx, 'VAT201 1b Base')] }], [accountId(ctx, '121000'), 6, 0]]);
+  // Review every anomaly check, so only box completeness can stop the synced transition.
+  ctx.db = refreshReturnChecks(ctx.db, ret.id);
+  const reviewedChecks = read(ctx.db, 'account.return', ret.id).checks.map((c) => ({ ...c, review_status: 'reviewed' }));
+  ctx.db = write(ctx.db, 'account.return', ret.id, { checks: reviewedChecks });
+  assert.throws(() => write(ctx.db, 'account.return', ret.id, { state: 'reviewed' }), /is on no return box/);
+});
+
+test('UAE-1 review 5: a 100% division tax needs its own inclusion and 100% repartition', () => {
+  const ctx = uaeCompany();
+  const exOnly = ctx.tax('purchase', '5% EX ONLY');
+  assert.throws(() => write(ctx.db, 'account.tax', exOnly, { price_include_override: null }), /below 100%/);
+  const rows = read(ctx.db, 'account.tax', exOnly).invoice_repartition_line_ids;
+  const offset = [...rows, { repartition_type: 'tax', factor_percent: -100, account_id: accountId(ctx, '251000') }];
+  assert.throws(() => write(ctx.db, 'account.tax', exOnly, { invoice_repartition_line_ids: offset }), /exactly 100% of the price/);
+  // The company price default no longer matters once the tax carries its own inclusion.
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { account_price_include: 'tax_excluded' });
+  const bill = invoice(ctx, 'in_invoice', ctx.p.vendX, '2026-01-25', 120, exOnly);
+  const move = read(bill.db, 'account.move', bill.id);
+  assert.equal(move.amount_total, 120);
 });

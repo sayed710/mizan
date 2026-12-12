@@ -13,7 +13,7 @@ import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
 import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
-import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
+import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
 import { companySum, reportingBookedAmount, unratedCount } from './money.js';
@@ -1490,17 +1490,29 @@ const repartitionSide = (tax, line) => (Number(line.factor_percent) < 0
   ? ({ sale: 'purchase', purchase: 'sale' }[tax.type_tax_use] ?? tax.type_tax_use)
   : tax.type_tax_use);
 
-/** Tax accounts per side: the default VAT accounts plus every account a sale / purchase tax books to. */
+/** Tax accounts per side: the default VAT accounts plus every account a sale / purchase tax books to, cost accounts aside. */
 export function taxAccounts(db, companyId) {
   // Tax accounts come from repartition lines and from the return types' explicit payable/receivable accounts.
   const returnTypes = search(db, 'account.return.type').filter((t) => !companyId || (t.company_id ?? 1) === companyId);
   const returnField = { sale: 'tax_payable_account_id', purchase: 'tax_receivable_account_id' };
   const rows = companyTaxRepartitionRows(db, companyId);
+  // Income/expense accounts only non-closing rows book to (e.g. Customs) hold costs, not VAT.
+  const costAccounts = nonClosingCostAccounts(db, companyId);
   const of = (use) => new Set([
     ...returnTypes.map((t) => t[returnField[use]]),
-    ...rows.filter(({ tax, line }) => !tax.is_withholding_tax && repartitionSide(tax, line) === use).map(({ line }) => line.account_id),
+    ...rows.filter(({ tax, line }) => !tax.is_withholding_tax && repartitionSide(tax, line) === use && !costAccounts.has(line.account_id)).map(({ line }) => line.account_id),
   ].filter(Boolean));
   return { sale: of('sale'), purchase: of('purchase') };
+}
+
+/** Income/expense accounts that only non-closing tax rows book to (e.g. Customs for import VAT of a non-registered importer). */
+export function nonClosingCostAccounts(db, companyId) {
+  const rows = companyTaxRepartitionRows(db, companyId).filter(({ line }) => line.account_id);
+  const closing = new Set(rows.filter(({ line }) => line.use_in_tax_closing !== false).map(({ line }) => line.account_id));
+  const returnTypes = search(db, 'account.return.type').filter((t) => !companyId || (t.company_id ?? 1) === companyId);
+  const explicit = new Set(returnTypes.flatMap((t) => [t.tax_payable_account_id, t.tax_receivable_account_id]).filter(Boolean));
+  return new Set(rows.map(({ line }) => line.account_id)
+    .filter((id) => !closing.has(id) && !explicit.has(id) && isProfitLossAccount(db, id)));
 }
 
 const normalizeTaxIds = (ids) => {

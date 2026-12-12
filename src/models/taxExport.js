@@ -3,6 +3,7 @@ import { read } from '../orm.js';
 import { countryIdFor } from './country.js';
 import { toCsv } from '../csv.js';
 import { findCompanyCurrencyRecord, round } from '../money.js';
+import { isProfitLossAccount } from './taxes.js';
 import { isSelectableFiscalPosition, taxBaseTotal, taxGridItems, taxItemKey, taxItems, taxReport, taxRowsFromItems, taxesByTax } from './finance.js';
 import { deduplicatedTaxBase } from './taxBase.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS, TAX_RETURN_TEMPLATES } from './taxTemplates.js';
@@ -202,12 +203,17 @@ function gridBoxItems(db, period, templateSpec, code) {
  */
 function gridTotals(db, period, templateSpec, boxes, ledger) {
   const roleTax = (role) => boxes.find((b) => b.role === role)?.tax ?? 0;
-  // Only tax and adjustment terms report booked tax; a base grid alone does not.
-  const taxKeys = new Set(templateSpec.boxes.flatMap((b) => [...(b.tax ?? []), ...(b.adjustment ?? [])].map(([key]) => key)));
+  // Booked tax is reported through a tax grid; an adjustment grid only reports untaxed manual items (its contribution
+  // rule), and a base grid alone reports nothing.
+  const taxKeys = new Set(templateSpec.boxes.flatMap((b) => (b.tax ?? []).map(([key]) => key)));
+  const adjustmentKeys = new Set(templateSpec.boxes.flatMap((b) => (b.adjustment ?? []).map(([key]) => key)));
   const keys = gridKeys(db, templateSpec);
+  const reported = (item) => (item.tax_tag_ids ?? []).some((id) => taxKeys.has(keys.get(id)) || (!item.tax_name && adjustmentKeys.has(keys.get(id))));
+  // Non-closing tax booked to an income or expense account (e.g. customs VAT of a non-registered importer) is a cost,
+  // not VAT due or recoverable; non-closing tax on any other account still needs a box.
+  const isCost = (item) => item.use_in_tax_closing === false && isProfitLossAccount(db, item.account_id);
   const unreported = taxItems(db, period)
-    // Tax kept out of the closing (use_in_tax_closing false, e.g. customs VAT booked as a cost) is not VAT due or recoverable.
-    .filter((item) => item.tax && item.use_in_tax_closing !== false && !(item.tax_tag_ids ?? []).some((id) => taxKeys.has(keys.get(id))))
+    .filter((item) => item.tax && !isCost(item) && !reported(item))
     .reduce((sum, item) => sum + Math.abs(item.tax), 0);
   return { output: roleTax('output'), input: roleTax('input'), payable: roleTax('payable'), ledger, unreported: round(unreported) };
 }
