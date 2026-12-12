@@ -592,7 +592,7 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
   const side = isRefund ? 'refund' : 'invoice';
   const by = new Map();
 
-  for (const l of move.invoice_line_ids ?? []) {
+  for (const [sourceIndex, l] of (move.invoice_line_ids ?? []).entries()) {
     if (isSectionOrNote(l)) continue;
     const computed = computeLineTaxes(l, { currency: docCurrency, roundingMethod, side });
     for (const t of computed.taxes) {
@@ -621,8 +621,8 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
         const tax_tag_ids = [...(row.tag_ids ?? [])].sort((a, b) => a - b);
         const use_in_tax_closing = t.tax_cash_basis ? false : (row.use_in_tax_closing === true);
         const key = JSON.stringify([account_id, tax_id ?? `label:${tax_name}`, group_tax_id, tax_group_id, invoice_label, tax_tag_ids, use_in_tax_closing]);
-        const g = by.get(key) ?? { account_id, tax_id, group_tax_id, tax_group_id, tax_name, invoice_label, tax_tag_ids, use_in_tax_closing, cash_basis: !!t.tax_cash_basis, document_base: 0, document_amount: 0 };
-        by.set(key, { ...g, document_base: g.document_base + docBase, document_amount: g.document_amount + docAmt });
+        const g = by.get(key) ?? { account_id, tax_id, group_tax_id, tax_group_id, tax_name, invoice_label, tax_tag_ids, use_in_tax_closing, cash_basis: !!t.tax_cash_basis, document_base: 0, document_amount: 0, asset_sources: [] };
+        by.set(key, { ...g, document_base: g.document_base + docBase, document_amount: g.document_amount + docAmt, asset_sources: [...g.asset_sources, { index: sourceIndex, line_id: l.line_id, amount: docAmt }] });
       }
     }
   }
@@ -1142,7 +1142,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
   return [
     ...counterparts,
     ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds, groupTaxId, taxGroupId]) => ({ account_id, ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: sale ? 'Sales' : 'Purchases', ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, ...(groupTaxId != null ? { group_tax_id: groupTaxId } : {}), ...(taxGroupId != null ? { tax_group_id: taxGroupId } : {}), tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
-    ...taxes.map((g) => ({ account_id: g.account_id, partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, ...(g.group_tax_id != null ? { group_tax_id: g.group_tax_id } : {}), tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
+    ...taxes.map((g) => ({ account_id: g.account_id, ...(!sale && (() => { const account = read(db, 'account.account', g.account_id); return ['asset_fixed', 'asset_non_current'].includes(account?.account_type) || ['draft', 'validate'].includes(account?.create_asset) || Boolean(account?.asset_model_id); })() ? { asset_tax_sources: allocateJournalSources(g.amount, g.asset_sources ?? [], 1 / rate, ownCurrency) } : {}), partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, ...(g.group_tax_id != null ? { group_tax_id: g.group_tax_id } : {}), tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
     ...roundingLines,
   ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base)
     .map((line) => stornoLine(line, move.is_storno));

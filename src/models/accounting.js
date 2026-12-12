@@ -1,4 +1,4 @@
-import { nonDeductibleBillLineTax } from './assetLedger.js';
+import { assetHasSourceMove, assetTaxSourceError, ledgerModelSettings, nonDeductibleBillLineTax } from './assetLedger.js';
 import {
   accountCode,
   accountCodeMappings,
@@ -759,6 +759,8 @@ export const settlingEntries = (db) => {
  * entries that pay it stay posted, so the books and the payment status cannot drift apart.
  */
 export function paymentGuard(db, before, after, ctx) {
+  const assetTaxError = assetTaxSourceError(db, before, after);
+  if (assetTaxError) return assetTaxError;
   const docRound = (n) => roundCurrency(n, documentCurrency(db, after));
   if (!before && (after.fx_payment_move_id || after.fx_invoice_id)) return ctx ? fxProvenanceError(db, after) : 'Exchange provenance cannot be supplied on creation';
   if (after.correction_of_id && after.state !== 'cancel') {
@@ -781,13 +783,14 @@ export function paymentGuard(db, before, after, ctx) {
     }
   }
   const leavesPosted = before?.state === 'posted' && after.state !== 'posted';
+  if (leavesPosted && before.move_type === 'in_refund' && ((ctx?.originalDb ?? db).records['account.asset'] ?? []).some((asset) => (asset.refund_move_ids ?? []).includes(before.id) || asset.refund_disposal_move_id === before.id || (asset.revaluation_ids ?? []).some((entry) => entry.move_id === before.id))) return 'Handle linked asset refunds before resetting this credit note';
   if (leavesPosted && before.move_type === 'in_invoice') {
     const assets = (ctx?.originalDb ?? db).records['account.asset'] ?? [];
     const mains = assets.filter((asset) => asset.bill_id === before.id);
     const mainIds = new Set(mains.map((asset) => asset.id));
     if (assets.some((asset) => (mainIds.has(asset.id) || mainIds.has(asset.main_variant_id)) && (['open', 'paused', 'close'].includes(asset.state) || (asset.depreciation_ids ?? []).some((line) => line.posted)))) return 'Handle the bill\'s running or depreciated assets before resetting it';
   }
-  if (leavesPosted && (db.records['account.asset'] ?? []).some((asset) => asset.source_move_id === before.id
+  if (leavesPosted && ((ctx?.originalDb ?? db).records['account.asset'] ?? []).some((asset) => assetHasSourceMove(asset, before.id)
     && (['open', 'paused', 'close'].includes(asset.state) || (asset.depreciation_ids ?? []).some((line) => line.posted)))) return 'Handle the entry\'s running or depreciated assets before resetting it';
   // A posted credit may have enabled an advance; resetting it must not undo that protection.
   if (leavesPosted && before.move_type === 'out_refund' && before.sale_id) {
@@ -1585,8 +1588,12 @@ function draftAssetsFromBill(db, bill) {
       assetId = created.id;
       nextDb = created.db;
     }
-    const selectedModels = new Set(account?.ledger_depreciation_model_ids ?? []);
-    const staleVariants = (nextDb.records['account.asset'] ?? []).filter((v) => v.main_variant_id === assetId && v.state === 'draft' && v.ledger_model_id && !selectedModels.has(v.ledger_model_id)).map((v) => v.id);
+    const selectedModels = new Set((account?.ledger_depreciation_model_ids ?? []).filter((id) => {
+      const model = read(nextDb, 'account.asset.model', id);
+      if (!model) throw new Error('Invalid ledger depreciation model');
+      return (model.company_id ?? 1) === (bill.company_id ?? 1);
+    }));
+    const staleVariants = (nextDb.records['account.asset'] ?? []).filter((v) => v.main_variant_id === assetId && v.state === 'draft' && v.ledger_model_id && (!selectedModels.has(v.ledger_model_id) || read(nextDb, 'account.asset.model', v.ledger_model_id)?.ledger_group_id !== v.ledger_group_id)).map((v) => v.id);
     if (staleVariants.length) nextDb = unlink(nextDb, 'account.asset', staleVariants);
     for (const modelId of selectedModels) {
       const model = read(nextDb, 'account.asset.model', modelId);
@@ -1594,22 +1601,15 @@ function draftAssetsFromBill(db, bill) {
       const main = read(nextDb, 'account.asset', assetId);
       const currentVariant = (nextDb.records['account.asset'] ?? []).find((v) => v.main_variant_id === assetId && v.ledger_group_id === model.ledger_group_id && v.state !== 'cancel');
       if (currentVariant?.state === 'draft' && currentVariant.ledger_model_id === model.id) {
-        const period = model.method_period ?? '12';
-        const computation = assetProrataComputation(model);
+        const settings = ledgerModelSettings(model, main, defaultProrataDate);
         nextDb = write(nextDb, 'account.asset', currentVariant.id, {
           name: main.name, account_asset_id: main.account_asset_id, partner_id: main.partner_id ?? null,
           non_deductible_tax_value: main.non_deductible_tax_value ?? 0,
-          ledger_journal_id: model.ledger_journal_id, journal_id: model.ledger_journal_id,
-          account_depreciation_id: model.account_depreciation_id ?? main.account_depreciation_id ?? null,
-          account_depreciation_expense_id: model.account_depreciation_expense_id ?? main.account_depreciation_expense_id ?? null,
-          method: model.method ?? 'linear', method_mode: model.method_mode ?? 'duration', method_rate: model.method_rate ?? 0.2,
-          method_number: model.method_number ?? 5, method_period: period, method_progress_factor: model.method_progress_factor ?? 0.3,
-          prorata_computation_type: computation, prorata: computation !== 'none',
-          prorata_date: model.prorata_date || defaultProrataDate(main.acquisition_date, period, computation),
-          analytic_distribution: model.analytic_distribution ?? null, depreciation_ids: [],
+          journal_id: model.ledger_journal_id, ...settings, depreciation_ids: [],
         });
       } else if (!currentVariant) {
-        nextDb = createLedgerVariant(nextDb, main, { ledgerModelId: model.id, ledgerGroupId: model.ledger_group_id, ledgerJournalId: model.ledger_journal_id, accountDepreciationId: model.account_depreciation_id, accountExpenseId: model.account_depreciation_expense_id, method: model.method, methodNumber: model.method_number, methodPeriod: model.method_period, methodMode: model.method_mode, methodRate: model.method_rate, methodProgressFactor: model.method_progress_factor, prorataComputationType: assetProrataComputation(model), prorataDate: model.prorata_date, analyticDistribution: model.analytic_distribution });
+        const settings = ledgerModelSettings(model, main, defaultProrataDate);
+        nextDb = createLedgerVariant(nextDb, main, { ledgerModelId: model.id, ledgerGroupId: settings.ledger_group_id, ledgerJournalId: settings.ledger_journal_id, accountDepreciationId: settings.account_depreciation_id, accountExpenseId: settings.account_depreciation_expense_id, method: settings.method, methodNumber: settings.method_number, methodPeriod: settings.method_period, methodMode: settings.method_mode, methodRate: settings.method_rate, methodProgressFactor: settings.method_progress_factor, prorata: settings.prorata, prorataComputationType: settings.prorata_computation_type, prorataDate: settings.prorata_date, analyticDistribution: settings.analytic_distribution });
       }
     }
     if (mode === 'validate') {
@@ -3299,6 +3299,9 @@ const lineItem = {
     invoice_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
       original_account_id: { type: 'many2one', relation: 'account.account', label: 'Recognition Account' },
+    } },
+    asset_tax_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
+      index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
     } },
     // Tax lines name their tax and the base it was charged on (company currency) for the tax return.
     tax_name: { type: 'char', label: 'Tax', hidden: true },
@@ -6703,7 +6706,7 @@ export const accountingModels = {
         if (originalAssets.some((a) => (mainIds.has(a.id) || mainIds.has(a.main_variant_id)) && ['open', 'paused', 'close'].includes(a.state))) return 'Handle the bill\'s running or depreciated assets before resetting it';
       }
       if (before?.state === 'posted' && after.state !== 'posted'
-        && (db.records['account.asset'] ?? []).some((a) => a.source_move_id === after.id && a.state !== 'cancel')) {
+        && (db.records['account.asset'] ?? []).some((a) => assetHasSourceMove(a, after.id) && a.state !== 'cancel')) {
         return "Handle the entry's draft assets before resetting it";
       }
       if (before?.state === 'posted' && after.state !== 'posted' && isInvoice(before)
@@ -6725,9 +6728,11 @@ export const accountingModels = {
       if (before.state === 'posted' && after.state !== 'posted') {
         db = reverseInvoiceDeferrals(db, before);
         db = revertInvoiceDeferralCreditAdjustment(db, before, reverseEntry, attemptAutoPostMove);
-        const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => a.source_move_id === before.id && a.state === 'draft');
+        const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => assetHasSourceMove(a, before.id) && a.state === 'draft');
         for (const asset of draftSourceAssets) {
-          db = write(db, 'account.asset', asset.id, { state: 'cancel' });
+          const updates = new Map([[asset.id, { state: 'cancel' }]]);
+          for (const variant of (db.records['account.asset'] ?? []).filter((a) => a.main_variant_id === asset.id && a.state === 'draft')) updates.set(variant.id, { state: 'cancel' });
+          db = writeManyAtomic(db, 'account.asset', updates);
         }
       }
       if (after.state === 'cancel' && before?.state !== 'cancel') {
@@ -6738,9 +6743,11 @@ export const accountingModels = {
           const variants = (db.records['account.asset'] ?? []).filter((a) => draftIds.has(a.main_variant_id) && a.state === 'draft').map((a) => a.id);
           db = unlink(db, 'account.asset', [...variants, ...draftAssets]);
         }
-        const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => a.source_move_id === moveId && a.state === 'draft');
+        const draftSourceAssets = (db.records['account.asset'] ?? []).filter((a) => assetHasSourceMove(a, moveId) && a.state === 'draft');
         for (const asset of draftSourceAssets) {
-          db = write(db, 'account.asset', asset.id, { state: 'cancel' });
+          const updates = new Map([[asset.id, { state: 'cancel' }]]);
+          for (const variant of (db.records['account.asset'] ?? []).filter((a) => a.main_variant_id === asset.id && a.state === 'draft')) updates.set(variant.id, { state: 'cancel' });
+          db = writeManyAtomic(db, 'account.asset', updates);
         }
       }
       if (before?.state !== after.state) {

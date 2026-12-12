@@ -2,7 +2,7 @@
 import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write, writeManyAtomic } from '../orm.js';
 import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
-import { journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
+import { invoiceTaxGroups, journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
 import { cents } from '../money.js';
 import { allocateAnalyticShares, planOf } from '../analytic_distribution.js';
@@ -11,7 +11,7 @@ import { currentCompany } from './company.js';
 import { t } from '../i18n.js';
 import { assetDraftValues } from './accounting.js';
 import { prunePropertyValues } from '../properties.js';
-import { assetSourceItems, sameAssetSource, remainingBillLineTax, sourceJournalItemTax, sourceJournalItemRefundedBase } from './assetLedger.js';
+import { assetHasSourceMove, assetSourceItems, sameAssetSource, ledgerModelSettings, refundLineAssetCredit, remainingBillLineTax, sourceJournalItemTax, sourceJournalItemRefundedBase, sourceJournalItemRefundMoveIds } from './assetLedger.js';
 
 const copiedAssetProperties = (db, sourceAsset, accountId) => {
   if (!sourceAsset?.asset_properties || typeof sourceAsset.asset_properties !== 'object') return {};
@@ -258,11 +258,17 @@ export function journalItemHasAsset(db, move, line, excludeAssetId = null) {
   ));
 }
 
+const isPurchaseTaxItem = (db, move, line) => {
+  if (move?.move_type !== 'in_invoice' || !line?.tax_name || line.tax_zero || line.tax_grid_base || (line.invoice_sources ?? []).length) return false;
+  if (Array.isArray(line.asset_tax_sources)) return true;
+  return invoiceTaxGroups(db, move).some((group) => group.account_id === line.account_id && (group.tax_id ?? null) === (line.tax_id ?? null) && (group.group_tax_id ?? null) === (line.group_tax_id ?? null) && group.tax_name === line.tax_name && cents(group.amount) === cents(line.debit) - cents(line.credit));
+};
+
 export function canCreateAssetFromJournalItem(db, line, move = null) {
   if (!line) return false;
   const sourceMove = move ?? (line.move_id ? read(db, 'account.move', line.move_id) : null);
-  if (!sourceMove || sourceMove.state !== 'posted') return false;
-  if (cents(line.debit) - cents(line.credit) <= 0) return false;
+  if (!sourceMove || sourceMove.state !== 'posted' || isPurchaseTaxItem(db, sourceMove, line)) return false;
+  if (cents(line.debit) - cents(line.credit) - cents(sourceJournalItemRefundedBase(db, sourceMove, line)) <= 0) return false;
   if (!isValidFixedAssetAccount(read(db, 'account.account', line.account_id), sourceMove.company_id ?? 1)) return false;
   return !journalItemHasAsset(db, sourceMove, line);
 }
@@ -330,7 +336,35 @@ export function assetSaleInvoiceLineOptions(db, asset, date) {
 
 export function validateAssetIntegrity(db, before, asset, vals) {
   const company = asset.company_id ?? 1;
-  if (asset.bill_id && asset.state !== 'cancel') {
+  if ((before?.refund_move_ids ?? []).some((id) => !(asset.refund_move_ids ?? []).includes(id))) return 'Asset refund links cannot be removed';
+  const refundRoot = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : asset;
+  for (const id of asset.refund_move_ids ?? []) {
+    const note = read(db, 'account.move', id);
+    if (!note || note.state !== 'posted' || note.move_type !== 'in_refund' || (note.company_id ?? 1) !== company || !(refundRoot?.bill_id === note.reversed_entry_id || assetSourceItems(refundRoot ?? {}).some((source) => source.move_id === note.reversed_entry_id))) return 'Invalid asset refund link';
+    const bill = read(db, 'account.move', note.reversed_entry_id);
+    const linkedLines = refundRoot?.bill_id === bill?.id ? [bill?.invoice_line_ids?.[refundRoot.bill_line]] : assetSourceItems(refundRoot ?? {}).filter((source) => source.move_id === bill?.id).flatMap((source) => {
+      const { items } = sourceMoveJournalItems(db, source.move_id);
+      const item = items.find((line) => line.line_identity === source.line_identity);
+      return (item?.invoice_sources ?? []).map((entry) => bill.invoice_line_ids?.[entry.index]);
+    });
+    if (!linkedLines.some((line) => refundLineAssetCredit(db, line, note, refundRoot.account_asset_id) > 0)) return 'Invalid asset refund link';
+  }
+  for (const entry of (asset.revaluation_ids ?? []).slice((before?.revaluation_ids ?? []).length)) {
+    const note = read(db, 'account.move', entry.move_id);
+    if (note?.move_type !== 'in_refund') continue;
+    const root = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : asset;
+    const bill = read(db, 'account.move', note.reversed_entry_id);
+    let linked = root?.bill_id === bill?.id ? [bill?.invoice_line_ids?.[root.bill_line]] : [];
+    if (bill && !root?.bill_id) linked = assetSourceItems(root ?? {}).filter((source) => source.move_id === bill.id).flatMap((source) => {
+      const { items } = sourceMoveJournalItems(db, source.move_id);
+      const item = items.find((line) => line.line_identity === source.line_identity);
+      return (item?.invoice_sources ?? []).map((row) => bill.invoice_line_ids?.[row.index]);
+    });
+    if (-cents(entry.amount) !== linked.reduce((sum, line) => sum + cents(refundLineAssetCredit(db, line, note, root.account_asset_id)), 0)) return 'Value adjustment move must book the adjustment amount on the fixed asset account';
+  }
+  const legacyTax = Boolean(before && before.non_deductible_tax_value == null);
+  if (before?.non_deductible_tax_value != null && asset.non_deductible_tax_value == null) return 'Invalid non-deductible tax value';
+  if (!legacyTax && asset.bill_id && asset.state !== 'cancel') {
     const bill = read(db, 'account.move', asset.bill_id);
     const line = bill?.invoice_line_ids?.[asset.bill_line];
     if (bill?.state === 'posted' && line && cents(asset.non_deductible_tax_value) !== cents(remainingBillLineTax(db, bill, line, asset.account_asset_id))) return 'Invalid non-deductible tax value';
@@ -348,10 +382,12 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     const matchingModel = (mainAccount?.ledger_depreciation_model_ids ?? []).map((id) => read(db, 'account.asset.model', id)).find((model) => model?.ledger_group_id === asset.ledger_group_id);
     if (!before && mainVariant.bill_id && matchingModel && asset.ledger_model_id !== matchingModel.id) return 'Invalid ledger depreciation model';
     if (before?.ledger_model_id && before.ledger_model_id !== asset.ledger_model_id) return 'Invalid ledger depreciation model';
-    if (asset.ledger_model_id && !before) {
+    if (asset.ledger_model_id && (!before || before.state === 'draft')) {
       const model = read(db, 'account.asset.model', asset.ledger_model_id);
       const account = read(db, 'account.account', mainVariant.account_asset_id);
-      if (!model || !(account?.ledger_depreciation_model_ids ?? []).includes(model.id) || model.ledger_group_id !== asset.ledger_group_id || model.ledger_journal_id !== asset.ledger_journal_id || (model.company_id ?? 1) !== company || (model.method ?? 'linear') !== asset.method || Number(model.method_number ?? 5) !== Number(asset.method_number) || (model.method_period ?? '12') !== asset.method_period || (model.account_depreciation_id ?? null) !== (asset.account_depreciation_id ?? null) || (model.account_depreciation_expense_id ?? null) !== (asset.account_depreciation_expense_id ?? null)) return 'Invalid ledger depreciation model';
+      if (!model || !(account?.ledger_depreciation_model_ids ?? []).includes(model.id) || (model.company_id ?? 1) !== company) return 'Invalid ledger depreciation model';
+      const expected = ledgerModelSettings(model, mainVariant, defaultProrataDate);
+      if (Object.entries(expected).some(([key, value]) => JSON.stringify(asset[key] ?? null) !== JSON.stringify(value ?? null))) return 'Invalid ledger depreciation model';
     }
     if (!asset.ledger_group_id) return 'Select a multi-ledger group for the variant';
     if (!asset.ledger_journal_id) return 'Select a ledger journal for the variant';
@@ -417,6 +453,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
   if (before?.parent_id && before.parent_id !== asset.parent_id) return 'Asset parent cannot be changed';
   if (before?.gross_increase_move_id && before.gross_increase_move_id !== asset.gross_increase_move_id) return 'Gross increase entry cannot be changed';
   if (before?.origin_asset_id && (before.origin_asset_id !== asset.origin_asset_id || before.transfer_move_id !== asset.transfer_move_id)) return 'Asset transfer cannot be changed';
+  if (asset.original_move_line_ids != null && (!Array.isArray(asset.original_move_line_ids) || asset.original_move_line_ids.some((source) => !source || typeof source !== 'object' || !Number.isSafeInteger(source.move_id) || source.move_id <= 0 || typeof source.line_identity !== 'string' || !source.line_identity.length))) return 'Invalid asset source journal item';
   const sources = assetSourceItems(asset);
   const previousSources = before ? assetSourceItems(before) : [];
   if (!asset.bill_id && !asset.main_variant_id && !sources.length && cents(asset.non_deductible_tax_value)) return 'Invalid non-deductible tax value';
@@ -437,11 +474,21 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       const { move, items } = sourceMoveJournalItems(db, source.move_id);
       const matches = items.filter((line) => line.line_identity === source.line_identity);
       const line = matches[0];
-      if (!move || matches.length !== 1 || !isValidFixedAssetAccount(read(db, 'account.account', line.account_id), company) || line.company_id !== company || line.account_id !== asset.account_asset_id || cents(line.debit) - cents(line.credit) <= 0) return 'Invalid asset source journal item';
+      if (!move || matches.length !== 1 || isPurchaseTaxItem(db, move, line) || !isValidFixedAssetAccount(read(db, 'account.account', line.account_id), company) || line.company_id !== company || line.account_id !== asset.account_asset_id || cents(line.debit) - cents(line.credit) <= 0) return 'Invalid asset source journal item';
       if (journalItemHasAsset(db, move, line, asset.id)) return 'Journal item already has an asset';
-      balance += cents(line.debit) - cents(line.credit) - cents(sourceJournalItemRefundedBase(sourceDb, move, line));
-      sourceTax += cents(sourceJournalItemTax(sourceDb, move, line));
+      const remainingBalance = cents(line.debit) - cents(line.credit) - cents(sourceJournalItemRefundedBase(sourceDb, move, line));
+      if ((!before || before.state === 'cancel') && remainingBalance <= 0) return 'Invalid asset source journal item';
+      balance += remainingBalance;
+      sourceTax += legacyTax ? 0 : cents(sourceJournalItemTax(sourceDb, move, line));
       if (!earliest || line.date < earliest) earliest = line.date;
+    }
+    if (!before) {
+      const requiredRefundIds = sources.flatMap((source) => {
+        const { move, items } = sourceMoveJournalItems(db, source.move_id);
+        const line = items.find((item) => item.line_identity === source.line_identity);
+        return move && line ? sourceJournalItemRefundMoveIds(db, move, line) : [];
+      });
+      if (requiredRefundIds.some((id) => !(asset.refund_move_ids ?? []).includes(id))) return 'Invalid asset refund link';
     }
     const baseOrigCents = cents(asset.original_value) - (asset.revaluation_ids ?? []).reduce((sum, item) => sum + (read(db, 'account.move', item.move_id)?.move_type === 'in_refund' ? 0 : cents(item.amount)), 0);
     if (balance + sourceTax !== baseOrigCents || earliest !== asset.acquisition_date || cents(asset.refund_disposal_move_id ? before?.non_deductible_tax_value : asset.non_deductible_tax_value) !== sourceTax) return 'Invalid asset source journal item';
@@ -603,13 +650,12 @@ export function validateAssetIntegrity(db, before, asset, vals) {
         const refund = read(db, 'account.move', asset.refund_disposal_move_id);
         const bill = read(db, 'account.move', asset.bill_id);
         const source = bill?.invoice_line_ids?.[asset.bill_line];
-        const refundAmount = (refund?.invoice_line_ids ?? []).filter((line) => source?.line_id && line.source_line_id === source.line_id)
-          .reduce((sum, line) => sum + cents(moveToCompany(db, { ...refund, company_id: company }, Math.abs(subtotal(line, db)))), 0);
+        const refundAmount = cents(refundLineAssetCredit(db, source, refund, asset.account_asset_id));
         const refs = assetSourceItems(asset);
         const manualRefund = refs.length > 0 && refs.some((ref) => ref.move_id === refund?.reversed_entry_id) && refs.every((ref) => {
           const { move, items } = sourceMoveJournalItems(db, ref.move_id);
           const item = items.find((line) => line.line_identity === ref.line_identity);
-          return move && item && cents(item.debit) - cents(item.credit) === cents(sourceJournalItemRefundedBase(db, move, item)) && cents(sourceJournalItemTax(db, move, item)) === 0;
+          return move && item && cents(item.debit) - cents(item.credit) === cents(sourceJournalItemRefundedBase(db, move, item)) && (before?.non_deductible_tax_value == null || cents(sourceJournalItemTax(db, move, item)) === 0);
         });
         const fixedRefund = (refund?.line_ids ?? []).filter((line) => line.account_id === asset.account_asset_id).reduce((sum, line) => sum + cents(line.credit) - cents(line.debit), 0) >= origCents;
         const depDebit = (dispMove.line_ids ?? []).some((line) => line.account_id === asset.account_depreciation_id && cents(line.debit) === accumulated);
@@ -708,7 +754,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     const fullyRefundedSources = refundSources.length > 0 && refundSources.every((source) => {
       const { move, items } = sourceMoveJournalItems(db, source.move_id);
       const item = items.find((line) => line.line_identity === source.line_identity);
-      return move && item && cents(item.debit) - cents(item.credit) - cents(sourceJournalItemRefundedBase(db, move, item)) === 0 && cents(sourceJournalItemTax(db, move, item)) === 0;
+      return move && item && cents(item.debit) - cents(item.credit) - cents(sourceJournalItemRefundedBase(db, move, item)) === 0 && (refundRoot.non_deductible_tax_value == null || cents(sourceJournalItemTax(db, move, item)) === 0);
     });
     if ((before.state === 'open' || (Boolean(before.main_variant_id) && ['paused', 'close'].includes(before.state) && !isDisposedAsset(before))) && asset.state === 'cancel' && (before.origin_asset_id || before.parent_id || isTransferredAsset(db, before) || search(db, 'account.asset').some((child) => child.parent_id === before.id || child.origin_asset_id === before.id) || ((before.depreciation_ids ?? []).some((line) => line.posted) || (before.revaluation_ids ?? []).some((entry) => entry.move_id)) && (asset.depreciation_ids ?? []).some((line) => !line.posted) || [...(before.depreciation_ids ?? []).filter((line) => line.posted).map((line) => line.move_id), ...(before.revaluation_ids ?? []).filter((entry) => entry.move_id && !(fullyRefundedSources && read(db, 'account.move', entry.move_id)?.move_type === 'in_refund' && refundSources.some((source) => source.move_id === read(db, 'account.move', entry.move_id)?.reversed_entry_id))).map((entry) => entry.move_id)].some((id) => !hasAssetReversal(db, id)))) {
       return 'Cannot cancel an asset with posted entries or linked assets';
@@ -803,8 +849,17 @@ export function validateAssetIntegrity(db, before, asset, vals) {
           );
           const root = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : asset;
           const linkedRefund = move.move_type === 'in_refund' && (root?.bill_id === move.reversed_entry_id || assetSourceItems(root ?? {}).some((source) => source.move_id === move.reversed_entry_id));
-          const totalCredit = (move.line_ids ?? []).filter((line) => line.account_id === fixedAcc).reduce((sum, line) => sum + cents(line.credit) - cents(line.debit), 0);
-          if (!hasCredit && !(linkedRefund && totalCredit >= -amtCents)) {
+          const bill = linkedRefund ? read(db, 'account.move', move.reversed_entry_id) : null;
+          let sourceLines = root?.bill_id === bill?.id ? [bill?.invoice_line_ids?.[root.bill_line]] : [];
+          if (bill && !root?.bill_id) {
+            sourceLines = assetSourceItems(root ?? {}).filter((source) => source.move_id === bill.id).flatMap((source) => {
+              const { items } = sourceMoveJournalItems(db, source.move_id);
+              const item = items.find((line) => line.line_identity === source.line_identity);
+              return (item?.invoice_sources ?? []).map((entry) => bill.invoice_line_ids?.[entry.index]);
+            });
+          }
+          const attributed = sourceLines.reduce((sum, line) => sum + cents(refundLineAssetCredit(db, line, move, fixedAcc)), 0);
+          if (linkedRefund ? attributed !== -amtCents : !hasCredit) {
             return 'Value adjustment move must book the adjustment amount on the fixed asset account';
           }
         }
@@ -892,8 +947,8 @@ export function validateAssetIntegrity(db, before, asset, vals) {
     const lineCents = cents(ap.amount);
     if (lineCents < 0) {
       const additions = (asset.revaluation_ids ?? []).slice((before?.revaluation_ids ?? []).length);
-      const billId = asset.main_variant_id ? mainVariant?.bill_id : asset.bill_id;
-      const refund = additions.map((entry) => read(db, 'account.move', entry.move_id)).find((entry) => entry?.state === 'posted' && entry.move_type === 'in_refund' && billId && entry.reversed_entry_id === billId);
+      const root = asset.main_variant_id ? mainVariant : asset;
+      const refund = additions.map((entry) => read(db, 'account.move', entry.move_id)).find((entry) => entry?.state === 'posted' && entry.move_type === 'in_refund' && (root?.bill_id === entry.reversed_entry_id || assetHasSourceMove(root, entry.reversed_entry_id)));
       const excess = Math.max(0, postedCents(before ?? {}) + cents(before?.already_depreciated) - cents(asset.original_value));
       if (!refund || -lineCents !== excess) return 'Depreciation reversal must match the excess from a vendor refund';
     }
@@ -2158,7 +2213,8 @@ export function createAssetsFromJournalItems(db, selections) {
     const matches = items.filter((line) => line.line_identity === selection.line_identity);
     if (!move || matches.length !== 1) throw new Error('Selected journal item is missing or ambiguous');
     const line = matches[0];
-    if (cents(line.debit) - cents(line.credit) <= 0) throw new Error('Only debit journal items with a positive balance can create assets');
+    if (isPurchaseTaxItem(db, move, line)) throw new Error('Invalid asset source journal item');
+    if (cents(line.debit) - cents(line.credit) - cents(sourceJournalItemRefundedBase(db, move, line)) <= 0) throw new Error('Only debit journal items with a positive balance can create assets');
     if (!isValidFixedAssetAccount(read(db, 'account.account', line.account_id), move.company_id ?? 1)) throw new Error('Select a valid fixed asset account');
     if (journalItemHasAsset(db, move, line)) throw new Error('Journal item already has an asset');
     return { move, line };
@@ -2166,11 +2222,12 @@ export function createAssetsFromJournalItems(db, selections) {
   const { move, line } = lines[0];
   if (lines.some((item) => item.line.account_id !== line.account_id || item.line.company_id !== line.company_id)) throw new Error('Select journal items from the same company and account');
   const nonDeductibleTax = lines.reduce((sum, item) => sum + cents(sourceJournalItemTax(db, item.move, item.line)), 0) / 100;
-  const amount = lines.reduce((sum, item) => sum + cents(item.line.debit) - cents(item.line.credit), 0) / 100 + nonDeductibleTax;
+  const amount = lines.reduce((sum, item) => sum + cents(item.line.debit) - cents(item.line.credit) - cents(sourceJournalItemRefundedBase(db, item.move, item.line)), 0) / 100 + nonDeductibleTax;
   const date = lines.map((item) => item.line.date).sort()[0];
   const partners = new Set(lines.map((item) => item.line.partner_id ?? item.move.partner_id ?? null));
   const partner = partners.size === 1 ? [...partners][0] : null;
-  return create(db, 'account.asset', { ...assetDraftValues(db, move, line, { amount, accountId: line.account_id, date }), partner_id: partner, non_deductible_tax_value: nonDeductibleTax, source_move_id: line.move_id, source_line_identity: line.line_identity, original_move_line_ids: selections.map(({ move_id, line_identity }) => ({ move_id, line_identity })) }).db;
+  const refundMoveIds = [...new Set(lines.flatMap((item) => sourceJournalItemRefundMoveIds(db, item.move, item.line)))];
+  return create(db, 'account.asset', { ...assetDraftValues(db, move, line, { amount, accountId: line.account_id, date }), partner_id: partner, refund_move_ids: refundMoveIds, non_deductible_tax_value: nonDeductibleTax, source_move_id: line.move_id, source_line_identity: line.line_identity, original_move_line_ids: selections.map(({ move_id, line_identity }) => ({ move_id, line_identity })) }).db;
 }
 /** Transfer the remaining book value into a new asset. */
 export function activateDepreciation(db, asset, { date = today(), newAccountAssetId, note = '' } = {}) {
@@ -2272,7 +2329,7 @@ export function activateDepreciation(db, asset, { date = today(), newAccountAsse
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
-function cancelRefundedAsset(db, asset) {
+function cancelRefundedAsset(db, asset, refundMove) {
   const unposted = (asset.depreciation_ids ?? []).filter((l) => !l.posted);
   const variants = search(db, 'account.asset').filter((a) => a.main_variant_id === asset.id && a.state !== 'cancel');
   if (variants.some((v) => isDisposedAsset(v))) {
@@ -2280,14 +2337,14 @@ function cancelRefundedAsset(db, asset) {
   }
   let next = db;
   const updates = new Map([[asset.id, {
-    state: 'cancel', non_deductible_tax_value: 0, depreciation_ids: [],
+    state: 'cancel', refund_move_ids: [...(asset.refund_move_ids ?? []), refundMove.id], non_deductible_tax_value: 0, depreciation_ids: [],
     cancelled_depreciation_ids: [...(asset.cancelled_depreciation_ids ?? []), ...unposted.map((l) => ({ ...l, cancelled: true }))],
   }]]);
   for (const variant of variants) {
     const vUnposted = (variant.depreciation_ids ?? []).filter((l) => !l.posted);
     if (variant.state === 'draft' || !(variant.depreciation_ids ?? []).some((l) => l.posted)) {
       updates.set(variant.id, {
-        state: 'cancel', non_deductible_tax_value: 0, depreciation_ids: [],
+        state: 'cancel', refund_move_ids: [...(variant.refund_move_ids ?? []), refundMove.id], non_deductible_tax_value: 0, depreciation_ids: [],
         cancelled_depreciation_ids: [...(variant.cancelled_depreciation_ids ?? []), ...vUnposted.map((l) => ({ ...l, cancelled: true }))],
       });
     } else {
@@ -2295,6 +2352,7 @@ function cancelRefundedAsset(db, asset) {
       next = prepared.db;
       updates.set(variant.id, {
         ...prepared.vals,
+        refund_move_ids: [...(variant.refund_move_ids ?? []), refundMove.id], non_deductible_tax_value: 0,
         cancelled_depreciation_ids: [...(variant.cancelled_depreciation_ids ?? []), ...vUnposted.map((l) => ({ ...l, cancelled: true }))],
       });
     }
@@ -2310,7 +2368,7 @@ function disposeRefundedAsset(db, asset, refundMove) {
   const depreciated = asset.state === 'open' ? postDepreciation(db, asset, date) : db;
   const current = read(depreciated, 'account.asset', asset.id);
   const accumulated = postedCents(current) + cents(current.already_depreciated);
-  if (!accumulated) return cancelRefundedAsset(depreciated, current);
+  if (!accumulated) return cancelRefundedAsset(depreciated, current, refundMove);
   const variants = search(depreciated, 'account.asset').filter((a) => a.main_variant_id === current.id && a.state !== 'cancel');
   for (const variant of variants) {
     if (variant.disposal_date) continue;
@@ -2328,12 +2386,13 @@ function disposeRefundedAsset(db, asset, refundMove) {
   ] });
   let next = postAnalytic(booked, id);
   const updates = new Map([[current.id, {
-    non_deductible_tax_value: 0,
+    non_deductible_tax_value: 0, refund_move_ids: [...(current.refund_move_ids ?? []), refundMove.id],
     depreciation_ids: (current.depreciation_ids ?? []).filter((line) => line.posted),
     cancelled_depreciation_ids: [...(current.cancelled_depreciation_ids ?? []), ...(current.depreciation_ids ?? []).filter((line) => !line.posted).map((line) => ({ ...line, cancelled: true }))],
     state: 'close', disposal_date: date, sale_value: 0, disposal_move_id: id, refund_disposal_move_id: refundMove.id,
   }]]);
   next = applyVariantDisposals(next, updates, current.id, variants, { date, mainAccumulated: accumulated });
+  for (const variant of variants) if (updates.has(variant.id)) updates.set(variant.id, { ...updates.get(variant.id), non_deductible_tax_value: 0, refund_move_ids: [...(variant.refund_move_ids ?? []), refundMove.id] });
   return writeManyAtomic(next, 'account.asset', updates);
 }
 
@@ -2421,7 +2480,7 @@ function reduceRefundedAsset(db, asset, refundMove, refundAmount, remainingTax =
   for (const target of [asset, ...variants]) {
     const res = buildReducedAssetUpdate(next, target, refundMove, refundAmount, newOriginal);
     next = res.db;
-    updates.set(target.id, { ...res.vals, non_deductible_tax_value: remainingTax ?? remainingBillLineTax(next, read(next, 'account.move', asset.bill_id), read(next, 'account.move', asset.bill_id)?.invoice_line_ids?.[asset.bill_line], asset.account_asset_id) });
+    updates.set(target.id, { ...res.vals, refund_move_ids: [...(target.refund_move_ids ?? []), refundMove.id], ...(target.non_deductible_tax_value == null ? {} : { non_deductible_tax_value: remainingTax ?? remainingBillLineTax(next, read(next, 'account.move', asset.bill_id), read(next, 'account.move', asset.bill_id)?.invoice_line_ids?.[asset.bill_line], asset.account_asset_id) }) });
   }
   return writeManyAtomic(next, 'account.asset', updates);
 }
@@ -2437,12 +2496,11 @@ export function adjustAssetsForCreditNote(db, refundMove, originalBillMove = (re
     if (billLine?.line_id == null) continue;
     const lines = (refundMove.invoice_line_ids ?? []).filter((l) => l.source_line_id != null && String(l.source_line_id) === String(billLine.line_id));
     const baseAmount = lines.reduce((sum, l) => sum + moveToCompany(nextDb, refundMove, Math.abs(subtotal(l, nextDb))), 0);
-    const remainingTax = remainingBillLineTax(nextDb, originalBillMove, billLine, asset.account_asset_id);
-    const amount = baseAmount + Math.max(0, Number(asset.non_deductible_tax_value || 0) - remainingTax);
+    const amount = asset.non_deductible_tax_value == null ? baseAmount : refundLineAssetCredit(nextDb, billLine, refundMove, asset.account_asset_id);
     if (!(amount > 0)) continue;
     if (search(nextDb, 'account.asset').some((child) => child.origin_asset_id === asset.id && child.state !== 'cancel')) throw new Error('Cannot refund a transferred asset until its transfer is adjusted');
     if (amount < Number(asset.original_value)) nextDb = reduceRefundedAsset(nextDb, asset, refundMove, amount);
-    else if (asset.state === 'draft' || (!(asset.depreciation_ids ?? []).some((l) => l.posted) && !cents(asset.already_depreciated))) nextDb = cancelRefundedAsset(nextDb, asset);
+    else if (asset.state === 'draft' || (!(asset.depreciation_ids ?? []).some((l) => l.posted) && !cents(asset.already_depreciated))) nextDb = cancelRefundedAsset(nextDb, asset, refundMove);
     else nextDb = disposeRefundedAsset(nextDb, asset, refundMove);
   }
   const manualAssets = search(nextDb, 'account.asset').filter((asset) => !asset.bill_id && !asset.main_variant_id && asset.state !== 'cancel' && !(asset.state === 'close' && asset.disposal_date) && assetSourceItems(asset).some((source) => source.move_id === originalBillMove.id));
@@ -2459,12 +2517,12 @@ export function adjustAssetsForCreditNote(db, refundMove, originalBillMove = (re
     if (!matching.length) continue;
     const priorDb = { ...nextDb, records: { ...nextDb.records, 'account.move': (nextDb.records['account.move'] ?? []).filter((m) => m.id !== refundMove.id) } };
     const baseReduction = matching.reduce((sum, { move, line }) => sum + cents(sourceJournalItemRefundedBase(nextDb, move, line)) - cents(sourceJournalItemRefundedBase(priorDb, move, line)), 0);
-    const remainingTax = refs.reduce((sum, { move, line }) => sum + cents(sourceJournalItemTax(nextDb, move, line)), 0) / 100;
+    const remainingTax = asset.non_deductible_tax_value == null ? 0 : refs.reduce((sum, { move, line }) => sum + cents(sourceJournalItemTax(nextDb, move, line)), 0) / 100;
     const amount = (baseReduction + Math.max(0, cents(asset.non_deductible_tax_value) - cents(remainingTax))) / 100;
     if (!(amount > 0)) continue;
     if (search(nextDb, 'account.asset').some((child) => child.origin_asset_id === asset.id && child.state !== 'cancel')) throw new Error('Cannot refund a transferred asset until its transfer is adjusted');
     if (cents(amount) < cents(asset.original_value)) nextDb = reduceRefundedAsset(nextDb, asset, refundMove, amount, remainingTax);
-    else if (asset.state === 'draft' || (!(asset.depreciation_ids ?? []).some((l) => l.posted) && !cents(asset.already_depreciated))) nextDb = cancelRefundedAsset(nextDb, asset);
+    else if (asset.state === 'draft' || (!(asset.depreciation_ids ?? []).some((l) => l.posted) && !cents(asset.already_depreciated))) nextDb = cancelRefundedAsset(nextDb, asset, refundMove);
     else nextDb = disposeRefundedAsset(nextDb, asset, refundMove);
   }
   return nextDb;
@@ -2743,6 +2801,7 @@ export const assetModels = {
       sale_invoice_line_ids: { type: 'one2many', label: 'Invoice Lines', readonly: true, fields: { invoice_id: { type: 'many2one', relation: 'account.move', label: 'Customer Invoice' }, line_index: { type: 'integer', label: 'Invoice Line' } } },
       disposal_move_id: { type: 'many2one', relation: 'account.move', label: 'Disposal Entry', readonly: true },
       recovery_adjustment_move_id: { type: 'many2one', relation: 'account.move', label: 'Recovery Adjustment Entry', readonly: true, hidden: true },
+      refund_move_ids: { type: 'many2many', relation: 'account.move', label: 'Refund', readonly: true, hidden: true },
       refund_disposal_move_id: { type: 'many2one', relation: 'account.move', label: 'Refund', readonly: true, hidden: true },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: readonlyWhenNotDraft },
       account_depreciation_expense_id: { type: 'many2one', relation: 'account.account', label: 'Depreciation Expense Account (Override)', readonly: readonlyWhenNotDraft },

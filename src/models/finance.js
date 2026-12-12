@@ -1,3 +1,4 @@
+import { assetHasSourceMove } from './assetLedger.js';
 import { analyticLineAccountIds } from '../analytic_distribution.js';
 // Credit limits, lock date, audit trail, tax report, aged balances, follow-ups, analytic accounting and budgets.
 import { accountInCompany } from './account-company.js';
@@ -1465,7 +1466,7 @@ export function moveDeleteGuard(db, move, staged = db, ctx = null) {
   const audited = [db, staged].some((d) => read(d, 'res.company', move.company_id ?? 1)?.audit_trail);
   if (audited && move.name && move.name !== '/') return 'Numbered entries cannot be deleted while the audit trail is active; cancel them instead';
   if (move.state === 'posted') return 'You cannot delete an entry which has been posted once.';
-  if ((db.records['account.asset'] ?? []).some((a) => a.source_move_id === move.id && a.state !== 'cancel')) return "Handle the entry's linked assets before deleting it";
+  if ((db.records['account.asset'] ?? []).some((a) => assetHasSourceMove(a, move.id) && a.state !== 'cancel')) return "Handle the entry's linked assets before deleting it";
   if (backsSettlement(db, move.id) || backsSettlement(staged, move.id)) return 'This entry records a payment; reverse the payment instead';
   return null;
 }

@@ -1561,6 +1561,8 @@ const ar = {
   'Invalid non-deductible tax value': 'قيمة الضريبة غير القابلة للخصم غير صالحة',
   "Handle the bill's draft assets before resetting it": 'تعامل مع مسودات أصول الفاتورة قبل إعادتها',
   'Invalid asset source journal item': 'بند يومية مصدر الأصل غير صالح',
+  'Handle linked asset refunds before resetting this credit note': 'عالج استردادات الأصول المرتبطة قبل إعادة إشعار الدائن',
+  'Invalid asset tax source allocation': 'توزيع ضريبة مصدر الأصل غير صالح',
   'Create Asset': 'إنشاء أصل',
   'Create an asset in draft or validated status upon bill validation.': 'إنشاء أصل بحالة مسودة أو معتمد عند تأكيد فاتورة المورد.',
   'Deferred Account': 'حساب التأجيل',

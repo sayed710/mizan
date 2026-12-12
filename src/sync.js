@@ -1,3 +1,4 @@
+import { assetHasSourceMove } from './models/assetLedger.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -76,8 +77,13 @@ function generatedAssetMove(seen, original, move, changed) {
     'disposal_date', 'sale_value', 'sale_invoice_id', 'sale_invoice_line', 'sale_invoice_line_ids',
     'disposal_move_id', 'refund_disposal_move_id', 'recovery_adjustment_move_id',
   ]);
+  const root = asset.main_variant_id ? (seen.records['account.asset'] ?? []).find((item) => item.id === asset.main_variant_id) : asset;
+  const refund = (seen.records['account.move'] ?? []).find((item) => item.id === root?.refund_disposal_move_id);
+  const refundDisposal = Boolean(asset.disposal_date && !before.disposal_date && asset.state === 'close' && refund?.state === 'posted' && refund.move_type === 'in_refund' && (root?.bill_id === refund.reversed_entry_id || assetHasSourceMove(root, refund.reversed_entry_id)));
   const fields = new Set([...Object.keys(before), ...Object.keys(asset)]);
   for (const field of fields) {
+    if (refundDisposal && field === 'non_deductible_tax_value' && Number(asset[field] ?? 0) === 0) continue;
+    if (refundDisposal && field === 'refund_move_ids' && same(asset[field]) === same([...(before[field] ?? []), refund.id])) continue;
     if (unchangedFields.has(field) || same(before[field]) === same(asset[field])) continue;
     if (field === 'asset_properties') {
       const prunedBefore = finalizeWriteProperties(seen, 'account.asset', { ...before }, before, {}, { checkTargets: true });
