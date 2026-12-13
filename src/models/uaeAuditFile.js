@@ -177,7 +177,8 @@ const componentTaxCode = (db, component, typeTaxUse, side) => classifyTaxEvidenc
   amountType: component.tax_type ?? 'percent',
   priceIncluded: Boolean(component.tax_include),
   label: component.tax_invoice_label,
-  category: component.tax_uae_category ?? (component.tax_id != null ? read(db, 'account.tax', component.tax_id)?.uae_tax_category : null),
+  // Only the posted snapshot decides; legacy components without a category fall back to their stored label.
+  category: component.tax_uae_category,
   rows: sideRows(component.invoice_repartition_line_ids, component.refund_repartition_line_ids, side),
 });
 

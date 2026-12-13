@@ -479,3 +479,17 @@ test('FAF review 3.5: postings made before lines recorded the tax computation st
   const rows = buildUaeAuditFile(legacy, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
   assert.deepEqual(rows.map((r) => r.VATValueAED), [49, -19.6]);
 });
+
+test('FAF review 3.6: a legacy posted bill keeps its tax code when the live tax category changes', () => {
+  const ctx = uaeSetup();
+  const zero = ctx.tax('purchase', '0%');
+  const id = postDoc(ctx, 'in_invoice', ctx.p.vendAE, '2026-01-12', [{ name: 'Goods', price_unit: 500, taxId: zero }]);
+  const move = read(ctx.db, 'account.move', id);
+  const stripCategory = ({ tax_uae_category: _line, ...l }) => (Array.isArray(l.tax_breakdown) ? { ...l, tax_breakdown: l.tax_breakdown.map(({ tax_uae_category: _c, ...c }) => c) } : l);
+  let legacy = rawMove(ctx.db, id, { invoice_line_ids: move.invoice_line_ids.map(stripCategory), line_ids: move.line_ids.map(stripCategory) });
+  const code = (db) => buildUaeAuditFile(db, period(ctx)).purchaseListing.filter((r) => r.TransactionID === String(id)).map((r) => r.TaxCode);
+  const before = code(legacy);
+  legacy = { ...legacy, records: { ...legacy.records, 'account.tax': legacy.records['account.tax'].map((t) => (t.id === zero ? { ...t, uae_tax_category: 'E' } : t)) } };
+  assert.deepEqual(code(legacy), before);
+  assert.deepEqual(before, ['ZR']);
+});
