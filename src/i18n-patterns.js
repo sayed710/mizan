@@ -250,6 +250,7 @@ const patterns = {
   'Invalid value for {1}: file exceeds 2 MiB': 'قيمة غير صالحة للحقل {1*}: يتجاوز الملف 2 ميجابايت',
   "Account codes must be unique. You can't create accounts with these duplicate codes: {1}": 'يجب أن تكون رموز الحسابات فريدة. لا يمكنك إنشاء حسابات بهذه الرموز المكررة: {1}',
   '{1} has child accounts and cannot be deleted': 'الحساب {1} لديه حسابات فرعية ولا يمكن حذفه',
+  'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

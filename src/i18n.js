@@ -5230,6 +5230,7 @@ const ar = {
   'Audit cycle code must be unique': 'يجب أن يكون رمز دورة التدقيق فريداً',
   'Kind Reminder': 'تذكير لطيف',
   'Second Reminder': 'تذكير ثانٍ',
+  'Missing follow-up mail templates during migration': 'قوالب بريد المتابعة غير موجودة أثناء الترحيل',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
