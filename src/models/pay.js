@@ -18,6 +18,7 @@ import { shouldBePaid } from './billcontrol.js';
 import { companyFilter, currentCompany, recipientBankCompanyError } from './company.js';
 import { defaultPaymentMethodLineId, isMethodLineJournal, partnerPaymentMethodDefaults, paymentMethodLineError, preferredPaymentMethodLine } from './paymentmethod.js';
 import { openActivitiesText } from './mail.js';
+import { isOpeningDeferralMove } from './deferred.js';
 import { hasMultiCurrency } from './money.js';
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingNetResidual, moveWithholdingResidual, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingPaymentError, withholdingTaxUseFor } from './withholding.js';
 
@@ -1080,6 +1081,9 @@ export function reverseEntry(db, source, dateOrOptions = today(), extraOptions =
     if (source.reversed_entry_id || !opts.reconciliation_reversal) {
       throw new Error('An exchange difference entry linked to a settlement cannot be reversed independently');
     }
+  }
+  if (isOpeningDeferralMove(db, source)) {
+    throw new Error('Opening deferral entries cannot be reversed independently; reset or credit the source document instead');
   }
   if (search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === source.id)) {
     throw new Error('This entry has already been reversed');

@@ -39,10 +39,6 @@ const ODOO_ROLE = {
 
 // Known difference (C1): Odoo's depreciation expense account (424000) has account_type 'expense_depreciation',
 // whereas Mizan's EG chart depreciation expense account (680000, src/models/ledger.js:87) has account_type 'expense'.
-// Known difference (C2): On a deferred-revenue invoice, Odoo posts the invoice revenue line to income (500100) and
-// creates an invoice-date deferral entry (2026-01-10, 1200) moving it to deferred revenue (230100); Mizan books
-// the deferred invoice line directly to deferred_revenue (212000, src/models/ledger.js:438) and generates only the
-// 12 monthly recognition entries (src/models/deferred.js:320-348).
 // Known difference (C7): Odoo 20 removed stock.valuation.layer and stock interim accounts, posting no entries on receipt
 // or delivery (receipt_and_delivery_entries: []), crediting stock valuation (120100) directly on invoice COGS and
 // debiting it on vendor bills, and creating a draft stock closing entry under real_time valuation. Mizan retains
@@ -197,7 +193,7 @@ test('parity C1/C1b/C1c: asset depreciation boards and first depreciation entry 
   }
 });
 
-test('parity C2: deferred revenue monthly recognition dates, amounts, and lines match Odoo', () => {
+test('parity C2: deferred revenue invoice, invoice-date deferral entry, and monthly recognition match Odoo', () => {
   const ctx = egCompany();
   ctx.db = write(ctx.db, 'res.company', ctx.co, {
     generate_deferred_revenue_entries_method: 'on_validation',
@@ -207,13 +203,17 @@ test('parity C2: deferred revenue monthly recognition dates, amounts, and lines 
   const invId = postInvoice(ctx, 'out_invoice', '2026-01-10', 1200, {
     extraLine: { deferred_start_date: '2026-01-01', deferred_end_date: '2026-12-31' },
   });
+  assert.deepEqual(mizanLines(ctx, invId), odooLines(BATCH_C.C2.invoice), 'C2 invoice keeps income line');
   const sched = search(ctx.db, 'account.deferral').find((s) => s.source_move_id === invId);
+  assert.ok(sched.deferral_move_id, 'C2 creates invoice-date deferral entry');
+  const deferralMove = read(ctx.db, 'account.move', sched.deferral_move_id);
+  assert.deepEqual(mizanLines(ctx, deferralMove.id), odooLines(BATCH_C.C2.first), 'C2 invoice-date deferral entry lines');
   const recognitionMoves = sched.board.map((b) => read(ctx.db, 'account.move', b.move_id));
   const wantEntries = BATCH_C.C2.deferral_entries.slice(1);
   assert.deepEqual(
-    recognitionMoves.map((m) => [m.date, m.line_ids.reduce((s, l) => s + (l.debit || 0), 0)]),
-    wantEntries,
-    'C2 monthly recognition schedule',
+    [deferralMove, ...recognitionMoves].map((m) => [m.date, m.line_ids.reduce((s, l) => s + (l.debit || 0), 0)]),
+    BATCH_C.C2.deferral_entries,
+    'C2 deferral and monthly recognition schedule',
   );
   // Every monthly recognition entry: deferred revenue debit and income credit of that month's fixture amount
   // (Odoo's `second` lines, scaled to the month).

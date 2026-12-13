@@ -11,7 +11,7 @@ const { create, read, search, write } = await import('./orm.js');
 const { models } = await import('./models/index.js');
 const { changeFormValue, newDefaults } = await import('./views/formDefaults.js');
 const { postMove } = await import('./models/accounting.js');
-const { invoiceLineAccount } = await import('./models/ledger.js');
+const { invoiceLineAccount, invoiceLineAccountResult } = await import('./models/ledger.js');
 const { FieldInput, display } = await import('./ui.jsx');
 const { FormView } = await import('./views/FormView.jsx');
 const { Checks } = await import('./views/Checks.jsx');
@@ -295,7 +295,7 @@ test('4d. Product account preview shows the original account for deferred lines 
   });
   assert.throws(() => postMove(missingDates.db, missingDates.id), /Set valid deferred start and end dates/, 'Posting still reports missing deferred dates');
 
-  // Deferred dates on the line: the preview keeps the original account while posting substitutes the deferred one.
+  // Deferred dates on the line: both the preview and bill line keep the original account, while the deferral entry routes to the deferred account.
   const datedExpense = create(db, 'account.account', { code: '699912', name: 'Dated Expense Account', account_type: 'expense', company_id: 1 });
   db = datedExpense.db;
   const datedProduct = create(db, 'product', {
@@ -311,8 +311,13 @@ test('4d. Product account preview shows the original account for deferred lines 
   assert.equal(datedLine.account_id, datedExpense.id, 'Deferred-dated line keeps the original expense account');
   assert.equal(
     invoiceLineAccount(db, { move_type: 'in_invoice', company_id: 1 }, datedLine),
+    datedExpense.id,
+    'Posting keeps the original expense account on the bill line',
+  );
+  assert.equal(
+    invoiceLineAccountResult(db, { move_type: 'in_invoice', company_id: 1 }, datedLine).deferredAccount,
     deferredExpense.id,
-    'Posting still substitutes the company deferred expense account',
+    'Deferral account resolution still selects the company deferred expense account',
   );
 
   // Product without accounts on a journal without a default account: the preview leaves the line account untouched.
@@ -1088,20 +1093,20 @@ function deferredAnalyticFixtures() {
   };
 }
 
-test('12. The deferred posting account drives the analytic default only once the line dates resolve it', () => {
+test('12. Deferred line drives analytic default once valid deferred dates are provided and carries it to deferral move', () => {
   const fixture = deferredAnalyticFixtures();
   let db = fixture.db;
   const lineField = models['account.move'].fields.invoice_line_ids;
 
   const productLine = lineField.onchange(fixture.baseLine, 'product_id', db, fixture.move);
-  assert.equal(productLine.account_id, fixture.deferredAccountExpense.id, 'The product line shows its own deferred account');
-  assert.deepEqual(productLine.analytic_distribution, {}, 'No analytic default is taken from the unresolved account');
+  assert.equal(productLine.account_id, fixture.deferredAccountExpense.id, 'The product line shows its own expense account');
+  assert.deepEqual(productLine.analytic_distribution, {}, 'No analytic default is taken while deferred dates are incomplete');
 
   const started = lineField.onchange({ ...productLine, deferred_start_date: '2026-01-01' }, 'deferred_start_date', db, fixture.move);
-  assert.deepEqual(started.analytic_distribution, {}, 'A single deferred date still leaves the posting account unresolved');
+  assert.deepEqual(started.analytic_distribution, {}, 'A single deferred date still leaves the deferred schedule incomplete');
 
   const ended = lineField.onchange({ ...started, deferred_end_date: '2026-12-31' }, 'deferred_end_date', db, fixture.move);
-  assert.deepEqual(ended.analytic_distribution, { [fixture.analytic.id]: 100 }, 'The resolved deferred account applies its prefix rule');
+  assert.deepEqual(ended.analytic_distribution, { [fixture.otherAnalytic.id]: 100 }, 'Completed dates apply the resolved expense account prefix rule');
 
   const bill = create(db, 'account.move', {
     move_type: 'in_invoice',
@@ -1109,9 +1114,15 @@ test('12. The deferred posting account drives the analytic default only once the
     invoice_date: '2026-05-03',
     invoice_line_ids: [ended],
   });
-  const posted = read(postMove(bill.db, bill.id), 'account.move', bill.id);
+  const postedDb = postMove(bill.db, bill.id);
+  const posted = read(postedDb, 'account.move', bill.id);
   const postedLine = posted.line_ids.find((l) => (l.invoice_sources ?? []).some((source) => source.index === 0));
-  assert.equal(postedLine?.account_id, fixture.deferredExpense.id, 'Posting uses the deferred account the analytic default was based on');
+  assert.equal(postedLine?.account_id, fixture.deferredAccountExpense.id, 'Bill line keeps the expense account');
+  const sched = search(postedDb, 'account.deferral').find((d) => d.source_move_id === bill.id);
+  assert.equal(sched?.deferred_account_id, fixture.deferredExpense.id, 'Schedule uses the company deferred expense account');
+  const deferralMove = read(postedDb, 'account.move', sched.deferral_move_id);
+  const recMoveLine = deferralMove.line_ids.find((l) => l.account_id === fixture.deferredAccountExpense.id);
+  assert.deepEqual(recMoveLine?.analytic_distribution, { [fixture.otherAnalytic.id]: 100 }, 'Initial deferral entry carries analytic distribution on the expense line');
 });
 
 test('13. A user-chosen analytic distribution survives entering the deferred dates', () => {
@@ -1218,30 +1229,30 @@ test('15. Clearing or editing deferred dates replaces auto-filled analytic distr
   const db = fixture.db;
   const lineField = models['account.move'].fields.invoice_line_ids;
 
-  // Set up a line with dates and an auto-filled distribution from the deferred account
+  // Set up a line with dates and an auto-filled distribution once both dates are present
   const productLine = lineField.onchange(fixture.baseLine, 'product_id', db, fixture.move);
   const started = lineField.onchange({ ...productLine, deferred_start_date: '2026-01-01' }, 'deferred_start_date', db, fixture.move, { previous: productLine });
   const ended = lineField.onchange({ ...started, deferred_end_date: '2026-12-31' }, 'deferred_end_date', db, fixture.move, { previous: started });
-  assert.deepEqual(ended.analytic_distribution, { [fixture.analytic.id]: 100 }, 'The auto-filled deferred distribution was applied');
+  assert.deepEqual(ended.analytic_distribution, { [fixture.otherAnalytic.id]: 100 }, 'The auto-filled distribution was applied');
 
-  // Case 1: Clearing deferred_end_date should remove the auto-filled deferred distribution
+  // Case 1: Clearing deferred_end_date should remove the auto-filled distribution
   const clearedEnd = lineField.onchange({ ...ended, deferred_end_date: null }, 'deferred_end_date', db, fixture.move, { previous: ended });
-  assert.deepEqual(clearedEnd.analytic_distribution, {}, 'Clearing end date removes auto-filled deferred distribution');
+  assert.deepEqual(clearedEnd.analytic_distribution, {}, 'Clearing end date removes auto-filled distribution');
 
-  // Case 2: Clearing deferred_start_date should remove the auto-filled deferred distribution
+  // Case 2: Clearing deferred_start_date should remove the auto-filled distribution
   const clearedStart = lineField.onchange({ ...ended, deferred_start_date: null }, 'deferred_start_date', db, fixture.move, { previous: ended });
-  assert.deepEqual(clearedStart.analytic_distribution, {}, 'Clearing start date removes auto-filled deferred distribution');
+  assert.deepEqual(clearedStart.analytic_distribution, {}, 'Clearing start date removes auto-filled distribution');
 
-  // Case 3: Inverting dates (start > end) leaves account unresolved and clears auto-filled distribution
+  // Case 3: Inverting dates (start > end) leaves deferred range invalid and clears auto-filled distribution
   const inverted = lineField.onchange({ ...ended, deferred_end_date: '2025-01-01' }, 'deferred_end_date', db, fixture.move, { previous: ended });
-  assert.deepEqual(inverted.analytic_distribution, {}, 'Invalid date range clears auto-filled deferred distribution');
+  assert.deepEqual(inverted.analytic_distribution, {}, 'Invalid date range clears auto-filled distribution');
 
   // Case 4: A user-chosen custom distribution survives clearing the dates
-  const custom = { ...ended, analytic_distribution: { [fixture.otherAnalytic.id]: 100 } };
+  const custom = { ...ended, analytic_distribution: { [fixture.analytic.id]: 100 } };
   const customCleared = lineField.onchange({ ...custom, deferred_end_date: null }, 'deferred_end_date', db, fixture.move, { previous: custom });
-  assert.deepEqual(customCleared.analytic_distribution, { [fixture.otherAnalytic.id]: 100 }, 'User-chosen distribution is preserved when clearing dates');
+  assert.deepEqual(customCleared.analytic_distribution, { [fixture.analytic.id]: 100 }, 'User-chosen distribution is preserved when clearing dates');
 
-  // Verify that posting with cleared dates on a regular product posts to the product expense account without deferred distribution, and syncs through diffDb+applyDiff
+  // Verify that posting with cleared dates on a regular product posts to the product expense account without a deferral move, and syncs through diffDb+applyDiff
   let currentDb = db;
   const regularAccount = create(currentDb, 'account.account', { code: '777701', name: 'Regular Expense Account', account_type: 'expense', company_id: 1 });
   currentDb = regularAccount.db;
@@ -1249,7 +1260,7 @@ test('15. Clearing or editing deferred dates replaces auto-filled analytic distr
   currentDb = regProduct.db;
   const regLine = lineField.onchange({ product_id: regProduct.id, qty: 1, price_unit: 100 }, 'product_id', currentDb, fixture.move);
   const regDated = lineField.onchange({ ...regLine, deferred_start_date: '2026-01-01', deferred_end_date: '2026-12-31' }, 'deferred_end_date', currentDb, fixture.move, { previous: regLine });
-  assert.deepEqual(regDated.analytic_distribution, { [fixture.analytic.id]: 100 });
+  assert.deepEqual(regDated.analytic_distribution, {});
   const regCleared1 = lineField.onchange({ ...regDated, deferred_end_date: null }, 'deferred_end_date', currentDb, fixture.move, { previous: regDated });
   const regCleared = lineField.onchange({ ...regCleared1, deferred_start_date: null }, 'deferred_start_date', currentDb, fixture.move, { previous: regCleared1 });
   assert.deepEqual(regCleared.analytic_distribution, {});
@@ -1265,10 +1276,11 @@ test('15. Clearing or editing deferred dates replaces auto-filled analytic distr
   const postedBill = read(syncedBillDb, 'account.move', bill.id);
   const postedLine = postedBill.line_ids.find((l) => (l.invoice_sources ?? []).some((s) => s.index === 0));
   assert.equal(postedLine?.account_id, regularAccount.id, 'Bill line posts to the product expense account, not the deferred expense account');
-  assert.ok(!postedLine?.analytic_distribution || Object.keys(postedLine.analytic_distribution).length === 0, 'Posted journal item does not inherit the deferred analytic distribution');
+  assert.ok(!postedLine?.analytic_distribution || Object.keys(postedLine.analytic_distribution).length === 0, 'Posted journal item does not inherit deferred analytic distribution');
+  assert.equal(search(syncedBillDb, 'account.deferral').filter((d) => d.source_move_id === bill.id).length, 0);
 });
 
-test('16. A bill line with a deferred account where the analytic plan is mandatory only for the deferred account cannot be posted without an allocation', () => {
+test('16. A deferred bill line where the analytic plan is mandatory for the expense account cannot be posted without an allocation', () => {
   let db = seed();
   const rawExpense = create(db, 'account.account', { code: '611001', name: 'Raw Expense', account_type: 'expense', company_id: 1 });
   db = rawExpense.db;
@@ -1288,7 +1300,7 @@ test('16. A bill line with a deferred account where the analytic plan is mandato
     name: 'Prepaid Audit Plan',
     default_applicability: 'optional',
     applicability_ids: [
-      { account_prefix: '211', applicability: 'mandatory', business_domain: 'bill' },
+      { account_prefix: '611', applicability: 'mandatory', business_domain: 'bill' },
     ],
   });
   db = plan.db;
@@ -1335,7 +1347,13 @@ test('16. A bill line with a deferred account where the analytic plan is mandato
   const posted = read(syncedDb, 'account.move', allocatedBill.id);
   assert.equal(posted.state, 'posted');
   const postedLine = posted.line_ids.find((l) => (l.invoice_sources ?? []).some((s) => s.index === 0));
-  assert.equal(postedLine?.account_id, deferredExpense.id);
+  assert.equal(postedLine?.account_id, rawExpense.id);
+  const sched = search(syncedDb, 'account.deferral').find((d) => d.source_move_id === allocatedBill.id);
+  const deferralMove = read(syncedDb, 'account.move', sched.deferral_move_id);
+  assert.equal(deferralMove.line_ids.find((l) => l.account_id === deferredExpense.id)?.debit, 500);
+  const deferralExpLine = deferralMove.line_ids.find((l) => l.account_id === rawExpense.id);
+  assert.equal(deferralExpLine?.credit, 500);
+  assert.deepEqual(deferralExpLine?.analytic_distribution, { [analyticAcc.id]: 100 });
 });
 
 test('17. Chained fiscal position mapping (A->B and B->C): credit note, correction, debit note, and recurring copy post to B', () => {

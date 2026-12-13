@@ -75,8 +75,11 @@ test('invoice deferral prorates days, posts once, and reverses on reset', () => 
   const invoice = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 2, invoice_date: '2026-01-01', invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 59, tax: 0, account_id: accountId(db, '410000'), deferred_start_date: '2026-01-15', deferred_end_date: '2026-02-25' }] });
   db = button('account.move', 'Confirm', invoice.db, invoice.id);
   const posted = read(db, 'account.move', invoice.id);
-  assert.equal(posted.line_ids.find((l) => l.account_id === accountId(db, '212000')).credit, 59);
+  assert.equal(posted.line_ids.find((l) => l.account_id === accountId(db, '410000')).credit, 59);
   let schedule = search(db, 'account.deferral').find((d) => d.source_move_id === invoice.id);
+  const deferralMove = read(db, 'account.move', schedule.deferral_move_id);
+  assert.equal(deferralMove.line_ids.find((l) => l.account_id === accountId(db, '212000')).credit, 59);
+  assert.equal(deferralMove.line_ids.find((l) => l.account_id === accountId(db, '410000')).debit, 59);
   assert.deepEqual(schedule.board.map((l) => l.amount), [23.88, 35.12]);
   assert.ok(schedule.board.every((l) => l.posted && isBalanced(read(db, 'account.move', l.move_id).line_ids)));
   const count = search(db, 'account.move').length;
@@ -153,8 +156,11 @@ test('manual company bill recognition respects hard lock without disturbing earl
   const source = read(db, 'account.move', bill.id);
   assert.equal(source.company_id, company.id);
   assert.equal(source.journal_id, billJournal.id);
-  assert.equal(source.line_ids.find((l) => l.account_id === deferred.id).debit, 90);
+  assert.equal(source.line_ids.find((l) => l.account_id === expense.id).debit, 90);
   const schedule = search(db, 'account.deferral').find((d) => d.source_move_id === bill.id);
+  const deferralMove = read(db, 'account.move', schedule.deferral_move_id);
+  assert.equal(deferralMove.line_ids.find((l) => l.account_id === deferred.id).debit, 90);
+  assert.equal(deferralMove.line_ids.find((l) => l.account_id === expense.id).credit, 90);
   assert.equal(schedule.board.filter((l) => l.posted).length, 0);
   const generate = models['res.company'].form.buttons.find((b) => b.label === 'Generate Company Deferrals');
   assert.equal(generate.wizard(db, read(db, 'res.company', company.id)).fields[0].name, 'date');

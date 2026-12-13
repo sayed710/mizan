@@ -89,11 +89,15 @@ test('account.account is_deferred and deferred_account_id enforce dates, overrid
   });
   const postedDb = postMove(invWithDates.db, invWithDates.id);
   const postedMove = read(postedDb, 'account.move', invWithDates.id);
-  assert.ok(postedMove.line_ids.some((l) => l.account_id === customDefRev.id && l.credit === 120));
+  assert.ok(postedMove.line_ids.some((l) => l.account_id === revAcc.id && l.credit === 120));
+  assert.equal(postedMove.line_ids.some((l) => l.account_id === customDefRev.id), false);
   assert.equal(postedMove.line_ids.some((l) => l.account_id === coDefRevId), false);
 
   const schedule = search(postedDb, 'account.deferral').find((d) => d.source_move_id === invWithDates.id);
   assert.equal(schedule.deferred_account_id, customDefRev.id);
+  const deferralMove = read(postedDb, 'account.move', schedule.deferral_move_id);
+  assert.ok(deferralMove.line_ids.some((l) => l.account_id === customDefRev.id && l.credit === 120));
+  assert.equal(deferralMove.line_ids.some((l) => l.account_id === coDefRevId), false);
 
   // Company ownership & self-deferral validation on account.account.
   const otherCo = createCompany(postedDb, { name: 'Other Co', ...invoiceJournalDefaults(postedDb) });
