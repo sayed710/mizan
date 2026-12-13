@@ -79,15 +79,14 @@ test('reconciled item filter includes numbered and legacy settlements together',
   const numbered = reconciledJournalItems(db, move(db, 90005), { partialMatching: true })[0];
   const legacy = reconciledJournalItems(db, move(db, 90010), { partialMatching: true })[0];
   assert.ok(numbered.matching_number);
-  // A payment applied on the invoice now carries its invoice matching group (A/P + M + settling move and line).
-  assert.match(legacy.matching_number, /^[AP]M\d+\.\d+$/);
+  assert.equal(legacy.matching_number, undefined);
   assert.equal(legacy.reconciled, true);
   const filter = reconciledItemFilter(db, invoice);
   assert.equal(filter({ ...numbered, move_id: 90005 }), true);
   assert.equal(filter({ ...legacy, move_id: 90010 }), true);
-  assert.equal(filter({ ...legacy, move_id: 90010, matching_number: undefined, reconciliation_group: null, reconciled: false }), false);
-  assert.equal(filter({ ...legacy, move_id: 90010, matching_number: 'other', reconciliation_group: 'other' }), false);
-  assert.equal(filter({ ...legacy, move_id: 999999, matching_number: undefined, reconciliation_group: null }), false);
+  assert.equal(filter({ ...legacy, move_id: 90010, reconciled: false }), false);
+  assert.equal(filter({ ...legacy, move_id: 90010, matching_number: 'other' }), false);
+  assert.equal(filter({ ...legacy, move_id: 999999 }), false);
 });
 
 test('payments distinguish an originating payment from reconciled payments and select exact records', () => {
