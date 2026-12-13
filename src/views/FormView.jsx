@@ -633,7 +633,7 @@ export function FormView({ leaf, id, base, params }) {
               const savedId = save();
               if (savedId == null) return;
               serverAction(endpoint, { model, id: savedId, text: String(values[spec.fields[0].name] ?? '').trim() })
-                .then((res) => { setError(null); if (res?.message) alert(res.message); if (res?.go) location.hash = res.go; }, (e) => fail(e));
+                .then((res) => { setError(null); if (res?.message) alert(t(res.message)); if (res?.go) location.hash = res.go; }, (e) => fail(e));
             },
           });
           return;
@@ -643,14 +643,14 @@ export function FormView({ leaf, id, base, params }) {
         const text = prompt(t(b.prompt), b.promptDefault?.(read(getDb(), model, savedId)) ?? '');
         if (text != null && text.trim()) {
           serverAction(endpoint, { model, id: savedId, text })
-            .then((res) => { setError(null); if (res?.message) alert(res.message); if (res?.go) location.hash = res.go; }, (e) => fail(e));
+            .then((res) => { setError(null); if (res?.message) alert(t(res.message)); if (res?.go) location.hash = res.go; }, (e) => fail(e));
         }
         return;
       }
       const savedId = save();
       if (savedId == null) return;
       const send = (extra = {}) => serverAction(endpoint, { model, id: savedId, ...extra })
-        .then((res) => { setError(null); if (res?.message) alert(res.message); if (res?.go) location.hash = res.go; }, (e) => fail(e));
+        .then((res) => { setError(null); if (res?.message) alert(t(res.message)); if (res?.go) location.hash = res.go; }, (e) => fail(e));
       if (!b.upload) { send(); return; }
       const input = Object.assign(document.createElement('input'), { type: 'file', accept: b.upload });
       input.onchange = () => {
