@@ -794,6 +794,12 @@ function onCompanyWrite(db, after, before, vals) {
   return next;
 }
 
+/** Run standard company write sync and provision default follow-up levels for newly created companies. */
+function onCompanyCreate(db, after, before, vals) {
+  const next = onCompanyWrite(db, after, before, vals);
+  return ensureFollowUpLevels(next, after.id);
+}
+
 /** Create a company and its shared contact, inheriting the parent's currency. */
 export function createCompany(db, vals, legacyMain = false) {
   if (!vals.name?.trim()) throw new Error('Company name is required');
@@ -1219,6 +1225,7 @@ export const companyModels = {
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
     invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
+    onCreate: onCompanyCreate,
     onWrite: onCompanyWrite,
     onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],

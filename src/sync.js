@@ -23,7 +23,7 @@ import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js
 import { isRevaluationMovePair } from './models/closing.js';
 import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
-import { bankStatementRewriteAllowed, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
+import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import {
@@ -1548,6 +1548,20 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;
+    }
+    if (model === 'res.company' && !before && !uninstalled?.has('account.followup.level') && !uninstalled?.has('mail.template')) {
+      const nextDb = ensureFollowUpLevels({ ...db, records, seq: stagedSeq }, rec.id);
+      if (nextDb.records !== records) {
+        for (const provisionedModel of ['mail.template', 'account.followup.level']) {
+          const added = (nextDb.records[provisionedModel] ?? []).filter(
+            (r) => !(records[provisionedModel] ?? []).some((prev) => prev.id === r.id),
+          );
+          growth += added.reduce((sum, r) => sum + json(r) + 1, 0);
+        }
+        records = nextDb.records;
+        stagedSeq = nextDb.seq;
+        seen.records = records;
+      }
     }
     if (model === 'account.return' && before && (rec.company_id ?? 1) !== (before.company_id ?? 1) && records['account.audit.account.status']) {
       const targetCompanyId = rec.company_id ?? 1;
