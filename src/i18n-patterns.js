@@ -253,6 +253,22 @@ const patterns = {
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
   'Set the UN/ECE code of the unit of measure on line "{1}"': 'حدد رمز UN/ECE لوحدة القياس في البند "{1}"',
   'Unsupported or missing UAE tax on line "{1}"': 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "{1}"',
+  // Whole-message fallback; the heading also has its own entry so line-by-line translation keeps it Arabic.
+  'Cannot export to ETA:\n{1}': 'تعذر التصدير لمصلحة الضرائب:\n{1}',
+  'Set the Tax ID of {1}': 'حدد الرقم الضريبي لـ {1}',
+  'Set the ETA tax type of tax {1} (line {2})': 'حدد نوع الضريبة لدى مصلحة الضرائب للضريبة {1} (البند {2})',
+  'Set the ETA tax subtype of tax {1}': 'حدد النوع الفرعي للضريبة {1} لدى مصلحة الضرائب',
+  'ETA tax subtype {1} is not valid for {2} on tax {3}': 'النوع الفرعي {1} غير صالح للنوع {2} في الضريبة {3}',
+  'Set the ETA item type and code of the product on line {1}': 'حدد نوع وكود الصنف لدى مصلحة الضرائب لمنتج البند {1}',
+  'Set the UN/ECE code of the unit on line {1}': 'حدد رمز UN/ECE لوحدة البند {1}',
+  'Line {1} needs a positive quantity': 'البند {1} يحتاج كمية موجبة',
+  'Select a valid country for {1}': 'اختر دولة صحيحة لـ {1}',
+  'Table tax on line {1} must be computed on the net amount plus fees': 'يجب حساب ضريبة الجدول في البند {1} على الصافي مضافاً إليه الرسوم',
+  'Set the national ID (Tax ID field) of {1}': 'حدد الرقم القومي (حقل الرقم الضريبي) لـ {1}',
+  'Down payment line {1} cannot be exported to ETA yet': 'لا يمكن تصدير بند الدفعة المقدمة {1} لمصلحة الضرائب حالياً',
+  'Tax {1} on line {2} does not book its full amount, which ETA cannot represent': 'الضريبة {1} في البند {2} لا تُسجَّل بكامل مبلغها، ولا يمكن تمثيل ذلك لدى مصلحة الضرائب',
+  'VAT on line {1} must be computed on the net amount plus fees and table tax': 'يجب حساب ضريبة القيمة المضافة في البند {1} على الصافي مضافاً إليه الرسوم وضريبة الجدول',
+  'The ETA total {1} does not match the posted receivable {2} (cash rounding and early payment discounts are not supported)': 'إجمالي مصلحة الضرائب {1} لا يطابق المستحق المرحّل {2} (تقريب النقدية وخصم السداد المبكر غير مدعومين)',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

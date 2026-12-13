@@ -247,6 +247,8 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     tax_name: { type: 'char', label: 'Tax Name', hidden: true },
     tax_invoice_label: { type: 'char', label: 'Tax Invoice Label', hidden: true },
     tax_uae_category: { type: 'char', label: 'UAE Tax Category', hidden: true },
+    tax_eta_type: { type: 'char', label: 'ETA Tax Type', hidden: true },
+    tax_eta_subtype: { type: 'char', label: 'ETA Tax Subtype', hidden: true },
     tax_group_id: { type: 'many2one', relation: 'account.tax.group', label: 'Tax Group', hidden: true },
     analytic_account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic' },
     analytic_distribution: { type: 'distribution', label: 'Analytic Distribution', hidden: true },

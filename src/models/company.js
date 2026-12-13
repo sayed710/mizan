@@ -802,6 +802,7 @@ function onCompanyCreate(db, after, before, vals) {
 
 /** UAE-only company fields (FTA Audit File): shown when the company uses the UAE chart or VAT return. */
 const notUaeCompany = (r) => !(r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat');
+const notEgyptCompany = (r) => !(r?.chart_template === 'eg' || r?.tax_return_template === 'eg_vat');
 
 /** Create a company and its shared contact, inheriting the parent's currency. */
 export function createCompany(db, vals, legacyMain = false) {
@@ -1166,6 +1167,12 @@ export const companyModels = {
       pint_ae_legal_authority: { type: 'char', label: 'Issuing Authority (UAE)' },
       // Tax Identification Number of a seller that has no TRN (IBT-032).
       pint_ae_tin: { type: 'char', label: 'TIN (UAE)' },
+      // Egyptian Tax Authority issuer details for e-invoices: activity code, branch, and the address parts ETA requires.
+      eta_activity_code: { type: 'char', label: 'ETA Activity Code', help: 'Taxpayer activity code registered with the Egyptian Tax Authority' },
+      eta_branch_id: { type: 'char', label: 'ETA Branch ID', help: '0 for the head office' },
+      eta_governate: { type: 'char', label: 'Governorate' },
+      eta_building_number: { type: 'char', label: 'Building Number' },
+      eta_person_threshold: { type: 'float', label: 'ETA Person Buyer Threshold', default: 50000, help: 'Invoices to individuals at or above this EGP total need the buyer national ID and address' },
       city: { type: 'char', label: 'City' }, country: { type: 'char', label: 'Country' },
       report_footer: { type: 'text', label: 'Report Footer' },
       logo: { type: 'text', label: 'Logo' }, active: { type: 'boolean', label: 'Active' },
@@ -1253,7 +1260,7 @@ export const companyModels = {
         return { db: postCompanyDeferrals(db, r.id, date) };
       } }],
       title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['inventory_valuation', 'inventory_period', 'account_stock_journal_id'], ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
-      tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'UAE Tax', when: (r) => !notUaeCompany(r), fields: ['name_ar', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan'] }, { label: 'UAE E-Invoicing', when: (r) => r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat', fields: ['company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority', 'pint_ae_tin'] }, { label: 'Logo', fields: ['logo'] }],
+      tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'UAE Tax', when: (r) => !notUaeCompany(r), fields: ['name_ar', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan'] }, { label: 'UAE E-Invoicing', when: (r) => r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat', fields: ['company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority', 'pint_ae_tin'] }, { label: 'Egypt E-Invoicing', when: (r) => !notEgyptCompany(r), fields: ['eta_activity_code', 'eta_branch_id', 'eta_governate', 'eta_building_number', 'eta_person_threshold'] }, { label: 'Logo', fields: ['logo'] }],
       smart: [{ label: 'Branches', model: 'res.company', field: 'parent_id' }], chatter: true,
     },
   },

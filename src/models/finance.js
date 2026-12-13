@@ -1363,8 +1363,21 @@ function securedMoveRule(before, after) {
   return null;
 }
 
+const ETA_UUID_RE = /^[A-Z0-9]{26}$/;
+/** ETA acceptance IDs: valid format on posted customer documents, changed or cleared only by managers, and the accepted document stays posted. */
+function etaAcceptanceRule(before, after, ctx) {
+  const was = before?.eta_uuid || '';
+  const now = after.eta_uuid || '';
+  if (was && now && before.state === 'posted' && after.state !== 'posted') return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
+  if (was === now) return (before?.eta_accepted_parties ?? null) === (after.eta_accepted_parties ?? null) ? null : 'The accepted ETA parties change only with the ETA UUID';
+  if (now && !ETA_UUID_RE.test(now)) return 'The ETA UUID must be 26 uppercase letters and digits';
+  if (now && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) return 'Only posted customer invoices and credit notes record ETA acceptance';
+  if (was && !isAccountingManager(ctx)) return 'Only accounting managers can change or clear an ETA UUID';
+  return null;
+}
+
 export function moveGuard(db, before, after, ctx) {
-  return securedMoveRule(before, after) ?? lockRule(db, before, after, ctx) ?? accountsError(db, before, after) ?? accountCurrencyError(db, before, after) ?? postedMoveRule(db, before, after, ctx) ?? pendingReversalRule(db, before, after);
+  return etaAcceptanceRule(before, after, ctx) ?? securedMoveRule(before, after) ?? lockRule(db, before, after, ctx) ?? accountsError(db, before, after) ?? accountCurrencyError(db, before, after) ?? postedMoveRule(db, before, after, ctx) ?? pendingReversalRule(db, before, after);
 }
 
 /** A scheduled reversal posts only while the entry it reverses is still posted (Qodo 24). */

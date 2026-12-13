@@ -789,6 +789,8 @@ export const crmModels = {
       vat: { type: 'char', label: 'Tax ID', optional: 'hide' },
       // Buyer's own PINT AE electronic address (scheme 0235) when it is not the TIN within its UAE TRN.
       pint_ae_endpoint: { type: 'char', label: 'E-Invoicing Endpoint (UAE)', optional: 'hide' },
+      // Building number of the address, required on Egyptian e-invoices (ETA).
+      eta_building_number: { type: 'char', label: 'Building Number', optional: 'hide' },
       function: { type: 'char', label: 'Job Position', placeholder: 'e.g. Sales Director' },
       website: { type: 'char', label: 'Website', placeholder: 'e.g. https://www.example.com' },
       lang: { type: 'selection', label: 'Language', options: LANGUAGES },
@@ -1147,7 +1149,7 @@ export const crmModels = {
       }, { label: 'WhatsApp', server: '/api/integrations/whatsapp', requires: 'whatsapp', when: (r) => r.phone, run: (db, r) => { window.open(`https://wa.me/${String(r.phone).replace(/[^\d]/g, '')}`, '_blank', 'noopener'); return { db }; } }],
       groups: [
         ['is_company', 'parent_id', 'email', 'phone', 'vat', 'function', 'website', 'lang'],
-        ['street', 'street2', 'city', 'state_id', 'zip', 'country_id', 'tag_ids', 'credit_limit'],
+        ['street', 'street2', 'eta_building_number', 'city', 'state_id', 'zip', 'country_id', 'tag_ids', 'credit_limit'],
       ],
       tabs: [
         {
