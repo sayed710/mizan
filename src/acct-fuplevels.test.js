@@ -173,7 +173,7 @@ function buildLegacyUntouchedLevelPair(companyId = 1, startId = 1) {
   ];
 }
 
-test('migration 106 upgrades an untouched 2-level database and preserves partner level references', () => {
+test('migration 107 upgrades an untouched 2-level database and preserves partner level references', () => {
   const base = seed();
   const oldLevels = buildLegacyUntouchedLevelPair(1, 10);
   const legacyDb = {
@@ -202,7 +202,7 @@ test('migration 106 upgrades an untouched 2-level database and preserves partner
   assert.equal(migrate(migrated), migrated);
 });
 
-test('migration 106 skips edited follow-up levels and only upgrades untouched companies', () => {
+test('migration 107 skips edited follow-up levels and only upgrades untouched companies', () => {
   const base = seed();
   const editedVariants = [
     // Modified message text
@@ -276,7 +276,7 @@ test('migration 106 skips edited follow-up levels and only upgrades untouched co
   assert.equal(co1Levels[0].mail_template_id ?? null, null);
 });
 
-test('migration 106 keeps follow-up levels for companies that shared the old unscoped defaults', () => {
+test('migration 107 keeps follow-up levels for companies that shared the old unscoped defaults', () => {
   const base = seed();
   // Old seeds stored the two default levels without a company, so every company used them.
   const shared = buildLegacyUntouchedLevelPair(1, 30).map(({ company_id: _c, ...l }) => l);

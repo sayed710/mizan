@@ -1,10 +1,12 @@
 // Data-driven tax return template definitions shared by models and export helpers.
+import { UAE_VAT201_BOXES } from './uaeTaxes.js';
 
 /** Explicit tax return template options stored on company or return records. */
 export const TAX_RETURN_TEMPLATE_OPTIONS = [
   ['generic', 'Generic VAT Return'],
   ['eg_vat', 'Egypt VAT (Form 10)'],
   ['sa_vat', 'Saudi Arabia VAT (ZATCA)'],
+  ['ae_vat', 'UAE VAT 201'],
 ];
 
 /**
@@ -46,5 +48,11 @@ export const TAX_RETURN_TEMPLATES = {
       { code: '12', label: 'Total Purchases and Input VAT', kind: 'total_input' },
       { code: '13', label: 'Net VAT Due (or Reclaimable)', kind: 'net_payable' },
     ],
+  },
+  ae_vat: {
+    label: 'UAE VAT 201',
+    mode: 'grids',
+    countryCode: 'AE',
+    boxes: UAE_VAT201_BOXES,
   },
 };

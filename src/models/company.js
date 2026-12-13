@@ -1,5 +1,5 @@
 import { accountCode, accountCompanyIds, accountInCompany, codeForUniqueness } from './account-company.js';
-import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate } from './chart-template.js';
+import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate, templateCurrency } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
@@ -800,6 +800,11 @@ export function createCompany(db, vals, legacyMain = false) {
   let next = db;
   const parent = vals.parent_id && record(next, 'res.company', vals.parent_id);
   let currencyId = parent ? parent.currency_id : (vals.currency_id ?? null);
+  if (!currencyId && vals.chart_template) {
+    const currency = templateCurrency(next, vals.chart_template);
+    next = currency.db;
+    currencyId = currency.id;
+  }
   if (!currencyId) {
     try {
       currencyId = companyCurrencyRecord(next, null)?.id;
@@ -813,7 +818,7 @@ export function createCompany(db, vals, legacyMain = false) {
   const values = { ...baseValues, ...legacyPatch };
   if (!values.partner_id) {
     const partner = create(next, 'res.partner', { name: values.name, is_company: true,
-      ...Object.fromEntries(['email', 'phone', 'vat', 'street', 'city', 'country'].filter((k) => k in values).map((k) => [k, values[k]])) });
+      ...Object.fromEntries(['email', 'phone', 'vat', 'street', 'city', 'country', 'country_id', 'state_id'].filter((k) => k in values).map((k) => [k, values[k]])) });
     next = partner.db;
     values.partner_id = partner.id;
   }
@@ -996,7 +1001,9 @@ function purchaseLine(db, line, fpId, companyId) {
   // A price-included tax is part of the price: a percentage or division tax adds its amount on the net price, a fixed amount per unit is added back (it sits
   // inside the discounted price, so the discount is undone for it).
   const kept_share = 1 - (Number(line.discount) || 0) / 100;
-  const price_unit = !tax.tax_include ? net
+  // A 100% price-included tax (customs VAT only) makes the whole price tax, so no gross keeps the net: the transferred amount is kept as the price.
+  const fullPrice = tax.tax_type === 'division' && Number(tax.tax) === 100;
+  const price_unit = !tax.tax_include || fullPrice ? net
     : tax.tax_type === 'fixed' ? Math.round((net + (kept_share > 0 ? (Number(tax.tax) || 0) / kept_share : 0)) * 1e6) / 1e6
       : Math.round((net + taxAmount(net, tax)) * 1e6) / 1e6;
   return { ...kept, price_unit, ...tax };
