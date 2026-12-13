@@ -1650,6 +1650,19 @@ function draftAssetsFromBill(db, bill) {
 }
 
 /**
+ * Currency to book on a payment's liquidity/outstanding line: a fixed journal currency always wins; otherwise
+ * use `payCurrencyId` when allowed unless the target account fixes a different currency (so the ledger converts it).
+ */
+export function liquidityLineCurrencyId(db, journal, accountId, payCurrencyId, companyId, { allowPayCurrency = true } = {}) {
+  if (journal?.currency_id) return journal.currency_id;
+  if (!allowPayCurrency || !payCurrencyId) return null;
+  const companyCurrId = companyCurrencyRecord(db, companyId)?.id;
+  if (payCurrencyId === companyCurrId) return null;
+  const account = accountId ? read(db, 'account.account', accountId) : null;
+  return !account?.currency_id || account.currency_id === payCurrencyId ? payCurrencyId : null;
+}
+
+/**
  * Currency metadata of a liquidity journal item in `currencyId` (the bank journal's currency, or the payment's when the
  * journal has none): `docAmount` when known in that currency, otherwise the signed company amount converted at `date`.
  */
@@ -1824,16 +1837,21 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
   const netInvDocTotal = withholdOnly
     ? 0
     : Math.max(0, docRound((value + excess) - (isForeignPayment ? invoiceCurrencyAmount(dbAfterWh, r, whTotalDoc, date, payCurrId) : whTotalDoc)));
-  const foreign = !!r.currency_id && r.currency_id !== companyCurrencyRecord(dbAfterWh, r.company_id)?.id;
+  const companyCurrId = companyCurrencyRecord(dbAfterWh, r.company_id)?.id;
+  const foreign = !!r.currency_id && r.currency_id !== companyCurrId;
   const foreignAmount = (val) => foreign ? { currency_id: r.currency_id, amount_currency: docRound(val) } : {};
+  const liquidityCurrId = liquidityLineCurrencyId(dbAfterWh, journal, liquidity, payCurrId, r.company_id, {
+    allowPayCurrency: Boolean(outstanding && liquidity === outstanding),
+  });
+  const usePayCurrOnOutstanding = Boolean(!journal?.currency_id && liquidityCurrId && liquidityCurrId === payCurrId);
   const liquidityForeignAmount = (sign, docVal) => liquidityForeignFields(dbAfterWh, {
-    currencyId: journal?.currency_id ?? null,
+    currencyId: liquidityCurrId,
     companyAmount: netBankComp * sign,
     date,
     companyId: r.company_id,
-    docAmount: isForeignPayment && journal?.currency_id === payCurrId
+    docAmount: (usePayCurrOnOutstanding || isForeignPayment) && liquidityCurrId === payCurrId
       ? roundCurrency(sign * netDocTotal, payCurr)
-      : (foreign && journal?.currency_id === r.currency_id ? docRound(sign * docVal) : null),
+      : (foreign && liquidityCurrId === r.currency_id ? docRound(sign * docVal) : null),
   });
   const credit = excess > 0 ? [sale ? { account: counterpartCode, credit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(-excess) } : { account: counterpartCode, debit: extra, partner_id: r.partner_id, name: 'Outstanding credit', ...foreignAmount(excess) }] : [];
   const liquidityLines = (withholdOnly || netBankComp <= 0)

@@ -4,7 +4,7 @@ import { create, getActiveCompany, postNote, read, search, unlink, write } from 
 import { monthFilters, nextName, promptedAmount, sameCommercialPartner, today, validDate } from './common.js';
 import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, journalItemIdentity, journalId, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
 import { CHARGE_BEARERS, DEFAULT_CHARGE_BEARER } from './sepa.js';
-import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
+import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
 import { bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
 import { postAnalytic } from './analyticplus.js';
 import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, isCurrencyZero, round, roundCurrency } from '../money.js';
@@ -349,13 +349,13 @@ export function postPayment(db, p) {
     const transferFx = (sign) =>
       isForeignCurrency ? { currency_id: p.currency_id, amount_currency: sign * foreignDocAmount } : {};
 
-    const sourceLiqCurrency = sourceJournal.currency_id ?? p.currency_id ?? null;
+    const sourceLiqCurrency = liquidityLineCurrencyId(db, sourceJournal, sourceLiquidity, p.currency_id, companyId);
     const sourceLiqFx = (sign) => liquidityForeignFields(db, {
       currencyId: sourceLiqCurrency, companyAmount: amount * sign, date, companyId,
       docAmount: isForeignCurrency && sourceLiqCurrency === p.currency_id ? sign * foreignDocAmount : null,
     });
 
-    const destLiqCurrency = destJournal.currency_id ?? p.currency_id ?? null;
+    const destLiqCurrency = liquidityLineCurrencyId(db, destJournal, destLiquidity, p.currency_id, companyId);
     const destLiqFx = (sign) => liquidityForeignFields(db, {
       currencyId: destLiqCurrency, companyAmount: amount * sign, date, companyId,
       docAmount: isForeignCurrency && destLiqCurrency === p.currency_id ? sign * foreignDocAmount : null,
@@ -575,7 +575,7 @@ export function postPayment(db, p) {
   // Counterpart line keeps the payment currency; liquidity line derives from the journal currency.
   const counterpartFx = (sign) =>
     isForeignCurrency ? { currency_id: currentPayment.currency_id, amount_currency: sign * foreignDocAmount } : {};
-  const liquidityCurrency = journal.currency_id ?? currentPayment.currency_id ?? null;
+  const liquidityCurrency = liquidityLineCurrencyId(dbAfterWh, journal, liquidity, currentPayment.currency_id, payCompanyId);
   const liquidityFx = (sign) => liquidityForeignFields(dbAfterWh, {
     currencyId: liquidityCurrency, companyAmount: netCompAmount * sign, date, companyId: payCompanyId,
     docAmount: isForeignCurrency && liquidityCurrency === currentPayment.currency_id ? sign * netDocAmount : null,
