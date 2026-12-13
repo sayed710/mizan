@@ -29,7 +29,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
 import { unreconcileLedgerItems } from './glReconcile.js';
@@ -1237,7 +1237,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
       const account = read(db, 'account.account', line.account_id);
       return account && !accountInCompany(account, r.company_id ?? 1);
     })) throw new Error('Journal account belongs to another company');
-    if (badLineSign(r.line_ids) && !validStornoMove(db, r)) throw new Error('Debits and credits cannot be negative');
+    if (badLineSign(r.line_ids) && !validStornoMove(db, r)) throw new Error(stornoTaxMismatch(db, r) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative');
     const companyCurrency = companyCurrencyRecord(db, r.company_id);
     if (badCurrencyAmountSign(r.line_ids, companyCurrency)) throw new Error(CURRENCY_AMOUNT_SIGN_ERROR);
     if (!isBalanced(r.line_ids, companyCurrency)) throw new Error((r.line_ids ?? []).length ? 'The entry is not balanced.' : "Even magicians can't post nothing!");
@@ -2928,6 +2928,9 @@ function groupTaxLineError(db, move, before) {
 
 function computeEntryTaxLines(lines = [], move = {}, db = null) {
   if (!db || !Array.isArray(lines)) return lines;
+  // A verified storno reversal mirrors its posted source line by line (tax splits included, negated), so recomputing
+  // its taxes would only re-orient those negative amounts.
+  if (move.move_type === 'entry' && validStornoMove(db, { ...move, line_ids: lines })) return lines;
 
   const companyId = move.company_id ?? db?.settings?.current_company_id ?? 1;
   const companyCurrencyRec = companyCurrencyRecord(db, companyId);
@@ -2987,38 +2990,40 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
 
     const debit = Number(baseLine.debit) || 0;
     const credit = Number(baseLine.credit) || 0;
-    const baseSide = debit >= credit ? 'debit' : 'credit';
+    const isForeign = Boolean(baseLine.currency_id && companyCurrencyRec && baseLine.currency_id !== companyCurrencyRec.id);
+    const isIncludedLine = (el) => (el.tax_include !== undefined ? Boolean(el.tax_include) : Boolean(read(db, 'account.tax', el.tax_id)?.price_include));
+    const includedLines = existingForBase.filter(isIncludedLine);
+    // A line whose whole price is a 100% included tax keeps a zero base, so its side comes from its included tax lines.
+    const includedSide = includedLines.reduce((sum, el) => sum + (Number(el.debit) || 0) - (Number(el.credit) || 0), 0);
+    const baseSide = debit !== credit ? (debit > credit ? 'debit' : 'credit') : (includedSide < 0 ? 'credit' : 'debit');
     const baseAmount = Math.max(debit, credit);
 
-    const isForeign = Boolean(baseLine.currency_id && companyCurrencyRec && baseLine.currency_id !== companyCurrencyRec.id);
     const docCurrency = (isForeign && baseLine.currency_id) ? read(db, 'res.currency', baseLine.currency_id) : companyCurrencyRec;
     const foreignAmount = isForeign && baseLine.amount_currency != null ? Math.abs(Number(baseLine.amount_currency) || 0) : null;
     const docAmount = (isForeign && foreignAmount != null) ? foreignAmount : baseAmount;
+    // Included tax amounts already split off this base are added back to rebuild the entered gross: their signed net,
+    // oriented to the base side, so offsetting splits (e.g. +150% / -50%) cancel instead of adding up.
+    const includedNet = includedLines.reduce((sum, el) => sum + (isForeign
+      ? Number(el.amount_currency) || 0
+      : (Number(el.debit) || 0) - (Number(el.credit) || 0)), 0);
+    // A zero base is a recomputation only when the last tax computation itself left it at zero (`tax_zero_base`: a
+    // 100% included tax, an included fixed levy equal to the price...); otherwise the user cleared the amount, so its
+    // old splits are dropped rather than added back.
+    // ponytail: a line the computation zeroed keeps its amount until its tax or tax line is removed.
+    const keepZeroBase = docAmount === 0 && baseLine.tax_zero_base === true;
+    const existingPriceInclDoc = docAmount === 0 && !keepZeroBase ? 0 : (baseSide === 'debit' ? includedNet : -includedNet);
+    const grossDocAmount = docAmount + existingPriceInclDoc;
 
-    if (!activeTaxIds.length || docAmount === 0) {
+    if (!activeTaxIds.length || grossDocAmount === 0) {
       const hadTaxGeneratedTags = existingForBase.length > 0;
       const updatedBase = {
         ...baseLine,
         tax_tag_ids: hadTaxGeneratedTags ? [] : (baseLine.tax_tag_ids ?? []),
         tax_grid_base: hadTaxGeneratedTags ? false : (baseLine.tax_grid_base ?? false),
+        tax_zero_base: false,
       };
       resultLines.push(updatedBase);
       continue;
-    }
-
-    let grossDocAmount = docAmount;
-    if (existingForBase.length) {
-      const existingPriceInclDoc = existingForBase.reduce((sum, el) => {
-        const isIncl = el.tax_include !== undefined
-          ? Boolean(el.tax_include)
-          : Boolean(read(db, 'account.tax', el.tax_id)?.price_include);
-        if (!isIncl) return sum;
-        const amt = isForeign
-          ? Math.abs(Number(el.amount_currency) || 0)
-          : (Number(el.debit) || Number(el.credit) || 0);
-        return sum + amt;
-      }, 0);
-      grossDocAmount += existingPriceInclDoc;
     }
 
     // Finding 9: group taxes by resolved side
@@ -3122,6 +3127,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
       tax_tag_ids: baseTags,
       tax_grid_base: baseTags.length > 0,
       tax_side: baseReportingSide,
+      tax_zero_base: rewriteBase && roundedUntaxedDoc === 0,
       ...(isForeign && rewriteBase ? {
         amount_currency: baseSide === 'debit' ? roundedUntaxedDoc : -roundedUntaxedDoc,
       } : {}),
@@ -3131,7 +3137,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
     // Finding 10: aggregate splits sharing taxAccountId, tax_id, taxTagIds, reportingTaxSide
     const splitGroups = new Map();
     for (const split of rawSplits) {
-      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.t.group_tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}`;
+      const key = `${split.taxAccountId}|${split.t.tax_id ?? ''}|${split.t.group_tax_id ?? ''}|${split.taxTagIds.join(',')}|${split.reportingTaxSide}|${split.row.use_in_tax_closing !== false}`;
       if (!splitGroups.has(key)) {
         splitGroups.set(key, {
           ...split,
@@ -3194,6 +3200,7 @@ function computeEntryTaxLines(lines = [], move = {}, db = null) {
         tax_tag_ids: g.taxTagIds,
         tax_side: g.reportingTaxSide,
         tax_base_line_key: baseKey, // Finding 4: explicit provenance
+        use_in_tax_closing: g.row.use_in_tax_closing !== false,
         ...(g.analytic && Object.keys(g.analytic).length ? { analytic_distribution: g.analytic } : {}),
         ...(isForeign ? {
           currency_id: baseLine.currency_id,
@@ -3341,6 +3348,7 @@ const lineItem = {
     tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Taxes', widget: 'many2many_tags', hidden: true },
     tax_tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tax Tags', hidden: true },
     tax_grid_base: { type: 'boolean', label: 'Tax Grid Base', hidden: true },
+    tax_zero_base: { type: 'boolean', label: 'Tax Zero Base', hidden: true },
     tax_grid_release: { type: 'boolean', label: 'Tax Grid Release', hidden: true },
     use_in_tax_closing: { type: 'boolean', label: 'Use in Tax Closing', hidden: true },
     tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', hidden: true },
@@ -6744,7 +6752,7 @@ export const accountingModels = {
       if (groupTaxError) return groupTaxError;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
-      return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? 'Debits and credits cannot be negative' : null)
+      return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? (stornoTaxMismatch(db, after) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative') : null)
         ?? (after.state === 'posted' && badCurrencyAmountSign(after.line_ids, findCompanyCurrencyRecord(db, after.company_id)) ? CURRENCY_AMOUNT_SIGN_ERROR : null);
     },
     invariant: (db, after, before, stored, ctx) => {
@@ -8101,6 +8109,9 @@ Object.assign(accountingModels, {
         && r.country_id === after.country_id,
       );
       if (duplicate) return 'A tag with the same name and applicability already exists in this country.';
+      // A report grid key classifies posted items in every company's return: it is fixed once set, and only ever names the tag itself.
+      if (before?.grid_key && (after.grid_key ?? null) !== before.grid_key) return 'The report grid of a tax tag cannot be changed';
+      if (after.grid_key && !before?.grid_key && after.grid_key !== after.name) return 'A report grid must match the tag name when it is set';
       if (!before || before.applicability === after.applicability) return null;
       const inAccounts = (db.records['account.account'] ?? []).some((r) => (r.tag_ids ?? []).includes(after.id));
       const inTaxes = (db.records['account.tax'] ?? []).some((r) =>
@@ -8121,6 +8132,7 @@ Object.assign(accountingModels, {
         ],
       },
       color: { type: 'integer', label: 'Color' },
+      grid_key: { type: 'char', label: 'Report Grid', readonly: true, hidden: true, help: 'Stable tax report grid this tag feeds, set by the fiscal localization package.' },
       cash_flow_activity: { type: 'selection', label: 'Cash Flow Activity', options: [['operating', 'Operating'], ['investing', 'Investing'], ['financing', 'Financing']] },
       active: { type: 'boolean', label: 'Active', help: 'Set active to false to hide the Account Tag without removing it.' },
       country_id: { type: 'many2one', relation: 'res.country', label: 'Country', help: 'Country for which this tag is available, when applied on taxes.' },

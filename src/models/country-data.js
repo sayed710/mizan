@@ -1,4 +1,4 @@
-// Odoo 20 base country and Egyptian/Saudi state data.
+// Odoo 20 base country and Egyptian/Saudi/UAE state data.
 export const COUNTRY_DATA = [
   [
     "Andorra",
@@ -1707,6 +1707,41 @@ export const STATE_DATA = [
     "Asir",
     "SA-14",
     "SA"
+  ],
+  [
+    "Abu Dhabi",
+    "AZ",
+    "AE"
+  ],
+  [
+    "Dubai",
+    "DU",
+    "AE"
+  ],
+  [
+    "Sharjah",
+    "SH",
+    "AE"
+  ],
+  [
+    "Ajman",
+    "AJ",
+    "AE"
+  ],
+  [
+    "Umm al-Quwain",
+    "UQ",
+    "AE"
+  ],
+  [
+    "Ras al-Khaimah",
+    "RK",
+    "AE"
+  ],
+  [
+    "Fujairah",
+    "FU",
+    "AE"
   ]
 ];
 export const CURRENCY_DATA = [
