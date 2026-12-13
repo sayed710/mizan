@@ -17,7 +17,7 @@ import {
   statementPaymentIds,
 } from './ledger.js';
 import { appendDocumentSettlement, isInvoice, residual } from './accounting.js';
-import { creditNotePairError, isExchangeEntry, recordLockDate, resolveCreditNoteReciprocal } from './finance.js';
+import { creditNotePairError, isExchangeEntry, recordLockDate, resolveCreditNoteReciprocal, rowPartialIds } from './finance.js';
 import { unreconcile } from './bank.js';
 import {
   paymentUnapplication,
@@ -324,8 +324,7 @@ function dbWithoutActivePartialLinks(db) {
   const payRestored = new Map();
   const nextMoves = (db.records['account.move'] ?? []).filter((m) => !activeFxIds.has(m.id)).map((move) => {
     const rows = move.payments ?? [];
-    const rowTouchesActive = (p) => !p.reversed && ((p.partial_reconcile_id != null && activeIds.has(p.partial_reconcile_id))
-      || (p.partial_reconcile_ids ?? []).some((pid) => activeIds.has(pid)));
+    const rowTouchesActive = (p) => !p.reversed && rowPartialIds(p).some((pid) => activeIds.has(pid));
     const removed = rows.filter(rowTouchesActive);
     if (!removed.length) return move;
     const docCurr = documentCurrency(db, move);
@@ -393,7 +392,7 @@ export function lineResidualBeforePartial(baseDb, db, moveId, lineIndex, partial
 
 function settlementPairCompanyValues(db, partial, debitMove, creditMove, fxId, roundOwn) {
   const settlementFx = fxId != null ? settlementRowForPartial(db, partial.id, fxId) : null;
-  if (!settlementFx || (settlementFx.row.partial_reconcile_ids?.length ?? 0) > 1) return null;
+  if (!settlementFx || rowPartialIds(settlementFx.row).length > 1) return null;
   const { docMove, row } = settlementFx;
   const otherId = debitMove?.id === docMove.id ? creditMove?.id : debitMove?.id;
   const otherMove = otherId != null ? read(db, 'account.move', otherId) : null;
@@ -434,7 +433,7 @@ function settlementRowForPartial(db, partialId, fxId = null) {
   for (const m of db.records['account.move'] ?? []) {
     for (const p of m.payments ?? []) {
       if (p.reversed) continue;
-      if (p.partial_reconcile_id !== partialId && !(p.partial_reconcile_ids ?? []).includes(partialId)) continue;
+      if (!rowPartialIds(p).includes(partialId)) continue;
       if (fxId != null && p.payment_fx_move_id !== fxId) continue;
       return { docMove: m, row: p };
     }
@@ -451,7 +450,7 @@ function partialReconcileInvariant(db, after) {
       if (!isReversed) return 'Reversing a partial reconciliation must also reverse its exchange entry';
     }
     const hasActiveDocRow = (db.records['account.move'] ?? []).some((m) => (
-      (m.payments ?? []).some((p) => !p.reversed && (p.partial_reconcile_id === after.id || (p.partial_reconcile_ids ?? []).includes(after.id)))
+      (m.payments ?? []).some((p) => !p.reversed && rowPartialIds(p).includes(after.id))
     ));
     if (hasActiveDocRow) return 'Reversing a partial reconciliation must also unapply its document settlement row';
     return null;
@@ -491,7 +490,7 @@ function partialReconcileInvariant(db, after) {
       ));
       const sameSettlementMulti = mainPartials.length > 1 && (() => {
         const ref = settlementRowForPartial(db, mainPartials[0].id, fxId);
-        const ids = new Set(ref?.row?.partial_reconcile_ids ?? []);
+        const ids = new Set(rowPartialIds(ref?.row));
         return Boolean(ref && mainPartials.every((mp) => ids.has(mp.id)));
       })();
       if (mainPartials.length !== 1 && !sameSettlementMulti) {
@@ -575,8 +574,7 @@ function partialReconcileInvariant(db, after) {
 
       const movesUsingFx = (db.records['account.move'] ?? []).filter((m) => (m.payments ?? []).some((p) => (
         !p.reversed && p.payment_fx_move_id === fxId
-        && p.partial_reconcile_id !== mainP.id
-        && !(p.partial_reconcile_ids ?? []).includes(mainP.id)
+        && !rowPartialIds(p).includes(mainP.id)
       )));
       if (movesUsingFx.length > 0) return 'Exchange entry is already used by another settlement';
 
@@ -640,8 +638,11 @@ function partialReconcileInvariant(db, after) {
         }
         const companyValueD = lineCurrencyValuation(resD.remainingCompany, resD.remainingCurrency, commonCurr, ownCurrency);
         const companyValueC = lineCurrencyValuation(resC.remainingCompany, resC.remainingCurrency, commonCurr, ownCurrency);
+        const settlementRow = settlementRowForPartial(db, after.id);
+        const rowIds = rowPartialIds(settlementRow?.row);
+        const isMultiSliceRow = Boolean(settlementRow && rowIds.length > 1);
         const settlementFx = after.exchange_move_id != null ? settlementRowForPartial(db, after.id, after.exchange_move_id) : null;
-        const isMultiSliceFx = Boolean(settlementFx && (settlementFx.row.partial_reconcile_ids?.length ?? 0) > 1);
+        const isMultiSliceFx = Boolean(settlementFx && rowPartialIds(settlementFx.row).length > 1);
         const pairVals = after.exchange_move_id != null && !isMultiSliceFx
           ? settlementPairCompanyValues(db, after, debitMove, creditMove, after.exchange_move_id, roundOwn)
           : null;
@@ -649,12 +650,27 @@ function partialReconcileInvariant(db, after) {
         const effectiveValD = pairVals ? pairVals.valD : companyValueD;
         const effectiveValC = pairVals ? pairVals.valC : companyValueC;
         const expectedBase = Math.min(effectiveValD, effectiveValC);
-        if (roundOwn(after.amount) !== expectedBase) {
+        const companyStep = Number(ownCurrency?.rounding ?? 0.01);
+        const multiSliceMatches = isMultiSliceRow && Math.abs(roundOwn(after.amount) - expectedBase) <= companyStep + 1e-9;
+        if (isMultiSliceRow ? !multiSliceMatches : roundOwn(after.amount) !== expectedBase) {
           return 'Partial reconciliation amount does not match the re-derived base amount';
         }
         const difference = roundOwn(effectiveValC - effectiveValD);
         const gap = Math.abs(difference);
-        if (gap === 0 && !isMultiSliceFx) {
+        if (isMultiSliceRow && after.exchange_move_id == null) {
+          if (settlementRow.row.payment_fx_move_id != null
+            || Math.abs(roundOwn(after.amount) - companyValueD) > companyStep + 1e-9
+            || Math.abs(roundOwn(after.amount) - companyValueC) > companyStep + 1e-9) {
+            return 'An exchange entry is required for foreign reconciliation at different rates';
+          }
+          const rowIdSet = new Set(rowIds);
+          const rowLinks = partials.filter((g) => rowIdSet.has(g.id));
+          const totalRowAmt = roundOwn(rowLinks.reduce((s, g) => s + Number(g.amount || 0), 0));
+          const expectedDocComp = settlementRow.row.company_amount != null ? roundOwn(settlementRow.row.company_amount) : totalRowAmt;
+          if (totalRowAmt !== expectedDocComp) {
+            return 'Partial reconciliation amount does not match the re-derived base amount';
+          }
+        } else if (gap === 0 && !isMultiSliceFx) {
           if (after.exchange_move_id != null) return 'An exchange entry is not required for this settlement';
         } else if (isMultiSliceFx) {
           const fxErr = postedExchangeEntryError(db, after.exchange_move_id, after.account_id, after.company_id);
@@ -672,8 +688,7 @@ function partialReconcileInvariant(db, after) {
 
           const movesUsingFx = (db.records['account.move'] ?? []).filter((m) => (m.payments ?? []).some((p) => (
             !p.reversed && p.payment_fx_move_id === fxId
-            && p.partial_reconcile_id !== after.id
-            && !(p.partial_reconcile_ids ?? []).includes(after.id)
+            && !rowPartialIds(p).includes(after.id)
           )));
           if (movesUsingFx.length > 0) return 'Exchange entry is already used by another settlement';
 
@@ -724,9 +739,10 @@ function partialReconcileInvariant(db, after) {
         }
         const settlementRow = settlementRowForPartial(db, after.id);
         const settlementFx = after.exchange_move_id != null ? settlementRowForPartial(db, after.id, after.exchange_move_id) : null;
-        const isMultiSliceFx = Boolean(settlementFx && (settlementFx.row.partial_reconcile_ids?.length ?? 0) > 1);
+        const isMultiSliceRow = Boolean(settlementRow && rowPartialIds(settlementRow.row).length > 1);
+        const isMultiSliceFx = Boolean(settlementFx && rowPartialIds(settlementFx.row).length > 1);
         const foreignIsDoc = settlementFx ? foreignMoveId === settlementFx.docMove.id : null;
-        const foreignGapOnLine = after.exchange_move_id != null && !isMultiSliceFx
+        const foreignGapOnLine = after.exchange_move_id != null && (!isMultiSliceFx || foreignIsDoc)
           ? roundOwn(partials
               .filter((g) => g.exchange_move_id === after.exchange_move_id
                 && (g.debit_move_id === after.exchange_move_id || g.credit_move_id === after.exchange_move_id)
@@ -740,8 +756,9 @@ function partialReconcileInvariant(db, after) {
         const expectedCurr = roundOwn(foreignSideComp) >= res.remainingCompany
           ? res.remainingCurrency
           : roundCurr(res.remainingCurrency * foreignSideComp / res.remainingCompany);
-        const docTolerance = settlementRow && (settlementRow.row.partial_reconcile_ids?.length ?? 0) <= 1
-          && Math.abs(roundCurr(Number(amountCurrency)) - roundCurr(settlementRow.row.amount)) < 1e-9
+        const docTolerance = (isMultiSliceRow
+          || (settlementRow && rowPartialIds(settlementRow.row).length <= 1
+            && Math.abs(roundCurr(Number(amountCurrency)) - roundCurr(settlementRow.row.amount)) < 1e-9))
           ? Number(foreignCurr?.rounding ?? 0.01) + 1e-9
           : 1e-4;
         if (Math.abs(roundCurr(Number(amountCurrency)) - expectedCurr) > docTolerance) {
@@ -779,8 +796,7 @@ function partialReconcileInvariant(db, after) {
 
           const movesUsingFx = (db.records['account.move'] ?? []).filter((m) => (m.payments ?? []).some((p) => (
             !p.reversed && p.payment_fx_move_id === fxId
-            && p.partial_reconcile_id !== after.id
-            && !(p.partial_reconcile_ids ?? []).includes(after.id)
+            && !rowPartialIds(p).includes(after.id)
           )));
           if (movesUsingFx.length > 0) return 'Exchange entry is already used by another settlement';
 
@@ -1512,7 +1528,7 @@ export function reconcileLedgerItems(db, selections, { date = today(), amount = 
 /** Determine whether a selected item has active non-GL settlements (ordinary payments, write-offs, or bank matches). */
 function itemHasLegacySettlement(db, item, activePartialIds) {
   const { move, line, lineIndex, counterpart, multiInstallment } = item;
-  const isLegacyRow = (row) => !row.reversed && !(row.partial_reconcile_id != null && activePartialIds.has(row.partial_reconcile_id));
+  const isLegacyRow = (row) => !row.reversed && !rowPartialIds(row).some((pid) => activePartialIds.has(pid));
   if (isInvoice(move)) {
     if (!counterpart) return false;
     const nonGlRows = (move.payments ?? []).filter(isLegacyRow);
@@ -1538,16 +1554,6 @@ function itemHasLegacySettlement(db, item, activePartialIds) {
   return hasApp || hasBank;
 }
 
-/** Collect all active partial ids owned by a document settlement row (single or multi-installment). */
-function rowPartialIds(row) {
-  const ids = [];
-  if (row?.partial_reconcile_id != null) ids.push(row.partial_reconcile_id);
-  for (const pid of row?.partial_reconcile_ids ?? []) {
-    if (pid != null && !ids.includes(pid)) ids.push(pid);
-  }
-  return ids;
-}
-
 function splitProportional(total, slices, totalDocAmt, roundFn) {
   if (slices.length === 1) return [roundFn(total)];
   let used = 0;
@@ -1559,6 +1565,85 @@ function splitProportional(total, slices, totalDocAmt, roundFn) {
   });
 }
 
+function splitCumulative(total, slices, totalDocAmt, roundFn) {
+  if (slices.length === 1) return [roundFn(total)];
+  let used = 0;
+  let cumDoc = 0;
+  return slices.map((slice, idx) => {
+    cumDoc += slice.docAmt;
+    const target = idx === slices.length - 1 ? roundFn(total) : roundFn(total * cumDoc / totalDocAmt);
+    const part = roundFn(target - used);
+    used = roundFn(used + part);
+    return part;
+  });
+}
+
+function documentInstallmentSlices(db, move, counterpartIndices, explicitLineIndex, totalDocAmt, totalCompAmt, ownCurrency, docCurr) {
+  const ownId = ownCurrency?.id ?? null;
+  const roundOwn = (v) => (ownCurrency ? roundCurrency(v, ownCurrency) : round(v));
+  const roundDoc = (v) => roundCurrency(v, docCurr);
+  const moveItems = reconciledJournalItems(db, move);
+  if (Number.isInteger(explicitLineIndex)) {
+    if (!counterpartIndices.includes(explicitLineIndex)) throw new Error('Selected installment line does not belong to this document');
+    const remComp = roundOwn(Math.abs(Number(moveItems[explicitLineIndex]?.amount_residual) || 0));
+    return [{ lineIndex: explicitLineIndex, docAmt: totalDocAmt, compAmt: Math.min(totalCompAmt, remComp) }];
+  }
+  if (counterpartIndices.length === 1) {
+    const idx = counterpartIndices[0];
+    const remComp = roundOwn(Math.abs(Number(moveItems[idx]?.amount_residual) || 0));
+    return [{ lineIndex: idx, docAmt: totalDocAmt, compAmt: Math.min(totalCompAmt, remComp) }];
+  }
+  const { remainingByIndex } = installmentSettlementState(db, move);
+  const sorted = [...counterpartIndices].sort((a, b) => (
+    String(move.line_ids[a].date_maturity ?? move.invoice_date_due ?? move.date ?? '')
+      .localeCompare(String(move.line_ids[b].date_maturity ?? move.invoice_date_due ?? move.date ?? ''))
+    || a - b
+  ));
+  const hasCompanyOnlyLinesOnForeignDoc = docCurr?.id !== ownId
+    && counterpartIndices.some((idx) => itemCurrencyId(db, { move, line: move.line_ids[idx] }, ownCurrency) === ownId);
+  if (hasCompanyOnlyLinesOnForeignDoc && totalCompAmt > 0) {
+    let leftComp = totalCompAmt;
+    const compSlices = [];
+    for (const idx of sorted) {
+      if (!(leftComp > 1e-9)) break;
+      const remComp = roundOwn(Math.abs(Number(moveItems[idx]?.amount_residual) || 0));
+      if (!(remComp > 1e-9)) continue;
+      const takeComp = roundOwn(Math.min(remComp, leftComp));
+      if (!(takeComp > 1e-9)) continue;
+      leftComp = roundOwn(leftComp - takeComp);
+      compSlices.push({ lineIndex: idx, compAmt: takeComp });
+    }
+    if (!compSlices.length) {
+      throw new Error('Document has no open installment balance to reconcile');
+    }
+    const docAmtParts = splitProportional(
+      totalDocAmt,
+      compSlices.map((s) => ({ docAmt: s.compAmt })),
+      roundOwn(compSlices.reduce((sum, s) => sum + s.compAmt, 0)),
+      roundDoc,
+    );
+    return compSlices.map((s, i) => ({ lineIndex: s.lineIndex, docAmt: docAmtParts[i], compAmt: s.compAmt }));
+  }
+  let left = totalDocAmt;
+  const slices = [];
+  for (const idx of sorted) {
+    if (!(left > 1e-9)) break;
+    const remDoc = roundDoc(remainingByIndex.get(idx) ?? 0);
+    if (!(remDoc > 1e-9)) continue;
+    const remComp = roundOwn(Math.abs(Number(moveItems[idx]?.amount_residual) || 0));
+    const takeDoc = roundDoc(Math.min(remDoc, left));
+    if (!(takeDoc > 1e-9)) continue;
+    const fullLine = takeDoc >= remDoc - 1e-9;
+    const takeComp = Math.min(remComp, fullLine ? remComp : lineCurrencyValuation(remComp, remDoc, takeDoc, ownCurrency));
+    left = roundDoc(left - takeDoc);
+    slices.push({ lineIndex: idx, docAmt: takeDoc, compAmt: takeComp });
+  }
+  if (!slices.length) {
+    throw new Error('Document has no open installment balance to reconcile');
+  }
+  return slices;
+}
+
 /**
  * Create `account.partial.reconcile` link(s) from a document settlement using the exact counterpart
  * line index written on the settling entry and the explicit or earliest-due counterpart line(s) on the document.
@@ -1567,7 +1652,7 @@ export function createDocumentPartialLinks(db, {
   docId,
   lineIndex = null,
   settleMoveId,
-  settleLineIndex,
+  settleLineIndex = null,
   docAmount,
   companyAmount,
   settleCompanyAmount = null,
@@ -1585,11 +1670,6 @@ export function createDocumentPartialLinks(db, {
   const docCurr = documentCurrency(db, doc);
   const roundDoc = (v) => roundCurrency(v, docCurr);
   const counterpartAccount = invoiceCounterpartAccount(db, doc);
-  const settleLine = settleMove.line_ids?.[settleLineIndex];
-  if (!settleLine || settleLine.account_id !== counterpartAccount) {
-    throw new Error('Settling entry line index does not match the document counterpart account');
-  }
-
   const counterpartIndices = (doc.line_ids ?? []).flatMap((l, idx) => (
     l.account_id === counterpartAccount
     && RECEIVABLE_PAYABLE.includes(read(db, 'account.account', l.account_id)?.account_type)
@@ -1598,87 +1678,118 @@ export function createDocumentPartialLinks(db, {
   ));
   if (!counterpartIndices.length) throw new Error('Document has no receivable or payable counterpart line');
 
+  if (settleLineIndex != null) {
+    const settleLine = settleMove.line_ids?.[settleLineIndex];
+    if (!settleLine || settleLine.account_id !== counterpartAccount) {
+      throw new Error('Settling entry line index does not match the document counterpart account');
+    }
+  }
+
   const totalDocAmt = roundDoc(docAmount);
   const totalDocComp = roundOwn(companyAmount);
   const totalSettleComp = roundOwn(settleCompanyAmount ?? companyAmount);
 
-  let rawSlices;
-  let explicitDocCompParts = null;
-  if (Number.isInteger(lineIndex)) {
-    if (!counterpartIndices.includes(lineIndex)) throw new Error('Selected installment line does not belong to this document');
-    rawSlices = [{ lineIndex, docAmt: totalDocAmt }];
-  } else if (counterpartIndices.length === 1) {
-    rawSlices = [{ lineIndex: counterpartIndices[0], docAmt: totalDocAmt }];
+  const docSlices = documentInstallmentSlices(db, doc, counterpartIndices, lineIndex, totalDocAmt, totalDocComp, ownCurrency, docCurr);
+  let pairs;
+  if (settleLineIndex != null) {
+    const settleBal = roundOwn(Math.abs(Number(reconciledJournalItems(db, settleMove)[settleLineIndex]?.amount_residual) || 0));
+    const actualSettleComp = Math.min(totalSettleComp, settleBal);
+    const actualDocComp = roundOwn(docSlices.reduce((s, x) => s + x.compAmt, 0));
+    const fxGap = roundOwn(actualSettleComp - actualDocComp);
+    const fxGapParts = fxGap ? splitCumulative(fxGap, docSlices, totalDocAmt, roundOwn) : docSlices.map(() => 0);
+    pairs = docSlices.map((s, i) => ({
+      docLineIndex: s.lineIndex,
+      settleLineIndex,
+      docAmt: s.docAmt,
+      docComp: s.compAmt,
+      settleComp: roundOwn(s.compAmt + fxGapParts[i]),
+    }));
   } else {
-    const { remainingByIndex } = installmentSettlementState(db, doc);
-    const sorted = [...counterpartIndices].sort((a, b) => (
-      String(doc.line_ids[a].date_maturity ?? doc.invoice_date_due ?? doc.date ?? '')
-        .localeCompare(String(doc.line_ids[b].date_maturity ?? doc.invoice_date_due ?? doc.date ?? ''))
-      || a - b
+    const settleCounterpartIndices = (settleMove.line_ids ?? []).flatMap((l, idx) => (
+      l.account_id === counterpartAccount
+      && RECEIVABLE_PAYABLE.includes(read(db, 'account.account', l.account_id)?.account_type)
+        ? [idx]
+        : []
     ));
-    const hasCompanyOnlyLinesOnForeignDoc = docCurr?.id !== ownId
-      && counterpartIndices.some((idx) => itemCurrencyId(db, { move: doc, line: doc.line_ids[idx] }, ownCurrency) === ownId);
-    if (hasCompanyOnlyLinesOnForeignDoc && totalDocComp > 0) {
-      const docItems = reconciledJournalItems(db, doc);
-      let leftComp = totalDocComp;
-      const compSlices = [];
-      for (const idx of sorted) {
-        if (!(leftComp > 1e-9)) break;
-        const remComp = roundOwn(Math.abs(Number(docItems[idx]?.amount_residual) || 0));
-        if (!(remComp > 1e-9)) continue;
-        const takeComp = roundOwn(Math.min(remComp, leftComp));
-        if (!(takeComp > 1e-9)) continue;
-        leftComp = roundOwn(leftComp - takeComp);
-        compSlices.push({ lineIndex: idx, compAmt: takeComp });
-      }
-      if (!compSlices.length) {
-        throw new Error('Document has no open installment balance to reconcile');
-      }
-      const docAmtParts = splitProportional(
-        totalDocAmt,
-        compSlices.map((s) => ({ docAmt: s.compAmt })),
-        roundOwn(compSlices.reduce((sum, s) => sum + s.compAmt, 0)),
-        roundDoc,
-      );
-      rawSlices = compSlices.map((s, i) => ({ lineIndex: s.lineIndex, docAmt: docAmtParts[i] }));
-      explicitDocCompParts = compSlices.map((s) => s.compAmt);
+    if (!settleCounterpartIndices.length) throw new Error('Credit note has no receivable or payable counterpart line');
+    const settleCurr = documentCurrency(db, settleMove);
+    const settleSlices = documentInstallmentSlices(db, settleMove, settleCounterpartIndices, null, totalDocAmt, totalSettleComp, ownCurrency, settleCurr);
+    if (docSlices.length === 1) {
+      const actualDocComp = docSlices[0].compAmt;
+      const actualSettleComp = roundOwn(settleSlices.reduce((s, x) => s + x.compAmt, 0));
+      const fxGap = roundOwn(actualDocComp - actualSettleComp);
+      const fxGapParts = fxGap ? splitCumulative(fxGap, settleSlices, totalDocAmt, roundOwn) : settleSlices.map(() => 0);
+      pairs = settleSlices.map((s, i) => ({
+        docLineIndex: docSlices[0].lineIndex,
+        settleLineIndex: s.lineIndex,
+        docAmt: s.docAmt,
+        docComp: roundOwn(s.compAmt + fxGapParts[i]),
+        settleComp: s.compAmt,
+      }));
     } else {
-      let left = totalDocAmt;
-      rawSlices = [];
-      for (const idx of sorted) {
-        if (!(left > 1e-9)) break;
-        const rem = roundDoc(remainingByIndex.get(idx) ?? 0);
-        if (!(rem > 1e-9)) continue;
-        const take = roundDoc(Math.min(rem, left));
-        if (!(take > 1e-9)) continue;
-        left = roundDoc(left - take);
-        rawSlices.push({ lineIndex: idx, docAmt: take });
-      }
-      if (!rawSlices.length) {
-        throw new Error('Document has no open installment balance to reconcile');
+      const dQueue = docSlices.map((s) => ({ ...s, remDoc: s.docAmt, remComp: s.compAmt }));
+      const sQueue = settleSlices.map((s) => ({ ...s, remDoc: s.docAmt, remComp: s.compAmt }));
+      const totalGap = fxMoveId ? roundOwn(totalDocComp - totalSettleComp) : 0;
+      pairs = [];
+      let di = 0;
+      let si = 0;
+      while (di < dQueue.length && si < sQueue.length) {
+        const d = dQueue[di];
+        const s = sQueue[si];
+        const pairDoc = roundDoc(Math.min(d.remDoc, s.remDoc));
+        if (!(pairDoc > 1e-9)) break;
+        const dFinishes = pairDoc >= d.remDoc - 1e-9;
+        const sFinishes = pairDoc >= s.remDoc - 1e-9;
+        let dComp = dFinishes ? d.remComp : Math.min(d.remComp, lineCurrencyValuation(d.remComp, d.remDoc, pairDoc, ownCurrency));
+        let sComp = sFinishes ? s.remComp : Math.min(s.remComp, lineCurrencyValuation(s.remComp, s.remDoc, pairDoc, ownCurrency));
+        if (totalGap === 0) {
+          if (dFinishes && !sFinishes) sComp = Math.min(dComp, s.remComp);
+          else if (sFinishes && !dFinishes) dComp = Math.min(sComp, d.remComp);
+          else if (dFinishes && sFinishes) {
+            const eq = Math.min(dComp, sComp);
+            dComp = eq;
+            sComp = eq;
+          }
+        } else if (totalGap > 0 && dComp < sComp) {
+          if (!sFinishes) sComp = Math.min(dComp, s.remComp);
+          else if (!dFinishes) dComp = Math.min(d.remComp, sComp);
+        } else if (totalGap < 0 && dComp > sComp) {
+          if (!dFinishes) dComp = Math.min(sComp, d.remComp);
+          else if (!sFinishes) sComp = Math.min(s.remComp, dComp);
+        }
+        pairs.push({
+          docLineIndex: d.lineIndex,
+          settleLineIndex: s.lineIndex,
+          docAmt: pairDoc,
+          docComp: dComp,
+          settleComp: sComp,
+        });
+        d.remDoc = roundDoc(d.remDoc - pairDoc);
+        d.remComp = roundOwn(d.remComp - dComp);
+        s.remDoc = roundDoc(s.remDoc - pairDoc);
+        s.remComp = roundOwn(s.remComp - sComp);
+        if (dFinishes || d.remDoc <= 1e-9) di += 1;
+        if (sFinishes || s.remDoc <= 1e-9) si += 1;
       }
     }
   }
 
-  const docCompParts = explicitDocCompParts ?? splitProportional(totalDocComp, rawSlices, totalDocAmt, roundOwn);
-  const settleCompParts = splitProportional(totalSettleComp, rawSlices, totalDocAmt, roundOwn);
   const fxMove = fxMoveId ? read(db, 'account.move', fxMoveId) : null;
   const fxLine = fxMove?.line_ids?.[fxLineIndex] ?? null;
-  const currSettle = itemCurrencyId(db, { move: settleMove, line: settleLine }, ownCurrency);
 
   let next = db;
   const partialIds = [];
-  for (let i = 0; i < rawSlices.length; i++) {
-    const slice = rawSlices[i];
-    const docComp = docCompParts[i];
-    const settleComp = settleCompParts[i];
-    const docLine = doc.line_ids[slice.lineIndex];
+  for (const pair of pairs) {
+    const { docLineIndex, settleLineIndex: sLineIndex, docAmt: sliceDocAmt, docComp, settleComp } = pair;
+    const docLine = doc.line_ids[docLineIndex];
+    const settleLine = settleMove.line_ids[sLineIndex];
     const docIsDebit = ((Number(docLine.debit) || 0) - (Number(docLine.credit) || 0)) > 0;
     const docBal = roundOwn(Math.abs((Number(docLine.debit) || 0) - (Number(docLine.credit) || 0)));
     const settleBal = roundOwn(Math.abs((Number(settleLine.debit) || 0) - (Number(settleLine.credit) || 0)));
     const currDoc = itemCurrencyId(next, { move: doc, line: docLine }, ownCurrency);
-    const docForeignAmt = currDoc !== ownId ? slice.docAmt : null;
-    const settleForeignAmt = currSettle !== ownId ? slice.docAmt : null;
+    const currSettle = itemCurrencyId(next, { move: settleMove, line: settleLine }, ownCurrency);
+    const docForeignAmt = currDoc !== ownId ? sliceDocAmt : null;
+    const settleForeignAmt = currSettle !== ownId ? sliceDocAmt : null;
     const baseAmount = roundOwn(Math.min(docComp, settleComp));
     if (!(baseAmount > 0) || isCurrencyZero(baseAmount, ownCurrency)
       || !(docBal > 0) || isCurrencyZero(docBal, ownCurrency)
@@ -1690,9 +1801,9 @@ export function createDocumentPartialLinks(db, {
 
     const created = create(next, 'account.partial.reconcile', {
       debit_move_id: docIsDebit ? doc.id : settleMove.id,
-      debit_line_index: docIsDebit ? slice.lineIndex : settleLineIndex,
+      debit_line_index: docIsDebit ? docLineIndex : sLineIndex,
       credit_move_id: docIsDebit ? settleMove.id : doc.id,
-      credit_line_index: docIsDebit ? settleLineIndex : slice.lineIndex,
+      credit_line_index: docIsDebit ? sLineIndex : docLineIndex,
       account_id: counterpartAccount,
       company_id: companyId,
       amount: baseAmount,
@@ -1710,7 +1821,7 @@ export function createDocumentPartialLinks(db, {
       const fxIsDebit = ((Number(fxLine.debit) || 0) - (Number(fxLine.credit) || 0)) > 0;
       const overvaluedIsDoc = docComp > settleComp;
       const overvaluedMoveId = overvaluedIsDoc ? doc.id : settleMove.id;
-      const overvaluedLineIdx = overvaluedIsDoc ? slice.lineIndex : settleLineIndex;
+      const overvaluedLineIdx = overvaluedIsDoc ? docLineIndex : sLineIndex;
       const overvaluedCurr = overvaluedIsDoc ? currDoc : currSettle;
       next = create(next, 'account.partial.reconcile', {
         debit_move_id: fxIsDebit ? fxMoveId : overvaluedMoveId,
@@ -1982,7 +2093,7 @@ function applyUnreconcilePartials(db, partialIds, date, { rowId = null } = {}) {
       creditPairs.push({ docId: moveId, otherId: reciprocal.moveId, rowId: row.id ?? null, otherRowId: reciprocal.row.id ?? null, lineIndex });
       continue;
     }
-    paymentUnapplication(db, moveId, row.move_id, date, { lineIndex, partialReconcileId: row.partial_reconcile_id, rowId: row.id });
+    paymentUnapplication(db, moveId, row.move_id, date, { lineIndex, partialReconcileId: rowPartialIds(row)[0] ?? null, rowId: row.id });
     docRows.push({ moveId, row, lineIndex });
   }
 
@@ -1993,7 +2104,7 @@ function applyUnreconcilePartials(db, partialIds, date, { rowId = null } = {}) {
   for (const { moveId, row, lineIndex } of docRows) {
     next = unapplyPaymentCredit(next, moveId, row.move_id, date, {
       lineIndex,
-      partialReconcileId: row.partial_reconcile_id,
+      partialReconcileId: rowPartialIds(row)[0] ?? null,
       partialAlreadyDeactivated: true,
       rowId: row.id,
     });

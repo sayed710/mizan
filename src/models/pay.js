@@ -5,7 +5,7 @@ import { monthFilters, nextName, promptedAmount, sameCommercialPartner, today, v
 import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, journalItemIdentity, journalId, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
 import { CHARGE_BEARERS, DEFAULT_CHARGE_BEARER } from './sepa.js';
 import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
-import { bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
+import { bankStatementAllocationForRow, bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, rowPartialIds, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
 import { postAnalytic } from './analyticplus.js';
 import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
@@ -745,7 +745,7 @@ export function paymentUnapplication(db, invoiceId, paymentMoveId, date, { lineI
   const byPartial = partialReconcileId != null;
   const matches = (invoice?.payments ?? []).filter((row) => !row.reversed
     && (rowId != null ? row.id === rowId : true)
-    && (byPartial ? row.partial_reconcile_id === partialReconcileId && (paymentMoveId == null || row.move_id === paymentMoveId) : row.move_id === paymentMoveId)
+    && (byPartial ? rowPartialIds(row).includes(partialReconcileId) && (paymentMoveId == null || row.move_id === paymentMoveId) : row.move_id === paymentMoveId)
     && (!Number.isInteger(lineIndex) || row.line_index === lineIndex));
   const targetMoveId = byPartial ? (paymentMoveId ?? matches[0]?.move_id) : paymentMoveId;
   const payments = targetMoveId != null ? search(db, 'account.payment').filter((p) => p.move_id === targetMoveId && p.state === 'posted') : [];
@@ -838,12 +838,8 @@ export function unapplyPaymentCredit(db, invoiceId, paymentMoveId, date = today(
   next = write(next, 'account.move', invoice.id, { ...invoiceValues, payments: paymentsFinal });
   if (options.partialReconcileId == null) {
     const partialIds = new Set([
-      ...(row.partial_reconcile_id != null ? [row.partial_reconcile_id] : []),
-      ...(row.partial_reconcile_ids ?? []),
-      ...(discounts ?? []).flatMap((d) => [
-        ...(d.partial_reconcile_id != null ? [d.partial_reconcile_id] : []),
-        ...(d.partial_reconcile_ids ?? []),
-      ]),
+      ...rowPartialIds(row),
+      ...(discounts ?? []).flatMap((d) => rowPartialIds(d)),
     ]);
     next = deactivateSettlementPartials(next, partialIds, date);
   }
@@ -908,10 +904,8 @@ export function unapplyCreditNoteSettlement(db, docId, otherId, date = today(), 
   next = unapplyOnDoc(doc, rowA);
   next = unapplyOnDoc(other, rowB);
   const partialIds = new Set([
-    ...(rowA.partial_reconcile_id != null ? [rowA.partial_reconcile_id] : []),
-    ...(rowA.partial_reconcile_ids ?? []),
-    ...(rowB.partial_reconcile_id != null ? [rowB.partial_reconcile_id] : []),
-    ...(rowB.partial_reconcile_ids ?? []),
+    ...rowPartialIds(rowA),
+    ...rowPartialIds(rowB),
   ]);
   return deactivateSettlementPartials(next, partialIds, date);
 }
@@ -921,7 +915,7 @@ export function unapplyCreditNoteSettlement(db, docId, otherId, date = today(), 
  * credit is released through unapplyPaymentCredit, as unreconciling from journal items does: a bank match or a posted
  * batch stays on the payment, which simply becomes outstanding again. Nothing dated inside a lock period changes.
  */
-export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date = null, lineIndex = null, rowId = null, ctx = null } = {}) {
+export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date = null, lineIndex = null, rowId = null, ctx = null, allowBankOwned = false } = {}) {
   const invoice = read(db, 'account.move', invoiceId);
   if (!isInvoice(invoice) || invoice.state !== 'posted') throw new Error('Only posted invoices and bills have payments to unreconcile');
   const row = (invoice.payments ?? []).find((r) => !r.reversed
@@ -929,9 +923,13 @@ export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date =
     && (paymentMoveId != null ? r.move_id === paymentMoveId : true)
     && (!Number.isInteger(lineIndex) || r.line_index === lineIndex));
   if (!row) throw new Error('Select one active application of a posted payment');
+  if (!allowBankOwned && bankStatementAllocationForRow(db, invoiceId, row.move_id)) {
+    throw new Error('Bank statement matches must be unreconciled from the bank transaction');
+  }
   const on = date ?? [today(), row.date].filter(Boolean).sort().at(-1);
-  if (row.partial_reconcile_id != null) {
-    return unreconcilePartialReconcile(db, row.partial_reconcile_id, { date: on, rowId: row.id });
+  const firstPartialId = rowPartialIds(row)[0];
+  if (firstPartialId != null) {
+    return unreconcilePartialReconcile(db, firstPartialId, { date: on, rowId: row.id });
   }
   for (const move of [invoice, read(db, 'account.move', paymentMoveId)].filter(Boolean)) {
     const lock = recordLockDate(db, move, ctx);
@@ -1229,11 +1227,7 @@ export function reverseWriteoff(db, invoiceId, moveId, date, { lineIndex = null 
   const invoice = read(db, 'account.move', invoiceId);
   const row = (invoice?.payments ?? []).find((p) => p.move_id === moveId && !p.reversed && (!Number.isInteger(lineIndex) || p.line_index === lineIndex));
   if (!row) throw new Error('The linked write-off settlement is missing');
-  const partialIds = new Set([
-    ...(row.partial_reconcile_id != null ? [row.partial_reconcile_id] : []),
-    ...(row.partial_reconcile_ids ?? []),
-  ]);
-  const deactivated = deactivateSettlementPartials(db, partialIds, date);
+  const deactivated = deactivateSettlementPartials(db, new Set(rowPartialIds(row)), date);
   const reversed = reverseEntry(deactivated, read(deactivated, 'account.move', moveId), date);
   const released = reverseCashBasis(reversed.db, row, invoice, date);
   const payments = invoice.payments.map((p) => p === row ? { ...p, reversed: true, reversal_move_id: reversed.id, reversal_date: date } : p);
@@ -1326,8 +1320,7 @@ export function reversePayment(db, p, date = today(), options = {}) {
   const reopened = settled.reduce((acc, m) => {
     const active = (m.payments ?? []).filter((x) => sources.has(x.move_id) && !x.reversed);
     for (const x of active) {
-      if (x.partial_reconcile_id != null) partialIds.add(x.partial_reconcile_id);
-      for (const pid of x.partial_reconcile_ids ?? []) partialIds.add(pid);
+      for (const pid of rowPartialIds(x)) partialIds.add(pid);
     }
     const docCurrency = documentCurrency(acc, m);
     const amount = roundCurrency(active.reduce((sum, x) => sum + Number(x.amount), 0), docCurrency);

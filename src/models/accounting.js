@@ -31,7 +31,7 @@ import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
-import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
+import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
@@ -1525,20 +1525,11 @@ export function applyCreditNote(db, noteId, invoiceId, date = null, amount = nul
       : []
   ));
   if (!noteCounterpartIndices.length) throw new Error('Credit note has no receivable or payable counterpart line');
-  let noteLineIndex = noteCounterpartIndices[0];
-  if (noteCounterpartIndices.length > 1) {
-    const { remainingByIndex } = installmentSettlementState(next, note);
-    const openIdx = [...noteCounterpartIndices]
-      .sort((a, b) => String(note.line_ids[a].date_maturity ?? note.invoice_date_due ?? note.date ?? '').localeCompare(String(note.line_ids[b].date_maturity ?? note.invoice_date_due ?? note.date ?? '')) || a - b)
-      .find((idx) => (remainingByIndex.get(idx) ?? 0) > 1e-9);
-    if (openIdx == null) throw new Error('Credit note has no open installment balance');
-    noteLineIndex = openIdx;
-  }
   const linked = createDocumentPartialLinks(next, {
     docId: invoice.id,
     lineIndex,
     settleMoveId: note.id,
-    settleLineIndex: noteLineIndex,
+    settleLineIndex: noteCounterpartIndices.length === 1 ? noteCounterpartIndices[0] : null,
     docAmount: value,
     companyAmount: invoicePortion,
     settleCompanyAmount: notePortion,
@@ -2708,9 +2699,13 @@ export function canUnreconcilePaymentRow(db, r, row) {
   if (!row || row.reversed || row.discount) return false;
   if (r && (r.state !== 'posted' || !isInvoice(r))) return false;
   if (row.move_id != null && isInvoice(read(db, 'account.move', row.move_id))) return false;
-  if (row.partial_reconcile_id != null) {
-    const partial = read(db, 'account.partial.reconcile', row.partial_reconcile_id);
-    return Boolean(partial && partial.active !== false && !partial.reversed);
+  if (bankStatementAllocationForRow(db, r?.id, row.move_id)) return false;
+  const partialIds = rowPartialIds(row);
+  if (partialIds.length) {
+    return partialIds.some((id) => {
+      const partial = read(db, 'account.partial.reconcile', id);
+      return Boolean(partial && partial.active !== false && !partial.reversed);
+    });
   }
   if (row.move_id != null) {
     return search(db, 'account.payment').some((p) => (p.move_id === row.move_id || (row.payment_move_id && p.move_id === row.payment_move_id)) && p.state === 'posted');
@@ -3785,7 +3780,7 @@ function canResetMove(r, db, ctx = null) {
 function invoiceSettlementSelections(db, move) {
   const activePartials = (db.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
   const activePartialIds = new Set(activePartials.map((g) => g.id));
-  const nonGlRows = (move.payments ?? []).filter((p) => !p.reversed && !(p.partial_reconcile_id != null && activePartialIds.has(p.partial_reconcile_id)));
+  const nonGlRows = (move.payments ?? []).filter((p) => !p.reversed && !rowPartialIds(p).some((pid) => activePartialIds.has(pid)));
   const byIndex = new Map();
   const addSelection = (lineIndex) => {
     const line = (move.line_ids ?? [])[lineIndex];
@@ -6893,8 +6888,13 @@ export const accountingModels = {
         && (db.records['account.asset'] ?? []).some((a) => assetHasSourceMove(a, after.id) && a.state !== 'cancel')) {
         return "Handle the entry's draft assets before resetting it";
       }
-      if (before?.state === 'posted' && after.state !== 'posted' && isInvoice(before)
-        && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
+      const hasActivePartial = before?.state === 'posted' && after.state !== 'posted'
+        && (db.records['account.partial.reconcile'] ?? []).some((g) => (
+          g && g.active !== false && !g.reversed
+          && (g.debit_move_id === after.id || g.credit_move_id === after.id || g.exchange_move_id === after.id)
+        ));
+      if (before?.state === 'posted' && after.state !== 'posted'
+        && ((isInvoice(before) && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) || hasActivePartial)) {
         return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
       }
       return null;

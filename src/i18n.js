@@ -5411,6 +5411,7 @@ const ar = {
   'Selected installment line does not belong to this document': 'بند القسط المحدد لا ينتمي إلى هذا المستند',
   'Document has no open installment balance to reconcile': 'لا يوجد رصيد قسط مفتوح في المستند لتسويته',
   'Cannot identify the open payment counterpart line to reconcile': 'تعذّر تحديد بند الدفعة المقابل المفتوح لتسويته',
+  'Bank statement matches must be unreconciled from the bank transaction': 'يجب إلغاء مطابقة كشوف الحساب البنكية من المعاملة البنكية',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

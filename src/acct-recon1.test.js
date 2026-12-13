@@ -5,14 +5,18 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import {
   applyCreditNote,
+  canUnreconcilePaymentRow,
   payMove,
   payWithDiscount,
   postMove,
+  resetMove,
   residual,
   settleWriteoff,
 } from './models/accounting.js';
 import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
-import { bookBankMovement, reconcileWith } from './models/bank.js';
+import { bookBankMovement, reconcileWith, unreconcile as unreconcileBankLine } from './models/bank.js';
+import { salesModels } from './models/sales.js';
+import { receive } from './models/valuation.js';
 import {
   applyPaymentCredit,
   postPayment,
@@ -519,4 +523,332 @@ test('11. legacy payments rows without partial_reconcile_id show no matching num
   const pmtMoveId = legacyInv.payments[0].move_id;
   const reopenedDb = sync(legacyDb, unreconcileInvoicePayment(legacyDb, inv.id, pmtMoveId, { date: '2026-04-06' }));
   assert.equal(read(reopenedDb, 'account.move', inv.id).amount_residual, 250);
+});
+
+test('12. bank-owned payment and write-off rows cannot be unlinked from invoice alone; bank undo releases cleanly', () => {
+  let db = seed();
+  const partner = create(db, 'res.partner', { name: 'Recon1 Bank Guard Partner' });
+  db = partner.db;
+  const woAcc = create(db, 'account.account', { code: '659099', name: 'Bank WO Guard', account_type: 'expense', company_id: 1 });
+  db = woAcc.db;
+  const { db: invDb, id: invId } = makeInv(db, { partner_id: partner.id, price_unit: 300, invoice_date: '2026-04-01' });
+  const bnk = search(invDb, 'account.journal').find((j) => j.code === 'BNK1');
+  const st = create(invDb, 'account.bank.statement.line', {
+    journal_id: bnk.id,
+    company_id: 1,
+    date: '2026-04-05',
+    payment_ref: 'Bank payment 250 + WO 50',
+    partner_id: partner.id,
+    amount: 250,
+    writeoff_account_id: woAcc.id,
+    writeoff_label: 'Short pay WO',
+    writeoff_amount: 50,
+    state: 'to_check',
+  });
+  const afterBook = bookBankMovement(st.db, read(st.db, 'account.bank.statement.line', st.id), 1, { date: '2026-04-05', openAmount: 250 }).db;
+  const matchedDb = sync(afterBook, reconcileWith(afterBook, read(afterBook, 'account.bank.statement.line', st.id), invId));
+
+  const inv = read(matchedDb, 'account.move', invId);
+  const stLine = read(matchedDb, 'account.bank.statement.line', st.id);
+  assert.equal(stLine.state, 'reconciled');
+  assert.equal(inv.amount_residual, 0);
+  assert.equal(inv.payments.length, 2);
+
+  // Invoice-level Unreconcile must hide and refuse bank-owned payment and write-off rows
+  for (const row of inv.payments) {
+    assert.equal(canUnreconcilePaymentRow(matchedDb, inv, row), false);
+    assert.throws(() => unreconcileInvoicePayment(matchedDb, inv.id, row.move_id, { date: '2026-04-06', rowId: row.id }), /bank/i);
+  }
+
+  // Diff/applyDiff must also reject unapplying a bank-owned row without releasing the statement allocation
+  const bankRow = inv.payments.find((r) => r.move_id === stLine.bank_move_id);
+  const forgedUnapply = {
+    ...matchedDb,
+    records: {
+      ...matchedDb.records,
+      'account.partial.reconcile': (matchedDb.records['account.partial.reconcile'] ?? []).map((g) => (
+        g.id === bankRow.partial_reconcile_id ? { ...g, active: false, reversed: true, reversal_date: '2026-04-06' } : g
+      )),
+      'account.move': (matchedDb.records['account.move'] ?? []).map((m) => (
+        m.id === inv.id
+          ? {
+              ...m,
+              amount_paid: 50,
+              payments: m.payments.map((r) => (r.id === bankRow.id ? { ...r, reversed: true, unapplied: true, reversal_date: '2026-04-06' } : r)),
+            }
+          : m
+      )),
+    },
+  };
+  assert.throws(() => sync(matchedDb, forgedUnapply), /bank/i);
+
+  // Bank statement's own Unreconcile action releases both the allocation and write-off cleanly
+  const releasedDb = applyDiff(matchedDb, diffDb(matchedDb, unreconcileBankLine(matchedDb, stLine, '2026-04-06').db), { isAdmin: true });
+  assert.equal(read(releasedDb, 'account.bank.statement.line', st.id).state, 'to_check');
+  assert.equal(read(releasedDb, 'account.bank.statement.line', st.id).allocations.length, 0);
+  assert.equal(read(releasedDb, 'account.move', invId).amount_residual, 300);
+});
+
+test('13. multi-installment credit note spans installments for full and partial applications', () => {
+  let db = seed();
+  const partner = create(db, 'res.partner', { name: 'Recon1 MultiInst CN Partner' });
+  db = partner.db;
+  const term = create(db, 'account.payment.term', {
+    name: '50/50 Split',
+    line_ids: [
+      { value_type: 'percent', value: 50, nb_days: 0, delay_type: 'days_after' },
+      { value_type: 'percent', value: 50, nb_days: 30, delay_type: 'days_after' },
+    ],
+  });
+  db = term.db;
+
+  // Part A: Full application of $100 two-installment ($50 + $50) credit note to $100 invoice
+  const invA = makeInv(db, { partner_id: partner.id, price_unit: 100, invoice_date: '2026-04-01' });
+  const cnA = makeInv(invA.db, {
+    move_type: 'out_refund',
+    partner_id: partner.id,
+    price_unit: 100,
+    invoice_date: '2026-04-02',
+    invoice_payment_term_id: term.id,
+  });
+  const afterFull = sync(cnA.db, applyCreditNote(cnA.db, cnA.id, invA.id, '2026-04-05'));
+  const invARec = read(afterFull, 'account.move', invA.id);
+  const cnARec = read(afterFull, 'account.move', cnA.id);
+  assert.equal(invARec.amount_residual, 0);
+  assert.equal(cnARec.amount_residual, 0);
+  assert.equal(invARec.payments[0].partial_reconcile_ids.length, 2);
+  assert.deepEqual(invARec.payments[0].partial_reconcile_ids, cnARec.payments[0].partial_reconcile_ids);
+  const cnACpIndices = cnARec.line_ids.flatMap((l, idx) => (l.account_id === invoiceCounterpartAccount(afterFull, cnARec) ? [idx] : []));
+  assert.equal(cnACpIndices.length, 2);
+  const fullLinks = invARec.payments[0].partial_reconcile_ids.map((id) => read(afterFull, 'account.partial.reconcile', id));
+  assert.deepEqual(fullLinks.map((l) => l.amount), [50, 50]);
+  assert.deepEqual(fullLinks.map((l) => l.credit_line_index), cnACpIndices);
+
+  const cnAItems = reconciledJournalItems(afterFull, cnARec, { partialMatching: true });
+  assert.match(cnAItems[cnACpIndices[0]].matching_number, /^A\d+$/);
+  assert.equal(cnAItems[cnACpIndices[0]].matching_number, cnAItems[cnACpIndices[1]].matching_number);
+
+  // Part B: Partial application ($75) crossing credit-note installment boundary ($50 + $50) on a 2-installment invoice ($60 + $40)
+  const term6040 = create(afterFull, 'account.payment.term', {
+    name: '60/40 Split',
+    line_ids: [
+      { value_type: 'percent', value: 60, nb_days: 0, delay_type: 'days_after' },
+      { value_type: 'percent', value: 40, nb_days: 30, delay_type: 'days_after' },
+    ],
+  });
+  const invB = makeInv(term6040.db, {
+    partner_id: partner.id,
+    price_unit: 100,
+    invoice_date: '2026-04-03',
+    invoice_payment_term_id: term6040.id,
+  });
+  const cnB = makeInv(invB.db, {
+    move_type: 'out_refund',
+    partner_id: partner.id,
+    price_unit: 100,
+    invoice_date: '2026-04-04',
+    invoice_payment_term_id: term.id,
+  });
+  const afterPartial = sync(cnB.db, applyCreditNote(cnB.db, cnB.id, invB.id, '2026-04-06', 75));
+  const invBRec = read(afterPartial, 'account.move', invB.id);
+  const cnBRec = read(afterPartial, 'account.move', cnB.id);
+  assert.equal(invBRec.amount_residual, 25);
+  assert.equal(cnBRec.amount_residual, 25);
+  assert.equal(invBRec.payments[0].partial_reconcile_ids.length, 3);
+  assert.deepEqual(invBRec.payments[0].partial_reconcile_ids, cnBRec.payments[0].partial_reconcile_ids);
+  const partialLinks = invBRec.payments[0].partial_reconcile_ids.map((id) => read(afterPartial, 'account.partial.reconcile', id));
+  assert.deepEqual(partialLinks.map((l) => l.amount), [50, 10, 15]);
+  const cnBCpIndices = cnBRec.line_ids.flatMap((l, idx) => (l.account_id === invoiceCounterpartAccount(afterPartial, cnBRec) ? [idx] : []));
+  const cnBItems = reconciledJournalItems(afterPartial, cnBRec, { partialMatching: true });
+  assert.equal(cnBItems[cnBCpIndices[0]].amount_residual, 0);
+  assert.equal(cnBItems[cnBCpIndices[1]].amount_residual, -25);
+  assert.match(cnBItems[cnBCpIndices[0]].matching_number, /^P\d+$/);
+});
+
+test('14. cumulative rounding across three foreign-currency installments allows full payment via sync', () => {
+  let db = seed();
+  const eur = create(db, 'res.currency', {
+    name: 'RND3EUR',
+    symbol: '€',
+    rounding: 0.01,
+    rate_ids: [
+      { date: '2026-04-01', rate: 100 / 100.02 },
+      { date: '2026-04-10', rate: 100 / 105 },
+    ],
+  });
+  db = eur.db;
+  const partner = create(db, 'res.partner', { name: 'Recon1 CumulRound Partner' });
+  db = partner.db;
+  const term = create(db, 'account.payment.term', {
+    name: 'Thirds 33.33/33.33/33.34',
+    line_ids: [
+      { value_type: 'percent', value: 33.33, nb_days: 0, delay_type: 'days_after' },
+      { value_type: 'percent', value: 33.33, nb_days: 30, delay_type: 'days_after' },
+      { value_type: 'percent', value: 33.34, nb_days: 60, delay_type: 'days_after' },
+    ],
+  });
+  db = term.db;
+
+  // Same-rate full payment: 100 EUR booked at 100.02 USD across installments (33.34, 33.33, 33.35)
+  const inv = makeInv(db, {
+    partner_id: partner.id,
+    currency_id: eur.id,
+    price_unit: 100,
+    invoice_date: '2026-04-01',
+    invoice_payment_term_id: term.id,
+  });
+  const invRec = read(inv.db, 'account.move', inv.id);
+  const cpAcc = invoiceCounterpartAccount(inv.db, invRec);
+  const cpLines = invRec.line_ids.filter((l) => l.account_id === cpAcc);
+  assert.deepEqual(cpLines.map((l) => l.debit), [33.34, 33.33, 33.35]);
+
+  const paidDb = sync(inv.db, payMove(inv.db, inv.id, 100, '2026-04-01'));
+  const paidInv = read(paidDb, 'account.move', inv.id);
+  assert.equal(paidInv.amount_residual, 0);
+  assert.ok(['paid', 'in_payment'].includes(paidInv.payment_state));
+  assert.equal(paidInv.payments[0].partial_reconcile_ids.length, 3);
+  const links = paidInv.payments[0].partial_reconcile_ids.map((id) => read(paidDb, 'account.partial.reconcile', id));
+  assert.deepEqual(links.map((l) => l.amount), [33.34, 33.33, 33.35]);
+  const paidItems = reconciledJournalItems(paidDb, paidInv, { partialMatching: true });
+  for (const l of links) {
+    assert.match(paidItems[l.debit_line_index].matching_number, /^A\d+$/);
+  }
+
+  // Different-rate full payment with FX entry across the same 3 cumulatively rounded installments
+  const invFx = makeInv(paidDb, {
+    partner_id: partner.id,
+    currency_id: eur.id,
+    price_unit: 100,
+    invoice_date: '2026-04-01',
+    invoice_payment_term_id: term.id,
+  });
+  const paidFxDb = sync(invFx.db, payMove(invFx.db, invFx.id, 100, '2026-04-10'));
+  const paidFxInv = read(paidFxDb, 'account.move', invFx.id);
+  assert.equal(paidFxInv.amount_residual, 0);
+  const fxLinks = paidFxInv.payments[0].partial_reconcile_ids.map((id) => read(paidFxDb, 'account.partial.reconcile', id));
+  assert.deepEqual(fxLinks.map((l) => l.amount), [33.34, 33.33, 33.35]);
+});
+
+test('15. moveInvariant rejects array-only unrelated partial_reconcile_ids and mismatched singular/array links', () => {
+  let db = seed();
+  const partner = create(db, 'res.partner', { name: 'Recon1 Link Validation Partner' });
+  db = partner.db;
+  const inv1 = makeInv(db, { partner_id: partner.id, price_unit: 100, invoice_date: '2026-04-01' });
+  const paid1 = payMove(inv1.db, inv1.id, 100, '2026-04-02');
+  const unrelatedPartialId = read(paid1, 'account.move', inv1.id).payments[0].partial_reconcile_id;
+
+  const inv2 = makeInv(paid1, { partner_id: partner.id, price_unit: 100, invoice_date: '2026-04-03' });
+  const bnk = search(inv2.db, 'account.journal').find((j) => j.code === 'BNK1');
+  const pmt2 = create(inv2.db, 'account.payment', {
+    partner_id: partner.id,
+    partner_type: 'customer',
+    payment_type: 'inbound',
+    journal_id: bnk.id,
+    amount: 100,
+    date: '2026-04-04',
+  });
+  const postedPmt2 = postPayment(pmt2.db, read(pmt2.db, 'account.payment', pmt2.id));
+  const pmt2MoveId = read(postedPmt2, 'account.payment', pmt2.id).move_id;
+
+  // 15a: array-only partial_reconcile_ids pointing to unrelated partial must fail sync
+  const arrayOnlyForged = {
+    ...postedPmt2,
+    records: {
+      ...postedPmt2.records,
+      'account.move': postedPmt2.records['account.move'].map((m) => (
+        m.id === inv2.id
+          ? {
+              ...m,
+              amount_paid: 100,
+              payment_date: '2026-04-04',
+              payments: [{ id: 1, date: '2026-04-04', amount: 100, move_id: pmt2MoveId, company_amount: 100, partial_reconcile_ids: [unrelatedPartialId] }],
+            }
+          : m
+      )),
+    },
+  };
+  assert.throws(() => sync(postedPmt2, arrayOnlyForged), /partial reconciliation/i);
+
+  // 15b: valid partial_reconcile_id paired with mismatched or duplicate partial_reconcile_ids must fail sync
+  const applied = applyPaymentCredit(postedPmt2, pmt2.id, inv2.id, '2026-04-04');
+  const validPartialId = read(applied, 'account.move', inv2.id).payments[0].partial_reconcile_id;
+
+  const mismatchedForged = {
+    ...postedPmt2,
+    records: {
+      ...applied.records,
+      'account.move': applied.records['account.move'].map((m) => (
+        m.id === inv2.id
+          ? {
+              ...m,
+              payments: m.payments.map((r) => ({
+                ...r,
+                partial_reconcile_id: validPartialId,
+                partial_reconcile_ids: [unrelatedPartialId, validPartialId],
+              })),
+            }
+          : m
+      )),
+    },
+  };
+  assert.throws(() => sync(postedPmt2, mismatchedForged), /partial reconciliation/i);
+
+  const duplicateForged = {
+    ...postedPmt2,
+    records: {
+      ...applied.records,
+      'account.move': applied.records['account.move'].map((m) => (
+        m.id === inv2.id
+          ? {
+              ...m,
+              payments: m.payments.map((r) => ({
+                ...r,
+                partial_reconcile_id: validPartialId,
+                partial_reconcile_ids: [validPartialId, validPartialId],
+              })),
+            }
+          : m
+      )),
+    },
+  };
+  assert.throws(() => sync(postedPmt2, duplicateForged), /partial reconciliation|partial_reconcile_ids/i);
+});
+
+test('16. direct reset of unpaid invoice with active stock interim partial fails sync; atomic resetMove succeeds', () => {
+  let db = write(seed(), 'res.company', 1, { anglo_saxon_accounting: true });
+  const product = create(db, 'product', { name: 'Recon1 Interim Item', type: 'goods', cost: 10, cost_method: 'fifo', valuation: 'real_time', qty_available: 0 });
+  db = receive(product.db, product.id, 4, 10);
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: product.id, qty: 4, price_unit: 20, tax: 0 }] });
+  const runSaleBtn = (d, label) => salesModels['sale.order'].form.buttons.find((b) => b.label === label).run(d, read(d, 'sale.order', sale.id)).db;
+  db = runSaleBtn(sale.db, 'Confirm');
+  const pick = search(db, 'stock.picking').find((item) => item.sale_id === sale.id);
+  db = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', pick.id)).db;
+  db = runSaleBtn(db, 'Create Invoice');
+  const inv = search(db, 'account.move').find((m) => m.sale_id === sale.id);
+  db = postMove(db, inv.id);
+
+  const postedInv = read(db, 'account.move', inv.id);
+  assert.equal(postedInv.amount_paid, 0);
+  assert.equal((postedInv.payments ?? []).length, 0);
+  const interimPartial = (db.records['account.partial.reconcile'] ?? []).find(
+    (g) => g && g.active !== false && !g.reversed && (g.debit_move_id === inv.id || g.credit_move_id === inv.id),
+  );
+  assert.ok(interimPartial, 'stock interim reconciliation link exists on unpaid invoice');
+
+  // 16a: direct forged reset to draft without deactivating the active partial must fail sync
+  const forgedReset = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === inv.id ? { ...m, state: 'draft', line_ids: [] } : m)),
+    },
+  };
+  assert.throws(() => sync(db, forgedReset), /unreconciled|settlement|reconcil/i);
+
+  // 16b: atomic release + reset via resetMove succeeds through sync
+  const resetDb = sync(db, resetMove(db, inv.id).db);
+  assert.equal(read(resetDb, 'account.move', inv.id).state, 'draft');
+  assert.equal(read(resetDb, 'account.move', inv.id).line_ids.length, 0);
+  assert.equal(read(resetDb, 'account.partial.reconcile', interimPartial.id).active, false);
+  assert.equal(read(resetDb, 'account.partial.reconcile', interimPartial.id).reversed, true);
 });

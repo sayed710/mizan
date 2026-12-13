@@ -972,7 +972,7 @@ export function unreconcile(db, line, reversalDate = null, ctx = null) {
   if (isDirect && linkedPayments.some((payment) => payment?.move_id === bankId)) {
     for (const allocation of allocations) {
       if (allocation.invoice_id) {
-        current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx });
+        current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx, allowBankOwned: true });
         if (allocation.writeoff_move_id) current = reverseWriteoff(current, allocation.invoice_id, allocation.writeoff_move_id, date);
       }
     }
@@ -994,7 +994,7 @@ export function unreconcile(db, line, reversalDate = null, ctx = null) {
   const reversedMoveIds = new Set();
   for (const allocation of allocations) {
     if (allocation.invoice_id) {
-      current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx });
+      current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx, allowBankOwned: true });
       if (allocation.writeoff_move_id) current = reverseWriteoff(current, allocation.invoice_id, allocation.writeoff_move_id, date);
     } else if (allocation.payment_move_id && allocation.payment_move_id !== bankId && !reversedMoveIds.has(allocation.payment_move_id)) {
       const move = read(current, 'account.move', allocation.payment_move_id);
