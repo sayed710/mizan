@@ -161,19 +161,19 @@ test('runFollowUps resets follow-up level to Level 1 after prior overdue balance
   const sent = [];
   const deliver = (msg) => sent.push(msg);
 
-  // Level 1 (delay 15) fires on 2026-01-16 for the 300 installment due 2026-01-01.
+  // Level 2 (delay 15) fires on 2026-01-16 for the 300 installment due 2026-01-01.
   db = runFollowUps(db, '2026-01-16', deliver);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].subject, '15 days after');
+  assert.equal(sent[0].subject, 'Second payment reminder for Installment Reset Customer');
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_level_delay, 15);
 
   // Customer pays 300 on 2026-01-18, clearing all overdue balance before 700 becomes due on 2026-01-31.
   db = payMove(db, inv.id, 300, '2026-01-18');
 
-  // On 2026-02-15 (15 days after 2026-01-31), runFollowUps resets prior progress and sends Level 1 again for 700.
+  // On 2026-02-15 (15 days after 2026-01-31), runFollowUps resets prior progress and sends Level 2 again for 700.
   db = runFollowUps(db, '2026-02-15', deliver);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].subject, '15 days after');
+  assert.equal(sent[1].subject, 'Second payment reminder for Installment Reset Customer');
   assert.match(sent[1].text, /700\.00/);
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_date, '2026-02-15');
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_level_delay, 15);
@@ -195,10 +195,10 @@ test('runFollowUps does not reset the follow-up level when a second overdue invo
   const sent = [];
   const deliver = (msg) => sent.push(msg);
 
-  // Level 1 (delay 15) fires on 2026-01-16 for inv1 due 2026-01-01.
+  // Level 2 (delay 15) fires on 2026-01-16 for inv1 due 2026-01-01.
   db = runFollowUps(db, '2026-01-16', deliver);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].subject, '15 days after');
+  assert.equal(sent[0].subject, 'Second payment reminder for Unpaid Multi-Invoice Customer');
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_level_delay, 15);
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_oldest_date, '2026-01-01');
 
@@ -217,10 +217,10 @@ test('runFollowUps does not reset the follow-up level when a second overdue invo
   assert.equal(sent.length, 1);
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_level_delay, 15);
 
-  // At 2026-01-31 (30 days after 2026-01-01), it escalates directly to Level 2.
+  // At 2026-01-31 (30 days after 2026-01-01), it escalates directly to Level 3.
   db = runFollowUps(db, '2026-01-31', deliver);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].subject, '30 days after');
+  assert.equal(sent[1].subject, 'Final payment reminder for Unpaid Multi-Invoice Customer');
   assert.equal(partnerFollowUp(read(db, 'res.partner', partner.id), 1)?.followup_level_delay, 30);
 });
 

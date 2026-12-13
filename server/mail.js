@@ -603,6 +603,7 @@ export async function sendFollowUp(cfg, db, user, { partnerId, companyId, at = t
     ignoreNextActionDate: true,
     advanceLevel: !hasPendingLetter,
     pendingLetter: hasPendingLetter,
+    sentContent: letter.message,
   });
   const amount = (n, currency) => `${formatCurrency(n, currency, '')} ${currency.name}`;
   const rows = letter.invoices.map((m) => [m.name, m.invoice_date ?? '', m.invoice_date_due ?? '', amount(m.amount_residual, m.followup_currency), m.overdue ? 'Overdue' : '']);

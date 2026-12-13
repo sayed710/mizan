@@ -5228,6 +5228,11 @@ const ar = {
   'Cycle name is required': 'اسم الدورة مطلوب',
   'Cycle code is required': 'رمز الدورة مطلوب',
   'Audit cycle code must be unique': 'يجب أن يكون رمز دورة التدقيق فريداً',
+  'Kind Reminder': 'تذكير لطيف',
+  'Second Reminder': 'تذكير ثانٍ',
+  'Missing follow-up mail templates during migration': 'قوالب بريد المتابعة غير موجودة أثناء الترحيل',
+  'Content Template must belong to this company or be shared': 'يجب أن ينتمي قالب المحتوى إلى هذه الشركة أو يكون مشتركاً',
+  'Company-owned templates cannot be made shared by a company-restricted user': 'لا يمكن للمستخدم المقيد بشركة تحويل القوالب المملوكة للشركة إلى قوالب مشتركة',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

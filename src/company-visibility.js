@@ -5,7 +5,7 @@ export const sharedCompanyValue = (id) => id == null || id === false || id === '
 
 // Configuration is shared even when older ORM versions stamped it with company 1.
 // Accounting configuration belongs to its company; other configuration is readable across companies.
-export const COMPANY_CONFIG = new Set(['account.tax', 'account.payment.term', 'account.fiscal.position', 'account.cash.rounding', 'account.analytic.account']);
+export const COMPANY_CONFIG = new Set(['account.tax', 'account.payment.term', 'account.fiscal.position', 'account.cash.rounding', 'account.analytic.account', 'mail.template']);
 export const CONFIG_MODELS = new Set(['account.tax', 'uom.category', 'uom.uom', 'product.packaging', 'account.payment.term', 'account.fiscal.position', 'delivery.carrier', 'crm.team', 'hr.payroll.structure', 'hr.payslip.input.type', 'product.public.category',
   'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.cash.rounding', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'res.partner.category', 'res.partner.industry', 'mail.activity.type', 'mail.template', 'sms.template', 'account.return.audit.cycle']);
 // Mirrors the ORM's shared master data (see orm.js SHARED_MODELS): only these may have no company.

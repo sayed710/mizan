@@ -9,7 +9,7 @@ import { deferredReport, generalLedger } from '../models/reports.js';
 import { deferredSettings, generateGroupedEntries } from '../models/deferred.js';
 import { FollowUpBatchResultModal, FollowUpWizard, runBatchFollowUpsAction } from './FollowUpLetter.jsx';
 import { Wizard } from './Wizard.jsx';
-import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpLevel, followUpReportData, followUpText, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, returnCompanies, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
+import { agedBalance, agedReportDate, analyticActualLines, analyticActuals, analyticReportAmount, BUCKETS, followUpEmail, followUpLevel, followUpReportData, isPartnerFollowUpPostponed, levelChannel, levelChannels, logManualFollowUp, openManualFollowUp, postponeFollowUp, postponeFollowUpWizardSpec, resolveAgedAsOfDate, returnCompanies, taxesByGrid, taxesByTax, taxItemKey, taxReport, unpostponeFollowUp } from '../models/finance.js';
 import { AgedDetailRow } from './aged-detail-row.js';
 import { budgetReport, filterReportBudgets, groupBudgetReportEntries, rootPlanMap, rootAnalyticPlans } from '../models/analyticplus.js';
 import { addressLines, currentCompany, documentCompany } from '../models/company.js';
@@ -812,11 +812,12 @@ function FollowUpActions({ db, reminder, companyId, at = today(), onPostpone = n
   const confirmChannel = isDual && email ? 'email' : manualChannel;
   const postponed = isPartnerFollowUpPostponed(db, partner, companyId, liveAt);
   const pendingLetter = Boolean(partner?.followup_lines?.find((l) => l.company_id === companyId)?.followup_pending_letter);
+  const mailDraft = email ? followUpEmail(db, reminder, lvl, partner) : null;
 
   return <>
     <button type="button" className="btn sm" onClick={() => setOpen(true)}>{t('Send')}</button>{' '}
     {open && <FollowUpWizard partnerId={reminder.partner_id} companyId={companyId} onClose={() => setOpen(false)} />}
-    {email && <><a className="btn sm" href={`mailto:${email}?subject=${encodeURIComponent(t('Payment reminder'))}&body=${encodeURIComponent(followUpText(db, reminder))}`}
+    {mailDraft && <><a className="btn sm" href={`mailto:${mailDraft.to}?subject=${encodeURIComponent(mailDraft.subject)}&body=${encodeURIComponent(mailDraft.text)}`}
       onClick={() => commit(openManualFollowUp(getDb(), reminder.partner_id, liveAt, { scope: getDb(), companyId }))}>{t('Open Reminder in Mail App')}</a>{' '}</>}
     {(confirmChannel !== 'email' || email) &&
       <button type="button" className="btn sm" onClick={() => commit(logManualFollowUp(getDb(), reminder.partner_id, liveAt, { scope: getDb(), companyId, channel: confirmChannel }))}>{t('Confirm Sent')}</button>}
