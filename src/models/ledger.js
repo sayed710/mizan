@@ -1941,12 +1941,12 @@ function isInstallmentGroupSettled(db, move, startLocal, startIndex) {
       for (const srcKey of cur.local.sourcesByIndex.get(cur.index) ?? []) {
         if (!visitedSources.has(srcKey)) {
           visitedSources.add(srcKey);
-          queue.push({ kind: 'source', srcKey });
+          queue.push({ kind: 'source', srcKey, fromMoveId: cur.move.id });
         }
       }
       continue;
     }
-    const { srcKey } = cur;
+    const { srcKey, fromMoveId } = cur;
     if (!srcKey.startsWith('move:')) continue;
     const srcMoveId = Number(srcKey.slice(5));
     const srcPay = payments.get(srcMoveId);
@@ -1955,8 +1955,20 @@ function isInstallmentGroupSettled(db, move, startLocal, startIndex) {
     const hasSplitExcessLine = (srcMove?.line_ids ?? []).some((l) => l.name === 'Outstanding credit');
     if (srcPay && !hasSplitExcessLine && Number(srcPay.unapplied) > 1e-9) return false;
     if (DOCUMENT_TYPES.includes(srcMove?.move_type)) {
-      const srcRes = models['account.move'].fields.amount_residual.compute(srcMove, db);
-      if (srcRes == null || srcRes > 1e-9) return false;
+      const srcLocal = localInstallmentSettlement(db, srcMove);
+      const fromKey = fromMoveId != null ? `move:${fromMoveId}` : null;
+      const touchedSelf = fromKey ? srcLocal.indicesBySource.get(fromKey) : null;
+      if (touchedSelf?.size) {
+        for (const selfIdx of touchedSelf) {
+          const selfKey = `${srcMove.id}:${selfIdx}`;
+          if (!visitedInstallments.has(selfKey)) {
+            visitedInstallments.add(selfKey);
+            queue.push({ kind: 'installment', move: srcMove, local: srcLocal, index: selfIdx });
+          }
+        }
+      } else if (srcLocal.docResidual == null || srcLocal.docResidual > 1e-9) {
+        return false;
+      }
     }
     for (const { invoice: otherInv, row } of applications.get(srcMoveId) ?? []) {
       if (row.reversed || row.unapplied || !DOCUMENT_TYPES.includes(otherInv?.move_type)) continue;
@@ -2037,10 +2049,13 @@ function computeReconciledItems(db, move, index) {
         if (document) {
           reconciled = fullyReconciledByIndex.get(indexNumber) ?? (docResidual === 0);
         } else if (payment) {
-          reconciled = applications.some(({ invoice, row }) => invoice.partner_id === line.partner_id
-            && (invoice.company_id ?? 1) === (move.company_id ?? 1)
-            && (invoice.line_ids ?? []).some((item) => item.account_id === line.account_id)
-            && (row.reversed || !payment?.unapplied));
+          reconciled = payment.state !== 'reversed' && matchedInfo?.hasAnyLink
+            ? (!isCurrencyZero(matchedInfo.absBal, ownCurrency)
+              && (matchedInfo.matchedTotal >= matchedInfo.absBal || isCurrencyZero(matchedInfo.absBal - matchedInfo.matchedTotal, ownCurrency)))
+            : applications.some(({ invoice, row }) => invoice.partner_id === line.partner_id
+              && (invoice.company_id ?? 1) === (move.company_id ?? 1)
+              && (invoice.line_ids ?? []).some((item) => item.account_id === line.account_id)
+              && (row.reversed || !payment?.unapplied));
         } else if (matchedInfo?.hasAnyLink) {
           reconciled = !isCurrencyZero(matchedInfo.absBal, ownCurrency)
             && (matchedInfo.matchedTotal >= matchedInfo.absBal || isCurrencyZero(matchedInfo.absBal - matchedInfo.matchedTotal, ownCurrency));
@@ -2070,11 +2085,6 @@ function computeReconciledItems(db, move, index) {
       } else if (document && counterpart && remainingByIndex.has(indexNumber)) {
         const lineDoc = docLineTotal(line);
         ({ amount_residual, amount_residual_currency } = scaleResidual(line, amount_residual, amount_residual_currency, lineDoc > 1e-9 ? remainingByIndex.get(indexNumber) / lineDoc : 0));
-      } else if (posted && !document && payment?.unapplied != null && counterpart && Math.abs(amount_residual) > 1e-9) {
-        // The payment's unapplied amount is open once, shared across its counterpart lines in order.
-        const share = Math.min(unappliedLeft, Math.abs(amount_residual));
-        unappliedLeft -= share;
-        ({ amount_residual, amount_residual_currency } = scaleResidual(line, amount_residual, amount_residual_currency, share / Math.abs(amount_residual)));
       } else if (posted && (!document || line.display_type === 'cogs') && matchedInfo?.hasAnyLink && matchedInfo.absBal > 1e-9) {
         const remaining = Math.max(0, roundOwn(matchedInfo.absBal - matchedInfo.matchedTotal));
         const sign = amount_residual >= 0 ? 1 : -1;
@@ -2089,6 +2099,12 @@ function computeReconciledItems(db, move, index) {
         } else {
           ({ amount_residual, amount_residual_currency } = scaleResidual(line, amount_residual, amount_residual_currency, remaining / matchedInfo.absBal));
         }
+      } else if (posted && !document && payment?.unapplied != null && counterpart && Math.abs(amount_residual) > 1e-9
+        && (applications.length > 0 || Boolean(payment.destination_account_id || payment.destination_account_code || payment.is_tax_payment || payment.return_id))) {
+        // The payment's unapplied amount is open once, shared across its counterpart lines in order.
+        const share = Math.min(unappliedLeft, Math.abs(amount_residual));
+        unappliedLeft -= share;
+        ({ amount_residual, amount_residual_currency } = scaleResidual(line, amount_residual, amount_residual_currency, share / Math.abs(amount_residual)));
       }
     }
     return { ...line, reconciled, amount_residual, amount_residual_currency };

@@ -20,11 +20,13 @@ export function indexGlMatchings(db) {
     if (!byMove.has(a)) byMove.set(a, new Set());
     byMove.get(a).add(b);
   };
+  const moveById = new Map((db.records['account.move'] ?? []).map((m) => [m.id, m]));
   for (const g of db.records['account.partial.reconcile'] ?? []) {
     if (!g || g.active === false || g.reversed || !(Number(g.amount) > 0)) continue;
-    const debitMove = read(db, 'account.move', g.debit_move_id);
-    const creditMove = read(db, 'account.move', g.credit_move_id);
-    if (debitMove?.state !== 'posted' || creditMove?.state !== 'posted') continue;
+    const debitMove = moveById.get(g.debit_move_id);
+    const creditMove = moveById.get(g.credit_move_id);
+    if (!debitMove || debitMove.active === false || debitMove.state !== 'posted') continue;
+    if (!creditMove || creditMove.active === false || creditMove.state !== 'posted') continue;
     activeIds.add(g.id);
     links.push(g);
     addLine(lineKey(g.debit_move_id, g.debit_line_index), g);

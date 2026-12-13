@@ -259,7 +259,8 @@ test('Case 2: Guards: cross-company, different accounts, non-reconcilable, draft
 
   // 4e. Mixed currency (USD vs EUR): matches on company currency with proportional foreign residual
   const mixedDb = reconcileLedgerItems(db, [itemSelection(db, move1.id, ar), itemSelection(db, eurMove.id, ar)], { date: '2026-04-01' });
-  const mixedPartials = (mixedDb.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
+  const mixedPartials = (mixedDb.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(mixedPartials.length, 1);
   assert.equal(mixedPartials[0].amount, 100);
   assert.equal(mixedPartials[0].debit_amount_currency, null);
