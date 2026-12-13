@@ -572,7 +572,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                     <td key={k} className={isNumeric(f) ? 'num' : ''}>
                       {f.hideWhen?.(cellRec, db)
                         ? null
-                        : readonly
+                        // A column can be shown without an input inside an editable table (for example a generated entry);
+                        // it stays an ordinary field for the server, unlike `readonly`.
+                        : readonly || f.displayOnly === true
                           ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : (rateText ?? display(db, f, cellVal, cellRec)))
                           : <><FieldInput db={db} field={f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
                     </td>
