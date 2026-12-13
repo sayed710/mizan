@@ -5196,6 +5196,8 @@ const ar = {
   'Cycle name is required': 'اسم الدورة مطلوب',
   'Cycle code is required': 'رمز الدورة مطلوب',
   'Audit cycle code must be unique': 'يجب أن يكون رمز دورة التدقيق فريداً',
+  'Kind Reminder': 'تذكير لطيف',
+  'Second Reminder': 'تذكير ثانٍ',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

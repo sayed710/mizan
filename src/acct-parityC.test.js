@@ -43,9 +43,6 @@ const ODOO_ROLE = {
 // creates an invoice-date deferral entry (2026-01-10, 1200) moving it to deferred revenue (230100); Mizan books
 // the deferred invoice line directly to deferred_revenue (212000, src/models/ledger.js:438) and generates only the
 // 12 monthly recognition entries (src/models/deferred.js:320-348).
-// Known difference (C6): Odoo seeds 3 follow-up levels (7, 15, 30 days after) linked to mail templates ('Kind Reminder',
-// 'Second Reminder', 'Last Reminder'); Mizan seeds 2 levels (15 and 30 days after) with inline message text and no
-// linked mail templates (src/seed.js:464-465).
 // Known difference (C7): Odoo 20 removed stock.valuation.layer and stock interim accounts, posting no entries on receipt
 // or delivery (receipt_and_delivery_entries: []), crediting stock valuation (120100) directly on invoice COGS and
 // debiting it on vendor bills, and creating a draft stock closing entry under real_time valuation. Mizan retains
@@ -283,15 +280,18 @@ test('parity C5: analytic distribution splits invoice and bill with rounding rem
   assert.deepEqual(sorted(actual), sorted(expected));
 });
 
-test('parity C6: seeded 15-day and 30-day follow-up levels match Odoo configuration fields', () => {
+test('parity C6: seeded follow-up levels and linked mail templates match Odoo', () => {
   const db = seed();
   const levels = search(db, 'account.followup.level')
     .sort((a, b) => a.delay - b.delay)
-    .map((l) => ({ delay: l.display_delay, timing: l.reminder_timing, send_email: l.send_email, send_sms: l.send_sms }));
-  const expected15And30 = BATCH_C.C6.followup_levels
-    .slice(1)
-    .map(({ delay, timing, send_email, send_sms }) => ({ delay, timing, send_email, send_sms }));
-  assert.deepEqual(levels, expected15And30);
+    .map((l) => ({
+      delay: l.display_delay,
+      timing: l.reminder_timing,
+      template: l.mail_template_id ? read(db, 'mail.template', l.mail_template_id)?.name ?? null : null,
+      send_email: l.send_email,
+      send_sms: l.send_sms,
+    }));
+  assert.deepEqual(levels, BATCH_C.C6.followup_levels);
 });
 
 test('parity C7: storable inventory flow matches Odoo net balances per role and invoice AR/income/COGS-expense', () => {

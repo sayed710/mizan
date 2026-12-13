@@ -19,8 +19,8 @@ test('manual reminders record the actual level and channel separately per compan
     invoices.push(invoice.id);
   }
   const levels = search(db, 'account.followup.level');
-  const first = levels.find((level) => level.delay === 15);
-  const second = levels.find((level) => level.delay === 30);
+  const first = levels.find((level) => level.delay === 15 && level.company_id === 1);
+  const second = levels.find((level) => level.delay === 30 && level.company_id === branch.id);
   db = logManualFollowUp(db, partner.id, '2026-03-01', { companyId: 1, channel: 'phone' });
   db = logManualFollowUp(db, partner.id, '2026-03-01', { companyId: branch.id, channel: 'email' });
   const contact = read(db, 'res.partner', partner.id);

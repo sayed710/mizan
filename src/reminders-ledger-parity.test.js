@@ -276,7 +276,7 @@ test('signed delay derivation, display name, groupLabel, and migration 47', asyn
 
   let db = seed();
   const seedLevels = search(db, 'account.followup.level');
-  assert.deepEqual(seedLevels.map((l) => l.display_name), ['15 days after', '30 days after']);
+  assert.deepEqual(seedLevels.map((l) => l.display_name), ['7 days after', '15 days after', '30 days after']);
   assert.equal(seedLevels[0].name, undefined);
 
   const before = create(db, 'account.followup.level', { display_delay: 7, reminder_timing: 'before' });
@@ -303,9 +303,9 @@ test('signed delay derivation, display name, groupLabel, and migration 47', asyn
       ],
     },
   };
-  assert.equal(SCHEMA_VERSION, 105);
+  assert.equal(SCHEMA_VERSION, 106);
   const migrated = migrate(legacy);
-  assert.equal(migrated.schema_version, 105);
+  assert.equal(migrated.schema_version, 106);
   const mLevels = search(migrated, 'account.followup.level');
   assert.deepEqual(mLevels.map((l) => ({
     id: l.id,

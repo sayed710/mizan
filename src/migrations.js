@@ -28,7 +28,7 @@ import { today, validDate } from './models/common.js';
 import { CHART, isLiquidityJournal, journalId, STOCK_CHART_ROLES } from './models/ledger.js';
 import { INCOTERMS_2020 } from './models/accounting.js';
 import { migrateLegacyRentalBilling } from './models/rentalbilling.js';
-import { followUpSignedDelay, returnTaxLock } from './models/finance.js';
+import { followUpSignedDelay, migrateDefaultFollowUpLevels, returnTaxLock } from './models/finance.js';
 import { defaultCashFlowActivity } from './models/reports.js';
 import { normalizeReconcileRule } from './models/reconcile.js';
 import { ensureStatementReports, migrateStatementGrowthDirections } from './models/statementReports.js';
@@ -3046,6 +3046,7 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
   const enabled = companies.filter((company) => company.anglo_saxon_accounting && !(db.records['res.company'] ?? []).find((before) => before.id === company.id)?.anglo_saxon_accounting);
   return { ...db, records: enableDeliveredInterimReconciliation({ ...db.records, 'res.company': companies }, enabled) };
 } });
+MIGRATIONS.push({ version: 106, name: 'followup-levels-and-mail-templates', up: migrateDefaultFollowUpLevels });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

@@ -333,6 +333,7 @@ test('Finding 4: SMS-only follow-up level renders Confirm Sent without email and
 
 test('Finding 5: account.followup.level form exposes editable email message field and preserves stored message', async () => {
   let db = seed();
+  db = { ...db, records: { ...db.records, 'account.followup.level': [] } };
   const lvlRes = create(db, 'account.followup.level', {
     display_delay: 7,
     reminder_timing: 'after',
