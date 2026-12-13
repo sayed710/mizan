@@ -99,7 +99,7 @@ const sideRows = (invoiceRows, refundRows, side) => {
 };
 
 /** FTA tax code from the structure of one tax: use, rate, and the VAT201 grids on its repartition rows. */
-function classifyTaxEvidence(db, { typeTaxUse, amount, amountType, priceIncluded, label, rows }) {
+function classifyTaxEvidence(db, { typeTaxUse, amount, amountType, priceIncluded, label, category, rows }) {
   if (typeTaxUse === 'purchase' && amountType === 'division' && amount === 100 && priceIncluded) {
     return UAE_TAX_SPECS.find((s) => s.type_tax_use === 'purchase' && s.amount_type === 'division' && s.amount === 100)?.taxCode ?? 'IM';
   }
@@ -127,6 +127,10 @@ function classifyTaxEvidence(db, { typeTaxUse, amount, amountType, priceIncluded
     const specTaxKey = sortedKey(spec.tax.map(([factor, , box]) => `${factor}|${box ?? ''}`));
     if (baseKey === specBaseKey && taxKey === specTaxKey) return spec.taxCode;
   }
+  // Grid-less taxes (0% and exempt purchases, out of scope) share one structure; their stored category tells them apart.
+  const declared = category && UAE_TAX_SPECS.find((spec) => spec.type_tax_use === typeTaxUse && spec.taxCategory === category
+    && (spec.amount_type ?? 'percent') === amountType && spec.amount === amount && !spec.base.length && spec.tax.every(([, , box]) => !box));
+  if (declared) return declared.taxCode;
 
   if (typeTaxUse === 'sale' && amount === 0) return 'OS';
   if (typeTaxUse === 'purchase' && amount === 0) {
@@ -162,6 +166,7 @@ export function uaeTaxCode(db, taxOrId, { side = 'invoice', seen = new Set() } =
     amountType: tax.amount_type ?? 'percent',
     priceIncluded: tax.price_include_override === 'tax_included' || Boolean(tax.price_include),
     label: tax.invoice_label,
+    category: tax.uae_tax_category,
     rows: sideRows(tax.invoice_repartition_line_ids, tax.refund_repartition_line_ids, side),
   });
 }
@@ -173,6 +178,7 @@ const componentTaxCode = (db, component, typeTaxUse, side) => classifyTaxEvidenc
   amountType: component.tax_type ?? 'percent',
   priceIncluded: Boolean(component.tax_include),
   label: component.tax_invoice_label,
+  category: component.tax_uae_category ?? (component.tax_id != null ? read(db, 'account.tax', component.tax_id)?.uae_tax_category : null),
   rows: sideRows(component.invoice_repartition_line_ids, component.refund_repartition_line_ids, side),
 });
 

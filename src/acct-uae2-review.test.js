@@ -437,3 +437,18 @@ test('FAF review 3.1: Accounting-only users get retail orders for the audit file
   const retail = redactForApps(withNote, ['accounting', 'pos']);
   assert.ok(retail.messages.some((m) => m.id === 999001), 'Point of Sale users keep the chatter');
 });
+
+test('FAF review 3.2: a relabeled exempt purchase tax still exports as EX', () => {
+  const ctx = uaeSetup();
+  const exempt = ctx.tax('purchase', '0% EXT');
+  ctx.db = write(ctx.db, 'account.tax', exempt, { invoice_label: 'No VAT' });
+  const id = postDoc(ctx, 'in_invoice', ctx.p.vendAE, '2026-01-12', [{ name: 'Rent', price_unit: 500, taxId: exempt }]);
+  const rows = buildUaeAuditFile(ctx.db, period(ctx)).purchaseListing.filter((r) => r.TransactionID === String(id));
+  assert.deepEqual(rows.map((r) => r.TaxCode), ['EX']);
+  assert.equal(uaeTaxCode(ctx.db, ctx.tax('purchase', '0%')), 'ZR', 'the zero-rated purchase tax keeps ZR');
+});
+
+test('FAF review 3.3: tax agency and agent fields are administrator-only in the form', () => {
+  for (const f of ['tax_agency_name', 'tan', 'tax_agent_name', 'taan']) assert.equal(models['res.company'].fields[f].adminOnly, true, f);
+  assert.notEqual(models['res.company'].fields.name_ar.adminOnly, true);
+});
