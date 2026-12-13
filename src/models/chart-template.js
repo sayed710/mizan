@@ -333,6 +333,9 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
             patch.fiscal_position_ids = nextFps;
           }
         }
+        if (Object.hasOwn(vals, 'uae_tax_category') && existing.uae_tax_category !== vals.uae_tax_category) {
+          patch.uae_tax_category = vals.uae_tax_category;
+        }
         if (Object.keys(patch).length) db = write(db, 'account.tax', existing.id, patch);
         return existing.id;
       }
@@ -547,6 +550,7 @@ function installUaeTaxes(cfg, { db, add, writeRec, tax, installedByCode, company
       : {};
     ids[`${spec.type_tax_use}|${spec.name}`] = tax(spec.name, spec.type_tax_use, spec.amount, null, {
       invoice_label: spec.label, invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows, ...exportMap,
+      ...(spec.taxCategory ? { uae_tax_category: spec.taxCategory } : {}),
       ...(spec.amount_type ? { amount_type: spec.amount_type } : {}),
       ...(spec.priceIncluded ? { price_include_override: 'tax_included', include_base_amount: true } : {}),
     });
