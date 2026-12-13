@@ -279,6 +279,10 @@ const patterns = {
   'ETA submission failed (HTTP {1}): {2}': 'فشل إرسال مصلحة الضرائب (HTTP {1}): {2}',
   'Cannot submit to ETA:\n{1}': 'تعذر الإرسال إلى مصلحة الضرائب:\n{1}',
   'ETA rejected the document: {1}': 'رفضت مصلحة الضرائب المستند: {1}',
+  '{1} failed: {2}': 'فشل {1}: {2}',
+  '{1} failed (HTTP {2}): {3}': 'فشل {1} (HTTP {2}): {3}',
+  '{1} failed: invalid JSON response': 'فشل {1}: استجابة JSON غير صالحة',
+  '{1} failed (HTTP 401): Unauthorized': 'فشل {1} (HTTP 401): غير مصرح',
   'ETA validation failed: {1}': 'فشل التحقق لدى مصلحة الضرائب: {1}',
   'ETA lookup failed: {1}': 'فشل البحث لدى مصلحة الضرائب: {1}',
   'ETA lookup failed (HTTP {1}): {2}': 'فشل البحث لدى مصلحة الضرائب (HTTP {1}): {2}',
@@ -303,7 +307,7 @@ const words = {
   'interest expense account': 'حساب مصروف الفوائد', 'rental deposit': 'تأمين الإيجار', 'withheld deposit income': 'إيراد التأمين المحتجز',
   'recognition account on the source line': 'حساب الاعتراف على البند المصدر',
   'tax payable account': 'حساب الضريبة المستحقة', 'tax receivable account': 'حساب الضريبة المستردة',
-  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني', eta: 'مصلحة الضرائب',
+  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني', eta: 'مصلحة الضرائب', 'ETA lookup': 'البحث لدى مصلحة الضرائب', 'ETA status check': 'التحقق من الحالة لدى مصلحة الضرائب', 'network error': 'خطأ في الشبكة',
   signature: 'توقيع', text: 'نص', date: 'تاريخ', checkbox: 'مربع اختيار', signer: 'الموقّع', 'reset to draft': 'إعادة للمسودة',
 };
 
