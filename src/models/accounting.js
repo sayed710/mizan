@@ -2077,7 +2077,10 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   const groups = rawTaxGroups.map((g) => ({ ...g, account: configuredAccount(db, g.account_id, r.company_id, 'tax repartition', g.tax_name || 'the tax', { allowArchived: true }) }));
   // The posted transition line combines repartition accounts. Allocate its actual amount back to
   // the release accounts, preserving each child, originator and tag bucket independently.
-  // The tax guard keeps a transition account from changing while it still holds unpaid tax.
+  // Unpaid tax sits on the account the document was posted with: its cash basis tax lines carry no tax side.
+  // Releases clear that account even if the tax's transition account changed since (Odoo releases the posted lines).
+  const postedTransition = (taxId) => (r.line_ids ?? []).find((line) => line.tax_name && !line.tax_side && line.tax_id === taxId)?.account_id
+    ?? cashBasisTransitionAccount(db, taxId, r.company_id, { allowArchived: true });
   const bucket = (item) => JSON.stringify([item.tax_id ?? null, item.group_tax_id ?? null, [...(item.tax_tag_ids ?? [])].sort((a, b) => a - b)]);
   const buckets = new Map();
   for (const group of groups) {
@@ -2086,7 +2089,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
     buckets.get(key).push(group);
   }
   for (const [key, entries] of buckets) {
-    const transition = cashBasisTransitionAccount(db, entries[0].tax_id, r.company_id, { allowArchived: true });
+    const transition = postedTransition(entries[0].tax_id);
     const posted = (r.line_ids ?? []).filter((line) => line.account_id === transition && line.tax_name && bucket(line) === key);
     if (!posted.length) continue;
     const target = companyRound(posted.reduce((sum, line) => sum + ((sale !== refund) ? 1 : -1) * ((Number(line.credit) || 0) - (Number(line.debit) || 0)), 0));
@@ -2145,7 +2148,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   // The released tax lands on the tax account tagged with its tax and base, so the return counts it when paid.
   const lines = due.flatMap(({ account, amount, base, tax_id, group_tax_id, tax_name, tax_tag_ids, use_in_tax_closing }) => {
     // The base is signed independently of the tax amount, including reversals and refunds.
-    const transition = cashBasisTransitionAccount(db, tax_id, r.company_id, { allowArchived: true });
+    const transition = postedTransition(tax_id);
     const tax = { account_id: account, partner_id: r.partner_id, name: tax_name, tax_id, group_tax_id: group_tax_id ?? null, tax_name, tax_tag_ids, tax_grid_release: true, tax_base: refund ? -base : base, tax_base_signed: true, tax_side: sale ? 'sale' : 'purchase', use_in_tax_closing: use_in_tax_closing === true };
     const value = Math.abs(amount);
     return ((sale !== refund) === (share > 0)) !== (amount < 0)
@@ -2155,7 +2158,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   const remainingLegacyByTag = final ? new Map(released.legacyTagBases) : null;
   const dueBases = final
     ? baseGroups.flatMap((bg) => {
-        const baseAccount = bg.account_id ?? (bg.tax_id ? cashBasisTransitionAccount(db, bg.tax_id, r.company_id, { allowArchived: true }) : null);
+        const baseAccount = bg.account_id ?? (bg.tax_id ? postedTransition(bg.tax_id) : null);
         const byAmount = new Map();
         for (const tagId of bg.tax_tag_ids ?? []) {
           const priorGrid = released.bases.get(`${baseAccount}:${tagId}`) ?? 0;
@@ -2175,7 +2178,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
         return [...byAmount.entries()].map(([base, tax_tag_ids]) => ({ ...bg, account_id: baseAccount, tax_tag_ids, base }));
       })
     : baseGroups.map((bg) => {
-        const baseAccount = bg.account_id ?? (bg.tax_id ? cashBasisTransitionAccount(db, bg.tax_id, r.company_id, { allowArchived: true }) : null);
+        const baseAccount = bg.account_id ?? (bg.tax_id ? postedTransition(bg.tax_id) : null);
         return { ...bg, account_id: baseAccount, base: companyRound(bg.base * share) };
       }).filter((bg) => bg.base);
   if (!lines.length && !dueBases.length) return { db, id: null };

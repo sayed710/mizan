@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
-import { postMove, registerPayment } from './models/accounting.js';
+import { payMove, postMove } from './models/accounting.js';
+import { taxReport } from './models/finance.js';
+import { reversePayment } from './models/pay.js';
 import { seed } from './seed.js';
 
-const BLOCKED = /transition account still holds unpaid cash basis tax/;
+const DECEMBER = { from: '2026-12-01', to: '2026-12-31', company_id: 1 };
 
 function cashBasisInvoice() {
   let db = seed();
@@ -17,19 +19,51 @@ function cashBasisInvoice() {
   );
   const inv = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_date: '2026-12-01', date: '2026-12-01', company_id: 1, invoice_line_ids: [line] });
   db = postMove(inv.db, inv.id);
-  return { db, tax, spare: spare.id, invoice: inv.id };
+  return { db, tax, old: tax.cash_basis_transition_account_id, spare: spare.id, invoice: inv.id };
 }
 
-test('a cash basis tax keeps its transition account while unpaid tax sits on it', () => {
-  const { db, tax, spare } = cashBasisInvoice();
-  assert.throws(() => write(db, 'account.tax', tax.id, { cash_basis_transition_account_id: spare }), BLOCKED);
+const balance = (db, accountId) => Math.round(search(db, 'account.move').filter((m) => m.state === 'posted')
+  .flatMap((m) => m.line_ids ?? []).filter((l) => l.account_id === accountId)
+  .reduce((sum, l) => sum + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0) * 100) / 100;
+
+const pay = (db, invoice, amount, date) => payMove(db, invoice, amount, date);
+
+test('a payment after the transition account changed clears the account the invoice was posted to', () => {
+  const { db: posted, tax, old, spare, invoice } = cashBasisInvoice();
+  const unpaid = balance(posted, old);
+  assert.ok(unpaid < 0, 'the unpaid tax sits on the original transition account');
+  const switched = write(posted, 'account.tax', tax.id, { cash_basis_transition_account_id: spare });
+  const total = read(switched, 'account.move', invoice).amount_total;
+  const db = pay(switched, invoice, total, '2026-12-05');
+  assert.equal(balance(db, old), 0);
+  assert.equal(balance(db, spare), 0);
 });
 
-test('once the invoice is paid its transition account is clear and can change', () => {
+test('the tax report does not move when the transition account changes', () => {
   const { db: posted, tax, spare, invoice } = cashBasisInvoice();
-  const bank = search(posted, 'account.journal').find((j) => j.type === 'bank' && (j.company_id ?? 1) === 1);
-  const paid = registerPayment(posted, read(posted, 'account.move', invoice), { amount: '1140', date: '2026-12-05', journal_id: bank.id });
-  const db = paid.db ?? paid;
-  const changed = write(db, 'account.tax', tax.id, { cash_basis_transition_account_id: spare });
-  assert.equal(read(changed, 'account.tax', tax.id).cash_basis_transition_account_id, spare);
+  assert.equal(taxReport(posted, DECEMBER).output, 0, 'unpaid cash basis tax stays out of the return');
+  const switched = write(posted, 'account.tax', tax.id, { cash_basis_transition_account_id: spare });
+  assert.equal(taxReport(switched, DECEMBER).output, 0);
+  const total = read(switched, 'account.move', invoice).amount_total;
+  const paid = pay(switched, invoice, total, '2026-12-05');
+  const before = pay(posted, invoice, total, '2026-12-05');
+  assert.ok(taxReport(before, DECEMBER).output > 0);
+  assert.equal(taxReport(paid, DECEMBER).output, taxReport(before, DECEMBER).output, 'released once, no double count');
+});
+
+test('a payment reversed after the switch puts the tax back where it was released from', () => {
+  const { db: posted, tax, old, spare, invoice } = cashBasisInvoice();
+  const unpaid = balance(posted, old);
+  const total = read(posted, 'account.move', invoice).amount_total;
+  let db = pay(posted, invoice, total, '2026-12-05');
+  assert.equal(balance(db, old), 0);
+  db = write(db, 'account.tax', tax.id, { cash_basis_transition_account_id: spare });
+  const payment = search(db, 'account.payment').find((p) => p.invoice_id === invoice && p.state === 'posted');
+  db = reversePayment(db, payment, '2026-12-06');
+  assert.equal(balance(db, old), unpaid, 'the reversal restores the unpaid tax on the original account');
+  assert.equal(balance(db, spare), 0);
+  db = pay(db, invoice, total, '2026-12-07');
+  assert.equal(balance(db, old), 0);
+  assert.equal(balance(db, spare), 0);
+  assert.equal(taxReport(db, DECEMBER).output, taxReport(pay(posted, invoice, total, '2026-12-05'), DECEMBER).output);
 });
