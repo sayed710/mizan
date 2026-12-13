@@ -67,3 +67,13 @@ test('a payment reversed after the switch puts the tax back where it was release
   assert.equal(balance(db, spare), 0);
   assert.equal(taxReport(db, DECEMBER).output, taxReport(pay(posted, invoice, total, '2026-12-05'), DECEMBER).output);
 });
+
+test('a historical invoice tax line without a tax side still counts on its document side', () => {
+  let db = seed();
+  const income = search(db, 'account.account').find((a) => a.account_type === 'income' && (a.company_id ?? 1) === 1);
+  const journal = search(db, 'account.journal').find((j) => j.type === 'sale' && (j.company_id ?? 1) === 1);
+  const id = Math.max(0, ...search(db, 'account.move').map((m) => m.id)) + 1;
+  db = { ...db, records: { ...db.records, 'account.move': [...db.records['account.move'], { id, name: 'INV/LEGACY/1', move_type: 'out_invoice', state: 'posted', company_id: 1, journal_id: journal.id, date: '2026-12-02', invoice_date: '2026-12-02',
+    line_ids: [{ account_id: income.id, debit: 0, credit: 7, tax_name: 'Historical VAT', tax_base: 100 }, { account_id: income.id, debit: 7, credit: 0 }] }] } };
+  assert.equal(taxReport(db, DECEMBER).output, 7);
+});

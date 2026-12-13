@@ -38,7 +38,7 @@ import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
 import { inventoryClosingMoveError, stockClosingAccountError } from './inventory-closing-guard.js';
-import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, computeLineTaxes, entryTaxRepartitionSide, expandTaxIdsWithGroup, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
+import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, postedCashBasis, computeLineTaxes, entryTaxRepartitionSide, expandTaxIdsWithGroup, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
@@ -2079,7 +2079,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   // the release accounts, preserving each child, originator and tag bucket independently.
   // Unpaid tax sits on the account the document was posted with: its cash basis tax lines carry no tax side.
   // Releases clear that account even if the tax's transition account changed since (Odoo releases the posted lines).
-  const postedTransition = (taxId) => (r.line_ids ?? []).find((line) => line.tax_name && !line.tax_side && line.tax_id === taxId)?.account_id
+  const postedTransition = (taxId) => (postedCashBasis(r, taxId) ? (r.line_ids ?? []).find((line) => line.tax_name && !line.tax_side && line.tax_id === taxId)?.account_id : null)
     ?? cashBasisTransitionAccount(db, taxId, r.company_id, { allowArchived: true });
   const bucket = (item) => JSON.stringify([item.tax_id ?? null, item.group_tax_id ?? null, [...(item.tax_tag_ids ?? [])].sort((a, b) => a - b)]);
   const buckets = new Map();
