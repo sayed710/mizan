@@ -295,7 +295,7 @@ export function withCompany(models) {
 // Accounting settings shown in General Settings are company controls and can only be changed by administrators over sync.
 const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
-  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
+  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
   'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
   'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id', 'account_purchase_receipt_fiscal_position_id',
@@ -800,6 +800,9 @@ function onCompanyCreate(db, after, before, vals) {
   return ensureFollowUpLevels(next, after.id);
 }
 
+/** UAE-only company fields (FTA Audit File): shown when the company uses the UAE chart or VAT return. */
+const notUaeCompany = (r) => !(r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat');
+
 /** Create a company and its shared contact, inheriting the parent's currency. */
 export function createCompany(db, vals, legacyMain = false) {
   if (!vals.name?.trim()) throw new Error('Company name is required');
@@ -1152,6 +1155,11 @@ export const companyModels = {
       tax_lock_date: { type: 'date', label: 'Tax Return Lock Date', tracking: true },
       hard_lock_date: { type: 'date', label: 'Hard Lock Date', readonly: true, tracking: true },
       vat: { type: 'char', label: 'Tax ID' }, street: { type: 'char', label: 'Street' },
+      name_ar: { type: 'char', label: 'Arabic Name', hideWhen: notUaeCompany },
+      tax_agency_name: { type: 'char', adminOnly: true, label: 'Tax Agency Name', hideWhen: notUaeCompany },
+      tan: { type: 'char', adminOnly: true, label: 'Tax Agency Number (TAN)', hideWhen: notUaeCompany },
+      tax_agent_name: { type: 'char', adminOnly: true, label: 'Tax Agent Name', hideWhen: notUaeCompany },
+      taan: { type: 'char', adminOnly: true, label: 'Tax Agent Approval Number (TAAN)', hideWhen: notUaeCompany },
       // PINT AE seller legal registration (IBT-030) and its type (BTAE-15) and issuing authority (BTAE-12).
       company_registry: { type: 'char', label: 'Company Registry' },
       pint_ae_legal_id_type: { type: 'selection', label: 'Registration Type (UAE)', options: [['TL', 'Commercial/Trade license'], ['EID', 'Emirates ID'], ['PAS', 'Passport'], ['CD', 'Cabinet decision']] },
@@ -1245,7 +1253,7 @@ export const companyModels = {
         return { db: postCompanyDeferrals(db, r.id, date) };
       } }],
       title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['inventory_valuation', 'inventory_period', 'account_stock_journal_id'], ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
-      tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'UAE E-Invoicing', when: (r) => r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat', fields: ['company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority', 'pint_ae_tin'] }, { label: 'Logo', fields: ['logo'] }],
+      tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'UAE Tax', when: (r) => !notUaeCompany(r), fields: ['name_ar', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan'] }, { label: 'UAE E-Invoicing', when: (r) => r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat', fields: ['company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority', 'pint_ae_tin'] }, { label: 'Logo', fields: ['logo'] }],
       smart: [{ label: 'Branches', model: 'res.company', field: 'parent_id' }], chatter: true,
     },
   },

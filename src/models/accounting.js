@@ -2797,6 +2797,7 @@ const invoiceLineField = {
     tax: { ...invoiceLineTaxPct, hidden: true },
     ...invoiceLineExtraBase,
     invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
+    permit_no: { type: 'char', label: 'Import Permit No', hidden: true },
     display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']] },
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
@@ -3349,6 +3350,8 @@ const lineItem = {
     discount_amount_currency: { type: 'monetary', label: 'Discount Amount Currency', hidden: true },
     discount_balance: { type: 'monetary', label: 'Discount Balance', currency: 'company', hidden: true },
     discount_percentage: { type: 'float', label: 'Discount Percentage', hidden: true },
+    // How the early-payment discount applied to tax when posted; the FTA Audit File reads it instead of the live term.
+    discount_tax_computation: { type: 'selection', label: 'Discount Tax Computation', hidden: true, readonly: true, options: [['included', 'On early payment'], ['excluded', 'Never'], ['mixed', 'Always (upon invoice)']] },
     blocked: { type: 'boolean', label: 'Blocked / In Dispute', hidden: true },
     invoice_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
@@ -7072,6 +7075,13 @@ export const accountingModels = {
       },
       invoice_date_due: { type: 'date', label: 'Due Date', tracking: true },
       invoice_origin: { type: 'char', label: 'Source Document', readonly: true },
+      permit_no: {
+        type: 'char',
+        label: 'Import Permit No',
+        readonly: (r) => r?.state !== 'draft',
+        // FTA Audit File PermitNo: purchase documents of UAE companies only.
+        hideWhen: (r, db) => !isPurchase(r) || !['ae', 'ae_vat'].some((v) => [read(db, 'res.company', r?.company_id ?? 1)?.chart_template, read(db, 'res.company', r?.company_id ?? 1)?.tax_return_template].includes(v)),
+      },
       // PINT AE credit note reason (AE-CreditReason, BTAE-03); every reason but VD needs the original invoice.
       pint_ae_credit_reason: {
         type: 'selection',
@@ -7880,7 +7890,7 @@ export const accountingModels = {
               {
                 title: 'Invoice',
                 fields: [
-                  ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
+                  ...(isPurchase(r) ? ['permit_no'] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
                   ...(r?.move_type === 'out_refund' ? ['pint_ae_credit_reason'] : []),

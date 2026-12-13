@@ -1166,6 +1166,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
         discount_amount_currency: discountDoc,
         discount_balance: discountCompany,
         discount_percentage: discountPercent,
+        discount_tax_computation: discountTaxComputation(term),
       } : {}),
     };
   });

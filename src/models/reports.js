@@ -191,9 +191,11 @@ export function trialBalance(db, { from, to, company_id, analyticAccountIds, inc
 }
 
 /** General ledger: accounts with opening balance, movements inside the period, and ending balance, optionally grouped by partner. */
-export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false, cashBasis = false } = {}) {
+export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false, cashBasis = false, includeClosing = false, currency = null } = {}) {
+  // Balances and totals round to `currency` when given (audit files), else to the report's two decimals.
+  const roundTo = currency ? (n) => roundCurrency(n, currency) : round;
   const mode = reportReviewMode({ reviewMode, includeUnposted });
-  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds);
+  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds);
   const opening = from ? trialOpeningItems(db, filterByAnalytic(journalItems(db, { to: from, company_id, reviewMode: mode, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds).filter((l) => l.date < from), from) : [];
 
   // Convert each item to the reporting currency once, then group by key in a single pass (large ledgers stay linear).
@@ -206,10 +208,10 @@ export function generalLedger(db, { from, to, company_id, analyticAccountIds, in
   const section = (lines, openingOf) => {
     const start = openingOf.reduce((sum, l) => sum + l.debit - l.credit, 0);
     let run = start;
-    const withBalance = lines.map((l) => { run += l.debit - l.credit; return { ...l, balance: round(run) }; });
+    const withBalance = lines.map((l) => { run += l.debit - l.credit; return { ...l, balance: roundTo(run) }; });
     const debit = lines.reduce((sum, l) => sum + l.debit, 0);
     const credit = lines.reduce((sum, l) => sum + l.credit, 0);
-    return { initial: round(start), debit: round(debit), credit: round(credit), end: round(start + debit - credit), lines: withBalance };
+    return { initial: roundTo(start), debit: roundTo(debit), credit: roundTo(credit), end: roundTo(start + debit - credit), lines: withBalance };
   };
 
   const accounts = [...new Set([...periodLines.keys(), ...openingLines.keys()])]
@@ -245,10 +247,10 @@ export function generalLedger(db, { from, to, company_id, analyticAccountIds, in
   return {
     rows: visibleRows,
     totals: {
-      initial: round(rows.reduce((sum, r) => sum + r.initial, 0)),
-      debit: round(rows.reduce((sum, r) => sum + r.debit, 0)),
-      credit: round(rows.reduce((sum, r) => sum + r.credit, 0)),
-      end: round(rows.reduce((sum, r) => sum + r.end, 0)),
+      initial: roundTo(rows.reduce((sum, r) => sum + r.initial, 0)),
+      debit: roundTo(rows.reduce((sum, r) => sum + r.debit, 0)),
+      credit: roundTo(rows.reduce((sum, r) => sum + r.credit, 0)),
+      end: roundTo(rows.reduce((sum, r) => sum + r.end, 0)),
     },
   };
 }
