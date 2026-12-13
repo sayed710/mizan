@@ -898,7 +898,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
-  'pint_ae_uuid', 'eta_uuid', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
+  'pint_ae_uuid', 'eta_uuid', 'eta_long_id', 'eta_submission_uuid', 'eta_error', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -7105,6 +7105,9 @@ export const accountingModels = {
       pint_ae_uuid: { type: 'char', label: 'E-Invoice UUID', readonly: true, copy: false, hideWhen: (r) => !r?.pint_ae_uuid },
       // UUID the Egyptian Tax Authority returned when it accepted the document; credit notes reference it.
       eta_uuid: { type: 'char', label: 'ETA UUID', readonly: true, tracking: true, copy: false, help: 'UUID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_long_id: { type: 'char', label: 'ETA Long ID', readonly: true, copy: false, help: 'Long ID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_submission_uuid: { type: 'char', label: 'ETA Submission UUID', readonly: true, copy: false, help: 'Submission UUID returned by the Egyptian Tax Authority', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_error: { type: 'text', label: 'ETA Error', readonly: true, copy: false, help: 'Rejection details returned by the Egyptian Tax Authority', hideWhen: (r, db) => !r?.eta_error || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
       // Issuer, receiver and activity code as ETA accepted them; credit notes must repeat them unchanged.
       eta_accepted_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       eta_exported_parties: { type: 'text', hidden: true, readonly: true, copy: false },
@@ -7844,6 +7847,7 @@ export const accountingModels = {
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
         { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
         { label: 'Download ETA JSON', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)), run: downloadEtaJson },
+        { label: 'Send to ETA', server: '/api/integrations/eta-submit', requires: 'eta', when: (r, db, user) => Boolean(db && user?.integrations?.eta && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && !r.eta_uuid && isEgyptCompany(db, r)) },
         {
           label: 'Record ETA Acceptance',
           when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)),
@@ -7913,6 +7917,9 @@ export const accountingModels = {
                   ...(r?.move_type === 'out_refund' ? ['pint_ae_credit_reason'] : []),
                   'pint_ae_uuid',
                   'eta_uuid',
+                  'eta_long_id',
+                  'eta_submission_uuid',
+                  'eta_error',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),

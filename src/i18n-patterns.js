@@ -270,6 +270,15 @@ const patterns = {
   'Tax {1} on line {2} does not book its full amount, which ETA cannot represent': 'الضريبة {1} في البند {2} لا تُسجَّل بكامل مبلغها، ولا يمكن تمثيل ذلك لدى مصلحة الضرائب',
   'VAT on line {1} must be computed on the net amount plus fees and table tax': 'يجب حساب ضريبة القيمة المضافة في البند {1} على الصافي مضافاً إليه الرسوم وضريبة الجدول',
   'The ETA total {1} does not match the posted receivable {2} (cash rounding and early payment discounts are not supported)': 'إجمالي مصلحة الضرائب {1} لا يطابق المستحق المرحّل {2} (تقريب النقدية وخصم السداد المبكر غير مدعومين)',
+  'ETA authentication failed: {1}': 'فشلت مصادقة مصلحة الضرائب: {1}',
+  'ETA authentication failed (HTTP {1})': 'فشلت مصادقة مصلحة الضرائب (HTTP {1})',
+  'ETA signing failed: {1}': 'فشل توقيع مصلحة الضرائب: {1}',
+  'ETA signing failed (HTTP {1})': 'فشل توقيع مصلحة الضرائب (HTTP {1})',
+  'ETA submission failed: {1}': 'فشل إرسال مصلحة الضرائب: {1}',
+  'ETA submission rejected (422 {1}). Retry-After: {2}': 'تم رفض الإرسال لدى مصلحة الضرائب (422 {1}). حاول بعد (Retry-After): {2}',
+  'ETA submission failed (HTTP {1}): {2}': 'فشل إرسال مصلحة الضرائب (HTTP {1}): {2}',
+  'Cannot submit to ETA:\n{1}': 'تعذر الإرسال إلى مصلحة الضرائب:\n{1}',
+  'ETA rejected the document: {1}': 'رفضت مصلحة الضرائب المستند: {1}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
@@ -287,7 +296,7 @@ const words = {
   'interest expense account': 'حساب مصروف الفوائد', 'rental deposit': 'تأمين الإيجار', 'withheld deposit income': 'إيراد التأمين المحتجز',
   'recognition account on the source line': 'حساب الاعتراف على البند المصدر',
   'tax payable account': 'حساب الضريبة المستحقة', 'tax receivable account': 'حساب الضريبة المستردة',
-  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني',
+  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني', eta: 'مصلحة الضرائب',
   signature: 'توقيع', text: 'نص', date: 'تاريخ', checkbox: 'مربع اختيار', signer: 'الموقّع', 'reset to draft': 'إعادة للمسودة',
 };
 

@@ -208,7 +208,7 @@ function bookedReceivable(db, move) {
   return lines.length ? r5(Math.abs(lines.reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0))) : null;
 }
 
-const partiesOf = (document) => JSON.stringify({ issuer: document.issuer, receiver: document.receiver, taxpayerActivityCode: document.taxpayerActivityCode });
+export const etaParties = (document) => JSON.stringify({ issuer: document.issuer, receiver: document.receiver, taxpayerActivityCode: document.taxpayerActivityCode });
 
 /** Issuer, receiver and activity code ETA accepted for a document, saved with its acceptance ID. */
 function acceptedParties(move) {
@@ -315,7 +315,7 @@ export function downloadEtaJson(db, moveOrId) {
   if (errors.length) throw new Error(`Cannot export to ETA:\n${errors.join('\n')}`);
   const safeName = String(move.name || `eta-${move.id}`).replace(/[^A-Za-z0-9._-]+/g, '_');
   // The downloaded parties are what ETA will accept; acceptance records them, not later master edits.
-  const nextDb = write(db, 'account.move', move.id, { eta_exported_parties: partiesOf(document) });
+  const nextDb = write(db, 'account.move', move.id, { eta_exported_parties: etaParties(document) });
   return { db: nextDb, download: { name: `${safeName}.eta.json`, content: JSON.stringify({ ...document, signatures: [] }, null, 2), type: 'application/json;charset=utf-8' } };
 }
 

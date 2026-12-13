@@ -1369,7 +1369,10 @@ function etaAcceptanceRule(before, after, ctx) {
   const was = before?.eta_uuid || '';
   const now = after.eta_uuid || '';
   if (was && now && before.state === 'posted' && after.state !== 'posted') return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
-  if (was === now) return (before?.eta_accepted_parties ?? null) === (after.eta_accepted_parties ?? null) ? null : 'The accepted ETA parties change only with the ETA UUID';
+  if (was === now) {
+    const same = (f) => (before?.[f] ?? null) === (after[f] ?? null);
+    return ['eta_accepted_parties', 'eta_long_id', 'eta_submission_uuid'].every(same) ? null : 'The accepted ETA parties change only with the ETA UUID';
+  }
   if (now && !ETA_UUID_RE.test(now)) return 'The ETA UUID must be 26 uppercase letters and digits';
   if (now && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) return 'Only posted customer invoices and credit notes record ETA acceptance';
   if (was && !isAccountingManager(ctx)) return 'Only accounting managers can change or clear an ETA UUID';
