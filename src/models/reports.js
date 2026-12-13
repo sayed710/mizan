@@ -191,9 +191,9 @@ export function trialBalance(db, { from, to, company_id, analyticAccountIds, inc
 }
 
 /** General ledger: accounts with opening balance, movements inside the period, and ending balance, optionally grouped by partner. */
-export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false, cashBasis = false } = {}) {
+export function generalLedger(db, { from, to, company_id, analyticAccountIds, includeUnposted, reviewMode, groupByPartner = false, hideZeroLines = false, cashBasis = false, includeClosing = false } = {}) {
   const mode = reportReviewMode({ reviewMode, includeUnposted });
-  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing: false, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds);
+  const items = filterByAnalytic(journalItems(db, { from, to, company_id, reviewMode: mode, includeClosing, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds);
   const opening = from ? trialOpeningItems(db, filterByAnalytic(journalItems(db, { to: from, company_id, reviewMode: mode, ...(cashBasis ? { cashBasis: true } : {}) }), analyticAccountIds).filter((l) => l.date < from), from) : [];
 
   // Convert each item to the reporting currency once, then group by key in a single pass (large ledgers stay linear).

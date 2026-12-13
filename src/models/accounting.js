@@ -7075,6 +7075,7 @@ export const accountingModels = {
       permit_no: {
         type: 'char',
         label: 'Import Permit No',
+        readonly: (r) => r?.state !== 'draft',
         // FTA Audit File PermitNo: purchase documents of UAE companies only.
         hideWhen: (r, db) => !isPurchase(r) || !['ae', 'ae_vat'].some((v) => [read(db, 'res.company', r?.company_id ?? 1)?.chart_template, read(db, 'res.company', r?.company_id ?? 1)?.tax_return_template].includes(v)),
       },

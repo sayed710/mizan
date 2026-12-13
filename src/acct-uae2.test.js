@@ -488,7 +488,7 @@ test('UAE-2: UI shows Export FAF (CSV) and Export FAF (XML) only for UAE compani
         returnRecord: retRec,
       })));
       const csvBtn = find(hostRet, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (CSV)');
-      const xmlBtn = find(hostRet, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (XML)');
+      const xmlBtn = find(hostRet, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export Data (XML)');
       assert.ok(csvBtn, 'Export FAF (CSV) should render on UAE VAT return');
       assert.ok(xmlBtn, 'Export FAF (XML) should render on UAE VAT return');
       await React.act(async () => props(csvBtn).onClick());
@@ -510,7 +510,7 @@ test('UAE-2: UI shows Export FAF (CSV) and Export FAF (XML) only for UAE compani
         returnRecord: { id: 999, name: 'EG Return', company_id: 1, date_from: '2026-01-01', date_to: '2026-01-31', tax_return_template: 'eg_vat' },
       })));
       assert.equal(find(hostEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (CSV)'), null);
-      assert.equal(find(hostEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (XML)'), null);
+      assert.equal(find(hostEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export Data (XML)'), null);
     } finally {
       await React.act(async () => rootEg.unmount());
     }
@@ -524,7 +524,7 @@ test('UAE-2: UI shows Export FAF (CSV) and Export FAF (XML) only for UAE compani
     try {
       await React.act(async () => rootRep.render(React.createElement(Reports, { leaf: { report: 'tax' } })));
       assert.ok(find(hostRep, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (CSV)'));
-      assert.ok(find(hostRep, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (XML)'));
+      assert.ok(find(hostRep, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export Data (XML)'));
     } finally {
       await React.act(async () => rootRep.unmount());
     }
@@ -537,7 +537,7 @@ test('UAE-2: UI shows Export FAF (CSV) and Export FAF (XML) only for UAE compani
     try {
       await React.act(async () => rootRepEg.render(React.createElement(Reports, { leaf: { report: 'tax' } })));
       assert.equal(find(hostRepEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (CSV)'), null);
-      assert.equal(find(hostRepEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export FAF (XML)'), null);
+      assert.equal(find(hostRepEg, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Export Data (XML)'), null);
     } finally {
       await React.act(async () => rootRepEg.unmount());
     }
@@ -545,7 +545,7 @@ test('UAE-2: UI shows Export FAF (CSV) and Export FAF (XML) only for UAE compani
     // 4. Arabic translation exists for every UI string and model error
     for (const s of [
       'Export FAF (CSV)',
-      'Export FAF (XML)',
+      'Export Data (XML)',
       'Select a single company before exporting an FTA Audit File',
       'FTA Audit File export is only available for UAE companies',
       'Set valid start and end dates before exporting an FTA Audit File',

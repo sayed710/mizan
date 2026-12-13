@@ -34,7 +34,7 @@ import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { GENERIC_TAX_TOTALS, TAX_RETURN_TEMPLATES, resolveTaxReturnTemplate, genericTaxRows, taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from '../models/taxExport.js';
-import { isUaeCompany, uaeAuditFileToCsv, uaeAuditFileToXml } from '../models/uaeAuditFile.js';
+import { isUaeCompany, uaeAuditFileToCsv, uaeAuditFileToXml, uaeAuditPeriodError } from '../models/uaeAuditFile.js';
 import { budgetCurrency, BudgetMoneyCell } from './budget-currency.js';
 import { cashflowAnalyticColumns, cashflowColumns, detailReportColumns, executiveColumns, periodsFor, selectedOptionIds } from './reportCompare.js';
 import { customPeriodError, DEFAULT_REPORT_PERIOD, PERIODS, reportPage, reportPeriodRange, updateReportParam } from './reportNavigation.js';
@@ -450,7 +450,7 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
           {isUaeReturn && (
             <>
               <button type="button" className="btn sm" onClick={() => runUaeFafDownload('csv', db, returnRecord, safeBase, setFafError)}>{t('Export FAF (CSV)')}</button>
-              <button type="button" className="btn sm" onClick={() => runUaeFafDownload('xml', db, returnRecord, safeBase, setFafError)}>{t('Export FAF (XML)')}</button>
+              <button type="button" className="btn sm" title={t('Application data export, not the FTA filing format')} onClick={() => runUaeFafDownload('xml', db, returnRecord, safeBase, setFafError)}>{t('Export Data (XML)')}</button>
             </>
           )}
           {fafError && <span role="alert">{t(fafError)}</span>}
@@ -2001,6 +2001,10 @@ function ReportPage({ leaf, params }) {
   const periodError = !isAged && !['inalterability', 'valuation', 'followups'].includes(leaf.report)
     ? customPeriodError(periodKey, period, { requireFrom: comparable && comparison !== 'none' })
     : null;
+  // Why the FTA audit file cannot be offered for this screen: an open-ended period or a tax filter.
+  const fafBlock = isUaeTaxReport
+    ? (selectedTaxIds.length > 0 ? 'Clear the Taxes filter to export the FTA Audit File' : uaeAuditPeriodError(period))
+    : null;
   const deferredCompanyId = Number(selectedCompany) || 1;
   const deferredGrouped = isDeferred && deferredSettings(db, deferredCompanyId, deferredKind).isGrouped;
   const generateContextKey = `${deferredKind}:${deferredCompanyId}:${period.to}`;
@@ -2991,11 +2995,12 @@ function ReportPage({ leaf, params }) {
           <button
             type="button"
             className="btn sm"
-            disabled={Boolean(periodError) || selectedTaxIds.length > 0}
-            title={selectedTaxIds.length > 0 ? t('Clear the Taxes filter to export the FTA Audit File') : undefined}
+            disabled={Boolean(periodError) || Boolean(fafBlock)}
+            title={fafBlock ? t(fafBlock) : undefined}
             onClick={() => {
-              if (periodError || selectedTaxIds.length > 0) return;
-              runUaeFafDownload('csv', db, {
+              if (periodError || fafBlock) return;
+              // The audit file is company-wide: never the report's journal-filtered view.
+              runUaeFafDownload('csv', scopedCompanyDb, {
                 ...period,
                 company_id: xmlCompanyId,
                 tax_return_template: activeTaxVariant,
@@ -3007,21 +3012,22 @@ function ReportPage({ leaf, params }) {
           <button
             type="button"
             className="btn sm"
-            disabled={Boolean(periodError) || selectedTaxIds.length > 0}
-            title={selectedTaxIds.length > 0 ? t('Clear the Taxes filter to export the FTA Audit File') : undefined}
+            disabled={Boolean(periodError) || Boolean(fafBlock)}
+            title={fafBlock ? t(fafBlock) : t('Application data export, not the FTA filing format')}
             onClick={() => {
-              if (periodError || selectedTaxIds.length > 0) return;
-              runUaeFafDownload('xml', db, {
+              if (periodError || fafBlock) return;
+              runUaeFafDownload('xml', scopedCompanyDb, {
                 ...period,
                 company_id: xmlCompanyId,
                 tax_return_template: activeTaxVariant,
               }, `uae-faf-${period.from || 'all'}-${period.to || ''}`, setFafError);
             }}
           >
-            {t('Export FAF (XML)')}
+            {t('Export Data (XML)')}
           </button>
         </>
       )}
+      {fafBlock && !periodError && <span role="note">{t(fafBlock)}</span>}
       {fafError && <span role="alert">{t(fafError)}</span>}
       </div>
       {periodError && (
