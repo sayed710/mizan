@@ -158,6 +158,7 @@ const patterns = {
   'Configure the payroll journal on {1}': 'حدّد دفتر يومية الرواتب في {1}',
   'Lot {1} is not in stock': 'التشغيلة {1} غير موجودة في المخزون',
   'Not enough free stock for {1}: the rest is reserved for other operations': 'المخزون الحر من {1} غير كافٍ: الباقي محجوز لعمليات أخرى',
+  'Stock valuation of transfer {1} does not match the server computation': 'تقييم المخزون للتحويل {1} لا يطابق حساب الخادم',
   'Tax {1} has no refund distribution lines; configure the tax refund distribution before refunding this order': 'الضريبة {1} ليس لها بنود توزيع للاسترداد؛ حدّد توزيع استرداد الضريبة قبل استرداد هذا الطلب',
   'Configure the {1} account on cash journal {2}': 'حدّد حساب {1*} فرق النقدية على دفتر اليومية النقدي {2}',
   'Counted cash in the drawer (expected {1})': 'النقد المعدود في الدرج (المتوقع {1})',
