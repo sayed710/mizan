@@ -179,13 +179,13 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
   return base;
 };
 
-/** Replace all snapshot fields when merging a newly selected tax into a line. */
 /** ETA codes only matter for taxes of Egyptian companies (Egypt chart or Egypt VAT return). */
 const notEgyptTax = (r, db) => {
   const company = db ? read(db, 'res.company', r?.company_id ?? db.settings?.current_company_id ?? 1) : null;
   return !(company?.chart_template === 'eg' || company?.tax_return_template === 'eg_vat');
 };
 
+/** Replace all snapshot fields when merging a newly selected tax into a line. */
 export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', tax_uae_category: '', tax_eta_type: '', tax_eta_subtype: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
 
 /** Distinct legal notes captured on taxable invoice lines and their tax components. */

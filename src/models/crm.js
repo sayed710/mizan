@@ -1149,7 +1149,7 @@ export const crmModels = {
       }, { label: 'WhatsApp', server: '/api/integrations/whatsapp', requires: 'whatsapp', when: (r) => r.phone, run: (db, r) => { window.open(`https://wa.me/${String(r.phone).replace(/[^\d]/g, '')}`, '_blank', 'noopener'); return { db }; } }],
       groups: [
         ['is_company', 'parent_id', 'email', 'phone', 'vat', 'function', 'website', 'lang'],
-        ['street', 'street2', 'city', 'state_id', 'zip', 'country_id', 'tag_ids', 'credit_limit'],
+        ['street', 'street2', 'eta_building_number', 'city', 'state_id', 'zip', 'country_id', 'tag_ids', 'credit_limit'],
       ],
       tabs: [
         {

@@ -11,7 +11,9 @@ import { creditNote, postMove } from './models/accounting.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { countryIdFor } from './models/country.js';
-import { buildEta, downloadEtaJson, serializeEta, validateEtaDocument } from './models/etaEg.js';
+import { buildEta, downloadEtaJson, recordEtaAcceptance, serializeEta, validateEtaDocument } from './models/etaEg.js';
+import { applyDiff, diffDb } from './sync.js';
+import { translate } from './i18n.js';
 
 function egSetup() {
   let db = seed();
@@ -50,7 +52,7 @@ test('ETA 1: a discounted VAT invoice builds the v1.0 document with line and hea
   const id = postInvoice(ctx, [{ qty: 2, price_unit: 500, discount: 10 }]);
   const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
   assert.deepEqual(errors, []);
-  assert.equal(document.documentType, 'I');
+  assert.equal(document.documentType, 'i');
   assert.equal(document.documentTypeVersion, '1.0');
   assert.equal(document.dateTimeIssued, '2026-03-10T00:00:00Z');
   assert.equal(document.taxpayerActivityCode, '4620');
@@ -114,7 +116,7 @@ test('ETA 5: a credit note references the UUID ETA gave the original invoice', (
   ctx.db = write(ctx.db, 'account.move', id, { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' });
   const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', refund.id));
   assert.deepEqual(errors, []);
-  assert.equal(document.documentType, 'C');
+  assert.equal(document.documentType, 'c');
   assert.deepEqual(document.references, ['ABCDEFGHIJKLMNOPQRSTUVWXYZ']);
 });
 
@@ -146,4 +148,102 @@ test('ETA 8: the Egypt chart seeds ETA codes on its sales taxes only', () => {
   assert.deepEqual(codes('sale', 'VAT 14% Included'), ['T1', 'V009']);
   assert.deepEqual(codes('sale', '0% Exports'), ['T1', 'V001']);
   assert.deepEqual(codes('purchase', 'VAT 14%'), [null, null]);
+});
+
+test('ETA 9: signing text keeps the JSON escapes and number spelling of the submitted document', () => {
+  const text = 'Cable "10m"\\grey\nline 2';
+  assert.equal(serializeEta({ description: text, quantity: 1.5 }), `"DESCRIPTION"${JSON.stringify(text)}"QUANTITY""1.5"`);
+});
+
+test('ETA 10: acceptance is recorded by action, validated, manager-only to change, and blocks reset to draft', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100 }]);
+  const move = () => read(ctx.db, 'account.move', id);
+  const button = models['account.move'].form.buttons.find((b) => b.label === 'Record ETA Acceptance');
+  assert.ok(button.when(move(), ctx.db));
+  assert.throws(() => button.run(ctx.db, move(), { eta_uuid: 'too-short' }), /26 uppercase letters and digits/);
+  ctx.db = button.run(ctx.db, move(), { eta_uuid: 'abcdefghijklmnopqrstuvwxyz' }).db;
+  assert.equal(move().eta_uuid, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  assert.equal(JSON.parse(move().eta_accepted_parties).receiver.id, '987654321');
+  const clerk = { isAdmin: false, author: 'Clerk' };
+  const replaced = recordEtaAcceptance(ctx.db, move(), { eta_uuid: 'ZYXWVUTSRQPONMLKJIHGFEDCBA' }).db;
+  assert.throws(() => applyDiff(ctx.db, diffDb(ctx.db, replaced), clerk), /Only accounting managers/);
+  const reset = models['account.move'].form.buttons.find((b) => b.label === 'Reset to Draft');
+  assert.throws(() => reset.run(ctx.db, move()), /accepted by ETA cannot be reset/);
+});
+
+test('ETA 11: a credit note repeats the parties ETA accepted on the invoice', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100 }]);
+  ctx.db = recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' }).db;
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyer, { vat: '111111111' });
+  const res = creditNote(ctx.db, read(ctx.db, 'account.move', id), { date: '2026-03-12', post: true });
+  ctx.db = res.db ?? res;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === id && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', refund.id));
+  assert.deepEqual(errors, []);
+  assert.equal(document.receiver.id, '987654321');
+});
+
+test('ETA 12: a fully discounted line keeps its price and the invoice still exports', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100 }, { qty: 2, price_unit: 50, discount: 100 }]);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  const free = document.invoiceLines[1];
+  assert.deepEqual([free.unitValue.amountEGP, free.salesTotal, free.discount, free.netTotal, free.total], [50, 100, { rate: 100, amount: 100 }, 0, 0]);
+  assert.equal(document.totalAmount, 114);
+});
+
+test('ETA 13: future dates, unknown countries and large person sales without an ID are reported', () => {
+  const ctx = egSetup();
+  const person = ctx.make('res.partner', { name: 'Mona Ali', country: 'Atlantis', city: 'Giza', street: 'Pyramids Rd' });
+  const id = postInvoice(ctx, [{ price_unit: 60000 }], { partner_id: person, invoice_date: '2099-01-01', date: '2099-01-01' });
+  const errors = validateEtaDocument(ctx.db, read(ctx.db, 'account.move', id));
+  assert.ok(errors.includes('ETA does not accept invoices dated in the future'));
+  assert.ok(errors.includes('Select a valid country for Mona Ali'));
+  assert.ok(errors.includes('Set the national ID (Tax ID field) of Mona Ali'));
+  ctx.db = write(ctx.db, 'res.partner', person, { country: 'Egypt' });
+  const small = postInvoice(ctx, [{ price_unit: 100 }], { partner_id: person });
+  assert.deepEqual(validateEtaDocument(ctx.db, read(ctx.db, 'account.move', small)), []);
+});
+
+test('ETA 14: every tax needs a valid subtype, stamp duty is seeded T6/ST02, and VAT must include taxable fees', () => {
+  const ctx = egSetup();
+  const stamp = read(ctx.db, 'account.tax', ctx.tax('sale', 'Stamp Duty'));
+  assert.deepEqual([stamp.eta_tax_type, stamp.eta_sub_type], ['T6', 'ST02']);
+  const stamped = postInvoice(ctx, [{ qty: 2, price_unit: 100, taxName: 'Stamp Duty' }]);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', stamped));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(document.invoiceLines[0].taxableItems, [{ taxType: 'T6', amount: 10, subType: 'ST02', rate: 0 }]);
+  assert.equal(document.invoiceLines[0].totalTaxableFees, 10);
+  const prepared = models['account.move'].fields.invoice_line_ids.onchange(
+    { name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100, tax_ids: [ctx.tax('sale', 'Stamp Duty'), ctx.tax('sale', 'VAT 14%')] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co },
+  );
+  const r = create(ctx.db, 'account.move', { move_type: 'out_invoice', partner_id: ctx.buyer, invoice_date: '2026-03-10', date: '2026-03-10', company_id: ctx.co, invoice_line_ids: [prepared] });
+  ctx.db = postMove(r.db, r.id);
+  assert.ok(validateEtaDocument(ctx.db, read(ctx.db, 'account.move', r.id)).some((e) => e.startsWith('VAT on line Laptop must be computed')));
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('sale', 'Stamp Duty'), { eta_sub_type: '' });
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('sale', 'VAT 14%'), { eta_sub_type: 'W001' });
+  const bad = postInvoice(ctx, [{ price_unit: 100 }, { price_unit: 100, taxName: 'Stamp Duty' }]);
+  const badErrors = validateEtaDocument(ctx.db, read(ctx.db, 'account.move', bad));
+  assert.ok(badErrors.includes('Set the ETA tax subtype of tax Stamp Duty'));
+  assert.ok(badErrors.includes('ETA tax subtype W001 is not valid for T1 on tax VAT 14%'));
+});
+
+test('ETA 15: the export error is fully Arabic, heading included', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { eta_activity_code: '' });
+  const id = postInvoice(ctx, [{ price_unit: 100 }]);
+  let message = '';
+  try { downloadEtaJson(ctx.db, id); } catch (err) { message = err.message; }
+  const arabic = translate(message, 'ar');
+  assert.match(arabic, /^تعذر التصدير لمصلحة الضرائب:\n/);
+  assert.ok(arabic.includes('حدد كود نشاط الشركة لدى مصلحة الضرائب'));
+  assert.ok(!arabic.includes('Cannot export to ETA'));
+});
+
+test('ETA 16: contacts edit their building number in the address group', () => {
+  assert.ok(models['res.partner'].form.groups.flat().includes('eta_building_number'));
 });

@@ -17,6 +17,7 @@ export const CHART_TEMPLATE_OPTIONS = [
 // Egyptian Tax Authority codes of the Egyptian sales taxes: VAT on general item sales, and zero-rated exports.
 const ETA_GENERAL = { eta_tax_type: 'T1', eta_sub_type: 'V009' };
 const ETA_EXPORT = { eta_tax_type: 'T1', eta_sub_type: 'V001' };
+const ETA_STAMP = { eta_tax_type: 'T6', eta_sub_type: 'ST02' };
 
 const CHART_TEMPLATE_CONFIG = {
   eg: {
@@ -417,7 +418,7 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
         tax(`VAT ${cfg.vatRate}% (Cash Basis)`, 'sale', cfg.vatRate, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'], ...eta(ETA_GENERAL) });
       }
       if (cfg.includeStamp) {
-        tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
+        tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId, ...eta(ETA_STAMP) });
       }
       if (cfg.includeWithholding) {
         tax('1% WH C D', 'purchase', -1, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });

@@ -80,7 +80,7 @@ import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.j
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
 import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
-import { downloadEtaJson, isEgyptCompany } from './etaEg.js';
+import { downloadEtaJson, isEgyptCompany, recordEtaAcceptance } from './etaEg.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -898,6 +898,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
+  'pint_ae_uuid', 'eta_uuid', 'eta_accepted_parties', // e-invoice identities belong to one issuance
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -7100,7 +7101,9 @@ export const accountingModels = {
       // Persisted electronic invoice identifier (BTAE-07): assigned on the first PINT AE export, never copied.
       pint_ae_uuid: { type: 'char', label: 'E-Invoice UUID', readonly: true, copy: false, hideWhen: (r) => !r?.pint_ae_uuid },
       // UUID the Egyptian Tax Authority returned when it accepted the document; credit notes reference it.
-      eta_uuid: { type: 'char', label: 'ETA UUID', copy: false, help: 'UUID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_uuid: { type: 'char', label: 'ETA UUID', readonly: true, tracking: true, copy: false, help: 'UUID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      // Issuer, receiver and activity code as ETA accepted them; credit notes must repeat them unchanged.
+      eta_accepted_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -7837,6 +7840,12 @@ export const accountingModels = {
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
         { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
         { label: 'Download ETA JSON', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)), run: downloadEtaJson },
+        {
+          label: 'Record ETA Acceptance',
+          when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)),
+          wizard: (db, r) => ({ title: 'Record ETA Acceptance', fields: [{ name: 'eta_uuid', type: 'char', label: 'ETA UUID', default: r.eta_uuid ?? '' }] }),
+          run: recordEtaAcceptance,
+        },
         {
           label: 'Preview',
           name: 'preview_invoice',
