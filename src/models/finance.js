@@ -11,9 +11,9 @@ import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, to
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
-import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
+import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
 import { companySum, reportingBookedAmount, unratedCount } from './money.js';
@@ -678,7 +678,7 @@ function postedMoveRule(db, before, after, ctx = null) {
       if (po && (po.company_id ?? 1) !== (after.company_id ?? 1)) return 'Bill and purchase order must belong to the same company';
     }
     const lines = Array.isArray(after.line_ids) ? after.line_ids : [];
-    if ((lines.some((l) => Number(l.debit) < 0 || Number(l.credit) < 0) || after.is_storno) && !validStornoMove(db, after)) return 'Debits and credits cannot be negative';
+    if ((lines.some((l) => Number(l.debit) < 0 || Number(l.credit) < 0) || after.is_storno) && !validStornoMove(db, after)) return stornoTaxMismatch(db, after) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative';
     if (!isBalanced(lines, companyCurrencyRecord(db, after.company_id))) return lines.length ? 'The entry is not balanced.' : "Even magicians can't post nothing!";
     if (!after.name || after.name === '/') return 'A posted entry needs a number';
   }
@@ -1485,17 +1485,34 @@ export function isClosableRepartitionLine(line) {
   return line?.use_in_tax_closing === true;
 }
 
-/** Tax accounts per side: the default VAT accounts plus every account a sale / purchase tax books to. */
+/** Side a tax repartition row books: a negative row of a purchase tax (reverse charge) is output tax, and vice versa. */
+const repartitionSide = (tax, line) => (Number(line.factor_percent) < 0
+  ? ({ sale: 'purchase', purchase: 'sale' }[tax.type_tax_use] ?? tax.type_tax_use)
+  : tax.type_tax_use);
+
+/** Tax accounts per side: the default VAT accounts plus every account a sale / purchase tax books to, cost accounts aside. */
 export function taxAccounts(db, companyId) {
   // Tax accounts come from repartition lines and from the return types' explicit payable/receivable accounts.
   const returnTypes = search(db, 'account.return.type').filter((t) => !companyId || (t.company_id ?? 1) === companyId);
   const returnField = { sale: 'tax_payable_account_id', purchase: 'tax_receivable_account_id' };
   const rows = companyTaxRepartitionRows(db, companyId);
+  // Income/expense accounts only non-closing rows book to (e.g. Customs) hold costs, not VAT.
+  const costAccounts = nonClosingCostAccounts(db, companyId);
   const of = (use) => new Set([
     ...returnTypes.map((t) => t[returnField[use]]),
-    ...rows.filter(({ tax }) => !tax.is_withholding_tax && tax.type_tax_use === use).map(({ line }) => line.account_id),
+    ...rows.filter(({ tax, line }) => !tax.is_withholding_tax && repartitionSide(tax, line) === use && !costAccounts.has(line.account_id)).map(({ line }) => line.account_id),
   ].filter(Boolean));
   return { sale: of('sale'), purchase: of('purchase') };
+}
+
+/** Income/expense accounts that only non-closing tax rows book to (e.g. Customs for import VAT of a non-registered importer). */
+export function nonClosingCostAccounts(db, companyId) {
+  const rows = companyTaxRepartitionRows(db, companyId).filter(({ line }) => line.account_id);
+  const closing = new Set(rows.filter(({ line }) => line.use_in_tax_closing !== false).map(({ line }) => line.account_id));
+  const returnTypes = search(db, 'account.return.type').filter((t) => !companyId || (t.company_id ?? 1) === companyId);
+  const explicit = new Set(returnTypes.flatMap((t) => [t.tax_payable_account_id, t.tax_receivable_account_id]).filter(Boolean));
+  return new Set(rows.map(({ line }) => line.account_id)
+    .filter((id) => !closing.has(id) && !explicit.has(id) && isProfitLossAccount(db, id)));
 }
 
 const normalizeTaxIds = (ids) => {
@@ -1714,7 +1731,8 @@ export function validateTaxReturnPeriod(db, ret) {
   const items = journalItems(db, { from: ret.date_from, to: ret.date_to, company_id: ret.company_id, useTaxableSupplyDate: true })
     .filter((l) => taxAccountIds.has(l.account_id) && !l.is_closing && !l.is_tax_closing && !l.is_tax_payment);
 
-  if (items.some((l) => !l.tax_name)) {
+  // A manual item carrying tax grids (e.g. a VAT201 adjustment) is reported through those grids, so it is not untagged.
+  if (items.some((l) => !l.tax_name && !(l.tax_tag_ids ?? []).length)) {
     throw new Error('Unbalanced tax account: untagged entry exists on tax account');
   }
 
@@ -2499,17 +2517,19 @@ function matchingBaseGridTagIds(db, moves, move, line, selectedTaxes) {
 }
 
 /** Tax-grid contributions for a journal item under `taxesByGrid`'s side-specific sign and eligibility rules. */
-export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null) {
+export function taxGridLineContributions(db, moves, move, line, selectedTaxes = null, { adjustments = false, adjustmentInScope = null } = {}) {
   if (line.display_type === 'cogs' || line.is_closing || line.is_tax_closing || line.is_tax_payment) return [];
   if (selectedTaxes) {
     if (line.tax_id != null) {
       if (!selectedTaxes.has(Number(line.tax_id))) return [];
-    } else if (!line.tax_grid_base) {
+    } else if (!line.tax_grid_base && !(adjustments && !line.tax_name && adjustmentInScope?.(move))) {
       return [];
     }
   }
   const side = line.tax_side || (['out_invoice', 'out_refund'].includes(move?.move_type) ? 'sale' : ['in_invoice', 'in_refund'].includes(move?.move_type) ? 'purchase' : null);
-  if (!side) return [];
+  // Only callers that read an Adjustment column (VAT201) take untaxed manual items' grids.
+  const isAdjustment = adjustments && !line.tax_grid_base && !line.tax_name;
+  if (!side && !isAdjustment) return [];
   const allowedBaseTags = selectedTaxes && line.tax_grid_base && line.tax_id == null
     ? matchingBaseGridTagIds(db, moves, move, line, selectedTaxes)
     : null;
@@ -2524,6 +2544,11 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
     if (!tag) continue;
     let base = 0;
     let tax = 0;
+    // Untaxed manual items carry adjustment grids (e.g. VAT201's Adjustment column) as a raw debit-positive balance.
+    if (isAdjustment) {
+      entries.push({ id, name: tag.name, base, tax, adjustment: balance });
+      continue;
+    }
     if (line.tax_grid_base) {
       base = line.tax_grid_release ? (Number(line.tax_base) || 0) : value;
     } else if (line.tax_name && !line.tax_zero && line.tax_side) {
@@ -2535,23 +2560,32 @@ export function taxGridLineContributions(db, moves, move, line, selectedTaxes = 
   return entries;
 }
 
-/** Tax grid amounts from tags on posted journal items. */
-export function taxesByGrid(db, period = {}) {
-  const rows = new Map();
+/** Per-line tax grid contributions of the period's journal items: { line, move, id, name, base, tax }. */
+export function taxGridItems(db, period = {}, { adjustments = false } = {}) {
   const moves = new Map((db.records['account.move'] ?? []).map((m) => [m.id, m]));
   const selectedTaxes = selectedTaxIdSet(db, period);
   const taxPeriod = taxPeriodWithDrafts(period);
   const items = period.tax_unit_id
     ? returnCompanies(db, period).flatMap((company_id) => journalItems(db, { ...taxPeriod, tax_unit_id: null, company_id }))
     : journalItems(db, taxPeriod);
-  for (const line of items) {
+  // Like taxless items in taxItems, adjustments follow their move's fiscal position; an explicit tax selection excludes them.
+  const fpScope = adjustments && selectedTaxes ? fiscalPositionScope(db, period) : null;
+  const explicitTaxes = normalizeTaxIds(period?.taxIds).length > 0;
+  const adjustmentInScope = (move) => !explicitTaxes && Boolean(fpScope?.active) && fpScope.moveAllowed(move);
+  return items.flatMap((line) => {
     const move = moves.get(line.move_id);
-    for (const { id, name, base, tax } of taxGridLineContributions(db, moves, move, line, selectedTaxes)) {
-      const row = rows.get(id) ?? { id, name, base: 0, tax: 0 };
-      if (base) row.base = round(row.base + base);
-      if (tax) row.tax = round(row.tax + tax);
-      rows.set(id, row);
-    }
+    return taxGridLineContributions(db, moves, move, line, selectedTaxes, { adjustments, adjustmentInScope }).map((c) => ({ line, move, ...c }));
+  });
+}
+
+/** Tax grid amounts from tags on posted journal items. */
+export function taxesByGrid(db, period = {}) {
+  const rows = new Map();
+  for (const { id, name, base, tax } of taxGridItems(db, period)) {
+    const row = rows.get(id) ?? { id, name, base: 0, tax: 0 };
+    if (base) row.base = round(row.base + base);
+    if (tax) row.tax = round(row.tax + tax);
+    rows.set(id, row);
   }
   return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
 }

@@ -3046,6 +3046,8 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
   const enabled = companies.filter((company) => company.anglo_saxon_accounting && !(db.records['res.company'] ?? []).find((before) => before.id === company.id)?.anglo_saxon_accounting);
   return { ...db, records: enableDeliveredInterimReconciliation({ ...db.records, 'res.company': companies }, enabled) };
 } });
+MIGRATIONS.push({ version: 106, name: 'uae-emirates', up: ensureCountries });
+
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

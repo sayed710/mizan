@@ -298,17 +298,20 @@ function agedRows(db, data, currency, negativeFormat = 'minus') {
 /** Rows of the tax report: one row per return box with its base and tax. */
 function taxRows(db, period, currency, negativeFormat = 'minus') {
   const boxes = taxReturnBoxes(db, period);
+  // Templates with an Adjustment column (VAT201) print it, so a reduced tax due shows the adjustment behind it.
+  const adjusted = (boxes.boxes ?? []).some((box) => box.adjustment !== undefined);
   const columns = [
     { label: 'Description' },
     { label: 'Base', width: 84 },
     { label: 'Tax', width: 84 },
+    ...(adjusted ? [{ label: 'Adjustment', width: 84 }] : []),
   ];
   const fmt = (v) => amount(v, currency, negativeFormat);
   const rows = [];
   for (const box of boxes.boxes ?? []) {
     rows.push({
       kind: box.kind === 'total' ? 'total' : 'detail',
-      cells: [box.label ?? '', fmt(box.base), fmt(box.tax)],
+      cells: [box.label ?? '', fmt(box.base), fmt(box.tax), ...(adjusted ? [box.adjustment === undefined ? '' : fmt(box.adjustment)] : [])],
     });
   }
   return { rows, columns };

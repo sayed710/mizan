@@ -347,8 +347,10 @@ test('account currency guard accepts outstanding account carrying payment curren
   db = payMove(inv.db, inv.id, 1000, '2026-02-10', { journalId: ctx.bankId, currencyId: ctx.foreignCurrId });
   const payment = search(db, 'account.payment').find((p) => p.invoice_id === inv.id);
 
-  // Revaluation before match is idempotent even when outstanding account enforces USD
+  // Revaluation before match updates the report's booked balance and is idempotent on rerun
   const reval1 = revalueForeignBalances(db, '2026-02-28', { companyId: ctx.co });
+  const postRevalRow = foreignBalanceReport(reval1, '2026-02-28', { companyId: ctx.co }).find((r) => r.account_id === ctx.outInId);
+  assert.deepEqual([postRevalRow.residual, postRevalRow.booked, postRevalRow.value, postRevalRow.difference], [1000, 52000, 52000, 0]);
   assert.equal(revalueForeignBalances(reval1, '2026-02-28', { companyId: ctx.co }), reval1);
 
   const { db: matchedDb, lineId } = createAndMatchStatement(db, {
@@ -452,4 +454,165 @@ test('legacy payments without foreign metadata on the outstanding line still mat
   };
   assert.throws(() => applyDiff(stmtCreated.db, diffDb(stmtCreated.db, forged), { isAdmin: true }), /matched counterpart must match the selected payment/i);
   assert.ok(unreconcile(realMatch.db, read(realMatch.db, 'account.bank.statement.line', stmtCreated.id)));
+});
+
+test('fixed-currency outstanding accounts (company currency or another foreign currency) accept foreign payments on an un-currencied journal', () => {
+  // 1. Outstanding account fixed to company currency (EGP)
+  const ctx1 = fxSetup();
+  let db1 = write(ctx1.db, 'account.account', ctx1.outInId, { currency_id: ctx1.compCurrId });
+  const inv1 = postInvoice(db1, { co: ctx1.co, partnerId: ctx1.partnerId, currencyId: ctx1.foreignCurrId, date: '2026-01-16', priceUnit: 1000 });
+  db1 = payMove(inv1.db, inv1.id, 1000, '2026-02-10', { journalId: ctx1.bankId, currencyId: ctx1.foreignCurrId });
+  const pay1 = search(db1, 'account.payment').find((p) => p.invoice_id === inv1.id);
+  const outLine1 = read(db1, 'account.move', pay1.move_id).line_ids.find((l) => l.account_id === ctx1.outInId);
+  assert.equal(outLine1.debit, 48000);
+  assert.equal(outLine1.currency_id, undefined);
+  assert.equal(outLine1.amount_currency, undefined);
+  const { db: matched1, lineId: stmt1 } = createAndMatchStatement(db1, {
+    co: ctx1.co, bankId: ctx1.bankId, date: '2026-02-15', amount: 48000, paymentId: pay1.id, partnerId: ctx1.partnerId,
+  });
+  const synced1 = applyDiff(db1, diffDb(db1, matched1), { isAdmin: true });
+  assert.equal(read(synced1, 'account.bank.statement.line', stmt1).state, 'reconciled');
+  assert.equal(foreignBalanceReport(synced1, '2026-02-28', { companyId: ctx1.co }).some((r) => r.account_id === ctx1.outInId), false);
+
+  // 2. Outstanding account fixed to a different foreign currency (EUR) while payment is in USD
+  const ctx2 = fxSetup();
+  const eur = search(ctx2.db, 'res.currency').find((c) => c.name === 'EUR');
+  let db2 = write(ctx2.db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.9, company_id: null }] });
+  db2 = write(db2, 'account.account', ctx2.outInId, { currency_id: eur.id });
+  const inv2 = postInvoice(db2, { co: ctx2.co, partnerId: ctx2.partnerId, currencyId: ctx2.foreignCurrId, date: '2026-01-16', priceUnit: 1000 });
+  db2 = payMove(inv2.db, inv2.id, 1000, '2026-02-10', { journalId: ctx2.bankId, currencyId: ctx2.foreignCurrId });
+  const pay2 = search(db2, 'account.payment').find((p) => p.invoice_id === inv2.id);
+  const outLine2 = read(db2, 'account.move', pay2.move_id).line_ids.find((l) => l.account_id === ctx2.outInId);
+  assert.equal(outLine2.debit, 48000);
+  assert.equal(outLine2.currency_id, eur.id);
+  assert.equal(outLine2.amount_currency, 900);
+  const { db: matched2, lineId: stmt2 } = createAndMatchStatement(db2, {
+    co: ctx2.co, bankId: ctx2.bankId, date: '2026-02-15', amount: 48000, paymentId: pay2.id, partnerId: ctx2.partnerId,
+  });
+  const synced2 = applyDiff(db2, diffDb(db2, matched2), { isAdmin: true });
+  assert.equal(read(synced2, 'account.bank.statement.line', stmt2).state, 'reconciled');
+  assert.equal(accountForeignSums(synced2, ctx2.outInId, ctx2.co).byCurr.get(eur.id), 0);
+  assert.equal(foreignBalanceReport(synced2, '2026-02-28', { companyId: ctx2.co }).some((r) => r.account_id === ctx2.outInId), false);
+});
+
+test('sync accepts create-and-match of a foreign payment and rejects omitting its foreign clearing amount', () => {
+  const ctx = fxSetup();
+  const inv = postInvoice(ctx.db, { co: ctx.co, partnerId: ctx.partnerId, currencyId: ctx.foreignCurrId, date: '2026-01-16', priceUnit: 1000 });
+  const paidDb = payMove(inv.db, inv.id, 1000, '2026-02-10', { journalId: ctx.bankId, currencyId: ctx.foreignCurrId });
+  const payment = search(paidDb, 'account.payment').find((p) => p.invoice_id === inv.id);
+
+  // Create statement line and match in the same change set (no prior statement or bank move in paidDb)
+  const { db: matchedDb, lineId } = createAndMatchStatement(paidDb, {
+    co: ctx.co, bankId: ctx.bankId, date: '2026-02-15', amount: 48000, paymentId: payment.id, partnerId: ctx.partnerId,
+  });
+  const synced = applyDiff(paidDb, diffDb(paidDb, matchedDb), { isAdmin: true });
+  assert.equal(read(synced, 'account.bank.statement.line', lineId).state, 'reconciled');
+
+  const bankMoveId = read(matchedDb, 'account.bank.statement.line', lineId).bank_move_id;
+  const forged = {
+    ...matchedDb,
+    records: {
+      ...matchedDb.records,
+      'account.move': matchedDb.records['account.move'].map((m) => (m.id === bankMoveId
+        ? {
+            ...m,
+            line_ids: m.line_ids.map((l) => {
+              if (l.account_id !== ctx.outInId) return l;
+              const { currency_id: _c, amount_currency: _a, ...rest } = l;
+              return rest;
+            }),
+          }
+        : m)),
+    },
+  };
+  assert.throws(() => applyDiff(paidDb, diffDb(paidDb, forged), { isAdmin: true }), /matched counterpart must match the selected payment/i);
+});
+
+test('sequential matches protect earlier foreign clearing lines when later company-currency or other-currency payments are added', () => {
+  const ctx = fxSetup();
+  const eur = search(ctx.db, 'res.currency').find((c) => c.name === 'EUR');
+  let db = write(ctx.db, 'res.currency', eur.id, { rate_ids: [{ date: '2026-01-01', rate: 0.9, company_id: null }] });
+
+  // USD invoice paid partially (USD 500 = EGP 24,000), EGP invoice paid (EGP 26,000), EUR invoice paid (EUR 450 = EGP 24,000)
+  const invUsd = postInvoice(db, { co: ctx.co, partnerId: ctx.partnerId, currencyId: ctx.foreignCurrId, date: '2026-01-16', priceUnit: 500 });
+  db = payMove(invUsd.db, invUsd.id, 500, '2026-02-10', { journalId: ctx.bankId, currencyId: ctx.foreignCurrId });
+  const payUsd = search(db, 'account.payment').find((p) => p.invoice_id === invUsd.id);
+
+  const invEgp = postInvoice(db, { co: ctx.co, partnerId: ctx.partnerId, currencyId: ctx.compCurrId, date: '2026-01-16', priceUnit: 26000 });
+  db = payMove(invEgp.db, invEgp.id, 26000, '2026-02-10', { journalId: ctx.bankId, currencyId: ctx.compCurrId });
+  const payEgp = search(db, 'account.payment').find((p) => p.invoice_id === invEgp.id);
+
+  const invEur = postInvoice(db, { co: ctx.co, partnerId: ctx.partnerId, currencyId: eur.id, date: '2026-01-16', priceUnit: 450 });
+  db = payMove(invEur.db, invEur.id, 450, '2026-02-10', { journalId: ctx.bankId, currencyId: eur.id });
+  const payEur = search(db, 'account.payment').find((p) => p.invoice_id === invEur.id);
+
+  // Step 1: match USD 500 (EGP 24,000) on an EGP 74,000 statement line
+  const stmt1 = create(db, 'account.bank.statement.line', {
+    company_id: ctx.co, journal_id: ctx.bankId, date: '2026-02-15', amount: 74000, payment_ref: 'Multi-currency sequential', partner_id: ctx.partnerId, payment_id: payUsd.id,
+  });
+  const step1 = matchPayment(stmt1.db, read(stmt1.db, 'account.bank.statement.line', stmt1.id));
+  db = applyDiff(stmt1.db, diffDb(stmt1.db, step1.db), { isAdmin: true });
+  const bankMoveId = read(db, 'account.bank.statement.line', stmt1.id).bank_move_id;
+
+  // Step 2: match company-currency EGP 26,000 payment -> valid sync passes; altering earlier USD clearing fails
+  const stagedEgp = write(db, 'account.bank.statement.line', stmt1.id, { payment_id: payEgp.id });
+  const step2 = matchPayment(stagedEgp, read(stagedEgp, 'account.bank.statement.line', stmt1.id));
+  const forgedDropUsd = {
+    ...step2.db,
+    records: {
+      ...step2.db.records,
+      'account.move': step2.db.records['account.move'].map((m) => (m.id === bankMoveId
+        ? {
+            ...m,
+            line_ids: m.line_ids.map((l) => {
+              if (l.account_id !== ctx.outInId || l.currency_id !== ctx.foreignCurrId) return l;
+              const { currency_id: _c, amount_currency: _a, ...rest } = l;
+              return rest;
+            }),
+          }
+        : m)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedDropUsd), { isAdmin: true }), /matched counterpart must match the selected payment/i);
+  db = applyDiff(db, diffDb(db, step2.db), { isAdmin: true });
+
+  // Step 3: match EUR 450 (EGP 24,000) payment -> valid sync passes; altering earlier USD clearing fails
+  const stagedEur = write(db, 'account.bank.statement.line', stmt1.id, { payment_id: payEur.id });
+  const step3 = matchPayment(stagedEur, read(stagedEur, 'account.bank.statement.line', stmt1.id));
+  const forgedAlterUsd = {
+    ...step3.db,
+    records: {
+      ...step3.db.records,
+      'account.move': step3.db.records['account.move'].map((m) => (m.id === bankMoveId
+        ? {
+            ...m,
+            line_ids: m.line_ids.map((l) => (
+              l.account_id === ctx.outInId && l.currency_id === ctx.foreignCurrId
+                ? { ...l, amount_currency: -100 }
+                : l
+            )),
+          }
+        : m)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedAlterUsd), { isAdmin: true }), /matched counterpart must match the selected payment/i);
+  db = applyDiff(db, diffDb(db, step3.db), { isAdmin: true });
+
+  assert.equal(read(db, 'account.bank.statement.line', stmt1.id).state, 'reconciled');
+  assert.equal(foreignBalanceReport(db, '2026-02-28', { companyId: ctx.co }).some((r) => r.account_id === ctx.outInId), false);
+});
+
+test('fixed-currency account revaluation updates foreignBalanceReport booked balance and remains idempotent on same-date rerun', () => {
+  const ctx = fxSetup();
+  let db = write(ctx.db, 'account.account', ctx.outInId, { currency_id: ctx.foreignCurrId });
+  const inv = postInvoice(db, { co: ctx.co, partnerId: ctx.partnerId, currencyId: ctx.foreignCurrId, date: '2026-01-16', priceUnit: 1000 });
+  db = payMove(inv.db, inv.id, 1000, '2026-02-10', { journalId: ctx.bankId, currencyId: ctx.foreignCurrId });
+
+  const beforeRow = foreignBalanceReport(db, '2026-02-28', { companyId: ctx.co }).find((r) => r.account_id === ctx.outInId);
+  assert.deepEqual([beforeRow.residual, beforeRow.booked, beforeRow.value, beforeRow.difference], [1000, 48000, 52000, 4000]);
+
+  const reval1 = revalueForeignBalances(db, '2026-02-28', { companyId: ctx.co });
+  const afterRow = foreignBalanceReport(reval1, '2026-02-28', { companyId: ctx.co }).find((r) => r.account_id === ctx.outInId);
+  assert.deepEqual([afterRow.residual, afterRow.booked, afterRow.value, afterRow.difference], [1000, 52000, 52000, 0]);
+  assert.equal(revalueForeignBalances(reval1, '2026-02-28', { companyId: ctx.co }), reval1);
 });

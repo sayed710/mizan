@@ -311,10 +311,13 @@ function Ledger({ db, period, companyId, analyticAccountIds, groupByPartner = fa
 
 const partnerName = (db, id) => read(db, 'res.partner', id)?.name ?? '—';
 
+/** Box-based statutory return templates (side/scope boxes or tax-grid boxes), as opposed to the generic per-tax return. */
+const isStatutoryTaxTemplate = (key) => ['boxes', 'grids'].includes(TAX_RETURN_TEMPLATES[key]?.mode);
+
 export function resolveTaxReportTemplate(db, companyId, companies = null) {
   if (companyId && companyId !== 'all') {
     const template = resolveTaxReturnTemplate(db, { company_id: Number(companyId) });
-    return TAX_RETURN_TEMPLATES[template]?.mode === 'boxes' ? template : null;
+    return isStatutoryTaxTemplate(template) ? template : null;
   }
   const scopeCompanies = companies ?? (db.settings?.allowed_company_ids
     ? companiesOf(db).filter((c) => db.settings.allowed_company_ids.includes(c.id))
@@ -322,7 +325,7 @@ export function resolveTaxReportTemplate(db, companyId, companies = null) {
   const templates = new Set(scopeCompanies.map((c) => resolveTaxReturnTemplate(db, { company_id: c.id })));
   if (templates.size === 1) {
     const single = [...templates][0];
-    return TAX_RETURN_TEMPLATES[single]?.mode === 'boxes' ? single : null;
+    return isStatutoryTaxTemplate(single) ? single : null;
   }
   return null;
 }
@@ -414,15 +417,17 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
       </div>
     );
   }
-  const template = returnRecord?.tax_return_template;
-  const isStatutory = Boolean(template && Object.hasOwn(TAX_RETURN_TEMPLATES, template) && TAX_RETURN_TEMPLATES[template].mode === 'boxes');
+  // Same resolution as the return's downloads: the return's own template, else its company's.
+  const template = returnRecord ? resolveTaxReturnTemplate(db, returnRecord) : null;
+  const isStatutory = Boolean(template && isStatutoryTaxTemplate(template));
+  const adjusted = isStatutory && TAX_RETURN_TEMPLATES[template].boxes.some((b) => b.adjustment);
   const variant = isStatutory ? template : 'generic';
   return (
     <div className="list-wrap">
       {returnRecord && (
         <div className="row" style={{ marginBottom: 8 }}>
           <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, taxReturnToCsv(db, returnRecord))}>{t('Export CSV')}</button>
-          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, taxReturnToCsv(db, returnRecord), { sheetName: safeBase, columnTypes: ['text', 'text', 'number', 'number'], negativeFormat })}>{t('Export XLSX')}</button>
+          <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, taxReturnToCsv(db, returnRecord), { sheetName: safeBase, columnTypes: ['text', 'text', 'number', 'number', ...(adjusted ? ['number'] : [])], negativeFormat })}>{t('Export XLSX')}</button>
           <button type="button" className="btn sm" onClick={() => exportTaxReturnXml(db, returnRecord, safeBase)}>{t('Export XML')}</button>
         </div>
       )}
@@ -434,6 +439,7 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
               <th>{t('Description')}</th>
               <th className="num">{t('Base')}</th>
               <th className="num">{t('Tax')}</th>
+              {adjusted && <th className="num">{t('Adjustment')}</th>}
             </tr>
           ) : (
             <tr>
@@ -451,7 +457,8 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
 
 /** The posted journal items behind one tax return box, shown under its row. */
 function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = money }) {
-  const { items, tax, base } = taxBoxItems(db, returnOrPeriod, code);
+  const { items, tax, base, adjustment } = taxBoxItems(db, returnOrPeriod, code);
+  const adjusted = adjustment !== undefined;
   const accountDisplay = (accId) => {
     const acc = read(db, 'account.account', accId);
     return acc ? `${acc.code} ${acc.name}` : '—';
@@ -468,11 +475,12 @@ function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = 
               <th>{t('Partner')}</th>
               <th>{t('Label')}</th>
               <th className="num">{t('Tax')}</th>
+              {adjusted && <th className="num">{t('Adjustment')}</th>}
             </tr>
           </thead>
           <tbody>
             {items.length === 0
-              ? <tr><td colSpan={6}>{t('No records found.')}</td></tr>
+              ? <tr><td colSpan={adjusted ? 7 : 6}>{t('No records found.')}</td></tr>
               : items.map((it, idx) => (
                 <tr key={`${it.move_id}-${it.account_id}-${idx}`}>
                   <td>
@@ -486,11 +494,12 @@ function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = 
                   <td>{partnerName(db, it.partner_id)}</td>
                   <td>{it.name || '—'}</td>
                   <td className="num">{fmtMoney(it.tax)}</td>
+                  {adjusted && <td className="num">{fmtMoney(it.adjustment ?? 0)}</td>}
                 </tr>
               ))}
           </tbody>
           <tfoot>
-            <tr className="rep-total"><td colSpan={5}>{t('Total')}</td><td className="num">{fmtMoney(tax)}</td></tr>
+            <tr className="rep-total"><td colSpan={5}>{t('Total')}</td><td className="num">{fmtMoney(tax)}</td>{adjusted && <td className="num">{fmtMoney(adjustment)}</td>}</tr>
             <tr><td colSpan={5}>{t('Base')}</td><td className="num">{fmtMoney(base)}</td></tr>
           </tfoot>
         </table>
@@ -498,6 +507,18 @@ function TaxBoxDetailRow({ db, returnOrPeriod, code, colSpan, money: fmtMoney = 
     </tr>
   );
 }
+
+/** Statutory boxes for `spec`, or the model's error (e.g. a scope mixing company currencies) for the report to show. */
+function statutoryReturn(db, spec) {
+  try {
+    return { ...taxReturnBoxes(db, spec), error: null };
+  } catch (error) {
+    return { boxes: [], totals: {}, error: error.message };
+  }
+}
+
+/** A report body row that explains why the statutory boxes could not be built. */
+const StatutoryError = ({ message, colSpan }) => <tbody><tr><td colSpan={colSpan} className="text-warning">{t(message)}</td></tr></tbody>;
 
 /** A box amount that toggles its drill-down row. */
 function TaxAmountToggle({ value, open, onToggle, money: fmtMoney = money }) {
@@ -524,7 +545,10 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
       ...(period?.fiscalPositionId && period.fiscalPositionId !== 'all' ? { fiscalPositionId: period.fiscalPositionId } : {}),
     };
     const specs = periods.map((p) => ({ ...p, reviewMode: period?.reviewMode, journalIds: period?.journalIds, ...(effectiveCompanyId ? { company_id: effectiveCompanyId } : {}), ...taxFilter, tax_return_template: activeVariant }));
-    const reports = specs.map((spec) => activeVariant === 'generic' ? genericTaxRows(taxesByTax(db, spec)) : taxReturnBoxes(db, spec).boxes);
+    const statutory = activeVariant === 'generic' ? [] : specs.map((spec) => statutoryReturn(db, spec));
+    const failed = statutory.find((r) => r.error);
+    if (failed) return <StatutoryError message={failed.error} colSpan={2 + specs.length * 2} />;
+    const reports = activeVariant === 'generic' ? specs.map((spec) => genericTaxRows(taxesByTax(db, spec))) : statutory.map((r) => r.boxes);
     const rowKey = (row) => activeVariant === 'generic' ? taxItemKey({ ...row, tax_name: row.name }) : row.code;
     const rowsByReport = reports.map((rows) => new Map(rows.map((row) => [rowKey(row), row])));
     const keys = new Map(reports.flatMap((rows) => rows.map((row) => [rowKey(row), row])));
@@ -545,11 +569,17 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
 
   if (activeVariant !== 'generic') {
     const returnSpec = { ...effectivePeriod, tax_return_template: activeVariant };
-    const { boxes } = taxReturnBoxes(db, returnSpec);
+    const { boxes, totals: returnTotals, error } = statutoryReturn(db, returnSpec);
+    if (error) return <StatutoryError message={error} colSpan={4} />;
     const templateSpec = TAX_RETURN_TEMPLATES[activeVariant];
-    const payableCode = templateSpec?.boxes?.find((b) => b.kind === 'net_payable')?.code;
+    const payableCode = templateSpec?.boxes?.find((b) => b.kind === 'net_payable' || b.netPayable)?.code;
+    const adjusted = boxes.some((b) => b.adjustment !== undefined);
+    const unreported = returnTotals.unreported ?? 0;
     return (
       <tbody>
+        {unreported !== 0 && (
+          <tr className="rep-detail"><td colSpan={adjusted ? 5 : 4} className="text-warning">{t('Booked tax of {amount} is on no return box; fix the taxes or tax grids of those journal items.', { amount: fmtMoney(unreported) })}</td></tr>
+        )}
         {boxes.map((b) => (
           <Fragment key={b.code}>
             <tr className={b.kind === 'total' ? `rep-total ${b.code === payableCode ? 'strong' : ''}` : 'rep-detail'}>
@@ -561,9 +591,10 @@ export function Tax({ db, period, periods, companyId = 'all', variant = null, mo
               <td className="num">
                 <TaxAmountToggle value={b.tax} open={openBoxes.has(b.code)} onToggle={() => toggleBox(b.code)} money={fmtMoney} />
               </td>
+              {adjusted && <td className="num">{b.adjustment === undefined ? '' : <TaxAmountToggle value={b.adjustment} open={openBoxes.has(b.code)} onToggle={() => toggleBox(b.code)} money={fmtMoney} />}</td>}
             </tr>
             {openBoxes.has(b.code) && (
-              <TaxBoxDetailRow db={db} returnOrPeriod={returnSpec} code={b.code} colSpan={4} money={fmtMoney} />
+              <TaxBoxDetailRow db={db} returnOrPeriod={returnSpec} code={b.code} colSpan={adjusted ? 5 : 4} money={fmtMoney} />
             )}
           </Fragment>
         ))}
@@ -2051,7 +2082,7 @@ function ReportPage({ leaf, params }) {
     return accounts.some((a) => !a.plan_id || !rootPlanIds.has(planRoots.get(a.plan_id)));
   }, [db, leaf.report, rootPlans, effectivePeriod, periodError]);
   const reportCols = isTaxBoxes
-    ? ['Description', 'Base', 'Tax']
+    ? ['Description', 'Base', 'Tax', ...(TAX_RETURN_TEMPLATES[activeTaxVariant]?.boxes?.some((b) => b.adjustment) ? ['Adjustment'] : [])]
     : isAged
       ? ['Date', 'Currency', 'Amount in Currency', 'Account', 'Expected Date', ...BUCKETS(agingInterval).map(([, label]) => label), 'Total']
     : isDeferred
@@ -2103,8 +2134,15 @@ function ReportPage({ leaf, params }) {
           })
           : null
   );
-  const detailComparison = !periodError && periods && leaf.report === 'tax'
-    ? detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds, fiscalPositionId: foreignVatFps.length > 0 ? activeFiscalPositionId : null }) : null;
+  // A comparison the model rejects (e.g. companies in different currencies) falls back to the tax body, which shows why.
+  const detailComparison = (() => {
+    if (periodError || !periods || leaf.report !== 'tax') return null;
+    try {
+      return detailReportColumns(db, leaf.report, periods, { company_id: selectedCompany === 'all' ? null : Number(selectedCompany), analyticAccountIds, includeUnposted, variant: activeTaxVariant, taxIds: selectedTaxIds, fiscalPositionId: foreignVatFps.length > 0 ? activeFiscalPositionId : null });
+    } catch {
+      return null;
+    }
+  })();
   const tableRef = useRef(null);
   const isAudit = leaf.report === 'audit';
   const [auditUser, setAuditUser] = useState('');

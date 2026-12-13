@@ -82,3 +82,16 @@ test('the seller contact\'s fiscal position stays on the purchase, so editing a 
   const edited = models['purchase.order'].fields.order_line.onchange({ ...po.order_line[0], product_id: 2 }, 'product_id', mapped, po);
   assert.equal(edited.tax_id, other.id);
 });
+
+test('a 100% price-included purchase tax keeps the transferred amount as the bought price', () => {
+  const { db, saleTax } = setup();
+  const customs = create(db, 'account.tax', {
+    name: 'Customs VAT only', type_tax_use: 'purchase', amount: 100, amount_type: 'division', price_include_override: 'tax_included', company_id: null,
+  });
+  const withCustoms = write(customs.db, 'product', 2, { supplier_tax_id: customs.id });
+  const [l] = sold(withCustoms, { product_id: 2, qty: 2, price_unit: 50, discount: 0, ...taxSnapshot(saleTax) }).order_line;
+  assert.equal(l.tax_id, customs.id);
+  assert.equal(l.price_unit, 50);
+  assert.equal(lineUntaxed(l), 0);
+  assert.equal(lineTaxOf(l), 100);
+});
