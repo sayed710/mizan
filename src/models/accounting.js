@@ -79,6 +79,7 @@ import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
+import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -7805,6 +7806,7 @@ export const accountingModels = {
         },
         { label: 'Correct Credit Note', when: (r) => r.state === 'posted' && isRefund(r), run: correctCreditNote },
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
+        { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
         {
           label: 'Preview',
           name: 'preview_invoice',

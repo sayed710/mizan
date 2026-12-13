@@ -5257,15 +5257,56 @@ const ar = {
   'Missing follow-up mail templates during migration': 'قوالب بريد المتابعة غير موجودة أثناء الترحيل',
   'Content Template must belong to this company or be shared': 'يجب أن ينتمي قالب المحتوى إلى هذه الشركة أو يكون مشتركاً',
   'Company-owned templates cannot be made shared by a company-restricted user': 'لا يمكن للمستخدم المقيد بشركة تحويل القوالب المملوكة للشركة إلى قوالب مشتركة',
+  'Download e-invoice XML': 'تنزيل ملف XML للفاتورة الإلكترونية',
+  'Only customer invoices and credit notes can be exported as PINT AE e-invoices': 'يمكن تصدير فواتير العملاء والإشعارات الدائنة فقط كفواتير إلكترونية PINT AE',
+  'Only posted customer invoices and credit notes can be exported as PINT AE e-invoices': 'يمكن تصدير فواتير العملاء والإشعارات الدائنة المرحّلة فقط كفواتير إلكترونية PINT AE',
+  'Company not found for this document': 'لم يُعثر على الشركة لهذا المستند',
+  'PINT AE e-invoice export is only available for UAE companies': 'تصدير الفاتورة الإلكترونية PINT AE متاح فقط لشركات الإمارات العربية المتحدة',
+  'Document number is missing': 'رقم المستند مفقود',
+  'Document issue date is missing': 'تاريخ إصدار المستند مفقود',
+  'Document currency must be a valid 3-letter ISO currency code': 'يجب أن تكون عملة المستند رمز عملة ISO صالحاً من 3 أحرف',
+  'Configure the AED currency before exporting PINT AE e-invoices': 'حدّد عملة الدرهم الإماراتي (AED) قبل تصدير الفواتير الإلكترونية PINT AE',
+  'Configure an AED exchange rate for this document currency': 'حدّد سعر صرف للدرهم الإماراتي (AED) لعملة هذا المستند',
+  'Seller name is missing': 'اسم البائع مفقود',
+  'Seller country must be United Arab Emirates (AE)': 'يجب أن تكون دولة البائع الإمارات العربية المتحدة (AE)',
+  'Seller TRN is missing': 'الرقم الضريبي للبائع (TRN) مفقود',
+  'Seller TRN must be a valid 15-digit UAE TRN': 'يجب أن يكون الرقم الضريبي للبائع رقماً ضريبياً إماراتياً صالحاً من 15 رقماً',
+  'Seller street address is missing': 'عنوان شارع البائع مفقود',
+  'Seller city is missing': 'مدينة البائع مفقودة',
+  'Seller emirate is missing': 'إمارة البائع مفقودة',
+  'Seller emirate is not a valid UAE emirate': 'إمارة البائع ليست إمارة إماراتية صالحة',
+  'Customer is missing': 'العميل مفقود',
+  'Customer name is missing': 'اسم العميل مفقود',
+  'Customer country is missing': 'دولة العميل مفقودة',
+  'Customer TRN is required for B2B UAE supplies': 'الرقم الضريبي للعميل (TRN) مطلوب لتوريدات الأعمال في الإمارات',
+  'Customer TRN must be a valid 15-digit UAE TRN': 'يجب أن يكون الرقم الضريبي للعميل رقماً ضريبياً إماراتياً صالحاً من 15 رقماً',
+  'Customer street address is missing': 'عنوان شارع العميل مفقود',
+  'Customer city is missing': 'مدينة العميل مفقودة',
+  'Customer emirate is missing': 'إمارة العميل مفقودة',
+  'Customer emirate is not a valid UAE emirate': 'إمارة العميل ليست إمارة إماراتية صالحة',
+  'Customer country subdivision is missing': 'المنطقة أو الولاية الخاصة بالعميل مفقودة',
+  'Credit note must reference the original invoice': 'يجب أن يشير الإشعار الدائن إلى الفاتورة الأصلية',
+  'Document must have at least one invoice line': 'يجب أن يحتوي المستند على بند فاتورة واحد على الأقل',
+  'Line unit price cannot be negative': 'لا يمكن أن يكون سعر الوحدة في البند سالباً',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
 const ownArabic = (label) => (Object.hasOwn(ar, label) ? ar[label] : undefined);
 
+const translateSingle = (s) => ownArabic(s) ?? translatePattern(s, ownArabic);
+
 /** Translate an English UI string for an explicit language code (`en` or `ar`). */
 export function translate(s, langCode = lang, vars) {
   if (s == null) return '';
-  const arabic = langCode === 'ar' && typeof s === 'string' ? ownArabic(s) ?? translatePattern(s, ownArabic) : null;
+  let arabic = null;
+  if (langCode === 'ar' && typeof s === 'string') {
+    arabic = translateSingle(s);
+    if (arabic == null && s.includes('\n')) {
+      const lines = s.split('\n');
+      const translated = lines.map((line) => translateSingle(line) ?? line);
+      if (translated.some((line, i) => line !== lines[i])) arabic = translated.join('\n');
+    }
+  }
   const out = arabic ?? s;
   return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '') : out;
 }
