@@ -2793,6 +2793,7 @@ const invoiceLineField = {
     tax: { ...invoiceLineTaxPct, hidden: true },
     ...invoiceLineExtraBase,
     invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
+    permit_no: { type: 'char', label: 'Import Permit No', hidden: true },
     display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']] },
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
@@ -7065,6 +7066,12 @@ export const accountingModels = {
       },
       invoice_date_due: { type: 'date', label: 'Due Date', tracking: true },
       invoice_origin: { type: 'char', label: 'Source Document', readonly: true },
+      permit_no: {
+        type: 'char',
+        label: 'Import Permit No',
+        // FTA Audit File PermitNo: purchase documents of UAE companies only.
+        hideWhen: (r, db) => !isPurchase(r) || !['ae', 'ae_vat'].some((v) => [read(db, 'res.company', r?.company_id ?? 1)?.chart_template, read(db, 'res.company', r?.company_id ?? 1)?.tax_return_template].includes(v)),
+      },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -7855,7 +7862,7 @@ export const accountingModels = {
               {
                 title: 'Invoice',
                 fields: [
-                  ...(isPurchase(r) ? [] : [{ field: 'ref', label: 'Customer Reference' }]),
+                  ...(isPurchase(r) ? ['permit_no'] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),

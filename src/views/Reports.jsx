@@ -34,6 +34,7 @@ import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView, ReportFoldAll } from './FinancialReportPrint.jsx';
 import { toggleReportFold, toggleAllReportFolds } from './reportFold.js';
 import { GENERIC_TAX_TOTALS, TAX_RETURN_TEMPLATES, resolveTaxReturnTemplate, genericTaxRows, taxBoxItems, taxReturnBoxes, taxReturnToCsv, taxReturnToXml } from '../models/taxExport.js';
+import { isUaeCompany, uaeAuditFileToCsv, uaeAuditFileToXml } from '../models/uaeAuditFile.js';
 import { budgetCurrency, BudgetMoneyCell } from './budget-currency.js';
 import { cashflowAnalyticColumns, cashflowColumns, detailReportColumns, executiveColumns, periodsFor, selectedOptionIds } from './reportCompare.js';
 import { customPeriodError, DEFAULT_REPORT_PERIOD, PERIODS, reportPage, reportPeriodRange, updateReportParam } from './reportNavigation.js';
@@ -335,7 +336,22 @@ const exportTaxReturnXml = (db, retOrSpec, baseName = retOrSpec?.name || 'tax-re
   downloadXml(`${safeBase}.xml`, taxReturnToXml(db, retOrSpec));
 };
 
+const runUaeFafDownload = (format, db, retOrSpec, baseName, setError) => {
+  const safeBase = String(baseName || 'faf').replace(/[^a-zA-Z0-9_-]+/g, '-');
+  setError?.('');
+  try {
+    if (format === 'csv') {
+      downloadCsv(`${safeBase}-faf.csv`, uaeAuditFileToCsv(db, retOrSpec));
+    } else {
+      downloadXml(`${safeBase}-faf.xml`, uaeAuditFileToXml(db, retOrSpec));
+    }
+  } catch (err) {
+    setError?.(err?.message ?? '');
+  }
+};
+
 export function TaxReportTable({ db, period, returnRecord = null }) {
+  const [fafError, setFafError] = useState('');
   const safeBase = String(returnRecord?.name || 'tax-return').replace(/[^a-zA-Z0-9_-]+/g, '-');
   const fmtMoney = reportMoney(db, returnRecord?.company_id ?? period?.company_id);
   const negativeFormat = companyNegativeFormat(db, returnRecord?.company_id ?? period?.company_id);
@@ -422,6 +438,8 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
   const isStatutory = Boolean(template && isStatutoryTaxTemplate(template));
   const adjusted = isStatutory && TAX_RETURN_TEMPLATES[template].boxes.some((b) => b.adjustment);
   const variant = isStatutory ? template : 'generic';
+  const fafCompanyId = returnRecord?.company_id ?? period?.company_id ?? null;
+  const isUaeReturn = template === 'ae_vat' && fafCompanyId != null && isUaeCompany(db, fafCompanyId);
   return (
     <div className="list-wrap">
       {returnRecord && (
@@ -429,6 +447,13 @@ export function TaxReportTable({ db, period, returnRecord = null }) {
           <button type="button" className="btn sm" onClick={() => downloadCsv(`${safeBase}.csv`, taxReturnToCsv(db, returnRecord))}>{t('Export CSV')}</button>
           <button type="button" className="btn sm" onClick={() => downloadXlsx(`${safeBase}.xlsx`, taxReturnToCsv(db, returnRecord), { sheetName: safeBase, columnTypes: ['text', 'text', 'number', 'number', ...(adjusted ? ['number'] : [])], negativeFormat })}>{t('Export XLSX')}</button>
           <button type="button" className="btn sm" onClick={() => exportTaxReturnXml(db, returnRecord, safeBase)}>{t('Export XML')}</button>
+          {isUaeReturn && (
+            <>
+              <button type="button" className="btn sm" onClick={() => runUaeFafDownload('csv', db, returnRecord, safeBase, setFafError)}>{t('Export FAF (CSV)')}</button>
+              <button type="button" className="btn sm" onClick={() => runUaeFafDownload('xml', db, returnRecord, safeBase, setFafError)}>{t('Export FAF (XML)')}</button>
+            </>
+          )}
+          {fafError && <span role="alert">{t(fafError)}</span>}
         </div>
       )}
       <table className="list report">
@@ -1963,6 +1988,7 @@ function ReportPage({ leaf, params }) {
     : (countryTemplateKey ?? 'generic');
   const isTaxBoxes = leaf.report === 'tax' && activeTaxVariant !== 'generic';
   const xmlCompanyId = selectedCompanyId ?? (companies.length === 1 ? companies[0].id : null);
+  const isUaeTaxReport = isTaxBoxes && activeTaxVariant === 'ae_vat' && xmlCompanyId != null && isUaeCompany(companyDb, xmlCompanyId);
   const period = useMemo(
     () => (isAged || isValuation || isFollowUps
       ? { from: '', to: agedReportDate(asOfState.date) }
@@ -2167,6 +2193,7 @@ function ReportPage({ leaf, params }) {
   const [followupError, setFollowupError] = useState('');
   const [pdfError, setPdfError] = useState('');
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [fafError, setFafError] = useState('');
   const followupAllowed = useMemo(() => {
     if (!isFollowUps) return [];
     const settingsAllowed = sourceDb.settings?.allowed_company_ids ?? [currentCompany(sourceDb)];
@@ -2959,6 +2986,43 @@ function ReportPage({ leaf, params }) {
           {t('Export XML')}
         </button>
       )}
+      {isUaeTaxReport && (
+        <>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={Boolean(periodError) || selectedTaxIds.length > 0}
+            title={selectedTaxIds.length > 0 ? t('Clear the Taxes filter to export the FTA Audit File') : undefined}
+            onClick={() => {
+              if (periodError || selectedTaxIds.length > 0) return;
+              runUaeFafDownload('csv', db, {
+                ...period,
+                company_id: xmlCompanyId,
+                tax_return_template: activeTaxVariant,
+              }, `uae-faf-${period.from || 'all'}-${period.to || ''}`, setFafError);
+            }}
+          >
+            {t('Export FAF (CSV)')}
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={Boolean(periodError) || selectedTaxIds.length > 0}
+            title={selectedTaxIds.length > 0 ? t('Clear the Taxes filter to export the FTA Audit File') : undefined}
+            onClick={() => {
+              if (periodError || selectedTaxIds.length > 0) return;
+              runUaeFafDownload('xml', db, {
+                ...period,
+                company_id: xmlCompanyId,
+                tax_return_template: activeTaxVariant,
+              }, `uae-faf-${period.from || 'all'}-${period.to || ''}`, setFafError);
+            }}
+          >
+            {t('Export FAF (XML)')}
+          </button>
+        </>
+      )}
+      {fafError && <span role="alert">{t(fafError)}</span>}
       </div>
       {periodError && (
         <div className="alert" role="alert" style={{ margin: '0 16px 12px' }}>

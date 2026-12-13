@@ -5233,6 +5233,21 @@ const ar = {
   'Missing follow-up mail templates during migration': 'قوالب بريد المتابعة غير موجودة أثناء الترحيل',
   'Content Template must belong to this company or be shared': 'يجب أن ينتمي قالب المحتوى إلى هذه الشركة أو يكون مشتركاً',
   'Company-owned templates cannot be made shared by a company-restricted user': 'لا يمكن للمستخدم المقيد بشركة تحويل القوالب المملوكة للشركة إلى قوالب مشتركة',
+  'Arabic Name': 'الاسم بالعربية',
+  'Tax Agency Name': 'اسم الوكالة الضريبية',
+  'Tax Agency Number (TAN)': 'رقم الوكالة الضريبية (TAN)',
+  'Tax Agent Name': 'اسم الوكيل الضريبي',
+  'Tax Agent Approval Number (TAAN)': 'رقم اعتماد الوكيل الضريبي (TAAN)',
+  'Import Permit No': 'رقم تصريح الاستيراد',
+  'UAE Tax': 'ضريبة الإمارات',
+  'Export FAF (CSV)': 'تصدير ملف التدقيق الضريبي (CSV)',
+  'Export FAF (XML)': 'تصدير ملف التدقيق الضريبي (XML)',
+  'Clear the Taxes filter to export the FTA Audit File': 'امسح مرشح الضرائب لتصدير ملف التدقيق الضريبي للهيئة',
+  'Select a single company before exporting an FTA Audit File': 'اختر شركة واحدة قبل تصدير ملف التدقيق الضريبي للهيئة',
+  'FTA Audit File export is only available for UAE companies': 'تصدير ملف التدقيق الضريبي للهيئة متاح لشركات الإمارات العربية المتحدة فقط',
+  'Clear the tax filter before exporting an FTA Audit File': 'امسح مرشح الضرائب قبل تصدير ملف التدقيق الضريبي للهيئة',
+  'Set valid start and end dates before exporting an FTA Audit File': 'حدّد تاريخَي بداية ونهاية صالحين قبل تصدير ملف التدقيق الضريبي للهيئة',
+  'Period start date must be on or before the end date': 'يجب أن يكون تاريخ بداية الفترة مساوياً لتاريخ النهاية أو قبله',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

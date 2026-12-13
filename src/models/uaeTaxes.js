@@ -24,19 +24,19 @@ export const uaeEmirateTaxName = (stateCode) => (UAE_EMIRATES.some(([code]) => c
  * Reverse charge books +100% recoverable input and -100% output, so the bill total excludes the tax.
  */
 export const UAE_TAX_SPECS = [
-  ...UAE_EMIRATES.map(([code, , box]) => ({ name: `5% ${code}`, type_tax_use: 'sale', amount: 5, label: '5%', base: [box], tax: [[100, 'output', box]] })),
-  { name: '0%', type_tax_use: 'sale', amount: 0, label: '0%', base: ['4'], tax: [[100, null, null]] },
-  { name: '0% EX', type_tax_use: 'sale', amount: 0, label: '0% Export', base: ['4'], tax: [[100, null, null]] },
-  { name: '0% EXT', type_tax_use: 'sale', amount: 0, label: 'Exempt', base: ['5'], tax: [[100, null, null]] },
-  { name: '5% TR TS', type_tax_use: 'sale', amount: 5, label: '5% Tax Refund', base: ['2'], tax: [[100, 'output', '2']] },
-  { name: 'Out of Scope', type_tax_use: 'sale', amount: 0, label: 'Out of Scope', base: [], tax: [[100, null, null]] },
-  { name: '5%', type_tax_use: 'purchase', amount: 5, label: '5%', base: ['9'], tax: [[100, 'input', '9']] },
-  { name: '0%', type_tax_use: 'purchase', amount: 0, label: '0%', base: [], tax: [[100, null, null]] },
-  { name: '0% EXT', type_tax_use: 'purchase', amount: 0, label: 'Exempt', base: [], tax: [[100, null, null]] },
-  { name: '5% R C', type_tax_use: 'purchase', amount: 5, label: '5% Reverse Charge', base: ['3', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '3']] },
+  ...UAE_EMIRATES.map(([code, , box]) => ({ name: `5% ${code}`, type_tax_use: 'sale', amount: 5, label: '5%', taxCode: 'SR', base: [box], tax: [[100, 'output', box]] })),
+  { name: '0%', type_tax_use: 'sale', amount: 0, label: '0%', taxCode: 'ZR', base: ['4'], tax: [[100, null, null]] },
+  { name: '0% EX', type_tax_use: 'sale', amount: 0, label: '0% Export', taxCode: 'ZR', base: ['4'], tax: [[100, null, null]] },
+  { name: '0% EXT', type_tax_use: 'sale', amount: 0, label: 'Exempt', taxCode: 'EX', base: ['5'], tax: [[100, null, null]] },
+  { name: '5% TR TS', type_tax_use: 'sale', amount: 5, label: '5% Tax Refund', taxCode: 'SR', base: ['2'], tax: [[100, 'output', '2']] },
+  { name: 'Out of Scope', type_tax_use: 'sale', amount: 0, label: 'Out of Scope', taxCode: 'OS', base: [], tax: [[100, null, null]] },
+  { name: '5%', type_tax_use: 'purchase', amount: 5, label: '5%', taxCode: 'SR', base: ['9'], tax: [[100, 'input', '9']] },
+  { name: '0%', type_tax_use: 'purchase', amount: 0, label: '0%', taxCode: 'ZR', base: [], tax: [[100, null, null]] },
+  { name: '0% EXT', type_tax_use: 'purchase', amount: 0, label: 'Exempt', taxCode: 'EX', base: [], tax: [[100, null, null]] },
+  { name: '5% R C', type_tax_use: 'purchase', amount: 5, label: '5% Reverse Charge', taxCode: 'RC', base: ['3', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '3']] },
   // Non-VAT-registered importers: the customs VAT paid is the whole line price, booked to Customs and kept out of VAT closing.
-  { name: '5% EX ONLY', type_tax_use: 'purchase', amount: 100, amount_type: 'division', priceIncluded: true, label: '5% Import', base: [], tax: [[100, 'customs', null]] },
-  { name: '5% EX P', type_tax_use: 'purchase', amount: 5, label: '5% Import Postponed', base: ['6', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '6']] },
+  { name: '5% EX ONLY', type_tax_use: 'purchase', amount: 100, amount_type: 'division', priceIncluded: true, label: '5% Import', taxCode: 'IM', base: [], tax: [[100, 'customs', null]] },
+  { name: '5% EX P', type_tax_use: 'purchase', amount: 5, label: '5% Import Postponed', taxCode: 'IM', base: ['6', '10'], tax: [[100, 'rc_input', '10'], [-100, 'output', '6']] },
 ];
 
 const grids = (box, base = 1, tax = 1) => ({ base: [[uaeGrid(box, 'base'), base]], tax: [[uaeGrid(box, 'tax'), tax]] });
