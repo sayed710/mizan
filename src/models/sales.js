@@ -373,7 +373,8 @@ function invoiceFrom(db, order, moveType, originField, options = {}) {
   let lines = order.order_line
     .map((l) => ({ ...l, qty: qtyToInvoice(db, l, order) }))
     .filter((l) => l.qty > 0)
-    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => l);
+    // A line without its own description is labelled with the product, as when the product is picked on the invoice.
+    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }));
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);
   else if (lines.length && moveType === 'out_invoice') {
     if (order.order_line.every((l) => invoiceable(l) >= (Number(l.qty) || 0)) && search(db, 'account.move').some((m) => m.sale_id === order.id && m.move_type === 'out_invoice' && m.state === 'draft' && (m.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0))) throw new Error('Post or cancel the draft down payment before creating the final invoice');
