@@ -293,6 +293,7 @@ export function FollowUpWizard({ partnerId, companyId, onClose }) {
           channel: 'whatsapp',
           ignoreNextActionDate: true,
           advanceLevel: !completed.levelTransitioned,
+          sentContent: letter.message,
         });
         const waSaved = await commit(nextWa, { quiet: true });
         if (waSaved && waSaved.ok === false) throw new Error(waSaved.error ?? 'Could not save changes');
@@ -317,6 +318,7 @@ export function FollowUpWizard({ partnerId, companyId, onClose }) {
           channel: 'letter',
           ignoreNextActionDate: true,
           advanceLevel: !completed.levelTransitioned,
+          sentContent: letter.message,
         });
         const result = await commit(nextPrint, { quiet: true });
         if (result && result.ok === false) throw new Error(result.error ?? 'Could not save changes');

@@ -24,7 +24,7 @@ test('letter includes open overdue and future invoices with separate totals', ()
   assert.deepEqual(data.invoices.map((x) => x.overdue), [true, false]);
   assert.equal(data.due[0].amount, 150);
   assert.equal(data.overdue[0].amount, 100);
-  assert.ok(data.level.message);
+  assert.ok(data.message);
 });
 
 test('follow-up email includes letter table and records the manual reminder only after delivery', async () => {

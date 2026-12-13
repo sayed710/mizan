@@ -39,9 +39,6 @@ const ODOO_ROLE = {
 
 // Known difference (C1): Odoo's depreciation expense account (424000) has account_type 'expense_depreciation',
 // whereas Mizan's EG chart depreciation expense account (680000, src/models/ledger.js:87) has account_type 'expense'.
-// Known difference (C6): Odoo seeds 3 follow-up levels (7, 15, 30 days after) linked to mail templates ('Kind Reminder',
-// 'Second Reminder', 'Last Reminder'); Mizan seeds 2 levels (15 and 30 days after) with inline message text and no
-// linked mail templates (src/seed.js:464-465).
 // Known difference (C7): Odoo 20 removed stock.valuation.layer and stock interim accounts, posting no entries on receipt
 // or delivery (receipt_and_delivery_entries: []), crediting stock valuation (120100) directly on invoice COGS and
 // debiting it on vendor bills, and creating a draft stock closing entry under real_time valuation. Mizan retains
@@ -288,16 +285,19 @@ test('parity C5: analytic distribution splits invoice and bill with rounding rem
   assert.deepEqual(sorted(actual), sorted(expected));
 });
 
-test('parity C6: seeded 15-day and 30-day follow-up levels match Odoo configuration fields', () => {
+test('parity C6: seeded follow-up levels and linked mail templates match Odoo', () => {
   const db = seed();
   const seeded = search(db, 'account.followup.level').sort((a, b) => a.delay - b.delay);
-  const levels = seeded.map((l) => ({ delay: l.display_delay, timing: l.reminder_timing, send_email: l.send_email, send_sms: l.send_sms }));
-  const expected15And30 = BATCH_C.C6.followup_levels
-    .slice(1)
-    .map(({ delay, timing, send_email, send_sms }) => ({ delay, timing, send_email, send_sms }));
-  assert.deepEqual(levels, expected15And30);
+  const levels = seeded.map((l) => ({
+    delay: l.display_delay,
+    timing: l.reminder_timing,
+    template: l.mail_template_id ? read(db, 'mail.template', l.mail_template_id)?.name ?? null : null,
+    send_email: l.send_email,
+    send_sms: l.send_sms,
+  }));
+  assert.deepEqual(levels, BATCH_C.C6.followup_levels);
   // The stored signed delay is what selects a level: Odoo's 'after' N days is +N.
-  assert.deepEqual(seeded.map((l) => Number(l.delay)), expected15And30.map(({ delay, timing }) => (timing === 'before' ? -delay : delay)));
+  assert.deepEqual(seeded.map((l) => Number(l.delay)), BATCH_C.C6.followup_levels.map(({ delay, timing }) => (timing === 'before' ? -delay : delay)));
 });
 
 test('parity C7: storable inventory flow matches Odoo net balances per role and invoice AR/income/COGS-expense', () => {

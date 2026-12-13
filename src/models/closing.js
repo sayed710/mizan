@@ -236,12 +236,12 @@ function documentSettlementLines(db, date) {
 }
 
 /** Open foreign-currency balance-sheet journal items grouped by company, account, currency and partner. */
-function foreignJournalPositions(db, date, { accountTypes = null, excludedLines = new Set(), companyId = null } = {}) {
+function foreignJournalPositions(db, date, { accountTypes = null, excludedLines = new Set(), companyId = null, excludeSameDateRevaluation = false } = {}) {
   const groups = new Map();
   // A company-scoped run reads that company's moves directly, whichever company is active.
   const moves = companyId ? (db.records['account.move'] ?? []).filter((m) => (m.company_id ?? 1) === companyId) : search(db, 'account.move');
   for (const move of moves) {
-    if (move.state !== 'posted' || (move.date ?? move.invoice_date ?? '') > date) continue;
+    if (move.state !== 'posted' || (move.date ?? move.invoice_date ?? '') > date || (excludeSameDateRevaluation && move.revaluation_date === date)) continue;
     const company = move.company_id ?? 1;
     (move.line_ids ?? []).forEach((line, index) => {
       if (excludedLines.has(journalLineKey(move.id, index))) return;
@@ -286,7 +286,7 @@ export function foreignBankBalances(db, date, { companyId = null } = {}) {
 }
 
 /** Open foreign positions visible to the selected companies, including manual balance-sheet entries. */
-export function foreignBalanceReport(db, date, { companyId = null, companyScoped = true } = {}) {
+export function foreignBalanceReport(db, date, { companyId = null, companyScoped = true, excludeSameDateRevaluation = false } = {}) {
   checkDate(date);
   const scoped = companyId ? db : companyScoped ? companyViewDb(db) : db;
   const source = companyId
@@ -294,7 +294,7 @@ export function foreignBalanceReport(db, date, { companyId = null, companyScoped
     : scoped;
   const invoices = unrealizedExchange(source, date);
   const settled = documentSettlementLines(source, date);
-  const manual = foreignJournalPositions(source, date, { excludedLines: settled });
+  const manual = foreignJournalPositions(source, date, { excludedLines: settled, excludeSameDateRevaluation });
   return [...invoices, ...manual];
 }
 
@@ -328,7 +328,7 @@ function revaluationJournalId(db, company) {
 export function revalueForeignBalances(db, date, { companyScoped = false, companyId = null, journalId = null, expenseAccountId = null, incomeAccountId = null, excludedAccountIds = [] } = {}) {
   checkDate(date);
   const excluded = Array.isArray(excludedAccountIds) ? excludedAccountIds : [];
-  const rows = foreignBalanceReport(db, date, { companyId, companyScoped }).filter((r) => r.difference && !excluded.includes(r.account_id));
+  const rows = foreignBalanceReport(db, date, { companyId, companyScoped, excludeSameDateRevaluation: true }).filter((r) => r.difference && !excluded.includes(r.account_id));
   const visible = search(companyId || !companyScoped ? db : companyViewDb(db), 'account.move')
     .filter((m) => (!companyId || (m.company_id ?? 1) === companyId) && m.revaluation_date === date && m.state === 'posted');
   const plans = [];

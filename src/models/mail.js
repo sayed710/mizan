@@ -165,15 +165,19 @@ export const mailModels = {
 
   'mail.template': {
     label: 'Email Templates',
-    guard: (_db, _before, after) => {
+    guard: (_db, _before, after, ctx) => {
       if (Array.isArray(after.attachments) && after.attachments.some((a) => !a?.file || (!a.file.data && !a.file.blob))) {
         return 'Each template attachment requires a file';
+      }
+      if (ctx?.companies && _before?.company_id && !after.company_id) {
+        return 'Company-owned templates cannot be made shared by a company-restricted user';
       }
       return null;
     },
     fields: {
       name: { type: 'char', label: 'Name', required: true },
       code: { type: 'char', label: 'Code', readonly: true, hidden: true },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },
       model: {
         type: 'selection',
         label: 'Applies to',
@@ -181,9 +185,9 @@ export const mailModels = {
         options: [['res.partner', 'Contact'], ['account.move', 'Invoice'], ['sale.order', 'Sales Order'], ['audit.report', 'Annual Report']],
       },
       subject: { type: 'char', label: 'Subject' },
-      subject_ar: { type: 'char', label: 'Arabic Subject', hideWhen: (r) => !['account.move', 'audit.report'].includes(r?.model) },
+      subject_ar: { type: 'char', label: 'Arabic Subject', hideWhen: (r) => !['res.partner', 'account.move', 'audit.report'].includes(r?.model) },
       body: { type: 'text', label: 'Body' },
-      body_ar: { type: 'text', label: 'Arabic Body', hideWhen: (r) => !['account.move', 'audit.report'].includes(r?.model) },
+      body_ar: { type: 'text', label: 'Arabic Body', hideWhen: (r) => !['res.partner', 'account.move', 'audit.report'].includes(r?.model) },
       attachments: {
         type: 'one2many',
         label: 'Attachments',
@@ -198,7 +202,7 @@ export const mailModels = {
     list: ['name', 'model', 'subject'],
     form: {
       title: 'name',
-      groups: [['model', 'subject', 'subject_ar']],
+      groups: [['model', 'company_id'], ['subject', 'subject_ar']],
       tabs: [
         { label: 'Content', fields: ['body', 'body_ar'] },
         { label: 'Attachments', fields: ['attachments'] },

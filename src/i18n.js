@@ -5252,6 +5252,11 @@ const ar = {
   'Linked deferral entry belongs to another company': 'قيد التأجيل المرتبط يتبع شركة أخرى',
   'Linked deferral entry type does not match schedule': 'نوع قيد التأجيل المرتبط لا يطابق الجدول',
   'Linked deferral entry source document does not match schedule': 'المستند المصدر لقيد التأجيل المرتبط لا يطابق الجدول',
+  'Kind Reminder': 'تذكير لطيف',
+  'Second Reminder': 'تذكير ثانٍ',
+  'Missing follow-up mail templates during migration': 'قوالب بريد المتابعة غير موجودة أثناء الترحيل',
+  'Content Template must belong to this company or be shared': 'يجب أن ينتمي قالب المحتوى إلى هذه الشركة أو يكون مشتركاً',
+  'Company-owned templates cannot be made shared by a company-restricted user': 'لا يمكن للمستخدم المقيد بشركة تحويل القوالب المملوكة للشركة إلى قوالب مشتركة',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

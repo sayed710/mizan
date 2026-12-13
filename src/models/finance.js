@@ -3150,12 +3150,414 @@ export function levelChannels(level) {
 
 export function levelChannel(level) { return levelChannels(level)[0] ?? null; }
 
+export const FOLLOWUP_TEMPLATE_SPECS = [
+  {
+    code: 'followup_kind_reminder',
+    name: 'Kind Reminder',
+    model: 'res.partner',
+    display_delay: 7,
+    reminder_timing: 'after',
+    subject: 'Payment reminder for {{ object.name }}',
+    subject_ar: 'تذكير بالدفع لـ {{ object.name }}',
+    body: [
+      'Dear {{ object.name }},',
+      '',
+      'This is a gentle reminder that the balance listed below has passed its due date. If you have already arranged payment, please disregard this message; otherwise, we kindly ask you to settle the open amount at your convenience.',
+    ].join('\n'),
+    body_ar: [
+      'عزيزي {{ object.name }}،',
+      '',
+      'هذا تذكير لطيف بأن الرصيد الموضح أدناه قد تجاوز تاريخ استحقاقه. إذا كنتم قد رتبتم السداد بالفعل، يرجى تجاهل هذه الرسالة؛ وإلا نرجو التكرم بسداد المبلغ المفتوح في أقرب وقت مناسب لكم.',
+    ].join('\n'),
+  },
+  {
+    code: 'followup_second_reminder',
+    name: 'Second Reminder',
+    model: 'res.partner',
+    display_delay: 15,
+    reminder_timing: 'after',
+    subject: 'Second payment reminder for {{ object.name }}',
+    subject_ar: 'تذكير ثانٍ بالدفع لـ {{ object.name }}',
+    body: [
+      'Dear {{ object.name }},',
+      '',
+      'Our records indicate that the overdue balance listed below remains unpaid. Please review the open invoices and remit payment promptly, or reach out if anything needs clarification.',
+    ].join('\n'),
+    body_ar: [
+      'عزيزي {{ object.name }}،',
+      '',
+      'تشير سجلاتنا إلى أن الرصيد المتأخر الموضح أدناه لم يتم سداده بعد. يرجى مراجعة الفواتير المفتوحة وسداد المبلغ في أسرع وقت، أو التواصل معنا إذا كان هناك أي استفسار.',
+    ].join('\n'),
+  },
+  {
+    code: 'followup_last_reminder',
+    name: 'Last Reminder',
+    model: 'res.partner',
+    display_delay: 30,
+    reminder_timing: 'after',
+    subject: 'Final payment reminder for {{ object.name }}',
+    subject_ar: 'التذكير الأخير بالدفع لـ {{ object.name }}',
+    body: [
+      'Dear {{ object.name }},',
+      '',
+      'Despite our previous notices, the overdue balance below is still outstanding. Please arrange immediate payment or contact our accounting team so we can resolve this account.',
+    ].join('\n'),
+    body_ar: [
+      'عزيزي {{ object.name }}،',
+      '',
+      'على الرغم من إشعاراتنا السابقة، لا يزال الرصيد المتأخر أدناه مستحقاً. يرجى ترتيب السداد الفوري أو التواصل مع فريق المحاسبة لدينا لتسوية هذا الحساب.',
+    ].join('\n'),
+  },
+];
+
+const LEGACY_DEFAULT_FOLLOWUP_SPECS = [
+  { delay: 15, message: 'Friendly reminder: please settle the amount below.' },
+  { delay: 30, message: 'Your account is overdue; please pay within 7 days.' },
+];
+
+const ensureModelSeq = (db, model) => {
+  const existing = db.records?.[model] ?? [];
+  const maxId = Math.max(db.seq?.[model] ?? 0, 0, ...existing.map((r) => Number(r?.id) || 0));
+  return maxId > (db.seq?.[model] ?? 0) ? { ...(db.seq ?? {}), [model]: maxId } : (db.seq ?? {});
+};
+
+/** Seed the three default follow-up mail templates per company when missing, matched by `model`, `code`, and `company_id`. */
+export function ensureFollowUpMailTemplates(db, companyId = null) {
+  if (!db) return db;
+  const companyIds = companyId != null
+    ? [companyId]
+    : (db.records?.['res.company']?.length ? db.records['res.company'].map((c) => c.id) : [1]);
+  let next = {
+    ...db,
+    records: db.records ?? {},
+    seq: ensureModelSeq(db, 'mail.template'),
+    messages: db.messages ?? [],
+  };
+  let changed = false;
+  for (const cId of companyIds) {
+    for (const spec of FOLLOWUP_TEMPLATE_SPECS) {
+      const found = (next.records['mail.template'] ?? []).some(
+        (t) => t.model === 'res.partner' && t.code === spec.code && t.company_id === cId,
+      );
+      if (!found) {
+        next = create(next, 'mail.template', {
+          company_id: cId,
+          code: spec.code,
+          name: spec.name,
+          model: spec.model,
+          subject: spec.subject,
+          subject_ar: spec.subject_ar,
+          body: spec.body,
+          body_ar: spec.body_ar,
+          attachments: [],
+        }).db;
+        changed = true;
+      }
+    }
+  }
+  return changed ? next : db;
+}
+
+function buildDefaultFollowUpLevelValues(companyId, spec, mailTemplateId) {
+  return {
+    company_id: companyId,
+    display_delay: spec.display_delay,
+    reminder_timing: spec.reminder_timing,
+    delay: followUpSignedDelay(spec.display_delay, spec.reminder_timing),
+    send_email: true,
+    send_sms: false,
+    print_letter: false,
+    join_invoices: true,
+    auto_execute: true,
+    create_activity: false,
+    activity_default_responsible_type: 'followup',
+    channel: 'email',
+    mail_template_id: mailTemplateId,
+  };
+}
+
+/** Seed the three default Odoo-parity follow-up levels for any company that has none yet. */
+export function ensureFollowUpLevels(db, companyId = null) {
+  if (!db?.records) return db;
+  const companyIds = companyId != null
+    ? (read(db, 'res.company', companyId) ? [companyId] : [])
+    : (db.records['res.company'] ?? []).map((c) => c.id);
+  const existingLevels = db.records['account.followup.level'] ?? [];
+  // Levels without a company are shared by every company (followUpLevelsForCompany), so they cover it too.
+  const missingCompanies = companyIds.filter(
+    (cId) => !existingLevels.some((l) => l.company_id == null || l.company_id === cId),
+  );
+  if (!missingCompanies.length) return db;
+
+  let next = {
+    ...db,
+    records: db.records ?? {},
+    seq: ensureModelSeq(db, 'account.followup.level'),
+    messages: db.messages ?? [],
+  };
+  for (const cId of missingCompanies) {
+    next = ensureFollowUpMailTemplates(next, cId);
+  }
+  next = { ...next, seq: ensureModelSeq(next, 'account.followup.level') };
+  for (const cId of missingCompanies) {
+    for (const spec of FOLLOWUP_TEMPLATE_SPECS) {
+      const tpl = (next.records['mail.template'] ?? []).find(
+        (t) => t.model === 'res.partner' && t.code === spec.code && t.company_id === cId,
+      );
+      if (!tpl) throw new Error(`Missing follow-up mail template: ${spec.code}`);
+      next = create(next, 'account.followup.level', buildDefaultFollowUpLevelValues(cId, spec, tpl.id)).db;
+    }
+  }
+  return next;
+}
+
+function matchesLegacyDefaultFollowUpLevel(level, spec) {
+  if (!level || level.active === false) return false;
+  if (level.name) return false;
+  if (Number(level.delay) !== spec.delay) return false;
+  if (level.display_delay != null && Number(level.display_delay) !== spec.delay) return false;
+  if ((level.reminder_timing ?? 'after') !== 'after') return false;
+  if (level.send_email !== true) return false;
+  if (Boolean(level.send_sms) !== false) return false;
+  if (Boolean(level.print_letter) !== false) return false;
+  if ((level.join_invoices ?? true) !== true) return false;
+  if ((level.auto_execute ?? true) !== true) return false;
+  if (Boolean(level.create_activity) !== false) return false;
+  if ((level.activity_default_responsible_type ?? 'followup') !== 'followup') return false;
+  if (level.mail_template_id != null) return false;
+  if (level.sms_template_id != null) return false;
+  if (String(level.sms_message ?? '') !== '') return false;
+  if (level.activity_type_id || String(level.activity_summary ?? '') !== '' || String(level.activity_note ?? '') !== '') return false;
+  if ((level.channel ?? 'email') !== 'email') return false;
+  if ((level.message ?? '') !== spec.message) return false;
+  return true;
+}
+
+/** Upgrade untouched legacy default levels and preserve schedules and partner progress across companies. */
+export function migrateDefaultFollowUpLevels(db) {
+  if (!db?.records) return db;
+  const levels = db.records['account.followup.level'] ?? [];
+  const activeLevels = levels.filter((l) => l.active !== false);
+  if (!activeLevels.length) return db;
+
+  const companies = [...(db.records['res.company'] ?? [])].sort((a, b) => a.id - b.id);
+  const companyIds = [...new Set([
+    ...companies.map((c) => c.id),
+    ...levels.map((l) => l.company_id ?? 1),
+  ])];
+  const targets = [];
+  for (const companyId of companyIds) {
+    const compLevels = levels.filter((l) => (l.company_id ?? 1) === companyId);
+    if (compLevels.length !== 2) continue;
+    const level15 = compLevels.find((l) => matchesLegacyDefaultFollowUpLevel(l, LEGACY_DEFAULT_FOLLOWUP_SPECS[0]));
+    const level30 = compLevels.find((l) => matchesLegacyDefaultFollowUpLevel(l, LEGACY_DEFAULT_FOLLOWUP_SPECS[1]));
+    if (!level15 || !level30 || level15 === level30) continue;
+    targets.push({ companyId, level15, level30 });
+  }
+
+  let next = db;
+  let changed = false;
+  const kindSpec = FOLLOWUP_TEMPLATE_SPECS[0];
+
+  if (targets.length) {
+    next = {
+      ...next,
+      records: next.records ?? {},
+      seq: ensureModelSeq(next, 'account.followup.level'),
+      messages: next.messages ?? [],
+    };
+    for (const { companyId } of targets) {
+      next = ensureFollowUpMailTemplates(next, companyId);
+    }
+    next = { ...next, seq: ensureModelSeq(next, 'account.followup.level') };
+
+    const updatesById = new Map();
+    for (const { companyId, level15, level30 } of targets) {
+      const tplByCode = new Map(
+        (next.records['mail.template'] ?? [])
+          .filter((t) => t.model === 'res.partner' && t.code && t.company_id === companyId)
+          .map((t) => [t.code, t]),
+      );
+      const secondTpl = tplByCode.get(FOLLOWUP_TEMPLATE_SPECS[1].code);
+      const lastTpl = tplByCode.get(FOLLOWUP_TEMPLATE_SPECS[2].code);
+      if (!tplByCode.get(kindSpec.code) || !secondTpl || !lastTpl) {
+        throw new Error('Missing follow-up mail templates during migration');
+      }
+      const stripLegacyMessage = (rec, tplId) => {
+        const { message: _oldMsg, ...rest } = rec;
+        return {
+          ...rest,
+          company_id: rec.company_id ?? companyId,
+          print_letter: rec.print_letter ?? false,
+          join_invoices: rec.join_invoices ?? true,
+          auto_execute: rec.auto_execute ?? true,
+          mail_template_id: tplId,
+        };
+      };
+      updatesById.set(level15.id, stripLegacyMessage(level15, secondTpl.id));
+      updatesById.set(level30.id, stripLegacyMessage(level30, lastTpl.id));
+    }
+
+    next = {
+      ...next,
+      records: {
+        ...next.records,
+        'account.followup.level': (next.records['account.followup.level'] ?? []).map(
+          (l) => updatesById.get(l.id) ?? l,
+        ),
+      },
+    };
+
+    for (const { companyId } of targets) {
+      const kindTpl = (next.records['mail.template'] ?? []).find(
+        (t) => t.model === 'res.partner' && t.code === kindSpec.code && t.company_id === companyId,
+      );
+      next = create(
+        next,
+        'account.followup.level',
+        buildDefaultFollowUpLevelValues(companyId, kindSpec, kindTpl.id),
+      ).db;
+    }
+    changed = true;
+  }
+
+  // Preserve schedules for companies that previously relied on another company's or shared levels.
+  const companiesById = new Map(companies.map((c) => [c.id, c]));
+  const activeForCompany = (cId) => (next.records['account.followup.level'] ?? [])
+    .filter((l) => l.active !== false && l.company_id === cId);
+  const pickSourceLevels = (cId) => {
+    const seen = new Set([cId]);
+    for (let pId = companiesById.get(cId)?.parent_id; pId && !seen.has(pId); pId = companiesById.get(pId)?.parent_id) {
+      seen.add(pId);
+      const ancLevels = activeForCompany(pId);
+      if (ancLevels.length) return ancLevels;
+    }
+    const mainLevels = activeForCompany(1);
+    if (mainLevels.length) return mainLevels;
+    for (const candidate of companies) {
+      const candLevels = activeForCompany(candidate.id);
+      if (candLevels.length) return candLevels;
+    }
+    return activeLevels;
+  };
+
+  const oldToNewByCompany = new Map();
+  const clonedTemplates = new Map();
+  for (const company of companies) {
+    const activeNextLevels = (next.records['account.followup.level'] ?? []).filter((l) => l.active !== false);
+    if (followUpLevelsForCompany(next, company.id, activeNextLevels).length > 0) continue;
+    const sourceLevels = pickSourceLevels(company.id);
+    if (!sourceLevels.length) continue;
+    next = {
+      ...next,
+      seq: ensureModelSeq(next, 'account.followup.level'),
+      messages: next.messages ?? [],
+    };
+    const levelMap = new Map();
+    for (const src of sourceLevels) {
+      const { id: oldId, ...vals } = src;
+      let mailTemplateId = vals.mail_template_id ?? null;
+      if (mailTemplateId != null) {
+        const srcTpl = read(next, 'mail.template', mailTemplateId);
+        if (srcTpl?.company_id != null && srcTpl.company_id !== company.id) {
+          const cacheKey = `${company.id}:${srcTpl.id}`;
+          if (clonedTemplates.has(cacheKey)) {
+            mailTemplateId = clonedTemplates.get(cacheKey);
+          } else {
+            const existingOwn = srcTpl.code
+              ? (next.records['mail.template'] ?? []).find(
+                (t) => t.model === srcTpl.model && t.code === srcTpl.code && t.company_id === company.id,
+              )
+              : null;
+            if (existingOwn) {
+              mailTemplateId = existingOwn.id;
+            } else {
+              const { id: _tplId, ...tplVals } = srcTpl;
+              next = { ...next, seq: ensureModelSeq(next, 'mail.template') };
+              const createdTpl = create(next, 'mail.template', { ...tplVals, company_id: company.id });
+              next = createdTpl.db;
+              mailTemplateId = createdTpl.id;
+            }
+            clonedTemplates.set(cacheKey, mailTemplateId);
+          }
+        }
+      }
+      const createdLevel = create(next, 'account.followup.level', {
+        ...vals,
+        company_id: company.id,
+        ...(mailTemplateId != null ? { mail_template_id: mailTemplateId } : {}),
+      });
+      next = createdLevel.db;
+      levelMap.set(oldId, createdLevel.id);
+    }
+    if (levelMap.size) oldToNewByCompany.set(company.id, levelMap);
+    changed = true;
+  }
+
+  if (oldToNewByCompany.size) {
+    const remapField = (map, id) => (id != null && map.has(id) ? map.get(id) : id);
+    let partnersChanged = false;
+    const nextPartners = (next.records['res.partner'] ?? []).map((partner) => {
+      const lines = partner.followup_lines;
+      if (!Array.isArray(lines) || !lines.length) return partner;
+      let lineDirty = false;
+      const nextLines = lines.map((line) => {
+        const map = oldToNewByCompany.get(line.company_id);
+        if (!map) return line;
+        const nextLevel = remapField(map, line.followup_level);
+        const nextLast = remapField(map, line.followup_last_level);
+        const nextActivity = remapField(map, line.followup_activity_level);
+        if (nextLevel === line.followup_level && nextLast === line.followup_last_level && nextActivity === line.followup_activity_level) {
+          return line;
+        }
+        lineDirty = true;
+        return {
+          ...line,
+          followup_level: nextLevel,
+          followup_last_level: nextLast,
+          followup_activity_level: nextActivity,
+        };
+      });
+      if (!lineDirty) return partner;
+      partnersChanged = true;
+      return { ...partner, followup_lines: nextLines };
+    });
+    if (partnersChanged) {
+      next = { ...next, records: { ...next.records, 'res.partner': nextPartners } };
+    }
+
+    let campaignsChanged = false;
+    const nextCampaigns = (next.records['sms.campaign'] ?? []).map((campaign) => {
+      if (!campaign.followup_sms || campaign.followup_level_id == null) return campaign;
+      const map = oldToNewByCompany.get(campaign.followup_company_id ?? campaign.company_id ?? 1);
+      if (!map?.has(campaign.followup_level_id)) return campaign;
+      campaignsChanged = true;
+      return { ...campaign, followup_level_id: map.get(campaign.followup_level_id) };
+    });
+    if (campaignsChanged) {
+      next = { ...next, records: { ...next.records, 'sms.campaign': nextCampaigns } };
+    }
+  }
+
+  return changed ? next : db;
+}
+
+/** Return the follow-up levels scoped to `companyId`, falling back to unscoped levels only when no company-specific ones exist. */
+export function followUpLevelsForCompany(db, companyId = null, allLevels = null) {
+  const levels = allLevels ?? search(db, 'account.followup.level');
+  if (companyId == null) return levels;
+  const own = levels.filter((l) => l.company_id === companyId);
+  if (own.length) return own;
+  return levels.filter((l) => l.company_id == null);
+}
+
 /** Resolve the reminder message body from a linked mail template (rendered for `partner`) or the level's message. */
 export function followUpLevelMessage(db, level, partner = null) {
   if (!level) return '';
   const tpl = level.mail_template_id ? read(db, 'mail.template', level.mail_template_id) : null;
-  if (tpl?.body != null && String(tpl.body).trim()) {
-    return renderTemplate(tpl.body, partner ?? {}).trim();
+  const rawBody = partner?.lang === 'ar' && String(tpl?.body_ar ?? '').trim() ? tpl.body_ar : tpl?.body;
+  if (rawBody != null && String(rawBody).trim()) {
+    return renderTemplate(rawBody, partner ?? {}).trim();
   }
   return String(level.message ?? '');
 }
@@ -3164,7 +3566,8 @@ export function followUpLevelMessage(db, level, partner = null) {
 export function followUpLevelSubject(db, level, partner = null) {
   if (!level) return 'Payment reminder';
   const tpl = level.mail_template_id ? read(db, 'mail.template', level.mail_template_id) : null;
-  const rendered = tpl?.subject ? renderTemplate(tpl.subject, partner ?? {}).trim() : '';
+  const rawSubject = partner?.lang === 'ar' && String(tpl?.subject_ar ?? '').trim() ? tpl.subject_ar : tpl?.subject;
+  const rendered = rawSubject ? renderTemplate(rawSubject, partner ?? {}).trim() : '';
   return rendered || followUpLevelName(level);
 }
 
@@ -3283,10 +3686,19 @@ function evaluateFollowUpGroup(db, group, levels, at) {
 
 /** Partners with overdue invoices (or upcoming invoices matching a "before" reminder), netted by open receivable credits. */
 export function followUps(db, at = today(), { ignoreNextActionDate = false, companyId = null } = {}) {
-  const levels = search(db, 'account.followup.level');
-  const minNegative = levels.reduce((min, l) => Math.min(min, Number(l.delay) || 0), 0);
-  const beforeCutoff = minNegative < 0 ? addDays(at, -minNegative) : null;
-  const bucketDue = (dueDate) => classifyDue(dueDate, at, beforeCutoff);
+  const allLevels = search(db, 'account.followup.level');
+  const bucketCache = new Map();
+  const bucketDueForCompany = (compId) => {
+    let fn = bucketCache.get(compId);
+    if (!fn) {
+      const compLevels = followUpLevelsForCompany(db, compId, allLevels);
+      const minNegative = compLevels.reduce((min, l) => Math.min(min, Number(l.delay) || 0), 0);
+      const beforeCutoff = minNegative < 0 ? addDays(at, -minNegative) : null;
+      fn = (dueDate) => classifyDue(dueDate, at, beforeCutoff);
+      bucketCache.set(compId, fn);
+    }
+    return fn;
+  };
 
   const groups = new Map();
   const ensureGroup = (partnerId, compId) => {
@@ -3313,7 +3725,7 @@ export function followUps(db, at = today(), { ignoreNextActionDate = false, comp
     const compLine = partnerFollowUp(partner, compId);
     if (compLine?.no_followup || compLine?.followup_status === 'no_action_needed') continue;
     if (!ignoreNextActionDate && compLine?.followup_next_action_date && compLine.followup_next_action_date > at) continue;
-    addInvoiceToFollowUpGroup(db, ensureGroup(m.partner_id, compId), m, at, bucketDue);
+    addInvoiceToFollowUpGroup(db, ensureGroup(m.partner_id, compId), m, at, bucketDueForCompany(compId));
   }
 
   for (const [key, group] of groups.entries()) {
@@ -3342,7 +3754,8 @@ export function followUps(db, at = today(), { ignoreNextActionDate = false, comp
 
   const by = new Map();
   for (const group of groups.values()) {
-    const evalGroup = evaluateFollowUpGroup(db, group, levels, at);
+    const groupLevels = followUpLevelsForCompany(db, group.companyId, allLevels);
+    const evalGroup = evaluateFollowUpGroup(db, group, groupLevels, at);
     if (!evalGroup) continue;
     const { allocation, debits, compCurr } = evalGroup;
     const creditRows = allocation.remainingCredits.map(({ document, date, companyAmount }) => {
@@ -3478,12 +3891,12 @@ function ensureFollowUpActivity(db, partnerId, part, level, at) {
   });
 }
 
-function applyFollowUpReminder(db, scope, partnerId, groups, at, channel, nextLevelBaseDate, { advanceLevel = true, pendingLetter = false } = {}) {
-  const levels = search(scope, 'account.followup.level').sort((a, b) => (Number(b.delay) || 0) - (Number(a.delay) || 0));
+function applyFollowUpReminder(db, scope, partnerId, groups, at, channel, nextLevelBaseDate, { advanceLevel = true, pendingLetter = false, sentContent = null } = {}) {
   let nextDb = db;
 
   for (const part of groups) {
     const cId = part.company_id;
+    const levels = followUpLevelsForCompany(scope, cId).sort((a, b) => (Number(b.delay) || 0) - (Number(a.delay) || 0));
     const level = followUpLevel(scope, part, at);
     const levelName = level ? followUpLevelName(level) : 'Payment reminder';
 
@@ -3491,7 +3904,8 @@ function applyFollowUpReminder(db, scope, partnerId, groups, at, channel, nextLe
     // Mixed-currency groups have no single total; the invoice amounts below carry the detail (Qodo 42).
     const summaryAmount = part.total == null ? 'Amounts' : round(part.total);
     const dueWord = part.upcoming || (part.oldest && part.oldest >= at) ? 'due' : 'overdue';
-    const detail = `${levelName}: ${summaryAmount} ${dueWord} — ${invoices}. ${level?.message ?? ''}`.trim();
+    const content = typeof sentContent === 'string' && sentContent.trim() ? sentContent.trim() : '';
+    const detail = `${levelName}: ${summaryAmount} ${dueWord} — ${invoices}.${content ? ` ${content}` : ''}`.trim();
     const channelText = channel ? `sent by ${channel}` : 'processed';
     const noteBody = `Payment reminder ${channelText}${level ? ` (${levelName})` : ''}:\n${followUpText(scope, part)}\n${detail}`;
     for (const invoice of part.invoices.filter((move) => Number(move.amount_residual) > 0 && (part.upcoming ? Boolean(move.upcoming) : !move.upcoming))) {
@@ -3741,10 +4155,10 @@ export function runFollowUps(db, at = today(), deliver = null) {
           nextDb = queueFollowUpSms(nextDb, partner, f, level, at, true);
           smsQueued = true;
           if ((!wantsEmail || emailAlreadySent) && !wantsLetter && !wantsOther) {
-            return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest);
+            return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { sentContent: followUpSmsText(nextDb, f, level) });
           }
           if (wantsLetter || wantsOther) {
-            nextDb = applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { advanceLevel: false, pendingLetter: wantsLetter });
+            nextDb = applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { advanceLevel: false, pendingLetter: wantsLetter, sentContent: followUpSmsText(nextDb, f, level) });
           } else {
             const curP = read(nextDb, 'res.partner', partner.id) ?? currentPartner;
             nextDb = write(nextDb, 'res.partner', partner.id, {
@@ -3771,6 +4185,7 @@ export function runFollowUps(db, at = today(), deliver = null) {
       const sent = applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'email', f.oldest, {
         advanceLevel: !smsFailed && !wantsLetter && !wantsOther,
         pendingLetter: wantsLetter,
+        sentContent: followUpLevelMessage(nextDb, level, partner),
       });
       const emailSent = () => {
         if (wantsLetter) return recordPendingLetter(sent, { smsFailed });
@@ -3805,7 +4220,7 @@ export function runFollowUps(db, at = today(), deliver = null) {
               { delivery_channel: 'email', delivery_state: outcome, delivery_error: reason },
             );
           }
-          return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest);
+          return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { sentContent: followUpSmsText(nextDb, f, level) });
         }
         if (wantsLetter) {
           if (!skipDuplicateOutboxNote) {
@@ -3862,7 +4277,7 @@ export function runFollowUps(db, at = today(), deliver = null) {
         reminderSource(f),
         { delivery_channel: 'email', delivery_state: partner.email?.trim() ? 'outbox_only' : 'failed', delivery_error: emailReason },
       );
-      return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest);
+      return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { sentContent: followUpSmsText(nextDb, f, level) });
     }
     if (wantsLetter) {
       if (wantsEmail && !emailAlreadySent) {
@@ -3884,7 +4299,7 @@ export function runFollowUps(db, at = today(), deliver = null) {
       return recordPendingLetter(nextDb, { smsFailed });
     }
     if ((smsQueued || smsAlreadyQueued) && !smsFailed && !wantsOther) {
-      return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest);
+      return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, 'sms', f.oldest, { sentContent: followUpSmsText(nextDb, f, level) });
     }
     if (!channel && level.create_activity) {
       return applyFollowUpReminder(nextDb, nextDb, partner.id, [f], at, null, f.oldest);
@@ -3904,7 +4319,8 @@ export function runFollowUps(db, at = today(), deliver = null) {
 export function followUpLevel(db, reminder, at = today()) {
   const days = Math.floor((new Date(at) - new Date(reminder.oldest)) / 864e5);
   const isUpcoming = Boolean(reminder?.upcoming || (reminder?.oldest && reminder.oldest >= at));
-  return search(db, 'account.followup.level')
+  const companyId = reminder?.company_id ?? reminder?.invoices?.[0]?.company_id ?? null;
+  return followUpLevelsForCompany(db, companyId)
     .filter((level) => (!isUpcoming || level.reminder_timing === 'before' || Number(level.delay) < 0)
       && days >= (Number(level.delay) || 0))
     .sort((a, b) => (Number(b.delay) || 0) - (Number(a.delay) || 0))[0];
@@ -3968,21 +4384,33 @@ const manualFollowUpGroups = (db, scope, partnerId, at, reminder, companyId, { i
 /** Record preparation without claiming that the email was sent. */
 export function openManualFollowUp(db, partnerId, at = today(), { scope = db, reminder = null, companyId = null, ignoreNextActionDate = true } = {}) {
   const groups = manualFollowUpGroups(db, scope, partnerId, at, reminder, companyId, { ignoreNextActionDate });
-  return groups.reduce((next, part) => postNote(next, 'res.partner', partnerId,
-    `Payment reminder opened in mail app:\n${followUpText(scope, part)}`, reminderSource(part)), db);
+  return groups.reduce((next, part) => {
+    const partner = read(scope, 'res.partner', partnerId) ?? read(next, 'res.partner', partnerId);
+    const level = followUpLevel(scope, part, at);
+    const draft = partner?.email?.trim() ? followUpEmail(scope, part, level, partner).text : followUpText(scope, part);
+    return postNote(next, 'res.partner', partnerId, `Payment reminder opened in mail app:\n${draft}`, reminderSource(part));
+  }, db);
 }
 
 /** Record a reminder confirmed sent by hand. */
-export function logManualFollowUp(db, partnerId, at = today(), { scope = db, reminder = null, companyId = null, channel = 'email', nextLevelBaseDate = null, ignoreNextActionDate = true, advanceLevel = true, pendingLetter = false } = {}) {
+export function logManualFollowUp(db, partnerId, at = today(), { scope = db, reminder = null, companyId = null, channel = 'email', nextLevelBaseDate = null, ignoreNextActionDate = true, advanceLevel = true, pendingLetter = false, sentContent = null } = {}) {
   if (!['email', 'sms', 'phone', 'letter', 'whatsapp'].includes(channel)) throw new Error('Invalid reminder channel');
   if (channel === 'email' && !read(db, 'res.partner', partnerId)?.email?.trim()) {
     throw new Error('A customer email address is required to send an email reminder');
   }
   const groups = manualFollowUpGroups(db, scope, partnerId, at, reminder, companyId, { ignoreNextActionDate });
-  const queued = channel === 'sms'
-    ? groups.reduce((state, part) => queueFollowUpSms(state, read(state, 'res.partner', partnerId), part, followUpLevel(scope, part, at), at), db)
-    : db;
-  return applyFollowUpReminder(queued, scope, partnerId, groups, at, channel, nextLevelBaseDate, { advanceLevel, pendingLetter });
+  if (channel === 'sms') {
+    return groups.reduce((state, part) => {
+      const level = followUpLevel(scope, part, at);
+      const queued = queueFollowUpSms(state, read(state, 'res.partner', partnerId), part, level, at);
+      return applyFollowUpReminder(queued, scope, partnerId, [part], at, channel, nextLevelBaseDate, {
+        advanceLevel,
+        pendingLetter,
+        sentContent: sentContent ?? followUpSmsText(scope, part, level),
+      });
+    }, db);
+  }
+  return applyFollowUpReminder(db, scope, partnerId, groups, at, channel, nextLevelBaseDate, { advanceLevel, pendingLetter, sentContent });
 }
 
 const followUpStatusIndexCache = new WeakMap();
@@ -4062,7 +4490,7 @@ function partnerReminderForStatus(db, partnerId, companyId, at) {
     return null;
   }
 
-  const levels = search(db, 'account.followup.level');
+  const levels = followUpLevelsForCompany(db, companyId);
   const minNegative = levels.reduce((min, l) => Math.min(min, Number(l.delay) || 0), 0);
   const beforeCutoff = minNegative < 0 ? addDays(at, -minNegative) : null;
   const bucketDue = (dueDate) => classifyDue(dueDate, at, beforeCutoff);
@@ -4107,7 +4535,7 @@ function partnerReminderForStatus(db, partnerId, companyId, at) {
   }
 
   const evalGroup = evaluateFollowUpGroup(db, group, levels, at);
-  const reminder = evalGroup ? { oldest: oldestOverdueDate(evalGroup.debits), upcoming: !evalGroup.hasOverdue } : null;
+  const reminder = evalGroup ? { oldest: oldestOverdueDate(evalGroup.debits), upcoming: !evalGroup.hasOverdue, company_id: companyId } : null;
   index.partnerReminders.set(cacheKey, reminder);
   return reminder;
 }
@@ -4443,6 +4871,7 @@ export async function processFollowUps(db, partnerIds, {
               ignoreNextActionDate: true,
               advanceLevel: !(wantsLetter || wantsPhone),
               pendingLetter: wantsLetter,
+              sentContent: letter.message,
             });
             const out = await deliverEmail(email, { db: nextDb, stagedDb: staged, partner: currentPartner, reminder: letter.reminder, level: letter.level, companyId: cId, pendingLetter: wantsLetter });
             if (out && typeof out === 'object' && out.serverHandled) {
@@ -4766,7 +5195,7 @@ export const financeModels = {
         type: 'many2one',
         relation: 'mail.template',
         label: 'Content Template',
-        domain: (tpl) => !tpl?.model || tpl.model === 'res.partner',
+        domain: (tpl, level) => (!tpl?.model || tpl.model === 'res.partner') && (!tpl?.company_id || !level?.company_id || tpl.company_id === level.company_id),
         hideWhen: (r) => !r?.send_email && !r?.print_letter,
       },
       sms_template_id: {
@@ -4817,7 +5246,7 @@ export const financeModels = {
         type: 'text',
         label: 'Email Message',
         placeholder: 'Optional email reminder message',
-        hideWhen: (r) => !r?.send_email,
+        hideWhen: (r) => !r?.send_email || Boolean(r?.mail_template_id),
       },
     },
     defaults: () => ({
@@ -4890,6 +5319,9 @@ export const financeModels = {
       if (record.mail_template_id != null) {
         const tpl = read(db, 'mail.template', record.mail_template_id);
         if (tpl && tpl.model && tpl.model !== 'res.partner') return 'Content Template must apply to Contact';
+        if (tpl && tpl.company_id && (record.company_id ?? 1) !== tpl.company_id) {
+          return 'Content Template must belong to this company or be shared';
+        }
       }
       if (record.sms_template_id != null) {
         const tpl = read(db, 'sms.template', record.sms_template_id);

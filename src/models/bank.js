@@ -2,7 +2,7 @@
 import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { monthFilters, shiftMonth, today } from './common.js';
-import { bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
+import { accountCurrencyFields, bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { appendDocumentSettlement, markAsReviewed, residual, settleWriteoff } from './accounting.js';
 import { settlementCompanyAmount } from './settlement.js';
@@ -512,7 +512,20 @@ function paymentOutstandingItem(db, payment, line, via) {
     name: payment.name || line.payment_ref,
     isDirect: !outstanding,
     currency_id: liquidityLine.currency_id ?? null,
+    amount_currency: liquidityLine.amount_currency ?? null,
   };
+}
+
+/** Reverse the payment line's foreign currency when booked, else fall back to statement currency. */
+function paymentClearingCurrencyFields(db, item, fxAmount, { companyCurrId, statementCurrencyId, foreign, incoming }) {
+  if (item.currency_id && item.currency_id !== companyCurrId && item.amount_currency != null) {
+    const curr = read(db, 'res.currency', item.currency_id);
+    return {
+      currency_id: item.currency_id,
+      amount_currency: roundCurrency(-(Number(item.amount_currency) || 0), curr) || 0,
+    };
+  }
+  return foreign ? { currency_id: statementCurrencyId, amount_currency: incoming ? -fxAmount : fxAmount } : {};
 }
 
 export function matchPayment(db, line) {
@@ -525,10 +538,17 @@ export function matchPayment(db, line) {
   const amount = line.bank_move_id ? round(line.open_amount) : bookedTotal;
   const paymentsTotal = round(outstandingItems.reduce((sum, item) => sum + item.amount, 0));
   const incoming = line.amount > 0;
+  const companyCurrId = companyCurrencyRecord(db, company)?.id;
   const statementCurrencyId = line.currency_id ?? journal?.currency_id;
-  const foreign = statementCurrencyId && statementCurrencyId !== companyCurrencyRecord(db, company)?.id;
+  const foreign = statementCurrencyId && statementCurrencyId !== companyCurrId;
   const journalCurr = foreign ? read(db, 'res.currency', statementCurrencyId) : null;
-  const fxAmounts = foreign ? payments.map((p) => roundCurrency(p.amount, journalCurr)) : [];
+  const fxAmounts = foreign ? payments.map((p, i) => {
+    const item = outstandingItems[i];
+    if (item.currency_id === statementCurrencyId && item.amount_currency != null) {
+      return roundCurrency(Math.abs(Number(item.amount_currency) || 0), journalCurr);
+    }
+    return roundCurrency(p.amount, journalCurr);
+  }) : [];
   const foreignAmount = foreign
     ? (line.bank_move_id
         ? roundCurrency(Math.abs(line.amount) * amount / bookedTotal, journalCurr)
@@ -596,9 +616,12 @@ export function matchPayment(db, line) {
     ? [{ account_id: exchangeAccount(currentDb, company, exchangeDifference), debit: exchangeDifference < 0 ? -exchangeDifference : 0, credit: exchangeDifference > 0 ? exchangeDifference : 0, partner_id: line.partner_id ?? null, name: 'Exchange Difference' }]
     : [];
 
-  const paymentLines = outstandingItems.map((item, i) => (incoming
-    ? { account_id: item.account, debit: 0, credit: item.amount, partner_id: item.partner_id, name: item.name, ...fx(-fxAmounts[i]) }
-    : { account_id: item.account, debit: item.amount, credit: 0, partner_id: item.partner_id, name: item.name, ...fx(fxAmounts[i]) }));
+  const paymentLines = outstandingItems.map((item, i) => {
+    const clearingFx = paymentClearingCurrencyFields(currentDb, item, fxAmounts[i], { companyCurrId, statementCurrencyId, foreign, incoming });
+    return incoming
+      ? { account_id: item.account, debit: 0, credit: item.amount, partner_id: item.partner_id, name: item.name, ...clearingFx }
+      : { account_id: item.account, debit: item.amount, credit: 0, partner_id: item.partner_id, name: item.name, ...clearingFx };
+  });
 
   const otherLines = (bankMove.line_ids ?? []).filter((l) => l.account_id !== suspenseId);
   const remaining = isPartial ? round(amount - usedAmount) : 0;
@@ -1057,6 +1080,57 @@ export function setStatementLinePartner(db, line, partnerId) {
   return syncBankMovePartner(current, target.bank_move_id, pid);
 }
 
+/** Canonical 2-line bank-vs-suspense booking for an unreconciled statement line before any allocations. */
+function canonicalUnreconciledBankEntry(db, line, company, bankAccount) {
+  const { id: suspenseId } = ensureBankSuspense(db, company, line.journal_id);
+  const incoming = line.amount > 0;
+  const sign = incoming ? 1 : -1;
+  const amount = statementCompanyAmount(db, line);
+  const { journalCurrId, journalForeign, txCurrId, txForeign, txAmount } = statementLineCurrencyInfo(db, line, company);
+  const liqFx = (s) => journalForeign ? { currency_id: journalCurrId, amount_currency: s * Math.abs(line.amount) } : {};
+  const suspFx = (s) => txForeign ? { currency_id: txCurrId, amount_currency: s * txAmount } : {};
+  const compCurr = companyCurrencyRecord(db, company);
+  const date = line.date ?? today();
+  const bankAcc = read(db, 'account.account', bankAccount);
+  const suspAcc = read(db, 'account.account', suspenseId);
+  const rawBank = { account_id: bankAccount, debit: incoming ? amount : 0, credit: incoming ? 0 : amount, ...liqFx(sign) };
+  const rawSusp = { account_id: suspenseId, debit: incoming ? 0 : amount, credit: incoming ? amount : 0, ...suspFx(-sign) };
+  const net = (item) => roundCurrency((Number(item.debit) || 0) - (Number(item.credit) || 0), compCurr);
+  return {
+    line_ids: [
+      { ...rawBank, ...accountCurrencyFields(db, bankAcc, rawBank, net(rawBank), company, date) },
+      { ...rawSusp, ...accountCurrencyFields(db, suspAcc, rawSusp, net(rawSusp), company, date) },
+    ],
+  };
+}
+
+/** Sum foreign amount_currency per (account_id, currency_id) bucket, excluding bank suspense lines. */
+function foreignCounterpartTotals(entry, companyCurrId, suspenseAccounts) {
+  const totals = new Map();
+  for (const item of entry?.line_ids ?? []) {
+    const accId = item.account_id ?? item.account;
+    if (suspenseAccounts.has(accId)) continue;
+    if (!item.currency_id || item.currency_id === companyCurrId) continue;
+    const key = `${accId}:${item.currency_id}`;
+    totals.set(key, (totals.get(key) ?? 0) + (Number(item.amount_currency) || 0));
+  }
+  return totals;
+}
+
+/** Return the first (account_id:currency_id) bucket whose foreign delta differs from expected, or null. */
+function foreignCounterpartMismatch(db, baselineEntry, bankEntry, expectedCurrencyTotals, companyCurrId, suspenseAccounts) {
+  const beforeFx = foreignCounterpartTotals(baselineEntry, companyCurrId, suspenseAccounts);
+  const afterFx = foreignCounterpartTotals(bankEntry, companyCurrId, suspenseAccounts);
+  for (const key of new Set([...beforeFx.keys(), ...afterFx.keys(), ...expectedCurrencyTotals.keys()])) {
+    const currId = Number(key.split(':')[1]);
+    const fxCurr = read(db, 'res.currency', currId);
+    const actual = roundCurrency((afterFx.get(key) ?? 0) - (beforeFx.get(key) ?? 0), fxCurr);
+    const expected = roundCurrency(expectedCurrencyTotals.get(key) ?? 0, fxCurr);
+    if (actual !== expected) return key;
+  }
+  return null;
+}
+
 /** Validate the booked bank entry and payment allocations against the statement line amount and journal. */
 function bankEntryGuardError(db, after, { before, company, round, referenceAmount, via, bankAccount, allocations, ctx: ctxForBankEntryGuard }) {
   const bankEntry = read(db, 'account.move', after.bank_move_id);
@@ -1065,15 +1139,33 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
   const sign = incoming ? 1 : -1;
   const signedNet = (lines) => round(sign * lines.reduce((sum, l) => sum + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0));
 
-  const previousLine = (ctxForBankEntryGuard?.originalDb?.records?.['account.bank.statement.line'] ?? []).find((line) => line.id === after.id);
+  const companyCurrId = companyCurrencyRecord(db, company)?.id;
+  const linkedPayments = statementPaymentIds(db, after).map((id) => read(db, 'account.payment', id));
+  const directPayments = linkedPayments.filter((p) => p && !paymentOutstandingAccountId(db, p));
+  const directMoveIds = new Set(directPayments.map((p) => p.move_id).filter(Boolean));
+  const isDirectMatch = !isBookedToSuspense(db, after)
+    && directPayments.length > 0
+    && after.state === 'reconciled'
+    && allocations.every((a) => !a.invoice_id && !a.reconcile_model_id);
+  const isDirectLink = isDirectMatch && directMoveIds.has(after.bank_move_id);
+
+  const hasOriginalDb = Boolean(ctxForBankEntryGuard?.originalDb);
+  const previousLine = hasOriginalDb
+    ? (ctxForBankEntryGuard.originalDb.records?.['account.bank.statement.line'] ?? []).find((line) => line.id === after.id)
+    : null;
   const addedAllocations = (after.allocations ?? []).slice((previousLine?.allocations ?? []).length);
   const addedBankAllocations = addedAllocations.filter((allocation) => allocation.payment_move_id === after.bank_move_id);
   const operationKinds = new Set(addedBankAllocations.map((allocation) => allocation.reconcile_model_id ? 'rule'
     : allocation.invoice_id || (allocation.payment_ids ?? []).length ? 'settlement' : 'manual'));
-  if (previousLine && operationKinds.size > 1) return 'The matched counterpart must match the reconciliation operation';
+  if (hasOriginalDb && operationKinds.size > 1) return 'The matched counterpart must match the reconciliation operation';
   const addedPayments = addedBankAllocations.flatMap((allocation) => allocation.payment_ids ?? []).map((id) => read(db, 'account.payment', id));
   const addedInvoices = addedBankAllocations.filter((allocation) => allocation.invoice_id).map((allocation) => read(db, 'account.move', allocation.invoice_id));
   const previousEntry = previousLine && read(ctxForBankEntryGuard.originalDb, 'account.move', previousLine.bank_move_id);
+  const baselineEntry = hasOriginalDb
+    ? (previousEntry ?? (isDirectLink ? null : canonicalUnreconciledBankEntry(db, after, company, bankAccount)))
+    : null;
+  const bookedSuspense = baselineEntry ? bookedBankSuspenseAccountId(db, after, baselineEntry) : null;
+  const suspenseAccounts = new Set([ensureBankSuspense(db, company, after.journal_id).id, ...(bookedSuspense ? [bookedSuspense] : [])]);
   if (previousEntry && addedBankAllocations.length && addedBankAllocations.every((allocation) => allocation.reconcile_model_id)) {
     let replay = ctxForBankEntryGuard.originalDb;
     for (const allocation of addedBankAllocations) {
@@ -1086,11 +1178,14 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
     const canonical = (entry) => (entry?.line_ids ?? []).map((item) => JSON.stringify(fields.map((field) => item[field] ?? null))).sort();
     if (JSON.stringify(canonical(replayed)) !== JSON.stringify(canonical(bankEntry))) return 'The matched counterpart must match the reconciliation model';
   }
-  if (previousEntry && (addedPayments.length || addedInvoices.length) && addedBankAllocations.every((allocation) => allocation.invoice_id || (allocation.payment_ids ?? []).length)) {
+  if (baselineEntry && !addedBankAllocations.length && addedAllocations.length) {
+    if (foreignCounterpartMismatch(db, baselineEntry, bankEntry, new Map(), companyCurrId, suspenseAccounts)) {
+      return 'The matched counterpart must match the selected payment';
+    }
+  }
+  if (baselineEntry && (addedPayments.length || addedInvoices.length) && addedBankAllocations.every((allocation) => allocation.invoice_id || (allocation.payment_ids ?? []).length)) {
     const companyRecord = read(db, 'res.company', company);
-    const bookedSuspense = bookedBankSuspenseAccountId(db, after, previousEntry);
-    const allowed = new Set([bankAccount, ensureBankSuspense(db, company, after.journal_id).id,
-      ...(bookedSuspense ? [bookedSuspense] : []), after.writeoff_account_id,
+    const allowed = new Set([bankAccount, ...suspenseAccounts, after.writeoff_account_id,
       companyRecord?.income_currency_exchange_account_id, companyRecord?.expense_currency_exchange_account_id,
       ...addedPayments.map((payment) => paymentOutstandingAccountId(db, payment)),
       ...addedInvoices.filter(Boolean).map((invoice) => invoiceCounterpartAccount(db, invoice))]);
@@ -1103,39 +1198,74 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       }
       return result;
     };
-    const beforeTotals = totals(previousEntry);
+    const beforeTotals = totals(baselineEntry);
     const afterTotals = totals(bankEntry);
     for (const id of new Set([...beforeTotals.keys(), ...afterTotals.keys()])) {
       if (JSON.stringify(beforeTotals.get(id) ?? [0, 0]) !== JSON.stringify(afterTotals.get(id) ?? [0, 0])) return 'The matched counterpart must match the selected payment';
     }
+    const journalRec = after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+    const statementCurrencyId = after.currency_id ?? journalRec?.currency_id;
+    const foreignStatement = Boolean(statementCurrencyId && statementCurrencyId !== companyCurrId);
+    const journalCurr = foreignStatement ? read(db, 'res.currency', statementCurrencyId) : null;
     const expectedPaymentTotals = new Map();
+    const expectedCurrencyTotals = new Map();
+    const expectedInvoiceCurrencyKeys = new Set();
+    const addExpectedCurrency = (accId, currId, delta) => {
+      if (!currId || currId === companyCurrId) return;
+      const key = `${accId}:${currId}`;
+      expectedCurrencyTotals.set(key, (expectedCurrencyTotals.get(key) ?? 0) + Number(delta));
+    };
+    let foreignPaymentsTotal = 0;
     for (const payment of addedPayments) {
       const item = paymentOutstandingItem(db, payment, after, via);
       const current = expectedPaymentTotals.get(item.account) ?? [0, 0];
       current[incoming ? 1 : 0] = round(current[incoming ? 1 : 0] + item.amount);
       expectedPaymentTotals.set(item.account, current);
+      const fxAmount = foreignStatement
+        ? (item.currency_id === statementCurrencyId && item.amount_currency != null
+            ? roundCurrency(Math.abs(Number(item.amount_currency) || 0), journalCurr)
+            : roundCurrency(payment.amount, journalCurr))
+        : 0;
+      if (foreignStatement) foreignPaymentsTotal = roundCurrency(foreignPaymentsTotal + fxAmount, journalCurr);
+      const clearingFx = paymentClearingCurrencyFields(db, item, fxAmount, {
+        companyCurrId, statementCurrencyId, foreign: foreignStatement, incoming,
+      });
+      if (clearingFx.currency_id) {
+        addExpectedCurrency(item.account, clearingFx.currency_id, clearingFx.amount_currency);
+      }
     }
     for (const [id, expected] of expectedPaymentTotals) {
       if (id === after.writeoff_account_id || id === companyRecord?.income_currency_exchange_account_id || id === companyRecord?.expense_currency_exchange_account_id) continue;
       const amounts = (entry) => (entry.line_ids ?? []).filter((item) => item.account_id === id)
         .reduce((sum, item) => [round(sum[0] + Number(item.debit || 0)), round(sum[1] + Number(item.credit || 0))], [0, 0]);
-      const beforeAmounts = amounts(previousEntry);
+      const beforeAmounts = amounts(baselineEntry);
       const afterAmounts = amounts(bankEntry);
       if (round(afterAmounts[0] - beforeAmounts[0]) !== expected[0] || round(afterAmounts[1] - beforeAmounts[1]) !== expected[1]) return 'The matched counterpart must match the selected payment';
     }
     if (addedPayments.length && !addedInvoices.length) {
       const amounts = (entry, id) => (entry.line_ids ?? []).filter((item) => item.account_id === id)
         .reduce((sum, item) => [round(sum[0] + Number(item.debit || 0)), round(sum[1] + Number(item.credit || 0))], [0, 0]);
-      const writeoffBefore = amounts(previousEntry, after.writeoff_account_id);
+      const writeoffBefore = amounts(baselineEntry, after.writeoff_account_id);
       const writeoffAfter = amounts(bankEntry, after.writeoff_account_id);
       const writeoff = round(sign * (writeoffAfter[0] - writeoffAfter[1] - writeoffBefore[0] + writeoffBefore[1]));
+      if (after.writeoff_account_id && foreignStatement && after.state === 'reconciled') {
+        const bookedTotal = previousEntry ? bookedStatementAmount(db, after) : statementCompanyAmount(db, after);
+        const previousOpen = previousLine ? round(previousLine.open_amount ?? statementCompanyAmount(db, previousLine)) : bookedTotal;
+        const foreignAmount = previousEntry && bookedTotal
+          ? roundCurrency(Math.abs(after.amount) * previousOpen / bookedTotal, journalCurr)
+          : Math.abs(after.amount);
+        const foreignDifference = roundCurrency(foreignPaymentsTotal - foreignAmount, journalCurr);
+        if (foreignDifference !== 0) {
+          addExpectedCurrency(after.writeoff_account_id, statementCurrencyId, incoming ? foreignDifference : -foreignDifference);
+        }
+      }
       const paid = round(addedPayments.reduce((sum, payment) => sum + paymentOutstandingItem(db, payment, after, via).amount, 0));
       const used = round(addedBankAllocations.reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0));
       const difference = round(sign * (writeoff - (paid - used)));
       const exchangeId = difference ? exchangeAccount(db, company, difference) : null;
       for (const id of new Set([companyRecord?.income_currency_exchange_account_id, companyRecord?.expense_currency_exchange_account_id].filter(Boolean))) {
         if (id === after.writeoff_account_id || expectedPaymentTotals.has(id)) continue;
-        const old = amounts(previousEntry, id);
+        const old = amounts(baselineEntry, id);
         const current = amounts(bankEntry, id);
         const expectedDebit = id === exchangeId && difference < 0 ? -difference : 0;
         const expectedCredit = id === exchangeId && difference > 0 ? difference : 0;
@@ -1143,8 +1273,6 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       }
     }
     const expectedInvoiceTotals = new Map();
-    const expectedInvoiceCurrencyTotals = new Map();
-    const companyCurrId = companyCurrencyRecord(db, company)?.id;
     for (const invoice of addedInvoices.filter(Boolean)) {
       const original = read(ctxForBankEntryGuard.originalDb, 'account.move', invoice.id);
       const oldIds = new Set((original?.payments ?? []).map((row) => row.id));
@@ -1154,31 +1282,25 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
       current[incoming ? 1 : 0] = round(current[incoming ? 1 : 0] + rows.reduce((sum, row) => sum + Number(row.company_amount || 0), 0));
       expectedInvoiceTotals.set(id, current);
       if (invoice.currency_id && invoice.currency_id !== companyCurrId) {
-        const key = `${id}:${invoice.currency_id}`;
         const sale = inboundTypes.includes(invoice.move_type);
         const signed = rows.reduce((sum, row) => sum + (sale ? -1 : 1) * Number(row.amount || 0), 0);
-        expectedInvoiceCurrencyTotals.set(key, (expectedInvoiceCurrencyTotals.get(key) ?? 0) + signed);
+        addExpectedCurrency(id, invoice.currency_id, signed);
+        expectedInvoiceCurrencyKeys.add(`${id}:${invoice.currency_id}`);
       }
     }
     for (const [id, expected] of expectedInvoiceTotals) {
       if (expectedPaymentTotals.has(id) || id === after.writeoff_account_id || id === companyRecord?.income_currency_exchange_account_id || id === companyRecord?.expense_currency_exchange_account_id) continue;
       const amounts = (entry) => (entry.line_ids ?? []).filter((item) => item.account_id === id)
         .reduce((sum, item) => [round(sum[0] + Number(item.debit || 0)), round(sum[1] + Number(item.credit || 0))], [0, 0]);
-      const beforeAmounts = amounts(previousEntry);
+      const beforeAmounts = amounts(baselineEntry);
       const afterAmounts = amounts(bankEntry);
       if (round(afterAmounts[0] - beforeAmounts[0]) !== expected[0] || round(afterAmounts[1] - beforeAmounts[1]) !== expected[1]) return 'The matched counterpart must match the selected invoice';
     }
-    for (const [key, expectedFx] of expectedInvoiceCurrencyTotals) {
-      const [accStr, currStr] = key.split(':');
-      const id = Number(accStr);
-      const currId = Number(currStr);
-      if (expectedPaymentTotals.has(id) || id === after.writeoff_account_id || id === companyRecord?.income_currency_exchange_account_id || id === companyRecord?.expense_currency_exchange_account_id) continue;
-      const fxCurr = read(db, 'res.currency', currId);
-      const fxSum = (entry) => (entry.line_ids ?? []).filter((item) => item.account_id === id && item.currency_id === currId)
-        .reduce((sum, item) => sum + (Number(item.amount_currency) || 0), 0);
-      if (roundCurrency(fxSum(bankEntry) - fxSum(previousEntry), fxCurr) !== roundCurrency(expectedFx, fxCurr)) {
-        return 'The matched counterpart must match the selected invoice';
-      }
+    const badCurrencyKey = foreignCounterpartMismatch(db, baselineEntry, bankEntry, expectedCurrencyTotals, companyCurrId, suspenseAccounts);
+    if (badCurrencyKey) {
+      return expectedInvoiceCurrencyKeys.has(badCurrencyKey) || (addedInvoices.length && !addedPayments.length)
+        ? 'The matched counterpart must match the selected invoice'
+        : 'The matched counterpart must match the selected payment';
     }
     if (addedInvoices.length && !addedPayments.length) {
       const difference = round(sign * addedInvoices.filter(Boolean).reduce((sum, invoice) => {
@@ -1192,7 +1314,7 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
         .reduce((sum, item) => [round(sum[0] + Number(item.debit || 0)), round(sum[1] + Number(item.credit || 0))], [0, 0]);
       for (const id of new Set([companyRecord?.income_currency_exchange_account_id, companyRecord?.expense_currency_exchange_account_id].filter(Boolean))) {
         if (expectedInvoiceTotals.has(id) || id === after.writeoff_account_id) continue;
-        const old = amounts(previousEntry, id);
+        const old = amounts(baselineEntry, id);
         const current = amounts(bankEntry, id);
         if (round(current[0] - old[0]) !== (id === exchangeId && difference < 0 ? -difference : 0)
           || round(current[1] - old[1]) !== (id === exchangeId && difference > 0 ? difference : 0)) return 'The matched counterpart must match the selected invoice';
@@ -1208,13 +1330,9 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
   if (manualAllocations.length && after.counterpart_account_id) {
     const counterpart = (bankEntry?.line_ids ?? []).filter((item) => item.account_id === after.counterpart_account_id);
     if (!counterpart.length || signedNet(counterpart) >= 0) return 'The matched counterpart must match the selected account';
-    const previous = (ctxForBankEntryGuard?.originalDb?.records?.['account.bank.statement.line'] ?? []).find((line) => line.id === after.id);
-    const newlyAllocated = (after.allocations ?? []).slice((previous?.allocations ?? []).length).filter((allocation) => allocation.payment_move_id === after.bank_move_id);
-    const newManual = newlyAllocated.filter((allocation) => allocation.payment_move_id === after.bank_move_id
-      && !allocation.invoice_id && !allocation.reconcile_model_id && !(allocation.payment_ids ?? []).length);
-    const priorEntry = previous && read(ctxForBankEntryGuard.originalDb, 'account.move', previous.bank_move_id);
-    if (newManual.length && newManual.length === newlyAllocated.length && priorEntry) {
-      const priorTaxLines = (priorEntry.line_ids ?? []).filter((item) => item.tax_id).map((item) => JSON.stringify(item));
+    const newManual = addedBankAllocations.filter((allocation) => !allocation.invoice_id && !allocation.reconcile_model_id && !(allocation.payment_ids ?? []).length);
+    if (newManual.length && newManual.length === addedBankAllocations.length && baselineEntry) {
+      const priorTaxLines = (previousEntry?.line_ids ?? []).filter((item) => item.tax_id).map((item) => JSON.stringify(item));
       const addedTaxLines = (bankEntry.line_ids ?? []).filter((item) => {
         if (!item.tax_id) return false;
         const index = priorTaxLines.indexOf(JSON.stringify(item));
@@ -1232,8 +1350,7 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
           incoming, currency, foreignCurrency: foreign ? currency.id : null, companyValue: requested, balance: foreignValue,
           date: after.date, partner_id: after.partner_id ?? null, name: after.payment_ref });
       });
-      const bookedSuspense = bookedBankSuspenseAccountId(db, after, priorEntry);
-      const allowed = new Set([bankAccount, ensureBankSuspense(db, company, after.journal_id).id, ...(bookedSuspense ? [bookedSuspense] : [])]);
+      const allowed = new Set([bankAccount, ...suspenseAccounts]);
       const totals = (entry) => {
         const result = new Map();
         for (const item of entry.line_ids ?? []) {
@@ -1244,7 +1361,7 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
         }
         return result;
       };
-      const previousTotals = totals(priorEntry);
+      const previousTotals = totals(baselineEntry);
       const nextTotals = totals(bankEntry);
       const expectedTotals = totals({ line_ids: expected });
       for (const id of new Set([...previousTotals.keys(), ...nextTotals.keys(), ...expectedTotals.keys()])) {
@@ -1253,16 +1370,12 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
         const required = expectedTotals.get(id) ?? [0, 0];
         if (round(current[0] - old[0]) !== required[0] || round(current[1] - old[1]) !== required[1]) return 'The matched counterpart must match the selected account';
       }
+      const expectedManualCurrencyTotals = foreignCounterpartTotals({ line_ids: expected }, companyCurrId, suspenseAccounts);
+      if (foreignCounterpartMismatch(db, baselineEntry, bankEntry, expectedManualCurrencyTotals, companyCurrId, suspenseAccounts)) {
+        return 'The matched counterpart must match the selected account';
+      }
     }
   }
-
-  const linkedPayments = statementPaymentIds(db, after).map((id) => read(db, 'account.payment', id));
-  const directPayments = linkedPayments.filter((p) => p && !paymentOutstandingAccountId(db, p));
-  const directMoveIds = new Set(directPayments.map((p) => p.move_id).filter(Boolean));
-  const isDirectMatch = !isBookedToSuspense(db, after)
-    && directPayments.length > 0
-    && after.state === 'reconciled'
-    && allocations.every((a) => !a.invoice_id && !a.reconcile_model_id);
 
   if (isDirectMatch) {
     if (linkedPayments.some((p) => !p || p.state !== 'posted' || (p.company_id ?? 1) !== company || (p.payment_type === 'inbound') !== incoming || !p.move_id)) {

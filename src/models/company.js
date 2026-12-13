@@ -9,7 +9,7 @@ import { ensureReturnTypes } from './taxreturn.js';
 import { ensureStatementReports } from './statementReports.js';
 import { defaultPayrollRules } from './payroll.js';
 import { STOCK_CHART_ROLES } from './stock-accounts.js';
-import { moveDate, returnCompanies, returnTaxLock } from './finance.js';
+import { ensureFollowUpLevels, moveDate, returnCompanies, returnTaxLock } from './finance.js';
 import { TAX_RETURN_TEMPLATE_OPTIONS } from './taxTemplates.js';
 import { LOCK_DATE_FIELDS } from './auditRules.js';
 import { productProperty } from './productconfig-helpers.js';
@@ -794,6 +794,12 @@ function onCompanyWrite(db, after, before, vals) {
   return next;
 }
 
+/** Run standard company write sync and provision default follow-up levels for newly created companies. */
+function onCompanyCreate(db, after, before, vals) {
+  const next = onCompanyWrite(db, after, before, vals);
+  return ensureFollowUpLevels(next, after.id);
+}
+
 /** Create a company and its shared contact, inheriting the parent's currency. */
 export function createCompany(db, vals, legacyMain = false) {
   if (!vals.name?.trim()) throw new Error('Company name is required');
@@ -869,7 +875,7 @@ export function createCompany(db, vals, legacyMain = false) {
     };
     // A field the caller wrote is kept as written, including an explicit null that clears a default.
     const missing = Object.fromEntries(Object.entries(defaults).filter(([field]) => values[field] === undefined));
-    return { ...res, db: ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, missing)), res.id) };
+    return { ...res, db: ensureFollowUpLevels(ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, missing)), res.id), res.id) };
   }
   const accounts = {};
   for (const [field, code, name, account_type] of [['current_year_earnings_account_id', '302000', 'Retained Earnings', 'equity'], ['account_default_receivable_id', '121000', 'Account Receivable', 'asset_receivable'], ['account_default_payable_id', '211000', 'Account Payable', 'liability_payable'], ['deferred_revenue_account_id', '212000', 'Deferred Revenue', 'liability_current'], ['deferred_expense_account_id', '132000', 'Prepaid Expenses', 'asset_current']]) {
@@ -942,7 +948,7 @@ export function createCompany(db, vals, legacyMain = false) {
     next = structure.db;
     accounts.default_payroll_structure_id = structure.id;
   }
-  return { ...res, db: ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, accounts)), res.id) };
+  return { ...res, db: ensureFollowUpLevels(ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, accounts)), res.id), res.id) };
 }
 
 /** Create a business record with database-local company defaults using the current ORM. */
@@ -952,14 +958,14 @@ export function createForCompany(db, model, vals) {
 
 /** Initialize the demo's main company once; call after seed to preserve existing IDs. */
 export function ensureMainCompany(db, accounts = {}) {
-  if (record(db, 'res.company', 1)) return ensureStatementReports(ensureReturnTypes(db), 1);
+  if (record(db, 'res.company', 1)) return ensureFollowUpLevels(ensureStatementReports(ensureReturnTypes(db), 1), 1);
   if ((db.seq['res.company'] ?? 0) !== 0) throw new Error('Cannot initialize main company: company ID 1 is already reserved');
   const currencyId = accounts.currency_id ?? db.settings?.base_currency_id;
   const currency = currencyId ? (db.records['res.currency'] ?? []).find((c) => c.id === currencyId) : null;
   if (!currency) throw new Error('Configure the base currency before initializing the company');
   const configured = updateSettings(db, { base_currency_id: currency.id });
   const created = createCompany(configured, { name: 'Mizan Demo Co', currency_id: currency.id, ...accounts }, true).db;
-  return ensureStatementReports(ensureReturnTypes(created), 1);
+  return ensureFollowUpLevels(ensureStatementReports(ensureReturnTypes(created), 1), 1);
 }
 
 /** Rename a company; the main company's name is mirrored into the legacy setting older screens still read. */
@@ -1219,6 +1225,7 @@ export const companyModels = {
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
     invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
+    onCreate: onCompanyCreate,
     onWrite: onCompanyWrite,
     onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],
