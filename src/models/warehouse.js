@@ -165,7 +165,7 @@ function successors(db, id) {
 }
 
 /** Validate a routed step, release only its done quantities, and route any backorder separately. */
-export function validateWarehousePicking(db, picking) {
+export function validateWarehousePicking(db, picking, options = {}) {
   const r = read(db, 'stock.picking', picking.id);
   if (!r) throw new Error('Transfer not found');
   if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
@@ -179,8 +179,8 @@ export function validateWarehousePicking(db, picking) {
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   const baseValidate = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
   let next = r.picking_type === 'internal'
-    ? validatePicking(db, r, { apply: (d, p) => transferQuants(d, p) }).db
-    : baseValidate.run(db, r).db;
+    ? validatePicking(db, r, { ...(options.date ? { date: options.date } : {}), apply: (d, p) => transferQuants(d, p) }).db
+    : baseValidate.run(db, r, undefined, options).db;
   const done = read(next, 'stock.picking', r.id).move_ids;
   if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map((l) => ({ ...l })) });
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
@@ -259,8 +259,8 @@ export const warehouseModels = {
       warehouse_route: { type: 'boolean', label: 'Warehouse Route', readonly: true, hidden: true },
       move_orig_picking_id: { ...relation('stock.picking', 'Preceding Transfer'), readonly: true } },
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
-      buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r) => r.warehouse_route || r.picking_type === 'internal'
-        ? { db: validateWarehousePicking(db, r) } : b.run(db, r) } : { ...b, run: (db, r) => {
+      buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r, answers, options) => r.warehouse_route || r.picking_type === 'internal'
+        ? { db: validateWarehousePicking(db, r, options) } : b.run(db, r, answers, options) } : { ...b, run: (db, r) => {
         if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
         return b.run(db, r);
       } }),

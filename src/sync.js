@@ -2,6 +2,7 @@ import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
+import { syncedStockValuationError } from './syncStockValuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -1270,6 +1271,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
   const staged = { ...db, records, seq: stagedSeq };
+  const valuationError = syncedStockValuationError(db, staged, changed);
+  if (valuationError) throw new Error(valuationError);
   const revaluationMoves = generatedRevaluationMoves(staged, db, changed);
   for (const [model, counterpart] of changed) {
     if (model !== 'account.move' || stored(model, counterpart.id) || !['in_invoice', 'in_refund'].includes(counterpart.move_type) || !counterpart.intercompany_move_id) continue;
