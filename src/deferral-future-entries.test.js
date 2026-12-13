@@ -825,12 +825,24 @@ test('reverting credit note after rescaled draft auto-posts reverses interim mov
   }, 0);
   assert.equal(netMonth1, 100, 'net recognition for Month 1 is exactly 100');
 
-  const allDeferralMoves = moves.filter((m) => m.ref?.startsWith('Deferral of') || m.ref?.startsWith('Reset of') || m.reversed_entry_id === moveM1.id);
-  const totalNet = allDeferralMoves.reduce((net, m) => {
+  const initialIds = new Set(moves.filter((m) => m.deferred_source_move_id).map((m) => m.id));
+  const recognitionMoves = moves.filter(
+    (m) => !initialIds.has(m.id) && !initialIds.has(m.reversed_entry_id)
+      && (m.ref?.startsWith('Deferral of') || m.ref?.startsWith('Reset of') || m.reversed_entry_id === moveM1.id),
+  );
+  const totalNet = recognitionMoves.reduce((net, m) => {
     const line = m.line_ids.find((l) => l.account_id === expAccount);
     return net + ((Number(line?.debit) || 0) - (Number(line?.credit) || 0));
   }, 0);
   assert.equal(totalNet, 1200, 'total net recognition across all entries is 1200');
+  const recIds = new Set(recognitionMoves.map((m) => m.id));
+  const fullExpenseNet = moves
+    .filter((m) => m.state === 'posted' || recIds.has(m.id))
+    .reduce((net, m) => {
+      const line = m.line_ids.find((l) => l.account_id === expAccount);
+      return net + ((Number(line?.debit) || 0) - (Number(line?.credit) || 0));
+    }, 0);
+  assert.equal(fullExpenseNet, 1200, 'net expense across bill, initial deferral, reversals, and recognition entries is 1200');
 
   assert.equal(finalSched.state, 'running');
 });

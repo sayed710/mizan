@@ -104,9 +104,14 @@ test('manually & grouped deferred generation posts grouped entries, next-day rev
   });
   db = button('account.move', 'Confirm', bill1.db, bill1.id);
 
-  // In manual_grouped mode, posting does not create per-line recognition entries
-  const miscAfter = search(db, 'account.move').filter((m) => m.journal_id === miscJournalId).length;
-  assert.equal(miscAfter, initialMiscCount, 'No recognition entries created on validation in manual_grouped mode');
+  // In manual_grouped mode, validation posts the 3 document-date deferral entries but creates no grouped/periodic recognition entries
+  const miscMovesAfter = search(db, 'account.move').filter((m) => m.journal_id === miscJournalId);
+  assert.equal(miscMovesAfter.length, initialMiscCount + 3, 'Three document-date deferral entries created on validation');
+  assert.equal(
+    miscMovesAfter.filter((m) => m.is_deferred_grouped || (m.deferred_entry_type && !m.deferred_source_move_id)).length,
+    0,
+    'No recognition entries created on validation in manual_grouped mode',
+  );
 
   // Verify schedules were created in running state with unposted boards
   const schedules = search(db, 'account.deferral');
@@ -249,9 +254,13 @@ test('manually & grouped deferred generation posts grouped entries, next-day rev
   // Generate for Company 2 at Month 1 end
   db = generateGroupedEntries(db, { date: '2026-01-31', kind: 'revenue', company_id: co2 });
 
-  // Verify Company 2 entry is isolated to Company 2
+  // Verify Company 2 entry is isolated to Company 2 (1 initial deferral + 1 grouped entry + 1 reversal)
   const co2Moves = search(db, 'account.move').filter((m) => m.company_id === co2 && m.journal_id === co2MiscJnl.id);
-  assert.equal(co2Moves.length, 2); // 1 grouped entry + 1 reversal
+  assert.equal(co2Moves.length, 3);
+  const co2Initial = co2Moves.find((m) => m.deferred_source_move_id === invCo2.id);
+  assert.ok(co2Initial);
+  assert.equal(co2Initial.line_ids.find((l) => l.account_id === co2Inc.id)?.debit, 600);
+  assert.equal(co2Initial.line_ids.find((l) => l.account_id === co2Def.id)?.credit, 600);
   const co2Group = co2Moves.find((m) => m.invoice_date === '2026-01-31');
   assert.ok(co2Group);
   assert.equal(co2Group.line_ids.find((l) => l.account_id === co2Def.id)?.debit, 200);

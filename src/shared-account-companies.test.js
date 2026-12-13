@@ -480,7 +480,9 @@ test('Finding 3: deferred_account_id requires full company coverage and deferred
     invoice_line_ids: [{ name: 'Sub C2', qty: 1, price_unit: 120, tax: 0, account_id: sharedIncome.id, deferred_start_date: '2026-04-01', deferred_end_date: '2026-05-31' }],
   });
   const postedC2Fallback = postMove(invC2Fallback.db, invC2Fallback.id);
-  assert.ok(read(postedC2Fallback, 'account.move', invC2Fallback.id).line_ids.some((l) => l.account_id === c2CoDef.id && l.credit === 120));
+  assert.ok(read(postedC2Fallback, 'account.move', invC2Fallback.id).line_ids.some((l) => l.account_id === sharedIncome.id && l.credit === 120));
+  const schedC2Fallback = search(postedC2Fallback, 'account.deferral').find((d) => d.source_move_id === invC2Fallback.id);
+  assert.ok(read(postedC2Fallback, 'account.move', schedC2Fallback.deferral_move_id).line_ids.some((l) => l.account_id === c2CoDef.id && l.credit === 120));
 
   // With a properly shared deferred_account_id covering [1, c2Id], deferred invoices post in both companies
   db = write(postedC2Fallback, 'account.account', sharedIncome.id, { deferred_account_id: bothDef.id });
@@ -493,7 +495,9 @@ test('Finding 3: deferred_account_id requires full company coverage and deferred
     invoice_line_ids: [{ name: 'Sub C1', qty: 1, price_unit: 100, tax: 0, account_id: sharedIncome.id, deferred_start_date: '2026-04-01', deferred_end_date: '2026-05-31' }],
   });
   const postedC1 = postMove(invC1.db, invC1.id);
-  assert.ok(read(postedC1, 'account.move', invC1.id).line_ids.some((l) => l.account_id === bothDef.id && l.credit === 100));
+  assert.ok(read(postedC1, 'account.move', invC1.id).line_ids.some((l) => l.account_id === sharedIncome.id && l.credit === 100));
+  const schedC1 = search(postedC1, 'account.deferral').find((d) => d.source_move_id === invC1.id);
+  assert.ok(read(postedC1, 'account.move', schedC1.deferral_move_id).line_ids.some((l) => l.account_id === bothDef.id && l.credit === 100));
 
   const invC2 = create(postedC1, 'account.move', {
     move_type: 'out_invoice',
@@ -504,7 +508,9 @@ test('Finding 3: deferred_account_id requires full company coverage and deferred
     invoice_line_ids: [{ name: 'Sub C2 Shared', qty: 1, price_unit: 200, tax: 0, account_id: sharedIncome.id, deferred_start_date: '2026-04-01', deferred_end_date: '2026-05-31' }],
   });
   const postedC2 = postMove(invC2.db, invC2.id);
-  assert.ok(read(postedC2, 'account.move', invC2.id).line_ids.some((l) => l.account_id === bothDef.id && l.credit === 200));
+  assert.ok(read(postedC2, 'account.move', invC2.id).line_ids.some((l) => l.account_id === sharedIncome.id && l.credit === 200));
+  const schedC2 = search(postedC2, 'account.deferral').find((d) => d.source_move_id === invC2.id);
+  assert.ok(read(postedC2, 'account.move', schedC2.deferral_move_id).line_ids.some((l) => l.account_id === bothDef.id && l.credit === 200));
 });
 
 test('Finding 4: opening amounts read and write the active assigned company for shared accounts', () => {

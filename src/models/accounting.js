@@ -29,7 +29,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
 import { unreconcileLedgerItems } from './glReconcile.js';
@@ -48,7 +48,7 @@ import { hasMultiCurrency } from './money.js';
 import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
 import { t } from '../i18n.js';
-import { adjustInvoiceDeferralsForCreditNote, createInvoiceDeferrals, deferralLinksMove, registerDeferredPostMoveHook, reverseInvoiceDeferrals, revertInvoiceDeferralCreditAdjustment, syncDeferralOnMoveStateChange, validateInvoiceDeferralCredit } from './deferred.js';
+import { adjustInvoiceDeferralsForCreditNote, createInvoiceDeferrals, deferralLinksMove, deferredMoveGuard, isOpeningDeferralMove, isVerifiedBoardRecognitionDraft, registerDeferredPostMoveHook, registerDeferredSecureHook, reverseInvoiceDeferrals, revertInvoiceDeferralCreditAdjustment, syncDeferralOnMoveStateChange, validateInvoiceDeferralCredit } from './deferred.js';
 import { isEligibleRecipientBank, resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
 import { ASSET_DEPRECIATION_DEFAULTS, adjustAssetsForCreditNote, assetAccountGuard, assetProrataComputation, assetReferencesUnlinkedCompany, confirmAsset, createLedgerVariant, defaultProrataDate, syncMethodRateAndDuration } from './assets.js';
@@ -891,7 +891,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'fx_payment_move_id', 'fx_invoice_id', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'debit_origin_id',
   'inalterable_hash', 'inalterable_hash_version', 'secure_sequence_number', 'auto_post_origin_id',
   'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options', 'inventory_closing',
-  'deferral_date', 'deferral_kind', 'deferred_entry_type', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
+  'deferral_date', 'deferral_kind', 'deferred_entry_type', 'deferred_source_move_id', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
@@ -1253,15 +1253,16 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
         if (revJournal.company_id && revJournal.company_id !== (r.company_id ?? 1)) throw new Error('Journal belongs to another company');
       }
     }
+    const systemGenerated = isVerifiedBoardRecognitionDraft(db, r);
     const line_ids = (r.line_ids ?? []).map((line) => {
       const eligible = analyticEligibleAccount(read(db, 'account.account', line.account_id));
-      const distribution = line.analytic_distribution ?? (line.analytic_account_id ? { [line.analytic_account_id]: 100 } : eligible ? findAnalyticDistribution(db, {
+      const distribution = line.analytic_distribution ?? (line.analytic_account_id ? { [line.analytic_account_id]: 100 } : (!systemGenerated && eligible) ? findAnalyticDistribution(db, {
         partner_id: line.partner_id ?? r.partner_id, product_id: line.product_id, account_id: line.account_id, company_id: r.company_id ?? 1,
       }) : null);
       if (distribution == null || (!Object.hasOwn(line, 'analytic_distribution') && !Object.keys(distribution).length)) return line;
       return { ...line, analytic_distribution: normalizeDistribution(distribution, db) };
     });
-    checkMandatoryPlans(db, { ...r, line_ids });
+    checkMandatoryPlans(db, { ...r, line_ids }, { systemGenerated });
     let posted = postAnalytic(write(db, 'account.move', id, { state: 'posted', name, journal_id: journal, line_ids }, postingContext), id);
     if (r.reversed_entry_id && !isExchangeEntry(posted, id) && !r.reconciliation_reversal) {
       const source = read(posted, 'account.move', r.reversed_entry_id);
@@ -1387,6 +1388,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
 }
 
 registerDeferredPostMoveHook(postMove);
+registerDeferredSecureHook(secureEntries);
 
 /** Reverse an asset depreciation entry and make its board line available again. */
 export function reverseDepreciation(db, move, options = {}) {
@@ -1413,6 +1415,7 @@ function reverseOneEntry(db, r, values = {}) {
   // A reversed entry is reconciled with its reversal, so report the reversal before the settlement.
   if (r && search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === r.id)) throw new Error('This entry has already been reversed');
   if (settlingEntries(db).has(r.id)) throw new Error('A settlement entry cannot be reversed directly');
+  if (isOpeningDeferralMove(db, r)) throw new Error('Opening deferral entries cannot be reversed independently; reset or credit the source document instead');
   if (search(db, 'account.asset').some((a) => (a.depreciation_ids ?? []).some((l) => l.posted && l.move_id === r.id))) {
     // Depreciation reversals reopen the board line at once, so they cannot be scheduled or turned into a new draft.
     if (String(values.date ?? '') > today() || (values.mode ?? 'reverse') !== 'reverse') {
@@ -1589,10 +1592,10 @@ function draftAssetsFromBill(db, bill) {
   // Without a model journal, assets use the company's configured general journal.
   const result = (bill.invoice_line_ids ?? []).reduce((next, line, index) => {
     const booked = postedBillLine(bill, index);
-    if (!booked || booked.amount === 0 || confirmedLines.has(index)) return next;
+    if (!booked || booked.amount === 0 || confirmedLines.has(index) || line.deferred_start_date || line.deferred_end_date) return next;
     const account = read(next, 'account.account', booked.account);
     // Odoo decides by the account's explicit "Create Asset" setting (a linked model without one means draft); the model supplies the values.
-    const mode = account?.create_asset ?? (account?.asset_model_id ? 'draft' : 'no');
+    const mode = accountCreateAssetMode(account);
     if (mode === 'no') return next;
     const nonDeductibleTax = nonDeductibleBillLineTax(next, bill, line, booked.account);
     const values = { ...assetDraftValues(next, bill, { ...line, partner_id: bill.partner_id }, { amount: booked.amount + nonDeductibleTax, accountId: booked.account, date: bill.invoice_date ?? today() }), non_deductible_tax_value: nonDeductibleTax, bill_id: bill.id, bill_line: index };
@@ -3350,6 +3353,7 @@ const lineItem = {
     invoice_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
       original_account_id: { type: 'many2one', relation: 'account.account', label: 'Recognition Account' },
+      deferred_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Account' },
     } },
     asset_tax_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
@@ -3669,6 +3673,7 @@ function quickEditWarning(db, r) {
 /** Whether a move can be reset back to draft under Mizan's settlement, hash, bank, and lock rules. */
 function canResetMove(r, db, ctx = null) {
   if (!r || r.state === 'draft' || r.inalterable_hash || r.inventory_closing) return false;
+  if (db && isOpeningDeferralMove(db, r)) return false;
   if (!isInvoice(r) && Number(r.amount_paid) > 0) return false;
   if (db && !isInvoice(r) && settlingEntries(db).has(r.id)) return false;
   if (r.move_type === 'entry' && db && bookedByBank(db, r.id)) return false;
@@ -3719,6 +3724,7 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
   const r = read(db, 'account.move', id);
   if (!r || r.state === 'draft') throw new Error('Only posted or cancelled entries can be reset to draft');
   if (r.inalterable_hash) throw new Error('Secured entries cannot be reset to draft or cancelled');
+  if (isOpeningDeferralMove(db, r)) throw new Error('Cannot reset an opening deferral entry; reset or credit its source document instead');
   const lock = recordLockDate(db, r);
   if (lock && moveDate(r) <= lock) throw new Error(`The period up to ${lock} is locked`);
 
@@ -6732,7 +6738,7 @@ export const accountingModels = {
           return 'Currency rate must be 1 for company-currency invoices';
         }
       }
-      const baseErr = inventoryClosingMoveError(db, before, after, ctx) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
+      const baseErr = inventoryClosingMoveError(db, before, after, ctx) ?? archivedLineAccountGuard(db, before, after, ctx) ?? moveGuard(db, before, after, ctx) ?? deferredMoveGuard(db, before, after) ?? automaticEntryMoveError(db, before, after) ?? paymentGuard(db, before, after, ctx);
       if (baseErr) return baseErr;
       const journalErr = moveJournalError(db, after, before, { companyMessage: 'Journal: select a record shared with or belonging to this company' });
       if (journalErr) return journalErr;
@@ -6796,7 +6802,7 @@ export const accountingModels = {
       }
       return null;
     },
-    protectDelete: (db, m, staged, ctx) => (m.inventory_closing ? 'Inventory closing entries cannot be deleted' : null) ?? ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
+    protectDelete: (db, m, staged, ctx) => (m.inventory_closing ? 'Inventory closing entries cannot be deleted' : null) ?? ((db.records['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) || (staged?.records?.['res.company'] ?? []).some((c) => c.account_opening_move_id === m.id) ? 'Opening entries cannot be deleted' : null) ?? (isOpeningDeferralMove(db, m) || isOpeningDeferralMove(staged, m) ? 'Opening deferral entries cannot be deleted; reset or credit the source document instead' : null) ?? moveDeleteGuard(db, m, staged, ctx) ?? settledByCreditNote(db, m) ?? (settlingEntries(db).has(m.id) || Number(m.amount_paid) > 0 ? 'Entries tied to a payment cannot be deleted' : null),
     // The restrictive audit trail is a setting of the move's own company.
     audited: (db, move) => read(db, 'res.company', move?.company_id ?? 1)?.audit_trail === true,
     onCreate: (db, after) => ['in_invoice', 'in_refund'].includes(after.move_type) ? syncInvoicedQty(db, after) : db,
@@ -7226,6 +7232,7 @@ export const accountingModels = {
       automatic_entry_source_move_ids: { type: 'many2many', relation: 'account.move', label: 'Origin Entries', readonly: true, hidden: true },
       adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
+      deferred_source_move_id: { type: 'many2one', relation: 'account.move', label: 'Deferred Source Document', readonly: true, hidden: true, copy: false },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
       inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },
@@ -7476,7 +7483,7 @@ export const accountingModels = {
         { label: 'Post', primary: true, when: (r) => r.move_type === 'entry' && r.state === 'draft', run: (db, r) => ({ db: postMove(db, r.id) }) },
         {
           label: 'Reverse Entry',
-          when: (r, db) => r.state === 'posted' && r.move_type === 'entry' && (!r.reversal_move_id || (db?.records['account.move'] ?? []).some((m) => m.id === r.reversal_move_id && m.state === 'cancel')) && !(db?.records['account.move'] ?? []).some((m) => m.state === 'posted' && m.reversed_entry_id === r.id) && !(db && settlingEntries(db).has(r.id)),
+          when: (r, db) => r.state === 'posted' && r.move_type === 'entry' && (!r.reversal_move_id || (db?.records['account.move'] ?? []).some((m) => m.id === r.reversal_move_id && m.state === 'cancel')) && !(db?.records['account.move'] ?? []).some((m) => m.state === 'posted' && m.reversed_entry_id === r.id) && !(db && settlingEntries(db).has(r.id)) && !(db && isOpeningDeferralMove(db, r)),
           wizard: (db, r) => ({ title: 'Reverse Entry', fields: reversalWizardFields(r.journal_id ?? null, r?.company_id ?? 1) }),
           run: (db, r, values = {}) => reverseOneEntry(db, r, values),
         },

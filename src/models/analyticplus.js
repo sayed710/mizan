@@ -361,7 +361,8 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
       allocations.set(source.index, {
         amount: source.amount,
         account: journalLine.account_id,
-        deferred: Boolean(source.original_account_id),
+        // Legacy deferred invoices booked directly to the deferred account; skip their invoice-level analytic line.
+        deferred: Boolean(source.original_account_id && journalLine.account_id !== source.original_account_id),
         lineIndex: journalIndex,
       });
     }
