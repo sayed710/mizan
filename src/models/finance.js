@@ -13,7 +13,7 @@ import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
 import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
-import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
+import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, postedCashBasis, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
 import { companySum, reportingBookedAmount, unratedCount } from './money.js';
@@ -1691,7 +1691,9 @@ export function taxItems(db, period) {
     const sale = accounts.sale.has(l.account_id), purchase = accounts.purchase.has(l.account_id);
     // A manual item on a tax account used by both sides has no explicit side, so it stays out of the tax report.
     const accountSide = sale && purchase ? null : sale ? 'sale' : purchase ? 'purchase' : null;
-    const side = l.tax_side || (!transitions.has(l.account_id) && documentSide) || l.type_tax_use || accountSide;
+    // A cash basis invoice tax line stays out until released, whatever account it was posted to.
+    const unreleased = transitions.has(l.account_id) || Boolean(documentSide && !l.tax_side && postedCashBasis(move, l.tax_id));
+    const side = l.tax_side || (!unreleased && documentSide) || l.type_tax_use || accountSide;
     if (!side) return [];
     const balance = (Number(l.debit) || 0) - (Number(l.credit) || 0);
     // Invoice tax bases retain the signed document base; a refund reverses that sign.

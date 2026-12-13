@@ -20,6 +20,10 @@ export function cashBasisTransitionAccount(db, taxId, company, { allowArchived =
   return configuredAccount(db, tax?.cash_basis_transition_account_id, company, 'cash basis transition', tax?.name ?? 'the tax', { allowArchived });
 }
 
+/** Whether a posted document booked this tax on payment: its invoice lines keep the tax snapshot used at posting. */
+export const postedCashBasis = (move, taxId) => taxId != null && (move?.invoice_line_ids ?? [])
+  .some((line) => (line.tax_breakdown ?? []).some((tax) => tax.tax_id === taxId && tax.tax_cash_basis) || (line.tax_id === taxId && line.tax_cash_basis));
+
 export function cashBasisTransitionAccounts(db, company) {
   // Only configured taxes can have booked a transition line; an incomplete tax must not block reports and locks.
   return search(db, 'account.tax').filter((tax) => tax.tax_exigibility === 'on_payment' && tax.cash_basis_transition_account_id && (!company || !tax.company_id || tax.company_id === company))
