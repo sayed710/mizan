@@ -279,6 +279,13 @@ const patterns = {
   'ETA submission failed (HTTP {1}): {2}': 'فشل إرسال مصلحة الضرائب (HTTP {1}): {2}',
   'Cannot submit to ETA:\n{1}': 'تعذر الإرسال إلى مصلحة الضرائب:\n{1}',
   'ETA rejected the document: {1}': 'رفضت مصلحة الضرائب المستند: {1}',
+  'ETA validation failed: {1}': 'فشل التحقق لدى مصلحة الضرائب: {1}',
+  'ETA lookup failed: {1}': 'فشل البحث لدى مصلحة الضرائب: {1}',
+  'ETA lookup failed (HTTP {1}): {2}': 'فشل البحث لدى مصلحة الضرائب (HTTP {1}): {2}',
+  'ETA status check failed: {1}': 'فشل التحقق من حالة مصلحة الضرائب: {1}',
+  'ETA status check failed (HTTP {1}): {2}': 'فشل التحقق من حالة مصلحة الضرائب (HTTP {1}): {2}',
+  'ETA submission outcome unknown: {1}': 'نتيجة إرسال مصلحة الضرائب غير معروفة: {1}',
+  'ETA submission outcome unknown (HTTP {1}): {2}': 'نتيجة إرسال مصلحة الضرائب غير معروفة (HTTP {1}): {2}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

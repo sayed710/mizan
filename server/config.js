@@ -41,6 +41,8 @@ export const CONFIG = [
   { name: 'MIZAN_ETA_SIGNATURE_KEY', kind: 'text', default: 'type', about: 'Property name of the signature type in signatures[].' },
   { name: 'MIZAN_ETA_SIGNATURE_TYPE', kind: 'text', default: 'I', about: 'Signature type value (I issuer, S service provider).' },
   { name: 'MIZAN_ETA_REFERENCE_KEY', kind: 'text', default: 'references', about: 'Property that carries the original invoice UUID on credit notes.' },
+  { name: 'MIZAN_ETA_DOCUMENT_STATUS_PATH', kind: 'text', default: '/api/v1.0/documents/{uuid}/details', about: 'ETA get-document status path (`{uuid}` is replaced with the document UUID).' },
+  { name: 'MIZAN_ETA_RECENT_DOCUMENTS_PATH', kind: 'text', default: '/api/v1.0/documents/recent', about: 'ETA recent documents lookup path used to reconcile lost submission replies.' },
   { name: 'MIZAN_SHIPPING_TOKEN', kind: 'secret', about: 'Token for carrier rate APIs.' },
   { name: 'MIZAN_MARKETPLACE_TOKEN', kind: 'secret', about: 'Token for marketplace order feeds.' },
   { name: 'MIZAN_DIST', kind: 'path', about: 'Built client folder (default `dist`).' },

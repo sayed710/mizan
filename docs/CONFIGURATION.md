@@ -41,6 +41,8 @@ The server reads these environment variables. The list lives in `server/config.j
 | `MIZAN_ETA_SIGNATURE_KEY` | text | `type` | Property name of the signature type in signatures[]. |
 | `MIZAN_ETA_SIGNATURE_TYPE` | text | `I` | Signature type value (I issuer, S service provider). |
 | `MIZAN_ETA_REFERENCE_KEY` | text | `references` | Property that carries the original invoice UUID on credit notes. |
+| `MIZAN_ETA_DOCUMENT_STATUS_PATH` | text | `/api/v1.0/documents/{uuid}/details` | ETA get-document status path (`{uuid}` is replaced with the document UUID). |
+| `MIZAN_ETA_RECENT_DOCUMENTS_PATH` | text | `/api/v1.0/documents/recent` | ETA recent documents lookup path used to reconcile lost submission replies. |
 | `MIZAN_SHIPPING_TOKEN` | secret |  | Token for carrier rate APIs. |
 | `MIZAN_MARKETPLACE_TOKEN` | secret |  | Token for marketplace order feeds. |
 | `MIZAN_PAYMENT_WEBHOOK_SECRET` | secret |  | HMAC-SHA256 shared secret used to sign and verify payment provider webhooks. |

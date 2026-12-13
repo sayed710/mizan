@@ -225,7 +225,7 @@ export function validateEtaDocument(db, move) {
 }
 
 /** The ETA v1.0 document of a posted customer invoice or credit note, without signatures, and its problems. */
-export function buildEta(db, move) {
+export function buildEta(db, move, { etaEnv = null } = {}) {
   const errors = [];
   if (!move || !['out_invoice', 'out_refund'].includes(move.move_type)) return { document: null, errors: ['Only customer invoices and credit notes are ETA documents'] };
   if (move.state !== 'posted') errors.push('Post the document before exporting it to ETA');
@@ -249,8 +249,16 @@ export function buildEta(db, move) {
   if (move.move_type === 'out_refund') {
     const origin = move.reversed_entry_id ? read(db, 'account.move', move.reversed_entry_id) : null;
     // ETA links a credit note to the UUID the original invoice received on submission, with its parties unchanged.
-    if (!clean(origin?.eta_uuid)) errors.push('The credit note must reverse an invoice already accepted by ETA');
-    else references.push(clean(origin.eta_uuid));
+    if (!clean(origin?.eta_uuid)) {
+      errors.push('The credit note must reverse an invoice already accepted by ETA');
+    } else if (origin.eta_state && origin.eta_state !== 'valid') {
+      errors.push('The original invoice must be validated by ETA before issuing a credit note');
+    } else if ((etaEnv && clean(origin.eta_env) && clean(origin.eta_env) !== clean(etaEnv))
+      || (clean(move.eta_env) && clean(origin.eta_env) && clean(origin.eta_env) !== clean(move.eta_env))) {
+      errors.push('The original invoice was accepted in a different ETA environment; submit it to the active ETA environment first');
+    } else {
+      references.push(clean(origin.eta_uuid));
+    }
     accepted = acceptedParties(origin);
   }
   const lines = (move.invoice_line_ids ?? []).filter((l) => !isSectionOrNote(l));
@@ -323,7 +331,53 @@ export function downloadEtaJson(db, moveOrId) {
 export function recordEtaAcceptance(db, move, values) {
   const uuid = clean(values?.eta_uuid).toUpperCase();
   const fresh = read(db, 'account.move', move.id) ?? move;
-  if (uuid && !fresh.eta_exported_parties) throw new Error('Download the ETA JSON before recording its acceptance');
-  const parties = uuid ? fresh.eta_exported_parties : null;
-  return { db: write(db, 'account.move', move.id, { eta_uuid: uuid || null, eta_accepted_parties: parties }) };
+  if (fresh.eta_state === 'submitting') {
+    throw new Error('An ETA submission is already in progress for this document');
+  }
+  const oldUuid = clean(fresh.eta_uuid).toUpperCase();
+  const partiesSource = fresh.eta_exported_parties || fresh.eta_accepted_parties;
+  if (uuid && !partiesSource) throw new Error('Download the ETA JSON before recording its acceptance');
+  const hasServerMeta = Boolean(
+    fresh.eta_state || fresh.eta_long_id || fresh.eta_submission_uuid || fresh.eta_error || fresh.eta_env || fresh.eta_attempt_id,
+  );
+  if (!uuid) {
+    return {
+      db: write(db, 'account.move', move.id, {
+        eta_uuid: null,
+        eta_accepted_parties: null,
+        ...(hasServerMeta ? {
+          eta_long_id: null,
+          eta_submission_uuid: null,
+          eta_state: null,
+          eta_env: null,
+          eta_error: null,
+          eta_attempt_id: null,
+        } : {}),
+      }),
+    };
+  }
+  if (uuid !== oldUuid) {
+    return {
+      db: write(db, 'account.move', move.id, {
+        eta_uuid: uuid,
+        eta_accepted_parties: partiesSource,
+        ...(hasServerMeta ? {
+          eta_long_id: null,
+          eta_submission_uuid: null,
+          eta_state: 'valid',
+          eta_env: null,
+          eta_error: null,
+          eta_attempt_id: null,
+        } : {}),
+      }),
+    };
+  }
+  return {
+    db: write(db, 'account.move', move.id, {
+      eta_uuid: uuid,
+      eta_accepted_parties: fresh.eta_accepted_parties || partiesSource,
+      ...(fresh.eta_error ? { eta_error: null } : {}),
+      ...(fresh.eta_state && fresh.eta_state !== 'valid' && fresh.eta_state !== 'invalid' ? { eta_state: 'valid' } : {}),
+    }),
+  };
 }

@@ -38,7 +38,7 @@ import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailt
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
 import { handleWebhook, MAX_WEBHOOK_BODY, readRaw, verifyWebhook, WEBHOOK_WRITE } from './whatsapp.js';
 import { aiDraft, createDigitizedBill, finishDigitizedBill, ingestIot, integrationStatus, issueIotToken, quoteShipping, sendSmsCampaign, sendWhatsApp, syncMarketplace } from './integrations.js';
-import { submitEtaDocument } from './etaEg.js';
+import { refreshEtaStatus, submitEtaDocument } from './etaEg.js';
 import { checkPagePassword, resolveUrl, robots, sitemap } from '../src/models/websiteplus.js';
 import { SHARED_MODELS, read, search } from '../src/orm.js';
 import { countProduct } from '../src/models/valuation.js';
@@ -60,7 +60,34 @@ const ACTIONS = {
   // Sending also logs a WhatsApp message, so the store may write that model on top of the user's own.
   '/api/integrations/whatsapp': { need: 'whatsapp', model: (b) => b.model, extra: ['whatsapp.message'], run: (b, u, store) => sendWhatsApp(ENV, store, u, b) },
   '/api/integrations/sms-campaign': { need: 'sms', model: () => 'sms.campaign', run: (b, u, store) => sendSmsCampaign(ENV, store, b) },
-  '/api/integrations/eta-submit': { need: 'eta', model: () => 'account.move', run: (b, _u, store) => submitEtaDocument(ENV, store, b) },
+  '/api/integrations/eta-submit': {
+    need: 'eta',
+    model: () => 'account.move',
+    run: (b, u) => {
+      const startEpoch = epoch;
+      const s = storeFor({ ...writeOptions(u), isAdmin: true }, u.login, () => scopeFor(u));
+      return submitEtaDocument(ENV, {
+        ...s,
+        get: () => { sameEpoch(startEpoch); return s.get(); },
+        commit: (next) => { sameEpoch(startEpoch); return s.commit(next); },
+        check: () => { sameEpoch(startEpoch); return s.check?.(); },
+      }, b);
+    },
+  },
+  '/api/integrations/eta-status': {
+    need: 'eta',
+    model: () => 'account.move',
+    run: (b, u) => {
+      const startEpoch = epoch;
+      const s = storeFor({ ...writeOptions(u), isAdmin: true }, u.login, () => scopeFor(u));
+      return refreshEtaStatus(ENV, {
+        ...s,
+        get: () => { sameEpoch(startEpoch); return s.get(); },
+        commit: (next) => { sameEpoch(startEpoch); return s.commit(next); },
+        check: () => { sameEpoch(startEpoch); return s.check?.(); },
+      }, b);
+    },
+  },
   '/api/integrations/shipping-rate': { need: 'shipping_api', model: () => 'sale.order', run: (b, _u, _store, view) => quoteShipping(ENV, view, b) },
   '/api/integrations/marketplace-sync': { need: 'marketplace', admin: true, model: () => 'marketplace.connector', run: (b, _u, _store, view) => syncMarketplace(view, b) },
   '/api/iot/token': { admin: true, model: () => 'iot.device', run: (b, _u, _store, view) => issueIotToken(view, b) },

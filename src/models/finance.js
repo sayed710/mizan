@@ -1364,18 +1364,35 @@ function securedMoveRule(before, after) {
 }
 
 const ETA_UUID_RE = /^[A-Z0-9]{26}$/;
+const ETA_STATES = new Set(['submitting', 'submitted', 'valid', 'invalid', 'rejected', 'unknown']);
+const ETA_PROTECTED_FIELDS = ['eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_error', 'eta_env', 'eta_attempt_id'];
+const ETA_LOCKED_STATES = new Set(['submitting', 'submitted', 'valid', 'unknown']);
 /** ETA acceptance IDs: valid format on posted customer documents, changed or cleared only by managers, and the accepted document stays posted. */
 function etaAcceptanceRule(before, after, ctx) {
   const was = before?.eta_uuid || '';
   const now = after.eta_uuid || '';
-  if (was && now && before.state === 'posted' && after.state !== 'posted') return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
-  if (was === now) {
-    const same = (f) => (before?.[f] ?? null) === (after[f] ?? null);
+  const wasState = before?.eta_state || '';
+  const nowState = after.eta_state || '';
+  const same = (f) => (before?.[f] ?? null) === (after[f] ?? null);
+  const protectedChanged = ETA_PROTECTED_FIELDS.some((f) => !same(f));
+
+  if (((was && now && wasState !== 'invalid') || ETA_LOCKED_STATES.has(wasState)) && before?.state === 'posted' && after.state !== 'posted') {
+    return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
+  }
+  if (nowState && !ETA_STATES.has(nowState)) return 'Invalid ETA submission status';
+  if (now && !ETA_UUID_RE.test(now)) return 'The ETA UUID must be 26 uppercase letters and digits';
+  if ((now || nowState) && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) {
+    return 'Only posted customer invoices and credit notes record ETA acceptance';
+  }
+  if (!isAccountingManager(ctx)) {
+    if (protectedChanged) return 'ETA status, errors, and identifiers change only with the ETA UUID via the server or accounting managers';
+    if (was === now && !same('eta_accepted_parties')) return 'The accepted ETA parties change only with the ETA UUID';
+    if (was && was !== now) return 'Only accounting managers can change or clear an ETA UUID';
+    return null;
+  }
+  if (was === now && !nowState && !wasState) {
     return ['eta_accepted_parties', 'eta_long_id', 'eta_submission_uuid'].every(same) ? null : 'The accepted ETA parties change only with the ETA UUID';
   }
-  if (now && !ETA_UUID_RE.test(now)) return 'The ETA UUID must be 26 uppercase letters and digits';
-  if (now && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) return 'Only posted customer invoices and credit notes record ETA acceptance';
-  if (was && !isAccountingManager(ctx)) return 'Only accounting managers can change or clear an ETA UUID';
   return null;
 }
 

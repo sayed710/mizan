@@ -13,7 +13,8 @@ import { createCompany } from '../src/models/company.js';
 import { countryIdFor } from '../src/models/country.js';
 import { buildEta, downloadEtaJson, recordEtaAcceptance, serializeEta } from '../src/models/etaEg.js';
 import { integrationStatus } from './integrations.js';
-import { clearEtaTokenCache, etaConfig, submitEtaDocument } from './etaEg.js';
+import { translate } from '../src/i18n.js';
+import { clearEtaTokenCache, etaConfig, refreshEtaStatus, submitEtaDocument } from './etaEg.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -55,11 +56,13 @@ function postInvoice(ctx, lines = [{ qty: 2, price_unit: 500 }], extra = {}) {
     { name: 'Laptop', product_id: ctx.product, qty: 1, ...line, tax_ids: [ctx.tax('sale', taxName)] },
     'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co, currency_id: extra.currency_id ?? null },
   ));
-  const r = create(ctx.db, 'account.move', {
+  const before = ctx.db;
+  const r = create(before, 'account.move', {
     move_type: 'out_invoice', partner_id: ctx.buyer, invoice_date: '2026-03-10', date: '2026-03-10',
     company_id: ctx.co, invoice_line_ids: prepared, ...extra,
   });
-  ctx.db = postMove(r.db, r.id);
+  const posted = postMove(r.db, r.id);
+  ctx.db = applyDiff(before, diffDb(before, posted), { isAdmin: true, author: 'Accountant' });
   return r.id;
 }
 
@@ -71,18 +74,18 @@ const baseEnv = (overrides = {}) => ({
   ...overrides,
 });
 
-function makeStore(ctx) {
+function makeStore(ctx, { isAdmin = true } = {}) {
   return {
     get: () => ctx.db,
     commit: (next) => {
       // Run through applyDiff so moveGuard and field rules are enforced like server/index.js.
-      ctx.db = applyDiff(ctx.db, diffDb(ctx.db, next), { isAdmin: false, author: 'Accountant' });
+      ctx.db = applyDiff(ctx.db, diffDb(ctx.db, next), { isAdmin, author: 'Accountant' });
     },
   };
 }
 
-function mockEtaFetch({ tokenHandler, signerHandler, submitHandler }) {
-  const calls = { token: [], signer: [], submit: [] };
+function mockEtaFetch({ tokenHandler, signerHandler, submitHandler, detailsHandler, recentHandler }) {
+  const calls = { token: [], signer: [], submit: [], details: [], recent: [] };
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/connect/token')) {
@@ -96,6 +99,14 @@ function mockEtaFetch({ tokenHandler, signerHandler, submitHandler }) {
     if (u.includes('/api/v1.0/documentsubmissions/')) {
       calls.submit.push({ url: u, init });
       return submitHandler(u, init, calls.submit.length);
+    }
+    if (recentHandler && u.includes('/documents/recent')) {
+      calls.recent.push({ url: u, init });
+      return recentHandler(u, init, calls.recent.length);
+    }
+    if (detailsHandler && /\/documents\//.test(u)) {
+      calls.details.push({ url: u, init });
+      return detailsHandler(u, init, calls.details.length);
     }
     throw new Error(`Unexpected fetch URL: ${u}`);
   };
@@ -148,6 +159,9 @@ test('ETA submit: invoice accepted writes UUID, long ID, submission UUID, accept
   assert.match(calls.submit[0].url, /^https:\/\/api\.preprod\.invoicing\.eta\.gov\.eg\/api\/v1\.0\/documentsubmissions\/$/);
 
   const saved = read(ctx.db, 'account.move', id);
+  assert.equal(saved.eta_state, 'submitted');
+  assert.equal(saved.eta_env, 'https://api.preprod.invoicing.eta.gov.eg');
+  assert.equal(saved.eta_attempt_id ?? null, null);
   assert.equal(saved.eta_uuid, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
   assert.equal(saved.eta_long_id, 'LONG-ID-999');
   assert.equal(saved.eta_submission_uuid, 'SUB-UUID-12345');
@@ -527,14 +541,14 @@ test('ETA submit: configurable unconfirmed documentType and signature key/type a
       MIZAN_ETA_API_URL: 'https://api.invoicing.eta.gov.eg',
       MIZAN_ETA_INVOICE_TYPE: 'I',
       MIZAN_ETA_SIGNATURE_KEY: 'signatureType',
-      MIZAN_ETA_SIGNATURE_TYPE: 'S',
+      MIZAN_ETA_SIGNATURE_TYPE: 'i',
     }),
     makeStore(ctx),
     { id },
   );
   assert.equal(signedBody, expectedSerialized);
   assert.equal(submittedDoc.documentType, 'I');
-  assert.deepEqual(submittedDoc.signatures, [{ signatureType: 'S', value: 'CFG-SIG' }]);
+  assert.deepEqual(submittedDoc.signatures, [{ signatureType: 'i', value: 'CFG-SIG' }]);
 });
 
 test('ETA fallback: manual downloadEtaJson + recordEtaAcceptance still works on a move never auto-submitted', () => {
@@ -576,8 +590,369 @@ test('ETA UI metadata: account.move exposes Send to ETA only when integrations.e
 test('ETA guard: the long ID and submission UUID change only together with the ETA UUID', () => {
   const ctx = egSetup();
   const id = postInvoice(ctx);
-  const store = makeStore(ctx);
+  const store = makeStore(ctx, { isAdmin: false });
   for (const field of ['eta_long_id', 'eta_submission_uuid']) {
     assert.throws(() => store.commit(write(ctx.db, 'account.move', id, { [field]: 'FORGED' })), /change only with the ETA UUID/);
   }
+});
+
+test('ETA async status: submitted invoice blocks credit notes until Refresh ETA Status confirms Valid, and Invalid allows resubmission', async () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const store = makeStore(ctx);
+  let docStatus = 'Submitted';
+  let validationSteps = [];
+
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-async', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: (_u, init) => {
+      const doc = JSON.parse(init.body).documents[0];
+      return jsonResponse({
+        submissionUUID: 'SUB-ASYNC-1',
+        acceptedDocuments: [{ uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', longId: 'LONG-1', internalId: doc.internalID }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+    detailsHandler: () => jsonResponse({
+      uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+      longId: 'LONG-1',
+      submissionUUID: 'SUB-ASYNC-1',
+      status: docStatus,
+      validationResults: { status: docStatus, validationSteps },
+    }),
+  });
+
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state, 'submitted');
+
+  const cnRes = creditNote(ctx.db, read(ctx.db, 'account.move', invId), { date: '2026-03-12', post: true });
+  ctx.db = cnRes.db ?? cnRes;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === invId && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+
+  // Credit note cannot reference a merely submitted (unvalidated) invoice.
+  await assert.rejects(submitEtaDocument(baseEnv(), store, { id: refund.id }), /validated by ETA/);
+
+  // Refreshing while ETA returns Invalid records eta_state=invalid and validation errors, still blocking credit notes.
+  docStatus = 'Invalid';
+  validationSteps = [{ name: 'Step1', status: 'Invalid', error: { errorCode: 'E101', error: 'Bad tax subtype' } }];
+  const invalidRes = await refreshEtaStatus(baseEnv({ MIZAN_ETA_DOCUMENT_STATUS_PATH: '/api/v1.0/documents/{uuid}/raw' }), store, { id: invId });
+  assert.equal(invalidRes.state, 'invalid');
+  assert.match(calls.details[0].url, /\/api\/v1\.0\/documents\/ABCDEFGHIJKLMNOPQRSTUVWXYZ\/raw$/);
+  const afterInvalid = read(ctx.db, 'account.move', invId);
+  assert.equal(afterInvalid.eta_state, 'invalid');
+  assert.match(afterInvalid.eta_error, /E101.*Bad tax subtype/);
+  await assert.rejects(submitEtaDocument(baseEnv(), store, { id: refund.id }), /validated by ETA/);
+
+  // Send to ETA is available again for invalid documents and resubmits cleanly.
+  const sendBtn = models['account.move'].form.buttons.find((b) => b.label === 'Send to ETA');
+  assert.equal(sendBtn.when(afterInvalid, ctx.db, { integrations: { eta: true } }), true);
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+
+  // Once ETA confirms Valid, credit note submission succeeds.
+  docStatus = 'Valid';
+  validationSteps = [];
+  const validRes = await refreshEtaStatus(baseEnv(), store, { id: invId });
+  assert.equal(validRes.state, 'valid');
+  assert.equal(read(ctx.db, 'account.move', invId).eta_error ?? null, null);
+  await submitEtaDocument(baseEnv(), store, { id: refund.id });
+  assert.equal(read(ctx.db, 'account.move', refund.id).eta_state, 'submitted');
+});
+
+test('ETA concurrency: overlapping submissions on the same invoice send only one POST and block concurrent reset', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const store = makeStore(ctx);
+  let releasePost;
+  const postStarted = new Promise((resolve) => {
+    const origReady = resolve;
+    globalThis.__etaTestPostReady = origReady;
+  });
+
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-conc', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: async (_u, init) => {
+      globalThis.__etaTestPostReady();
+      await new Promise((r) => { releasePost = r; });
+      const doc = JSON.parse(init.body).documents[0];
+      return jsonResponse({
+        submissionUUID: 'SUB-CONC',
+        acceptedDocuments: [{ uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', longId: 'LONG-CONC', internalId: doc.internalID }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+  });
+
+  const first = submitEtaDocument(baseEnv(), store, { id });
+  await postStarted;
+  delete globalThis.__etaTestPostReady;
+
+  assert.equal(read(ctx.db, 'account.move', id).eta_state, 'submitting');
+  await assert.rejects(submitEtaDocument(baseEnv(), store, { id }), /already in progress/);
+  assert.throws(() => recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'ZYXWVUTSRQPONMLKJIHGFEDCBA' }), /already in progress/);
+  const reset = models['account.move'].form.buttons.find((b) => b.label === 'Reset to Draft');
+  assert.throws(() => store.commit(reset.run(ctx.db, read(ctx.db, 'account.move', id)).db), /accepted by ETA cannot be reset/);
+
+  releasePost();
+  const out = await first;
+  assert.equal(out.accepted, true);
+  assert.equal(calls.submit.length, 1);
+  assert.equal(calls.signer.length, 1);
+  assert.equal(read(ctx.db, 'account.move', id).eta_state, 'submitted');
+});
+
+test('ETA restore safety: a database restore during a delayed POST cannot apply the response to the restored invoice', async () => {
+  const ctx1 = egSetup();
+  const id = postInvoice(ctx1);
+  const ctx2 = egSetup();
+  const id2 = postInvoice(ctx2, [{ qty: 3, price_unit: 999 }]);
+  assert.equal(id2, id);
+
+  // Mirror server/index.js storeFor(opts) + startEpoch guard.
+  let liveDb = ctx1.db;
+  let epoch = 1;
+  const sameEpoch = (at) => {
+    if (at !== epoch) throw new Error('The data was restored while this was running; nothing was saved, reload and try again');
+  };
+  const makeEpochStore = () => {
+    let base = liveDb;
+    let at = epoch;
+    const startEpoch = epoch;
+    return {
+      get: () => { sameEpoch(startEpoch); base = liveDb; at = epoch; return base; },
+      commit: (next) => {
+        sameEpoch(startEpoch);
+        sameEpoch(at);
+        liveDb = applyDiff(liveDb, diffDb(base, next), { isAdmin: true, author: 'Accountant' });
+        base = liveDb;
+      },
+      check: () => sameEpoch(startEpoch),
+    };
+  };
+
+  let releasePost;
+  const postStarted = new Promise((r) => { globalThis.__etaRestoreReady = r; });
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-res', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: async (_u, init) => {
+      globalThis.__etaRestoreReady();
+      await new Promise((r) => { releasePost = r; });
+      const doc = JSON.parse(init.body).documents[0];
+      return jsonResponse({
+        submissionUUID: 'SUB-RESTORE',
+        acceptedDocuments: [{ uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', longId: 'LONG-RESTORE', internalId: doc.internalID }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+  });
+
+  const pending = submitEtaDocument(baseEnv(), makeEpochStore(), { id });
+  await postStarted;
+  delete globalThis.__etaRestoreReady;
+
+  // Simulate /api/restore replacing liveDb with ctx2.db and bumping epoch while ETA POST is in flight.
+  liveDb = ctx2.db;
+  epoch = 2;
+  releasePost();
+
+  await assert.rejects(pending, /data was restored while this was running/);
+  const restoredMove = read(liveDb, 'account.move', id);
+  assert.equal(restoredMove.eta_uuid ?? null, null);
+  assert.equal(restoredMove.eta_state ?? null, null);
+});
+
+test('ETA lost reply: timeout or unreadable response saves unknown state, blocks resubmit, and recovers via Refresh ETA Status', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const store = makeStore(ctx);
+  const internalId = read(ctx.db, 'account.move', id).name;
+
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-lost', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => { throw new Error('ETIMEDOUT'); },
+    recentHandler: () => jsonResponse({
+      result: [{
+        uuid: 'RECOVERED12345678901234567',
+        longId: 'LONG-REC',
+        submissionUUID: 'SUB-REC',
+        internalId,
+        issuerId: '123456789',
+        status: 'Valid',
+      }],
+    }),
+    detailsHandler: () => jsonResponse({
+      uuid: 'RECOVERED12345678901234567',
+      longId: 'LONG-REC',
+      submissionUUID: 'SUB-REC',
+      status: 'Valid',
+    }),
+  });
+
+  const lost = await submitEtaDocument(baseEnv(), store, { id });
+  assert.equal(lost.accepted, false);
+  assert.equal(lost.unknown, true);
+  assert.equal(lost.state, 'unknown');
+
+  const afterLost = read(ctx.db, 'account.move', id);
+  assert.equal(afterLost.eta_state, 'unknown');
+  assert.match(afterLost.eta_error, /ETIMEDOUT/);
+  assert.equal(models['account.move'].form.buttons.find((b) => b.label === 'Send to ETA').when(afterLost, ctx.db, { integrations: { eta: true } }), false);
+  assert.equal(models['account.move'].form.buttons.find((b) => b.label === 'Refresh ETA Status').when(afterLost, ctx.db, { integrations: { eta: true } }), true);
+
+  // Blind resubmit is blocked while outcome is unknown.
+  await assert.rejects(submitEtaDocument(baseEnv(), store, { id }), /outcome is unknown; refresh status/);
+  assert.equal(calls.submit.length, 1);
+
+  // Refresh recovers the UUID by internalId and updates status to valid.
+  const recovered = await refreshEtaStatus(baseEnv(), store, { id });
+  assert.equal(recovered.state, 'valid');
+  const afterRec = read(ctx.db, 'account.move', id);
+  assert.equal(afterRec.eta_state, 'valid');
+  assert.equal(afterRec.eta_uuid, 'RECOVERED12345678901234567');
+  assert.equal(afterRec.eta_long_id, 'LONG-REC');
+  assert.equal(afterRec.eta_submission_uuid, 'SUB-REC');
+  assert.equal(afterRec.eta_error ?? null, null);
+});
+
+test('ETA environments: preprod filings do not block prod submissions and credit notes reject cross-environment origins', async () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const store = makeStore(ctx);
+
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-env', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: (u, init) => {
+      const doc = JSON.parse(init.body).documents[0];
+      const isProd = u.startsWith('https://api.invoicing.eta.gov.eg');
+      return jsonResponse({
+        submissionUUID: isProd ? 'SUB-PROD' : 'SUB-PREPROD',
+        acceptedDocuments: [{
+          uuid: isProd ? 'PROD1234567890123456789012' : 'PREP1234567890123456789012',
+          longId: isProd ? 'LONG-PROD' : 'LONG-PREPROD',
+          internalId: doc.internalID,
+        }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+    detailsHandler: () => jsonResponse({ status: 'Valid' }),
+  });
+
+  // File and validate in preprod.
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+  await refreshEtaStatus(baseEnv(), store, { id: invId });
+  assert.equal(read(ctx.db, 'account.move', invId).eta_env, 'https://api.preprod.invoicing.eta.gov.eg');
+
+  // Switch to prod: refreshing preprod filing in prod refuses; credit note refuses preprod origin in prod.
+  const prodEnv = baseEnv({ MIZAN_ETA_ID_URL: 'https://id.eta.gov.eg', MIZAN_ETA_API_URL: 'https://api.invoicing.eta.gov.eg' });
+  await assert.rejects(refreshEtaStatus(prodEnv, store, { id: invId }), /different ETA environment/);
+
+  const cnRes = creditNote(ctx.db, read(ctx.db, 'account.move', invId), { date: '2026-03-12', post: true });
+  ctx.db = cnRes.db ?? cnRes;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === invId && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+  await assert.rejects(submitEtaDocument(prodEnv, store, { id: refund.id }), /different ETA environment/);
+
+  // Re-submitting the invoice in prod succeeds and updates eta_env, allowing the prod credit note after validation.
+  await submitEtaDocument(prodEnv, store, { id: invId });
+  assert.equal(read(ctx.db, 'account.move', invId).eta_env, 'https://api.invoicing.eta.gov.eg');
+  assert.equal(read(ctx.db, 'account.move', invId).eta_uuid, 'PROD1234567890123456789012');
+  await refreshEtaStatus(prodEnv, store, { id: invId });
+  await submitEtaDocument(prodEnv, store, { id: refund.id });
+  assert.equal(read(ctx.db, 'account.move', refund.id).eta_env, 'https://api.invoicing.eta.gov.eg');
+});
+
+test('ETA manual corrections: recordEtaAcceptance clears or preserves automatic fields consistently', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const store = makeStore(ctx);
+
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-man', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: (_u, init) => {
+      const doc = JSON.parse(init.body).documents[0];
+      return jsonResponse({
+        submissionUUID: 'SUB-OLD',
+        acceptedDocuments: [{ uuid: 'OLD12345678901234567890123', longId: 'LONG-OLD', internalId: doc.internalID }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+  });
+  await submitEtaDocument(baseEnv(), store, { id });
+
+  // Keeping the same UUID preserves longId, submissionUUID, and env.
+  ctx.db = applyDiff(ctx.db, diffDb(ctx.db, recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'OLD12345678901234567890123' }).db), { isAdmin: true, author: 'Manager' });
+  const kept = read(ctx.db, 'account.move', id);
+  assert.equal(kept.eta_long_id, 'LONG-OLD');
+  assert.equal(kept.eta_submission_uuid, 'SUB-OLD');
+  assert.equal(kept.eta_state, 'valid');
+
+  // Replacing UUID clears stale longId, submissionUUID, and env.
+  ctx.db = applyDiff(ctx.db, diffDb(ctx.db, recordEtaAcceptance(ctx.db, kept, { eta_uuid: 'NEW12345678901234567890123' }).db), { isAdmin: true, author: 'Manager' });
+  const replaced = read(ctx.db, 'account.move', id);
+  assert.equal(replaced.eta_uuid, 'NEW12345678901234567890123');
+  assert.equal(replaced.eta_long_id ?? null, null);
+  assert.equal(replaced.eta_submission_uuid ?? null, null);
+  assert.equal(replaced.eta_env ?? null, null);
+  assert.equal(replaced.eta_state, 'valid');
+
+  // Clearing UUID clears all ETA fields.
+  ctx.db = applyDiff(ctx.db, diffDb(ctx.db, recordEtaAcceptance(ctx.db, replaced, { eta_uuid: '' }).db), { isAdmin: true, author: 'Manager' });
+  const cleared = read(ctx.db, 'account.move', id);
+  assert.equal(cleared.eta_uuid ?? null, null);
+  assert.equal(cleared.eta_state ?? null, null);
+  assert.equal(cleared.eta_accepted_parties ?? null, null);
+});
+
+test('ETA guard: ordinary invoice editors cannot spoof eta_error, eta_state, eta_env, or fabricated IDs with a first UUID', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const editorStore = makeStore(ctx, { isAdmin: false });
+
+  for (const [field, val] of [
+    ['eta_error', 'Fake ETA error'],
+    ['eta_state', 'valid'],
+    ['eta_env', 'https://api.invoicing.eta.gov.eg'],
+    ['eta_long_id', 'FORGED-LONG'],
+    ['eta_submission_uuid', 'FORGED-SUB'],
+  ]) {
+    assert.throws(() => editorStore.commit(write(ctx.db, 'account.move', id, { [field]: val })), /change only with the ETA UUID/);
+  }
+  assert.throws(
+    () => editorStore.commit(write(ctx.db, 'account.move', id, {
+      eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+      eta_long_id: 'FORGED-LONG',
+      eta_submission_uuid: 'FORGED-SUB',
+    })),
+    /change only with the ETA UUID/,
+  );
+});
+
+test('ETA signature: provider-only signature type S is rejected without making outbound submission calls', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => jsonResponse({}, 202),
+  });
+  await assert.rejects(
+    submitEtaDocument(baseEnv({ MIZAN_ETA_SIGNATURE_TYPE: 'S' }), makeStore(ctx), { id }),
+    /issuer \(I\) signature/,
+  );
+  assert.equal(calls.token.length, 0);
+  assert.equal(calls.signer.length, 0);
+  assert.equal(calls.submit.length, 0);
+});
+
+test('ETA i18n: Arabic translations cover acknowledgements, status updates, and multiline rejections', () => {
+  assert.equal(translate('Submitted to ETA (awaiting validation)', 'ar'), 'تم الإرسال إلى مصلحة الضرائب (بانتظار التحقق)');
+  assert.equal(translate('ETA validated the document', 'ar'), 'تحققت مصلحة الضرائب من صحة المستند');
+  const multiline = translate('ETA rejected the document: CF321: Validation error\nCF322: Invalid item code', 'ar');
+  assert.match(multiline, /^رفضت مصلحة الضرائب المستند: CF321: Validation error\nCF322: Invalid item code$/);
 });
