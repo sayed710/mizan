@@ -5196,6 +5196,13 @@ const ar = {
   'Cycle name is required': 'اسم الدورة مطلوب',
   'Cycle code is required': 'رمز الدورة مطلوب',
   'Audit cycle code must be unique': 'يجب أن يكون رمز دورة التدقيق فريداً',
+  'Deferral of {document}': 'تأجيل {document}',
+  'Deferred Source Document': 'المستند المصدر المؤجّل',
+  'Deferral Entry': 'قيد التأجيل',
+  'Linked deferral entry does not exist': 'قيد التأجيل المرتبط غير موجود',
+  'Linked deferral entry belongs to another company': 'قيد التأجيل المرتبط يتبع شركة أخرى',
+  'Linked deferral entry type does not match schedule': 'نوع قيد التأجيل المرتبط لا يطابق الجدول',
+  'Linked deferral entry source document does not match schedule': 'المستند المصدر لقيد التأجيل المرتبط لا يطابق الجدول',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

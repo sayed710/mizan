@@ -421,36 +421,43 @@ export function invoiceLineOriginalAccount(db, move, line, journal) {
 }
 
 /**
- * Full per-line account resolution used by posting: the original account plus any deferred substitution.
+ * Full per-line account resolution used by posting: the line keeps its original income/expense account,
+ * while deferred configuration and the target deferral account are validated and returned alongside it.
  * Returns the error message instead of throwing, so form code can resolve the same account without failing.
  */
 export function invoiceLineAccountResult(db, move, line, journal = resolveDocumentJournal(db, move)) {
-  if (!journal) return { account: null, original: null, deferred: false, error: null };
+  if (!journal) return { account: null, original: null, deferred: false, deferredAccount: null, error: null };
   const sale = !['in_invoice', 'in_refund'].includes(move.move_type);
   const { account: original, error } = invoiceLineOriginalAccount(db, move, line, journal);
-  if (error) return { account: null, original: null, deferred: false, error };
+  if (error) return { account: null, original: null, deferred: false, deferredAccount: null, error };
   const originalAccount = read(db, 'account.account', original);
   const deferred = Boolean(line.deferred_start_date || line.deferred_end_date || originalAccount?.is_deferred);
   if (deferred && (!validDate(line.deferred_start_date) || !validDate(line.deferred_end_date) || line.deferred_start_date > line.deferred_end_date)) {
-    return { account: null, original, deferred, error: 'Set valid deferred start and end dates' };
+    return { account: null, original, deferred, deferredAccount: null, error: 'Set valid deferred start and end dates' };
   }
   const company = read(db, 'res.company', move.company_id ?? 1);
-  const account = deferred ? (originalAccount?.deferred_account_id || company?.[sale ? 'deferred_revenue_account_id' : 'deferred_expense_account_id']) : original;
-  if (deferred && !account) return { account: null, original, deferred, error: `Configure the deferred ${sale ? 'revenue' : 'expense'} account on the company` };
-  const selected = read(db, 'account.account', account);
+  const deferredAccount = deferred ? (originalAccount?.deferred_account_id || company?.[sale ? 'deferred_revenue_account_id' : 'deferred_expense_account_id']) : null;
+  if (deferred && !deferredAccount) return { account: null, original, deferred, deferredAccount: null, error: `Configure the deferred ${sale ? 'revenue' : 'expense'} account on the company` };
+  const selected = deferred ? read(db, 'account.account', deferredAccount) : null;
   if (deferred && (!selected || !accountInCompany(selected, move.company_id ?? 1))) {
-    return { account: null, original, deferred, error: 'Deferred account must belong to the document company' };
+    return { account: null, original, deferred, deferredAccount: null, error: 'Deferred account must belong to the document company' };
   }
-  return { account, original, deferred, error: null };
+  return { account: original, original, deferred, deferredAccount, error: null };
 }
 
 /** Invoice base groups, including the source lines used to allocate a posted group. */
 export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMethod(db, move.company_id)) {
   const journal = resolveDocumentJournal(db, move, { required: true });
   const byAccount = new Map();
+  const sourceLineEntry = (index, l, amount, deferred, original, deferredAccount) => ({
+    index,
+    line_id: l.line_id,
+    amount,
+    ...(deferred ? { original_account_id: original, ...(deferredAccount ? { deferred_account_id: deferredAccount } : {}) } : {}),
+  });
   for (const [index, l] of (move.invoice_line_ids ?? []).entries()) {
     if (isSectionOrNote(l)) continue;
-    const { account, original, deferred, error } = invoiceLineAccountResult(db, move, l, journal);
+    const { account, original, deferred, deferredAccount, error } = invoiceLineAccountResult(db, move, l, journal);
     if (error) throw new Error(error);
     const docCurrency = documentCurrency(db, move);
     const computed = computeLineTaxes(l, { currency: docCurrency, roundingMethod, side: ['out_refund', 'in_refund'].includes(move.move_type) ? 'refund' : 'invoice' });
@@ -471,7 +478,7 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
         const group = byAccount.get(key) ?? { account, zero, zeroTaxId, tags, cashBasis: false, distribution, amount: 0, base: 0, lines: [] };
         group.amount += computed.untaxed;
         group.base += computed.untaxed;
-        group.lines.push({ index, line_id: l.line_id, amount: computed.untaxed, ...(deferred ? { original_account_id: original } : {}) });
+        group.lines.push(sourceLineEntry(index, l, computed.untaxed, deferred, original, deferredAccount));
         byAccount.set(key, group);
         continue;
       }
@@ -488,7 +495,7 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
         const group = byAccount.get(key) ?? { account, zero, zeroTaxId, groupTaxId, taxGroupId, tags, cashBasis: false, distribution, amount: 0, base: 0, lines: [] };
         if (compIndex === 0) {
           group.amount += computed.untaxed;
-          group.lines.push({ index, line_id: l.line_id, amount: computed.untaxed, ...(deferred ? { original_account_id: original } : {}) });
+          group.lines.push(sourceLineEntry(index, l, computed.untaxed, deferred, original, deferredAccount));
         }
         group.base += t.base ?? computed.untaxed;
         byAccount.set(key, group);
@@ -509,7 +516,7 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
       const group = byAccount.get(key) ?? { account, zero, zeroTaxId, tags, taxIds, cashBasis, distribution, amount: 0, base: 0, lines: [] };
       group.amount += computed.untaxed;
       group.base += computed.untaxed;
-      group.lines.push({ index, line_id: l.line_id, amount: computed.untaxed, ...(deferred ? { original_account_id: original } : {}) });
+      group.lines.push(sourceLineEntry(index, l, computed.untaxed, deferred, original, deferredAccount));
       byAccount.set(key, group);
     }
   }
@@ -536,7 +543,7 @@ export function allocateJournalSources(amount, sources, rate = 1, currency = nul
   const direction = Math.sign(gap);
   const ranked = [...shares].sort((a, b) => direction * (b.remainder - a.remainder) || a.index - b.index);
   for (let i = 0; i < Math.abs(gap); i++) ranked[i % ranked.length].whole += direction;
-  return sources.map((source, i) => ({ index: source.index, line_id: source.line_id, amount: Number((shares[i].whole * step).toPrecision(15)) || 0, ...(source.original_account_id ? { original_account_id: source.original_account_id } : {}) }));
+  return sources.map((source, i) => ({ index: source.index, line_id: source.line_id, amount: Number((shares[i].whole * step).toPrecision(15)) || 0, ...(source.original_account_id ? { original_account_id: source.original_account_id } : {}), ...(source.deferred_account_id ? { deferred_account_id: source.deferred_account_id } : {}) }));
 }
 
 /** A plain-rate tax (no tax record) posts to the tax account of the company's configured default sales or purchase tax. */
@@ -1233,7 +1240,7 @@ export function reversalLine(line) {
  * Tax lines may carry `tax_name` and `tax_base` (company currency) for the tax return.
  * @param {{journal: string, date?: string, ref?: string, lines: {account_id: number, debit?: number, credit?: number, partner_id?: number, name?: string, tax_name?: string, tax_base?: number}[]}} spec
  */
-export function postEntry(db, { journal, journal_id = null, date = today(), ref = '', lines, company = null, state = 'posted', auto_post = null, fx_payment_move_id = null, fx_invoice_id = null, is_tax_payment = false, tax_return_id = null, deferred_adjustment_of_id = null, deferred_entry_type = null, reversed_entry_id = null, automatic_entry_source_move_ids = null, tax_origin_move_id = null, cash_basis_origin_move_id = null, system_generated = false, archivedOriginIds = [], includeCashBasisTargets = false, inventory_closing = false, postingContext = null }) {
+export function postEntry(db, { journal, journal_id = null, date = today(), ref = '', lines, company = null, state = 'posted', auto_post = null, fx_payment_move_id = null, fx_invoice_id = null, is_tax_payment = false, tax_return_id = null, deferred_adjustment_of_id = null, deferred_source_move_id = null, deferred_entry_type = null, reversed_entry_id = null, automatic_entry_source_move_ids = null, tax_origin_move_id = null, cash_basis_origin_move_id = null, system_generated = false, archivedOriginIds = [], includeCashBasisTargets = false, inventory_closing = false, postingContext = null }) {
   if (!['posted', 'draft'].includes(state)) throw new Error('Entry state must be posted or draft');
   if (fx_payment_move_id || fx_invoice_id) throw new Error('Exchange provenance cannot be supplied to postEntry');
   if (company && !read(db, 'res.company', company)) throw new Error('Company does not exist');
@@ -1295,6 +1302,7 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     ...(is_tax_payment ? { is_tax_payment: true } : {}),
     ...(tax_return_id ? { tax_return_id } : {}),
     ...(deferred_adjustment_of_id ? { deferred_adjustment_of_id } : {}),
+    ...(deferred_source_move_id ? { deferred_source_move_id } : {}),
     ...(deferred_entry_type ? { deferred_entry_type } : {}),
     ...(reversed_entry_id ? { reversed_entry_id } : {}),
     ...(tax_origin_move_id ? { tax_origin_move_id } : {}),

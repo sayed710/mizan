@@ -891,7 +891,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'fx_payment_move_id', 'fx_invoice_id', 'reversed_entry_id', 'reversal_move_id', 'correction_of_id', 'debit_origin_id',
   'inalterable_hash', 'inalterable_hash_version', 'secure_sequence_number', 'auto_post_origin_id',
   'is_closing', 'is_tax_closing', 'is_tax_payment', 'tax_return_id', 'revaluation_date', 'revaluation_options', 'inventory_closing',
-  'deferral_date', 'deferral_kind', 'deferred_entry_type', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
+  'deferral_date', 'deferral_kind', 'deferred_entry_type', 'deferred_source_move_id', 'is_deferred_grouped', 'deferred_contributions', 'force_post',
   'intercompany_move_id', // each occurrence gets its own counterpart bill (Qodo 6)
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
@@ -7193,6 +7193,7 @@ export const accountingModels = {
       automatic_entry_source_move_ids: { type: 'many2many', relation: 'account.move', label: 'Origin Entries', readonly: true, hidden: true },
       adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
+      deferred_source_move_id: { type: 'many2one', relation: 'account.move', label: 'Deferred Source Document', readonly: true, hidden: true },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
       inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },
