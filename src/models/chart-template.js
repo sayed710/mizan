@@ -394,12 +394,12 @@ export function installChartTemplate(db, companyId = 1, { legacy = false, includ
       };
     };
     if (legacy) {
-      vatSale = tax('VAT 14%', 'sale', 14, '251000', ETA_GENERAL);
+      vatSale = tax('VAT 14%', 'sale', 14, '251000');
       vatPurchase = tax('VAT 14%', 'purchase', 14, '131000');
-      tax('0% Exports', 'sale', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatSale], ...ETA_EXPORT });
+      tax('0% Exports', 'sale', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatSale] });
       tax('0% Imports', 'purchase', 0, null, { fiscal_position_ids: [exportFp], original_tax_ids: [vatPurchase] });
-      tax('VAT 14% Included', 'sale', 14, '251000', { price_include: true, ...ETA_GENERAL });
-      tax('VAT 14% (Cash Basis)', 'sale', 14, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'], ...ETA_GENERAL });
+      tax('VAT 14% Included', 'sale', 14, '251000', { price_include: true });
+      tax('VAT 14% (Cash Basis)', 'sale', 14, '251000', { tax_exigibility: 'on_payment', cash_basis_transition_account_id: installedByCode['251100'] });
       tax('Stamp Duty', 'sale', 5, '251000', { amount_type: 'fixed', tax_group_id: stampGroupId });
       tax('1% WH C D', 'purchase', -1, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
       tax('3% WH S D', 'purchase', -3, '251200', { is_withholding_tax: true, price_include_override: 'tax_excluded', tax_group_id: whGroupId, ...whRepartition('251200') });
