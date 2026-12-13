@@ -5,15 +5,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { seed } from './seed.js';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, unlink, write } from './orm.js';
 import { models } from './models/index.js';
+import { applyDiff, diffDb } from './sync.js';
+import { checkInalterability, computeMoveHash, secureEntries } from './models/hash_chain.js';
+import { reverseEntry } from './models/pay.js';
+import { createInvoiceDeferrals } from './models/deferred.js';
+import { assetAccounts } from './test-support/asset-accounts.js';
 
 const clickButton = (model, label, db, id) => {
   const btn = (models[model].form?.buttons ?? []).find((b) => b.label === label && (!b.when || b.when(read(db, model, id), db)));
   const res = btn.run(db, read(db, model, id));
   return res?.db ?? res;
 };
-import { creditNote, postMove } from './models/accounting.js';
+import { creditNote, postMove, resetMove } from './models/accounting.js';
 import { postDueEntries } from './models/deferred.js';
 const journalItems = (db, { company_id = null, to = null } = {}) => search(db, 'account.move')
   .filter((m) => m.state === 'posted'
@@ -843,4 +848,551 @@ test('second company deferred revenue and deferred expense follow Odoo booking i
   // Company 1 has zero additional items from Company 2 transactions
   assert.equal(journalItems(db, { company_id: 1, to: '2026-12-31' }).length, co1ItemsBefore);
   assert.ok(baseCur);
+});
+
+test('Finding 1: deferred_source_move_id is immutable after post, validated on create/sync, and covered by hash v6', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-15T12:00:00Z') });
+  const env = setupOdooParityCompany();
+  const invLine = buildTaxedLine(
+    env.db,
+    { move_type: 'out_invoice', company_id: env.companyId, journal_id: env.saleJournalId },
+    {
+      name: 'Annual License',
+      qty: 1,
+      price_unit: 600,
+      tax_ids: [env.saleTaxId],
+      account_id: env.incomeId,
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-06-30',
+    },
+  );
+  const inv = create(env.db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [invLine],
+  });
+  let db = applyDiff(env.db, diffDb(env.db, postMove(inv.db, inv.id)), { isAdmin: true });
+  const sched = search(db, 'account.deferral').find((s) => s.source_move_id === inv.id);
+  const invDefId = sched.deferral_move_id;
+
+  // Linked credit note without its own schedule persists deferred_source_move_id through sync and reverses cleanly on reset
+  const cnRes = creditNote(db, read(db, 'account.move', inv.id), { date: '2026-02-10' });
+  const cnId = cnRes.credit_note_id ?? cnRes.id;
+  const cnDraft = read(cnRes.db, 'account.move', cnId);
+  const cnDrafted = write(cnRes.db, 'account.move', cnId, {
+    journal_id: env.saleJournalId,
+    invoice_line_ids: [{ ...cnDraft.invoice_line_ids[0], price_unit: 200 }],
+  });
+  const cnPosted = postMove(cnDrafted, cnId);
+  db = applyDiff(db, diffDb(db, cnPosted), { isAdmin: true });
+  assert.equal(search(db, 'account.deferral').filter((s) => s.source_move_id === cnId).length, 0);
+  const cnDef = search(db, 'account.move').find((m) => m.deferred_source_move_id === cnId);
+  assert.ok(cnDef && cnDef.state === 'posted');
+
+  // Direct ORM write and sync diff cannot mutate or clear deferred_source_move_id on posted opening entries
+  assert.throws(() => write(db, 'account.move', cnDef.id, { deferred_source_move_id: inv.id }), /Deferred source provenance|Posted entries/);
+  assert.throws(() => write(db, 'account.move', cnDef.id, { deferred_source_move_id: null }), /Deferred source provenance|Posted entries/);
+  const tamperedSync = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === cnDef.id ? { ...m, deferred_source_move_id: inv.id } : m)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, tamperedSync), { isAdmin: true }), /Deferred source provenance|Posted entries/);
+
+  // Forged new entry with deferred_source_move_id is rejected on both create() and sync when mismatched or duplicate
+  const forgedSpec = {
+    move_type: 'entry',
+    state: 'posted',
+    company_id: env.companyId,
+    journal_id: env.miscJournalId,
+    date: '2026-02-10',
+    invoice_date: '2026-02-10',
+    name: 'MISC/2026/999',
+    deferred_entry_type: 'revenue',
+    deferred_source_move_id: cnId,
+    line_ids: cnDef.line_ids,
+  };
+  assert.throws(() => create(db, 'account.move', forgedSpec), /already has an active opening deferral/i);
+  const forgedSyncNew = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': [...db.records['account.move'], { ...forgedSpec, id: (db.seq['account.move'] ?? 0) + 10 }],
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedSyncNew), { isAdmin: true }), /already has an active opening deferral/i);
+
+  // Wrong company or wrong lines on a fresh un-deferred source document is rejected
+  const plainInv = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-12',
+    invoice_line_ids: [{ name: 'Non-deferred', qty: 1, price_unit: 100, tax_id: 0, account_id: env.incomeId }],
+  });
+  const plainPosted = postMove(plainInv.db, plainInv.id);
+  assert.throws(
+    () => create(plainPosted, 'account.move', { ...forgedSpec, deferred_source_move_id: plainInv.id, date: '2026-01-12', invoice_date: '2026-01-12' }),
+    /does not require an opening deferral/i,
+  );
+
+  // Hash v6 covers deferred_source_move_id while v5 stays backward compatible
+  const postedMiscIds = search(db, 'account.move')
+    .filter((m) => (m.company_id ?? 1) === env.companyId && m.journal_id === env.miscJournalId && m.state === 'posted')
+    .map((m) => m.id);
+  const secured = secureEntries(db, { companyId: env.companyId, moveIds: postedMiscIds });
+  const securedCnDef = read(secured, 'account.move', cnDef.id);
+  assert.equal(securedCnDef.inalterable_hash_version, 6);
+  assert.equal(checkInalterability(secured, { journalId: env.miscJournalId, companyId: env.companyId })[0].status, 'ok');
+  assert.notEqual(
+    computeMoveHash(securedCnDef, '', 6),
+    computeMoveHash({ ...securedCnDef, deferred_source_move_id: inv.id }, '', 6),
+  );
+  assert.equal(
+    computeMoveHash(securedCnDef, '', 5),
+    computeMoveHash({ ...securedCnDef, deferred_source_move_id: inv.id }, '', 5),
+  );
+  const storageTampered = {
+    ...secured,
+    records: {
+      ...secured.records,
+      'account.move': secured.records['account.move'].map((m) => (m.id === cnDef.id ? { ...m, deferred_source_move_id: inv.id } : m)),
+    },
+  };
+  assert.equal(checkInalterability(storageTampered, { journalId: env.miscJournalId, companyId: env.companyId })[0].status, 'corrupted');
+  assert.throws(() => write(secured, 'account.move', invDefId, { deferred_source_move_id: null }), /Secured entries cannot be modified/);
+
+  // Resetting the linked credit note (without its own schedule) reverses its opening deferral cleanly via sync
+  const cnReset = resetMove(db, cnId).db;
+  const syncedReset = applyDiff(db, diffDb(db, cnReset), { isAdmin: true });
+  const cnRev = search(syncedReset, 'account.move').find((m) => m.reversed_entry_id === cnDef.id);
+  assert.ok(cnRev && cnRev.state === 'posted', 'linked credit note opening deferral is reversed on reset');
+  assert.equal(read(syncedReset, 'account.move', cnId).state, 'draft');
+});
+
+test('Finding 2: opening deferral entries cannot be reset, reversed, or deleted independently of their source document', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-15T12:00:00Z') });
+  const env = setupOdooParityCompany();
+  const inv = create(env.db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{
+      name: 'Annual Hosting',
+      qty: 1,
+      price_unit: 1200,
+      tax: 0,
+      account_id: env.incomeId,
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-12-31',
+    }],
+  });
+  const db = postMove(inv.db, inv.id);
+  const sched = search(db, 'account.deferral').find((s) => s.source_move_id === inv.id);
+  const defMove = read(db, 'account.move', sched.deferral_move_id);
+
+  const resetBtn = models['account.move'].form.buttons.find((b) => b.label === 'Reset to Draft');
+  const revBtn = models['account.move'].form.buttons.find((b) => b.label === 'Reverse Entry');
+  assert.equal(resetBtn.when(defMove, db), false);
+  assert.equal(revBtn.when(defMove, db), false);
+
+  assert.throws(() => resetMove(db, defMove.id), /opening deferral/i);
+  assert.throws(() => revBtn.run(db, defMove), /not available|opening deferral/i);
+  assert.throws(() => reverseEntry(db, defMove, '2026-02-15'), /opening deferral/i);
+  assert.throws(() => write(db, 'account.move', defMove.id, { state: 'draft' }), /opening deferral/i);
+  assert.throws(() => write(db, 'account.move', defMove.id, { state: 'cancel' }), /Posted entries go back to draft|opening deferral/i);
+  assert.throws(() => unlink(db, 'account.move', [defMove.id]), /opening deferral/i);
+
+  // Sync cannot reset, delete, or independently reverse the opening entry while source/schedule remain active
+  const syncResetAttempt = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].map((m) => (m.id === defMove.id ? { ...m, state: 'draft' } : m)),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, syncResetAttempt), { isAdmin: true }), /opening deferral/i);
+
+  const syncDeleteAttempt = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': db.records['account.move'].filter((m) => m.id !== defMove.id),
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, syncDeleteAttempt), { isAdmin: true }), /opening deferral/i);
+
+  assert.throws(() => create(db, 'account.move', {
+    move_type: 'entry',
+    state: 'posted',
+    name: 'MISC/2026/9999',
+    company_id: env.companyId,
+    journal_id: env.miscJournalId,
+    date: '2026-02-15',
+    invoice_date: '2026-02-15',
+    reversed_entry_id: defMove.id,
+    line_ids: defMove.line_ids.map((l) => ({ ...l, debit: l.credit, credit: l.debit })),
+  }), /source document is posted|opening deferral/i);
+  const forgedSyncRev = {
+    ...db,
+    records: {
+      ...db.records,
+      'account.move': [
+        ...db.records['account.move'],
+        {
+          id: (db.seq['account.move'] ?? 0) + 10,
+          move_type: 'entry',
+          state: 'posted',
+          name: 'MISC/2026/9999',
+          company_id: env.companyId,
+          journal_id: env.miscJournalId,
+          date: '2026-02-15',
+          invoice_date: '2026-02-15',
+          reversed_entry_id: defMove.id,
+          line_ids: defMove.line_ids.map((l) => ({ ...l, debit: l.credit, credit: l.debit })),
+        },
+      ],
+    },
+  };
+  assert.throws(() => applyDiff(db, diffDb(db, forgedSyncRev), { isAdmin: true }), /source document is posted|opening deferral/i);
+
+  // Coordinated source reset succeeds locally and via sync, cancelling schedule and reversing opening entry
+  const reset = resetMove(db, inv.id).db;
+  const synced = applyDiff(db, diffDb(db, reset), { isAdmin: true });
+  assert.equal(read(synced, 'account.move', inv.id).state, 'draft');
+  assert.equal(read(synced, 'account.deferral', sched.id).state, 'cancel');
+  const rev = search(synced, 'account.move').find((m) => m.reversed_entry_id === defMove.id);
+  assert.ok(rev && rev.state === 'posted');
+});
+
+test('Finding 3: opening deferrals and their reset reversals are immediately sealed in hash-restricted journals', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-15T12:00:00Z') });
+  const env = setupOdooParityCompany();
+  let db = write(env.db, 'account.journal', env.miscJournalId, { restrict_mode_hash_table: true });
+  const inv = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{
+      name: 'Secured SaaS',
+      qty: 1,
+      price_unit: 1200,
+      tax_id: 0,
+      account_id: env.incomeId,
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-12-31',
+    }],
+  });
+  db = postMove(inv.db, inv.id);
+
+  const sched = search(db, 'account.deferral').find((s) => s.source_move_id === inv.id);
+  const defMove = read(db, 'account.move', sched.deferral_move_id);
+  assert.ok(defMove.inalterable_hash, 'opening deferral move is immediately hashed');
+  assert.equal(defMove.inalterable_hash_version, 6);
+  assert.equal(defMove.secure_sequence_number, 1);
+
+  // Due January recognition entry is also immediately hashed in sequence
+  const janMove = read(db, 'account.move', sched.board[0].move_id);
+  assert.ok(janMove.inalterable_hash, 'due recognition entry is immediately hashed');
+  assert.equal(janMove.secure_sequence_number, 2);
+  assert.equal(checkInalterability(db, { journalId: env.miscJournalId, companyId: env.companyId })[0].status, 'ok');
+
+  // Resetting the invoice seals the reversal of the opening deferral (and recognition reversal) in the chain
+  db = resetMove(db, inv.id).db;
+  const defRev = search(db, 'account.move').find((m) => m.reversed_entry_id === defMove.id);
+  const janRev = search(db, 'account.move').find((m) => m.reversed_entry_id === janMove.id);
+  assert.ok(defRev?.inalterable_hash, 'opening deferral reversal is immediately hashed');
+  assert.ok(janRev?.inalterable_hash, 'recognition reversal is immediately hashed');
+  assert.equal(defRev.reversed_entry_id, defMove.id);
+  assert.equal(checkInalterability(db, { journalId: env.miscJournalId, companyId: env.companyId })[0].status, 'ok');
+});
+
+test('Finding 4: invoice_sources preserves custom deferred_account_id across sync and keeps legacy fallback', () => {
+  const env = setupOdooParityCompany();
+  const customDefRev = createAccount(env.db, {
+    code: '230999',
+    name: 'Custom Deferred Revenue',
+    account_type: 'liability_current',
+    company_id: env.companyId,
+  });
+  let db = write(customDefRev.db, 'account.account', env.incomeId, { deferred_account_id: customDefRev.id });
+  const inv = create(db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{
+      name: 'Custom Deferred Line',
+      qty: 1,
+      price_unit: 300,
+      tax: 0,
+      account_id: env.incomeId,
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-03-31',
+    }],
+  });
+  db = inv.db;
+  const posted = postMove(db, inv.id);
+  const synced = applyDiff(db, diffDb(db, posted), { isAdmin: true });
+  const saved = read(synced, 'account.move', inv.id);
+  const srcLine = saved.line_ids.find((l) => l.invoice_sources?.length)?.invoice_sources[0];
+  assert.equal(srcLine.deferred_account_id, customDefRev.id);
+
+  // Legacy source without deferred_account_id falls back cleanly when createInvoiceDeferrals runs
+  const stripped = {
+    ...saved,
+    records: undefined,
+  };
+  void stripped;
+  const legacyBase = write(db, 'account.account', env.incomeId, { deferred_account_id: null });
+  const legacyDb = {
+    ...legacyBase,
+    records: {
+      ...legacyBase.records,
+      'account.move': legacyBase.records['account.move'].map((m) => (m.id === inv.id
+        ? {
+            ...saved,
+            line_ids: saved.line_ids.map((l) => (l.invoice_sources
+              ? { ...l, invoice_sources: l.invoice_sources.map(({ deferred_account_id: _drop, ...rest }) => rest) }
+              : l)),
+          }
+        : m)),
+      'account.deferral': [],
+    },
+  };
+  const legacyResult = createInvoiceDeferrals(legacyDb, read(legacyDb, 'account.move', inv.id));
+  const fallbackSched = search(legacyResult, 'account.deferral').find((s) => s.source_move_id === inv.id);
+  assert.equal(fallbackSched.deferred_account_id, env.defRevId);
+});
+
+test('Finding 5: deferral dates are rejected on bill lines whose account creates draft or validated assets', () => {
+  let db = seed();
+  const accounts = assetAccounts(db);
+  const model = create(db, 'account.asset.model', {
+    name: 'Server Asset Model',
+    method: 'linear',
+    method_number: 3,
+    method_period: '12',
+    account_depreciation_id: accounts.account_depreciation_id,
+    account_depreciation_expense_id: accounts.account_depreciation_expense_id,
+  });
+  db = model.db;
+
+  for (const mode of ['draft', 'validate']) {
+    const acc = create(db, 'account.account', {
+      name: `Fixed Asset (${mode})`,
+      code: mode === 'draft' ? '159101' : '159102',
+      account_type: 'asset_fixed',
+      asset_model_id: model.id,
+      create_asset: mode,
+    });
+    db = acc.db;
+
+    const bill = create(db, 'account.move', {
+      move_type: 'in_invoice',
+      partner_id: 2,
+      invoice_date: '2026-01-10',
+      invoice_line_ids: [{
+        name: 'Asset with deferral dates',
+        qty: 1,
+        price_unit: 1000,
+        tax: 0,
+        account_id: acc.id,
+        deferred_start_date: '2026-01-01',
+        deferred_end_date: '2026-12-31',
+      }],
+    });
+    assert.throws(() => postMove(bill.db, bill.id), /creates assets/i);
+    assert.throws(
+      () => applyDiff(bill.db, diffDb(bill.db, {
+        ...bill.db,
+        records: {
+          ...bill.db.records,
+          'account.move': bill.db.records['account.move'].map((m) => (m.id === bill.id ? { ...m, state: 'posted', name: 'BILL/2026/999' } : m)),
+        },
+      }), { isAdmin: true }),
+      /creates assets/i,
+    );
+    assert.equal(search(bill.db, 'account.asset').filter((a) => a.bill_id === bill.id).length, 0);
+  }
+});
+
+test('Finding 6: general-only mandatory analytic plan and defaults do not block or alter deferred bills locally or on sync', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-15T12:00:00Z') });
+  const env = setupOdooParityCompany();
+  let db = write(env.db, 'res.company', env.companyId, {
+    generate_deferred_expense_entries_method: 'manual',
+  });
+
+  const plan = create(db, 'account.analytic.plan', {
+    name: 'General Only Mandatory Plan',
+    company_id: env.companyId,
+    default_applicability: 'optional',
+    applicability_ids: [
+      { business_domain: 'general', account_prefix: '600', applicability: 'mandatory', company_id: env.companyId },
+    ],
+  });
+  db = plan.db;
+  const analyticAcc = create(db, 'account.analytic.account', {
+    name: 'General Cost Center',
+    code: 'GCC',
+    plan_id: plan.id,
+    company_id: env.companyId,
+  });
+  db = analyticAcc.db;
+
+  // Add an analytic distribution model for the expense prefix to ensure opening deferral does NOT pick up unrelated defaults
+  const distModel = create(db, 'account.analytic.distribution.model', {
+    company_id: env.companyId,
+    account_prefix: '600',
+    analytic_distribution: { [analyticAcc.id]: 100 },
+  });
+  db = distModel.db;
+
+  // Bill line explicitly has empty analytic distribution (allowed under bill domain)
+  const bill = create(db, 'account.move', {
+    move_type: 'in_invoice',
+    company_id: env.companyId,
+    journal_id: env.billJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{
+      name: 'Prepaid Software',
+      qty: 1,
+      price_unit: 600,
+      tax: 0,
+      account_id: env.expenseId,
+      analytic_distribution: {},
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-06-30',
+    }],
+  });
+  db = bill.db;
+  const postedLocal = postMove(db, bill.id);
+  const synced = applyDiff(db, diffDb(db, postedLocal), { isAdmin: true });
+
+  const sched = search(synced, 'account.deferral').find((s) => s.source_move_id === bill.id);
+  assert.ok(sched);
+  const defMove = read(synced, 'account.move', sched.deferral_move_id);
+  assert.equal(defMove.state, 'posted');
+  assert.equal(defMove.system_generated, true);
+  assert.deepEqual(defMove.line_ids.find((l) => l.account_id === env.expenseId)?.analytic_distribution ?? {}, {});
+
+  // Resetting under on_validation mode also succeeds under the general-only mandatory plan
+  let dbOnVal = write(synced, 'res.company', env.companyId, {
+    generate_deferred_expense_entries_method: 'on_validation',
+  });
+  const bill2 = create(dbOnVal, 'account.move', {
+    move_type: 'in_invoice',
+    company_id: env.companyId,
+    journal_id: env.billJournalId,
+    partner_id: env.partnerId,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: [{
+      name: 'Prepaid Support',
+      qty: 1,
+      price_unit: 600,
+      tax: 0,
+      account_id: env.expenseId,
+      analytic_distribution: {},
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-06-30',
+    }],
+  });
+  const postedOnVal = postMove(bill2.db, bill2.id);
+  const syncedOnVal = applyDiff(bill2.db, diffDb(bill2.db, postedOnVal), { isAdmin: true });
+  const resetOnVal = resetMove(syncedOnVal, bill2.id).db;
+  const syncedResetOnVal = applyDiff(syncedOnVal, diffDb(syncedOnVal, resetOnVal), { isAdmin: true });
+  assert.equal(read(syncedResetOnVal, 'account.move', bill2.id).state, 'draft');
+});
+
+test('Finding 7: mixed ordinary and deferred lines rounded to zero company units post cleanly in both orders and handle linked credits', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-15T12:00:00Z') });
+  const env = setupOdooParityCompany();
+  const fx = create(env.db, 'res.currency', {
+    name: 'TINY',
+    symbol: 'T',
+    rounding: 0.01,
+    rate_ids: [{ date: '2026-01-01', rate: 3 }],
+  });
+
+  const makeLines = (deferredFirst) => {
+    const ordinary = { name: 'Ordinary 0.02', qty: 1, price_unit: 0.02, tax_id: 0, account_id: env.incomeId };
+    const deferred = {
+      name: 'Deferred 0.02',
+      qty: 1,
+      price_unit: 0.02,
+      tax_id: 0,
+      account_id: env.incomeId,
+      deferred_start_date: '2026-01-01',
+      deferred_end_date: '2026-06-30',
+    };
+    return deferredFirst ? [deferred, ordinary] : [ordinary, deferred];
+  };
+
+  // Order 1: ordinary first (gets the 0.01 cent), deferred second (gets 0.00 company units)
+  const inv1 = create(fx.db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    currency_id: fx.id,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: makeLines(false),
+  });
+  let db1 = postMove(inv1.db, inv1.id);
+  assert.equal(search(db1, 'account.deferral').filter((s) => s.source_move_id === inv1.id).length, 0);
+  assert.equal(search(db1, 'account.move').filter((m) => m.deferred_source_move_id === inv1.id).length, 0);
+
+  // Subsequent linked credit note crediting ONLY the rounded-to-zero deferred line posts cleanly and keeps deferred revenue 0
+  const inv1Saved = read(db1, 'account.move', inv1.id);
+  const cn1 = creditNote(db1, inv1Saved, { date: '2026-01-20' });
+  const cn1Id = cn1.credit_note_id ?? cn1.id;
+  const cn1Draft = read(cn1.db, 'account.move', cn1Id);
+  db1 = write(cn1.db, 'account.move', cn1Id, {
+    journal_id: env.saleJournalId,
+    invoice_line_ids: [cn1Draft.invoice_line_ids[1]],
+  });
+  db1 = postMove(db1, cn1Id);
+  assert.equal(search(db1, 'account.move').filter((m) => m.deferred_source_move_id === cn1Id).length, 0);
+  assert.equal(balance(journalItems(db1, { company_id: env.companyId }), env.defRevId), 0);
+
+  // Order 2: deferred first (gets 0.01 cent), ordinary second (gets 0.00)
+  const inv2 = create(fx.db, 'account.move', {
+    move_type: 'out_invoice',
+    company_id: env.companyId,
+    journal_id: env.saleJournalId,
+    partner_id: env.partnerId,
+    currency_id: fx.id,
+    invoice_date: '2026-01-10',
+    invoice_line_ids: makeLines(true),
+  });
+  let db2 = postMove(inv2.db, inv2.id);
+  const sched2 = search(db2, 'account.deferral').find((s) => s.source_move_id === inv2.id);
+  assert.ok(sched2);
+  assert.equal(sched2.amount, 0.01);
+
+  const inv2Saved = read(db2, 'account.move', inv2.id);
+  const cn2 = creditNote(db2, inv2Saved, { date: '2026-01-20' });
+  const cn2Id = cn2.credit_note_id ?? cn2.id;
+  const cn2Draft = read(cn2.db, 'account.move', cn2Id);
+  db2 = write(cn2.db, 'account.move', cn2Id, {
+    journal_id: env.saleJournalId,
+    invoice_line_ids: [cn2Draft.invoice_line_ids[0]],
+  });
+  db2 = postMove(db2, cn2Id);
+  assert.equal(read(db2, 'account.deferral', sched2.id).state, 'cancel');
+  assert.equal(balance(journalItems(db2, { company_id: env.companyId }), env.defRevId), 0);
+  assert.equal(balance(journalItems(db2, { company_id: env.companyId }), env.incomeId), 0);
 });

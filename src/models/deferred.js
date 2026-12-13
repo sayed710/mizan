@@ -2,16 +2,76 @@
 import { accountInCompany } from './account-company.js';
 import { create, read, write } from '../orm.js';
 import { addDays, amounts, companyRoundingMethod, today } from './common.js';
-import { invoiceLineAccountResult, postEntry, reversalLine } from './ledger.js';
+import { invoiceLineAccountResult, journalId, postEntry, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
+import { normalizeDistribution } from '../analytic_distribution.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { allocateCents, companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { t } from '../i18n.js';
 
-// Decoupled from accounting.js to avoid a circular module import between accounting and deferred.
+// Decoupled from accounting.js / hash_chain.js to avoid circular module imports.
 var deferredPostMoveHook = null;
 export function registerDeferredPostMoveHook(fn) {
   deferredPostMoveHook = fn;
+}
+var deferredSecureHook = null;
+export function registerDeferredSecureHook(fn) {
+  deferredSecureHook = fn;
+}
+
+function sealMoveIfRestricted(db, moveId) {
+  const move = read(db, 'account.move', moveId);
+  if (!move || move.state !== 'posted' || move.inalterable_hash) return db;
+  const journal = move.journal_id ? read(db, 'account.journal', move.journal_id) : null;
+  if (!journal?.restrict_mode_hash_table) return db;
+  if (typeof deferredSecureHook !== 'function') {
+    throw new Error('Hash-chain sealing support is not loaded');
+  }
+  return deferredSecureHook(db, { throughMoveId: moveId });
+}
+
+function postDeferredEntry(db, spec) {
+  const res = postEntry(db, spec);
+  if ((spec.state ?? 'posted') !== 'posted') return res;
+  return { ...res, db: sealMoveIfRestricted(res.db, res.id) };
+}
+
+/** Whether `move` is an invoice-date opening deferral entry (by link or schedule reference). */
+export function isOpeningDeferralMove(db, move) {
+  if (!move) return false;
+  if (move.deferred_source_move_id != null) return true;
+  return (db?.records?.['account.deferral'] ?? []).some((s) => s.deferral_move_id === move.id);
+}
+
+function lineReclassificationSignature(db, line, companyCurrency) {
+  const dist = normalizeDistribution(line?.analytic_distribution ?? {}, db);
+  const distEntries = Object.entries(dist).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([
+    line?.account_id ?? null,
+    roundCurrency(Number(line?.debit) || 0, companyCurrency),
+    roundCurrency(Number(line?.credit) || 0, companyCurrency),
+    line?.partner_id ?? null,
+    distEntries,
+  ]);
+}
+
+function linesMatchReclassification(db, actualLines, expectedLines, companyId) {
+  if (!Array.isArray(actualLines) || !Array.isArray(expectedLines) || actualLines.length !== expectedLines.length) {
+    return false;
+  }
+  const ownCurrency = companyCurrencyRecord(db, companyId);
+  const actualSigs = actualLines.map((line) => lineReclassificationSignature(db, line, ownCurrency)).sort();
+  const expectedSigs = expectedLines.map((line) => lineReclassificationSignature(db, line, ownCurrency)).sort();
+  return actualSigs.every((sig, idx) => sig === expectedSigs[idx]);
+}
+
+function reversesMoveLines(db, reversalMove, targetMove) {
+  const expected = (targetMove?.line_ids ?? []).map((line) => (
+    reversalMove?.is_storno
+      ? { ...line, debit: -(Number(line.debit) || 0) || 0, credit: -(Number(line.credit) || 0) || 0 }
+      : { ...line, debit: Number(line.credit) || 0, credit: Number(line.debit) || 0 }
+  ));
+  return linesMatchReclassification(db, reversalMove?.line_ids, expected, targetMove?.company_id ?? 1);
 }
 
 export function deferralEntryRef(db, schedule, date) {
@@ -317,13 +377,16 @@ function correctionDate(db, move) {
   return today();
 }
 
-/** Make schedules and the invoice-date deferral entry from the protected posted company amounts, once per source line. */
-export function createInvoiceDeferrals(db, move) {
-  if (!['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move.move_type)) return db;
+/** Compute the expected opening deferral entry spec and items for a posted invoice, bill, or credit note. */
+export function expectedOpeningDeferralSpec(db, move) {
+  if (!move || !['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move.move_type)) return null;
   const refund = isRefund(move);
   const sourceInvoice = refund && move.reversed_entry_id ? read(db, 'account.move', move.reversed_entry_id) : null;
   const kind = move.move_type.startsWith('out') ? 'revenue' : 'expense';
-  let next = db;
+  const sourceSchedules = sourceInvoice
+    ? (db.records['account.deferral'] ?? []).filter((s) => s.source_move_id === sourceInvoice.id
+      && (s.state !== 'cancel' || (s.credit_adjustments ?? []).some((adj) => adj.note_id === move.id)))
+    : [];
 
   const deferredItems = [];
   for (const line of move.invoice_line_ids ?? []) {
@@ -334,71 +397,256 @@ export function createInvoiceDeferrals(db, move) {
       .map((sourceLine) => ({ entryLine, sourceLine })));
     if (matches.length !== 1) throw new Error('Deferred invoice line needs one explicit posted journal source');
     const [{ entryLine, sourceLine: source }] = matches;
-    if (!source.original_account_id || !(source.amount > 0)) throw new Error('Deferred line needs a positive posted amount and recognition account');
+    if (!source.original_account_id || source.amount < 0) {
+      throw new Error('Deferred line needs a positive posted amount and recognition account');
+    }
+    if (source.amount === 0) {
+      if (!(documentLineAmount(db, move, line) > 0)) {
+        throw new Error('Deferred line needs a positive posted amount and recognition account');
+      }
+      continue;
+    }
     const deferredAccountId = source.deferred_account_id
-      ?? invoiceLineAccountResult(next, move, line).deferredAccount
+      ?? invoiceLineAccountResult(db, move, line).deferredAccount
       ?? entryLine.account_id;
     const creditedSourceLine = line.source_line_id && sourceInvoice
       ? (sourceInvoice.invoice_line_ids ?? []).find((sourceLine) => String(sourceLine.line_id) === String(line.source_line_id))
       : null;
     const linkedDeferredLine = Boolean(creditedSourceLine && (creditedSourceLine.deferred_start_date || creditedSourceLine.deferred_end_date));
-    deferredItems.push({ line, source, deferredAccountId, linkedDeferredLine });
+    if (linkedDeferredLine) {
+      const zeroSource = (sourceInvoice.line_ids ?? [])
+        .flatMap((entry) => entry.invoice_sources ?? [])
+        .find((s) => String(s.line_id ?? '') === String(line.source_line_id));
+      const hasSourceSchedule = sourceSchedules.some((s) => String(s.source_line_id) === String(line.source_line_id));
+      if (!hasSourceSchedule && zeroSource && Number(zeroSource.amount) === 0) {
+        continue;
+      }
+    }
+    const analyticDistribution = line.analytic_distribution ?? entryLine.analytic_distribution;
+    deferredItems.push({ line, source, deferredAccountId, linkedDeferredLine, analyticDistribution });
   }
 
-  if (!deferredItems.length) return db;
+  if (!deferredItems.length) return null;
 
+  const companyId = move.company_id ?? 1;
   const entryType = deferredEntryTypeForKind(kind);
-  const journalSpec = deferredJournalSpec(next, move.company_id, kind);
+  const journalSpec = deferredJournalSpec(db, companyId, kind);
+  const resolvedJournalId = journalSpec.journal_id ?? journalId(db, journalSpec.journal, companyId) ?? journalId(db, journalSpec.journal);
   const docDate = move.date ?? move.invoice_date ?? today();
   const initialRef = t('Deferral of {document}', { document: move.name || '' });
-  const initialLines = deferredItems.flatMap(({ line, source, deferredAccountId }) => {
+  const initialLines = deferredItems.flatMap(({ source, deferredAccountId, analyticDistribution }) => {
     const scheduleSpec = {
       kind,
-      company_id: move.company_id ?? 1,
+      company_id: companyId,
       partner_id: move.partner_id ?? null,
       deferred_account_id: deferredAccountId,
       recognition_account_id: source.original_account_id,
-      analytic_distribution: line.analytic_distribution,
+      analytic_distribution: analyticDistribution,
     };
-    return deferralEntryLines(next, scheduleSpec, refund ? source.amount : -source.amount, initialRef);
+    return deferralEntryLines(db, scheduleSpec, refund ? source.amount : -source.amount, initialRef);
   });
-  const initialRes = postEntry(next, {
-    ...journalSpec,
-    company: move.company_id ?? 1,
+
+  return {
+    kind,
+    companyId,
+    entryType,
+    journalSpec,
+    journalId: resolvedJournalId,
     date: docDate,
     ref: initialRef,
-    state: 'posted',
-    deferred_entry_type: entryType,
-    deferred_source_move_id: move.id,
-    archivedOriginIds: [move.id, ...(sourceInvoice ? [sourceInvoice.id] : [])],
     lines: initialLines,
+    deferredItems,
+    sourceInvoice,
+    refund,
+  };
+}
+
+/** Validate `deferred_source_move_id` provenance on creation and reject changes on existing moves. */
+export function openingDeferralProvenanceError(db, before, after) {
+  if (before) {
+    if ((before.deferred_source_move_id ?? null) !== (after.deferred_source_move_id ?? null)) {
+      return 'Deferred source provenance cannot be changed';
+    }
+    return null;
+  }
+  if (after?.deferred_source_move_id == null) return null;
+  if (after.move_type !== 'entry' || after.state !== 'posted') {
+    return 'Opening deferral entries must be posted miscellaneous entries';
+  }
+  const source = read(db, 'account.move', after.deferred_source_move_id);
+  if (!source || !['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(source.move_type) || source.state !== 'posted') {
+    return 'Opening deferral entry must reference a posted invoice, bill, or credit note';
+  }
+  if ((source.company_id ?? 1) !== (after.company_id ?? 1)) {
+    return 'Opening deferral entry must belong to the same company as its source document';
+  }
+  const reversedIds = effectivelyReversedEntryIds(db.records['account.move'] ?? []);
+  if ((db.records['account.move'] ?? []).some((m) => m.id !== after.id && m.deferred_source_move_id === source.id && m.state !== 'cancel' && !reversedIds.has(m.id))) {
+    return 'Source document already has an active opening deferral entry';
+  }
+  let spec;
+  try {
+    spec = expectedOpeningDeferralSpec(db, source);
+  } catch (err) {
+    return err.message;
+  }
+  if (!spec) {
+    return 'Source document does not require an opening deferral entry';
+  }
+  if (
+    after.journal_id !== spec.journalId
+    || after.date !== spec.date
+    || (after.invoice_date ?? after.date) !== spec.date
+    || after.deferred_entry_type !== spec.entryType
+    || !linesMatchReclassification(db, after.line_ids, spec.lines, spec.companyId)
+  ) {
+    return 'Opening deferral entry does not match the source document reclassification';
+  }
+  return null;
+}
+
+/** Validate a move that reverses an opening deferral entry; allowed only during coordinated source reset. */
+export function openingDeferralReversalError(db, move, target) {
+  if (!target || !isOpeningDeferralMove(db, target)) return null;
+  if (target.deferred_source_move_id) {
+    const source = read(db, 'account.move', target.deferred_source_move_id);
+    if (source?.state === 'posted') {
+      return 'Opening deferral entries cannot be reversed while the source document is posted; reset or credit the source document instead';
+    }
+  }
+  const linkedSchedules = (db.records['account.deferral'] ?? []).filter((s) => s.deferral_move_id === target.id);
+  if (linkedSchedules.some((s) => s.state !== 'cancel')) {
+    return 'Opening deferral entries cannot be reversed while a linked deferral schedule is active';
+  }
+  if (linkedSchedules.some((s) => s.source_move_id && read(db, 'account.move', s.source_move_id)?.state === 'posted')) {
+    return 'Opening deferral entries cannot be reversed while the source document is posted; reset or credit the source document instead';
+  }
+  if (move.move_type !== 'entry' || move.state !== 'posted' || (move.company_id ?? 1) !== (target.company_id ?? 1)) {
+    return 'Opening deferral reversal must be a posted miscellaneous entry in the same company';
+  }
+  if (!reversesMoveLines(db, move, target)) {
+    return 'Opening deferral reversal lines must reverse the opening deferral entry';
+  }
+  return null;
+}
+
+/** Enforce opening deferral provenance and immutability rules in `account.move` guards. */
+export function deferredMoveGuard(db, before, after) {
+  const provenanceErr = openingDeferralProvenanceError(db, before, after);
+  if (provenanceErr) return provenanceErr;
+  if (before && before.state === 'posted' && after.state !== 'posted' && isOpeningDeferralMove(db, before)) {
+    return 'Cannot reset or cancel an opening deferral entry; reset or credit its source document instead';
+  }
+  if (
+    after?.reversed_entry_id
+    && (before?.reversed_entry_id !== after.reversed_entry_id || (!before && after.state !== 'cancel') || (before?.state !== 'posted' && after.state === 'posted'))
+  ) {
+    const target = read(db, 'account.move', after.reversed_entry_id);
+    if (target && isOpeningDeferralMove(db, target)) {
+      return openingDeferralReversalError(db, after, target);
+    }
+  }
+  return null;
+}
+
+/** Whether `move` is a draft recognition entry matching an active deferral board line. */
+export function isVerifiedBoardRecognitionDraft(db, move) {
+  if (!move || move.move_type !== 'entry' || move.state !== 'draft') return false;
+  const schedules = (db.records['account.deferral'] ?? []).filter((s) => s.state !== 'cancel' && (s.company_id ?? 1) === (move.company_id ?? 1));
+  for (const s of schedules) {
+    const line = (s.board ?? []).find((l) => l.move_id === move.id && !l.cancelled && !l.posted);
+    if (!line) continue;
+    const jSpec = deferredJournalSpec(db, s.company_id, s.kind);
+    const expectedJId = jSpec.journal_id ?? journalId(db, jSpec.journal, s.company_id) ?? journalId(db, jSpec.journal);
+    if (move.journal_id === expectedJId
+      && (move.date ?? move.invoice_date) === line.date
+      && move.deferred_entry_type === deferredEntryTypeForKind(s.kind)
+      && linesMatchReclassification(db, move.line_ids, deferralEntryLines(db, s, line), s.company_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a newly created posted entry in a sync diff is a verified generated deferral entry or reversal. */
+export function isVerifiedGeneratedDeferralMove(db, _original, move) {
+  if (!move || move.move_type !== 'entry' || move.state !== 'posted') return false;
+  if (move.deferred_source_move_id != null) {
+    return !openingDeferralProvenanceError(db, null, move);
+  }
+  if (move.reversed_entry_id != null) {
+    const target = read(db, 'account.move', move.reversed_entry_id);
+    if (!target) return false;
+    if (isOpeningDeferralMove(db, target)) {
+      return !openingDeferralReversalError(db, move, target);
+    }
+    const boardRevMatch = (db.records['account.deferral'] ?? []).some((s) =>
+      s.state === 'cancel'
+      && (s.company_id ?? 1) === (move.company_id ?? 1)
+      && (s.board ?? []).some((l) => l.move_id === target.id && l.reversal_move_id === move.id)
+    );
+    if (boardRevMatch && reversesMoveLines(db, move, target)) return true;
+  }
+  for (const s of db.records['account.deferral'] ?? []) {
+    if (s.state === 'cancel' || (s.company_id ?? 1) !== (move.company_id ?? 1)) continue;
+    const line = (s.board ?? []).find((l) => l.move_id === move.id && l.posted && !l.cancelled);
+    if (!line) continue;
+    const jSpec = deferredJournalSpec(db, s.company_id, s.kind);
+    const expectedJId = jSpec.journal_id ?? journalId(db, jSpec.journal, s.company_id) ?? journalId(db, jSpec.journal);
+    if (move.journal_id === expectedJId
+      && (move.date ?? move.invoice_date) === line.date
+      && move.deferred_entry_type === deferredEntryTypeForKind(s.kind)
+      && linesMatchReclassification(db, move.line_ids, deferralEntryLines(db, s, line), s.company_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Make schedules and the invoice-date deferral entry from the protected posted company amounts, once per source line. */
+export function createInvoiceDeferrals(db, move) {
+  const spec = expectedOpeningDeferralSpec(db, move);
+  if (!spec) return db;
+  let next = db;
+
+  const initialRes = postDeferredEntry(next, {
+    ...spec.journalSpec,
+    company: spec.companyId,
+    date: spec.date,
+    ref: spec.ref,
+    state: 'posted',
+    deferred_entry_type: spec.entryType,
+    deferred_source_move_id: move.id,
+    system_generated: true,
+    archivedOriginIds: [move.id, ...(spec.sourceInvoice ? [spec.sourceInvoice.id] : [])],
+    lines: spec.lines,
   });
   next = initialRes.db;
   const deferralMoveId = initialRes.id;
 
-  for (const { line, source, deferredAccountId, linkedDeferredLine } of deferredItems) {
+  for (const { line, source, deferredAccountId, linkedDeferredLine, analyticDistribution } of spec.deferredItems) {
     if (linkedDeferredLine) continue;
-    const settings = deferredSettings(next, move.company_id, kind);
+    const settings = deferredSettings(next, move.company_id, spec.kind);
     const board = datedBoard(source.amount, line.deferred_start_date, line.deferred_end_date, settings.computationMethod, companyCurrencyRecord(next, move.company_id), settings.periodicity);
     const lineDesc = line.name && line.name !== move.name ? ` - ${line.name}` : '';
     const deferralName = `${move.name}${lineDesc}`;
     const created = create(next, 'account.deferral', {
       name: deferralName,
-      kind,
-      amount: refund ? -source.amount : source.amount,
+      kind: spec.kind,
+      amount: spec.refund ? -source.amount : source.amount,
       start_date: line.deferred_start_date,
       end_date: line.deferred_end_date,
       months: board.length,
-      board: refund ? board.map((r) => ({ ...r, amount: -r.amount })) : board,
+      board: spec.refund ? board.map((r) => ({ ...r, amount: -r.amount })) : board,
       state: 'running',
-      company_id: move.company_id ?? 1,
+      company_id: spec.companyId,
       partner_id: move.partner_id,
       source_move_id: move.id,
       source_line_id: line.line_id,
       deferral_move_id: deferralMoveId,
       deferred_account_id: deferredAccountId,
       recognition_account_id: source.original_account_id,
-      analytic_distribution: line.analytic_distribution,
+      analytic_distribution: analyticDistribution,
     });
     next = created.db;
     if (settings.isOnValidation) next = postDueEntries(next, read(next, 'account.deferral', created.id), '9999-12-31');
@@ -466,6 +714,12 @@ export function validateInvoiceDeferralCredit(db, note, invoice = read(db, 'acco
       throw new Error('A legacy deferral schedule is missing its source-line reference; explicitly relink it before crediting this deferred invoice');
     }
     const schedules = sourceSchedules.filter((schedule) => String(schedule.source_line_id) === sourceLineId);
+    if (!schedules.length) {
+      const zeroSource = (invoice.line_ids ?? [])
+        .flatMap((entryLine) => entryLine.invoice_sources ?? [])
+        .find((s) => String(s.line_id ?? '') === sourceLineId);
+      if (zeroSource && Number(zeroSource.amount) === 0 && originalAmount > 0) continue;
+    }
     if (schedules.length !== 1) {
       throw new Error('The deferred source invoice line must have exactly one explicitly linked recognition schedule');
     }
@@ -555,7 +809,7 @@ function postRecognitionCorrection(db, schedule, sourceMove, amount, date, note,
   const currency = companyCurrencyRecord(db, schedule.company_id);
   const value = roundCurrency(Number(amount) || 0, currency);
   if (!(value > 0)) return { db, id: null };
-  const posted = postEntry(db, {
+  const posted = postDeferredEntry(db, {
     journal_id: sourceMove.journal_id,
     company: schedule.company_id,
     date,
@@ -565,7 +819,7 @@ function postRecognitionCorrection(db, schedule, sourceMove, amount, date, note,
     deferred_entry_type: deferredEntryTypeForKind(schedule.kind),
     archivedOriginIds: [sourceMove.id],
   });
-  return { db: postAnalytic(posted.db, posted.id), id: posted.id };
+  return { db: posted.db, id: posted.id };
 }
 
 function cancelScheduledReversals(db, sourceMove) {
@@ -1050,14 +1304,14 @@ export function reverseInvoiceDeferrals(db, source) {
   let next = db;
   for (const { original, reversal, lines } of corrections) {
     for (const [move, reverse] of [[original, false], [reversal, true]]) {
-      const correction = postEntry(next, {
+      const correction = postDeferredEntry(next, {
         journal: move.journal_id, company: move.company_id, date: correctionDate(db, move),
         ref: `Grouped deferral adjustment ${move.name}`,
         deferred_entry_type: move.deferred_entry_type ?? deferredEntryTypeForKind(move.deferral_kind),
         lines: lines.map((line) => reverse ? { ...line, debit: line.credit, credit: line.debit } : line),
         archivedOriginIds: [move.id],
       });
-      next = postAnalytic(correction.db, correction.id);
+      next = correction.db;
     }
   }
   for (const schedule of schedules) {
@@ -1071,8 +1325,18 @@ export function reverseInvoiceDeferrals(db, source) {
         board.push({ ...line, cancelled: true });
         continue;
       }
-      const reversal = postEntry(next, { journal: original.journal_id, company: schedule.company_id, date: correctionDate(db, original), ref: `Reversal of ${original.name}`, deferred_entry_type: original.deferred_entry_type ?? deferredEntryTypeForKind(schedule.kind), archivedOriginIds: [original.id], lines: original.line_ids.map(reversalLine) });
-      next = postAnalytic(write(reversal.db, 'account.move', reversal.id, { reversed_entry_id: original.id }), reversal.id);
+      const reversal = postDeferredEntry(next, {
+        journal: original.journal_id,
+        company: schedule.company_id,
+        date: correctionDate(db, original),
+        ref: `Reversal of ${original.name}`,
+        deferred_entry_type: original.deferred_entry_type ?? deferredEntryTypeForKind(schedule.kind),
+        reversed_entry_id: original.id,
+        system_generated: true,
+        archivedOriginIds: [original.id],
+        lines: original.line_ids.map(reversalLine),
+      });
+      next = reversal.db;
       board.push({ ...line, reversal_move_id: reversal.id });
     }
     next = write(next, 'account.deferral', schedule.id, { board, state: 'cancel' });
@@ -1093,16 +1357,18 @@ export function reverseInvoiceDeferrals(db, source) {
     }
     if (reversed.has(original.id)) continue;
     const fallbackType = deferredEntryTypeForKind(source.move_type?.startsWith('out') ? 'revenue' : 'expense');
-    const reversal = postEntry(next, {
+    const reversal = postDeferredEntry(next, {
       journal: original.journal_id,
       company: original.company_id ?? source.company_id ?? 1,
       date: correctionDate(next, original),
       ref: `Reversal of ${original.name}`,
       deferred_entry_type: original.deferred_entry_type ?? fallbackType,
+      reversed_entry_id: original.id,
+      system_generated: true,
       archivedOriginIds: [original.id],
       lines: original.line_ids.map(reversalLine),
     });
-    next = postAnalytic(write(reversal.db, 'account.move', reversal.id, { reversed_entry_id: original.id }), reversal.id);
+    next = reversal.db;
   }
   return next;
 }
@@ -1170,13 +1436,13 @@ export function postDueEntries(db, d, upTo = today(), postMoveFn = deferredPostM
 
     const ref = deferralEntryRef(acc.db, d, l.date);
     const isDue = l.date <= currentDate;
-    const entryRes = postEntry(acc.db, {
+    const entryRes = postDeferredEntry(acc.db, {
       ...journalSpec,
       company: d.company_id,
       date: l.date,
       ref,
       state: isDue ? 'posted' : 'draft',
-      ...(isDue ? {} : { auto_post: 'at_date' }),
+      ...(isDue ? { system_generated: true } : { auto_post: 'at_date' }),
       deferred_entry_type: entryType,
       lines: deferralEntryLines(acc.db, d, l, ref),
     });
@@ -1383,6 +1649,8 @@ export function generateGroupedEntries(db, { date, company_id, kind } = {}) {
       deferred_entry_type: entryType,
       is_deferred_grouped: true,
     });
+    currentDb = sealMoveIfRestricted(currentDb, entryRes.id);
+    currentDb = sealMoveIfRestricted(currentDb, revRes.id);
   }
 
   return currentDb;

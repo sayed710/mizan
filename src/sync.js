@@ -26,6 +26,7 @@ import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/payme
 import { bankStatementRewriteAllowed, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
+import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
   dropMissingStoredLinks,
   finalizeWriteProperties,
@@ -237,7 +238,7 @@ function generatedMoveOrigin(seen, original, move, changed, revaluationMoves) {
     && (year.closing_move_id === move.id || year.opening_move_id === move.id)
   ));
   return fiscalOrigin || generatedCashBasisMove(seen, original, move) || (move.inventory_closing === true && !models['account.move'].guard(seen, null, move, { originalDb: original })) || revaluationMoves.has(move.id) || generatedAssetMove(seen, original, move, changed)
-    || generatedAssetCancellationReversal(seen, original, move, changed);
+    || generatedAssetCancellationReversal(seen, original, move, changed) || isVerifiedGeneratedDeferralMove(seen, original, move);
 }
 
 /** Fields the server keeps (computed and undeclared ones are dropped, so they never conflict). */
@@ -1148,6 +1149,9 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         if (prior && submitted.system_generated !== undefined && submitted.system_generated !== prior.system_generated) {
           throw new Error('System-generated status cannot be changed');
         }
+        if (prior && submitted.deferred_source_move_id !== undefined && (submitted.deferred_source_move_id ?? null) !== (prior.deferred_source_move_id ?? null)) {
+          throw new Error('Deferred source provenance cannot be changed');
+        }
         if (!prior && submitted.system_generated === true) requestedGeneratedMoves.add(submitted.id);
       }
       if (model === 'hr.employee' && submitted.sign_signature != null
@@ -1491,7 +1495,13 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       // Exchange provenance on new moves is rebuilt by the server above, never taken from the client.
       rec.fx_invoice_id,
       rec.fx_payment_move_id,
-      ...(verifiedGenerated ? [rec.reversed_entry_id, rec.cash_basis_origin_move_id, rec.deferred_adjustment_of_id] : []),
+      ...(verifiedGenerated ? [
+        rec.reversed_entry_id,
+        rec.cash_basis_origin_move_id,
+        rec.deferred_adjustment_of_id,
+        rec.deferred_source_move_id,
+        ...(rec.deferred_source_move_id ? [read(seen, 'account.move', rec.deferred_source_move_id)?.reversed_entry_id] : []),
+      ] : []),
       ...(mirrorsOriginOnArchived(seen, rec, rec.reversed_entry_id, true) ? [rec.reversed_entry_id] : []),
       ...(mirrorsOriginOnArchived(seen, rec, rec.correction_of_id, true) ? [rec.correction_of_id] : []),
       ...(mirrorsOriginOnArchived(seen, rec, rec.debit_origin_id, false) ? [rec.debit_origin_id] : []),

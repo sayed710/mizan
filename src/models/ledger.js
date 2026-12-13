@@ -436,6 +436,9 @@ export function invoiceLineOriginalAccount(db, move, line, journal) {
   return { account: resolved, error: null };
 }
 
+/** Explicit asset creation mode configured on an account ('no', 'draft', or 'validate'). */
+export const accountCreateAssetMode = (account) => account?.create_asset ?? (account?.asset_model_id ? 'draft' : 'no');
+
 /**
  * Full per-line account resolution used by posting: the line keeps its original income/expense account,
  * while deferred configuration and the target deferral account are validated and returned alongside it.
@@ -448,6 +451,9 @@ export function invoiceLineAccountResult(db, move, line, journal = resolveDocume
   if (error) return { account: null, original: null, deferred: false, deferredAccount: null, error };
   const originalAccount = read(db, 'account.account', original);
   const deferred = Boolean(line.deferred_start_date || line.deferred_end_date || originalAccount?.is_deferred);
+  if (deferred && !sale && accountCreateAssetMode(originalAccount) !== 'no') {
+    return { account: null, original, deferred, deferredAccount: null, error: 'Cannot set deferral dates on a line whose account creates assets' };
+  }
   if (deferred && (!validDate(line.deferred_start_date) || !validDate(line.deferred_end_date) || line.deferred_start_date > line.deferred_end_date)) {
     return { account: null, original, deferred, deferredAccount: null, error: 'Set valid deferred start and end dates' };
   }
