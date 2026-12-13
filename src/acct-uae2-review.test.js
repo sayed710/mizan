@@ -394,6 +394,10 @@ test('FAF review 2.4: a charge and a deduction under one tax with a mixed early-
   ], { invoice_payment_term_id: term.id });
   const rows = buildUaeAuditFile(ctx.db, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
   assert.deepEqual(rows.map((r) => r.VATValueAED), [49, -19.6], 'each line VAT is 5% of its base scaled by the 2% discount');
+  // Editing the shared term after posting must not rewrite the posted rows.
+  ctx.db = write(ctx.db, 'account.payment.term', term.id, { discount_percent: 10 });
+  const again = buildUaeAuditFile(ctx.db, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
+  assert.deepEqual(again.map((r) => r.VATValueAED), [49, -19.6]);
 });
 
 test('FAF review 2.5: ledger balances and totals keep the books currency precision', () => {
@@ -420,4 +424,16 @@ test('FAF review 2.6: ledger rows tell invoices from credit notes for sales and 
   const gl = buildUaeAuditFile(ctx.db, period(ctx)).generalLedger;
   const typeOf = (id) => gl.find((r) => r.TransactionID === String(id)).SourceType;
   assert.deepEqual([sale, saleCn, bill, billCn].map(typeOf), ['AR', 'AR Credit Note', 'AP', 'AP Credit Note']);
+});
+
+test('FAF review 3.1: Accounting-only users get retail orders for the audit file but not their chatter', () => {
+  const db = seed();
+  const order = (db.records['pos.order'] ?? [])[0] ?? { id: 1 };
+  const withNote = { ...db, records: { ...db.records, 'pos.order': db.records['pos.order']?.length ? db.records['pos.order'] : [{ ...order, name: 'Order 1', state: 'done' }] }, messages: [...(db.messages ?? []), { id: 999001, model: 'pos.order', res_id: order.id, body: 'Private retail note', internal: true }, { id: 999002, model: 'account.move', res_id: 1, body: 'Invoice note' }] };
+  const accounting = redactForApps(withNote, ['accounting']);
+  assert.ok(accounting.records['pos.order'].length, 'audit inputs stay');
+  assert.equal(accounting.messages.some((m) => m.model === 'pos.order'), false);
+  assert.ok(accounting.messages.some((m) => m.id === 999002), 'other chatter stays');
+  const retail = redactForApps(withNote, ['accounting', 'pos']);
+  assert.ok(retail.messages.some((m) => m.id === 999001), 'Point of Sale users keep the chatter');
 });

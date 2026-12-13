@@ -338,16 +338,17 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
   }
 
   // Signed per-line VAT contributions, so shared tax journal items allocate across lines without losing offsets.
-  // Posting scales every line's VAT by the mixed early-payment discount, so the contributions do too.
+  // Posting scales every line's VAT by the mixed early-payment discount; the booked tax fixes that factor below, so a
+  // later edit to the payment term cannot change posted rows. Only a tax with no journal item falls back to the term.
   const term = move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null;
-  const discountFactor = mixedDiscountFactor(term);
+  const termFactor = mixedDiscountFactor(term);
   const taxContributors = new Map();
   for (const [rowIdx, spec] of lineSpecs.entries()) {
     for (const t of spec.computed.taxes) {
       if ((Number(t.amount) || 0) === 0) continue;
       const key = taxBucketKey(t.tax_id ?? null, t.tax_name ?? '');
       if (!taxContributors.has(key)) taxContributors.set(key, []);
-      taxContributors.get(key).push({ rowIdx, doc: sign * (Number(t.amount) || 0) * discountFactor });
+      taxContributors.get(key).push({ rowIdx, doc: sign * (Number(t.amount) || 0) });
     }
   }
 
@@ -355,7 +356,9 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
   const vatDcPerLine = new Array(lineSpecs.length).fill(0);
   for (const [key, contributors] of taxContributors.entries()) {
     const booked = bookedTax.get(key);
-    const docValues = contributors.map((c) => c.doc);
+    const rawSum = sumOf(contributors.map((c) => c.doc));
+    const factor = booked && rawSum ? booked.dc / rawSum : termFactor;
+    const docValues = contributors.map((c) => c.doc * factor);
     const fallbackDoc = sumOf(docValues);
     const totalCc = booked ? booked.cc : moveToCompany(db, move, fallbackDoc);
     const ccShares = allocateSigned(totalCc, docValues.map((v) => v / rate), companyCurrency);

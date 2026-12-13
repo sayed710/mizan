@@ -987,7 +987,15 @@ export function scopedWritableModels(appIds, diff, db) {
 }
 
 /** `db` without the private employee fields the apps in `appIds` may not see. */
+/** Redacts a user's snapshot; models they may only read for the Accounting audit file lose their chatter too. */
 export function redactForApps(db, appIds, login = null) {
+  const out = redactRecordsForApps(db, appIds, login);
+  const auditOnly = new Set(appIds ? Object.keys(ACCOUNTING_AUDIT_READS).filter((model) => auditReadOnly(appIds, model)) : []);
+  if (!auditOnly.size || !out.messages) return out;
+  return { ...out, messages: out.messages.filter((m) => !auditOnly.has(m.model)) };
+}
+
+function redactRecordsForApps(db, appIds, login = null) {
   const base = menuModelsForApps(appIds);
   let records = db.records;
   for (const [model, fields] of Object.entries(PRIVATE_FIELDS)) {
