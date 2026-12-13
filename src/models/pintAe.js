@@ -1,5 +1,5 @@
 // PINT AE (UAE Peppol BIS Billing UBL 2.1) validation and XML builder for posted customer invoices & credit notes.
-import { read } from '../orm.js';
+import { read, search, write } from '../orm.js';
 import { escapeXml } from './taxExport.js';
 import { currencyDecimalPlaces, documentCurrency, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { commercialPartnerId, companyRoundingMethod, total, validDate } from './common.js';
@@ -17,6 +17,8 @@ export const PINT_AE_EXPORT_ENDPOINT = '9900000099';
 export const PINT_AE_DOMESTIC_NON_PEPPOL_ENDPOINT = '9900000098';
 
 const UAE_TRN_RE = /^1\d{12}03$/;
+const UAE_TIN_RE = /^1\d{9}$/;
+const ENDPOINT_RE = /^\d{10}$/;
 const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 
 /** PINT AE IBR-128-AE Emirate codes, mapped from Mizan/Odoo state codes and Emirate names. */
@@ -49,6 +51,7 @@ const UOM_REC20_CODES = new Map([
 ]);
 
 const clean = (v) => String(v ?? '').trim();
+const randomUUID = () => globalThis.crypto.randomUUID();
 const companyOrPartner = (company, partner, key) => (company && company[key] !== undefined ? company[key] : partner?.[key]);
 
 function resolveCountryCode(db, ...records) {
@@ -92,30 +95,11 @@ function resolveUaeEmirate(db, ...records) {
   return { present: true, code: byCode ?? byName ?? null };
 }
 
+/** UN/ECE Rec 20 unit of a line: the unit's own code, a known default unit, or C62 for lines without a unit; null when unmapped. */
 function resolveUomCode(db, line) {
   if (!line?.uom_id || !db) return 'C62';
   const uom = read(db, 'uom.uom', line.uom_id);
-  const key = clean(uom?.name).toUpperCase();
-  return UOM_REC20_CODES.get(key) ?? 'C62';
-}
-
-function deterministicUuid(seedText) {
-  const fnv = (init, input) => {
-    let h = init >>> 0;
-    for (let i = 0; i < input.length; i++) {
-      h ^= input.charCodeAt(i);
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h;
-  };
-  const h1 = fnv(0x811c9dc5, `${seedText}|1`);
-  const h2 = fnv(0x811c9dc5, `${seedText}|2`);
-  const h3 = fnv(0x811c9dc5, `${seedText}|3`);
-  const h4 = fnv(0x811c9dc5, `${seedText}|4`);
-  const hex = [h1, h2, h3, h4].map((x) => x.toString(16).padStart(8, '0')).join('');
-  const versionChar = '4';
-  const variantNibble = (8 + (parseInt(hex[16], 16) % 4)).toString(16);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${versionChar}${hex.slice(13, 16)}-${variantNibble}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  return clean(uom?.unece_code).toUpperCase() || UOM_REC20_CODES.get(clean(uom?.name).toUpperCase()) || null;
 }
 
 function fmtMoney(amount, currency) {
@@ -159,42 +143,51 @@ function resolveMove(db, moveOrId) {
   return db ? read(db, 'account.move', moveOrId) : null;
 }
 
+/** Document-to-AED rate: the invoice's own rate when the books are in AED, else the dated conversion. */
+function aedRate(db, move, company, docCurrency, aedCurrency) {
+  if (docCurrency.id === aedCurrency.id) return 1;
+  const own = findCompanyCurrencyRecord(db, company.id);
+  if (own?.id === aedCurrency.id && Number(move.invoice_currency_rate) > 0) return 1 / Number(move.invoice_currency_rate);
+  try {
+    const rate = conversionRate(db, docCurrency.id, aedCurrency.id, invoiceConversionDate(move), company.id);
+    return Number.isFinite(rate) && rate > 0 ? rate : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveAedContext(db, move, company, docCurrency, taxTotalDoc, taxInclusiveDoc) {
   const docCode = clean(docCurrency?.name).toUpperCase();
   if (docCode === 'AED') {
-    return { aedCurrency: docCurrency, taxAmountAed: taxTotalDoc, totalInclVatAed: taxInclusiveDoc, error: null };
+    return { aedCurrency: docCurrency, rateToAed: 1, taxAmountAed: taxTotalDoc, totalInclVatAed: taxInclusiveDoc, error: null };
   }
   const aedCurrency = (db?.records?.['res.currency'] ?? []).find((c) => c.name === 'AED') ?? null;
   if (!aedCurrency) {
-    return { aedCurrency: null, taxAmountAed: null, totalInclVatAed: null, error: 'Configure the AED currency before exporting PINT AE e-invoices' };
+    return { aedCurrency: null, rateToAed: null, taxAmountAed: null, totalInclVatAed: null, error: 'Configure the AED currency before exporting PINT AE e-invoices' };
+  }
+  const rateToAed = aedRate(db, move, company, docCurrency, aedCurrency);
+  if (!rateToAed) {
+    return { aedCurrency, rateToAed: null, taxAmountAed: null, totalInclVatAed: null, error: 'Configure an AED exchange rate for this document currency' };
   }
   const own = findCompanyCurrencyRecord(db, company.id);
-  const booked = move.state === 'posted' && hasBookedInvoiceTotals(db, move);
-  if (own?.id === aedCurrency.id && booked) {
+  if (own?.id === aedCurrency.id && move.state === 'posted' && hasBookedInvoiceTotals(db, move)) {
+    // Books in AED: the booked tax and receivable are the AED amounts.
     const roundingMethod = companyRoundingMethod(db, company.id);
     const displayInfo = invoiceTaxDisplayGroups(db, move, move.invoice_line_ids ?? [], { roundingMethod });
-    const taxAmountAed = roundCurrency(displayInfo.totalTaxCompany, aedCurrency);
     const receivableNet = (move.line_ids ?? [])
       .filter((l) => read(db, 'account.account', l.account_id)?.account_type === 'asset_receivable')
-      .reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
-    const totalInclVatAed = roundCurrency(Math.abs(receivableNet), aedCurrency);
-    return { aedCurrency, taxAmountAed, totalInclVatAed, error: null };
-  }
-  let rateToAed;
-  if (own?.id === aedCurrency.id && move.invoice_currency_rate != null && Number(move.invoice_currency_rate) > 0) {
-    rateToAed = 1 / Number(move.invoice_currency_rate);
-  } else {
-    try {
-      rateToAed = conversionRate(db, docCurrency.id, aedCurrency.id, invoiceConversionDate(move), company.id);
-    } catch {
-      rateToAed = null;
-    }
-  }
-  if (!rateToAed || !Number.isFinite(rateToAed) || rateToAed <= 0) {
-    return { aedCurrency, taxAmountAed: null, totalInclVatAed: null, error: 'Configure an AED exchange rate for this document currency' };
+      .reduce((sum, l) => sum + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0);
+    return {
+      aedCurrency,
+      rateToAed,
+      taxAmountAed: roundCurrency(displayInfo.totalTaxCompany, aedCurrency),
+      totalInclVatAed: roundCurrency(Math.abs(receivableNet), aedCurrency),
+      error: null,
+    };
   }
   return {
     aedCurrency,
+    rateToAed,
     taxAmountAed: roundCurrency(taxTotalDoc * rateToAed, aedCurrency),
     totalInclVatAed: roundCurrency(taxInclusiveDoc * rateToAed, aedCurrency),
     error: null,
@@ -254,17 +247,20 @@ function buildContext(db, moveOrId) {
     zip: companyOrPartner(company, companyPartner, 'zip'),
     email: companyOrPartner(company, companyPartner, 'email'),
     phone: companyOrPartner(company, companyPartner, 'phone'),
-    company_registry: companyOrPartner(company, companyPartner, 'company_registry') ?? companyPartner?.ref,
   };
   const sellerName = clean(sellerRecord.name);
   if (!sellerName) errors.push('Seller name is missing');
   const sellerCountryCode = resolveCountryCode(db, sellerRecord);
   if (sellerCountryCode !== 'AE') errors.push('Seller country must be United Arab Emirates (AE)');
+  // A VAT-registered seller is identified by its TRN; a seller without one by its 10-digit TIN.
   const sellerVat = clean(sellerRecord.vat);
-  if (!sellerVat) {
+  const sellerTin = clean(company.pint_ae_tin);
+  if (sellerVat) {
+    if (!UAE_TRN_RE.test(sellerVat)) errors.push('Seller TRN must be a valid 15-digit UAE TRN');
+  } else if (sellerTin) {
+    if (!UAE_TIN_RE.test(sellerTin)) errors.push('Seller TIN must be 10 digits starting with 1');
+  } else {
     errors.push('Seller TRN is missing');
-  } else if (!UAE_TRN_RE.test(sellerVat)) {
-    errors.push('Seller TRN must be a valid 15-digit UAE TRN');
   }
   const sellerStreet = clean(sellerRecord.street);
   if (!sellerStreet) errors.push('Seller street address is missing');
@@ -275,24 +271,30 @@ function buildContext(db, moveOrId) {
   const sellerEmirate = resolveUaeEmirate(db, sellerRecord);
   if (!sellerEmirate.present) errors.push('Seller emirate is missing');
   else if (!sellerEmirate.code) errors.push('Seller emirate is not a valid UAE emirate');
-  const sellerRegistry = clean(sellerRecord.company_registry);
+  // Legal registration is declared on the company, never derived from another identifier.
+  const sellerRegistry = clean(company.company_registry);
+  const sellerRegistryType = clean(company.pint_ae_legal_id_type);
+  const sellerRegistryAuthority = clean(company.pint_ae_legal_authority);
+  if (sellerRegistry && !sellerRegistryType) errors.push('Seller registration type is missing');
+  if (sellerRegistryType === 'TL' && !sellerRegistryAuthority) errors.push('Seller trade license authority is missing');
   const sellerEmail = clean(sellerRecord.email);
   const sellerPhone = clean(sellerRecord.phone);
 
-  // Buyer (customer + commercial partner fallback for VAT/name).
+  // Buyer: the legal entity (commercial partner) carries name, TRN and registration; the invoiced contact the address.
   const partner = move.partner_id ? read(db, 'res.partner', move.partner_id) : null;
   const commPartnerId = partner ? commercialPartnerId(db, partner.id) : null;
-  const commPartner = commPartnerId && commPartnerId !== partner?.id ? read(db, 'res.partner', commPartnerId) : null;
-  const buyerName = clean(commPartner?.name || partner?.name);
-  const buyerCountryCode = resolveCountryCode(db, partner, commPartner);
-  const buyerVat = clean(partner?.vat || commPartner?.vat);
-  const buyerStreet = clean(partner?.street || commPartner?.street);
-  const buyerStreet2 = clean(partner?.street2 || commPartner?.street2);
-  const buyerCity = clean(partner?.city || commPartner?.city);
-  const buyerZip = clean(partner?.zip || commPartner?.zip);
-  const buyerEmail = clean(partner?.email || commPartner?.email);
-  const buyerPhone = clean(partner?.phone || commPartner?.phone);
-  const buyerRegistry = clean(partner?.company_registry || commPartner?.company_registry || partner?.ref || commPartner?.ref);
+  const legalBuyer = (commPartnerId && commPartnerId !== partner?.id ? read(db, 'res.partner', commPartnerId) : null) ?? partner;
+  const contactOr = (key) => clean(partner?.[key] || legalBuyer?.[key]);
+  const buyerName = clean(legalBuyer?.name);
+  const buyerCountryCode = resolveCountryCode(db, partner, legalBuyer);
+  const buyerVat = clean(legalBuyer?.vat);
+  const buyerStreet = contactOr('street');
+  const buyerStreet2 = contactOr('street2');
+  const buyerCity = contactOr('city');
+  const buyerZip = contactOr('zip');
+  const buyerEmail = contactOr('email');
+  const buyerPhone = contactOr('phone');
+  const buyerRegistry = clean(legalBuyer?.company_registry || legalBuyer?.ref);
   let buyerSubentity = '';
 
   if (!partner) {
@@ -303,25 +305,43 @@ function buildContext(db, moveOrId) {
     if (!buyerStreet) errors.push('Customer street address is missing');
     if (!buyerCity) errors.push('Customer city is missing');
     if (buyerCountryCode === 'AE') {
-      const buyerEmirate = resolveUaeEmirate(db, partner, commPartner);
+      const buyerEmirate = resolveUaeEmirate(db, partner, legalBuyer);
       if (!buyerEmirate.present) errors.push('Customer emirate is missing');
       else if (!buyerEmirate.code) errors.push('Customer emirate is not a valid UAE emirate');
       else buyerSubentity = buyerEmirate.code;
     } else if (buyerCountryCode) {
-      const st = resolveStateInfo(db, partner, commPartner);
+      const st = resolveStateInfo(db, partner, legalBuyer);
       if (!st.raw) errors.push('Customer country subdivision is missing');
       else buyerSubentity = st.raw;
     }
   }
+  // Routing: the buyer's declared endpoint, else the TIN inside its UAE TRN, else the reporting-only addresses.
+  const declaredEndpoint = clean(legalBuyer?.pint_ae_endpoint || partner?.pint_ae_endpoint);
+  if (declaredEndpoint && !ENDPOINT_RE.test(declaredEndpoint)) errors.push('Customer e-invoicing endpoint must be 10 digits');
+  // ponytail: 9900000099 (export) and 9900000098 (domestic buyer without TRN) follow the FTA reporting-only
+  // addresses; confirm against the published PINT AE endpoint list before relying on them for live exchange.
+  const buyerEndpoint = declaredEndpoint
+    || (buyerVat && buyerCountryCode === 'AE' && UAE_TRN_RE.test(buyerVat) ? buyerVat.slice(0, 10) : '')
+    || (buyerCountryCode !== 'AE' ? PINT_AE_EXPORT_ENDPOINT : PINT_AE_DOMESTIC_NON_PEPPOL_ENDPOINT);
+  // IBR-149-AE: an endpoint outside the TIN (1...) and reporting (9...) ranges needs the buyer's legal registration.
+  if (declaredEndpoint && !/^[19]/.test(declaredEndpoint) && !buyerRegistry) errors.push('Customer legal registration is missing');
 
-  // Credit note reference (IBR-055-AE).
+  // Credit note reason and the invoice it corrects (IBR-158-AE, IBR-055-AE): only a volume discount stands alone.
   const isCreditNote = move.move_type === 'out_refund';
-  const originMove = isCreditNote && move.reversed_entry_id ? read(db, 'account.move', move.reversed_entry_id) : null;
-  const billingRefId = isCreditNote ? clean(originMove?.name || move.invoice_origin) : '';
-  const billingRefDate = isCreditNote ? clean(originMove?.invoice_date || originMove?.date) : '';
-  if (isCreditNote && !billingRefId) {
-    errors.push('Credit note must reference the original invoice');
+  const creditReason = isCreditNote ? clean(move.pint_ae_credit_reason) : '';
+  if (isCreditNote && !creditReason) errors.push('Set the credit note reason before exporting a PINT AE credit note');
+  const originMove = isCreditNote && creditReason !== 'VD' && move.reversed_entry_id ? read(db, 'account.move', move.reversed_entry_id) : null;
+  const originValid = Boolean(originMove
+    && originMove.move_type === 'out_invoice'
+    && originMove.state === 'posted'
+    && originMove.partner_id != null
+    && (originMove.company_id ?? 1) === (move.company_id ?? 1)
+    && commercialPartnerId(db, originMove.partner_id) === commPartnerId);
+  if (isCreditNote && creditReason && creditReason !== 'VD' && !originValid) {
+    errors.push('Credit note must reference the original posted invoice of the same customer');
   }
+  const billingRefId = originValid ? clean(originMove.name) : '';
+  const billingRefDate = originValid ? clean(originMove.invoice_date || originMove.date) : '';
 
   // Lines & tax categorization.
   const side = isCreditNote ? 'refund' : 'invoice';
@@ -367,10 +387,15 @@ function buildContext(db, moveOrId) {
       ? clean(taxInfo.tax.tax_exemption_reason_code)
       : '';
 
+    const unitCode = resolveUomCode(db, line);
+    if (!unitCode) {
+      errors.push(`Set the UN/ECE code of the unit of measure on line "${lineLabel}"`);
+      continue;
+    }
     parsedLines.push({
       id: String(i + 1),
       qty,
-      unitCode: resolveUomCode(db, line),
+      unitCode,
       lineExtensionAmount: lineExt,
       itemName,
       description,
@@ -387,10 +412,13 @@ function buildContext(db, moveOrId) {
   if (hasNegativePrice) {
     errors.push('Line unit price cannot be negative');
   }
+  if (!sellerVat && parsedLines.some((l) => l.category !== 'O')) {
+    errors.push('A seller without a TRN can only export out-of-scope supplies');
+  }
 
   // Buyer TRN validation (after line categories are known).
   if (partner) {
-    const isB2bUae = buyerCountryCode === 'AE' && partner.is_company === true;
+    const isB2bUae = buyerCountryCode === 'AE' && legalBuyer?.is_company === true;
     const requiresBuyerTrn = isB2bUae && parsedLines.some((l) => l.category === 'S' || l.category === 'AE');
     if (requiresBuyerTrn && !buyerVat) {
       errors.push('Customer TRN is required for B2B UAE supplies');
@@ -427,23 +455,12 @@ function buildContext(db, moveOrId) {
       byKey.set(key, cur);
     }
 
-    const displayInfo = invoiceTaxDisplayGroups(db, move, move.invoice_line_ids ?? [], { roundingMethod });
-    const canonicalTaxDoc = roundCurrency(displayInfo.totalTaxDoc, docCurrency);
-
+    // IBR-S-09: a category's VAT is its taxable amount times its rate; the booked total's rounding difference
+    // stays in the payable rounding amount, so the amount due still matches the books.
     subtotals = [...byKey.values()].map((st) => ({
       ...st,
-      taxAmount: st.category === 'S' ? roundCurrency(st.rawTaxSum, docCurrency) : 0,
+      taxAmount: st.category === 'S' ? roundCurrency((st.taxableAmount * Number(st.percent)) / 100, docCurrency) : 0,
     }));
-
-    const subtotalTaxSum = roundCurrency(subtotals.reduce((s, st) => s + st.taxAmount, 0), docCurrency);
-    const taxDiff = roundCurrency(canonicalTaxDoc - subtotalTaxSum, docCurrency);
-    if (taxDiff !== 0) {
-      const standardSubtotals = subtotals.filter((st) => st.category === 'S');
-      if (standardSubtotals.length) {
-        const target = standardSubtotals.reduce((best, st) => (Math.abs(st.taxAmount) >= Math.abs(best.taxAmount) ? st : best), standardSubtotals[0]);
-        target.taxAmount = roundCurrency(target.taxAmount + taxDiff, docCurrency);
-      }
-    }
 
     taxTotalDoc = roundCurrency(subtotals.reduce((s, st) => s + st.taxAmount, 0), docCurrency);
     taxInclusiveDoc = roundCurrency(lineExtensionTotal + taxTotalDoc, docCurrency);
@@ -462,6 +479,30 @@ function buildContext(db, moveOrId) {
     if (aedCheck.error) errors.push(aedCheck.error);
   }
 
+  // Exports name the actual ship-to address (IBR-152-AE): the sale order's delivery contact, else the invoiced contact.
+  const isExport = Boolean(buyerCountryCode) && buyerCountryCode !== 'AE';
+  let delivery = null;
+  if (isExport && partner) {
+    const order = clean(move.invoice_origin) ? search(db, 'sale.order').find((o) => o.name === clean(move.invoice_origin) && (o.company_id ?? 1) === (move.company_id ?? 1)) : null;
+    const shipTo = (order?.partner_shipping_id != null ? read(db, 'res.partner', order.partner_shipping_id) : null) ?? partner;
+    const shipCountry = resolveCountryCode(db, shipTo);
+    const shipState = resolveStateInfo(db, shipTo);
+    delivery = {
+      street: clean(shipTo.street),
+      street2: clean(shipTo.street2),
+      city: clean(shipTo.city),
+      zip: clean(shipTo.zip),
+      subentity: shipState.raw,
+      countryCode: shipCountry,
+    };
+    if (!delivery.street || !delivery.city || !delivery.subentity) errors.push('Export delivery address needs street, city and country subdivision');
+    if (!shipCountry || shipCountry === 'AE') errors.push('Export delivery address must be outside the UAE');
+  }
+
+  // Credit transfer needs the payee account (IBR-192-AE); without one the instrument is left undefined.
+  const bank = move.partner_bank_id != null ? read(db, 'res.partner.bank', move.partner_bank_id) : null;
+  const payeeAccount = clean(bank?.account_number || company.company_iban).replace(/\s+/g, '');
+
   return {
     errors,
     data: errors.length ? null : {
@@ -471,15 +512,18 @@ function buildContext(db, moveOrId) {
       docNumber,
       issueDate,
       dueDate: !isCreditNote && validDate(clean(move.invoice_date_due)) ? clean(move.invoice_date_due) : '',
-      uuid: deterministicUuid(`${company.id}|${move.id ?? ''}|${docNumber}|${issueDate}`),
+      uuid: clean(move.pint_ae_uuid),
+      creditReason,
+      delivery,
+      payeeAccount,
       docCurrency,
       docCurrencyCode,
-      isExport: buyerCountryCode !== 'AE',
+      isExport,
       allOutOfScope: parsedLines.every((l) => l.category === 'O'),
       seller: {
         name: sellerName,
         vat: sellerVat,
-        tin: sellerVat.slice(0, 10),
+        tin: sellerVat ? sellerVat.slice(0, 10) : sellerTin,
         street: sellerStreet,
         street2: sellerStreet2,
         city: sellerCity,
@@ -487,22 +531,22 @@ function buildContext(db, moveOrId) {
         subentity: sellerEmirate.code,
         countryCode: sellerCountryCode,
         registry: sellerRegistry,
+        registryType: sellerRegistryType,
+        registryAuthority: sellerRegistryAuthority,
         email: sellerEmail,
         phone: sellerPhone,
       },
       buyer: {
         name: buyerName,
         vat: buyerVat,
-        endpointId: buyerVat && buyerCountryCode === 'AE'
-          ? buyerVat.slice(0, 10)
-          : (buyerCountryCode !== 'AE' ? PINT_AE_EXPORT_ENDPOINT : PINT_AE_DOMESTIC_NON_PEPPOL_ENDPOINT),
+        endpointId: buyerEndpoint,
         street: buyerStreet,
         street2: buyerStreet2,
         city: buyerCity,
         zip: buyerZip,
         subentity: buyerSubentity,
         countryCode: buyerCountryCode,
-        registry: buyerRegistry || (partner?.id ? String(partner.id) : ''),
+        registry: buyerRegistry,
         email: buyerEmail,
         phone: buyerPhone,
       },
@@ -526,7 +570,7 @@ export function validatePintAeDocument(db, moveOrId) {
   return buildContext(db, moveOrId).errors;
 }
 
-function renderParty({ name, endpointId, vat, street, street2, city, zip, subentity, countryCode, legalCompanyId, legalSchemeId, partyId, partyIdSchemeId, email, phone }) {
+function renderParty({ name, endpointId, vat, taxSchemeId = 'VAT', street, street2, city, zip, subentity, countryCode, legalCompanyId, legalSchemeId, legalAgencyId, legalAgencyName, partyId, partyIdSchemeId, email, phone }) {
   const lines = [
     '    <cac:Party>',
     `      <cbc:EndpointID schemeID="${escapeXml(PINT_AE_ENDPOINT_SCHEME, { attribute: true })}">${escapeXml(endpointId)}</cbc:EndpointID>`,
@@ -555,7 +599,7 @@ function renderParty({ name, endpointId, vat, street, street2, city, zip, subent
       '      <cac:PartyTaxScheme>',
       `        <cbc:CompanyID>${escapeXml(vat)}</cbc:CompanyID>`,
       '        <cac:TaxScheme>',
-      '          <cbc:ID>VAT</cbc:ID>',
+      `          <cbc:ID>${escapeXml(taxSchemeId)}</cbc:ID>`,
       '        </cac:TaxScheme>',
       '      </cac:PartyTaxScheme>',
     );
@@ -563,7 +607,11 @@ function renderParty({ name, endpointId, vat, street, street2, city, zip, subent
   lines.push(
     '      <cac:PartyLegalEntity>',
     `        <cbc:RegistrationName>${escapeXml(name)}</cbc:RegistrationName>`,
-    ...(legalCompanyId ? [`        <cbc:CompanyID${legalSchemeId ? ` schemeID="${escapeXml(legalSchemeId, { attribute: true })}"` : ''}>${escapeXml(legalCompanyId)}</cbc:CompanyID>`] : []),
+    ...(legalCompanyId ? [`        <cbc:CompanyID${[
+      legalSchemeId ? ` schemeID="${escapeXml(legalSchemeId, { attribute: true })}"` : '',
+      legalAgencyId ? ` schemeAgencyID="${escapeXml(legalAgencyId, { attribute: true })}"` : '',
+      legalAgencyName ? ` schemeAgencyName="${escapeXml(legalAgencyName, { attribute: true })}"` : '',
+    ].join('')}>${escapeXml(legalCompanyId)}</cbc:CompanyID>`] : []),
     '      </cac:PartyLegalEntity>',
   );
   if (phone || email) {
@@ -613,11 +661,13 @@ export function buildPintAeXml(db, moveOrId) {
   const {
     move,
     isCreditNote,
-    company,
     docNumber,
     issueDate,
     dueDate,
     uuid,
+    creditReason,
+    delivery,
+    payeeAccount,
     docCurrency,
     docCurrencyCode,
     isExport,
@@ -657,7 +707,7 @@ export function buildPintAeXml(db, moveOrId) {
     `  <cbc:ProfileID>${escapeXml(PINT_AE_PROFILE_ID)}</cbc:ProfileID>`,
     `  <cbc:ProfileExecutionID>${profileExecutionId}</cbc:ProfileExecutionID>`,
     `  <cbc:ID>${escapeXml(docNumber)}</cbc:ID>`,
-    `  <cbc:UUID>${escapeXml(uuid)}</cbc:UUID>`,
+    `  <cbc:UUID>${escapeXml(uuid || randomUUID())}</cbc:UUID>`,
     `  <cbc:IssueDate>${escapeXml(issueDate)}</cbc:IssueDate>`,
     ...(dueDate ? [`  <cbc:DueDate>${escapeXml(dueDate)}</cbc:DueDate>`] : []),
     `  <cbc:${typeCodeTag}>${typeCode}</cbc:${typeCodeTag}>`,
@@ -666,6 +716,14 @@ export function buildPintAeXml(db, moveOrId) {
     ...(docCurrencyCode !== 'AED' ? ['  <cbc:TaxCurrencyCode>AED</cbc:TaxCurrencyCode>'] : []),
     `  <cbc:BuyerReference>${escapeXml(buyerRef)}</cbc:BuyerReference>`,
   ];
+
+  if (isCreditNote) {
+    out.push(
+      '  <cac:DiscrepancyResponse>',
+      `    <cbc:ResponseCode>${escapeXml(creditReason)}</cbc:ResponseCode>`,
+      '  </cac:DiscrepancyResponse>',
+    );
+  }
 
   if (!isCreditNote && clean(move.invoice_origin)) {
     out.push(
@@ -689,7 +747,7 @@ export function buildPintAeXml(db, moveOrId) {
   if (docCurrencyCode !== 'AED') {
     out.push(
       '  <cac:AdditionalDocumentReference>',
-      '    <cbc:ID>aedtotal-incl-vat</cbc:ID>',
+      '    <cbc:ID>AED</cbc:ID>',
       '    <cbc:DocumentTypeCode>aedtotal-incl-vat</cbc:DocumentTypeCode>',
       `    <cbc:DocumentDescription>${fmtMoney(aedContext.totalInclVatAed, aedContext.aedCurrency)}</cbc:DocumentDescription>`,
       '  </cac:AdditionalDocumentReference>',
@@ -701,16 +759,20 @@ export function buildPintAeXml(db, moveOrId) {
     ...renderParty({
       name: seller.name,
       endpointId: seller.tin,
-      vat: seller.vat,
+      // A seller without a TRN registers its TIN under a non-VAT scheme (IBR-178-AE).
+      vat: seller.vat || seller.tin,
+      // ponytail: 'TIN' is not named by PINT AE (any non-VAT code passes IBR-178-AE); confirm the literal with the FTA.
+      taxSchemeId: seller.vat ? 'VAT' : 'TIN',
       street: seller.street,
       street2: seller.street2,
       city: seller.city,
       zip: seller.zip,
       subentity: seller.subentity,
       countryCode: seller.countryCode,
-      legalCompanyId: seller.registry || seller.tin,
-      legalSchemeId: seller.registry ? 'TL' : PINT_AE_ENDPOINT_SCHEME,
-      partyId: seller.vat,
+      legalCompanyId: seller.registry,
+      legalAgencyId: seller.registryType,
+      legalAgencyName: seller.registryType === 'TL' ? seller.registryAuthority : '',
+      partyId: seller.vat || seller.tin,
       partyIdSchemeId: PINT_AE_ENDPOINT_SCHEME,
       email: seller.email,
       phone: seller.phone,
@@ -737,22 +799,39 @@ export function buildPintAeXml(db, moveOrId) {
     '  </cac:AccountingCustomerParty>',
   );
 
-  if (validDate(clean(move.delivery_date))) {
+  const deliveryDate = validDate(clean(move.delivery_date)) ? clean(move.delivery_date) : '';
+  if (deliveryDate || delivery) {
     out.push(
       '  <cac:Delivery>',
-      `    <cbc:ActualDeliveryDate>${escapeXml(clean(move.delivery_date))}</cbc:ActualDeliveryDate>`,
+      ...(deliveryDate ? [`    <cbc:ActualDeliveryDate>${escapeXml(deliveryDate)}</cbc:ActualDeliveryDate>`] : []),
+      ...(delivery ? [
+        '    <cac:DeliveryLocation>',
+        '      <cac:Address>',
+        `        <cbc:StreetName>${escapeXml(delivery.street)}</cbc:StreetName>`,
+        ...(delivery.street2 ? [`        <cbc:AdditionalStreetName>${escapeXml(delivery.street2)}</cbc:AdditionalStreetName>`] : []),
+        `        <cbc:CityName>${escapeXml(delivery.city)}</cbc:CityName>`,
+        ...(delivery.zip ? [`        <cbc:PostalZone>${escapeXml(delivery.zip)}</cbc:PostalZone>`] : []),
+        `        <cbc:CountrySubentity>${escapeXml(delivery.subentity)}</cbc:CountrySubentity>`,
+        '        <cac:Country>',
+        `          <cbc:IdentificationCode>${escapeXml(delivery.countryCode)}</cbc:IdentificationCode>`,
+        '        </cac:Country>',
+        '      </cac:Address>',
+        '    </cac:DeliveryLocation>',
+      ] : []),
       '  </cac:Delivery>',
     );
   }
 
-  const iban = clean(company.company_iban).replace(/\s+/g, '');
-  out.push(
-    '  <cac:PaymentMeans>',
-    '    <cbc:PaymentMeansCode>30</cbc:PaymentMeansCode>',
-    ...(clean(move.payment_reference) ? [`    <cbc:PaymentID>${escapeXml(clean(move.payment_reference))}</cbc:PaymentID>`] : []),
-    ...(!isCreditNote && iban ? ['    <cac:PayeeFinancialAccount>', `      <cbc:ID>${escapeXml(iban)}</cbc:ID>`, '    </cac:PayeeFinancialAccount>'] : []),
-    '  </cac:PaymentMeans>',
-  );
+  // Payment means is optional on credit notes (IBR-191-AE); credit transfer (30) only with the payee account.
+  if (!isCreditNote) {
+    out.push(
+      '  <cac:PaymentMeans>',
+      `    <cbc:PaymentMeansCode>${payeeAccount ? '30' : '1'}</cbc:PaymentMeansCode>`,
+      ...(clean(move.payment_reference) ? [`    <cbc:PaymentID>${escapeXml(clean(move.payment_reference))}</cbc:PaymentID>`] : []),
+      ...(payeeAccount ? ['    <cac:PayeeFinancialAccount>', `      <cbc:ID>${escapeXml(payeeAccount)}</cbc:ID>`, '    </cac:PayeeFinancialAccount>'] : []),
+      '  </cac:PaymentMeans>',
+    );
+  }
 
   // Document-currency TaxTotal with TaxSubtotals.
   out.push(
@@ -818,6 +897,15 @@ export function buildPintAeXml(db, moveOrId) {
         '      </cac:AllowanceCharge>',
       ] : []),
       '    </cac:Price>',
+      // Foreign-currency lines also carry their net amount and VAT in AED (IBR-104-AE).
+      ...(docCurrencyCode !== 'AED' ? [
+        '    <cac:ItemPriceExtension>',
+        `      <cbc:Amount currencyID="AED">${fmtMoney(line.lineExtensionAmount * aedContext.rateToAed, aedContext.aedCurrency)}</cbc:Amount>`,
+        '      <cac:TaxTotal>',
+        `        <cbc:TaxAmount currencyID="AED">${fmtMoney(line.taxAmountRaw * aedContext.rateToAed, aedContext.aedCurrency)}</cbc:TaxAmount>`,
+        '      </cac:TaxTotal>',
+        '    </cac:ItemPriceExtension>',
+      ] : []),
       `  </cac:${lineTag}>`,
     );
   }
@@ -828,11 +916,16 @@ export function buildPintAeXml(db, moveOrId) {
 
 /** Form button handler returning a browser download payload for a valid PINT AE XML, or throwing validation errors. */
 export function downloadPintAeXml(db, moveOrId) {
-  const move = resolveMove(db, moveOrId);
-  const xml = buildPintAeXml(db, move);
+  const found = resolveMove(db, moveOrId);
+  // The first export assigns the document's permanent identifier; later exports reuse it.
+  const nextDb = found && !clean(found.pint_ae_uuid) && validatePintAeDocument(db, found).length === 0
+    ? write(db, 'account.move', found.id, { pint_ae_uuid: randomUUID() })
+    : db;
+  const move = found ? read(nextDb, 'account.move', found.id) : found;
+  const xml = buildPintAeXml(nextDb, move);
   const safeName = String(move?.name || `einvoice-${move?.id ?? 'doc'}`).replace(/[^A-Za-z0-9._-]+/g, '_');
   return {
-    db,
+    db: nextDb,
     download: {
       name: `${safeName}.xml`,
       content: xml,

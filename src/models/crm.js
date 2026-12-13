@@ -787,6 +787,8 @@ export const crmModels = {
       country: { type: 'char', label: 'Country' },
       country_id: { type: 'many2one', relation: 'res.country', label: 'Country', optional: 'show' },
       vat: { type: 'char', label: 'Tax ID', optional: 'hide' },
+      // Buyer's own PINT AE electronic address (scheme 0235) when it is not the TIN within its UAE TRN.
+      pint_ae_endpoint: { type: 'char', label: 'E-Invoicing Endpoint (UAE)', optional: 'hide' },
       function: { type: 'char', label: 'Job Position', placeholder: 'e.g. Sales Director' },
       website: { type: 'char', label: 'Website', placeholder: 'e.g. https://www.example.com' },
       lang: { type: 'selection', label: 'Language', options: LANGUAGES },

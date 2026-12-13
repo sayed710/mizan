@@ -22,6 +22,8 @@ import {
   validatePintAeDocument,
 } from './models/pintAe.js';
 import { translate } from './i18n.js';
+import { applyDiff, diffDb } from './sync.js';
+import { duplicateValues } from './duplicate.js';
 import { withDefaultBankJournal } from './test-support/accounting-company.js';
 
 /** Small dependency-free XML well-formedness check & tree builder for tests. */
@@ -176,6 +178,9 @@ test('UAE-3: standard 5% invoice to UAE VAT-registered customer emits valid PINT
   });
   const inv = read(ctx.db, 'account.move', invId);
   assert.deepEqual(validatePintAeDocument(ctx.db, invId), []);
+  const noAccount = parseXml(buildPintAeXml(ctx.db, invId));
+  assert.equal(textOf(noAccount, 'cac:PaymentMeans', 'cbc:PaymentMeansCode'), '1', 'no payee account: instrument not defined');
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { company_iban: 'AE07 0331 2345 6789 0123 456' });
 
   const xml = buildPintAeXml(ctx.db, invId);
   const root = parseXml(xml);
@@ -202,7 +207,8 @@ test('UAE-3: standard 5% invoice to UAE VAT-registered customer emits valid PINT
   assert.equal(textOf(supplier, 'cac:PartyTaxScheme', 'cbc:CompanyID'), '100123456700003');
   assert.equal(textOf(supplier, 'cac:PartyTaxScheme', 'cac:TaxScheme', 'cbc:ID'), 'VAT');
   assert.equal(textOf(supplier, 'cac:PartyLegalEntity', 'cbc:RegistrationName'), 'Al Noor Trading LLC');
-  assert.ok(textOf(supplier, 'cac:PartyLegalEntity', 'cbc:CompanyID'));
+  // No declared registration: the legal entity carries no CompanyID instead of a fabricated one.
+  assert.equal(textOf(supplier, 'cac:PartyLegalEntity', 'cbc:CompanyID'), null);
 
   // Buyer party
   const customer = child(child(root, 'cac:AccountingCustomerParty'), 'cac:Party');
@@ -214,6 +220,7 @@ test('UAE-3: standard 5% invoice to UAE VAT-registered customer emits valid PINT
 
   // PaymentMeans
   assert.equal(textOf(root, 'cac:PaymentMeans', 'cbc:PaymentMeansCode'), '30');
+  assert.equal(textOf(root, 'cac:PaymentMeans', 'cac:PayeeFinancialAccount', 'cbc:ID'), 'AE070331234567890123456');
 
   // TaxTotal & TaxSubtotal
   const taxTotals = children(root, 'cac:TaxTotal');
@@ -341,7 +348,7 @@ test('UAE-3: credit note uses CreditNote root, type code 381, and BillingReferen
   });
   const inv = read(ctx.db, 'account.move', invId);
   const cnRes = creditNote(ctx.db, inv, { refund_method: 'refund', date: '2026-02-12', reason: 'Scope reduction' });
-  ctx.db = postMove(cnRes.db, cnRes.id);
+  ctx.db = postMove(write(cnRes.db, 'account.move', cnRes.id, { pint_ae_credit_reason: 'DL8.61.1.C' }), cnRes.id);
 
   const xml = buildPintAeXml(ctx.db, cnRes.id);
   const root = parseXml(xml);
@@ -374,6 +381,7 @@ test('UAE-3: USD invoice emits document-currency amounts plus AED tax total and 
 
   const addRef = child(root, 'cac:AdditionalDocumentReference');
   assert.equal(textOf(addRef, 'cbc:DocumentTypeCode'), 'aedtotal-incl-vat');
+  assert.equal(textOf(addRef, 'cbc:ID'), 'AED', 'Finding 11: the reference ID is the currency code');
   // 105 USD * 4 AED/USD = 420.00 AED
   assert.equal(textOf(addRef, 'cbc:DocumentDescription'), '420.00');
 
@@ -391,6 +399,11 @@ test('UAE-3: USD invoice emits document-currency amounts plus AED tax total and 
   assert.equal(child(monetary, 'cbc:TaxExclusiveAmount').attrs.currencyID, 'USD');
   assert.equal(textOf(monetary, 'cbc:TaxExclusiveAmount'), '100.00');
   assert.equal(textOf(monetary, 'cbc:TaxInclusiveAmount'), '105.00');
+  // Finding 6: each foreign-currency line carries its AED net amount and VAT (IBR-104-AE).
+  const ext = child(child(root, 'cac:InvoiceLine'), 'cac:ItemPriceExtension');
+  assert.equal(child(ext, 'cbc:Amount').attrs.currencyID, 'AED');
+  assert.equal(textOf(ext, 'cbc:Amount'), '400.00');
+  assert.equal(textOf(ext, 'cac:TaxTotal', 'cbc:TaxAmount'), '20.00');
 });
 
 test('UAE-3: export to non-UAE customer uses zero-rated export flag and omits buyer TRN', () => {
@@ -533,7 +546,14 @@ test('UAE-3: two companies use the document company (never active company), and 
 
   const out = dlBtn.run(activeEgDb, uaeMove);
   assert.ok(out.download.name.endsWith('.xml'));
-  assert.equal(out.download.content, xml);
+  // The first download persists the identifier; the content matches apart from it and later downloads reuse it.
+  const uuid = read(out.db, 'account.move', invId).pint_ae_uuid;
+  assert.match(uuid, /^[0-9a-f-]{36}$/);
+  const sameApartFromUuid = (x) => x.replace(/<cbc:UUID>[^<]*<\/cbc:UUID>/, '');
+  assert.equal(sameApartFromUuid(out.download.content), sameApartFromUuid(xml));
+  assert.ok(out.download.content.includes(`<cbc:UUID>${uuid}</cbc:UUID>`));
+  const again = dlBtn.run(out.db, read(out.db, 'account.move', invId));
+  assert.equal(again.download.content, out.download.content);
 
   // Invalid posted UAE invoice shows validation error instead of downloading.
   const brokenDb = write(activeEgDb, 'res.company', ctx.co, { vat: '' });
@@ -543,4 +563,156 @@ test('UAE-3: two companies use the document company (never active company), and 
   assert.match(translate('Download e-invoice XML', 'ar'), /[\u0600-\u06FF]/);
   assert.match(translate('Seller TRN is missing\nCustomer emirate is missing', 'ar'), /[\u0600-\u06FF].*\n.*[\u0600-\u06FF]/);
   assert.equal(translate('Unsupported or missing UAE tax on line "Bad Line"', 'ar'), 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "Bad Line"');
+});
+
+// ---- Review findings ----
+
+const postCreditNote = (ctx, invId, reason, extra = {}) => {
+  const res = creditNote(ctx.db, read(ctx.db, 'account.move', invId), { refund_method: 'refund', date: '2026-02-12', reason: 'Review' });
+  ctx.db = postMove(write(res.db, 'account.move', res.id, { ...(reason ? { pint_ae_credit_reason: reason } : {}), ...extra }), res.id);
+  return res.id;
+};
+const stdLine = (ctx, extra = {}) => makeInvoiceLine(ctx.db, ctx.co, { name: 'Service', qty: 1, price_unit: 1000, taxId: ctx.tax('5% DU'), ...extra });
+
+test('UAE-3 review 1/14: credit notes need a reason; non-VD reasons cite the posted invoice of the same customer, VD stands alone', () => {
+  const ctx = setupUae();
+  const invId = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  const noReason = postCreditNote(ctx, invId, null);
+  assert.ok(validatePintAeDocument(ctx.db, noReason).includes('Set the credit note reason before exporting a PINT AE credit note'));
+
+  const inv2 = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  const cn = postCreditNote(ctx, inv2, 'DL8.61.1.D');
+  const root = parseXml(buildPintAeXml(ctx.db, cn));
+  assert.equal(textOf(root, 'cac:DiscrepancyResponse', 'cbc:ResponseCode'), 'DL8.61.1.D');
+  assert.equal(textOf(root, 'cac:BillingReference', 'cac:InvoiceDocumentReference', 'cbc:ID'), read(ctx.db, 'account.move', inv2).name);
+  assert.equal(child(root, 'cac:PaymentMeans'), null, 'credit notes carry no payment instruction');
+
+  // Finding 14: a Source Document text or another customer's invoice is not the corrected invoice.
+  const inv3 = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  const manual = create(ctx.db, 'account.move', { move_type: 'out_refund', partner_id: ctx.buyerUae, company_id: ctx.co, currency_id: ctx.aed.id, invoice_date: '2026-02-12', date: '2026-02-12', invoice_origin: read(ctx.db, 'account.move', inv3).name, pint_ae_credit_reason: 'DL8.61.1.C', invoice_line_ids: [stdLine(ctx)] });
+  ctx.db = postMove(manual.db, manual.id);
+  const wrong = manual.id;
+  assert.ok(validatePintAeDocument(ctx.db, wrong).includes('Credit note must reference the original posted invoice of the same customer'));
+
+  const inv4 = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  const vd = postCreditNote(ctx, inv4, 'VD');
+  const vdRoot = parseXml(buildPintAeXml(ctx.db, vd));
+  assert.equal(textOf(vdRoot, 'cac:DiscrepancyResponse', 'cbc:ResponseCode'), 'VD');
+  assert.equal(child(vdRoot, 'cac:BillingReference'), null);
+});
+
+test('UAE-3 review 3: exports carry a non-UAE delivery address from the sale order delivery contact', () => {
+  const ctx = setupUae();
+  const ship = create(ctx.db, 'res.partner', { name: 'Pacific Warehouse', country_id: ctx.us, state: 'NV', street: '1 Depot Way', city: 'Reno', zip: '89501' });
+  ctx.db = ship.db;
+  const so = create(ctx.db, 'sale.order', { name: 'SO-EXP-1', partner_id: ctx.buyerUs, partner_shipping_id: ship.id, company_id: ctx.co });
+  ctx.db = so.db;
+  const created = create(ctx.db, 'account.move', { move_type: 'out_invoice', partner_id: ctx.buyerUs, company_id: ctx.co, currency_id: ctx.aed.id, invoice_date: '2026-02-10', date: '2026-02-10', invoice_origin: 'SO-EXP-1', invoice_line_ids: [makeInvoiceLine(ctx.db, ctx.co, { name: 'Export', price_unit: 100, taxId: ctx.tax('0% EX') })] });
+  ctx.db = postMove(created.db, created.id);
+  const root = parseXml(buildPintAeXml(ctx.db, created.id));
+  assert.equal(textOf(root, 'cbc:ProfileExecutionID'), '00000001');
+  const address = child(child(child(root, 'cac:Delivery'), 'cac:DeliveryLocation'), 'cac:Address');
+  assert.equal(textOf(address, 'cbc:StreetName'), '1 Depot Way');
+  assert.equal(textOf(address, 'cbc:CityName'), 'Reno');
+  assert.equal(textOf(address, 'cbc:CountrySubentity'), 'NV');
+  assert.equal(textOf(address, 'cac:Country', 'cbc:IdentificationCode'), 'US');
+
+  ctx.db = write(ctx.db, 'res.partner', ship.id, { street: '' });
+  assert.ok(validatePintAeDocument(ctx.db, created.id).includes('Export delivery address needs street, city and country subdivision'));
+});
+
+test('UAE-3 review 4/13: the legal buyer gives name and TRN, the contact the address; a declared endpoint wins', () => {
+  const ctx = setupUae();
+  const contact = create(ctx.db, 'res.partner', { name: 'Accounts Desk', parent_id: ctx.buyerUae, country_id: ctx.ae, state_id: stateIdFor(ctx.db, 'SH', ctx.ae), street: 'Al Majaz 3', city: 'Sharjah', vat: '100555555500003' });
+  ctx.db = contact.db;
+  const invId = createAndPostInvoice(ctx, { partnerId: contact.id, lines: [stdLine(ctx)] });
+  let party = child(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:AccountingCustomerParty'), 'cac:Party');
+  assert.equal(textOf(party, 'cac:PartyLegalEntity', 'cbc:RegistrationName'), 'Emirates Horizon PJSC');
+  assert.equal(textOf(party, 'cac:PartyTaxScheme', 'cbc:CompanyID'), '100987654300003');
+  assert.equal(textOf(party, 'cac:PostalAddress', 'cbc:CityName'), 'Sharjah');
+  assert.equal(textOf(party, 'cbc:EndpointID'), '1009876543');
+
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyerUae, { pint_ae_endpoint: '1112223334' });
+  party = child(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:AccountingCustomerParty'), 'cac:Party');
+  assert.equal(textOf(party, 'cbc:EndpointID'), '1112223334');
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyerUae, { pint_ae_endpoint: 'abc' });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('Customer e-invoicing endpoint must be 10 digits'));
+});
+
+test('UAE-3 review 5/10: seller registration is declared with its type and authority; a seller without TRN uses its TIN', () => {
+  const ctx = setupUae();
+  const invId = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { company_registry: 'CN-1234567', pint_ae_legal_id_type: 'TL' });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('Seller trade license authority is missing'));
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { pint_ae_legal_authority: 'Dubai DET' });
+  const legal = child(child(child(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:AccountingSupplierParty'), 'cac:Party'), 'cac:PartyLegalEntity'), 'cbc:CompanyID');
+  assert.equal(legal.text, 'CN-1234567');
+  assert.equal(legal.attrs.schemeAgencyID, 'TL');
+  assert.equal(legal.attrs.schemeAgencyName, 'Dubai DET');
+
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { vat: '', pint_ae_tin: '1001234567' });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('A seller without a TRN can only export out-of-scope supplies'));
+  const osId = createAndPostInvoice(ctx, { lines: [makeInvoiceLine(ctx.db, ctx.co, { name: 'Outside scope', price_unit: 50, taxId: ctx.tax('Out of Scope') })] });
+  const seller = child(child(parseXml(buildPintAeXml(ctx.db, osId)), 'cac:AccountingSupplierParty'), 'cac:Party');
+  assert.equal(textOf(seller, 'cbc:EndpointID'), '1001234567');
+  assert.equal(textOf(seller, 'cac:PartyTaxScheme', 'cbc:CompanyID'), '1001234567');
+  assert.notEqual(textOf(seller, 'cac:PartyTaxScheme', 'cac:TaxScheme', 'cbc:ID'), 'VAT');
+});
+
+test('UAE-3 review 7/8/12: out-of-scope category survives sync; legacy taxes and later tax edits keep the posted classification', () => {
+  const ctx = setupUae();
+  const osTax = ctx.tax('Out of Scope');
+  assert.equal(read(ctx.db, 'account.tax', osTax).uae_tax_category, 'O');
+  const before = write(ctx.db, 'account.tax', osTax, { uae_tax_category: null });
+  const synced = applyDiff(before, diffDb(before, ctx.db), { author: 'test', isAdmin: true, allowed: null });
+  assert.equal(read(synced.db ?? synced, 'account.tax', osTax).uae_tax_category, 'O', 'Finding 7: the marker is a stored field');
+
+  // Finding 8: a tax installed before the marker existed is still recognised from its template label.
+  ctx.db = write(ctx.db, 'account.tax', osTax, { uae_tax_category: null });
+  const line = makeInvoiceLine(ctx.db, ctx.co, { name: 'Legacy scope', price_unit: 50, taxId: osTax });
+  const legacyId = createAndPostInvoice(ctx, { lines: [line] });
+  assert.equal(textOf(child(parseXml(buildPintAeXml(ctx.db, legacyId)), 'cac:InvoiceLine'), 'cac:Item', 'cac:ClassifiedTaxCategory', 'cbc:ID'), 'O');
+
+  // Finding 12: editing the tax record after posting does not change an issued invoice.
+  const stdId = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('5% DU'), { amount: 7 });
+  const cat = child(child(parseXml(buildPintAeXml(ctx.db, stdId)), 'cac:InvoiceLine'), 'cac:Item');
+  assert.equal(textOf(cat, 'cac:ClassifiedTaxCategory', 'cbc:ID'), 'S');
+  assert.equal(textOf(cat, 'cac:ClassifiedTaxCategory', 'cbc:Percent'), '5');
+});
+
+test('UAE-3 review 9: category VAT equals taxable amount times rate; the booked rounding stays in the payable amount', () => {
+  const ctx = setupUae();
+  const lines = [0.1, 0.1, 0.1].map((p, i) => stdLine(ctx, { name: `Tiny ${i}`, price_unit: p }));
+  const invId = createAndPostInvoice(ctx, { lines });
+  const root = parseXml(buildPintAeXml(ctx.db, invId));
+  const sub = child(child(root, 'cac:TaxTotal'), 'cac:TaxSubtotal');
+  const taxable = Number(textOf(sub, 'cbc:TaxableAmount'));
+  assert.equal(Number(textOf(sub, 'cbc:TaxAmount')), Math.round(taxable * 5) / 100);
+  const monetary = child(root, 'cac:LegalMonetaryTotal');
+  const booked = read(ctx.db, 'account.move', invId);
+  const payable = Number(textOf(monetary, 'cbc:PayableAmount'));
+  assert.equal(payable, Number(models['account.move'].fields.amount_total?.compute?.(booked, ctx.db) ?? payable));
+});
+
+test('UAE-3 review 15/16/17: unmapped units refuse, copies get their own identifier, Arabic covers every listed error', () => {
+  const ctx = setupUae();
+  const category = search(ctx.db, 'uom.category')[0];
+  const crate = create(ctx.db, 'uom.uom', { name: 'Crate', category_id: category.id, uom_type: 'bigger', ratio: 12, rounding: 1, active: true });
+  ctx.db = crate.db;
+  const invId = createAndPostInvoice(ctx, { lines: [stdLine(ctx, { uom_id: crate.id })] });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('Set the UN/ECE code of the unit of measure on line "Service"'));
+  ctx.db = write(ctx.db, 'uom.uom', crate.id, { unece_code: 'XCR' });
+  assert.equal(child(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:InvoiceLine'), 'cbc:InvoicedQuantity').attrs.unitCode, 'XCR');
+
+  const dlBtn = models['account.move'].form.buttons.find((b) => b.label === 'Download e-invoice XML');
+  const out = dlBtn.run(ctx.db, read(ctx.db, 'account.move', invId));
+  const issued = read(out.db, 'account.move', invId);
+  assert.ok(issued.pint_ae_uuid);
+  assert.equal(duplicateValues('account.move', issued, out.db).pint_ae_uuid, undefined);
+
+  const message = ['Unsupported or missing UAE tax on line "A"', 'Unsupported or missing UAE tax on line "B"'].join('\n');
+  const arabic = translate(message, 'ar').split('\n');
+  assert.equal(arabic.length, 2);
+  assert.ok(arabic.every((l) => !l.startsWith('Unsupported')));
 });

@@ -1,6 +1,6 @@
 // UAE (FTA) VAT: tax set and VAT201 tax grids, shared by the 'ae' chart template, 'ae_vat' return template, and PINT AE.
 import { read } from '../orm.js';
-import { lineTaxIds, taxRepartitionLines } from './taxes.js';
+import { resolveLineTaxes, taxRepartitionLines } from './taxes.js';
 
 /** PINT AE AETaxCat tax category codes (UNCL5305 subset). */
 export const UAE_TAX_CATEGORIES = {
@@ -60,20 +60,42 @@ const gridKeysForRepartition = (db, rows, type) => [...new Set(
 
 const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
+/** The posted tax snapshot of a line as tax evidence: the rate, rows and category it kept, not today's tax record. */
+function lineTaxEvidence(db, line, use) {
+  const components = resolveLineTaxes(line);
+  if (components.length !== 1) return null;
+  const c = components[0];
+  const live = c.tax_id != null ? read(db, 'account.tax', c.tax_id) : null;
+  return {
+    id: c.tax_id ?? null,
+    type_tax_use: live?.type_tax_use ?? use,
+    company_id: live?.company_id ?? null,
+    amount: Number(c.tax) || 0,
+    amount_type: c.tax_type ?? 'percent',
+    tax_exigibility: c.tax_cash_basis ? 'on_payment' : live?.tax_exigibility,
+    is_withholding_tax: Boolean(c.tax_is_withholding),
+    invoice_repartition_line_ids: c.invoice_repartition_line_ids ?? [],
+    refund_repartition_line_ids: c.refund_repartition_line_ids ?? [],
+    invoice_label: c.tax_invoice_label ?? '',
+    invoice_legal_notes: c.invoice_legal_notes ?? live?.invoice_legal_notes ?? '',
+    tax_exemption_reason_code: live?.tax_exemption_reason_code ?? '',
+    uae_tax_category: c.tax_uae_category ?? live?.uae_tax_category ?? null,
+  };
+}
+
+/** Category a grid-less UAE tax declares; taxes installed before the marker existed are recognised by their template label. */
+const declaredCategory = (tax, spec) => tax.uae_tax_category ?? (spec.label === 'Out of Scope' && tax.invoice_label === spec.label ? spec.taxCategory : null);
+
 /**
- * Derive the PINT AE tax category (`S`, `Z`, `E`, `O`, `AE`) from an `account.tax` record or invoice line
- * using UAE tax templates and VAT201 grid tags, never from user-typed tax names. Returns `null` when unsupported.
+ * Derive the PINT AE tax category (`S`, `Z`, `E`, `O`, `AE`) from an `account.tax` record or an invoice line's
+ * posted tax snapshot, using UAE tax templates and VAT201 grid tags, never from user-typed tax names.
+ * Returns `null` when unsupported.
  */
 export function uaeTaxCategory(db, taxOrLine, { side = 'invoice', use = 'sale', companyId = null } = {}) {
   if (!db || !taxOrLine) return null;
-  let tax = null;
-  if (Object.hasOwn(taxOrLine, 'type_tax_use') && Object.hasOwn(taxOrLine, 'amount')) {
-    tax = taxOrLine;
-  } else {
-    const ids = lineTaxIds(taxOrLine);
-    if (ids.length !== 1) return null;
-    tax = read(db, 'account.tax', ids[0]);
-  }
+  const tax = Object.hasOwn(taxOrLine, 'type_tax_use') && Object.hasOwn(taxOrLine, 'amount')
+    ? taxOrLine
+    : lineTaxEvidence(db, taxOrLine, use);
   if (!tax || tax.type_tax_use !== use) return null;
   if (companyId != null && tax.company_id != null && tax.company_id !== companyId) return null;
   if ((tax.amount_type ?? 'percent') !== 'percent' || tax.is_withholding_tax || tax.tax_exigibility === 'on_payment') {
@@ -92,7 +114,7 @@ export function uaeTaxCategory(db, taxOrLine, { side = 'invoice', use = 'sale', 
     if (specBaseKeys.length > 0 || specTaxKeys.length > 0) {
       return sameList(baseKeys, specBaseKeys) && sameList(taxKeys, specTaxKeys);
     }
-    return baseKeys.length === 0 && taxKeys.length === 0 && tax.uae_tax_category === spec.taxCategory;
+    return baseKeys.length === 0 && taxKeys.length === 0 && declaredCategory(tax, spec) === spec.taxCategory;
   });
   if (!matched) return null;
   return {

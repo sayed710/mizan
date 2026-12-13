@@ -87,6 +87,42 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'Seller TIN must be 10 digits starting with 1': 'يجب أن يتكون الرقم التعريفي الضريبي للبائع من 10 أرقام ويبدأ بالرقم 1',
+  'Seller registration type is missing': 'نوع تسجيل البائع مفقود',
+  'Seller trade license authority is missing': 'جهة إصدار الرخصة التجارية للبائع مفقودة',
+  'Customer e-invoicing endpoint must be 10 digits': 'يجب أن يتكون عنوان الفوترة الإلكترونية للعميل من 10 أرقام',
+  'Customer legal registration is missing': 'التسجيل القانوني للعميل مفقود',
+  'Set the credit note reason before exporting a PINT AE credit note': 'حدد سبب الإشعار الدائن قبل تصدير إشعار دائن PINT AE',
+  'Credit note must reference the original posted invoice of the same customer': 'يجب أن يشير الإشعار الدائن إلى الفاتورة الأصلية المرحّلة لنفس العميل',
+  'A seller without a TRN can only export out-of-scope supplies': 'البائع غير المسجل ضريبيًا يمكنه تصدير التوريدات خارج نطاق الضريبة فقط',
+  'Export delivery address needs street, city and country subdivision': 'عنوان التسليم للتصدير يحتاج إلى الشارع والمدينة والتقسيم الإداري للدولة',
+  'Export delivery address must be outside the UAE': 'يجب أن يكون عنوان التسليم للتصدير خارج الإمارات العربية المتحدة',
+  'Credit Note Reason (UAE)': 'سبب الإشعار الدائن (الإمارات)',
+  'Supply cancelled': 'إلغاء التوريد',
+  'Tax treatment changed with the nature of the supply': 'تغيّر المعاملة الضريبية بتغيّر طبيعة التوريد',
+  'Agreed consideration altered': 'تعديل المقابل المتفق عليه',
+  'Goods or services returned': 'إرجاع السلع أو الخدمات',
+  'Tax charged or applied in error': 'احتساب الضريبة أو تطبيقها بالخطأ',
+  'Volume discount': 'خصم الكمية',
+  'E-Invoice UUID': 'المعرّف الفريد للفاتورة الإلكترونية',
+  'E-Invoicing Endpoint (UAE)': 'عنوان الفوترة الإلكترونية (الإمارات)',
+  'UN/ECE Code': 'رمز UN/ECE',
+  'UN/ECE Recommendation 20 unit code used on electronic invoices': 'رمز الوحدة وفق توصية UN/ECE رقم 20 المستخدم في الفواتير الإلكترونية',
+  'Company Registry': 'السجل التجاري',
+  'Registration Type (UAE)': 'نوع التسجيل (الإمارات)',
+  'Commercial/Trade license': 'رخصة تجارية',
+  'Emirates ID': 'الهوية الإماراتية',
+  'Passport': 'جواز السفر',
+  'Cabinet decision': 'قرار مجلس الوزراء',
+  'Issuing Authority (UAE)': 'جهة الإصدار (الإمارات)',
+  'TIN (UAE)': 'الرقم التعريفي الضريبي (الإمارات)',
+  'UAE E-Invoicing': 'الفوترة الإلكترونية في الإمارات',
+  'UAE Tax Category': 'فئة ضريبة الإمارات',
+  'Standard rate': 'النسبة الأساسية',
+  'Zero rated': 'خاضع لنسبة الصفر',
+  'Exempt from tax': 'معفى من الضريبة',
+  'Outside the scope of tax': 'خارج نطاق الضريبة',
+  'VAT reverse charge': 'آلية الاحتساب العكسي لضريبة القيمة المضافة',
   'Inventory Closing Date': 'تاريخ إقفال المخزون',
   'Invalid inventory closing completion date': 'تاريخ إتمام إقفال المخزون غير صالح',
   'Inventory closing completion does not match the ledger': 'إتمام إقفال المخزون لا يطابق دفتر الأستاذ',
@@ -5300,12 +5336,14 @@ export function translate(s, langCode = lang, vars) {
   if (s == null) return '';
   let arabic = null;
   if (langCode === 'ar' && typeof s === 'string') {
-    arabic = translateSingle(s);
-    if (arabic == null && s.includes('\n')) {
+    // A list of messages translates line by line first, so one pattern cannot swallow its neighbours;
+    // a multiline text none of whose lines translates on its own falls back to the whole-text lookup.
+    if (s.includes('\n')) {
       const lines = s.split('\n');
       const translated = lines.map((line) => translateSingle(line) ?? line);
       if (translated.some((line, i) => line !== lines[i])) arabic = translated.join('\n');
     }
+    arabic ??= translateSingle(s);
   }
   const out = arabic ?? s;
   return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '') : out;

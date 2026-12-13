@@ -156,6 +156,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
     invoice_repartition_line_ids: invRepart,
     refund_repartition_line_ids: refRepart,
     ...(invoiceLabel ? { tax_invoice_label: invoiceLabel } : {}),
+    ...(tax.uae_tax_category ? { tax_uae_category: tax.uae_tax_category } : {}),
     ...(tax.tax_group_id != null ? { tax_group_id: tax.tax_group_id } : {}),
     ...(tax.include_base_amount ? { tax_include_base_amount: true } : {}),
     ...(tax.is_base_affected === false ? { tax_is_base_affected: false } : {}),
@@ -177,7 +178,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
 };
 
 /** Replace all snapshot fields when merging a newly selected tax into a line. */
-export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
+export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', tax_uae_category: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
 
 /** Distinct legal notes captured on taxable invoice lines and their tax components. */
 export function invoiceTaxLegalNotes(lines) {
@@ -308,6 +309,7 @@ export function resolveLineTaxes(l) {
       tax_is_withholding: !!l.tax_is_withholding,
       tax_name: l.tax_name || '',
       ...(l.tax_invoice_label ? { tax_invoice_label: l.tax_invoice_label } : {}),
+      ...(l.tax_uae_category ? { tax_uae_category: l.tax_uae_category } : {}),
       ...(l.tax_group_id != null ? { tax_group_id: l.tax_group_id } : {}),
       tax_include_base_amount: !!l.tax_include_base_amount,
       tax_is_base_affected: l.tax_is_base_affected !== false,
@@ -1092,6 +1094,8 @@ export const taxModels = {
         newLine: () => ({ fiscal_position_id: null, original_tax_ids: [] }),
       },
       invoice_label: { type: 'char', label: 'Label on Invoices' },
+      // PINT AE category the UAE tax template declares; only grid-less taxes (out of scope) depend on it.
+      uae_tax_category: { type: 'selection', label: 'UAE Tax Category', readonly: true, hidden: true, options: [['S', 'Standard rate'], ['Z', 'Zero rated'], ['E', 'Exempt from tax'], ['O', 'Outside the scope of tax'], ['AE', 'VAT reverse charge']] },
       invoice_legal_notes: { type: 'text', label: 'Legal Notes' },
       price_include_override: {
         type: 'selection',

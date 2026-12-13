@@ -144,6 +144,7 @@ export const uomModels = {
       ratio: { type: 'float', label: 'Reference Units', required: true },
       rounding: { type: 'float', label: 'Rounding', required: true },
       active: { type: 'boolean', label: 'Active' },
+      unece_code: { type: 'char', label: 'UN/ECE Code', help: 'UN/ECE Recommendation 20 unit code used on electronic invoices' },
     },
     defaults: () => ({ uom_type: 'reference', ratio: 1, rounding: 0.01, active: true }),
     guard: guardUom,
