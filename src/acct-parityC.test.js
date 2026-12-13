@@ -218,9 +218,14 @@ test('parity C2: deferred revenue monthly recognition dates, amounts, and lines 
     wantEntries,
     'C2 monthly recognition schedule',
   );
-  // Odoo's second deferral entry is the first monthly recognition entry; every monthly entry has the same lines.
-  assert.deepEqual(mizanLines(ctx, recognitionMoves[0].id), odooLines(BATCH_C.C2.second), 'C2 first monthly recognition lines');
-  assert.deepEqual(mizanLines(ctx, recognitionMoves[1].id), odooLines(BATCH_C.C2.second), 'C2 second monthly recognition lines');
+  // Every monthly recognition entry: deferred revenue debit and income credit of that month's fixture amount
+  // (Odoo's `second` lines, scaled to the month).
+  const monthly = BATCH_C.C2.second.reduce((sum, [, , d]) => sum + d, 0);
+  recognitionMoves.forEach((move, i) => {
+    const [date, amount] = wantEntries[i];
+    const want = BATCH_C.C2.second.map(([code, type, d, c]) => [code, type, d * amount / monthly, c * amount / monthly]);
+    assert.deepEqual(mizanLines(ctx, move.id), odooLines(want), `C2 recognition lines on ${date}`);
+  });
 });
 
 test('parity C3: next-year balance sheet reports prior-year profit as previous years earnings without closing entry', () => {
@@ -257,14 +262,14 @@ test('parity C4: bank statement line matched to outstanding receipt updates line
 
   const stLine = createStatementLine(ctx, '2026-01-25', 1140, 'A3 Receipt');
   assert.deepEqual(mizanLines(ctx, stLine.bank_move_id), odooLines(BATCH_C.C4.statement_before), 'C4 statement before');
+  assert.equal(read(ctx.db, 'account.bank.statement.line', stLine.id).state, 'to_check', 'C4 statement line open before matching');
 
   ctx.db = write(ctx.db, 'account.bank.statement.line', stLine.id, { payment_id: payment.id });
   ctx.db = matchPayment(ctx.db, read(ctx.db, 'account.bank.statement.line', stLine.id)).db;
-  assert.deepEqual(
-    mizanLines(ctx, read(ctx.db, 'account.bank.statement.line', stLine.id).bank_move_id),
-    odooLines(BATCH_C.C4.statement_after),
-    'C4 statement after',
-  );
+  const matched = read(ctx.db, 'account.bank.statement.line', stLine.id);
+  assert.equal(matched.state, 'reconciled', 'C4 statement line reconciled');
+  assert.equal(Number(matched.open_amount) || 0, 0, 'C4 statement line has nothing open');
+  assert.deepEqual(mizanLines(ctx, matched.bank_move_id), odooLines(BATCH_C.C4.statement_after), 'C4 statement after');
   assert.equal(statusInPayment(read(ctx.db, 'account.move', invId), ctx.db), BATCH_C.C4.invoice_A1_payment_state_after);
 });
 
@@ -285,13 +290,14 @@ test('parity C5: analytic distribution splits invoice and bill with rounding rem
 
 test('parity C6: seeded 15-day and 30-day follow-up levels match Odoo configuration fields', () => {
   const db = seed();
-  const levels = search(db, 'account.followup.level')
-    .sort((a, b) => a.delay - b.delay)
-    .map((l) => ({ delay: l.display_delay, timing: l.reminder_timing, send_email: l.send_email, send_sms: l.send_sms }));
+  const seeded = search(db, 'account.followup.level').sort((a, b) => a.delay - b.delay);
+  const levels = seeded.map((l) => ({ delay: l.display_delay, timing: l.reminder_timing, send_email: l.send_email, send_sms: l.send_sms }));
   const expected15And30 = BATCH_C.C6.followup_levels
     .slice(1)
     .map(({ delay, timing, send_email, send_sms }) => ({ delay, timing, send_email, send_sms }));
   assert.deepEqual(levels, expected15And30);
+  // The stored signed delay is what selects a level: Odoo's 'after' N days is +N.
+  assert.deepEqual(seeded.map((l) => Number(l.delay)), expected15And30.map(({ delay, timing }) => (timing === 'before' ? -delay : delay)));
 });
 
 test('parity C7: storable inventory flow matches Odoo net balances per role and invoice AR/income/COGS-expense', () => {
@@ -351,12 +357,19 @@ test('parity C7: storable inventory flow matches Odoo net balances per role and 
   });
   ctx.db = postMove(ctx.db, bill.id);
 
-  // Invoice AR, income, and COGS expense match Odoo; interim vs direct valuation is documented as a known difference.
-  const invByRole = Object.fromEntries(mizanLines(ctx, inv.id).map(([r, d, c]) => [r, [d, c]]));
-  assert.deepEqual(
-    { receivable: invByRole.receivable, income: invByRole.income, cogs: invByRole.cogs },
-    { receivable: [80, 0], income: [0, 80], cogs: [40, 0] },
-  );
+  // Each document's own postings. Receivable, income and COGS match Odoo's invoice; where Odoo posts the stock side
+  // straight to valuation (and nothing on receipt or delivery), Mizan goes through its stock interim account (known difference).
+  const pickingEntry = (pickingId) => {
+    const ids = [...new Set(search(ctx.db, 'stock.valuation.layer').filter((l) => l.picking_id === pickingId && l.move_id).map((l) => l.move_id))];
+    assert.equal(ids.length, 1, `one valuation entry for picking ${pickingId}`);
+    return ids[0];
+  };
+  assert.deepEqual(mizanLines(ctx, pickingEntry(inPick.id)), sorted([['stock_interim', 0, 40], ['stock_valuation', 40, 0]]), 'C7 receipt entry');
+  assert.deepEqual(mizanLines(ctx, pickingEntry(outPick.id)), sorted([['stock_interim', 40, 0], ['stock_valuation', 0, 40]]), 'C7 delivery entry');
+  const odooInvoice = odooLines(BATCH_C.C7.invoice).filter(([r]) => r !== 'stock_valuation');
+  assert.deepEqual(mizanLines(ctx, inv.id), sorted([...odooInvoice.map(([r, d, c]) => [r === 'expense' ? 'cogs' : r, d, c]), ['stock_interim', 0, 40]]), 'C7 invoice entry');
+  const odooBill = odooLines(BATCH_C.C7.vendor_bill_storable).filter(([r]) => r !== 'stock_valuation');
+  assert.deepEqual(mizanLines(ctx, bill.id), sorted([...odooBill, ['stock_interim', 40, 0]]), 'C7 vendor bill entry');
 
   // Net GL balance across all moves matches Odoo (receivable +80, income -80, expense/cogs +40, payable -40, stock_valuation 0).
   const net = {};
