@@ -8,7 +8,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { postMove } from './models/accounting.js';
-import { models } from './models/index.js';
+import { models, modelsForApps, redactForApps, writableModelsForApps } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { countryIdFor, stateIdFor } from './models/country.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -17,6 +17,7 @@ import { secureEntries } from './models/hash_chain.js';
 import { closeFiscalYear, reopenFiscalYear } from './models/closing.js';
 import { payOrder, startSession } from './models/pos.js';
 import { translate } from './i18n.js';
+import { generalLedger } from './models/reports.js';
 import { setupDom, find } from './test-support/dom.js';
 import {
   buildUaeAuditFile,
@@ -341,4 +342,82 @@ test('FAF review 15: CSV is the filing download and XML is not offered as an FTA
   const csv = fromCsv(uaeAuditFileToCsv(ctx.db, period(ctx)));
   assert.ok(csv.some((row) => row[0] === 'CompInfoStart'));
   assert.notEqual(translate('Application data export, not the FTA filing format', 'ar'), 'Application data export, not the FTA filing format');
+});
+
+// ---- Second review round ----
+
+test('FAF review 2.1: a foreign invoice whose tax item lacks the document amount rebuilds it from the booked amount', () => {
+  const ctx = uaeSetup();
+  const id = postDoc(ctx, 'out_invoice', ctx.p.custUS, '2026-01-10', [{ name: 'Sale', price_unit: 100, taxId: ctx.tax('sale', '5% DU') }], { currency_id: ctx.usd.id });
+  const move = read(ctx.db, 'account.move', id);
+  const legacy = rawMove(ctx.db, id, { line_ids: move.line_ids.map((l) => (l.tax_id != null && !l.tax_grid_base ? { ...l, amount_currency: undefined, currency_id: undefined } : l)) });
+  const fresh = buildUaeAuditFile(ctx.db, period(ctx)).supplyListing.find((r) => r.TransactionID === String(id));
+  const rebuilt = buildUaeAuditFile(legacy, period(ctx)).supplyListing.find((r) => r.TransactionID === String(id));
+  assert.equal(fresh.VATFCY, 5);
+  assert.equal(rebuilt.VATFCY, 5, 'a missing document amount is not a booked zero');
+});
+
+test('FAF review 2.2: a retail entry posted through a foreign-currency journal still lists in the company currency', () => {
+  let db = seed();
+  db = write(db, 'res.company', 1, { tax_return_template: 'ae_vat' });
+  const aed = db.records['res.currency'].find((c) => c.name === 'AED');
+  db = write(db, 'res.currency', aed.id, { active: true, rate_ids: [{ date: '2026-01-01', rate: 4 }] });
+  const cash = search(db, 'pos.payment.method').find((m) => m.type === 'cash' && (m.company_id ?? 1) === 1);
+  const cfg = search(db, 'pos.config').find((c) => (c.company_id ?? 1) === 1);
+  db = startSession(db, 0, cfg.id).db;
+  const paid = payOrder(db, { lines: [{ product_id: 5, qty: 1, price_unit: 100, tax: 5 }], method: cash.id, config_id: cfg.id });
+  const entryId = read(paid.db, 'pos.order', paid.id).accounting_entries[0].move_id;
+  const foreignJournal = rawMove(paid.db, entryId, { currency_id: aed.id });
+  const row = buildUaeAuditFile(foreignJournal, { from: '2000-01-01', to: '2100-01-01', company_id: 1 }).supplyListing.find((r) => String(r.InvoiceNo).startsWith('POS/'));
+  assert.equal(row.FCYCode, 'USD');
+  assert.equal(row.SupplyFCY, 100);
+});
+
+test('FAF review 2.3: Accounting users read a trimmed copy of retail orders for the audit file and cannot write them', () => {
+  const db = seed();
+  const visible = redactForApps(db, ['accounting']);
+  assert.ok(modelsForApps(['accounting']).has('pos.order'));
+  assert.equal(writableModelsForApps(['accounting']).has('pos.order'), false);
+  for (const order of visible.records['pos.order'] ?? []) {
+    assert.deepEqual(Object.keys(order).filter((k) => !['id', 'name', 'company_id', 'partner_id', 'refund_of', 'state', 'date_order', 'accounting_entries', 'lines'].includes(k)), []);
+  }
+  assert.ok(writableModelsForApps(['pos']).has('pos.order'), 'Point of Sale users keep full access');
+});
+
+test('FAF review 2.4: a charge and a deduction under one tax with a mixed early-payment discount keep their own VAT', () => {
+  const ctx = uaeSetup();
+  const term = create(ctx.db, 'account.payment.term', { name: '2% 10 days', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed' });
+  ctx.db = term.db;
+  const id = postDoc(ctx, 'out_invoice', ctx.p.custAE, '2026-01-10', [
+    { name: 'Charge', price_unit: 1000, taxId: ctx.tax('sale', '5% DU') },
+    { name: 'Deduction', price_unit: -400, taxId: ctx.tax('sale', '5% DU') },
+  ], { invoice_payment_term_id: term.id });
+  const rows = buildUaeAuditFile(ctx.db, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
+  assert.deepEqual(rows.map((r) => r.VATValueAED), [49, -19.6], 'each line VAT is 5% of its base scaled by the 2% discount');
+});
+
+test('FAF review 2.5: ledger balances and totals keep the books currency precision', () => {
+  const ctx = uaeSetup();
+  const id = postDoc(ctx, 'out_invoice', ctx.p.custAE, '2026-01-10', [{ name: 'Sale', price_unit: 100, taxId: ctx.tax('sale', '5% DU') }]);
+  const move = read(ctx.db, 'account.move', id);
+  // Books in a three-decimal currency: the dirham here takes a 0.001 rounding step.
+  const precise = { ...ctx.db, records: { ...ctx.db.records, 'res.currency': ctx.db.records['res.currency'].map((c) => (c.id === ctx.aed.id ? { ...c, rounding: 0.001 } : c)) } };
+  const threeDp = rawMove(precise, id, { line_ids: move.line_ids.map((l) => ({ ...l, debit: l.debit ? Number(l.debit) + 0.004 : 0, credit: l.credit ? Number(l.credit) + 0.004 / 2 : 0 })) });
+  const gl = generalLedger(threeDp, { from: '2026-01-01', to: '2026-01-31', company_id: ctx.co, reviewMode: 'posted', currency: read(threeDp, 'res.currency', ctx.aed.id) });
+  const lines = gl.rows.flatMap((r) => r.lines);
+  assert.equal(gl.totals.debit, Math.round(lines.reduce((s, l) => s + l.debit, 0) * 1000) / 1000);
+  assert.equal(gl.totals.credit, Math.round(lines.reduce((s, l) => s + l.credit, 0) * 1000) / 1000);
+  const last = lines.at(-1);
+  assert.equal(last.balance, Math.round(last.balance * 1000) / 1000, 'balances round at the books precision');
+});
+
+test('FAF review 2.6: ledger rows tell invoices from credit notes for sales and purchases', () => {
+  const ctx = uaeSetup();
+  const sale = postDoc(ctx, 'out_invoice', ctx.p.custAE, '2026-01-10', [{ name: 'Sale', price_unit: 100, taxId: ctx.tax('sale', '5% DU') }]);
+  const saleCn = postDoc(ctx, 'out_refund', ctx.p.custAE, '2026-01-11', [{ name: 'Sale CN', price_unit: 10, taxId: ctx.tax('sale', '5% DU') }]);
+  const bill = postDoc(ctx, 'in_invoice', ctx.p.vendAE, '2026-01-12', [{ name: 'Bill', price_unit: 100, taxId: ctx.tax('purchase', '5%') }]);
+  const billCn = postDoc(ctx, 'in_refund', ctx.p.vendAE, '2026-01-13', [{ name: 'Bill CN', price_unit: 10, taxId: ctx.tax('purchase', '5%') }]);
+  const gl = buildUaeAuditFile(ctx.db, period(ctx)).generalLedger;
+  const typeOf = (id) => gl.find((r) => r.TransactionID === String(id)).SourceType;
+  assert.deepEqual([sale, saleCn, bill, billCn].map(typeOf), ['AR', 'AR Credit Note', 'AP', 'AP Credit Note']);
 });

@@ -943,11 +943,15 @@ export function menuModelsForApps(appIds) {
 }
 
 /** Models a user restricted to `appIds` may write: the readable ones, minus accounting, HR and company records their apps don't show. */
+/** Retail orders Accounting reads (never writes) for the FTA audit file, trimmed to what that file reports. */
+const ACCOUNTING_AUDIT_READS = { 'pos.order': ['id', 'name', 'company_id', 'partner_id', 'refund_of', 'state', 'date_order', 'accounting_entries', 'lines'] };
+const auditReadOnly = (appIds, model) => appIds.includes('accounting') && Object.hasOwn(ACCOUNTING_AUDIT_READS, model) && !menuModelsForApps(appIds).has(model);
+
 export function writableModelsForApps(appIds) {
   const base = menuModelsForApps(appIds);
   if (base.has('account.online.link')) base.add('account.online.account');
   const owned = new Set(appIds.flatMap((id) => OWNED_PROTECTED[id] ?? []));
-  return new Set([...modelsForApps(appIds)].filter((m) => (m !== 'mail.activity.type' || appIds.includes('settings')) && (base.has(m) || owned.has(m) || !PROTECTED.includes(m))));
+  return new Set([...modelsForApps(appIds)].filter((m) => !auditReadOnly(appIds, m) && (m !== 'mail.activity.type' || appIds.includes('settings')) && (base.has(m) || owned.has(m) || !PROTECTED.includes(m))));
 }
 
 /**
@@ -1006,6 +1010,10 @@ export function redactForApps(db, appIds, login = null) {
       return redacted;
     }) };
   }
+  for (const [model, keep] of Object.entries(ACCOUNTING_AUDIT_READS)) {
+    if (!appIds || !auditReadOnly(appIds, model) || !records[model]) continue;
+    records = { ...records, [model]: records[model].map((r) => Object.fromEntries(keep.filter((k) => Object.hasOwn(r, k)).map((k) => [k, r[k]]))) };
+  }
   if (appIds && !appIds.includes('sms') && appIds.includes('accounting')) {
     if (records['sms.campaign']) {
       const campaigns = records['sms.campaign'].filter((c) => Boolean(c.followup_sms));
@@ -1033,6 +1041,7 @@ export function modelsForApps(appIds) {
   if (appIds.includes('accounting')) {
     out.add('sms.campaign');
     out.add('sms.trace');
+    for (const m of Object.keys(ACCOUNTING_AUDIT_READS)) out.add(m);
   }
   for (const id of appIds) for (const m of OWNED_PROTECTED[id] ?? []) out.add(m);
   for (const m of base) {

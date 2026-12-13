@@ -11,6 +11,7 @@ import { computeLineTaxes, isSectionOrNote, lineTaxIds, mapAccount, taxRepartiti
 import { invoiceConversionDate, invoiceCurrencyRate, moveToCompany } from './ledger.js';
 import { generalLedger } from './reports.js';
 import { UAE_TAX_SPECS } from './uaeTaxes.js';
+import { mixedDiscountFactor } from './terms.js';
 
 export const PRODUCT_VERSION = 'Mizan 0.1.0';
 export const FAF_VERSION = 'FAFv1.0.0';
@@ -315,6 +316,7 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
     });
   }
 
+  const rate = invoiceCurrencyRate(db, move);
   // Booked VAT totals per tax from posted journal items, excluding negative reverse-charge output offsets.
   const bookedTax = new Map();
   for (const tl of move.line_ids ?? []) {
@@ -323,9 +325,10 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
     const cc = isSale
       ? (Number(tl.credit) || 0) - (Number(tl.debit) || 0)
       : (Number(tl.debit) || 0) - (Number(tl.credit) || 0);
+    // Older entries may lack the document-currency amount: rebuild it from the booked amount at the invoice's own rate.
     const dc = !isForeign ? cc : (tl.currency_id === docCurrency.id && tl.amount_currency != null
       ? (isSale ? -(Number(tl.amount_currency) || 0) : (Number(tl.amount_currency) || 0))
-      : 0);
+      : roundCurrency(cc * rate, docCurrency));
     const key = taxBucketKey(tl.tax_id ?? null, tl.tax_name ?? '');
     const prev = bookedTax.get(key) ?? { cc: 0, dc: 0 };
     bookedTax.set(key, {
@@ -335,17 +338,19 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
   }
 
   // Signed per-line VAT contributions, so shared tax journal items allocate across lines without losing offsets.
+  // Posting scales every line's VAT by the mixed early-payment discount, so the contributions do too.
+  const term = move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null;
+  const discountFactor = mixedDiscountFactor(term);
   const taxContributors = new Map();
   for (const [rowIdx, spec] of lineSpecs.entries()) {
     for (const t of spec.computed.taxes) {
       if ((Number(t.amount) || 0) === 0) continue;
       const key = taxBucketKey(t.tax_id ?? null, t.tax_name ?? '');
       if (!taxContributors.has(key)) taxContributors.set(key, []);
-      taxContributors.get(key).push({ rowIdx, doc: sign * (Number(t.amount) || 0) });
+      taxContributors.get(key).push({ rowIdx, doc: sign * (Number(t.amount) || 0) * discountFactor });
     }
   }
 
-  const rate = invoiceCurrencyRate(db, move);
   const vatCcPerLine = new Array(lineSpecs.length).fill(0);
   const vatDcPerLine = new Array(lineSpecs.length).fill(0);
   for (const [key, contributors] of taxContributors.entries()) {
@@ -442,6 +447,8 @@ function posSupplyMoves(db, companyId, from, to) {
     moves.push({
       ...entry,
       move_type: order.refund_of ? 'out_refund' : 'out_invoice',
+      // Retail checkout prices and posts in the company currency, whatever the journal's own currency.
+      currency_id: null,
       partner_id: order.partner_id ?? entry.partner_id ?? null,
       name: order.name || entry.name,
       ref: '',
@@ -454,8 +461,11 @@ function posSupplyMoves(db, companyId, from, to) {
 
 function glSourceType(db, move) {
   if (!move) return 'GL';
-  if (['out_invoice', 'out_refund'].includes(move.move_type)) return 'AR';
-  if (['in_invoice', 'in_refund'].includes(move.move_type)) return 'AP';
+  // SourceType is the transaction type; credit notes stay distinguishable from the invoices they cancel.
+  if (move.move_type === 'out_invoice') return 'AR';
+  if (move.move_type === 'out_refund') return 'AR Credit Note';
+  if (move.move_type === 'in_invoice') return 'AP';
+  if (move.move_type === 'in_refund') return 'AP Credit Note';
   const journal = move.journal_id ? read(db, 'account.journal', move.journal_id) : null;
   if (['bank', 'cash', 'credit'].includes(journal?.type)) return 'Cash';
   return 'GL';
@@ -544,7 +554,7 @@ export function buildUaeAuditFile(reportDb, periodOrRet = {}, options = {}) {
     ? db
     : { ...db, settings: { ...db.settings, current_company_id: companyId } };
   // Year-end closing and reopening entries are real movements of the period, so the file keeps them.
-  const gl = generalLedger(scopedDb, { from, to, company_id: companyId, reviewMode: 'posted', includeClosing: true });
+  const gl = generalLedger(scopedDb, { from, to, company_id: companyId, reviewMode: 'posted', includeClosing: true, currency: companyCurrency });
   const movesById = new Map((db.records?.['account.move'] ?? []).map((m) => [m.id, m]));
   const generalLedgerRows = [];
   for (const accRow of gl.rows) {
