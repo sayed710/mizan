@@ -652,7 +652,8 @@ export const salesModels = {
         {
           // Done quantities below the demand ask whether the rest becomes a backorder (Odoo's backorder wizard).
           label: 'Validate', primary: true, when: (r) => ['ready', 'waiting'].includes(r.state),
-          run: (db, r) => {
+          // The server replays a synced validation on the client's date, so both value it at the same rate.
+          run: (db, r, _answers, { date = today() } = {}) => {
             const previousCompany = getActiveCompany();
             if (previousCompany && previousCompany !== (r.company_id ?? 1)) throw new Error('Transfer is not accessible in this company');
             setActiveCompany(r.company_id ?? 1);
@@ -663,7 +664,7 @@ export const salesModels = {
               if (over) throw new Error(over);
               const partial = (r.move_ids ?? []).some((l) => l.quantity != null && l.quantity !== '' && Number(l.quantity) < Number(l.qty));
               const backorder = !partial || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
-              const out = validatePicking(db, r, { backorder, apply: (d, p, sign) => {
+              const out = validatePicking(db, r, { backorder, date, apply: (d, p, sign) => {
                 const original = p.return_of ? read(d, 'stock.picking', p.return_of) : null;
                 if (p.picking_type === 'dropship') {
                   let nextD = d;
@@ -686,7 +687,7 @@ export const salesModels = {
                 }
                 const po = read(d, 'purchase.order', p.purchase_id) || search(d, 'purchase.order').find((o) => o.name === p.origin);
                 // Receipts are valued in the receiving company's currency, so a foreign purchase price is converted at the receipt date.
-                const poRate = po ? rateAt(d, po.currency_id, today(), po.company_id) : 1;
+                const poRate = po ? rateAt(d, po.currency_id, date, po.company_id) : 1;
                 const purchase = (po?.order_line ?? []).map((l) => {
                   const product = read(d, 'product', l.product_id);
                   const stock = product?.uom_id ?? uomForLegacy(d, product?.uom ?? 'unit')?.id;
@@ -730,7 +731,7 @@ export const salesModels = {
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
                   return { ...m, unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
                 });
-                return moveValued(applyLots(d, p, sign || 0), lines, sign, { reference: p.name, pickingId: p.id,
+                return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
                   stockLine: { location_id: sign > 0 ? p.location_dest_id : p.location_id, company_id: p.company_id } });
               } });
               let next = out.db;
