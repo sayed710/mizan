@@ -157,6 +157,8 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
     refund_repartition_line_ids: refRepart,
     ...(invoiceLabel ? { tax_invoice_label: invoiceLabel } : {}),
     ...(tax.uae_tax_category ? { tax_uae_category: tax.uae_tax_category } : {}),
+    ...(tax.eta_tax_type ? { tax_eta_type: tax.eta_tax_type } : {}),
+    ...(tax.eta_sub_type ? { tax_eta_subtype: tax.eta_sub_type } : {}),
     ...(tax.tax_group_id != null ? { tax_group_id: tax.tax_group_id } : {}),
     ...(tax.include_base_amount ? { tax_include_base_amount: true } : {}),
     ...(tax.is_base_affected === false ? { tax_is_base_affected: false } : {}),
@@ -178,7 +180,13 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
 };
 
 /** Replace all snapshot fields when merging a newly selected tax into a line. */
-export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', tax_uae_category: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
+/** ETA codes only matter for taxes of Egyptian companies (Egypt chart or Egypt VAT return). */
+const notEgyptTax = (r, db) => {
+  const company = db ? read(db, 'res.company', r?.company_id ?? db.settings?.current_company_id ?? 1) : null;
+  return !(company?.chart_template === 'eg' || company?.tax_return_template === 'eg_vat');
+};
+
+export const replaceTaxSnapshot = (snapshot) => ({ tax_breakdown: [], tax_include_base_amount: false, tax_is_base_affected: true, tax_is_withholding: false, tax_sequence: 1, tax_invoice_label: '', tax_uae_category: '', tax_eta_type: '', tax_eta_subtype: '', invoice_legal_notes: '', tax_group_id: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [], ...snapshot });
 
 /** Distinct legal notes captured on taxable invoice lines and their tax components. */
 export function invoiceTaxLegalNotes(lines) {
@@ -310,6 +318,8 @@ export function resolveLineTaxes(l) {
       tax_name: l.tax_name || '',
       ...(l.tax_invoice_label ? { tax_invoice_label: l.tax_invoice_label } : {}),
       ...(l.tax_uae_category ? { tax_uae_category: l.tax_uae_category } : {}),
+      ...(l.tax_eta_type ? { tax_eta_type: l.tax_eta_type } : {}),
+      ...(l.tax_eta_subtype ? { tax_eta_subtype: l.tax_eta_subtype } : {}),
       ...(l.tax_group_id != null ? { tax_group_id: l.tax_group_id } : {}),
       tax_include_base_amount: !!l.tax_include_base_amount,
       tax_is_base_affected: l.tax_is_base_affected !== false,
@@ -1096,6 +1106,9 @@ export const taxModels = {
       invoice_label: { type: 'char', label: 'Label on Invoices' },
       // PINT AE category the UAE tax template declares; only grid-less taxes (out of scope) depend on it.
       uae_tax_category: { type: 'selection', label: 'UAE Tax Category', readonly: true, hidden: true, options: [['S', 'Standard rate'], ['Z', 'Zero rated'], ['E', 'Exempt from tax'], ['O', 'Outside the scope of tax'], ['AE', 'VAT reverse charge']] },
+      // Egyptian Tax Authority e-invoice tax type and subtype (SDK codes), copied onto posted lines.
+      eta_tax_type: { type: 'selection', label: 'ETA Tax Type', optional: 'hide', hideWhen: notEgyptTax, options: [['T1', 'Value added tax'], ['T2', 'Table tax (percentage)'], ['T3', 'Table tax (fixed amount)'], ['T4', 'Withholding tax (WHT)'], ['T5', 'Stamping tax (percentage)'], ['T6', 'Stamping tax (amount)'], ['T7', 'Entertainment tax'], ['T8', 'Resource development fee'], ['T9', 'Service charges'], ['T10', 'Municipality fees'], ['T11', 'Medical insurance fee'], ['T12', 'Other fees']] },
+      eta_sub_type: { type: 'char', label: 'ETA Tax Subtype', optional: 'hide', hideWhen: notEgyptTax, help: 'SDK subtype code, e.g. V009 for general item sales or V001 for exports' },
       invoice_legal_notes: { type: 'text', label: 'Legal Notes' },
       price_include_override: {
         type: 'selection',
@@ -1269,7 +1282,7 @@ export const taxModels = {
         {
           label: 'Advanced Options',
           groups: [
-            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id', 'withholding_sequence_prefix', 'withholding_sequence_next_number'],
+            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id', 'withholding_sequence_prefix', 'withholding_sequence_next_number', 'eta_tax_type', 'eta_sub_type'],
             ['price_include_override', 'include_base_amount', 'is_base_affected', 'active', 'tax_exigibility', 'cash_basis_transition_account_id'],
           ],
         },

@@ -10,7 +10,7 @@ const { t } = await import('./i18n.js');
 const { models, apps, APP_INFO } = await import('./models/index.js');
 
 // Product and platform names stay in their original spelling.
-const BRANDS = new Set(['Amazon', 'Noon', 'Shopee', 'Lazada', 'TikTok Shop', 'Jumia', 'Facebook', 'Instagram', 'X', 'YouTube']);
+const BRANDS = new Set(['Amazon', 'Noon', 'Shopee', 'Lazada', 'TikTok Shop', 'Jumia', 'Facebook', 'Instagram', 'X', 'YouTube', 'GS1', 'EGS']);
 
 const list = (x) => (Array.isArray(x) ? x : []);
 function uiStrings() {

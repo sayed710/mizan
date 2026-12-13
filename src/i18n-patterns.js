@@ -253,6 +253,14 @@ const patterns = {
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
   'Set the UN/ECE code of the unit of measure on line "{1}"': 'حدد رمز UN/ECE لوحدة القياس في البند "{1}"',
   'Unsupported or missing UAE tax on line "{1}"': 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "{1}"',
+  'Cannot export to ETA:\n{1}': 'تعذر التصدير لمصلحة الضرائب:\n{1}',
+  'Set the Tax ID of {1}': 'حدد الرقم الضريبي لـ {1}',
+  'Set the ETA tax type of tax {1} (line {2})': 'حدد نوع الضريبة لدى مصلحة الضرائب للضريبة {1} (البند {2})',
+  'Set a VAT subtype (V001 to V010) on tax {1}': 'حدد نوعاً فرعياً لضريبة القيمة المضافة (V001 إلى V010) للضريبة {1}',
+  'Set the ETA item type and code of the product on line {1}': 'حدد نوع وكود الصنف لدى مصلحة الضرائب لمنتج البند {1}',
+  'Set the UN/ECE code of the unit on line {1}': 'حدد رمز UN/ECE لوحدة البند {1}',
+  'Line {1} needs a positive quantity': 'البند {1} يحتاج كمية موجبة',
+  'Line {1} cannot be discounted 100% on an ETA invoice': 'لا يمكن خصم البند {1} بنسبة 100% في فاتورة مصلحة الضرائب',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

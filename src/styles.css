@@ -384,7 +384,7 @@ html[dir='rtl'] .toggle-switch:checked::before { transform: translateX(-14px); }
 .lines th, .lines td { padding: 6px; border-bottom: 1px solid var(--border); text-align: start; }
 .lines .num { text-align: end; white-space: nowrap; }
 .total { display: flex; justify-content: flex-end; gap: 12px; font-size: 16px; margin-top: 14px; }
-.alert { background: #fdecea; color: var(--danger); border: 1px solid #f5c2bd; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; }
+.alert { background: #fdecea; color: var(--danger); border: 1px solid #f5c2bd; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; white-space: pre-line; }
 .alert-danger { background: #fdecea; color: var(--danger); border-color: #f5c2bd; }
 .alert-warning { background: #fff4e5; color: #8a5300; border-color: #f5d29a; }
 .alert-info { background: #e8f1ff; color: #1d4ed8; border-color: #bfdbfe; }

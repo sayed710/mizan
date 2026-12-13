@@ -22,6 +22,12 @@ import { productProperty } from './productconfig-helpers.js';
 import { documentCurrency, roundCurrency } from '../money.js';
 import { priceFor } from './pricelist.js';
 
+/** ETA item codes only matter for products of Egyptian companies (Egypt chart or Egypt VAT return). */
+const notEgyptProduct = (r, db) => {
+  const company = db ? read(db, 'res.company', r?.company_id ?? db.settings?.current_company_id ?? 1) : null;
+  return !(company?.chart_template === 'eg' || company?.tax_return_template === 'eg_vat');
+};
+
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
 /** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
@@ -760,6 +766,9 @@ export const salesModels = {
     fields: {
       name: { type: 'char', label: 'Product Name', required: true },
       default_code: { type: 'char', label: 'Internal Reference', optional: 'show' },
+      // Egyptian Tax Authority item coding: GS1 barcode or the company's registered EGS code.
+      eta_item_type: { type: 'selection', label: 'ETA Item Type', optional: 'hide', options: [['GS1', 'GS1'], ['EGS', 'EGS']], hideWhen: notEgyptProduct },
+      eta_item_code: { type: 'char', label: 'ETA Item Code', optional: 'hide', hideWhen: notEgyptProduct },
       barcode: { type: 'char', label: 'Barcode', optional: 'hide', hideWhen: (r) => ['service', 'combo'].includes(r?.type) },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, optional: 'hide', placeholder: 'Visible to all' },
       is_favorite: { type: 'boolean', label: 'Favorite', widget: 'boolean_favorite' },
@@ -896,7 +905,7 @@ export const salesModels = {
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
       groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
-      tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }] }, { label: 'Internal Notes', fields: ['description'] }],
+      tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },
   },
