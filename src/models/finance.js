@@ -1364,15 +1364,119 @@ function securedMoveRule(before, after) {
 }
 
 const ETA_UUID_RE = /^[A-Z0-9]{26}$/;
-/** ETA acceptance IDs: valid format on posted customer documents, changed or cleared only by managers, and the accepted document stays posted. */
+export const ETA_STATES = new Set(['submitting', 'submitted', 'valid', 'invalid', 'rejected', 'cancelled', 'unknown']);
+export const ETA_LOCKED_STATES = new Set(['submitting', 'submitted', 'valid', 'unknown']);
+export const ETA_REOPEN_STATES = new Set(['invalid', 'rejected', 'cancelled']);
+const ETA_PROTECTED_FIELDS = ['eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_error', 'eta_env', 'eta_attempt_id', 'eta_attempt_meta'];
+const ETA_UUID_REQUIRED_STATES = new Set(['submitted', 'valid', 'invalid', 'cancelled']);
+const ETA_NO_UUID_STATES = new Set(['submitting', 'unknown']);
+const ETA_ATTEMPT_STATES = new Set(['submitting', 'unknown']);
+// Explicit ETA state transitions allowed for server actions and accounting managers; anything outside this map is refused for everyone.
+const ALLOWED_ETA_TRANSITIONS = {
+  '': new Set(['', 'submitting']),
+  submitting: new Set(['submitting', 'submitted', 'rejected', 'unknown', '']),
+  unknown: new Set(['unknown', 'submitted', 'valid', 'invalid', 'rejected', 'cancelled', '']),
+  submitted: new Set(['submitted', 'valid', 'invalid', 'rejected', 'cancelled', '']),
+  valid: new Set(['valid', 'invalid', 'rejected', 'cancelled', '']),
+  invalid: new Set(['invalid', 'valid', 'rejected', 'cancelled', 'submitting', '']),
+  rejected: new Set(['rejected', 'valid', 'invalid', 'cancelled', 'submitting', '']),
+  cancelled: new Set(['cancelled', 'valid', 'invalid', 'rejected', 'submitting', '']),
+};
+const ETA_CUTOVER_FROM = new Set(['unknown', 'submitted', 'valid']);
+
+function parseEtaPriorSnapshot(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed?.priorSnapshot && typeof parsed.priorSnapshot === 'object' ? parsed.priorSnapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Explicit ETA filing state machine:
+ * - Nobody: reset locked filings (submitting/submitted/valid/unknown/legacy UUID) to draft; write invalid state/UUID or mismatched state+IDs; transition outside ALLOWED_ETA_TRANSITIONS.
+ * - Non-manager: only set first manual UUID (when no prior ETA metadata exists), or reset unlocked filings (rejected/invalid/cancelled/residual) to draft while clearing all ETA fields.
+ * - Server / Accounting Manager: transitions listed in ALLOWED_ETA_TRANSITIONS (plus cutover -> submitting when eta_env changes, and pre-POST restore from submitting -> priorSnapshot).
+ */
 function etaAcceptanceRule(before, after, ctx) {
-  const was = before?.eta_uuid || '';
-  const now = after.eta_uuid || '';
-  if (was && now && before.state === 'posted' && after.state !== 'posted') return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
-  if (was === now) return (before?.eta_accepted_parties ?? null) === (after.eta_accepted_parties ?? null) ? null : 'The accepted ETA parties change only with the ETA UUID';
+  const empty = (v) => v == null || v === '';
+  const was = String(before?.eta_uuid ?? '').trim();
+  const now = String(after.eta_uuid ?? '').trim();
+  const wasState = String(before?.eta_state ?? '').trim();
+  const nowState = String(after.eta_state ?? '').trim();
+  const same = (f) => (before?.[f] ?? null) === (after[f] ?? null);
+  const protectedChanged = ETA_PROTECTED_FIELDS.some((f) => !same(f));
+  const hasServerMeta = (rec) => Boolean(
+    rec && (rec.eta_state || !empty(rec.eta_long_id) || !empty(rec.eta_submission_uuid) || !empty(rec.eta_error) || !empty(rec.eta_env) || !empty(rec.eta_attempt_id) || !empty(rec.eta_attempt_meta)),
+  );
+  const hasAnyEtaMeta = (rec) => Boolean(rec && (!empty(rec.eta_uuid) || !empty(rec.eta_accepted_parties) || hasServerMeta(rec)));
+
+  if (before?.state === 'posted' && after.state !== 'posted' && (ETA_LOCKED_STATES.has(wasState) || (!wasState && was))) {
+    return 'Documents accepted by ETA cannot be reset to draft; issue a credit note instead';
+  }
+  if (nowState && !ETA_STATES.has(nowState)) return 'Invalid ETA submission status';
   if (now && !ETA_UUID_RE.test(now)) return 'The ETA UUID must be 26 uppercase letters and digits';
-  if (now && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) return 'Only posted customer invoices and credit notes record ETA acceptance';
-  if (was && !isAccountingManager(ctx)) return 'Only accounting managers can change or clear an ETA UUID';
+  if ((now || nowState || hasAnyEtaMeta(after)) && (after.state !== 'posted' || !['out_invoice', 'out_refund'].includes(after.move_type))) {
+    return 'Only posted customer invoices and credit notes record ETA acceptance';
+  }
+
+  const etaChanged = was !== now || wasState !== nowState || protectedChanged || !same('eta_accepted_parties');
+  if (!etaChanged) return null;
+
+  // Resetting an unlocked invoice (rejected/invalid/cancelled or residual empty state) clears all ETA metadata atomically.
+  const isUnlockedReset = before?.state === 'posted' && after.state === 'draft'
+    && (ETA_REOPEN_STATES.has(wasState) || (!wasState && !was))
+    && !hasAnyEtaMeta(after);
+  if (isUnlockedReset) return null;
+
+  if (!isAccountingManager(ctx)) {
+    if (protectedChanged) return 'ETA status, errors, and identifiers change only with the ETA UUID via the server or accounting managers';
+    if (hasServerMeta(before) && (was !== now || !same('eta_accepted_parties'))) {
+      return 'Only accounting managers can change or clear an ETA UUID';
+    }
+    if (was === now && !same('eta_accepted_parties')) return 'The accepted ETA parties change only with the ETA UUID';
+    if (was && was !== now) return 'Only accounting managers can change or clear an ETA UUID';
+    return null;
+  }
+
+  if (ETA_UUID_REQUIRED_STATES.has(nowState) && !now) {
+    return 'An ETA UUID is required for this ETA status';
+  }
+  if (ETA_NO_UUID_STATES.has(nowState) && now) {
+    return 'In-flight or pending reconciliation ETA filings cannot carry an ETA UUID';
+  }
+  if (ETA_ATTEMPT_STATES.has(nowState) && empty(after.eta_attempt_id)) {
+    return 'In-flight or pending reconciliation ETA filings require an attempt ID';
+  }
+  if (!ETA_ATTEMPT_STATES.has(nowState) && !empty(after.eta_attempt_id)) {
+    return 'An ETA attempt ID is only valid while submitting or pending reconciliation';
+  }
+  if (nowState === 'submitting' && empty(after.eta_env)) {
+    return 'An ETA environment is required while submitting';
+  }
+
+  // Legacy manual entries (no server status) cannot carry or leave dangling server metadata.
+  if (!nowState) {
+    if (wasState) {
+      return !hasAnyEtaMeta(after) ? null : 'ETA metadata cannot remain without an ETA status';
+    }
+    if (!same('eta_long_id') || !same('eta_submission_uuid') || !same('eta_error') || !same('eta_env') || !same('eta_attempt_id') || !same('eta_attempt_meta')) {
+      return 'ETA status, errors, and identifiers change only with the ETA UUID via the server or accounting managers';
+    }
+    if (was === now && !same('eta_accepted_parties')) return 'The accepted ETA parties change only with the ETA UUID';
+    return null;
+  }
+
+  const isCutover = ETA_CUTOVER_FROM.has(wasState) && nowState === 'submitting'
+    && !empty(before?.eta_env) && String(after.eta_env ?? '').trim() !== String(before.eta_env).trim();
+  const isLegacyRefresh = !wasState && Boolean(was) && ['submitted', 'valid', 'invalid', 'rejected', 'cancelled'].includes(nowState);
+  const prior = wasState === 'submitting' ? parseEtaPriorSnapshot(before?.eta_attempt_meta) : null;
+  const isPriorRestore = Boolean(prior && nowState === (prior.eta_state || '') && now === String(prior.eta_uuid ?? '').trim());
+  if (!ALLOWED_ETA_TRANSITIONS[wasState]?.has(nowState) && !isCutover && !isLegacyRefresh && !isPriorRestore) {
+    return 'Invalid ETA status transition';
+  }
   return null;
 }
 

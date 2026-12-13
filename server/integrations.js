@@ -24,6 +24,7 @@ export function integrationStatus(env = process.env) {
     ai: env.MIZAN_AI === '1' || !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
     whatsapp: !!(env.MIZAN_WHATSAPP_TOKEN && env.MIZAN_WHATSAPP_PHONE_ID),
     sms: !!(env.MIZAN_TWILIO_SID && env.MIZAN_TWILIO_TOKEN && env.MIZAN_TWILIO_FROM),
+    eta: !!(env.MIZAN_ETA_CLIENT_ID?.trim() && env.MIZAN_ETA_CLIENT_SECRET?.trim() && env.MIZAN_ETA_TAXPAYER_ID?.trim() && env.MIZAN_ETA_SIGNER_URL?.trim()),
     shipping_api: true,
     marketplace: true,
   };

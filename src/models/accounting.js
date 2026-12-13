@@ -80,7 +80,7 @@ import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.j
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
 import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
-import { downloadEtaJson, isEgyptCompany, recordEtaAcceptance } from './etaEg.js';
+import { canRefreshEta, canSubmitToEta, downloadEtaJson, etaResetPatch, isEgyptCompany, recordEtaAcceptance } from './etaEg.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -898,7 +898,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
-  'pint_ae_uuid', 'eta_uuid', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
+  'pint_ae_uuid', 'eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -3765,6 +3765,7 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
     signing_user: null,
     signing_user_name: null,
     signing_signature: null,
+    ...etaResetPatch(fresh),
     ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
     ...(isInvoice(fresh) ? { line_ids: [] } : {}),
   });
@@ -7105,9 +7106,30 @@ export const accountingModels = {
       pint_ae_uuid: { type: 'char', label: 'E-Invoice UUID', readonly: true, copy: false, hideWhen: (r) => !r?.pint_ae_uuid },
       // UUID the Egyptian Tax Authority returned when it accepted the document; credit notes reference it.
       eta_uuid: { type: 'char', label: 'ETA UUID', readonly: true, tracking: true, copy: false, help: 'UUID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_state: {
+        type: 'selection', label: 'ETA Status', readonly: true, copy: false,
+        options: [
+          ['submitting', 'Submitting'],
+          ['submitted', 'Submitted'],
+          ['valid', 'Valid'],
+          ['invalid', 'Invalid'],
+          ['rejected', 'Rejected'],
+          ['cancelled', 'Cancelled'],
+          ['unknown', 'Pending Reconciliation'],
+        ],
+        badge: { submitting: 'info', submitted: 'info', valid: 'success', invalid: 'danger', rejected: 'danger', cancelled: 'danger', unknown: 'warning' },
+        help: 'Validation status reported by the Egyptian Tax Authority',
+        hideWhen: (r, db) => !r?.eta_state || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r),
+      },
+      eta_long_id: { type: 'char', label: 'ETA Long ID', readonly: true, copy: false, help: 'Long ID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_submission_uuid: { type: 'char', label: 'ETA Submission UUID', readonly: true, copy: false, help: 'Submission UUID returned by the Egyptian Tax Authority', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_env: { type: 'char', label: 'ETA Environment', readonly: true, copy: false, help: 'ETA API environment URL where this document was submitted', hideWhen: (r, db) => !r?.eta_env || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
+      eta_error: { type: 'text', label: 'ETA Error', readonly: true, copy: false, help: 'Rejection details returned by the Egyptian Tax Authority', hideWhen: (r, db) => !r?.eta_error || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
       // Issuer, receiver and activity code as ETA accepted them; credit notes must repeat them unchanged.
       eta_accepted_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       eta_exported_parties: { type: 'text', hidden: true, readonly: true, copy: false },
+      eta_attempt_id: { type: 'char', hidden: true, readonly: true, copy: false },
+      eta_attempt_meta: { type: 'text', hidden: true, readonly: true, copy: false },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -7845,8 +7867,30 @@ export const accountingModels = {
         { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
         { label: 'Download ETA JSON', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)), run: downloadEtaJson },
         {
+          label: 'Send to ETA',
+          server: '/api/integrations/eta-submit',
+          requires: 'eta',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.eta && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isEgyptCompany(db, r)
+            && canSubmitToEta(r, user?.integrations?.eta_env).ok
+          ),
+        },
+        {
+          label: 'Refresh ETA Status',
+          server: '/api/integrations/eta-status',
+          requires: 'eta',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.eta && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isEgyptCompany(db, r)
+            && canRefreshEta(r, user?.integrations?.eta_env).ok
+          ),
+        },
+        {
           label: 'Record ETA Acceptance',
-          when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)),
+          when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r) && r.eta_state !== 'submitting'),
           wizard: (db, r) => ({ title: 'Record ETA Acceptance', fields: [{ name: 'eta_uuid', type: 'char', label: 'ETA UUID', default: r.eta_uuid ?? '' }] }),
           run: recordEtaAcceptance,
         },
@@ -7912,7 +7956,12 @@ export const accountingModels = {
                   'payment_reference',
                   ...(r?.move_type === 'out_refund' ? ['pint_ae_credit_reason'] : []),
                   'pint_ae_uuid',
+                  'eta_state',
                   'eta_uuid',
+                  'eta_long_id',
+                  'eta_submission_uuid',
+                  'eta_env',
+                  'eta_error',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),
