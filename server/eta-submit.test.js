@@ -828,7 +828,7 @@ test('ETA environments: preprod filings do not block prod submissions and credit
     signerHandler: () => new Response('SIG', { status: 200 }),
     submitHandler: (u, init) => {
       const doc = JSON.parse(init.body).documents[0];
-      const isProd = u.startsWith('https://api.invoicing.eta.gov.eg');
+      const isProd = new URL(u).host === 'api.invoicing.eta.gov.eg';
       return jsonResponse({
         submissionUUID: isProd ? 'SUB-PROD' : 'SUB-PREPROD',
         acceptedDocuments: [{
