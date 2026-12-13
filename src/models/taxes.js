@@ -20,6 +20,14 @@ export function cashBasisTransitionAccount(db, taxId, company, { allowArchived =
   return configuredAccount(db, tax?.cash_basis_transition_account_id, company, 'cash basis transition', tax?.name ?? 'the tax', { allowArchived });
 }
 
+/** Rounded posted balance of an account across all entries. */
+function postedBalance(db, accountId) {
+  const net = (db.records['account.move'] ?? []).filter((move) => move.state === 'posted')
+    .flatMap((move) => move.line_ids ?? [])
+    .reduce((sum, line) => sum + (line.account_id === accountId ? (Number(line.debit) || 0) - (Number(line.credit) || 0) : 0), 0);
+  return Math.round(net * 100) / 100;
+}
+
 export function cashBasisTransitionAccounts(db, company) {
   // Only configured taxes can have booked a transition line; an incomplete tax must not block reports and locks.
   return search(db, 'account.tax').filter((tax) => tax.tax_exigibility === 'on_payment' && tax.cash_basis_transition_account_id && (!company || !tax.company_id || tax.company_id === company))
@@ -1012,6 +1020,11 @@ export const taxModels = {
       // An on-payment tax cannot post without its transition account, so it is required when saving.
       if (after.cash_basis_transition_account_id || after.tax_exigibility === 'on_payment') {
         try { configuredAccount(db, after.cash_basis_transition_account_id, after.company_id, 'cash basis transition', after.name); } catch (error) { return error.message; }
+      }
+      // Payments release unpaid tax from the account the invoice was posted on, so that account must be clear first.
+      const previousTransition = before?.cash_basis_transition_account_id;
+      if (previousTransition && previousTransition !== after.cash_basis_transition_account_id && postedBalance(db, previousTransition)) {
+        return 'The transition account still holds unpaid cash basis tax; pay or reverse those invoices before changing it';
       }
       if (after.tax_exigibility === 'on_payment' && after.active !== false) {
         const activatingOnPayment = !before

@@ -2077,7 +2077,7 @@ export function releaseCashBasis(db, r, share, date, { final = false } = {}) {
   const groups = rawTaxGroups.map((g) => ({ ...g, account: configuredAccount(db, g.account_id, r.company_id, 'tax repartition', g.tax_name || 'the tax', { allowArchived: true }) }));
   // The posted transition line combines repartition accounts. Allocate its actual amount back to
   // the release accounts, preserving each child, originator and tag bucket independently.
-  // Historical invoices whose transition account was subsequently changed are not covered here.
+  // The tax guard keeps a transition account from changing while it still holds unpaid tax.
   const bucket = (item) => JSON.stringify([item.tax_id ?? null, item.group_tax_id ?? null, [...(item.tax_tag_ids ?? [])].sort((a, b) => a - b)]);
   const buckets = new Map();
   for (const group of groups) {

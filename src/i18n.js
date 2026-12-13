@@ -1189,6 +1189,7 @@ const ar = {
   'Select values belonging to each attribute': 'اختر قيماً تخص كل خاصية',
   'The contact has no phone number': 'جهة الاتصال ليس لها رقم هاتف',
   'Transfer is not accessible in this company': 'التحويل غير متاح في هذه الشركة',
+  'The transition account still holds unpaid cash basis tax; pay or reverse those invoices before changing it': 'لا يزال الحساب الانتقالي يحمل ضريبة غير مسددة على الأساس النقدي؛ سدد هذه الفواتير أو اعكسها قبل تغييره',
   'Cannot update taxes: a line product no longer exists': 'تعذّر تحديث الضرائب: منتج أحد البنود لم يعد موجوداً',
   'Promotion, coupon or gift card code': 'رمز عرض ترويجي أو قسيمة أو بطاقة هدايا',
   'This code is already applied to this order': 'هذا الرمز مطبَّق بالفعل على هذا الطلب',
