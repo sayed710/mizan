@@ -5,6 +5,16 @@ import { sameCommercialPartner } from './common.js';
 
 const DOCUMENT_TYPES = ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'];
 
+/** Collect all partial link IDs owned by a document settlement row (singular and/or array). */
+export function rowPartialIds(row) {
+  const ids = [];
+  if (row?.partial_reconcile_id != null) ids.push(row.partial_reconcile_id);
+  for (const pid of row?.partial_reconcile_ids ?? []) {
+    if (pid != null && !ids.includes(pid)) ids.push(pid);
+  }
+  return ids;
+}
+
 /** Build a stable node key identifying a specific journal line inside a move. */
 export const lineKey = (moveId, lineIndex) => `${moveId}:${lineIndex}`;
 
@@ -20,11 +30,13 @@ export function indexGlMatchings(db) {
     if (!byMove.has(a)) byMove.set(a, new Set());
     byMove.get(a).add(b);
   };
+  const moveById = new Map((db.records['account.move'] ?? []).map((m) => [m.id, m]));
   for (const g of db.records['account.partial.reconcile'] ?? []) {
     if (!g || g.active === false || g.reversed || !(Number(g.amount) > 0)) continue;
-    const debitMove = read(db, 'account.move', g.debit_move_id);
-    const creditMove = read(db, 'account.move', g.credit_move_id);
-    if (debitMove?.state !== 'posted' || creditMove?.state !== 'posted') continue;
+    const debitMove = moveById.get(g.debit_move_id);
+    const creditMove = moveById.get(g.credit_move_id);
+    if (!debitMove || debitMove.active === false || debitMove.state !== 'posted') continue;
+    if (!creditMove || creditMove.active === false || creditMove.state !== 'posted') continue;
     activeIds.add(g.id);
     links.push(g);
     addLine(lineKey(g.debit_move_id, g.debit_line_index), g);
@@ -55,7 +67,7 @@ export function entryMatchedAmounts(db, move, index) {
 
   // Legacy AR/AP settlement rows not tracked by an account.partial.reconcile link (e.g., bank/payment/write-off).
   const legacyByAccountPartner = applications.filter(({ invoice, row }) => (
-    !row.reversed && !row.unapplied && !(row.partial_reconcile_id != null && glIds.has(row.partial_reconcile_id))
+    !row.reversed && !row.unapplied && !rowPartialIds(row).some((pid) => glIds.has(pid))
     && (invoice.company_id ?? 1) === moveCompany
   ));
 
@@ -143,20 +155,24 @@ export function buildMatchingNumbers(db, index, isLineFullyReconciled) {
   for (const move of db.records['account.move'] ?? []) {
     if (move.state !== 'posted' || !DOCUMENT_TYPES.includes(move.move_type) || !activePaymentMoves.has(move.id)) continue;
     for (const row of move.payments ?? []) {
-      if (row.reversed || row.unapplied || row.partial_reconcile_id == null || !activeIds.has(row.partial_reconcile_id)) continue;
+      const rowIds = rowPartialIds(row);
+      if (row.reversed || row.unapplied || !rowIds.some((pid) => activeIds.has(pid))) continue;
       if (Number.isInteger(row.line_index)) {
         for (const other of move.payments ?? []) {
-          if (!other.reversed && !other.unapplied && other.partial_reconcile_id != null && other !== row) {
+          const otherIds = rowPartialIds(other);
+          if (!other.reversed && !other.unapplied && otherIds.length && other !== row) {
             const sameTarget = (other.line_index ?? row.line_index) === row.line_index;
             if (sameTarget) {
-              const otherLink = links.find((l) => l.id === other.partial_reconcile_id);
-              if (otherLink) {
-                linkEdge(
-                  lineKey(move.id, row.line_index),
-                  lineKey(otherLink.debit_move_id === move.id ? otherLink.credit_move_id : otherLink.debit_move_id,
-                    otherLink.debit_move_id === move.id ? otherLink.credit_line_index : otherLink.debit_line_index),
-                  otherLink.id,
-                );
+              for (const oid of otherIds) {
+                const otherLink = links.find((l) => l.id === oid);
+                if (otherLink) {
+                  linkEdge(
+                    lineKey(move.id, row.line_index),
+                    lineKey(otherLink.debit_move_id === move.id ? otherLink.credit_move_id : otherLink.debit_move_id,
+                      otherLink.debit_move_id === move.id ? otherLink.credit_line_index : otherLink.debit_line_index),
+                    otherLink.id,
+                  );
+                }
               }
             }
           }

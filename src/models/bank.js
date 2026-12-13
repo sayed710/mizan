@@ -13,6 +13,7 @@ import { datedLockDelete, datedLockGuard, moveDate, recordLockDate, writeBankSta
 import { exchangeAccount } from './exchange-account.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { shouldBePaid } from './billcontrol.js';
+import { createDocumentPartialLinks } from './glReconcile.js';
 import { detachLegacyStatementPayment, reverseEntry, reverseWriteoff, unreconcileInvoicePayment } from './pay.js';
 import { postAnalytic, removeAnalytic } from './analyticplus.js';
 
@@ -274,6 +275,17 @@ export function reconcileWith(db, line, moveId) {
   const newLines = [...otherLines, counterpartLine, ...fxLines, ...(remainingSuspenseLine ? [remainingSuspenseLine] : [])];
 
   current = writeBankStatementMove(current, bankMoveId, newLines);
+  const bankCounterpartLineIndex = otherLines.length;
+  const linked = createDocumentPartialLinks(current, {
+    docId: move.id,
+    settleMoveId: bankMoveId,
+    settleLineIndex: bankCounterpartLineIndex,
+    docAmount: value,
+    companyAmount: open,
+    settleCompanyAmount: open,
+    date,
+  });
+  current = linked.db;
 
   // Append document settlement to invoice
   const settled = appendDocumentSettlement(current, move.id, {
@@ -282,6 +294,8 @@ export function reconcileWith(db, line, moveId) {
     date,
     companyAmount: open,
     paymentCompanyAmount: used,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
     final: value >= residual(move, current),
   });
   current = settled.db;
@@ -958,7 +972,7 @@ export function unreconcile(db, line, reversalDate = null, ctx = null) {
   if (isDirect && linkedPayments.some((payment) => payment?.move_id === bankId)) {
     for (const allocation of allocations) {
       if (allocation.invoice_id) {
-        current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx });
+        current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx, allowBankOwned: true });
         if (allocation.writeoff_move_id) current = reverseWriteoff(current, allocation.invoice_id, allocation.writeoff_move_id, date);
       }
     }
@@ -980,7 +994,7 @@ export function unreconcile(db, line, reversalDate = null, ctx = null) {
   const reversedMoveIds = new Set();
   for (const allocation of allocations) {
     if (allocation.invoice_id) {
-      current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx });
+      current = unreconcileInvoicePayment(current, allocation.invoice_id, allocation.payment_move_id ?? bankId, { date, ctx, allowBankOwned: true });
       if (allocation.writeoff_move_id) current = reverseWriteoff(current, allocation.invoice_id, allocation.writeoff_move_id, date);
     } else if (allocation.payment_move_id && allocation.payment_move_id !== bankId && !reversedMoveIds.has(allocation.payment_move_id)) {
       const move = read(current, 'account.move', allocation.payment_move_id);

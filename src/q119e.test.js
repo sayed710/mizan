@@ -176,8 +176,11 @@ test('Requirement 1: applyDiff enforces partner compatibility and company-curren
 
   // 1b. Mixed company and foreign currency matches on company currency with proportional foreign residual;
   // forged links with missing or invalid foreign currency amounts remain rejected through applyDiff; db unchanged.
+  const basePartialCount = diffPartnersSnapshot.length;
   const mixedDb = reconcileLedgerItems(db, [itemSelection(db, foreignInvA.id, ar), itemSelection(db, creditA.id, ar)], { date: '2026-04-05' });
-  const mixedPartials = (mixedDb.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const allMixedActive = (mixedDb.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  assert.equal(allMixedActive.length, basePartialCount + 1);
+  const mixedPartials = allMixedActive.filter((g) => g.debit_move_id === foreignInvA.id || g.credit_move_id === foreignInvA.id);
   assert.equal(mixedPartials.length, 1);
   assert.equal(mixedPartials[0].amount, 150);
   assert.equal(mixedPartials[0].debit_amount_currency, 75); // 100 EUR * (150 USD / 200 USD) = 75 EUR
@@ -208,7 +211,7 @@ test('Requirement 1: applyDiff enforces partner compatibility and company-curren
 
   // On non-AR/AP reconcilable accounts, reconcileLedgerItems allows mixed partner / no-partner; applyDiff allows it too.
   const suspUiDb = reconcileLedgerItems(db, [itemSelection(db, suspDebitA.id, susp), itemSelection(db, suspCreditNoPartner.id, susp)], { date: '2026-04-05' });
-  assert.equal((suspUiDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((suspUiDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   const suspSyncDb = applyDiff(db, {
     upserts: {
       'account.partial.reconcile': [{
@@ -222,11 +225,11 @@ test('Requirement 1: applyDiff enforces partner compatibility and company-curren
       }],
     },
   }, { isAdmin: true });
-  assert.equal((suspSyncDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((suspSyncDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
 
   // On AR/AP when BOTH lines have no partner, reconcileLedgerItems allows it; applyDiff allows it too.
   const bothBlankUiDb = reconcileLedgerItems(db, [itemSelection(db, debitNoPartner.id, ar), itemSelection(db, creditNoPartner.id, ar)], { date: '2026-04-05' });
-  assert.equal((bothBlankUiDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((bothBlankUiDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   const bothBlankSyncDb = applyDiff(db, {
     upserts: {
       'account.partial.reconcile': [{
@@ -239,11 +242,11 @@ test('Requirement 1: applyDiff enforces partner compatibility and company-curren
       }],
     },
   }, { isAdmin: true });
-  assert.equal((bothBlankSyncDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((bothBlankSyncDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
 
   // 1d. Valid same-partner (and commercial-parent child) company-currency links are accepted via applyDiff.
   const samePartnerDb = applyDiff(db, { upserts: { 'account.partial.reconcile': [linkTemplate] } }, { isAdmin: true });
-  assert.equal((samePartnerDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((samePartnerDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   const childPartnerDb = applyDiff(samePartnerDb, {
     upserts: {
       'account.partial.reconcile': [{
@@ -255,7 +258,7 @@ test('Requirement 1: applyDiff enforces partner compatibility and company-curren
       }],
     },
   }, { isAdmin: true });
-  assert.equal((childPartnerDb.records['account.partial.reconcile'] ?? []).length, 2);
+  assert.equal((childPartnerDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 2);
 });
 
 test('Requirement 2: multi-tax invoice lines keep per-tax bases while totals count each line base once across generic and template exports', () => {

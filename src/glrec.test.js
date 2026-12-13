@@ -598,8 +598,9 @@ test('PKG-08(A): account.partial.reconcile is the single link store, company-sco
     journal: misc.code, journal_id: misc.id, company: 1, date: '2026-03-02', ref: 'MISC 500',
     lines: [{ account_id: ar, partner_id: partner.id, credit: 500 }, { account_id: rev, debit: 500 }],
   });
+  const preIds = new Set((credit.db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   db = reconcileLedgerItems(credit.db, [itemSelection(credit.db, inv.id, ar), itemSelection(credit.db, credit.id, ar)], { date: '2026-03-02' });
-  const partials = db.records['account.partial.reconcile'] ?? [];
+  const partials = (db.records['account.partial.reconcile'] ?? []).filter((g) => !preIds.has(g.id));
   assert.equal(partials.length, 1);
   assert.equal(partials[0].amount, 500);
   assert.equal(read(db, 'account.move', inv.id).gl_matchings, undefined);
@@ -662,7 +663,7 @@ test('PKG-08(B): server-side applyDiff rejects forged account.partial.reconcile 
 
   // Reconcile 400 properly via reconcileLedgerItems, then test mutation, sum-overflow, delete, and forged row unapply
   const linkedDb = reconcileLedgerItems(db, [itemSelection(db, inv.id, ar), itemSelection(db, credit.id, ar)], { date: '2026-03-02' });
-  const realLink = linkedDb.records['account.partial.reconcile'][0];
+  const realLink = linkedDb.records['account.partial.reconcile'].at(-1);
   // 8. Second link exceeding balance rejected
   assert.throws(() => applyDiff(linkedDb, { upserts: { 'account.partial.reconcile': [{ ...realLink, id: realLink.id + 1, amount: 1 }] } }, { isAdmin: true }), /exceed/i);
   // 9. Editing amount/date after creation rejected
@@ -745,7 +746,11 @@ test('PKG-08(C): Reconcile passes Amount in Invoice Currency via UI and reconcil
     await React.act(async () => props(find(host, (n) => n.tagName === 'FORM')).onSubmit({ preventDefault() {} }));
     assert.equal(read(getDb(), 'account.move', inv1.id).amount_residual, 300, 'UI Amount input settled 200 and left 300 open');
     assert.equal(read(getDb(), 'account.payment', pmtDraft.id).unapplied, 300);
-    assert.equal((getDb().records['account.partial.reconcile'] ?? []).length, 0, '2-item payment delegation uses payment workflow');
+    const inv1Partials = (getDb().records['account.partial.reconcile'] ?? []).filter(
+      (g) => g && g.active !== false && !g.reversed && (g.debit_move_id === inv1.id || g.credit_move_id === inv1.id),
+    );
+    assert.equal(inv1Partials.length, 1, '2-item payment delegation uses payment workflow and links one partial');
+    assert.equal(read(getDb(), 'account.move', inv1.id).payments[0].partial_reconcile_id, inv1Partials[0].id);
   } finally {
     await React.act(async () => root.unmount());
   }
@@ -764,7 +769,11 @@ test('PKG-08(C): Reconcile passes Amount in Invoice Currency via UI and reconcil
   );
   assert.equal(read(partialNoteDb, 'account.move', inv2.id).amount_residual, 280);
   assert.equal(read(partialNoteDb, 'account.move', standaloneNote.id).amount_residual, 180);
-  assert.equal((partialNoteDb.records['account.partial.reconcile'] ?? []).length, 0);
+  const notePartials = (partialNoteDb.records['account.partial.reconcile'] ?? []).filter(
+    (g) => g && g.active !== false && !g.reversed && (g.debit_move_id === inv2.id || g.credit_move_id === inv2.id),
+  );
+  assert.equal(notePartials.length, 1);
+  assert.equal(read(partialNoteDb, 'account.move', inv2.id).payments[0].partial_reconcile_id, notePartials[0].id);
 
   // 3. General 1 debit + 1 credit supports partial amount and rejects amount above smaller residual
   const inv3 = makePostedInvoice(db, { partnerId: partner.id, price: 1000, date: '2026-03-01' });
@@ -842,9 +851,10 @@ test('PKG-08(F): general path rejects foreign-currency items cleanly while deleg
     journal: misc.code, journal_id: misc.id, company: 1, date: '2026-03-02', ref: 'USD entry',
     lines: [{ account_id: ar, partner_id: partner.id, credit: 200 }, { account_id: rev, debit: 200 }],
   });
+  const preDirectIds = new Set((companyMisc.db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settledDirect = reconcileLedgerItems(companyMisc.db, [itemSelection(companyMisc.db, fcInv.id, ar), itemSelection(companyMisc.db, companyMisc.id, ar)], { date: '2026-03-02' });
   assert.equal(read(settledDirect, 'account.move', fcInv.id).amount_residual, 0);
-  const directPartials = (settledDirect.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const directPartials = (settledDirect.records['account.partial.reconcile'] ?? []).filter((g) => g && !preDirectIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(directPartials.length, 1);
   assert.equal(directPartials[0].amount, 200);
   assert.equal(directPartials[0].debit_amount_currency, 100);

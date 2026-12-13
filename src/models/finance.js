@@ -2,7 +2,7 @@ import { assetHasSourceMove } from './assetLedger.js';
 import { analyticLineAccountIds } from '../analytic_distribution.js';
 // Credit limits, lock date, audit trail, tax report, aged balances, follow-ups, analytic accounting and budgets.
 import { accountInCompany } from './account-company.js';
-import { indexGlMatchings, lineKey } from './glMatchIndex.js';
+import { indexGlMatchings, lineKey, rowPartialIds } from './glMatchIndex.js';
 import { installments } from './terms.js';
 import { normalizePhone, queueSms } from './sms.js';
 import { models } from '../registry.js';
@@ -25,7 +25,7 @@ import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.
 import { withholdingPaymentError } from './withholding.js';
 import { auditAccountStatusDeleteGuard } from './auditRules.js';
 
-export { applicationEffectiveDate };
+export { applicationEffectiveDate, rowPartialIds };
 
 /** Which open documents a payment settles, by partner side and payment direction. */
 export const SETTLES = { customer: { inbound: ['out_invoice'], outbound: ['out_refund'] }, supplier: { inbound: ['in_refund'], outbound: ['in_invoice'] } };
@@ -686,16 +686,40 @@ function postedMoveRule(db, before, after, ctx = null) {
   return null;
 }
 
+/** Find an account.bank.statement.line allocation owning this invoice or write-off settlement row. */
+export function bankStatementAllocationForRow(db, invoiceId, moveId) {
+  if (!invoiceId || moveId == null) return null;
+  return (db.records['account.bank.statement.line'] ?? []).find((b) => (
+    b?.bank_move_id
+    && (b.allocations ?? []).some((a) => (
+      a.invoice_id === invoiceId
+      && (a.payment_move_id === moveId || a.writeoff_move_id === moveId || (!a.payment_move_id && b.bank_move_id === moveId))
+    ))
+  )) ?? null;
+}
+
 /** Whether invoice `inv` is settled by the credit (customer invoice, vendor refund) or the debit side of its partner's balance. */
 const settledByCredit = (inv) => !['in_invoice', 'out_refund'].includes(inv.move_type);
 /** Derive settlement consumption from the document and booking dates, never from caller-supplied amounts. */
 export const appliedValue = (db, inv, p) => {
   const payment = (db.records['account.payment'] ?? []).find((x) => x.move_id === p.move_id && ['posted', 'reversed'].includes(x.state));
   const source = read(db, 'account.move', p.move_id);
-  const refMove = (p.partial_reconcile_id != null && !payment && source) || (source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date))
+  const firstPartialId = rowPartialIds(p)[0] ?? null;
+  const glLink = firstPartialId != null ? read(db, 'account.partial.reconcile', firstPartialId) : null;
+  const isBankStmt = Boolean(source && (db.records['account.bank.statement.line'] ?? []).some((s) => s.move_id === source.id));
+  const isGlEntry = Boolean(
+    glLink
+    && !payment
+    && source
+    && source.move_type === 'entry'
+    && !p.discount
+    && !isBankStmt
+    && (glLink.exchange_move_id != null || p.company_amount == null)
+  );
+  const refMove = isGlEntry || (source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date))
     ? source
     : (!payment || payment.invoice_id ? inv : null);
-  const date = p.partial_reconcile_id != null && !payment && source
+  const date = isGlEntry
     ? (source.taxable_supply_date || source.invoice_date || source.date || p.date)
     : source?.move_type !== 'entry' && (source?.taxable_supply_date || source?.invoice_date)
       ? (source.taxable_supply_date || source.invoice_date)
@@ -757,41 +781,64 @@ function settlementCapacity(db, entry, inv) {
 
 /** Whether entry `id` records a posted or rejected payment or settles another entry, so resetting or deleting it would orphan them. */
 function backsSettlement(db, id) {
+  const move = (db.records['account.move'] ?? []).find((m) => m.id === id);
+  const isDoc = move && ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move.move_type);
   return (db.records['account.payment'] ?? []).some((p) => ['posted', 'rejected'].includes(p.state) && (p.move_id === id || p.destination_move_id === id))
-    || (db.records['account.partial.reconcile'] ?? []).some((g) => g && g.active !== false && !g.reversed && (g.debit_move_id === id || g.credit_move_id === id || g.exchange_move_id === id))
+    || (!isDoc && (db.records['account.partial.reconcile'] ?? []).some((g) => g && g.active !== false && !g.reversed && (g.debit_move_id === id || g.credit_move_id === id || g.exchange_move_id === id)))
     || (db.records['account.move'] ?? []).some((m) => m.id !== id && (m.payments ?? []).some((p) => !p?.reversed && (p?.move_id === id || p?.payment_fx_move_id === id)));
 }
 
 /** Whether a document `payments` row is backed by an existing `account.partial.reconcile` record whose moves and amount agree. */
 function hasMatchingPartialLink(db, doc, row, { reversed = false } = {}) {
-  if (row?.partial_reconcile_id == null) return false;
-  const link = read(db, 'account.partial.reconcile', row.partial_reconcile_id);
-  if (!link) return false;
-  if (reversed ? (!link.reversed || link.active !== false) : (link.reversed || link.active === false)) return false;
-  if (reversed && row.reversal_date && link.reversal_date && row.reversal_date !== link.reversal_date) return false;
-  if ((link.company_id ?? 1) !== (doc.company_id ?? 1)) return false;
-  const matchesPair = row.move_id !== doc.id && (
-    (link.debit_move_id === doc.id && link.credit_move_id === row.move_id)
-    || (link.credit_move_id === doc.id && link.debit_move_id === row.move_id)
-  );
-  if (!matchesPair) return false;
+  if (row?.partial_reconcile_ids != null) {
+    if (!Array.isArray(row.partial_reconcile_ids)) return false;
+    if (row.partial_reconcile_ids.some((id) => id == null)
+      || new Set(row.partial_reconcile_ids).size !== row.partial_reconcile_ids.length) {
+      return false;
+    }
+    if (row.partial_reconcile_id != null && row.partial_reconcile_ids[0] !== row.partial_reconcile_id) {
+      return false;
+    }
+  }
+  const linkIds = rowPartialIds(row);
+  if (!linkIds.length) return false;
   if (read(db, 'account.move', row.move_id)?.state !== 'posted') return false;
-  const docLineIndex = link.debit_move_id === doc.id ? link.debit_line_index : link.credit_line_index;
-  if (doc.line_ids?.[docLineIndex]?.account_id !== link.account_id) return false;
-  if (row.line_index != null && row.line_index !== docLineIndex) return false;
+  const links = linkIds.map((id) => read(db, 'account.partial.reconcile', id));
+  if (links.some((link) => !link)) return false;
+  for (const link of links) {
+    if (reversed ? (!link.reversed || link.active !== false) : (link.reversed || link.active === false)) return false;
+    if (reversed && row.reversal_date && link.reversal_date && row.reversal_date !== link.reversal_date) return false;
+    if ((link.company_id ?? 1) !== (doc.company_id ?? 1)) return false;
+    const matchesPair = row.move_id !== doc.id && (
+      (link.debit_move_id === doc.id && link.credit_move_id === row.move_id)
+      || (link.credit_move_id === doc.id && link.debit_move_id === row.move_id)
+    );
+    if (!matchesPair) return false;
+    const docLineIndex = link.debit_move_id === doc.id ? link.debit_line_index : link.credit_line_index;
+    if (doc.line_ids?.[docLineIndex]?.account_id !== link.account_id) return false;
+    if (row.line_index != null && row.line_index !== docLineIndex) return false;
+  }
   const ownCurrency = companyCurrencyRecord(db, doc.company_id);
   const companyRound = (n) => roundCurrency(n, ownCurrency);
   const companyStep = Number(ownCurrency?.rounding ?? 0.01);
   const rowCompany = row.company_amount != null ? companyRound(Number(row.company_amount)) : companyRound(appliedValue(db, doc, row));
-  const gapPartials = link.exchange_move_id
+  const fxIds = [...new Set(links.map((l) => l.exchange_move_id).filter(Boolean))];
+  const activeGapPartials = fxIds.length
     ? (db.records['account.partial.reconcile'] ?? []).filter((g) => (
         g && (reversed ? g.reversed : (!g.reversed && g.active !== false))
-        && (g.debit_move_id === doc.id || g.credit_move_id === doc.id)
-        && (g.debit_move_id === link.exchange_move_id || g.credit_move_id === link.exchange_move_id)
+        && (fxIds.includes(g.debit_move_id) || fxIds.includes(g.credit_move_id))
       ))
     : [];
-  const totalAmount = companyRound(Number(link.amount) + gapPartials.reduce((s, g) => s + Number(g.amount), 0));
-  return Math.abs(totalAmount - rowCompany) <= companyStep + 1e-9;
+  const docGapPartials = activeGapPartials.filter((g) => g.debit_move_id === doc.id || g.credit_move_id === doc.id);
+  const linkTotal = companyRound(links.reduce((s, l) => s + Number(l.amount), 0));
+  const totalAmount = companyRound(linkTotal + docGapPartials.reduce((s, g) => s + Number(g.amount), 0));
+  if (Math.abs(totalAmount - rowCompany) <= companyStep + 1e-9) return true;
+  if (row.company_amount == null && fxIds.length > 0 && read(db, 'account.move', row.move_id)?.move_type !== 'entry') {
+    const otherGapPartials = activeGapPartials.filter((g) => g.debit_move_id === row.move_id || g.credit_move_id === row.move_id);
+    const otherTotal = companyRound(linkTotal + otherGapPartials.reduce((s, g) => s + Number(g.amount), 0));
+    if (Math.abs(otherTotal - rowCompany) <= companyStep + 1e-9) return true;
+  }
+  return false;
 }
 
 /**
@@ -812,7 +859,7 @@ function reversesJournalLines(source, reversal) {
 const DOCUMENT_MOVE_TYPES = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'];
 
 /** Resolve the reciprocal settlement row index on `note` for `row` on `doc`, rejecting conflicting explicit links and falling back to occurrence order for unlinked rows. */
-function resolveCreditNoteReciprocal(doc, row, rowIndex, note) {
+export function resolveCreditNoteReciprocal(doc, row, rowIndex, note) {
   const docPayments = doc?.payments ?? [];
   const notePayments = note?.payments ?? [];
   const matchesPair = (cp) => cp
@@ -942,6 +989,9 @@ function unapplicationError(db, stored, after, before) {
   })) {
     return 'Unapplying a payment must reverse its exchange and cash-basis entries';
   }
+  if (released.some(({ row }) => bankStatementAllocationForRow(db, after.id, row.move_id))) {
+    return 'Bank statement matches must be unreconciled from the bank transaction';
+  }
   if (!stored) return null;
   const storedMoves = new Map((stored.records['account.move'] ?? []).map((m) => [m.id, m]));
   for (const moveId of new Set(released.map(({ row }) => row.move_id))) {
@@ -1070,9 +1120,6 @@ export function moveInvariant(db, after, before, stored = null) {
     // ponytail: a cent of slack for foreign-currency rounding on partial payments.
     if (used > settlementCapacity(db, entries.get(moveId), after) + companyStep + 1e-9) return 'A payment cannot settle more than its journal entry booked';
   }
-  if (added.some((p) => p.partial_reconcile_id != null && !hasMatchingPartialLink(db, after, p, { reversed: false }))) {
-    return 'GL reconciliation rows must reference a matching active partial reconciliation';
-  }
   const expectedPaymentCompany = (p) => {
     const stLine = (db.records['account.bank.statement.line'] ?? []).find((l) => l.bank_move_id === p.move_id);
     if (stLine) {
@@ -1089,6 +1136,9 @@ export function moveInvariant(db, after, before, stored = null) {
     if (p.company_amount != null && (!Number.isFinite(Number(p.company_amount)) || Number(p.company_amount) !== booked)) return 'Settlement company amount does not match the invoice booking';
     const error = isTaxClosing ? null : settlementFxError(db, after, p, booked);
     if (error) return error;
+  }
+  if (added.some((p) => (p.partial_reconcile_id != null || p.partial_reconcile_ids != null) && !hasMatchingPartialLink(db, after, p, { reversed: false }))) {
+    return 'GL reconciliation rows must reference a matching active partial reconciliation';
   }
   return null;
 }

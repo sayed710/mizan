@@ -66,6 +66,7 @@ function setupPair({ rounding = null, currencyName = null, debitAmt = 300, credi
 
 test('explicit GL reconcile amount exceeding open balance is rejected before writing anything', () => {
   const { db, ar, debitId, creditId } = setupPair({ debitAmt: 300, creditAmt: 40 });
+  const basePartialCount = (db.records['account.partial.reconcile'] ?? []).length;
   const selections = [itemSelection(db, debitId, ar), itemSelection(db, creditId, ar)];
 
   // Amount 100 against residuals 300 / -40 -> throws, no partial row, no residual change.
@@ -73,7 +74,7 @@ test('explicit GL reconcile amount exceeding open balance is rejected before wri
     () => reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 100 }),
     /cannot exceed the open balance available to reconcile/i,
   );
-  assert.equal((db.records['account.partial.reconcile'] ?? []).length, 0);
+  assert.equal((db.records['account.partial.reconcile'] ?? []).length, basePartialCount);
   assert.equal(residualOf(db, debitId, ar), 300);
   assert.equal(residualOf(db, creditId, ar), -40);
 
@@ -82,13 +83,14 @@ test('explicit GL reconcile amount exceeding open balance is rejected before wri
     () => reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 40.01 }),
     /cannot exceed the open balance available to reconcile/i,
   );
-  assert.equal((db.records['account.partial.reconcile'] ?? []).length, 0);
+  assert.equal((db.records['account.partial.reconcile'] ?? []).length, basePartialCount);
   assert.equal(residualOf(db, debitId, ar), 300);
   assert.equal(residualOf(db, creditId, ar), -40);
 
   // Exact maximum 40 -> accepted, creates one 40 partial link.
   const exactDb = reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 40 });
-  const exactLinks = exactDb.records['account.partial.reconcile'] ?? [];
+  const exactLinks = (exactDb.records['account.partial.reconcile'] ?? []).filter((g) => g.debit_move_id === debitId && g.credit_move_id === creditId);
+  assert.equal((exactDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   assert.equal(exactLinks.length, 1);
   assert.equal(exactLinks[0].amount, 40);
   assert.equal(residualOf(exactDb, debitId, ar), 260);
@@ -96,7 +98,8 @@ test('explicit GL reconcile amount exceeding open balance is rejected before wri
 
   // Partial 25 -> creates 25 link and leaves residuals 275 / -15; subsequent 16 against 15 throws.
   const partialDb = reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 25 });
-  const partialLinks = partialDb.records['account.partial.reconcile'] ?? [];
+  const partialLinks = (partialDb.records['account.partial.reconcile'] ?? []).filter((g) => g.debit_move_id === debitId && g.credit_move_id === creditId);
+  assert.equal((partialDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   assert.equal(partialLinks.length, 1);
   assert.equal(partialLinks[0].amount, 25);
   assert.equal(residualOf(partialDb, debitId, ar), 275);
@@ -106,23 +109,24 @@ test('explicit GL reconcile amount exceeding open balance is rejected before wri
     () => reconcileLedgerItems(partialDb, [itemSelection(partialDb, debitId, ar), itemSelection(partialDb, creditId, ar)], { date: '2026-04-03', amount: 16 }),
     /cannot exceed the open balance available to reconcile/i,
   );
-  assert.equal((partialDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((partialDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   assert.equal(residualOf(partialDb, debitId, ar), 275);
   assert.equal(residualOf(partialDb, creditId, ar), -15);
 });
 
 test('explicit GL reconcile amount respects zero-decimal currency rounding (rounding 1)', () => {
   const { db, ar, debitId, creditId } = setupPair({ rounding: 1, currencyName: 'JPYG', debitAmt: 300, creditAmt: 40 });
+  const basePartialCount = (db.records['account.partial.reconcile'] ?? []).length;
   const selections = [itemSelection(db, debitId, ar), itemSelection(db, creditId, ar)];
 
   assert.throws(
     () => reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 41 }),
     /cannot exceed the open balance available to reconcile/i,
   );
-  assert.equal((db.records['account.partial.reconcile'] ?? []).length, 0);
+  assert.equal((db.records['account.partial.reconcile'] ?? []).length, basePartialCount);
 
   const partialDb = reconcileLedgerItems(db, selections, { date: '2026-04-02', amount: 25 });
-  assert.equal((partialDb.records['account.partial.reconcile'] ?? []).length, 1);
+  assert.equal((partialDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 1);
   assert.equal(residualOf(partialDb, debitId, ar), 275);
   assert.equal(residualOf(partialDb, creditId, ar), -15);
 
@@ -132,7 +136,7 @@ test('explicit GL reconcile amount respects zero-decimal currency rounding (roun
   );
 
   const exactDb = reconcileLedgerItems(partialDb, [itemSelection(partialDb, debitId, ar), itemSelection(partialDb, creditId, ar)], { date: '2026-04-03', amount: 15 });
-  assert.equal((exactDb.records['account.partial.reconcile'] ?? []).length, 2);
+  assert.equal((exactDb.records['account.partial.reconcile'] ?? []).length, basePartialCount + 2);
   assert.equal(residualOf(exactDb, debitId, ar), 260);
   assert.equal(residualOf(exactDb, creditId, ar), 0);
 });
@@ -156,6 +160,7 @@ test('exceeded GL reconcile amount error has Arabic translation and surfaces in 
   await initStore();
 
   const { db, ar, debitId, creditId } = setupPair({ debitAmt: 300, creditAmt: 40 });
+  const basePartialCount = (db.records['account.partial.reconcile'] ?? []).length;
   const arName = read(db, 'account.account', ar).name;
   const host = makeEl('div');
   host.ownerDocument = globalThis.document;
@@ -184,7 +189,7 @@ test('exceeded GL reconcile amount error has Arabic translation and surfaces in 
     const alertEl = find(host, (n) => n.tagName === 'P' && props(n)?.role === 'alert');
     assert.ok(alertEl, 'Error alert must be shown in JournalItems form');
     assert.match(alertEl.textContent, /cannot exceed the open balance available to reconcile/i);
-    assert.equal((getDb().records['account.partial.reconcile'] ?? []).length, 0);
+    assert.equal((getDb().records['account.partial.reconcile'] ?? []).length, basePartialCount);
     assert.equal(residualOf(getDb(), debitId, ar), 300);
     assert.equal(residualOf(getDb(), creditId, ar), -40);
   } finally {

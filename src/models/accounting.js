@@ -31,8 +31,8 @@ import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
-import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, taxUnitMemberTypeValidation } from './finance.js';
-import { unreconcileLedgerItems } from './glReconcile.js';
+import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
+import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
@@ -824,9 +824,12 @@ export function paymentGuard(db, before, after, ctx) {
   if (leavesPosted && !isInvoice(before) && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
   // The books of a settlement entry are fixed once an invoice records it as a payment.
   if (before && ['fx_payment_move_id', 'fx_invoice_id'].some((k) => (before[k] ?? null) !== (after[k] ?? null))) return 'Exchange entry linkage cannot be changed';
+  const settlementLineVal = (r, k) => (k === 'line_ids'
+    ? (r?.line_ids ?? []).map((l) => Object.fromEntries(Object.entries(l ?? {}).filter(([f]) => f !== 'blocked')))
+    : (r?.[k] ?? null));
   if (before?.state === 'posted' && settlingEntries(db).has(before.id)
     && !(isInvoice(before) && leavesPosted && after.state === 'draft')
-    && ['line_ids', 'journal_id', 'partner_id'].some((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null))
+    && ['line_ids', 'journal_id', 'partner_id'].some((k) => JSON.stringify(settlementLineVal(before, k)) !== JSON.stringify(settlementLineVal(after, k)))
     && !bankStatementRewriteAllowed(db, before, after, ctx)) {
     return 'This entry settles an invoice payment and cannot be changed';
   }
@@ -1514,11 +1517,48 @@ export function applyCreditNote(db, noteId, invoiceId, date = null, amount = nul
     fxMoveId = fx.id;
     next = { ...fx.db, records: { ...fx.db.records, 'account.move': fx.db.records['account.move'].map((entry) => entry.id === fx.id ? { ...entry, fx_payment_move_id: note.id, fx_invoice_id: invoice.id } : entry) } };
   }
+  const noteCounterpart = invoiceCounterpartAccount(next, note);
+  const noteCounterpartIndices = (note.line_ids ?? []).flatMap((l, idx) => (
+    l.account_id === noteCounterpart
+    && ['asset_receivable', 'liability_payable'].includes(read(next, 'account.account', l.account_id)?.account_type)
+      ? [idx]
+      : []
+  ));
+  if (!noteCounterpartIndices.length) throw new Error('Credit note has no receivable or payable counterpart line');
+  const linked = createDocumentPartialLinks(next, {
+    docId: invoice.id,
+    lineIndex,
+    settleMoveId: note.id,
+    settleLineIndex: noteCounterpartIndices.length === 1 ? noteCounterpartIndices[0] : null,
+    docAmount: value,
+    companyAmount: invoicePortion,
+    settleCompanyAmount: notePortion,
+    fxMoveId,
+    fxLineIndex: 0,
+    date: appDate,
+  });
+  next = linked.db;
   const nextRowId = (doc) => (doc?.payments ?? []).reduce((max, r) => (typeof r.id === 'number' && r.id > max ? r.id : max), 0) + 1;
   const invRowId = nextRowId(read(next, 'account.move', invoice.id));
   const noteRowId = nextRowId(read(next, 'account.move', note.id));
-  next = appendDocumentSettlement(next, note.id, { amount: value, moveId: invoice.id, date: appDate, reciprocalRowId: invRowId }).db;
-  next = appendDocumentSettlement(next, invoice.id, { amount: value, moveId: note.id, date: appDate, lineIndex, paymentFxMoveId: fxMoveId, reciprocalRowId: noteRowId }).db;
+  next = appendDocumentSettlement(next, note.id, {
+    amount: value,
+    moveId: invoice.id,
+    date: appDate,
+    reciprocalRowId: invRowId,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
+  }).db;
+  next = appendDocumentSettlement(next, invoice.id, {
+    amount: value,
+    moveId: note.id,
+    date: appDate,
+    lineIndex,
+    paymentFxMoveId: fxMoveId,
+    reciprocalRowId: noteRowId,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
+  }).db;
   return postNote(next, 'account.move', invoice.id, `${money(value)} settled by credit note ${note.name}`);
 }
 
@@ -1880,12 +1920,24 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
   const withPayment = paymentId
     ? write(withEntry, 'account.payment', paymentId, { ...record, name })
     : create(withEntry, 'account.payment', { ...record, name }).db;
-  const next = appendDocumentSettlement(withPayment, id, {
+  const payLineIndex = sale ? liquidityLines.length : 0;
+  const linked = createDocumentPartialLinks(withPayment, {
+    docId: id,
+    settleMoveId: paymentMove,
+    settleLineIndex: payLineIndex,
+    docAmount: value,
+    companyAmount: open,
+    settleCompanyAmount: open,
+    date,
+  });
+  const next = appendDocumentSettlement(linked.db, id, {
     amount: value,
     moveId: paymentMove,
     date,
     companyAmount: open,
     paymentCompanyAmount: bank,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
     final,
     note: `Payment of ${money(value)} registered`,
   }).db;
@@ -1907,6 +1959,7 @@ export function appendDocumentSettlement(db, docId, {
   reciprocalRowId = null,
   lineIndex = null,
   partialReconcileId = null,
+  partialReconcileIds = null,
   partnerBankId = null,
   discount = false,
   final = null,
@@ -1961,6 +2014,7 @@ export function appendDocumentSettlement(db, docId, {
     cash_basis_move_id: cashBasisMoveId,
     ...(Number.isInteger(lineIndex) ? { line_index: lineIndex } : {}),
     ...(partialReconcileId != null ? { partial_reconcile_id: partialReconcileId } : {}),
+    ...(Array.isArray(partialReconcileIds) && partialReconcileIds.length > 1 ? { partial_reconcile_ids: partialReconcileIds } : {}),
     ...(discount ? { discount: true } : {}),
   };
   next = write(next, 'account.move', docId, {
@@ -2001,12 +2055,25 @@ export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { acc
     lines: incoming
       ? [{ account: writeoffAccount, debit: companyAmount, partner_id, name: label, ...analytic }, { account: counterpart, credit: open, partner_id }, ...fx]
       : [{ account: counterpart, debit: open, partner_id }, { account: writeoffAccount, credit: companyAmount, partner_id, name: label, ...analytic }, ...fx] });
-  const settled = appendDocumentSettlement(booked.db, invoiceId, {
+  const woLineIndex = incoming ? 1 : 0;
+  const linked = createDocumentPartialLinks(booked.db, {
+    docId: invoiceId,
+    lineIndex,
+    settleMoveId: booked.id,
+    settleLineIndex: woLineIndex,
+    docAmount: amount,
+    companyAmount: open,
+    settleCompanyAmount: open,
+    date,
+  });
+  const settled = appendDocumentSettlement(linked.db, invoiceId, {
     amount,
     moveId: booked.id,
     date,
     companyAmount: open,
     lineIndex,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
   });
   return { db: settled.db, id: booked.id };
 }
@@ -2463,12 +2530,24 @@ export function bookEarlyDiscount(db, id, discount, date = today(), paymentMoveI
   const after = read(booked, 'account.move', id);
   // Recorded like a payment (dated, pointing at its entry), so locked-period checks can verify it.
   const paymentMove = paymentMoveId ?? after.payments.filter((p) => !p.discount).at(-1)?.move_id;
-  return appendDocumentSettlement(booked, id, {
+  const discountLineIndex = sale ? 1 + bases.length + taxes.length : 0;
+  const linked = createDocumentPartialLinks(booked, {
+    docId: id,
+    settleMoveId: discountMove,
+    settleLineIndex: discountLineIndex,
+    docAmount: discount,
+    companyAmount: value,
+    settleCompanyAmount: value,
+    date,
+  });
+  return appendDocumentSettlement(linked.db, id, {
     amount: discount,
     moveId: discountMove,
     date,
     companyAmount: value,
     paymentMoveId: paymentMove,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
     discount: true,
     releaseCashBasisTaxes: false,
     note: `Early payment discount of ${money(discount)} applied`,
@@ -2619,9 +2698,14 @@ function outstandingCreditNotes(db, r) {
 export function canUnreconcilePaymentRow(db, r, row) {
   if (!row || row.reversed || row.discount) return false;
   if (r && (r.state !== 'posted' || !isInvoice(r))) return false;
-  if (row.partial_reconcile_id != null) {
-    const partial = read(db, 'account.partial.reconcile', row.partial_reconcile_id);
-    return Boolean(partial && partial.active !== false && !partial.reversed);
+  if (row.move_id != null && isInvoice(read(db, 'account.move', row.move_id))) return false;
+  if (bankStatementAllocationForRow(db, r?.id, row.move_id)) return false;
+  const partialIds = rowPartialIds(row);
+  if (partialIds.length) {
+    return partialIds.some((id) => {
+      const partial = read(db, 'account.partial.reconcile', id);
+      return Boolean(partial && partial.active !== false && !partial.reversed);
+    });
   }
   if (row.move_id != null) {
     return search(db, 'account.payment').some((p) => (p.move_id === row.move_id || (row.payment_move_id && p.move_id === row.payment_move_id)) && p.state === 'posted');
@@ -3696,7 +3780,7 @@ function canResetMove(r, db, ctx = null) {
 function invoiceSettlementSelections(db, move) {
   const activePartials = (db.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
   const activePartialIds = new Set(activePartials.map((g) => g.id));
-  const nonGlRows = (move.payments ?? []).filter((p) => !p.reversed && !(p.partial_reconcile_id != null && activePartialIds.has(p.partial_reconcile_id)));
+  const nonGlRows = (move.payments ?? []).filter((p) => !p.reversed && !rowPartialIds(p).some((pid) => activePartialIds.has(pid)));
   const byIndex = new Map();
   const addSelection = (lineIndex) => {
     const line = (move.line_ids ?? [])[lineIndex];
@@ -6805,8 +6889,13 @@ export const accountingModels = {
         && (db.records['account.asset'] ?? []).some((a) => assetHasSourceMove(a, after.id) && a.state !== 'cancel')) {
         return "Handle the entry's draft assets before resetting it";
       }
-      if (before?.state === 'posted' && after.state !== 'posted' && isInvoice(before)
-        && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
+      const hasActivePartial = before?.state === 'posted' && after.state !== 'posted'
+        && (db.records['account.partial.reconcile'] ?? []).some((g) => (
+          g && g.active !== false && !g.reversed
+          && (g.debit_move_id === after.id || g.credit_move_id === after.id || g.exchange_move_id === after.id)
+        ));
+      if (before?.state === 'posted' && after.state !== 'posted'
+        && ((isInvoice(before) && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) || hasActivePartial)) {
         return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
       }
       return null;
@@ -7155,7 +7244,7 @@ export const accountingModels = {
       invoice_line_ids: invoiceLineField,
       payments: {
         type: 'one2many', label: 'Payments', readonly: true,
-        fields: { id: { type: 'integer', label: 'ID', hidden: true }, date: { type: 'date', label: 'Paid on' }, amount: { type: 'monetary', label: 'Amount' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, company_amount: { type: 'monetary', label: 'Company Amount', currency: 'company' }, line_index: { type: 'integer', label: 'Closing Line Index', hidden: true }, payment_company_amount: { type: 'monetary', label: 'Payment Company Amount', currency: 'company' }, payment_fx_move_id: { type: 'many2one', relation: 'account.move', label: 'Exchange Entry' }, reciprocal_row_id: { type: 'integer', label: 'Reciprocal Row ID', hidden: true }, cash_basis_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry' }, discount: { type: 'boolean', label: 'Early Payment Discount' }, partial_reconcile_id: { type: 'many2one', relation: 'account.partial.reconcile', label: 'Partial Reconcile', hidden: true }, reversed: { type: 'boolean', label: 'Reversed' }, unapplied: { type: 'boolean', label: 'Unreconciled' }, reversal_move_id: { type: 'many2one', relation: 'account.move', label: 'Reversal Entry' }, reversal_date: { type: 'date', label: 'Reversal Date' } },
+        fields: { id: { type: 'integer', label: 'ID', hidden: true }, date: { type: 'date', label: 'Paid on' }, amount: { type: 'monetary', label: 'Amount' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Payment' }, company_amount: { type: 'monetary', label: 'Company Amount', currency: 'company' }, line_index: { type: 'integer', label: 'Closing Line Index', hidden: true }, payment_company_amount: { type: 'monetary', label: 'Payment Company Amount', currency: 'company' }, payment_fx_move_id: { type: 'many2one', relation: 'account.move', label: 'Exchange Entry' }, reciprocal_row_id: { type: 'integer', label: 'Reciprocal Row ID', hidden: true }, cash_basis_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry' }, discount: { type: 'boolean', label: 'Early Payment Discount' }, partial_reconcile_id: { type: 'many2one', relation: 'account.partial.reconcile', label: 'Partial Reconcile', hidden: true }, partial_reconcile_ids: { type: 'many2many', relation: 'account.partial.reconcile', label: 'Partial Reconciles', hidden: true }, reversed: { type: 'boolean', label: 'Reversed' }, unapplied: { type: 'boolean', label: 'Unreconciled' }, reversal_move_id: { type: 'many2one', relation: 'account.move', label: 'Reversal Entry' }, reversal_date: { type: 'date', label: 'Reversal Date' } },
         newLine: () => ({ date: today(), amount: 0, move_id: null }),
       },
       line_ids: lineItem,

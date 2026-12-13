@@ -662,9 +662,11 @@ test('Qodo #9: internal transfer can be reset to draft, unlinking entries and de
   assert.equal(draftPmt.state, 'draft');
   assert.equal(draftPmt.move_id, null);
 
-  // Self-partial reconcile is deactivated
+  // Self-partial reconcile created by this transfer is deactivated
+  const transferMoveIds = new Set([postedPmt.move_id, postedPmt.destination_move_id]);
   const activePartials = (resetDb.records['account.partial.reconcile'] ?? []).filter(
-    (g) => g && g.active !== false && !g.reversed,
+    (g) => g && g.active !== false && !g.reversed
+      && (transferMoveIds.has(g.debit_move_id) || transferMoveIds.has(g.credit_move_id)),
   );
   assert.equal(activePartials.length, 0);
 });

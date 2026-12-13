@@ -5,7 +5,7 @@ import { monthFilters, nextName, promptedAmount, sameCommercialPartner, today, v
 import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, journalItemIdentity, journalId, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
 import { CHARGE_BEARERS, DEFAULT_CHARGE_BEARER } from './sepa.js';
 import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
-import { bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
+import { bankStatementAllocationForRow, bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, rowPartialIds, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
 import { postAnalytic } from './analyticplus.js';
 import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
@@ -13,7 +13,7 @@ import { paymentCompanyAmount, settlementCompanyAmount } from './settlement.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
 import { isLegacyPaymentRelease, isPaymentMatched, unreconcile } from './bank.js';
-import { reconcileLedgerItems, unreconcilePartialReconcile } from './glReconcile.js';
+import { createDocumentPartialLinks, deactivateSettlementPartials, reconcileLedgerItems, unreconcilePartialReconcile } from './glReconcile.js';
 import { shouldBePaid } from './billcontrol.js';
 import { companyFilter, currentCompany, recipientBankCompanyError } from './company.js';
 import { defaultPaymentMethodLineId, isMethodLineJournal, partnerPaymentMethodDefaults, paymentMethodLineError, preferredPaymentMethodLine } from './paymentmethod.js';
@@ -646,7 +646,32 @@ export function allocatePaymentToInvoice(db, payment, invoice, availableCredit, 
     withFx = { ...fx.db, records: { ...fx.db.records, 'account.move': fx.db.records['account.move'].map((entry) => entry.id === fx.id ? { ...entry, fx_payment_move_id: moveId, fx_invoice_id: invoice.id } : entry) } };
     fxMove = fx.id;
   }
-  const settled = appendDocumentSettlement(withFx, invoice.id, {
+  const paymentMove = read(withFx, 'account.move', moveId);
+  const counterpartAcc = invoiceCounterpartAccount(withFx, invoice);
+  const openPayLines = reconciledJournalItems(withFx, paymentMove)
+    .map((line, idx) => ({ line, idx }))
+    .filter(({ line }) => (
+      line.account_id === counterpartAcc
+      && !line.reconciled
+      && sameCommercialPartner(withFx, line.partner_id, invoice.partner_id)
+      && ((inbound ? (Number(line.credit) || 0) - (Number(line.debit) || 0) : (Number(line.debit) || 0) - (Number(line.credit) || 0)) > 0)
+    ));
+  if (openPayLines.length !== 1) {
+    throw new Error('Cannot identify the open payment counterpart line to reconcile');
+  }
+  const linked = createDocumentPartialLinks(withFx, {
+    docId: invoice.id,
+    lineIndex,
+    settleMoveId: moveId,
+    settleLineIndex: openPayLines[0].idx,
+    docAmount: take,
+    companyAmount,
+    settleCompanyAmount: cashAmount,
+    fxMoveId: fxMove,
+    fxLineIndex: 0,
+    date,
+  });
+  const settled = appendDocumentSettlement(linked.db, invoice.id, {
     amount: take,
     moveId,
     date,
@@ -654,6 +679,8 @@ export function allocatePaymentToInvoice(db, payment, invoice, availableCredit, 
     paymentCompanyAmount: cashAmount,
     paymentFxMoveId: fxMove,
     lineIndex,
+    partialReconcileId: linked.partialIds[0],
+    partialReconcileIds: linked.partialIds,
     partnerBankId: payment.partner_bank_id,
     final: take >= invResidual,
     note: `Payment ${payment.name} applied: ${take}`,
@@ -713,12 +740,12 @@ export function applyPaymentCredit(db, paymentIdOrRec, invoiceIdOrRec, date = to
 }
 
 /** Validate an exact application inverse before any journal entry or balance is changed. */
-export function paymentUnapplication(db, invoiceId, paymentMoveId, date, { lineIndex = null, partialReconcileId = null, rowId = null, ctx = null } = {}) {
+export function paymentUnapplication(db, invoiceId, paymentMoveId, date, { lineIndex = null, partialReconcileId = null, partialAlreadyDeactivated = false, rowId = null, ctx = null } = {}) {
   const invoice = read(db, 'account.move', invoiceId);
   const byPartial = partialReconcileId != null;
   const matches = (invoice?.payments ?? []).filter((row) => !row.reversed
     && (rowId != null ? row.id === rowId : true)
-    && (byPartial ? row.partial_reconcile_id === partialReconcileId && (paymentMoveId == null || row.move_id === paymentMoveId) : row.move_id === paymentMoveId)
+    && (byPartial ? rowPartialIds(row).includes(partialReconcileId) && (paymentMoveId == null || row.move_id === paymentMoveId) : row.move_id === paymentMoveId)
     && (!Number.isInteger(lineIndex) || row.line_index === lineIndex));
   const targetMoveId = byPartial ? (paymentMoveId ?? matches[0]?.move_id) : paymentMoveId;
   const payments = targetMoveId != null ? search(db, 'account.payment').filter((p) => p.move_id === targetMoveId && p.state === 'posted') : [];
@@ -749,13 +776,17 @@ export function paymentUnapplication(db, invoiceId, paymentMoveId, date, { lineI
   }
   const fxError = settlementFxError(db, invoice, row);
   if (fxError) throw new Error(fxError);
-  for (const id of [row.payment_fx_move_id, row.cash_basis_move_id].filter(Boolean)) {
+  const linkedEntries = [
+    ...(!partialAlreadyDeactivated && row.payment_fx_move_id ? [row.payment_fx_move_id] : []),
+    ...(row.cash_basis_move_id ? [row.cash_basis_move_id] : []),
+  ];
+  for (const id of linkedEntries) {
     const entry = read(db, 'account.move', id);
     if (entry?.state !== 'posted' || entry.move_type !== 'entry' || (entry.company_id ?? 1) !== (invoice.company_id ?? 1) || date < entry.invoice_date || search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === id)) throw new Error('The linked exchange or cash-basis entry cannot be reversed on this date');
     const journal = read(db, 'account.journal', entry.journal_id);
     if (!journal) throw new Error('The linked settlement journal is missing');
   }
-  const discounts = byPartial ? [] : (invoice.payments ?? []).filter((r) => r.discount && !r.reversed && r.payment_move_id === targetMoveId && (!Number.isInteger(lineIndex) || !Number.isInteger(r.line_index) || r.line_index === lineIndex));
+  const discounts = row.discount ? [] : (invoice.payments ?? []).filter((r) => r.discount && !r.reversed && r.payment_move_id === targetMoveId && (!Number.isInteger(lineIndex) || !Number.isInteger(r.line_index) || r.line_index === lineIndex));
   for (const d of discounts) {
     const entry = read(db, 'account.move', d.move_id);
     if (entry?.state !== 'posted' || entry.move_type !== 'entry' || (entry.company_id ?? 1) !== (invoice.company_id ?? 1) || date < entry.invoice_date || search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === d.move_id)) throw new Error('The linked discount entry cannot be reversed on this date');
@@ -789,7 +820,9 @@ export function paymentUnapplication(db, invoiceId, paymentMoveId, date, { lineI
 export function unapplyPaymentCredit(db, invoiceId, paymentMoveId, date = today(), options = {}) {
   const { invoice, row, payment, discounts, invoiceValues, unapplied } = paymentUnapplication(db, invoiceId, paymentMoveId, date, options);
   let next = db;
-  if (row.payment_fx_move_id) next = reverseEntry(next, read(next, 'account.move', row.payment_fx_move_id), date, { reconciliation_reversal: true }).db;
+  if (row.payment_fx_move_id && !options.partialAlreadyDeactivated) {
+    next = reverseEntry(next, read(next, 'account.move', row.payment_fx_move_id), date, { reconciliation_reversal: true }).db;
+  }
   next = reverseCashBasis(next, row, invoice, date);
   const discountReversals = new Map();
   for (const d of discounts ?? []) {
@@ -802,7 +835,15 @@ export function unapplyPaymentCredit(db, invoiceId, paymentMoveId, date = today(
     return p;
   });
   if (payment && unapplied != null) next = write(next, 'account.payment', payment.id, { unapplied });
-  return write(next, 'account.move', invoice.id, { ...invoiceValues, payments: paymentsFinal });
+  next = write(next, 'account.move', invoice.id, { ...invoiceValues, payments: paymentsFinal });
+  if (options.partialReconcileId == null) {
+    const partialIds = new Set([
+      ...rowPartialIds(row),
+      ...(discounts ?? []).flatMap((d) => rowPartialIds(d)),
+    ]);
+    next = deactivateSettlementPartials(next, partialIds, date);
+  }
+  return next;
 }
 
 /** Remove a credit-note / invoice settlement pair cleanly, reversing any exchange or cash-basis entries it created. */
@@ -862,7 +903,11 @@ export function unapplyCreditNoteSettlement(db, docId, otherId, date = today(), 
   };
   next = unapplyOnDoc(doc, rowA);
   next = unapplyOnDoc(other, rowB);
-  return next;
+  const partialIds = new Set([
+    ...rowPartialIds(rowA),
+    ...rowPartialIds(rowB),
+  ]);
+  return deactivateSettlementPartials(next, partialIds, date);
 }
 
 /**
@@ -870,7 +915,7 @@ export function unapplyCreditNoteSettlement(db, docId, otherId, date = today(), 
  * credit is released through unapplyPaymentCredit, as unreconciling from journal items does: a bank match or a posted
  * batch stays on the payment, which simply becomes outstanding again. Nothing dated inside a lock period changes.
  */
-export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date = null, lineIndex = null, rowId = null, ctx = null } = {}) {
+export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date = null, lineIndex = null, rowId = null, ctx = null, allowBankOwned = false } = {}) {
   const invoice = read(db, 'account.move', invoiceId);
   if (!isInvoice(invoice) || invoice.state !== 'posted') throw new Error('Only posted invoices and bills have payments to unreconcile');
   const row = (invoice.payments ?? []).find((r) => !r.reversed
@@ -878,9 +923,13 @@ export function unreconcileInvoicePayment(db, invoiceId, paymentMoveId, { date =
     && (paymentMoveId != null ? r.move_id === paymentMoveId : true)
     && (!Number.isInteger(lineIndex) || r.line_index === lineIndex));
   if (!row) throw new Error('Select one active application of a posted payment');
+  if (!allowBankOwned && bankStatementAllocationForRow(db, invoiceId, row.move_id)) {
+    throw new Error('Bank statement matches must be unreconciled from the bank transaction');
+  }
   const on = date ?? [today(), row.date].filter(Boolean).sort().at(-1);
-  if (row.partial_reconcile_id != null) {
-    return unreconcilePartialReconcile(db, row.partial_reconcile_id, { date: on, rowId: row.id });
+  const firstPartialId = rowPartialIds(row)[0];
+  if (firstPartialId != null) {
+    return unreconcilePartialReconcile(db, firstPartialId, { date: on, rowId: row.id });
   }
   for (const move of [invoice, read(db, 'account.move', paymentMoveId)].filter(Boolean)) {
     const lock = recordLockDate(db, move, ctx);
@@ -1178,7 +1227,8 @@ export function reverseWriteoff(db, invoiceId, moveId, date, { lineIndex = null 
   const invoice = read(db, 'account.move', invoiceId);
   const row = (invoice?.payments ?? []).find((p) => p.move_id === moveId && !p.reversed && (!Number.isInteger(lineIndex) || p.line_index === lineIndex));
   if (!row) throw new Error('The linked write-off settlement is missing');
-  const reversed = reverseEntry(db, read(db, 'account.move', moveId), date);
+  const deactivated = deactivateSettlementPartials(db, new Set(rowPartialIds(row)), date);
+  const reversed = reverseEntry(deactivated, read(deactivated, 'account.move', moveId), date);
   const released = reverseCashBasis(reversed.db, row, invoice, date);
   const payments = invoice.payments.map((p) => p === row ? { ...p, reversed: true, reversal_move_id: reversed.id, reversal_date: date } : p);
   return write(released, 'account.move', invoiceId, { amount_paid: roundCurrency((Number(invoice.amount_paid) || 0) - Number(row.amount), documentCurrency(db, invoice)), payments, payment_date: payments.filter((p) => !p.reversed).at(-1)?.date ?? null });
@@ -1265,9 +1315,13 @@ export function reversePayment(db, p, date = today(), options = {}) {
     booked = made.db;
     reversals.set(id, made.id);
   }
+  const partialIds = new Set();
   const settled = search(booked, 'account.move').filter((m) => (m.payments ?? []).some((x) => sources.has(x.move_id) && !x.reversed));
   const reopened = settled.reduce((acc, m) => {
     const active = (m.payments ?? []).filter((x) => sources.has(x.move_id) && !x.reversed);
+    for (const x of active) {
+      for (const pid of rowPartialIds(x)) partialIds.add(pid);
+    }
     const docCurrency = documentCurrency(acc, m);
     const amount = roundCurrency(active.reduce((sum, x) => sum + Number(x.amount), 0), docCurrency);
     const payments = m.payments.map((x) => sources.has(x.move_id) && !x.reversed ? { ...x, reversed: true, reversal_move_id: reversals.get(x.move_id), reversal_date: date } : x);
@@ -1294,6 +1348,7 @@ export function reversePayment(db, p, date = today(), options = {}) {
   for (const batch of (next.records['account.batch.payment'] ?? []).filter((b) => b.state === 'posted' && b.lines?.some((l) => l.payment_id === p.id))) {
     next = write(next, 'account.batch.payment', batch.id, { lines: batch.lines.map((l) => l.payment_id === p.id ? { ...l, cancelled: true } : l) });
   }
+  next = deactivateSettlementPartials(next, partialIds, date);
   return postNote(next, 'account.payment', p.id, `Reversed by ${reversal.name}`);
 }
 

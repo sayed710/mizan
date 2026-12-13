@@ -96,6 +96,7 @@ test('Item 1 & 3: Mixed company and foreign currency matches on company currency
   db = eurCredit.db;
 
   const preMoves = (db.records['account.move'] ?? []).length;
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settled = reconcileLedgerItems(db, [
     itemSelection(db, compDebit.id, ar),
     itemSelection(db, eurCredit.id, ar),
@@ -105,7 +106,7 @@ test('Item 1 & 3: Mixed company and foreign currency matches on company currency
   const postMoves = (settled.records['account.move'] ?? []).length;
   assert.equal(postMoves, preMoves, 'No exchange difference move is created for mixed reconciliation');
 
-  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 1, 'Exactly one partial reconciliation created');
   const [p] = partials;
   assert.equal(p.amount, 100, 'Company-currency matched amount is 100');
@@ -157,12 +158,13 @@ test('Item 1 & 3: Mixed full offset clears residuals in both currencies and sets
   });
   db = compCredit.db;
 
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settled = reconcileLedgerItems(db, [
     itemSelection(db, eurDebit.id, ar),
     itemSelection(db, compCredit.id, ar),
   ], { date: '2026-01-20' });
 
-  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 1);
   assert.equal(partials[0].amount, 125);
   assert.equal(partials[0].debit_amount_currency, 100, 'Full 100 EUR consumed');
@@ -216,6 +218,7 @@ test('Item 2: Same foreign currency items at different rates match on amount_cur
   db = creditEntry.db;
 
   const preMoves = (db.records['account.move'] ?? []).length;
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settled = reconcileLedgerItems(db, [
     itemSelection(db, inv.id, ar),
     itemSelection(db, creditEntry.id, ar),
@@ -225,7 +228,7 @@ test('Item 2: Same foreign currency items at different rates match on amount_cur
   const postMoves = (settled.records['account.move'] ?? []).length;
   assert.equal(postMoves, preMoves + 1, 'Exchange difference entry was booked');
 
-  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 2, 'Two partial links: base match and gap partial');
 
   const baseP = partials.find((p) => p.amount === 125);
@@ -304,11 +307,12 @@ test('Item 4: Mixed partial match leaves correct residuals and unreconciling res
   assert.equal(invDocAfter.amount_residual, 60, 'Invoice document residual is 60 EUR');
 
   // Now unreconcile
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const unreconciled = unreconcileLedgerItems(settled, [
     itemSelection(settled, inv.id, ar),
   ], { date: '2026-01-25' });
 
-  const activePartials = (unreconciled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const activePartials = (unreconciled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(activePartials.length, 0, 'No active partial reconciliations remain');
 
   const invRestored = reconciledJournalItems(unreconciled, read(unreconciled, 'account.move', inv.id)).find((l) => l.account_id === ar);
@@ -359,6 +363,7 @@ test('Item 4: Same foreign currency with FX difference: unreconciling reverses t
   assert.ok(fxId, 'Exchange entry exists');
 
   // Unreconcile
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const unreconciled = unreconcileLedgerItems(settled, [
     itemSelection(settled, inv.id, ar),
   ], { date: '2026-02-25' });
@@ -368,7 +373,7 @@ test('Item 4: Same foreign currency with FX difference: unreconciling reverses t
   assert.ok(reversalMove, 'Exchange entry has a posted reversal entry');
 
   // Active partials now only contain the clearing partial between the FX entry and its reversal
-  const activePartials = (unreconciled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const activePartials = (unreconciled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(activePartials.length, 1, 'Only clearing partial between FX and its reversal remains active');
   assert.equal(activePartials[0].amount, 75);
 
@@ -497,13 +502,14 @@ test('Item 1 & 3: FIFO multi-item matching with mixed currency (1 foreign item m
   });
   db = usdCredit2.db;
 
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settled = reconcileLedgerItems(db, [
     itemSelection(db, eurDebit.id, ar),
     itemSelection(db, usdCredit1.id, ar),
     itemSelection(db, usdCredit2.id, ar),
   ], { date: '2026-01-10' });
 
-  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 2, 'Two partial matches in FIFO order');
 
   // Pair 1: EUR-D vs USD-C1 -> amount: 100 USD, debit_amount_currency: 80 EUR
@@ -568,12 +574,13 @@ test('Item 3: Explicit partial amount on mixed company/foreign reconciliation', 
   db = usdCredit.db;
 
   // Request explicit amount: 50 USD
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
   const settled = reconcileLedgerItems(db, [
     itemSelection(db, eurDebit.id, ar),
     itemSelection(db, usdCredit.id, ar),
   ], { date: '2026-01-10', amount: 50 });
 
-  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const partials = (settled.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 1);
   assert.equal(partials[0].amount, 50);
   // 50 / 125 = 0.4. 100 EUR * 0.4 = 40 EUR.
@@ -853,7 +860,8 @@ test('Review Bug 2: 100 USD / 3 EUR debit vs 99.99 USD credit books 0.01 exchang
 
   // Exactly one exchange entry posted of 0.01 USD
   assert.equal((synced.records['account.move'] ?? []).length, preMoves + 1);
-  const partials = (synced.records['account.partial.reconcile'] ?? []).filter((g) => g && g.active !== false && !g.reversed);
+  const preIds = new Set((db.records['account.partial.reconcile'] ?? []).map((g) => g.id));
+  const partials = (synced.records['account.partial.reconcile'] ?? []).filter((g) => g && !preIds.has(g.id) && g.active !== false && !g.reversed);
   assert.equal(partials.length, 2, 'Main partial + gap partial created');
 
   const mainP = partials.find((g) => g.debit_move_id === dMove.id && g.credit_move_id === cMove.id);
