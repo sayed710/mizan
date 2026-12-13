@@ -79,6 +79,7 @@ import { onlineAccountForJournal } from './onlineSync.js';
 import { openingAmounts, openingCompanyId, setOpeningBalance } from './opening.js';
 import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion } from './sepa.js';
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
+import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -7079,6 +7080,22 @@ export const accountingModels = {
         // FTA Audit File PermitNo: purchase documents of UAE companies only.
         hideWhen: (r, db) => !isPurchase(r) || !['ae', 'ae_vat'].some((v) => [read(db, 'res.company', r?.company_id ?? 1)?.chart_template, read(db, 'res.company', r?.company_id ?? 1)?.tax_return_template].includes(v)),
       },
+      // PINT AE credit note reason (AE-CreditReason, BTAE-03); every reason but VD needs the original invoice.
+      pint_ae_credit_reason: {
+        type: 'selection',
+        label: 'Credit Note Reason (UAE)',
+        options: [
+          ['DL8.61.1.A', 'Supply cancelled'],
+          ['DL8.61.1.B', 'Tax treatment changed with the nature of the supply'],
+          ['DL8.61.1.C', 'Agreed consideration altered'],
+          ['DL8.61.1.D', 'Goods or services returned'],
+          ['DL8.61.1.E', 'Tax charged or applied in error'],
+          ['VD', 'Volume discount'],
+        ],
+        hideWhen: (r, db) => r?.move_type !== 'out_refund' || !isUaeCompany(db, r),
+      },
+      // Persisted electronic invoice identifier (BTAE-07): assigned on the first PINT AE export, never copied.
+      pint_ae_uuid: { type: 'char', label: 'E-Invoice UUID', readonly: true, copy: false, hideWhen: (r) => !r?.pint_ae_uuid },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -7813,6 +7830,7 @@ export const accountingModels = {
         },
         { label: 'Correct Credit Note', when: (r) => r.state === 'posted' && isRefund(r), run: correctCreditNote },
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
+        { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
         {
           label: 'Preview',
           name: 'preview_invoice',
@@ -7873,6 +7891,8 @@ export const accountingModels = {
                   ...(isPurchase(r) ? ['permit_no'] : [{ field: 'ref', label: 'Customer Reference' }]),
                   'partner_bank_id',
                   'payment_reference',
+                  ...(r?.move_type === 'out_refund' ? ['pint_ae_credit_reason'] : []),
+                  'pint_ae_uuid',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),

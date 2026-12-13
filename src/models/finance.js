@@ -419,7 +419,7 @@ export function accountDeleteGuard(db, account, pending = db) {
 }
 
 /** What a posted entry keeps until it is reset to draft. */
-const POSTED_FIELDS = ['name', 'permit_no', 'line_ids', 'invoice_line_ids', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'invoice_date', 'invoice_date_due', 'taxable_supply_date', 'delivery_date', 'invoice_currency_rate', 'qr_code_method', 'date', 'company_id', 'fiscal_position_id', 'tax_return_id', 'tax_closing_lines', 'active', 'is_storno', 'deferred_source_move_id'];
+const POSTED_FIELDS = ['name', 'permit_no', 'pint_ae_credit_reason', 'line_ids', 'invoice_line_ids', 'partner_id', 'currency_id', 'move_type', 'journal_id', 'invoice_date', 'invoice_date_due', 'taxable_supply_date', 'delivery_date', 'invoice_currency_rate', 'qr_code_method', 'date', 'company_id', 'fiscal_position_id', 'tax_return_id', 'tax_closing_lines', 'active', 'is_storno', 'deferred_source_move_id'];
 
 const bankStatementMoveIds = new WeakMap();
 const bankRewriteToken = Symbol('bank reconciliation');

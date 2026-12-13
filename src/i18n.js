@@ -87,6 +87,42 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'Seller TIN must be 10 digits starting with 1': 'يجب أن يتكون الرقم التعريفي الضريبي للبائع من 10 أرقام ويبدأ بالرقم 1',
+  'Seller registration type is missing': 'نوع تسجيل البائع مفقود',
+  'Seller trade license authority is missing': 'جهة إصدار الرخصة التجارية للبائع مفقودة',
+  'Customer e-invoicing endpoint must be 10 digits': 'يجب أن يتكون عنوان الفوترة الإلكترونية للعميل من 10 أرقام',
+  'Customer legal registration is missing': 'التسجيل القانوني للعميل مفقود',
+  'Set the credit note reason before exporting a PINT AE credit note': 'حدد سبب الإشعار الدائن قبل تصدير إشعار دائن PINT AE',
+  'Credit note must reference the original posted invoice of the same customer': 'يجب أن يشير الإشعار الدائن إلى الفاتورة الأصلية المرحّلة لنفس العميل',
+  'A seller without a TRN can only export out-of-scope supplies': 'البائع غير المسجل ضريبيًا يمكنه تصدير التوريدات خارج نطاق الضريبة فقط',
+  'Export delivery address needs street, city and country subdivision': 'عنوان التسليم للتصدير يحتاج إلى الشارع والمدينة والتقسيم الإداري للدولة',
+  'Export delivery address must be outside the UAE': 'يجب أن يكون عنوان التسليم للتصدير خارج الإمارات العربية المتحدة',
+  'Credit Note Reason (UAE)': 'سبب الإشعار الدائن (الإمارات)',
+  'Supply cancelled': 'إلغاء التوريد',
+  'Tax treatment changed with the nature of the supply': 'تغيّر المعاملة الضريبية بتغيّر طبيعة التوريد',
+  'Agreed consideration altered': 'تعديل المقابل المتفق عليه',
+  'Goods or services returned': 'إرجاع السلع أو الخدمات',
+  'Tax charged or applied in error': 'احتساب الضريبة أو تطبيقها بالخطأ',
+  'Volume discount': 'خصم الكمية',
+  'E-Invoice UUID': 'المعرّف الفريد للفاتورة الإلكترونية',
+  'E-Invoicing Endpoint (UAE)': 'عنوان الفوترة الإلكترونية (الإمارات)',
+  'UN/ECE Code': 'رمز UN/ECE',
+  'UN/ECE Recommendation 20 unit code used on electronic invoices': 'رمز الوحدة وفق توصية UN/ECE رقم 20 المستخدم في الفواتير الإلكترونية',
+  'Company Registry': 'السجل التجاري',
+  'Registration Type (UAE)': 'نوع التسجيل (الإمارات)',
+  'Commercial/Trade license': 'رخصة تجارية',
+  'Emirates ID': 'الهوية الإماراتية',
+  'Passport': 'جواز السفر',
+  'Cabinet decision': 'قرار مجلس الوزراء',
+  'Issuing Authority (UAE)': 'جهة الإصدار (الإمارات)',
+  'TIN (UAE)': 'الرقم التعريفي الضريبي (الإمارات)',
+  'UAE E-Invoicing': 'الفوترة الإلكترونية في الإمارات',
+  'UAE Tax Category': 'فئة ضريبة الإمارات',
+  'Standard rate': 'النسبة الأساسية',
+  'Zero rated': 'خاضع لنسبة الصفر',
+  'Exempt from tax': 'معفى من الضريبة',
+  'Outside the scope of tax': 'خارج نطاق الضريبة',
+  'VAT reverse charge': 'آلية الاحتساب العكسي لضريبة القيمة المضافة',
   'Inventory Closing Date': 'تاريخ إقفال المخزون',
   'Invalid inventory closing completion date': 'تاريخ إتمام إقفال المخزون غير صالح',
   'Inventory closing completion does not match the ledger': 'إتمام إقفال المخزون لا يطابق دفتر الأستاذ',
@@ -5276,15 +5312,58 @@ const ar = {
   'Clear the tax filter before exporting an FTA Audit File': 'امسح مرشح الضرائب قبل تصدير ملف التدقيق الضريبي للهيئة',
   'Set valid start and end dates before exporting an FTA Audit File': 'حدّد تاريخَي بداية ونهاية صالحين قبل تصدير ملف التدقيق الضريبي للهيئة',
   'Period start date must be on or before the end date': 'يجب أن يكون تاريخ بداية الفترة مساوياً لتاريخ النهاية أو قبله',
+  'Download e-invoice XML': 'تنزيل ملف XML للفاتورة الإلكترونية',
+  'Only customer invoices and credit notes can be exported as PINT AE e-invoices': 'يمكن تصدير فواتير العملاء والإشعارات الدائنة فقط كفواتير إلكترونية PINT AE',
+  'Only posted customer invoices and credit notes can be exported as PINT AE e-invoices': 'يمكن تصدير فواتير العملاء والإشعارات الدائنة المرحّلة فقط كفواتير إلكترونية PINT AE',
+  'Company not found for this document': 'لم يُعثر على الشركة لهذا المستند',
+  'PINT AE e-invoice export is only available for UAE companies': 'تصدير الفاتورة الإلكترونية PINT AE متاح فقط لشركات الإمارات العربية المتحدة',
+  'Document number is missing': 'رقم المستند مفقود',
+  'Document issue date is missing': 'تاريخ إصدار المستند مفقود',
+  'Document currency must be a valid 3-letter ISO currency code': 'يجب أن تكون عملة المستند رمز عملة ISO صالحاً من 3 أحرف',
+  'Configure the AED currency before exporting PINT AE e-invoices': 'حدّد عملة الدرهم الإماراتي (AED) قبل تصدير الفواتير الإلكترونية PINT AE',
+  'Configure an AED exchange rate for this document currency': 'حدّد سعر صرف للدرهم الإماراتي (AED) لعملة هذا المستند',
+  'Seller name is missing': 'اسم البائع مفقود',
+  'Seller country must be United Arab Emirates (AE)': 'يجب أن تكون دولة البائع الإمارات العربية المتحدة (AE)',
+  'Seller TRN is missing': 'الرقم الضريبي للبائع (TRN) مفقود',
+  'Seller TRN must be a valid 15-digit UAE TRN': 'يجب أن يكون الرقم الضريبي للبائع رقماً ضريبياً إماراتياً صالحاً من 15 رقماً',
+  'Seller street address is missing': 'عنوان شارع البائع مفقود',
+  'Seller city is missing': 'مدينة البائع مفقودة',
+  'Seller emirate is missing': 'إمارة البائع مفقودة',
+  'Seller emirate is not a valid UAE emirate': 'إمارة البائع ليست إمارة إماراتية صالحة',
+  'Customer is missing': 'العميل مفقود',
+  'Customer name is missing': 'اسم العميل مفقود',
+  'Customer country is missing': 'دولة العميل مفقودة',
+  'Customer TRN is required for B2B UAE supplies': 'الرقم الضريبي للعميل (TRN) مطلوب لتوريدات الأعمال في الإمارات',
+  'Customer TRN must be a valid 15-digit UAE TRN': 'يجب أن يكون الرقم الضريبي للعميل رقماً ضريبياً إماراتياً صالحاً من 15 رقماً',
+  'Customer street address is missing': 'عنوان شارع العميل مفقود',
+  'Customer city is missing': 'مدينة العميل مفقودة',
+  'Customer emirate is missing': 'إمارة العميل مفقودة',
+  'Customer emirate is not a valid UAE emirate': 'إمارة العميل ليست إمارة إماراتية صالحة',
+  'Customer country subdivision is missing': 'المنطقة أو الولاية الخاصة بالعميل مفقودة',
+  'Credit note must reference the original invoice': 'يجب أن يشير الإشعار الدائن إلى الفاتورة الأصلية',
+  'Document must have at least one invoice line': 'يجب أن يحتوي المستند على بند فاتورة واحد على الأقل',
+  'Line unit price cannot be negative': 'لا يمكن أن يكون سعر الوحدة في البند سالباً',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
 const ownArabic = (label) => (Object.hasOwn(ar, label) ? ar[label] : undefined);
 
+const translateSingle = (s) => ownArabic(s) ?? translatePattern(s, ownArabic);
+
 /** Translate an English UI string for an explicit language code (`en` or `ar`). */
 export function translate(s, langCode = lang, vars) {
   if (s == null) return '';
-  const arabic = langCode === 'ar' && typeof s === 'string' ? ownArabic(s) ?? translatePattern(s, ownArabic) : null;
+  let arabic = null;
+  if (langCode === 'ar' && typeof s === 'string') {
+    // A list of messages translates line by line first, so one pattern cannot swallow its neighbours;
+    // a multiline text none of whose lines translates on its own falls back to the whole-text lookup.
+    if (s.includes('\n')) {
+      const lines = s.split('\n');
+      const translated = lines.map((line) => translateSingle(line) ?? line);
+      if (translated.some((line, i) => line !== lines[i])) arabic = translated.join('\n');
+    }
+    arabic ??= translateSingle(s);
+  }
   const out = arabic ?? s;
   return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '') : out;
 }
