@@ -1,21 +1,28 @@
 // Egyptian Tax Authority (ETA) e-invoice v1.0 server-side signing, submission, and status refresh.
 import { randomUUID } from 'node:crypto';
 import { read, write } from '../src/orm.js';
-import { buildEta, etaParties, isEgyptCompany, serializeEta } from '../src/models/etaEg.js';
+import { buildEta, canRefreshEta, canSubmitToEta, etaParties, isEgyptCompany, serializeEta } from '../src/models/etaEg.js';
 
 const DEFAULT_ID_URL = 'https://id.preprod.eta.gov.eg';
 const DEFAULT_API_URL = 'https://api.preprod.invoicing.eta.gov.eg';
 const DEFAULT_DOCUMENT_STATUS_PATH = '/api/v1.0/documents/{uuid}/details';
+const DEFAULT_SEARCH_DOCUMENTS_PATH = '/api/v1.0/documents/search';
 const DEFAULT_RECENT_DOCUMENTS_PATH = '/api/v1.0/documents/recent';
 const ETA_TIMEOUT_MS = 30000;
 const TOKEN_REFRESH_MARGIN_MS = 30000;
-const ETA_SNAPSHOT_FIELDS = ['eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_accepted_parties', 'eta_error', 'eta_attempt_id'];
+const ETA_CLOCK_SKEW_MS = 5 * 60 * 1000;
+const ETA_MAX_SEARCH_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const ETA_SEARCH_PAGE_SIZE = 100;
+const ETA_MAX_SEARCH_PAGES = 200;
+const ETA_SNAPSHOT_FIELDS = ['eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_accepted_parties', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta'];
 
 const clean = (v) => String(v ?? '').trim();
 const trimSlash = (url) => url.replace(/\/+$/, '');
 
 // Cached OAuth2 bearer tokens keyed by identity host + credentials; held in memory only.
 const tokenCache = new Map();
+// Active attempt IDs owned by in-flight submitEtaDocument calls in this process; empty after a restart.
+const activeAttempts = new Set();
 
 export function clearEtaTokenCache() {
   tokenCache.clear();
@@ -37,6 +44,7 @@ export function etaConfig(env = process.env) {
     signatureType: clean(env?.MIZAN_ETA_SIGNATURE_TYPE) || 'I',
     referenceKey: clean(env?.MIZAN_ETA_REFERENCE_KEY) || 'references',
     documentStatusPath: clean(env?.MIZAN_ETA_DOCUMENT_STATUS_PATH) || DEFAULT_DOCUMENT_STATUS_PATH,
+    searchDocumentsPath: clean(env?.MIZAN_ETA_SEARCH_DOCUMENTS_PATH) || clean(env?.MIZAN_ETA_RECENT_DOCUMENTS_PATH) || DEFAULT_SEARCH_DOCUMENTS_PATH,
     recentDocumentsPath: clean(env?.MIZAN_ETA_RECENT_DOCUMENTS_PATH) || DEFAULT_RECENT_DOCUMENTS_PATH,
   };
 }
@@ -231,30 +239,81 @@ async function postDocumentSubmission(cfg, signedDoc, token, fetchFn) {
     };
   }
 
+  let parsed;
   try {
-    return { outcome: 'ok', data: JSON.parse(rawText) };
+    parsed = JSON.parse(rawText);
   } catch {
     return {
       outcome: 'unknown',
       error: 'ETA submission outcome unknown: invalid JSON response',
     };
   }
+  const validDocList = (list) => list === undefined
+    || (Array.isArray(list) && list.every((item) => item && typeof item === 'object' && !Array.isArray(item)));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || !validDocList(parsed.acceptedDocuments) || !validDocList(parsed.rejectedDocuments)
+    || (!Array.isArray(parsed.acceptedDocuments) && !Array.isArray(parsed.rejectedDocuments))) {
+    return {
+      outcome: 'unknown',
+      error: 'ETA submission outcome unknown: unexpected response structure',
+    };
+  }
+  return { outcome: 'ok', data: parsed };
 }
 
-function restorePriorEta(db, move0) {
-  const current = read(db, 'account.move', move0.id);
-  const restored = { ...current };
-  for (const field of ETA_SNAPSHOT_FIELDS) {
-    if (Object.hasOwn(move0, field)) restored[field] = move0[field];
-    else delete restored[field];
+function parseAttemptMeta(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function idleAttemptMeta(priorUuids, priorSubmissionUuids) {
+  return priorUuids.length || priorSubmissionUuids.length
+    ? JSON.stringify({ priorUuids, priorSubmissionUuids })
+    : null;
+}
+
+function snapshotEtaFields(move) {
+  const snap = {};
+  for (const f of ETA_SNAPSHOT_FIELDS) {
+    if (Object.hasOwn(move, f)) snap[f] = move[f];
+  }
+  return snap;
+}
+
+function restoreSnapshot(db, moveId, snapshot) {
+  const hasSnap = snapshot && typeof snapshot === 'object';
+  const current = (db.records['account.move'] ?? []).find((m) => m.id === moveId);
+  const patch = {};
+  for (const f of ETA_SNAPSHOT_FIELDS) {
+    if (hasSnap && Object.hasOwn(snapshot, f)) patch[f] = snapshot[f];
+    else if (current && Object.hasOwn(current, f)) patch[f] = null;
+  }
+  const written = Object.keys(patch).length ? write(db, 'account.move', moveId, patch) : db;
+  const rec = (written.records['account.move'] ?? []).find((m) => m.id === moveId);
+  const cleaned = { ...rec };
+  for (const f of ETA_SNAPSHOT_FIELDS) {
+    if (!hasSnap || !Object.hasOwn(snapshot, f)) delete cleaned[f];
   }
   return {
-    ...db,
+    ...written,
     records: {
-      ...db.records,
-      'account.move': (db.records['account.move'] ?? []).map((m) => (m.id === move0.id ? restored : m)),
+      ...written.records,
+      'account.move': (written.records['account.move'] ?? []).map((m) => (m.id === moveId ? cleaned : m)),
     },
   };
+}
+
+function assertAttemptOwnership(db, moveId, attemptId, expectedState = 'submitting') {
+  const current = read(db, 'account.move', moveId);
+  if (!current || current.eta_state !== expectedState || current.eta_attempt_id !== attemptId) {
+    throw new Error('ETA submission claim was superseded');
+  }
+  return current;
 }
 
 const joinApiPath = (apiUrl, path) => `${apiUrl}${path.startsWith('/') ? path : `/${path}`}`;
@@ -336,24 +395,44 @@ export async function submitEtaDocument(env, store, { id }) {
     throw new Error('Unsupported MIZAN_ETA_SIGNATURE_TYPE: ETA requires an issuer (I) signature; provider-only signing is not supported');
   }
 
-  const db0 = store.get();
-  const move0 = read(db0, 'account.move', Number(id));
+  let db0 = store.get();
+  let move0 = read(db0, 'account.move', Number(id));
   validateMoveForEtaAction(db0, move0);
 
   if (move0.eta_state === 'submitting') {
-    throw new Error('An ETA submission is already in progress for this document');
+    if (move0.eta_attempt_id && activeAttempts.has(move0.eta_attempt_id)) {
+      throw new Error('An ETA submission is already in progress for this document');
+    }
+    const abandonedMeta = parseAttemptMeta(move0.eta_attempt_meta);
+    if (abandonedMeta?.phase === 'posting') {
+      // A POST may already have reached ETA before restart: move to unknown without reposting.
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, move0.eta_attempt_id, 'submitting');
+      store.commit(write(freshDb, 'account.move', move0.id, {
+        eta_state: 'unknown',
+        eta_attempt_meta: JSON.stringify({ ...abandonedMeta, phase: 'unknown' }),
+        eta_uuid: null,
+        eta_error: 'Previous ETA submission was interrupted while sending; checking ETA for its status',
+      }));
+      return {
+        accepted: false,
+        unknown: true,
+        state: 'unknown',
+        message: 'ETA submission outcome is unknown; refresh status from ETA instead of resubmitting',
+      };
+    }
+    // Pre-POST crash never reached ETA: release the abandoned claim before checking eligibility.
+    store.check?.();
+    const freshDb = store.get();
+    assertAttemptOwnership(freshDb, move0.id, move0.eta_attempt_id, 'submitting');
+    store.commit(restoreSnapshot(freshDb, move0.id, abandonedMeta?.priorSnapshot));
+    db0 = store.get();
+    move0 = read(db0, 'account.move', move0.id);
   }
-  const sameEnv = !clean(move0.eta_env) || clean(move0.eta_env) === cfg.apiUrl;
-  if (sameEnv) {
-    if (move0.eta_state === 'unknown') {
-      throw new Error('The previous ETA submission outcome is unknown; refresh status from ETA instead of resubmitting');
-    }
-    if (move0.eta_state === 'submitted') {
-      throw new Error('This document has already been submitted to ETA and is awaiting validation');
-    }
-    if (move0.eta_state === 'valid' || (!move0.eta_state && clean(move0.eta_uuid))) {
-      throw new Error('This document has already been accepted by ETA');
-    }
+  const submitCheck = canSubmitToEta(move0, cfg.apiUrl);
+  if (!submitCheck.ok) {
+    throw new Error(submitCheck.reason);
   }
 
   const { document, errors } = buildEta(db0, move0, { etaEnv: cfg.apiUrl });
@@ -369,93 +448,109 @@ export async function submitEtaDocument(env, store, { id }) {
   const parties = etaParties(docToSign);
   const attemptId = randomUUID();
   const fetchFn = globalThis.fetch;
-
-  // Claim the document before signing so overlapping clicks or restores cannot double-file.
-  const clearIfPresent = (field) => (move0[field] != null ? { [field]: null } : {});
-  const claimedDb = write(db0, 'account.move', move0.id, {
-    eta_state: 'submitting',
-    eta_attempt_id: attemptId,
-    eta_env: cfg.apiUrl,
-    ...clearIfPresent('eta_uuid'),
-    ...clearIfPresent('eta_long_id'),
-    ...clearIfPresent('eta_submission_uuid'),
-    ...clearIfPresent('eta_error'),
-    eta_accepted_parties: parties,
-  });
-  store.commit(claimedDb);
-
-  let token;
-  let signature;
-  try {
-    token = await fetchToken(cfg, fetchFn);
-    signature = await signSerialized(cfg, serialized, fetchFn);
-  } catch (e) {
-    store.check?.();
-    store.commit(restorePriorEta(claimedDb, move0));
-    throw e;
-  }
-
-  store.check?.();
-
-  const signedDoc = {
-    ...docToSign,
-    signatures: [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
+  const existingMeta = parseAttemptMeta(move0.eta_attempt_meta);
+  const priorUuids = [...new Set([
+    ...(existingMeta?.priorUuids ?? []),
+    ...(clean(move0.eta_uuid) ? [clean(move0.eta_uuid).toUpperCase()] : []),
+  ])];
+  const priorSubmissionUuids = [...new Set([
+    ...(existingMeta?.priorSubmissionUuids ?? []),
+    ...(clean(move0.eta_submission_uuid) ? [clean(move0.eta_submission_uuid)] : []),
+  ])];
+  const priorSnapshot = snapshotEtaFields(move0);
+  const signingMeta = {
+    phase: 'signing',
+    internalId: clean(docToSign.internalID),
+    issuerId: clean(docToSign.issuer?.id),
+    startedAt: new Date().toISOString(),
+    priorUuids,
+    priorSubmissionUuids,
+    priorSnapshot,
   };
 
-  let submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);
-  if (submission.retryAuth) {
+  activeAttempts.add(attemptId);
+  try {
+    // Claim the document before signing so overlapping clicks or restores cannot double-file.
+    const clearIfPresent = (field) => (move0[field] != null ? { [field]: null } : {});
+    const claimedDb = write(db0, 'account.move', move0.id, {
+      eta_state: 'submitting',
+      eta_attempt_id: attemptId,
+      eta_attempt_meta: JSON.stringify(signingMeta),
+      eta_env: cfg.apiUrl,
+      ...clearIfPresent('eta_uuid'),
+      ...clearIfPresent('eta_long_id'),
+      ...clearIfPresent('eta_submission_uuid'),
+      ...clearIfPresent('eta_error'),
+      eta_accepted_parties: parties,
+    });
+    store.commit(claimedDb);
+
+    let token;
+    let signature;
     try {
-      token = await fetchToken(cfg, fetchFn, { forceRefresh: true });
+      token = await fetchToken(cfg, fetchFn);
+      signature = await signSerialized(cfg, serialized, fetchFn);
     } catch (e) {
       store.check?.();
-      store.commit(restorePriorEta(claimedDb, move0));
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+      store.commit(restoreSnapshot(freshDb, move0.id, priorSnapshot));
       throw e;
     }
-    store.check?.();
-    submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);
-    if (submission.retryAuth) {
-      submission = { outcome: 'definitive_error', error: 'ETA submission failed (HTTP 401): Unauthorized' };
-    }
-  }
 
-  if (submission.outcome === 'definitive_error') {
     store.check?.();
-    store.commit(restorePriorEta(claimedDb, move0));
-    throw new Error(submission.error);
-  }
-
-  if (submission.outcome === 'unknown') {
-    store.check?.();
-    store.commit(write(claimedDb, 'account.move', move0.id, {
-      eta_state: 'unknown',
-      eta_attempt_id: attemptId,
-      eta_env: cfg.apiUrl,
-      eta_accepted_parties: parties,
-      eta_error: submission.error,
+    const postingMeta = { ...signingMeta, phase: 'posting', startedAt: new Date().toISOString() };
+    const prePostDb = store.get();
+    assertAttemptOwnership(prePostDb, move0.id, attemptId, 'submitting');
+    store.commit(write(prePostDb, 'account.move', move0.id, {
+      eta_attempt_meta: JSON.stringify(postingMeta),
     }));
-    return {
-      accepted: false,
-      unknown: true,
-      state: 'unknown',
-      message: 'ETA submission outcome is unknown; refresh status from ETA instead of resubmitting',
+
+    const signedDoc = {
+      ...docToSign,
+      signatures: [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
     };
-  }
 
-  const data = submission.data ?? {};
-  const internalId = clean(docToSign.internalID);
-  const accepted = (data.acceptedDocuments ?? []).find((d) => !d?.internalId || clean(d.internalId) === internalId);
-  const rejected = (data.rejectedDocuments ?? []).find((d) => !d?.internalId || clean(d.internalId) === internalId);
-
-  if (accepted) {
-    const uuid = clean(accepted.uuid).toUpperCase();
-    if (!uuid) {
+    let submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);
+    if (submission.retryAuth) {
+      try {
+        token = await fetchToken(cfg, fetchFn, { forceRefresh: true });
+      } catch (e) {
+        store.check?.();
+        const freshDb = store.get();
+        assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+        store.commit(restoreSnapshot(freshDb, move0.id, priorSnapshot));
+        throw e;
+      }
       store.check?.();
-      store.commit(write(claimedDb, 'account.move', move0.id, {
+      submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);
+      if (submission.retryAuth) {
+        submission = { outcome: 'definitive_error', error: 'ETA submission failed (HTTP 401): Unauthorized' };
+      }
+    }
+
+    if (submission.outcome === 'definitive_error') {
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+      store.commit(restoreSnapshot(freshDb, move0.id, priorSnapshot));
+      throw new Error(submission.error);
+    }
+
+    const markUnknown = (errorMsg) => {
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+      store.commit(write(freshDb, 'account.move', move0.id, {
         eta_state: 'unknown',
         eta_attempt_id: attemptId,
+        eta_attempt_meta: JSON.stringify({ ...postingMeta, phase: 'unknown' }),
         eta_env: cfg.apiUrl,
+        eta_uuid: null,
+        eta_long_id: null,
+        eta_submission_uuid: null,
         eta_accepted_parties: parties,
-        eta_error: 'ETA returned an unexpected submission response',
+        eta_error: errorMsg,
       }));
       return {
         accepted: false,
@@ -463,64 +558,170 @@ export async function submitEtaDocument(env, store, { id }) {
         state: 'unknown',
         message: 'ETA submission outcome is unknown; refresh status from ETA instead of resubmitting',
       };
+    };
+
+    if (submission.outcome === 'unknown') {
+      return markUnknown(submission.error);
     }
-    const longId = clean(accepted.longId) || null;
-    const submissionUuid = clean(data.submissionUUID) || null;
-    store.check?.();
-    store.commit(write(claimedDb, 'account.move', move0.id, {
-      eta_state: 'submitted',
-      eta_attempt_id: null,
-      eta_env: cfg.apiUrl,
-      eta_uuid: uuid,
-      eta_long_id: longId,
-      eta_submission_uuid: submissionUuid,
-      eta_accepted_parties: parties,
-      eta_error: null,
-    }));
-    return {
-      accepted: true,
-      state: 'submitted',
-      message: 'Submitted to ETA (awaiting validation)',
-      uuid,
-      longId,
-      submissionUuid,
-    };
-  }
 
-  if (rejected) {
-    const errorText = sanitize(formatEtaError(rejected.error), cfg, [token]);
-    store.check?.();
-    store.commit(write(claimedDb, 'account.move', move0.id, {
-      eta_state: 'rejected',
-      eta_attempt_id: null,
-      eta_env: cfg.apiUrl,
-      eta_uuid: null,
-      eta_long_id: null,
-      eta_submission_uuid: null,
-      eta_accepted_parties: null,
-      eta_error: errorText,
-    }));
-    return {
-      accepted: false,
-      state: 'rejected',
-      message: `ETA rejected the document: ${errorText}`,
-    };
-  }
+    const data = submission.data ?? {};
+    const internalId = clean(docToSign.internalID);
+    const acceptedList = Array.isArray(data.acceptedDocuments) ? data.acceptedDocuments : [];
+    const rejectedList = Array.isArray(data.rejectedDocuments) ? data.rejectedDocuments : [];
+    const accepted = acceptedList.find((d) => !d?.internalId || clean(d.internalId) === internalId);
+    const rejected = rejectedList.find((d) => !d?.internalId || clean(d.internalId) === internalId);
 
-  store.check?.();
-  store.commit(write(claimedDb, 'account.move', move0.id, {
-    eta_state: 'unknown',
-    eta_attempt_id: attemptId,
-    eta_env: cfg.apiUrl,
-    eta_accepted_parties: parties,
-    eta_error: 'ETA returned an unexpected submission response',
-  }));
-  return {
-    accepted: false,
-    unknown: true,
-    state: 'unknown',
-    message: 'ETA submission outcome is unknown; refresh status from ETA instead of resubmitting',
-  };
+    if (accepted) {
+      const uuid = clean(accepted.uuid).toUpperCase();
+      if (!uuid) {
+        return markUnknown('ETA returned an unexpected submission response');
+      }
+      const longId = clean(accepted.longId) || null;
+      const submissionUuid = clean(data.submissionUUID) || null;
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+      store.commit(write(freshDb, 'account.move', move0.id, {
+        eta_state: 'submitted',
+        eta_attempt_id: null,
+        eta_attempt_meta: idleAttemptMeta(priorUuids, priorSubmissionUuids),
+        eta_env: cfg.apiUrl,
+        eta_uuid: uuid,
+        eta_long_id: longId,
+        eta_submission_uuid: submissionUuid,
+        eta_accepted_parties: parties,
+        eta_error: null,
+      }));
+      return {
+        accepted: true,
+        state: 'submitted',
+        message: 'Submitted to ETA (awaiting validation)',
+        uuid,
+        longId,
+        submissionUuid,
+      };
+    }
+
+    if (rejected) {
+      const errorText = sanitize(formatEtaError(rejected.error), cfg, [token]);
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move0.id, attemptId, 'submitting');
+      store.commit(write(freshDb, 'account.move', move0.id, {
+        eta_state: 'rejected',
+        eta_attempt_id: null,
+        eta_attempt_meta: idleAttemptMeta(priorUuids, priorSubmissionUuids),
+        eta_env: cfg.apiUrl,
+        eta_uuid: null,
+        eta_long_id: null,
+        eta_submission_uuid: null,
+        eta_accepted_parties: null,
+        eta_error: errorText,
+      }));
+      return {
+        accepted: false,
+        state: 'rejected',
+        message: `ETA rejected the document: ${errorText}`,
+      };
+    }
+
+    return markUnknown('ETA returned an unexpected submission response');
+  } finally {
+    activeAttempts.delete(attemptId);
+  }
+}
+
+function matchesAttempt(item, { targetInternalId, targetIssuerId, priorUuids, priorSubmissionUuids, startedMs }) {
+  if (!item || typeof item !== 'object') return false;
+  if (clean(item.internalId ?? item.internalID) !== targetInternalId) return false;
+  const itemIssuer = clean(item.issuerId);
+  if (itemIssuer && itemIssuer !== targetIssuerId) return false;
+  const itemUuid = clean(item.uuid).toUpperCase();
+  if (itemUuid && priorUuids.has(itemUuid)) return false;
+  const itemSubUuid = clean(item.submissionUUID ?? item.submissionUuid);
+  if (itemSubUuid && priorSubmissionUuids.has(itemSubUuid)) return false;
+  const receivedRaw = clean(item.dateTimeReceived ?? item.submissionDate);
+  if (receivedRaw && Number.isFinite(startedMs)) {
+    const receivedMs = Date.parse(receivedRaw);
+    if (Number.isFinite(receivedMs) && receivedMs < startedMs - ETA_CLOCK_SKEW_MS) return false;
+  }
+  return true;
+}
+
+async function searchAttemptDocuments(cfg, token, fetchFn, meta) {
+  const targetInternalId = clean(meta?.internalId);
+  const targetIssuerId = clean(meta?.issuerId);
+  if (!targetInternalId || !targetIssuerId) {
+    return { token, matches: [], missingMeta: true };
+  }
+  const priorUuids = new Set((meta.priorUuids ?? []).map((u) => clean(u).toUpperCase()).filter(Boolean));
+  const priorSubmissionUuids = new Set((meta.priorSubmissionUuids ?? []).map((u) => clean(u)).filter(Boolean));
+  const startedMs = meta.startedAt ? Date.parse(meta.startedAt) : NaN;
+  const fromMs = Number.isFinite(startedMs) ? startedMs - ETA_CLOCK_SKEW_MS : Date.now() - 24 * 60 * 60 * 1000;
+  const toMs = Math.max(fromMs + 1000, Date.now() + ETA_CLOCK_SKEW_MS);
+
+  const matches = [];
+  const seenUuids = new Set();
+  const isRecentPath = cfg.searchDocumentsPath.includes('/recent');
+  let activeToken = token;
+
+  for (let winStart = fromMs; winStart < toMs; winStart += ETA_MAX_SEARCH_WINDOW_MS) {
+    const winEnd = Math.min(toMs, winStart + ETA_MAX_SEARCH_WINDOW_MS);
+    const fromIso = new Date(winStart).toISOString();
+    const toIso = new Date(winEnd).toISOString();
+
+    if (isRecentPath) {
+      for (let pageNo = 1; pageNo <= ETA_MAX_SEARCH_PAGES; pageNo += 1) {
+        const url = new URL(joinApiPath(cfg.apiUrl, cfg.searchDocumentsPath));
+        url.searchParams.set('submissionDateFrom', fromIso);
+        url.searchParams.set('submissionDateTo', toIso);
+        url.searchParams.set('direction', 'Sent');
+        url.searchParams.set('issuerId', targetIssuerId);
+        url.searchParams.set('pageSize', String(ETA_SEARCH_PAGE_SIZE));
+        url.searchParams.set('pageNo', String(pageNo));
+        const res = await fetchEtaJson(cfg, url.toString(), activeToken, fetchFn, 'ETA lookup');
+        activeToken = res.token;
+        const list = res.data?.result ?? res.data?.documents ?? (Array.isArray(res.data) ? res.data : []);
+        for (const item of Array.isArray(list) ? list : []) {
+          if (!matchesAttempt(item, { targetInternalId, targetIssuerId, priorUuids, priorSubmissionUuids, startedMs })) continue;
+          const u = clean(item.uuid).toUpperCase();
+          if (u && seenUuids.has(u)) continue;
+          if (u) seenUuids.add(u);
+          matches.push(item);
+        }
+        const totalPages = Number(res.data?.metadata?.totalPages ?? 1);
+        if (!Array.isArray(list) || list.length === 0 || pageNo >= totalPages) break;
+      }
+      continue;
+    }
+
+    let continuationToken = '';
+    const seenTokens = new Set();
+    for (let page = 0; page < ETA_MAX_SEARCH_PAGES; page += 1) {
+      const url = new URL(joinApiPath(cfg.apiUrl, cfg.searchDocumentsPath));
+      url.searchParams.set('submissionDateFrom', fromIso);
+      url.searchParams.set('submissionDateTo', toIso);
+      url.searchParams.set('internalID', targetInternalId);
+      url.searchParams.set('direction', 'Sent');
+      url.searchParams.set('pageSize', String(ETA_SEARCH_PAGE_SIZE));
+      if (continuationToken) url.searchParams.set('continuationToken', continuationToken);
+      const res = await fetchEtaJson(cfg, url.toString(), activeToken, fetchFn, 'ETA lookup');
+      activeToken = res.token;
+      const list = res.data?.result ?? res.data?.documents ?? (Array.isArray(res.data) ? res.data : []);
+      for (const item of Array.isArray(list) ? list : []) {
+        if (!matchesAttempt(item, { targetInternalId, targetIssuerId, priorUuids, priorSubmissionUuids, startedMs })) continue;
+        const u = clean(item.uuid).toUpperCase();
+        if (u && seenUuids.has(u)) continue;
+        if (u) seenUuids.add(u);
+        matches.push(item);
+      }
+      const nextToken = clean(res.data?.metadata?.continuationToken ?? res.data?.continuationToken);
+      if (!nextToken || nextToken.toLowerCase() === 'endofresultset' || seenTokens.has(nextToken)) break;
+      seenTokens.add(nextToken);
+      continuationToken = nextToken;
+    }
+  }
+  return { token: activeToken, matches, missingMeta: false };
 }
 
 /**
@@ -536,20 +737,52 @@ export async function refreshEtaStatus(env, store, { id }) {
   }
 
   const db0 = store.get();
-  const move = read(db0, 'account.move', Number(id));
+  let move = read(db0, 'account.move', Number(id));
   validateMoveForEtaAction(db0, move);
 
   if (move.eta_state === 'submitting') {
-    throw new Error('An ETA submission is already in progress for this document');
+    if (move.eta_attempt_id && activeAttempts.has(move.eta_attempt_id)) {
+      throw new Error('An ETA submission is already in progress for this document');
+    }
+    if (clean(move.eta_env) && clean(move.eta_env) !== cfg.apiUrl) {
+      throw new Error('This document was submitted to a different ETA environment; switch MIZAN_ETA_API_URL to check its status');
+    }
+    const abandonedMeta = parseAttemptMeta(move.eta_attempt_meta);
+    if (abandonedMeta?.phase !== 'posting') {
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move.id, move.eta_attempt_id, 'submitting');
+      const releasedDb = restoreSnapshot(freshDb, move.id, abandonedMeta?.priorSnapshot);
+      store.commit(releasedDb);
+      const released = read(releasedDb, 'account.move', move.id);
+      return {
+        found: false,
+        released: true,
+        state: released?.eta_state ?? null,
+        message: 'Previous ETA submission was interrupted before sending; you can submit again',
+      };
+    }
+    store.check?.();
+    const freshDb = store.get();
+    assertAttemptOwnership(freshDb, move.id, move.eta_attempt_id, 'submitting');
+    const movedDb = write(freshDb, 'account.move', move.id, {
+      eta_state: 'unknown',
+      eta_attempt_meta: JSON.stringify({ ...abandonedMeta, phase: 'unknown' }),
+      eta_uuid: null,
+      eta_error: 'Previous ETA submission was interrupted while sending; checking ETA for its status',
+    });
+    store.commit(movedDb);
+    move = read(movedDb, 'account.move', move.id);
   }
-  if (clean(move.eta_env) && clean(move.eta_env) !== cfg.apiUrl) {
-    throw new Error('This document was submitted to a different ETA environment; switch MIZAN_ETA_API_URL to check its status');
+  const refreshCheck = canRefreshEta(move, cfg.apiUrl);
+  if (!refreshCheck.ok) {
+    throw new Error(refreshCheck.reason);
   }
 
   let uuid = clean(move.eta_uuid).toUpperCase();
-  if (!uuid && move.eta_state !== 'unknown') {
-    throw new Error('This document has not been submitted to ETA yet');
-  }
+  const attemptMeta = parseAttemptMeta(move.eta_attempt_meta);
+  const priorUuids = attemptMeta?.priorUuids ?? [];
+  const priorSubmissionUuids = attemptMeta?.priorSubmissionUuids ?? [];
 
   const fetchFn = globalThis.fetch;
   let token = await fetchToken(cfg, fetchFn);
@@ -557,17 +790,17 @@ export async function refreshEtaStatus(env, store, { id }) {
   let recoveredSubUuid = null;
 
   if (!uuid) {
-    const recentUrl = new URL(joinApiPath(cfg.apiUrl, cfg.recentDocumentsPath));
-    const internalId = clean(move.name);
-    if (!recentUrl.searchParams.has('internalId')) recentUrl.searchParams.set('internalId', internalId);
-    const recentRes = await fetchEtaJson(cfg, recentUrl.toString(), token, fetchFn, 'ETA lookup');
-    token = recentRes.token;
-    const list = recentRes.data?.result ?? recentRes.data?.documents ?? (Array.isArray(recentRes.data) ? recentRes.data : []);
-    const matches = list.filter((item) => {
-      if (clean(item?.internalId ?? item?.internalID) !== internalId) return false;
-      const itemIssuer = clean(item?.issuerId);
-      return !itemIssuer || itemIssuer === cfg.taxpayerId;
-    });
+    const searchRes = await searchAttemptDocuments(cfg, token, fetchFn, attemptMeta);
+    token = searchRes.token;
+    if (searchRes.missingMeta) {
+      const msg = 'Cannot reconcile this filing automatically without attempt metadata; manual reconciliation is required';
+      store.check?.();
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move.id, move.eta_attempt_id, 'unknown');
+      store.commit(write(freshDb, 'account.move', move.id, { eta_error: msg }));
+      return { found: false, state: 'unknown', message: msg };
+    }
+    const { matches } = searchRes;
     if (matches.length === 0) {
       return {
         found: false,
@@ -578,7 +811,9 @@ export async function refreshEtaStatus(env, store, { id }) {
     if (matches.length > 1) {
       const msg = 'Multiple ETA documents matched this invoice number; manual reconciliation is required';
       store.check?.();
-      store.commit(write(db0, 'account.move', move.id, { eta_error: msg }));
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move.id, move.eta_attempt_id, 'unknown');
+      store.commit(write(freshDb, 'account.move', move.id, { eta_error: msg }));
       return { found: false, state: 'unknown', message: msg };
     }
     uuid = clean(matches[0].uuid).toUpperCase();
@@ -587,7 +822,9 @@ export async function refreshEtaStatus(env, store, { id }) {
     if (!uuid) {
       const msg = 'ETA returned an incomplete match; manual reconciliation is required';
       store.check?.();
-      store.commit(write(db0, 'account.move', move.id, { eta_error: msg }));
+      const freshDb = store.get();
+      assertAttemptOwnership(freshDb, move.id, move.eta_attempt_id, 'unknown');
+      store.commit(write(freshDb, 'account.move', move.id, { eta_error: msg }));
       return { found: false, state: 'unknown', message: msg };
     }
   }
@@ -617,13 +854,20 @@ export async function refreshEtaStatus(env, store, { id }) {
     etaError = extractValidationErrorText(doc, cfg, token);
     message = `ETA rejected the document: ${etaError}`;
   } else if (rawStatus === 'cancelled') {
-    etaState = 'rejected';
+    etaState = 'cancelled';
     etaError = 'Document was cancelled on ETA';
     message = 'Document was cancelled on ETA';
   }
 
   store.check?.();
-  store.commit(write(db0, 'account.move', move.id, {
+  const currentDb = store.get();
+  const currentMove = read(currentDb, 'account.move', move.id);
+  if (move.eta_state === 'unknown') {
+    assertAttemptOwnership(currentDb, move.id, move.eta_attempt_id, 'unknown');
+  } else if (!currentMove || currentMove.eta_state === 'submitting' || clean(currentMove.eta_uuid).toUpperCase() !== uuid) {
+    throw new Error('The ETA status changed while refreshing; reload and try again');
+  }
+  store.commit(write(currentDb, 'account.move', move.id, {
     eta_state: etaState,
     eta_uuid: uuid,
     eta_long_id: longId,
@@ -631,6 +875,7 @@ export async function refreshEtaStatus(env, store, { id }) {
     eta_env: envUrl,
     eta_error: etaError,
     eta_attempt_id: null,
+    eta_attempt_meta: idleAttemptMeta(priorUuids, priorSubmissionUuids),
   }));
   return { found: true, state: etaState, uuid, longId, submissionUuid, message };
 }

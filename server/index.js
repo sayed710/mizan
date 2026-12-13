@@ -38,7 +38,7 @@ import { deliver, deliverMailing, resumeQueued, trackingResponse } from './mailt
 import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/models/mailing.js';
 import { handleWebhook, MAX_WEBHOOK_BODY, readRaw, verifyWebhook, WEBHOOK_WRITE } from './whatsapp.js';
 import { aiDraft, createDigitizedBill, finishDigitizedBill, ingestIot, integrationStatus, issueIotToken, quoteShipping, sendSmsCampaign, sendWhatsApp, syncMarketplace } from './integrations.js';
-import { refreshEtaStatus, submitEtaDocument } from './etaEg.js';
+import { etaConfig, refreshEtaStatus, submitEtaDocument } from './etaEg.js';
 import { checkPagePassword, resolveUrl, robots, sitemap } from '../src/models/websiteplus.js';
 import { SHARED_MODELS, read, search } from '../src/orm.js';
 import { countProduct } from '../src/models/valuation.js';
@@ -919,7 +919,10 @@ async function api(req, res, path) {
   const user = sessionUser(req);
   if (!user) return send(res, 401, { error: 'Not logged in' });
 
-  if (path === '/api/session' && req.method === 'GET') return send(res, 200, { ...user, selection: undefined, canReset: user.isAdmin && RESET_ALLOWED, smtp: !!SMTP, integrations: { ...integrationStatus(), smtp: !!SMTP } });
+  if (path === '/api/session' && req.method === 'GET') {
+    const status = integrationStatus();
+    return send(res, 200, { ...user, selection: undefined, canReset: user.isAdmin && RESET_ALLOWED, smtp: !!SMTP, integrations: { ...status, ...(status.eta ? { eta_env: etaConfig(ENV).apiUrl } : {}), smtp: !!SMTP } });
+  }
   const action = ACTIONS[path];
   if (action && req.method === 'POST') {
     if (action.need && !{ ...integrationStatus(), smtp: !!SMTP }[action.need]) return send(res, 400, { error: `The ${action.need} integration is not configured` });

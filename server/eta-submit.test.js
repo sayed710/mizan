@@ -7,7 +7,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 import { seed } from '../src/seed.js';
 import { create, read, search, write } from '../src/orm.js';
 import { applyDiff, diffDb } from '../src/sync.js';
-import { creditNote, postMove } from '../src/models/accounting.js';
+import { creditNote, postMove, resetMove } from '../src/models/accounting.js';
 import { models } from '../src/models/index.js';
 import { createCompany } from '../src/models/company.js';
 import { countryIdFor } from '../src/models/country.js';
@@ -84,8 +84,8 @@ function makeStore(ctx, { isAdmin = true } = {}) {
   };
 }
 
-function mockEtaFetch({ tokenHandler, signerHandler, submitHandler, detailsHandler, recentHandler }) {
-  const calls = { token: [], signer: [], submit: [], details: [], recent: [] };
+function mockEtaFetch({ tokenHandler, signerHandler, submitHandler, detailsHandler, searchHandler, recentHandler }) {
+  const calls = { token: [], signer: [], submit: [], details: [], search: [], recent: [] };
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/connect/token')) {
@@ -99,6 +99,10 @@ function mockEtaFetch({ tokenHandler, signerHandler, submitHandler, detailsHandl
     if (u.includes('/api/v1.0/documentsubmissions/')) {
       calls.submit.push({ url: u, init });
       return submitHandler(u, init, calls.submit.length);
+    }
+    if (searchHandler && u.includes('/documents/search')) {
+      calls.search.push({ url: u, init });
+      return searchHandler(u, init, calls.search.length);
     }
     if (recentHandler && u.includes('/documents/recent')) {
       calls.recent.push({ url: u, init });
@@ -774,15 +778,16 @@ test('ETA lost reply: timeout or unreadable response saves unknown state, blocks
     tokenHandler: () => jsonResponse({ access_token: 'tok-lost', expires_in: 3600 }),
     signerHandler: () => new Response('SIG', { status: 200 }),
     submitHandler: () => { throw new Error('ETIMEDOUT'); },
-    recentHandler: () => jsonResponse({
+    searchHandler: () => jsonResponse({
       result: [{
         uuid: 'RECOVERED12345678901234567',
         longId: 'LONG-REC',
         submissionUUID: 'SUB-REC',
-        internalId,
+        internalID: internalId,
         issuerId: '123456789',
         status: 'Valid',
       }],
+      metadata: { continuationToken: 'EndofResultSet' },
     }),
     detailsHandler: () => jsonResponse({
       uuid: 'RECOVERED12345678901234567',
@@ -885,12 +890,19 @@ test('ETA manual corrections: recordEtaAcceptance clears or preserves automatic 
   });
   await submitEtaDocument(baseEnv(), store, { id });
 
-  // Keeping the same UUID preserves longId, submissionUUID, and env.
+  // Keeping the same UUID unchanged preserves server-tracked status, longId, submissionUUID, and env (does not validate).
   ctx.db = applyDiff(ctx.db, diffDb(ctx.db, recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'OLD12345678901234567890123' }).db), { isAdmin: true, author: 'Manager' });
   const kept = read(ctx.db, 'account.move', id);
   assert.equal(kept.eta_long_id, 'LONG-OLD');
   assert.equal(kept.eta_submission_uuid, 'SUB-OLD');
-  assert.equal(kept.eta_state, 'valid');
+  assert.equal(kept.eta_state, 'submitted');
+
+  // Opening and saving the prefilled wizard on a submitted invoice does not unlock credit notes.
+  const cnRes = creditNote(ctx.db, kept, { date: '2026-03-12', post: true });
+  ctx.db = cnRes.db ?? cnRes;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === id && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', refund.id)).errors.some((e) => /validated by ETA/.test(e)));
 
   // Replacing UUID clears stale longId, submissionUUID, and env.
   ctx.db = applyDiff(ctx.db, diffDb(ctx.db, recordEtaAcceptance(ctx.db, kept, { eta_uuid: 'NEW12345678901234567890123' }).db), { isAdmin: true, author: 'Manager' });
@@ -921,8 +933,16 @@ test('ETA guard: ordinary invoice editors cannot spoof eta_error, eta_state, eta
     ['eta_long_id', 'FORGED-LONG'],
     ['eta_submission_uuid', 'FORGED-SUB'],
   ]) {
-    assert.throws(() => editorStore.commit(write(ctx.db, 'account.move', id, { [field]: val })), /change only with the ETA UUID/);
+    const forged = {
+      ...ctx.db,
+      records: {
+        ...ctx.db.records,
+        'account.move': ctx.db.records['account.move'].map((m) => (m.id === id ? { ...m, [field]: val } : m)),
+      },
+    };
+    assert.throws(() => editorStore.commit(forged), /change only with the ETA UUID/);
   }
+  assert.throws(() => write(ctx.db, 'account.move', id, { eta_state: 'valid' }), /ETA UUID is required/);
   assert.throws(
     () => editorStore.commit(write(ctx.db, 'account.move', id, {
       eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
@@ -955,4 +975,385 @@ test('ETA i18n: Arabic translations cover acknowledgements, status updates, and 
   assert.equal(translate('ETA validated the document', 'ar'), 'تحققت مصلحة الضرائب من صحة المستند');
   const multiline = translate('ETA rejected the document: CF321: Validation error\nCF322: Invalid item code', 'ar');
   assert.match(multiline, /^رفضت مصلحة الضرائب المستند: CF321: Validation error\nCF322: Invalid item code$/);
+});
+
+test('ETA recovery pagination: finds filings on later pages and refuses duplicates spanning multiple pages', async () => {
+  const ctx = egSetup();
+  const inv1 = postInvoice(ctx);
+  const inv2 = postInvoice(ctx);
+  const store = makeStore(ctx);
+  const id1Name = read(ctx.db, 'account.move', inv1).name;
+  const id2Name = read(ctx.db, 'account.move', inv2).name;
+
+  // Match only on page 2 via continuationToken.
+  let mode = 'page2_match';
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-page', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => { throw new Error('ETIMEDOUT'); },
+    searchHandler: (u) => {
+      const tokenParam = new URL(u).searchParams.get('continuationToken');
+      if (mode === 'page2_match') {
+        if (!tokenParam) {
+          return jsonResponse({
+            result: [{ uuid: 'OTHER123456789012345678901', internalID: 'INV/OTHER', issuerId: '123456789' }],
+            metadata: { continuationToken: 'tok-p2' },
+          });
+        }
+        return jsonResponse({
+          result: [{ uuid: 'PAGETWO1234567890123456789', longId: 'LONG-P2', submissionUUID: 'SUB-P2', internalID: id1Name, issuerId: '123456789' }],
+          metadata: { continuationToken: 'EndofResultSet' },
+        });
+      }
+      // Duplicate across pages: page 1 has 1 match, page 2 has a second match.
+      if (!tokenParam) {
+        return jsonResponse({
+          result: [{ uuid: 'DUPONE12345678901234567890', internalID: id2Name, issuerId: '123456789' }],
+          metadata: { continuationToken: 'tok-dup-p2' },
+        });
+      }
+      return jsonResponse({
+        result: [{ uuid: 'DUPTWO12345678901234567890', internalID: id2Name, issuerId: '123456789' }],
+        metadata: { continuationToken: 'EndofResultSet' },
+      });
+    },
+    detailsHandler: () => jsonResponse({ status: 'Valid', longId: 'LONG-P2', submissionUUID: 'SUB-P2' }),
+  });
+
+  await submitEtaDocument(baseEnv(), store, { id: inv1 });
+  const rec1 = await refreshEtaStatus(baseEnv(), store, { id: inv1 });
+  assert.equal(rec1.state, 'valid');
+  assert.equal(rec1.uuid, 'PAGETWO1234567890123456789');
+  assert.equal(calls.search.length, 2);
+
+  mode = 'page2_dup';
+  await submitEtaDocument(baseEnv(), store, { id: inv2 });
+  const rec2 = await refreshEtaStatus(baseEnv(), store, { id: inv2 });
+  assert.equal(rec2.found, false);
+  assert.equal(rec2.state, 'unknown');
+  assert.match(read(ctx.db, 'account.move', inv2).eta_error, /Multiple ETA documents/);
+});
+
+test('ETA reset to draft: rejected, invalid, and cancelled invoices reset and save cleanly even for non-managers; locked filings stay blocked', async () => {
+  const ctx = egSetup();
+  const invRej = postInvoice(ctx);
+  const invInv = postInvoice(ctx);
+  const invCan = postInvoice(ctx);
+  const invValid = postInvoice(ctx);
+  const store = makeStore(ctx);
+
+  let nextOutcome = 'reject';
+  let nextStatus = 'Valid';
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-rst', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: (_u, init) => {
+      const doc = JSON.parse(init.body).documents[0];
+      if (nextOutcome === 'reject') {
+        return jsonResponse({
+          submissionUUID: 'SUB-REJ',
+          acceptedDocuments: [],
+          rejectedDocuments: [{ internalId: doc.internalID, error: { code: 'E1', message: 'Rejected' } }],
+        }, 202);
+      }
+      return jsonResponse({
+        submissionUUID: `SUB-${doc.internalID}`,
+        acceptedDocuments: [{ uuid: `UUID${String(doc.internalID).replace(/[^A-Z0-9]/gi, '').padEnd(22, '0').slice(0, 22).toUpperCase()}`, longId: 'L', internalId: doc.internalID }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+    detailsHandler: () => jsonResponse({ status: nextStatus, validationResults: { status: nextStatus, validationSteps: [{ name: 'S', status: nextStatus, error: { errorCode: 'E2', error: 'Bad' } }] } }),
+  });
+
+  await submitEtaDocument(baseEnv(), store, { id: invRej });
+  nextOutcome = 'accept';
+  await submitEtaDocument(baseEnv(), store, { id: invInv });
+  nextStatus = 'Invalid';
+  await refreshEtaStatus(baseEnv(), store, { id: invInv });
+
+  await submitEtaDocument(baseEnv(), store, { id: invCan });
+  nextStatus = 'Cancelled';
+  await refreshEtaStatus(baseEnv(), store, { id: invCan });
+
+  await submitEtaDocument(baseEnv(), store, { id: invValid });
+  nextStatus = 'Valid';
+  await refreshEtaStatus(baseEnv(), store, { id: invValid });
+
+  // Non-manager can reset rejected, invalid, and cancelled invoices to draft, clearing all ETA metadata.
+  const clerkStore = makeStore(ctx, { isAdmin: false });
+  for (const [label, targetId, expectedState] of [['rejected', invRej, 'rejected'], ['invalid', invInv, 'invalid'], ['cancelled', invCan, 'cancelled']]) {
+    assert.equal(read(ctx.db, 'account.move', targetId).eta_state, expectedState, label);
+    clerkStore.commit(resetMove(ctx.db, targetId).db);
+    const after = read(ctx.db, 'account.move', targetId);
+    assert.equal(after.state, 'draft', label);
+    for (const f of ['eta_state', 'eta_uuid', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta', 'eta_accepted_parties']) {
+      assert.equal(after[f] ?? null, null, `${label}.${f}`);
+    }
+  }
+
+  // Valid filing stays blocked from reset.
+  assert.throws(() => resetMove(ctx.db, invValid), /accepted by ETA cannot be reset/);
+});
+
+test('ETA cutover & cancelled status: Send to ETA shows after env cutover, Refresh stays visible on valid, and cancelled blocks credit notes', async () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const store = makeStore(ctx);
+  const sendBtn = models['account.move'].form.buttons.find((b) => b.label === 'Send to ETA');
+  const refreshBtn = models['account.move'].form.buttons.find((b) => b.label === 'Refresh ETA Status');
+
+  let docStatus = 'Valid';
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-cut', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: (u, init) => {
+      const doc = JSON.parse(init.body).documents[0];
+      const isProd = new URL(u).host === 'api.invoicing.eta.gov.eg';
+      return jsonResponse({
+        submissionUUID: isProd ? 'SUB-P' : 'SUB-T',
+        acceptedDocuments: [{
+          uuid: doc.documentType === 'c' ? 'CNPROD12345678901234567890' : (isProd ? 'INVPROD1234567890123456789' : 'INVTEST1234567890123456789'),
+          longId: 'L',
+          internalId: doc.internalID,
+        }],
+        rejectedDocuments: [],
+      }, 202);
+    },
+    detailsHandler: () => jsonResponse({ status: docStatus }),
+  });
+
+  // File & validate invoice + credit note in preprod.
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+  await refreshEtaStatus(baseEnv(), store, { id: invId });
+
+  const cnRes = creditNote(ctx.db, read(ctx.db, 'account.move', invId), { date: '2026-03-12', post: true });
+  ctx.db = cnRes.db ?? cnRes;
+  const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === invId && m.move_type === 'out_refund');
+  if (refund.state !== 'posted') ctx.db = postMove(ctx.db, refund.id);
+  await submitEtaDocument(baseEnv(), store, { id: refund.id });
+  await refreshEtaStatus(baseEnv(), store, { id: refund.id });
+
+  const preprodUser = { integrations: { eta: true, eta_env: 'https://api.preprod.invoicing.eta.gov.eg' } };
+  const prodUser = { integrations: { eta: true, eta_env: 'https://api.invoicing.eta.gov.eg' } };
+  const invMove = () => read(ctx.db, 'account.move', invId);
+
+  // Same environment: Send to ETA hidden, Refresh ETA Status visible on valid (Finding 9).
+  assert.equal(sendBtn.when(invMove(), ctx.db, preprodUser), false);
+  assert.equal(refreshBtn.when(invMove(), ctx.db, preprodUser), true);
+
+  // Cutover to prod: Send to ETA visible for live filing, Refresh hidden for preprod filing (Finding 3).
+  assert.equal(sendBtn.when(invMove(), ctx.db, prodUser), true);
+  assert.equal(refreshBtn.when(invMove(), ctx.db, prodUser), false);
+
+  // Re-file and validate original invoice in prod; preprod-tested credit note can now file in prod (Finding 11).
+  const prodEnv = baseEnv({ MIZAN_ETA_ID_URL: 'https://id.eta.gov.eg', MIZAN_ETA_API_URL: 'https://api.invoicing.eta.gov.eg' });
+  await submitEtaDocument(prodEnv, store, { id: invId });
+  await refreshEtaStatus(prodEnv, store, { id: invId });
+  await submitEtaDocument(prodEnv, store, { id: refund.id });
+  assert.equal(read(ctx.db, 'account.move', refund.id).eta_env, 'https://api.invoicing.eta.gov.eg');
+  assert.equal(read(ctx.db, 'account.move', refund.id).eta_uuid, 'CNPROD12345678901234567890');
+
+  // If ETA later cancels a valid prod invoice, Refresh updates it to cancelled and blocks credit notes (Finding 9).
+  const invCanId = postInvoice(ctx);
+  docStatus = 'Valid';
+  await submitEtaDocument(prodEnv, store, { id: invCanId });
+  await refreshEtaStatus(prodEnv, store, { id: invCanId });
+  assert.equal(refreshBtn.when(read(ctx.db, 'account.move', invCanId), ctx.db, prodUser), true);
+  docStatus = 'Cancelled';
+  const cancelledRes = await refreshEtaStatus(prodEnv, store, { id: invCanId });
+  assert.equal(cancelledRes.state, 'cancelled');
+  assert.equal(read(ctx.db, 'account.move', invCanId).eta_state, 'cancelled');
+  const cn2 = creditNote(ctx.db, read(ctx.db, 'account.move', invCanId), { date: '2026-03-13', post: true });
+  ctx.db = cn2.db ?? cn2;
+  const refund2 = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === invCanId && m.move_type === 'out_refund');
+  if (refund2.state !== 'posted') ctx.db = postMove(ctx.db, refund2.id);
+  await assert.rejects(submitEtaDocument(prodEnv, store, { id: refund2.id }), /validated by ETA/);
+});
+
+test('ETA crash recovery: abandoned submitting claims release pre-POST and reconcile post-POST without reposting', async () => {
+  const ctx = egSetup();
+  const invPre = postInvoice(ctx);
+  const invPost = postInvoice(ctx);
+  const store = makeStore(ctx);
+  const refreshBtn = models['account.move'].form.buttons.find((b) => b.label === 'Refresh ETA Status');
+
+  const preName = read(ctx.db, 'account.move', invPre).name;
+  const postName = read(ctx.db, 'account.move', invPost).name;
+
+  // Simulate process loss BEFORE POST dispatch (phase: signing, attemptId not in activeAttempts).
+  store.commit(write(ctx.db, 'account.move', invPre, {
+    eta_state: 'submitting',
+    eta_attempt_id: 'dead-worker-pre',
+    eta_env: 'https://api.preprod.invoicing.eta.gov.eg',
+    eta_attempt_meta: JSON.stringify({ phase: 'signing', internalId: preName, issuerId: '123456789', startedAt: new Date().toISOString(), priorUuids: [], priorSubmissionUuids: [], priorSnapshot: null }),
+  }));
+  assert.equal(refreshBtn.when(read(ctx.db, 'account.move', invPre), ctx.db, { integrations: { eta: true, eta_env: 'https://api.preprod.invoicing.eta.gov.eg' } }), true);
+  const released = await refreshEtaStatus(baseEnv(), store, { id: invPre });
+  assert.equal(released.released, true);
+  assert.equal(read(ctx.db, 'account.move', invPre).eta_state ?? null, null);
+  assert.equal(read(ctx.db, 'account.move', invPre).eta_attempt_id ?? null, null);
+
+  // Simulate process loss AFTER POST dispatch (phase: posting, attemptId not in activeAttempts).
+  store.commit(write(ctx.db, 'account.move', invPost, {
+    eta_state: 'submitting',
+    eta_attempt_id: 'dead-worker-post',
+    eta_env: 'https://api.preprod.invoicing.eta.gov.eg',
+    eta_attempt_meta: JSON.stringify({ phase: 'posting', internalId: postName, issuerId: '123456789', startedAt: new Date().toISOString(), priorUuids: [], priorSubmissionUuids: [], priorSnapshot: null }),
+  }));
+
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-crash', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => jsonResponse({}, 202),
+    searchHandler: (u) => {
+      const requestedId = new URL(u).searchParams.get('internalID');
+      return jsonResponse({
+        result: [{ uuid: 'CRASHREC123456789012345678', longId: 'L-CRASH', submissionUUID: 'SUB-CRASH', internalID: requestedId, issuerId: '123456789' }],
+        metadata: { continuationToken: 'EndofResultSet' },
+      });
+    },
+    detailsHandler: () => jsonResponse({ status: 'Valid', longId: 'L-CRASH', submissionUUID: 'SUB-CRASH' }),
+  });
+
+  // Calling submitEtaDocument on a post-POST abandoned claim moves it to unknown without reposting.
+  const subAttempt = await submitEtaDocument(baseEnv(), store, { id: invPost });
+  assert.equal(subAttempt.unknown, true);
+  assert.equal(calls.submit.length, 0);
+  assert.equal(read(ctx.db, 'account.move', invPost).eta_state, 'unknown');
+
+  // Re-simulate directly from submitting (phase: posting) to verify refreshEtaStatus recovers without reposting.
+  const invPost2 = postInvoice(ctx);
+  const post2Name = read(ctx.db, 'account.move', invPost2).name;
+  store.commit(write(ctx.db, 'account.move', invPost2, {
+    eta_state: 'submitting',
+    eta_attempt_id: 'dead-worker-post-2',
+    eta_env: 'https://api.preprod.invoicing.eta.gov.eg',
+    eta_attempt_meta: JSON.stringify({ phase: 'posting', internalId: post2Name, issuerId: '123456789', startedAt: new Date().toISOString(), priorUuids: [], priorSubmissionUuids: [], priorSnapshot: null }),
+  }));
+  const rec = await refreshEtaStatus(baseEnv(), {
+    ...store,
+  }, { id: invPost2 });
+  assert.equal(rec.state, 'valid');
+  assert.equal(calls.submit.length, 0);
+});
+
+test('ETA recovery identity: excludes older invalid filings on retry and survives invoice resequencing', async () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const store = makeStore(ctx);
+  const origName = read(ctx.db, 'account.move', invId).name;
+
+  let step = 'first';
+  let searchItems = [];
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-id', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => {
+      if (step === 'first') {
+        return jsonResponse({
+          submissionUUID: 'SUB-OLD-INVALID',
+          acceptedDocuments: [{ uuid: 'OLDINVALID1234567890123456', longId: 'L-OLD', internalId: origName }],
+          rejectedDocuments: [],
+        }, 202);
+      }
+      throw new Error('ETIMEDOUT');
+    },
+    searchHandler: (u) => {
+      const searchedInternalId = new URL(u).searchParams.get('internalID');
+      return jsonResponse({
+        result: searchItems.filter((i) => i.internalID === searchedInternalId),
+        metadata: { continuationToken: 'EndofResultSet' },
+      });
+    },
+    detailsHandler: (u) => {
+      if (u.includes('OLDINVALID')) return jsonResponse({ status: 'Invalid', validationResults: { status: 'Invalid', validationSteps: [{ status: 'Invalid', error: { error: 'Old error' } }] } });
+      return jsonResponse({ status: 'Valid', longId: 'L-NEW', submissionUUID: 'SUB-NEW' });
+    },
+  });
+
+  // First submission accepted then marked Invalid.
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+  await refreshEtaStatus(baseEnv(), store, { id: invId });
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state, 'invalid');
+
+  // Retry times out (unknown), and ETA search still only returns the older invalid UUID.
+  step = 'retry';
+  await submitEtaDocument(baseEnv(), store, { id: invId });
+  searchItems = [{ uuid: 'OLDINVALID1234567890123456', longId: 'L-OLD', submissionUUID: 'SUB-OLD-INVALID', internalID: origName, issuerId: '123456789' }];
+  const notAdopted = await refreshEtaStatus(baseEnv(), store, { id: invId });
+  assert.equal(notAdopted.found, false);
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state, 'unknown');
+  assert.equal(read(ctx.db, 'account.move', invId).eta_uuid ?? null, null);
+
+  // Resequence the invoice locally while unknown; recovery still searches by persisted internalId and adopts only the new filing.
+  store.commit(write(ctx.db, 'account.move', invId, { name: 'INV/2026/99999' }));
+  searchItems.push({ uuid: 'NEWVALID123456789012345678', longId: 'L-NEW', submissionUUID: 'SUB-NEW', internalID: origName, issuerId: '123456789' });
+  const recovered = await refreshEtaStatus(baseEnv(), store, { id: invId });
+  assert.equal(recovered.found, true);
+  assert.equal(recovered.uuid, 'NEWVALID123456789012345678');
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state, 'valid');
+});
+
+test('ETA malformed reply: non-array document list moves filing to unknown instead of leaving it stuck in submitting', async () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const store = makeStore(ctx);
+
+  mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'tok-bad', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => jsonResponse({ submissionUUID: 'SUB-BAD', acceptedDocuments: { unexpected: true }, rejectedDocuments: [] }, 202),
+  });
+
+  const out = await submitEtaDocument(baseEnv(), store, { id: invId });
+  assert.equal(out.accepted, false);
+  assert.equal(out.unknown, true);
+  assert.equal(out.state, 'unknown');
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state, 'unknown');
+  assert.match(read(ctx.db, 'account.move', invId).eta_error, /unexpected response structure/);
+});
+
+test('ETA state machine & guard: enforces transitions, blocks editor mislinking on submitting/unknown, and blocks partial manager clears', () => {
+  const ctx = egSetup();
+  const invId = postInvoice(ctx);
+  const adminStore = makeStore(ctx, { isAdmin: true });
+  const editorStore = makeStore(ctx, { isAdmin: false });
+  const UUID1 = 'AAAA1234567890123456789012';
+  const UUID2 = 'BBBB1234567890123456789012';
+  const PARTIES = JSON.stringify({ issuer: { id: '123456789' }, receiver: { id: '987654321' }, taxpayerActivityCode: '4620' });
+
+  // Forbidden direct jump '' -> valid (no prior UUID) and '' -> submitted without attempt.
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'valid', eta_uuid: UUID1 })), /Invalid ETA status transition/);
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'submitted', eta_uuid: UUID1 })), /Invalid ETA status transition/);
+
+  // '' -> submitting -> unknown: editor cannot spoof eta_uuid onto submitting or unknown.
+  adminStore.commit(write(ctx.db, 'account.move', invId, {
+    eta_state: 'submitting', eta_attempt_id: 'att-1', eta_env: 'https://api.preprod.invoicing.eta.gov.eg', eta_accepted_parties: PARTIES,
+  }));
+  assert.throws(() => editorStore.commit(write(ctx.db, 'account.move', invId, { eta_uuid: UUID1, eta_accepted_parties: PARTIES })), /cannot carry an ETA UUID|Only accounting managers|change only with/);
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'valid', eta_uuid: UUID1, eta_attempt_id: null })), /Invalid ETA status transition/);
+
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'unknown', eta_error: 'timeout' }));
+  assert.throws(() => editorStore.commit(write(ctx.db, 'account.move', invId, { eta_uuid: UUID1, eta_accepted_parties: PARTIES })), /cannot carry an ETA UUID|Only accounting managers/);
+
+  // unknown -> submitted -> valid -> cancelled -> submitting -> rejected -> draft.
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'submitted', eta_uuid: UUID1, eta_attempt_id: null, eta_error: null }));
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'unknown', eta_uuid: null, eta_attempt_id: 'att-2' })), /Invalid ETA status transition/);
+
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'valid' }));
+  // Partial manager write clearing eta_uuid while keeping eta_state='valid' is rejected (Finding 10).
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_uuid: null })), /ETA UUID is required/);
+  // Partial manager write clearing eta_state while keeping eta_uuid or eta_env is rejected.
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: null })), /cannot remain without an ETA status/);
+  // Forbidden valid -> submitted regression.
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'submitted' })), /Invalid ETA status transition/);
+
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'cancelled', eta_error: 'Cancelled' }));
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'submitting', eta_attempt_id: 'att-3', eta_uuid: null, eta_error: null }));
+  adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'rejected', eta_attempt_id: null, eta_error: 'Bad line' }));
+  // Rejected -> submitted directly (skipping submitting) is forbidden.
+  assert.throws(() => adminStore.commit(write(ctx.db, 'account.move', invId, { eta_state: 'submitted', eta_uuid: UUID2 })), /Invalid ETA status transition/);
+  // Atomic manual correction via recordEtaAcceptance still clears cleanly.
+  adminStore.commit(recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', invId), { eta_uuid: '' }).db);
+  assert.equal(read(ctx.db, 'account.move', invId).eta_state ?? null, null);
 });

@@ -307,7 +307,7 @@ const words = {
   'interest expense account': 'حساب مصروف الفوائد', 'rental deposit': 'تأمين الإيجار', 'withheld deposit income': 'إيراد التأمين المحتجز',
   'recognition account on the source line': 'حساب الاعتراف على البند المصدر',
   'tax payable account': 'حساب الضريبة المستحقة', 'tax receivable account': 'حساب الضريبة المستردة',
-  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني', eta: 'مصلحة الضرائب', 'ETA lookup': 'البحث لدى مصلحة الضرائب', 'ETA status check': 'التحقق من الحالة لدى مصلحة الضرائب', 'network error': 'خطأ في الشبكة',
+  ai: 'الذكاء الاصطناعي', whatsapp: 'واتساب', sms: 'الرسائل النصية', shipping_api: 'الشحن', marketplace: 'المتاجر الإلكترونية', smtp: 'البريد الإلكتروني', eta: 'مصلحة الضرائب', 'ETA lookup': 'البحث لدى مصلحة الضرائب', 'ETA status check': 'التحقق من الحالة لدى مصلحة الضرائب', 'network error': 'خطأ في الشبكة', 'unexpected response structure': 'بنية استجابة غير متوقعة',
   signature: 'توقيع', text: 'نص', date: 'تاريخ', checkbox: 'مربع اختيار', signer: 'الموقّع', 'reset to draft': 'إعادة للمسودة',
 };
 

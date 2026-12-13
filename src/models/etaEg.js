@@ -9,8 +9,14 @@ import { documentCompany } from './company.js';
 import { invoiceCurrencyRate } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote, taxRowsFactor } from './taxes.js';
 import { mixedDiscountFactor } from './terms.js';
+import { ETA_LOCKED_STATES } from './finance.js';
 
 export const ETA_DOCUMENT_VERSION = '1.0';
+const ETA_RESET_FIELDS = [
+  'eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid',
+  'eta_env', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta',
+  'eta_accepted_parties', 'eta_exported_parties',
+];
 // T4 (withholding) reduces the line total; every other tax type adds to it.
 const SUBTRACTED_TAX_TYPES = new Set(['T4']);
 // SDK subtype codes per tax type, where the SDK fixes them; other types only need a subtype.
@@ -249,12 +255,12 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
   if (move.move_type === 'out_refund') {
     const origin = move.reversed_entry_id ? read(db, 'account.move', move.reversed_entry_id) : null;
     // ETA links a credit note to the UUID the original invoice received on submission, with its parties unchanged.
+    const targetEnv = clean(etaEnv) || clean(move.eta_env);
     if (!clean(origin?.eta_uuid)) {
       errors.push('The credit note must reverse an invoice already accepted by ETA');
     } else if (origin.eta_state && origin.eta_state !== 'valid') {
       errors.push('The original invoice must be validated by ETA before issuing a credit note');
-    } else if ((etaEnv && clean(origin.eta_env) && clean(origin.eta_env) !== clean(etaEnv))
-      || (clean(move.eta_env) && clean(origin.eta_env) && clean(origin.eta_env) !== clean(move.eta_env))) {
+    } else if (targetEnv && clean(origin.eta_env) && clean(origin.eta_env) !== targetEnv) {
       errors.push('The original invoice was accepted in a different ETA environment; submit it to the active ETA environment first');
     } else {
       references.push(clean(origin.eta_uuid));
@@ -327,6 +333,47 @@ export function downloadEtaJson(db, moveOrId) {
   return { db: nextDb, download: { name: `${safeName}.eta.json`, content: JSON.stringify({ ...document, signatures: [] }, null, 2), type: 'application/json;charset=utf-8' } };
 }
 
+/** Whether a posted Egyptian invoice or credit note can be submitted to the active ETA environment. */
+export function canSubmitToEta(move, etaEnv = null) {
+  if (!move) return { ok: false, reason: 'Document not found' };
+  if (move.eta_state === 'submitting') {
+    return { ok: false, reason: 'An ETA submission is already in progress for this document' };
+  }
+  const sameEnv = !clean(move.eta_env) || !clean(etaEnv) || clean(move.eta_env) === clean(etaEnv);
+  if (sameEnv) {
+    if (move.eta_state === 'unknown') {
+      return { ok: false, reason: 'The previous ETA submission outcome is unknown; refresh status from ETA instead of resubmitting' };
+    }
+    if (move.eta_state === 'submitted') {
+      return { ok: false, reason: 'This document has already been submitted to ETA and is awaiting validation' };
+    }
+    if (move.eta_state === 'valid' || (!move.eta_state && clean(move.eta_uuid))) {
+      return { ok: false, reason: 'This document has already been accepted by ETA' };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+/** Whether a posted Egyptian invoice or credit note can refresh its status from the active ETA environment. */
+export function canRefreshEta(move, etaEnv = null) {
+  if (!move) return { ok: false, reason: 'Document not found' };
+  const sameEnv = !clean(move.eta_env) || !clean(etaEnv) || clean(move.eta_env) === clean(etaEnv);
+  if (!sameEnv) {
+    return { ok: false, reason: 'This document was submitted to a different ETA environment; switch MIZAN_ETA_API_URL to check its status' };
+  }
+  if (move.eta_state !== 'submitting' && move.eta_state !== 'unknown' && !clean(move.eta_uuid)) {
+    return { ok: false, reason: 'This document has not been submitted to ETA yet' };
+  }
+  return { ok: true, reason: null };
+}
+
+/** Clearable ETA filing fields when resetting an unlocked move to draft; locked filings stay untouched so the guard refuses reset. */
+export function etaResetPatch(move) {
+  if (!move || ETA_LOCKED_STATES.has(move.eta_state) || (!move.eta_state && clean(move.eta_uuid))) return {};
+  if (!ETA_RESET_FIELDS.some((f) => move[f] != null && move[f] !== '')) return {};
+  return Object.fromEntries(ETA_RESET_FIELDS.map((f) => [f, null]));
+}
+
 /** Record the UUID ETA returned on acceptance, with the parties it accepted; a blank value clears it (managers only). */
 export function recordEtaAcceptance(db, move, values) {
   const uuid = clean(values?.eta_uuid).toUpperCase();
@@ -338,7 +385,7 @@ export function recordEtaAcceptance(db, move, values) {
   const partiesSource = fresh.eta_exported_parties || fresh.eta_accepted_parties;
   if (uuid && !partiesSource) throw new Error('Download the ETA JSON before recording its acceptance');
   const hasServerMeta = Boolean(
-    fresh.eta_state || fresh.eta_long_id || fresh.eta_submission_uuid || fresh.eta_error || fresh.eta_env || fresh.eta_attempt_id,
+    fresh.eta_state || fresh.eta_long_id || fresh.eta_submission_uuid || fresh.eta_error || fresh.eta_env || fresh.eta_attempt_id || fresh.eta_attempt_meta,
   );
   if (!uuid) {
     return {
@@ -352,6 +399,7 @@ export function recordEtaAcceptance(db, move, values) {
           eta_env: null,
           eta_error: null,
           eta_attempt_id: null,
+          eta_attempt_meta: null,
         } : {}),
       }),
     };
@@ -364,20 +412,20 @@ export function recordEtaAcceptance(db, move, values) {
         ...(hasServerMeta ? {
           eta_long_id: null,
           eta_submission_uuid: null,
-          eta_state: 'valid',
+          ...(fresh.eta_state ? { eta_state: 'valid' } : {}),
           eta_env: null,
           eta_error: null,
           eta_attempt_id: null,
+          eta_attempt_meta: null,
         } : {}),
       }),
     };
   }
+  // Saving the existing UUID unchanged preserves server-tracked status, errors, and identifiers.
   return {
     db: write(db, 'account.move', move.id, {
       eta_uuid: uuid,
       eta_accepted_parties: fresh.eta_accepted_parties || partiesSource,
-      ...(fresh.eta_error ? { eta_error: null } : {}),
-      ...(fresh.eta_state && fresh.eta_state !== 'valid' && fresh.eta_state !== 'invalid' ? { eta_state: 'valid' } : {}),
     }),
   };
 }

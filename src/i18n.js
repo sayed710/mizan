@@ -5454,6 +5454,19 @@ const ar = {
   'ETA status check failed: invalid JSON response': 'فشل التحقق من حالة مصلحة الضرائب: استجابة JSON غير صالحة',
   'ETA status check failed (HTTP 401): Unauthorized': 'فشل التحقق من حالة مصلحة الضرائب (HTTP 401): غير مصرح',
   'ETA submission outcome unknown: invalid JSON response': 'نتيجة إرسال مصلحة الضرائب غير معروفة: استجابة JSON غير صالحة',
+  'ETA submission outcome unknown: unexpected response structure': 'نتيجة إرسال مصلحة الضرائب غير معروفة: بنية استجابة غير متوقعة',
+  'An ETA UUID is required for this ETA status': 'مطلوب معرّف مصلحة الضرائب (UUID) لهذه الحالة',
+  'In-flight or pending reconciliation ETA filings cannot carry an ETA UUID': 'لا يمكن أن تحمل إرسالات مصلحة الضرائب الجارية أو بانتظار التسوية معرّف مصلحة الضرائب',
+  'In-flight or pending reconciliation ETA filings require an attempt ID': 'تتطلب إرسالات مصلحة الضرائب الجارية أو بانتظار التسوية معرّف محاولة',
+  'An ETA attempt ID is only valid while submitting or pending reconciliation': 'معرّف محاولة مصلحة الضرائب صالح فقط أثناء الإرسال أو انتظار التسوية',
+  'An ETA environment is required while submitting': 'بيئة مصلحة الضرائب مطلوبة أثناء الإرسال',
+  'ETA metadata cannot remain without an ETA status': 'لا يمكن بقاء بيانات مصلحة الضرائب بدون حالة إرسال',
+  'Invalid ETA status transition': 'انتقال حالة مصلحة الضرائب غير صالح',
+  'Previous ETA submission was interrupted before sending; you can submit again': 'انقطع إرسال مصلحة الضرائب السابق قبل الإرسال؛ يمكنك الإرسال مرة أخرى',
+  'Previous ETA submission was interrupted while sending; checking ETA for its status': 'انقطع إرسال مصلحة الضرائب السابق أثناء الإرسال؛ جارٍ التحقق من حالته لدى مصلحة الضرائب',
+  'Cannot reconcile this filing automatically without attempt metadata; manual reconciliation is required': 'تعذّرت تسوية هذا الإرسال تلقائياً بدون بيانات المحاولة؛ يلزم إجراء تسوية يدوية',
+  'ETA submission claim was superseded': 'تم تجاوز حجز إرسال مصلحة الضرائب بمحاولة أخرى',
+  'The ETA status changed while refreshing; reload and try again': 'تغيّرت حالة مصلحة الضرائب أثناء التحديث؛ أعد التحميل وحاول مرة أخرى',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
