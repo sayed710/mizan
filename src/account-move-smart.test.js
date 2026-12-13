@@ -79,8 +79,8 @@ test('reconciled item filter includes numbered and legacy settlements together',
   const numbered = reconciledJournalItems(db, move(db, 90005), { partialMatching: true })[0];
   const legacy = reconciledJournalItems(db, move(db, 90010), { partialMatching: true })[0];
   assert.ok(numbered.matching_number);
-  // A payment applied on the invoice now carries its invoice matching group (A/P + M + settling move id).
-  assert.match(legacy.matching_number, /^[AP]M\d+$/);
+  // A payment applied on the invoice now carries its invoice matching group (A/P + M + settling move and line).
+  assert.match(legacy.matching_number, /^[AP]M\d+\.\d+$/);
   assert.equal(legacy.reconciled, true);
   const filter = reconciledItemFilter(db, invoice);
   assert.equal(filter({ ...numbered, move_id: 90005 }), true);
