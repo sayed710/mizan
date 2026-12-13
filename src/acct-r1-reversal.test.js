@@ -227,9 +227,10 @@ test('ordinary Post / postMove reconciles due draft reversal cleanly and respect
 
   // Scheduler posting runs shared postMove reconciliation once (no duplicate partial links)
   const s3 = setup();
+  const basePartialCount = search(s3.db, 'account.partial.reconcile').length;
   const schedOut = button('Reverse Entry').run(s3.db, read(s3.db, 'account.move', s3.src), { date: addDays(today(), 5), mode: 'reverse' });
   const schedPosted = postAutoPostMoves(schedOut.db, addDays(today(), 5));
-  assert.equal(search(schedPosted, 'account.partial.reconcile').length, 1);
+  assert.equal(search(schedPosted, 'account.partial.reconcile').length - basePartialCount, 1);
   assert.equal(arLine(schedPosted, s3.src, s3.ar).reconciled, true);
   assert.equal(arLine(schedPosted, schedOut.id, s3.ar).reconciled, true);
 });

@@ -5402,6 +5402,15 @@ const ar = {
   'Credit note must reference the original invoice': 'يجب أن يشير الإشعار الدائن إلى الفاتورة الأصلية',
   'Document must have at least one invoice line': 'يجب أن يحتوي المستند على بند فاتورة واحد على الأقل',
   'Line unit price cannot be negative': 'لا يمكن أن يكون سعر الوحدة في البند سالباً',
+  'Partial Reconciles': 'التسويات الجزئية',
+  'Credit note has no receivable or payable counterpart line': 'لا يحتوي الإشعار الدائن على بند مقابل للذمم المدينة أو الدائنة',
+  'Credit note has no open installment balance': 'لا يوجد رصيد قسط مفتوح في الإشعار الدائن',
+  'Partial reconciliation requires valid journal entries': 'تتطلب التسوية الجزئية قيود يومية صالحة',
+  'Settling entry line index does not match the document counterpart account': 'فهرس بند قيد التسوية لا يطابق الحساب المقابل للمستند',
+  'Document has no receivable or payable counterpart line': 'لا يحتوي المستند على بند مقابل للذمم المدينة أو الدائنة',
+  'Selected installment line does not belong to this document': 'بند القسط المحدد لا ينتمي إلى هذا المستند',
+  'Document has no open installment balance to reconcile': 'لا يوجد رصيد قسط مفتوح في المستند لتسويته',
+  'Cannot identify the open payment counterpart line to reconcile': 'تعذّر تحديد بند الدفعة المقابل المفتوح لتسويته',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

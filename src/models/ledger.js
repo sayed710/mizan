@@ -1881,7 +1881,16 @@ function localInstallmentSettlement(db, move) {
     total: docLineTotal(l),
     date: String(l.date_maturity ?? move.invoice_date_due ?? move.date ?? ''),
   })).filter(({ l }) => isCounterpart(l));
-  const totalPaid = Math.max(0, counterparts.reduce((sum, { total }) => sum + total, 0) - docResidual);
+  const roundAmount = (v) => cleanSignedZero(docCurr ? roundCurrency(v, docCurr) : round(v));
+  const counterpartsSum = counterparts.reduce((sum, { total }) => sum + total, 0);
+  const companyLinesOnForeignDoc = Boolean(
+    docCurr && ownCurrency && docCurr.id !== ownCurrency.id
+    && counterparts.some(({ l }) => !l.currency_id || l.currency_id === ownCurrency.id),
+  );
+  const docTotal = Number(move.amount_total) || 0;
+  const totalPaid = companyLinesOnForeignDoc && docTotal > 1e-9
+    ? Math.max(0, roundAmount(counterpartsSum * Math.max(0, Math.min(1, (docTotal - docResidual) / docTotal))))
+    : Math.max(0, counterpartsSum - docResidual);
   const activeRows = (move.payments ?? []).filter((p) => !p.reversed);
   const lineIndexByPayMove = new Map(activeRows.filter((r) => !r.discount && Number.isInteger(r.line_index)).map((r) => [r.move_id, r.line_index]));
   const counterpartIndices = new Set(counterparts.map((c) => c.index));
@@ -1900,7 +1909,6 @@ function localInstallmentSettlement(db, move) {
       untargetedRows.push({ key, amount: amt });
     }
   });
-  const roundAmount = (v) => cleanSignedZero(docCurr ? roundCurrency(v, docCurr) : round(v));
   let untargetedBudget = Math.max(0, roundAmount(totalPaid - targetedTotal));
   const untargetedEntries = [];
   for (const entry of untargetedRows) {

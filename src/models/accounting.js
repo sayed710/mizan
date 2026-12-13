@@ -824,9 +824,12 @@ export function paymentGuard(db, before, after, ctx) {
   if (leavesPosted && !isInvoice(before) && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
   // The books of a settlement entry are fixed once an invoice records it as a payment.
   if (before && ['fx_payment_move_id', 'fx_invoice_id'].some((k) => (before[k] ?? null) !== (after[k] ?? null))) return 'Exchange entry linkage cannot be changed';
+  const settlementLineVal = (r, k) => (k === 'line_ids'
+    ? (r?.line_ids ?? []).map((l) => Object.fromEntries(Object.entries(l ?? {}).filter(([f]) => f !== 'blocked')))
+    : (r?.[k] ?? null));
   if (before?.state === 'posted' && settlingEntries(db).has(before.id)
     && !(isInvoice(before) && leavesPosted && after.state === 'draft')
-    && ['line_ids', 'journal_id', 'partner_id'].some((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null))
+    && ['line_ids', 'journal_id', 'partner_id'].some((k) => JSON.stringify(settlementLineVal(before, k)) !== JSON.stringify(settlementLineVal(after, k)))
     && !bankStatementRewriteAllowed(db, before, after, ctx)) {
     return 'This entry settles an invoice payment and cannot be changed';
   }
