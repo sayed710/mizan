@@ -452,3 +452,30 @@ test('FAF review 3.3: tax agency and agent fields are administrator-only in the 
   for (const f of ['tax_agency_name', 'tan', 'tax_agent_name', 'taan']) assert.equal(models['res.company'].fields[f].adminOnly, true, f);
   assert.notEqual(models['res.company'].fields.name_ar.adminOnly, true);
 });
+
+test('FAF review 3.4: offsetting lines whose booked VAT rounds to zero keep their own discounted VAT', () => {
+  const ctx = uaeSetup({ tax_calculation_rounding_method: 'round_globally' });
+  const term = create(ctx.db, 'account.payment.term', { name: '2% 10 days', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed' });
+  ctx.db = term.db;
+  const id = postDoc(ctx, 'out_invoice', ctx.p.custAE, '2026-01-10', [
+    { name: 'Charge', price_unit: 1000, taxId: ctx.tax('sale', '5% DU') },
+    { name: 'Deduction', price_unit: -999.92, taxId: ctx.tax('sale', '5% DU') },
+  ], { invoice_payment_term_id: term.id });
+  const rows = buildUaeAuditFile(ctx.db, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
+  assert.deepEqual(rows.map((r) => r.VATValueAED), [49, -49]);
+});
+
+test('FAF review 3.5: postings made before lines recorded the tax computation still export the discounted VAT', () => {
+  const ctx = uaeSetup();
+  const term = create(ctx.db, 'account.payment.term', { name: '2% 10 days', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed' });
+  ctx.db = term.db;
+  const id = postDoc(ctx, 'out_invoice', ctx.p.custAE, '2026-01-10', [
+    { name: 'Charge', price_unit: 1000, taxId: ctx.tax('sale', '5% DU') },
+    { name: 'Deduction', price_unit: -400, taxId: ctx.tax('sale', '5% DU') },
+  ], { invoice_payment_term_id: term.id });
+  const move = read(ctx.db, 'account.move', id);
+  assert.ok(move.line_ids.some((l) => l.discount_tax_computation === 'mixed'), 'posting records the computation');
+  const legacy = rawMove(ctx.db, id, { line_ids: move.line_ids.map(({ discount_tax_computation: _mode, ...l }) => l) });
+  const rows = buildUaeAuditFile(legacy, period(ctx)).supplyListing.filter((r) => r.TransactionID === String(id));
+  assert.deepEqual(rows.map((r) => r.VATValueAED), [49, -19.6]);
+});

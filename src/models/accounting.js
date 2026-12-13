@@ -3350,6 +3350,8 @@ const lineItem = {
     discount_amount_currency: { type: 'monetary', label: 'Discount Amount Currency', hidden: true },
     discount_balance: { type: 'monetary', label: 'Discount Balance', currency: 'company', hidden: true },
     discount_percentage: { type: 'float', label: 'Discount Percentage', hidden: true },
+    // How the early-payment discount applied to tax when posted; the FTA Audit File reads it instead of the live term.
+    discount_tax_computation: { type: 'selection', label: 'Discount Tax Computation', hidden: true, readonly: true, options: [['included', 'On early payment'], ['excluded', 'Never'], ['mixed', 'Always (upon invoice)']] },
     blocked: { type: 'boolean', label: 'Blocked / In Dispute', hidden: true },
     invoice_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },

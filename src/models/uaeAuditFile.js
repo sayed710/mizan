@@ -11,7 +11,6 @@ import { computeLineTaxes, isSectionOrNote, lineTaxIds, mapAccount, taxRepartiti
 import { invoiceConversionDate, invoiceCurrencyRate, moveToCompany } from './ledger.js';
 import { generalLedger } from './reports.js';
 import { UAE_TAX_SPECS } from './uaeTaxes.js';
-import { mixedDiscountFactor } from './terms.js';
 
 export const PRODUCT_VERSION = 'Mizan 0.1.0';
 export const FAF_VERSION = 'FAFv1.0.0';
@@ -234,6 +233,16 @@ const settleShares = (target, values, currency) => {
 };
 
 /**
+ * Mixed-discount factor of a posting made before receivable lines recorded the tax computation: whichever of
+ * "no tax discount" and "tax discounted" the booked VAT matches best (ties keep the undiscounted contributions).
+ */
+const legacyDiscountFactor = (booked, rawSum, percent) => {
+  if (!booked || !(percent > 0)) return 1;
+  const discounted = 1 - percent / 100;
+  return Math.abs(rawSum * discounted - booked.dc) < Math.abs(rawSum - booked.dc) ? discounted : 1;
+};
+
+/**
  * Split `total` over signed per-line contributions. Same-sign contributions share it in proportion;
  * offsetting ones keep their own sign and only the rounding residual is distributed.
  */
@@ -344,10 +353,13 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
   }
 
   // Signed per-line VAT contributions, so shared tax journal items allocate across lines without losing offsets.
-  // Posting scales every line's VAT by the mixed early-payment discount; the booked tax fixes that factor below, so a
-  // later edit to the payment term cannot change posted rows. Only a tax with no journal item falls back to the term.
-  const term = move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null;
-  const termFactor = mixedDiscountFactor(term);
+  // Posting scales every line's VAT by the mixed early-payment discount. The receivable line records the discount and
+  // how it applied to tax, so a later edit to the payment term cannot change posted rows.
+  const discountLine = (move.line_ids ?? []).find((l) => Number(l.discount_percentage) > 0);
+  const discountPercent = Number(discountLine?.discount_percentage) || 0;
+  const postedFactor = discountLine?.discount_tax_computation
+    ? (discountLine.discount_tax_computation === 'mixed' ? 1 - discountPercent / 100 : 1)
+    : null;
   const taxContributors = new Map();
   for (const [rowIdx, spec] of lineSpecs.entries()) {
     for (const t of spec.computed.taxes) {
@@ -363,7 +375,7 @@ function moveListingRows(db, move, { aed, companyCurrency }) {
   for (const [key, contributors] of taxContributors.entries()) {
     const booked = bookedTax.get(key);
     const rawSum = sumOf(contributors.map((c) => c.doc));
-    const factor = booked && rawSum ? booked.dc / rawSum : termFactor;
+    const factor = postedFactor ?? legacyDiscountFactor(booked, rawSum, discountPercent);
     const docValues = contributors.map((c) => c.doc * factor);
     const fallbackDoc = sumOf(docValues);
     const totalCc = booked ? booked.cc : moveToCompany(db, move, fallbackDoc);
