@@ -1768,7 +1768,51 @@ function reconcileIndex(db) {
     return Boolean(lineCache.get(moveId)?.[lineIdx]?.reconciled);
   };
   index.matchingNumbers = buildMatchingNumbers(db, index, isLineReconciled);
+  index.paymentMatchingNumbers = paymentMatchingNumbers(db, glMatchings.links ?? [], isLineReconciled);
   return index;
+}
+
+/**
+ * Matching numbers for payments and credit notes applied to invoices: each invoice receivable/payable line joins
+ * the same-account lines of the moves settling it. A group is A (fully matched) or P (partial) followed by M and the
+ * smallest settling move id, so it never collides with general-ledger matching numbers. A group that also holds
+ * general-ledger links takes in their lines, so every line of it shows the same number.
+ */
+function paymentMatchingNumbers(db, links, isLineReconciled) {
+  const parent = new Map();
+  const find = (k) => { while (parent.get(k) !== k) k = parent.get(k); return k; };
+  const union = (a, b) => { for (const k of [a, b]) if (!parent.has(k)) parent.set(k, k); parent.set(find(a), find(b)); };
+  const anchors = new Map();
+  const counterpart = (line) => ['asset_receivable', 'liability_payable'].includes(read(db, 'account.account', line.account_id)?.account_type);
+  for (const invoice of db.records['account.move'] ?? []) {
+    if (invoice.state !== 'posted' || !DOCUMENT_TYPES.includes(invoice.move_type)) continue;
+    for (const row of invoice.payments ?? []) {
+      if (row.reversed || row.unapplied || !row.move_id) continue;
+      const settling = read(db, 'account.move', row.move_id);
+      if (settling?.state !== 'posted') continue;
+      const own = (invoice.line_ids ?? []).map((line, i) => [line, i])
+        .filter(([line, i]) => counterpart(line) && (!Number.isInteger(row.line_index) || row.line_index === i));
+      const accounts = new Set(own.map(([line]) => line.account_id));
+      const other = (settling.line_ids ?? []).map((line, i) => [line, i])
+        .filter(([line]) => accounts.has(line.account_id) && (line.partner_id ?? null) === (invoice.partner_id ?? null));
+      for (const [, i] of own) for (const [, j] of other) union(lineKey(invoice.id, i), lineKey(settling.id, j));
+      for (const [, i] of own) {
+        const root = lineKey(invoice.id, i);
+        anchors.set(root, Math.min(anchors.get(root) ?? Infinity, settling.id));
+      }
+    }
+  }
+  if (anchors.size) for (const g of links) union(lineKey(g.debit_move_id, g.debit_line_index), lineKey(g.credit_move_id, g.credit_line_index));
+  const groups = new Map();
+  for (const key of parent.keys()) groups.set(find(key), [...(groups.get(find(key)) ?? []), key]);
+  const numbers = new Map();
+  for (const keys of groups.values()) {
+    if (!keys.some((k) => anchors.has(k))) continue;
+    const anchor = Math.min(...keys.map((k) => anchors.get(k) ?? Infinity));
+    const full = keys.every((k) => { const [m, i] = k.split(':'); return isLineReconciled(Number(m), Number(i)); });
+    for (const k of keys) numbers.set(k, `${full ? 'A' : 'P'}M${anchor}`);
+  }
+  return numbers;
 }
 
 const cleanSignedZero = (value) => (value == null ? null : Math.abs(value) < 1e-12 ? 0 : value);
@@ -2156,9 +2200,12 @@ export function reconciledJournalItems(db, move, { partialMatching = false } = {
   const partialNumbers = partialMatching ? partialMatchingNumbers(db, index) : null;
   return computeReconciledItems(db, move, index).map((item, lineIdx) => {
     const key = lineKey(move.id, lineIdx);
+    const paymentCode = index.paymentMatchingNumbers.get(key);
     const groupCode = item.reconciled ? (index.matchingNumbers.get(key) ?? null) : null;
     const partialCode = partialNumbers?.get(key);
-    const reconciliationGroup = groupCode ?? partialCode ?? null;
+    const reconciliationGroup = paymentCode
+      ? (paymentCode.startsWith('A') || partialMatching ? paymentCode : null)
+      : groupCode ?? partialCode ?? null;
     return { ...item, reconciliation_group: reconciliationGroup, ...(reconciliationGroup ? { matching_number: reconciliationGroup } : {}) };
   });
 }
