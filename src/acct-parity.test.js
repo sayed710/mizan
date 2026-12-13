@@ -11,7 +11,8 @@ import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { creditNote, postMove, registerPayment, residual, reverseEntries, statusInPayment } from './models/accounting.js';
 import { trialBalance } from './models/reports.js';
-import { taxReport, taxesByTax } from './models/finance.js';
+import { agedBalance, taxReport, taxesByTax } from './models/finance.js';
+import { balanceSheet, profitAndLoss } from './models/ledger.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 
@@ -284,3 +285,52 @@ for (const date of ['2026-01-31', '2026-02-28']) {
     assert.deepEqual([base14('sale'), base14('purchase')], [odooTax['1'].base, odooTax['6'].base], 'standard-rated bases');
   });
 }
+
+/** Odoo report lines per role: leaf account rows only ("150100 Accounts Receivable"), summed by role. */
+function odooRoleBalances(lines) {
+  const out = {};
+  for (const [name, value] of lines) {
+    const code = /^(\d{6}) /.exec(name)?.[1];
+    if (!code) continue;
+    out[ODOO_ROLE[code] ?? code] = Math.round(((out[ODOO_ROLE[code] ?? code] ?? 0) + value) * 100) / 100;
+  }
+  return out;
+}
+const odooLine = (lines, label) => lines.find(([name]) => name === label)?.[1];
+const AGED_COLUMNS = ['current', '1_30', '31_60', '61_90', '91_120', 'older', 'total'];
+
+for (const date of ['2026-01-31', '2026-02-28']) {
+  test(`parity batch A reports: profit and loss, balance sheet and aged balances at ${date} equal Odoo`, () => {
+    const ctx = egCompany();
+    batchA(ctx);
+    ctx.db = { ...ctx.db, settings: { ...ctx.db.settings, current_company_id: ctx.co } };
+    const golden = BATCH_A.reports[date];
+    const byRole = (rows) => {
+      const out = {};
+      for (const r of rows) if (r.balance) out[role(ctx, r.account.id)] = Math.round(((out[role(ctx, r.account.id)] ?? 0) + r.balance) * 100) / 100;
+      return out;
+    };
+
+    const pl = profitAndLoss(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
+    const plRoles = byRole([...pl.detail.revenue, ...pl.detail.cost, ...pl.detail.expense, ...pl.detail.otherIncome, ...pl.detail.otherExpense]);
+    assert.deepEqual(plRoles, odooRoleBalances(golden.pl.lines), 'P&L lines by role');
+    assert.equal(pl.revenue, odooLine(golden.pl.lines, 'Revenue'));
+    assert.equal(pl.net, odooLine(golden.pl.lines, 'Net Profit'));
+
+    const bs = balanceSheet(ctx.db, { to: date, company_id: ctx.co });
+    const bsRoles = byRole([...bs.assets, ...bs.liabilities, ...bs.equity]);
+    assert.deepEqual(bsRoles, odooRoleBalances(golden.bs.lines), 'balance sheet lines by role');
+    assert.equal(bs.totalAssets, odooLine(golden.bs.lines, 'ASSETS'));
+    assert.equal(bs.totalLiabilities, odooLine(golden.bs.lines, 'LIABILITIES'));
+    assert.equal(bs.earnings, odooLine(golden.bs.lines, 'Current Year Unallocated Earnings'));
+    assert.equal(round2(bs.totalLiabilities + bs.totalEquity), odooLine(golden.bs.lines, 'LIABILITIES + EQUITY'));
+
+    for (const [kind, key] of [['receivable', 'aged_rec'], ['payable', 'aged_pay']]) {
+      const { rows } = agedBalance(ctx.db, kind, date, ctx.co);
+      const totals = AGED_COLUMNS.map((k) => round2(rows.reduce((s, r) => s + (r[k] ?? 0), 0)));
+      const [, , ...odoo] = golden[key].lines[0];
+      assert.deepEqual(totals, odoo, `${kind} aged buckets`);
+    }
+  });
+}
+const round2 = (v) => Math.round(v * 100) / 100;
