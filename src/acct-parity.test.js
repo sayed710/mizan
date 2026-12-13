@@ -286,15 +286,18 @@ for (const date of ['2026-01-31', '2026-02-28']) {
   });
 }
 
-/** Odoo report lines per role: leaf account rows only ("150100 Accounts Receivable"), summed by role. */
+const round2 = (v) => Math.round(v * 100) / 100;
+const nonZeroRoles = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v).sort());
+
+/** Odoo report lines per role: leaf account rows only ("150100 Accounts Receivable"), summed by role, zero roles dropped. */
 function odooRoleBalances(lines) {
   const out = {};
   for (const [name, value] of lines) {
     const code = /^(\d{6}) /.exec(name)?.[1];
     if (!code) continue;
-    out[ODOO_ROLE[code] ?? code] = Math.round(((out[ODOO_ROLE[code] ?? code] ?? 0) + value) * 100) / 100;
+    out[ODOO_ROLE[code] ?? code] = round2((out[ODOO_ROLE[code] ?? code] ?? 0) + value);
   }
-  return out;
+  return nonZeroRoles(out);
 }
 const odooLine = (lines, label) => lines.find(([name]) => name === label)?.[1];
 const AGED_COLUMNS = ['current', '1_30', '31_60', '61_90', '91_120', 'older', 'total'];
@@ -307,8 +310,8 @@ for (const date of ['2026-01-31', '2026-02-28']) {
     const golden = BATCH_A.reports[date];
     const byRole = (rows) => {
       const out = {};
-      for (const r of rows) if (r.balance) out[role(ctx, r.account.id)] = Math.round(((out[role(ctx, r.account.id)] ?? 0) + r.balance) * 100) / 100;
-      return out;
+      for (const r of rows) out[role(ctx, r.account.id)] = round2((out[role(ctx, r.account.id)] ?? 0) + (r.balance || 0));
+      return nonZeroRoles(out);
     };
 
     const pl = profitAndLoss(ctx.db, { from: '2026-01-01', to: date, company_id: ctx.co });
@@ -328,9 +331,11 @@ for (const date of ['2026-01-31', '2026-02-28']) {
     for (const [kind, key] of [['receivable', 'aged_rec'], ['payable', 'aged_pay']]) {
       const { rows } = agedBalance(ctx.db, kind, date, ctx.co);
       const totals = AGED_COLUMNS.map((k) => round2(rows.reduce((s, r) => s + (r[k] ?? 0), 0)));
-      const [, , ...odoo] = golden[key].lines[0];
+      const label = kind === 'receivable' ? 'Aged Receivable' : 'Aged Payable';
+      const totalRow = golden[key].lines.find(([name]) => name === label);
+      if (!totalRow) throw new Error(`Odoo ${key} has no '${label}' total row`);
+      const [, , ...odoo] = totalRow;
       assert.deepEqual(totals, odoo, `${kind} aged buckets`);
     }
   });
 }
-const round2 = (v) => Math.round(v * 100) / 100;
