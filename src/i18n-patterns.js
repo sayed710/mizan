@@ -263,6 +263,7 @@ const patterns = {
   'Set the UN/ECE code of the unit on line {1}': 'حدد رمز UN/ECE لوحدة البند {1}',
   'Line {1} needs a positive quantity': 'البند {1} يحتاج كمية موجبة',
   'Select a valid country for {1}': 'اختر دولة صحيحة لـ {1}',
+  'Table tax on line {1} must be computed on the net amount plus fees': 'يجب حساب ضريبة الجدول في البند {1} على الصافي مضافاً إليه الرسوم',
   'Set the national ID (Tax ID field) of {1}': 'حدد الرقم القومي (حقل الرقم الضريبي) لـ {1}',
   'Down payment line {1} cannot be exported to ETA yet': 'لا يمكن تصدير بند الدفعة المقدمة {1} لمصلحة الضرائب حالياً',
   'Tax {1} on line {2} does not book its full amount, which ETA cannot represent': 'الضريبة {1} في البند {2} لا تُسجَّل بكامل مبلغها، ولا يمكن تمثيل ذلك لدى مصلحة الضرائب',

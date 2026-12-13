@@ -8,6 +8,7 @@ import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
 import { invoiceCurrencyRate } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote, taxRowsFactor } from './taxes.js';
+import { mixedDiscountFactor } from './terms.js';
 
 export const ETA_DOCUMENT_VERSION = '1.0';
 // T4 (withholding) reduces the line total; every other tax type adds to it.
@@ -133,12 +134,15 @@ function invoiceLine(db, move, line, ctx, errors) {
   const name = clean(line.name) || clean(product?.name) || String(ctx.index + 1);
   const itemType = clean(product?.eta_item_type);
   const itemCode = clean(product?.eta_item_code);
-  if (!itemType || !itemCode) errors.push(`Set the ETA item type and code of the product on line ${name}`);
   const unitType = unitCode(db, line);
-  if (!unitType) errors.push(`Set the UN/ECE code of the unit on line ${name}`);
-  if (line.down_payment_key) errors.push(`Down payment line ${name} cannot be exported to ETA yet`);
   const qty = Number(line.qty) || 0;
-  if (!(qty > 0)) errors.push(`Line ${name} needs a positive quantity`);
+  // ponytail: advances and their deductions have no ETA mapping yet; report that alone instead of product/quantity errors.
+  if (line.down_payment_key) errors.push(`Down payment line ${name} cannot be exported to ETA yet`);
+  else {
+    if (!itemType || !itemCode) errors.push(`Set the ETA item type and code of the product on line ${name}`);
+    if (!unitType) errors.push(`Set the UN/ECE code of the unit on line ${name}`);
+    if (!(qty > 0)) errors.push(`Line ${name} needs a positive quantity`);
+  }
   // Payment-stage withholding stays out: it is not part of the posted receivable.
   const options = { currency: ctx.docCurrency, roundingMethod: ctx.roundingMethod, side: ctx.side };
   const computed = computeLineTaxes(line, options);
@@ -167,11 +171,14 @@ function invoiceLine(db, move, line, ctx, errors) {
   const amountOf = (types) => r5(taxableItems.filter((i) => types.has(i.taxType)).reduce((s, i) => s + i.amount, 0));
   const totalTaxableFees = amountOf(TAXABLE_FEE_TYPES);
   const tableTax = amountOf(new Set(['T2', 'T3']));
-  // ETA computes VAT on the net plus taxable fees and table tax; reject lines booked on another base.
+  // ETA computes table tax (T2) on the net plus taxable fees and fixed table tax, and VAT on that plus all table tax.
+  const fixedTableTax = amountOf(new Set(['T3']));
+  const offBase = (item, base) => Math.abs(r5(base * item.rate / 100) - item.amount) > 0.01;
+  for (const table of taxableItems.filter((i) => i.taxType === 'T2')) {
+    if ((totalTaxableFees || fixedTableTax) && offBase(table, netTotal + totalTaxableFees + fixedTableTax)) errors.push(`Table tax on line ${name} must be computed on the net amount plus fees`);
+  }
   for (const vat of taxableItems.filter((i) => i.taxType === 'T1')) {
-    if ((totalTaxableFees || tableTax) && Math.abs(r5((netTotal + totalTaxableFees + tableTax) * vat.rate / 100) - vat.amount) > 0.01) {
-      errors.push(`VAT on line ${name} must be computed on the net amount plus fees and table tax`);
-    }
+    if ((totalTaxableFees || tableTax) && offBase(vat, netTotal + totalTaxableFees + tableTax)) errors.push(`VAT on line ${name} must be computed on the net amount plus fees and table tax`);
   }
   return {
     description: name,
@@ -189,7 +196,8 @@ function invoiceLine(db, move, line, ctx, errors) {
     unitValue: ctx.foreign
       ? { currencySold: ctx.currencyCode, amountSold: unitSold, amountEGP: unitEgp, currencyExchangeRate: exchangeRate }
       : { currencySold: 'EGP', amountEGP: unitEgp },
-    discount: { rate: r5(discountRate), amount: discountAmount },
+    // ETA checks amount = rate x salesTotal; a rate that cannot reproduce the amount (price-included taxes) is sent as 0.
+    discount: { rate: Math.abs(r5(salesTotal * discountRate / 100) - discountAmount) <= 0.01 ? r5(discountRate) : 0, amount: discountAmount },
     taxableItems,
   };
 }
@@ -199,6 +207,8 @@ function bookedReceivable(db, move) {
   const lines = (move.line_ids ?? []).filter((l) => l.account_id != null && read(db, 'account.account', l.account_id)?.account_type === 'asset_receivable');
   return lines.length ? r5(Math.abs(lines.reduce((s, l) => s + (Number(l.debit) || 0) - (Number(l.credit) || 0), 0))) : null;
 }
+
+const partiesOf = (document) => JSON.stringify({ issuer: document.issuer, receiver: document.receiver, taxpayerActivityCode: document.taxpayerActivityCode });
 
 /** Issuer, receiver and activity code ETA accepted for a document, saved with its acceptance ID. */
 function acceptedParties(move) {
@@ -252,8 +262,12 @@ export function buildEta(db, move) {
   const totalSalesAmount = sum('salesTotal');
   const totalDiscountAmount = r5(invoiceLines.reduce((s, l) => s + l.discount.amount, 0));
   const totalAmount = sum('total');
+  if (move.invoice_cash_rounding_id) errors.push('Cash rounding cannot be exported to ETA; remove it from the invoice');
+  const term = move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null;
+  if (mixedDiscountFactor(term) !== 1) errors.push('Early payment discounts that reduce the tax cannot be exported to ETA');
   const receivable = bookedReceivable(db, move);
-  if (receivable != null && Math.abs(receivable - totalAmount) > 0.01 * (invoiceLines.length + 1)) {
+  // Domestic totals match to the piastre; foreign lines may each round once more on conversion.
+  if (receivable != null && Math.abs(receivable - totalAmount) > (ctx.foreign ? 0.01 * invoiceLines.length : 0) + 0.01) {
     errors.push(`The ETA total ${totalAmount} does not match the posted receivable ${receivable} (cash rounding and early payment discounts are not supported)`);
   }
   const document = {
@@ -300,13 +314,16 @@ export function downloadEtaJson(db, moveOrId) {
   const { document, errors } = buildEta(db, move);
   if (errors.length) throw new Error(`Cannot export to ETA:\n${errors.join('\n')}`);
   const safeName = String(move.name || `eta-${move.id}`).replace(/[^A-Za-z0-9._-]+/g, '_');
-  return { db, download: { name: `${safeName}.eta.json`, content: JSON.stringify({ ...document, signatures: [] }, null, 2), type: 'application/json;charset=utf-8' } };
+  // The downloaded parties are what ETA will accept; acceptance records them, not later master edits.
+  const nextDb = write(db, 'account.move', move.id, { eta_exported_parties: partiesOf(document) });
+  return { db: nextDb, download: { name: `${safeName}.eta.json`, content: JSON.stringify({ ...document, signatures: [] }, null, 2), type: 'application/json;charset=utf-8' } };
 }
 
 /** Record the UUID ETA returned on acceptance, with the parties it accepted; a blank value clears it (managers only). */
 export function recordEtaAcceptance(db, move, values) {
   const uuid = clean(values?.eta_uuid).toUpperCase();
-  const document = uuid ? buildEta(db, move).document : null;
-  const parties = document ? JSON.stringify({ issuer: document.issuer, receiver: document.receiver, taxpayerActivityCode: document.taxpayerActivityCode }) : null;
+  const fresh = read(db, 'account.move', move.id) ?? move;
+  if (uuid && !fresh.eta_exported_parties) throw new Error('Download the ETA JSON before recording its acceptance');
+  const parties = uuid ? fresh.eta_exported_parties : null;
   return { db: write(db, 'account.move', move.id, { eta_uuid: uuid || null, eta_accepted_parties: parties }) };
 }

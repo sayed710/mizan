@@ -161,6 +161,8 @@ test('ETA 10: acceptance is recorded by action, validated, manager-only to chang
   const move = () => read(ctx.db, 'account.move', id);
   const button = models['account.move'].form.buttons.find((b) => b.label === 'Record ETA Acceptance');
   assert.ok(button.when(move(), ctx.db));
+  assert.throws(() => button.run(ctx.db, move(), { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' }), /Download the ETA JSON before/);
+  ctx.db = downloadEtaJson(ctx.db, id).db;
   assert.throws(() => button.run(ctx.db, move(), { eta_uuid: 'too-short' }), /26 uppercase letters and digits/);
   ctx.db = button.run(ctx.db, move(), { eta_uuid: 'abcdefghijklmnopqrstuvwxyz' }).db;
   assert.equal(move().eta_uuid, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
@@ -175,8 +177,10 @@ test('ETA 10: acceptance is recorded by action, validated, manager-only to chang
 test('ETA 11: a credit note repeats the parties ETA accepted on the invoice', () => {
   const ctx = egSetup();
   const id = postInvoice(ctx, [{ price_unit: 100 }]);
-  ctx.db = recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' }).db;
+  ctx.db = downloadEtaJson(ctx.db, id).db;
+  // A master edit after the download does not reach the recorded acceptance or the credit note.
   ctx.db = write(ctx.db, 'res.partner', ctx.buyer, { vat: '111111111' });
+  ctx.db = recordEtaAcceptance(ctx.db, read(ctx.db, 'account.move', id), { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' }).db;
   const res = creditNote(ctx.db, read(ctx.db, 'account.move', id), { date: '2026-03-12', post: true });
   ctx.db = res.db ?? res;
   const refund = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === id && m.move_type === 'out_refund');
@@ -246,4 +250,26 @@ test('ETA 15: the export error is fully Arabic, heading included', () => {
 
 test('ETA 16: contacts edit their building number in the address group', () => {
   assert.ok(models['res.partner'].form.groups.flat().includes('eta_building_number'));
+});
+
+test('ETA 17: cash rounding and price-included discounts are handled explicitly, and table tax must include fees', () => {
+  const ctx = egSetup();
+  const plain = postInvoice(ctx, [{ price_unit: 100.4 }]);
+  assert.ok(validateEtaDocument(ctx.db, { ...read(ctx.db, 'account.move', plain), invoice_cash_rounding_id: 1 }).includes('Cash rounding cannot be exported to ETA; remove it from the invoice'));
+  const fixedIncl = ctx.make('account.tax', { name: 'Fee 5 Incl', type_tax_use: 'sale', amount_type: 'fixed', amount: 5, price_include: true, company_id: ctx.co, eta_tax_type: 'T6', eta_sub_type: 'ST02' });
+  const prepared = models['account.move'].fields.invoice_line_ids.onchange(
+    { name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100, discount: 10, tax_ids: [fixedIncl] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co },
+  );
+  const r = create(ctx.db, 'account.move', { move_type: 'out_invoice', partner_id: ctx.buyer, invoice_date: '2026-03-10', date: '2026-03-10', company_id: ctx.co, invoice_line_ids: [prepared] });
+  ctx.db = postMove(r.db, r.id);
+  const { document } = buildEta(ctx.db, read(ctx.db, 'account.move', r.id));
+  const [line] = document.invoiceLines;
+  assert.ok(line.discount.rate === 0 || Math.abs(line.salesTotal * line.discount.rate / 100 - line.discount.amount) <= 0.01);
+  const table = ctx.make('account.tax', { name: 'Table 10%', type_tax_use: 'sale', amount_type: 'percent', amount: 10, company_id: ctx.co, eta_tax_type: 'T2', eta_sub_type: 'Tbl01' });
+  const tabled = models['account.move'].fields.invoice_line_ids.onchange(
+    { name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100, tax_ids: [ctx.tax('sale', 'Stamp Duty'), table] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co },
+  );
+  const t2 = create(ctx.db, 'account.move', { move_type: 'out_invoice', partner_id: ctx.buyer, invoice_date: '2026-03-10', date: '2026-03-10', company_id: ctx.co, invoice_line_ids: [tabled] });
+  ctx.db = postMove(t2.db, t2.id);
+  assert.ok(validateEtaDocument(ctx.db, read(ctx.db, 'account.move', t2.id)).includes('Table tax on line Laptop must be computed on the net amount plus fees'));
 });

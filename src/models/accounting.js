@@ -898,7 +898,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'to_check', // a review flag belongs to the reviewed entry only
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
-  'pint_ae_uuid', 'eta_uuid', 'eta_accepted_parties', // e-invoice identities belong to one issuance
+  'pint_ae_uuid', 'eta_uuid', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -7104,6 +7104,7 @@ export const accountingModels = {
       eta_uuid: { type: 'char', label: 'ETA UUID', readonly: true, tracking: true, copy: false, help: 'UUID the Egyptian Tax Authority returned when it accepted this document', hideWhen: (r, db) => r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isEgyptCompany(db, r) },
       // Issuer, receiver and activity code as ETA accepted them; credit notes must repeat them unchanged.
       eta_accepted_parties: { type: 'text', hidden: true, readonly: true, copy: false },
+      eta_exported_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
