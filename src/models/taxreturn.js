@@ -777,14 +777,15 @@ export function buildReturnAllXlsxRows(db, ret) {
       columnTypes = sectionXlsxColumnTypes(sections[0]?.data);
     } else {
       const { boxes } = taxReturnBoxes(db, current);
-      const boxHeader = [t('Box Code'), t('Label'), t('Base'), t('Tax')];
+      const adjusted = boxes.some((b) => b.adjustment !== undefined);
+      const boxHeader = [t('Box Code'), t('Label'), t('Base'), t('Tax'), ...(adjusted ? [t('Adjustment')] : [])];
       rows.push(boxHeader);
       cellTypes.push(boxHeader.map(() => 'text'));
+      columnTypes = ['text', 'text', 'number', 'number', ...(adjusted ? ['number'] : [])];
       for (const b of boxes) {
-        rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2)]);
-        cellTypes.push(['text', 'text', 'number', 'number']);
+        rows.push([b.code, t(b.label), round(b.base).toFixed(2), round(b.tax).toFixed(2), ...(adjusted ? [b.adjustment === undefined ? '' : round(b.adjustment).toFixed(2)] : [])]);
+        cellTypes.push(columnTypes);
       }
-      columnTypes = ['text', 'text', 'number', 'number'];
     }
     rows.push([]);
     cellTypes.push([]);
@@ -1055,7 +1056,21 @@ export function generateReturns(db, typeId) {
   return { db: nextDb, created };
 }
 
+/** Why a grid-template return (VAT201) is incomplete: booked tax on no tax or adjustment box; null when complete. */
+function returnBoxesIncompleteError(db, ret) {
+  const { totals } = taxReturnBoxes(db, ret);
+  return totals.unreported
+    ? `Booked tax of ${round(totals.unreported).toFixed(2)} is on no return box; fix the taxes or tax grids of those journal items before exporting`
+    : null;
+}
+
+function assertReturnBoxesComplete(db, ret) {
+  const error = returnBoxesIncompleteError(db, ret);
+  if (error) throw new Error(error);
+}
+
 /** Review a draft return: checks for anomalies, draft entries, and unbalanced tax accounts. */
+
 export function reviewReturn(db, returnId) {
   const ret = read(db, 'account.return', returnId);
   if (!ret) throw new Error('Tax return not found');
@@ -1064,6 +1079,7 @@ export function reviewReturn(db, returnId) {
   }
   const checks = evaluateReturnChecksForTransition(db, ret);
   validateTaxReturnPeriod(db, ret);
+  assertReturnBoxesComplete(db, ret);
   if (hasAnomalyCheck(checks)) {
     throw new Error('Resolve or approve all anomaly checks before validating the return');
   }
@@ -1099,6 +1115,7 @@ export function submitReturn(db, returnId) {
   const currentRet = read(currentDb, 'account.return', returnId);
   const checks = evaluateReturnChecksForTransition(currentDb, currentRet);
   validateTaxReturnPeriod(currentDb, currentRet);
+  assertReturnBoxesComplete(currentDb, currentRet);
   if (hasAnomalyCheck(checks)) {
     throw new Error('Resolve or approve all anomaly checks before validating the return');
   }
@@ -1454,6 +1471,8 @@ function returnGuard(db, before, after, ctx) {
     if (hasAnomalyCheck(effectiveChecks)) {
       return 'Resolve or approve all anomaly checks before validating the return';
     }
+    const incomplete = returnBoxesIncompleteError(stagedForChecks, after);
+    if (incomplete) return incomplete;
   }
   if (after.is_completed && !['submitted', 'paid'].includes(after.state)) {
     return 'Only submitted or paid tax returns can be marked as completed';
