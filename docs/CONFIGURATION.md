@@ -30,6 +30,17 @@ The server reads these environment variables. The list lives in `server/config.j
 | `MIZAN_TWILIO_SID` | text |  | Twilio account SID for SMS. |
 | `MIZAN_TWILIO_TOKEN` | secret |  | Twilio auth token (also verifies inbound SMS). |
 | `MIZAN_TWILIO_FROM` | text |  | Twilio sender number. |
+| `MIZAN_ETA_CLIENT_ID` | text |  | ETA e-invoicing client ID (Egypt). |
+| `MIZAN_ETA_CLIENT_SECRET` | secret |  | ETA e-invoicing client secret. |
+| `MIZAN_ETA_TAXPAYER_ID` | text |  | Registration number the ETA credentials belong to; other issuers are refused. |
+| `MIZAN_ETA_SIGNER_URL` | text |  | Local signing middleware that holds the ETA USB token and returns a CAdES-BES signature. |
+| `MIZAN_ETA_ID_URL` | text | `https://id.preprod.eta.gov.eg` | ETA identity (token) service base URL. |
+| `MIZAN_ETA_API_URL` | text | `https://api.preprod.invoicing.eta.gov.eg` | ETA invoicing API base URL. |
+| `MIZAN_ETA_INVOICE_TYPE` | text |  | Override the ETA documentType for invoices. |
+| `MIZAN_ETA_CREDIT_TYPE` | text |  | Override the ETA documentType for credit notes. |
+| `MIZAN_ETA_SIGNATURE_KEY` | text | `type` | Property name of the signature type in signatures[]. |
+| `MIZAN_ETA_SIGNATURE_TYPE` | text | `I` | Signature type value (I issuer, S service provider). |
+| `MIZAN_ETA_REFERENCE_KEY` | text | `references` | Property that carries the original invoice UUID on credit notes. |
 | `MIZAN_SHIPPING_TOKEN` | secret |  | Token for carrier rate APIs. |
 | `MIZAN_MARKETPLACE_TOKEN` | secret |  | Token for marketplace order feeds. |
 | `MIZAN_PAYMENT_WEBHOOK_SECRET` | secret |  | HMAC-SHA256 shared secret used to sign and verify payment provider webhooks. |
