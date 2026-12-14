@@ -5339,6 +5339,7 @@ const ar = {
   'Set the invoice date': 'حدد تاريخ الفاتورة',
   'Cash rounding cannot be exported to ETA; remove it from the invoice': 'لا يمكن تصدير تقريب النقدية لمصلحة الضرائب؛ أزله من الفاتورة',
   'A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead': 'لا يمكن تصدير تقريب نقدية يعدّل الضريبة لمصلحة الضرائب؛ استخدم بند تقريب بدلاً منه',
+  'The posted entry does not show whether its cash rounding adjusted the tax; ETA cannot export it': 'القيد المرحّل لا يوضح ما إذا كان التقريب النقدي قد عدّل الضريبة؛ لا يمكن تصديره لمصلحة الضرائب',
   'Down payments cannot be exported together with an early payment discount that reduces the tax': 'لا يمكن تصدير الدفعات المقدمة مع خصم سداد مبكر يخفض الضريبة لمصلحة الضرائب',
   'Download the ETA JSON before recording its acceptance': 'نزّل ملف JSON لمصلحة الضرائب قبل تسجيل قبوله',
   'ETA Person Buyer Threshold': 'حد المشتري الفرد لدى مصلحة الضرائب',

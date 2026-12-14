@@ -439,3 +439,65 @@ test('ETA 25f: several sub-piastre advance VAT cuts keep their precision under g
   assert.equal(line.taxableItems[0].amount, 13.944);
   assert.ok(Math.abs(document.totalAmount - receivableOf(ctx.db, id)) <= 0.01);
 });
+
+const ADJUSTED = 'A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead';
+
+test('ETA 22h: whether a cash rounding adjusted the tax is read from the entry, not the tax rounding policy in force now', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  // Three 0.05 lines carry 0.01 of VAT each line by line, but 0.02 together: the two policies give different totals.
+  const small = [{ price_unit: 0.05 }, { price_unit: 0.05 }, { price_unit: 0.05 }];
+  const down = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const adjusted = postInvoice(ctx, [{ price_unit: 100.5 }, ...small], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: down });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const clean = postInvoice(ctx, [{ price_unit: 1000 }, ...small], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: cents });
+  for (const policy of ['round_per_line', 'round_globally']) {
+    ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: policy });
+    assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', adjusted)).errors.includes(ADJUSTED), policy);
+    assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', clean)).errors, [], policy);
+  }
+});
+
+test('ETA 22i: a cash-basis VAT whose cash rounding left the tax alone still files under a mixed discount', () => {
+  const ctx = egSetup();
+  const vat = read(ctx.db, 'account.tax', ctx.tax('sale', 'VAT 14%'));
+  const transition = ctx.make('account.account', { name: 'VAT on payment', code: '251199', account_type: 'liability_current', company_id: ctx.co });
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_exigibility: true });
+  const { id: _id, name: _name, ...copy } = vat;
+  const cashVat = ctx.make('account.tax', { ...copy, name: 'VAT 14% on payment', tax_exigibility: 'on_payment', cash_basis_transition_account_id: transition });
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100.5, tax_ids: [cashVat] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+  const rounding = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'add_invoice_line' });
+  const id = postInvoice(ctx, [{ prepared: line }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: rounding });
+  const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.ok(!errors.includes(ADJUSTED), errors.join('; '));
+  assert.deepEqual(errors, []);
+});
+
+test('ETA 22j: tax lines booked by name only, without a tax record, are judged on the booked total', () => {
+  const ctx = egSetup();
+  // An entry posted before tax lines were linked by id keeps only the tax name on them.
+  const unlinked = (id) => ({ ...ctx.db, records: { ...ctx.db.records, 'account.move': ctx.db.records['account.move'].map((m) => (m.id !== id ? m : {
+    ...m, line_ids: m.line_ids.map(({ tax_id: _taxId, ...l }) => l),
+  })) } });
+  const down = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const adjusted = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: down });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const clean = postInvoice(ctx, [{ price_unit: 1000 }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: cents });
+  const legacyAdjusted = unlinked(adjusted);
+  assert.ok(read(legacyAdjusted, 'account.move', adjusted).line_ids.some((l) => l.tax_name === 'VAT 14%' && l.tax_id == null));
+  assert.ok(buildEta(legacyAdjusted, read(legacyAdjusted, 'account.move', adjusted)).errors.includes(ADJUSTED));
+  const legacyClean = unlinked(clean);
+  assert.ok(!buildEta(legacyClean, read(legacyClean, 'account.move', clean)).errors.includes(ADJUSTED));
+});
+
+test('ETA 22k: a foreign tax round-down too small to show in pounds is still refused', () => {
+  const ctx = egSetup();
+  usdAt50(ctx);
+  // 1 unit of this currency is worth a quarter of a piastre, so the 0.57 the rounding takes off the VAT is 0.0014 EGP.
+  const weak = ctx.make('res.currency', { name: 'XTS', symbol: 'X', rounding: 0.01, active: true, rate_ids: [{ date: '2026-01-01', rate: 20000, company_id: null }] });
+  const rounding = roundingMethod(ctx, { rounding: 1, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ price_unit: 100.5 }], { currency_id: weak, invoice_cash_rounding_id: rounding });
+  const vat = read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_id != null && !l.tax_zero && !l.tax_grid_base);
+  assert.equal(Math.abs(vat.reduce((s, l) => s + (Number(l.amount_currency) || 0), 0)), 13.5);
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes(ADJUSTED));
+});

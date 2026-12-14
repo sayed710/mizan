@@ -2,12 +2,12 @@
 // signed (CAdES-BES) before submission. Spec notes: sdk.invoicing.eta.gov.eg (documents/invoice-v1-0,
 // document-serialization-approach). Signing and submission need the taxpayer's token and API credentials.
 import { read, write } from '../orm.js';
-import { allocateCents, findCompanyCurrencyRecord, documentCurrency } from '../money.js';
+import { allocateCents, cashRound, findCompanyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { commercialPartnerId, companyRoundingMethod, today, validDate } from './common.js';
 import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
-import { invoiceCurrencyRate, invoiceTaxGroups } from './ledger.js';
-import { computeLineTaxes, isSectionOrNote, roundOriginatorTaxAmounts, taxRowsFactor } from './taxes.js';
+import { invoiceCurrencyRate, rawInvoiceTotalDoc } from './ledger.js';
+import { computeLineTaxes, isSectionOrNote, taxRowsFactor } from './taxes.js';
 import { mixedDiscountFactor } from './terms.js';
 import { ETA_LOCKED_STATES } from './finance.js';
 
@@ -210,7 +210,7 @@ function invoiceLine(db, move, line, ctx, errors) {
       errors.push(`Tax ${taxName} on line ${name} cannot be exported together with an early payment discount that reduces the tax`);
     }
     taxableItems.push(item);
-    taxIds.push(component.tax_id ?? null);
+    taxIds.push({ id: component.tax_id ?? null, name: clean(component.tax_name) });
     taxes += SUBTRACTED_TAX_TYPES.has(item.taxType) ? -item.amount : item.amount;
   }
   const etaLine = {
@@ -242,13 +242,20 @@ function invoiceLine(db, move, line, ctx, errors) {
  * value difference is the base that its VAT (or, without VAT, its table tax) then implies.
  */
 function fitPostedMixedTaxes(move, entries) {
+  // Each tax is found on the entry by its id, or by its name on lines booked before tax lines carried an id.
   const places = new Map();
-  entries.forEach((entry, i) => entry.taxIds.forEach((taxId, j) => {
-    if (taxId != null) places.set(Number(taxId), [...(places.get(Number(taxId)) ?? []), [i, j]]);
+  entries.forEach((entry, i) => entry.taxIds.forEach(({ id, name }, j) => {
+    if (id == null && !name) return;
+    const key = `${id ?? ''}|${name}`;
+    const place = places.get(key) ?? { id: id == null ? null : Number(id), name, at: [] };
+    place.at.push([i, j]);
+    places.set(key, place);
   }));
+  const booksTax = ({ id, name }) => (l) => isTaxLine(l) && (id != null && l.tax_id != null ? Number(l.tax_id) === id : Boolean(name) && clean(l.tax_name) === name);
   const items = entries.map((entry) => [...entry.line.taxableItems]);
-  for (const [taxId, at] of places) {
-    const posted = postedSum(move, (l) => isTaxLine(l) && l.tax_id != null && Number(l.tax_id) === taxId);
+  for (const place of places.values()) {
+    const { at } = place;
+    const posted = postedSum(move, booksTax(place));
     const weights = at.map(([i, j]) => items[i][j].amount);
     if (posted < 0 || !weights.some((w) => w > 0)) continue;
     // A tax that rounded to nothing before conversion was booked as zero, so its lines carry none of it.
@@ -270,26 +277,38 @@ function fitPostedMixedTaxes(move, entries) {
   });
 }
 
+/** The receivable the posted document booked, in the document's own currency, or null before posting. */
+function bookedReceivableDoc(db, move) {
+  const lines = (move.line_ids ?? []).filter((l) => l.account_id != null && read(db, 'account.account', l.account_id)?.account_type === 'asset_receivable');
+  if (!lines.length) return null;
+  return Math.abs(lines.reduce((s, l) => s + (l.amount_currency != null ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0));
+}
+
 /**
- * Whether a cash rounding moved a posted tax away from what the ledger computes for the document. That is read from
- * the entry itself (the taxes as discounted at posting against the taxes as booked), never from the rounding method as
- * it is configured today, which may have changed since.
+ * Whether a cash rounding moved a posted tax, read from the entry itself rather than rebuilt tax by tax: a rounding
+ * that changed the total and booked no rounding item put its difference into a tax, whatever the tax, its group or
+ * the currency. The total before rounding is taken under each tax rounding method the document could have been posted
+ * with, since the company's method may have changed since; a method whose total does not round to the booked one was
+ * not the one used. Returns null when the methods left disagree, or none is left: the entry cannot tell.
  */
 function postedTaxAdjusted(db, move, ctx) {
-  if (!move.invoice_cash_rounding_id) return false;
-  try {
-    const companyCurrency = findCompanyCurrencyRecord(db, move.company_id ?? 1);
-    const groups = invoiceTaxGroups(db, { ...move, invoice_payment_term_id: null }, ctx.roundingMethod).filter((g) => !g.cash_basis);
-    const docAmounts = roundOriginatorTaxAmounts(groups.map((g) => ({ ...g, document_amount: g.document_amount * ctx.mixed })), ctx.docCurrency, 'round_globally');
-    const amounts = roundOriginatorTaxAmounts(groups.map((g, n) => ({ ...g, document_amount: docAmounts[n] / ctx.rate })), companyCurrency, 'round_globally');
-    const expected = new Map();
-    groups.forEach((g, n) => { if (g.tax_id != null) expected.set(Number(g.tax_id), r5((expected.get(Number(g.tax_id)) ?? 0) + amounts[n])); });
-    const booked = new Set((move.line_ids ?? []).filter((l) => isTaxLine(l) && l.tax_id != null).map((l) => Number(l.tax_id)));
-    return [...new Set([...expected.keys(), ...booked])].some((taxId) => Math.abs(postedSum(move, (l) => isTaxLine(l) && l.tax_id != null && Number(l.tax_id) === taxId) - (expected.get(taxId) ?? 0)) > 0.005);
-  } catch {
-    // Taxes that can no longer be computed fall back to the rounding as configured.
-    return read(db, 'account.cash.rounding', move.invoice_cash_rounding_id)?.strategy === 'biggest_tax';
+  if (!move.invoice_cash_rounding_id || (move.line_ids ?? []).some(isRoundingLine) || !(move.line_ids ?? []).some(isTaxLine)) return false;
+  const booked = bookedReceivableDoc(db, move);
+  if (booked == null) return false;
+  const unit = Number(ctx.docCurrency?.rounding) || 0.01;
+  const rounding = read(db, 'account.cash.rounding', move.invoice_cash_rounding_id);
+  const outcomes = new Set();
+  for (const method of ['round_per_line', 'round_globally']) {
+    try {
+      const raw = Math.abs(rawInvoiceTotalDoc(db, move, method));
+      if (rounding && Math.abs(roundCurrency(cashRound(raw, rounding.rounding, rounding.rounding_method), ctx.docCurrency) - booked) >= unit / 2) continue;
+      outcomes.add(Math.abs(raw - booked) >= unit / 2);
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      outcomes.add(null);
+    }
   }
+  return outcomes.size === 1 ? [...outcomes][0] : null;
 }
 
 /** What a negative down payment line takes off: its net and each tax's amount in EGP, with the taxes it was posted with. */
@@ -503,10 +522,11 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
   const deductions = lines.filter(isAdvanceDeduction).map((l) => advanceDeduction(l, ctx));
   if (deductions.length && ctx.mixed !== 1) errors.push('Down payments cannot be exported together with an early payment discount that reduces the tax');
   const lineEntries = regular.map((line, index) => invoiceLine(db, move, line, { ...ctx, index }, errors));
-  // A posted tax that a cash rounding adjusted is refused below; it is not a discounted tax to share over the lines.
-  const fit = ctx.mixed !== 1 && move.state === 'posted';
-  const adjusted = fit && postedTaxAdjusted(db, move, ctx);
+  // A posted tax that a cash rounding adjusted is refused; it is not a discounted tax to share over the lines.
+  const adjusted = move.state === 'posted' ? postedTaxAdjusted(db, move, ctx) : false;
   if (adjusted) errors.push('A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead');
+  else if (adjusted === null) errors.push('The posted entry does not show whether its cash rounding adjusted the tax; ETA cannot export it');
+  const fit = ctx.mixed !== 1 && move.state === 'posted';
   const entries = fit && !adjusted ? fitPostedMixedTaxes(move, lineEntries) : lineEntries;
   entries.forEach((entry) => checkTaxBases(entry.line, errors, fit && !adjusted));
   const invoiceLines = deductAdvances(entries, deductions, errors);

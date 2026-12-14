@@ -1039,6 +1039,19 @@ export function invoiceTaxTotals(db, move) {
 }
 
 /** Journal items for a customer invoice / vendor bill in document and company units. */
+/**
+ * An invoice's total in its own currency before any cash rounding, as posting computes it under `roundingMethod`.
+ * `taxes` are the document's tax groups under that method; they are computed when not given.
+ */
+export function rawInvoiceTotalDoc(db, move, roundingMethod, taxes = null, { legacyMixedBase = false } = {}) {
+  const docCurrency = documentCurrency(db, move);
+  const side = ['out_refund', 'in_refund'].includes(move.move_type) ? 'refund' : 'invoice';
+  const term = move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
+  if (mixedDiscountFactor(term) === 1) return amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side }).total;
+  const groups = taxes ?? invoiceTaxGroups(db, move, roundingMethod, { legacyMixedBase });
+  return roundCurrency(amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side }).untaxed + groups.reduce((s, group) => s + group.document_amount, 0), docCurrency);
+}
+
 export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = null, legacyMixedBase = false } = {}) {
   // Customer side for invoices and credit notes; a credit note mirrors the invoice (debits ↔ credits).
   const sale = !['in_invoice', 'in_refund'].includes(move.move_type);
@@ -1090,9 +1103,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
   const netTaxDoc = docRound(taxes.reduce((s, g) => s + g.document_amount, 0));
   const rounding = appliedCashRounding(move.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', move.invoice_cash_rounding_id) : null, netTaxDoc !== 0);
 
-  const rawTotalDoc = mixedDiscountFactor(term) !== 1
-    ? docRound(amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side: refund ? 'refund' : 'invoice' }).untaxed + taxes.reduce((s, group) => s + group.document_amount, 0))
-    : amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side: refund ? 'refund' : 'invoice' }).total;
+  const rawTotalDoc = rawInvoiceTotalDoc(db, move, roundingMethod, taxes);
   const totalDoc = rounding ? docRound(cashRound(rawTotalDoc, rounding.rounding, rounding.rounding_method)) : rawTotalDoc;
   const diffDoc = docRound(totalDoc - rawTotalDoc);
   const total = companyRound(totalDoc / rate);
