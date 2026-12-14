@@ -531,3 +531,30 @@ test('sync: a stale tender choice is refused, and a merged one never outlives it
   assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
   assert.equal(read(approved, 'purchase.order', b.id).state, 'draft');
 });
+
+test('sync: a synced update that drops the agreement by omitting it also drops the tender choice', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const t = agreementWith(db, product, { type: 'tender' });
+  const a = newQuotationFromRequisition(t.db, t.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, t.id, { partnerId: 4 });
+  let base = sync(start, b.db, ADMIN);
+  base = sync(base, asClerk(() => run(base, 'purchase.order', a.id, 'Choose Alternative')));
+  assert.deepEqual([read(base, 'purchase.order', a.id).state, read(base, 'purchase.order', a.id).alternative_chosen], ['to approve', t.id]);
+  // A client sends the whole quotation back without its agreement: sync reads that omission as removing the field.
+  const diff = diffDb(base, write(base, 'purchase.order', a.id, { priority: '1' }));
+  const upsert = { ...diff.upserts['purchase.order'].find((r) => r.id === a.id) };
+  delete upsert.requisition_id;
+  const unlinked = applyDiff(base, {
+    ...diff,
+    upserts: { ...diff.upserts, 'purchase.order': [upsert] },
+    bases: { ...diff.bases, 'purchase.order': { [a.id]: { ...diff.bases['purchase.order'][a.id], requisition_id: t.id } } },
+  }, CLERK);
+  assert.equal(read(unlinked, 'purchase.order', a.id).requisition_id ?? null, null);
+  assert.equal(read(unlinked, 'purchase.order', a.id).alternative_chosen ?? null, null, 'the choice goes with the agreement');
+  // Linked back to the same call for tenders, A is approved as an ordinary quotation: B stays open.
+  const relinked = sync(unlinked, write(unlinked, 'purchase.order', a.id, { requisition_id: t.id }));
+  assert.equal(read(relinked, 'purchase.order', a.id).alternative_chosen ?? null, null);
+  const approved = sync(relinked, run(relinked, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+  assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
+  assert.equal(read(approved, 'purchase.order', b.id).state, 'draft');
+});

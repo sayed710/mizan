@@ -166,9 +166,11 @@ export const purchaseOrderControlModels = {
       ],
       // A tender choice lasts while the order waits for approval on that agreement: approval, cancel, Set to Draft or a
       // change of agreement drops it. Checked on every write, including the record merged on the server during sync.
+      // Sync passes the whole merged record (it carries the id), where an omitted field was removed: it is checked as is,
+      // and only a partial ORM write is overlaid on the previous record.
       finalizeWrite: (db, vals, before) => {
         const out = purchase.finalizeWrite?.(db, vals, before) ?? vals;
-        const r = { ...before, ...out };
+        const r = before && !('id' in out && out.id === before.id) ? { ...before, ...out } : out;
         return r.alternative_chosen != null && (r.state !== 'to approve' || r.requisition_id !== r.alternative_chosen) ? { ...out, alternative_chosen: null } : out;
       },
       // Odoo's button_approve: the confirmation date, and the lock when the company locks confirmed orders.
