@@ -3,7 +3,7 @@ import { RASTER } from './blobs.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { models, modelsForApps, uninstalledModels } from '../src/models/index.js';
 import { fieldReadonly } from '../src/field-metadata.js';
-import { SHARED_MODELS, create, matches, postNote, read, search, unlink, write } from '../src/orm.js';
+import { SHARED_MODELS, create, matches, postNote, read, search, unlink, withPropertyCompany, write } from '../src/orm.js';
 import { subtotal, today } from '../src/models/common.js';
 import { categoryPath } from '../src/models/ecommerce.js';
 import { payQuote } from '../src/models/quoteplus.js';
@@ -323,7 +323,13 @@ const describe = (name) => {
  * @param {{ method: string, path: string, query: URLSearchParams, body: unknown, db: object, user: {name: string, isAdmin: boolean} }} req
  * @returns {{ status: number, body: unknown, db?: object }} db is set when the request changed data.
  */
-export function handleApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null, readable = null }) {
+// Company-dependent fields (a vendor's Supplier Currency) are read and written for the caller's selected company,
+// not the database's shared current company.
+export function handleApi(args) {
+  return withPropertyCompany(args.company, () => handleModelApi(args));
+}
+
+function handleModelApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null, readable = null }) {
   const [, , , model, rawId] = path.split('/'); // "", "api", "v1", model, id
   const unavailable = uninstalledModels(db.settings?.uninstalled);
   if (model === 'models' && method === 'GET') return { status: 200, body: Object.keys(models).filter((m) => !unavailable.has(m) && (!allowed || allowed.has(m))).map(describe) };

@@ -1,6 +1,6 @@
 // Vendor purchase defaults on the partner (Odoo 20 purchase/models/res_partner.py) and the purchase order's
 // reaction to a vendor change (purchase.order onchange_partner_id, _compute_currency_id, _compute_incoterm_id).
-import { getActiveCompany, read, write } from '../orm.js';
+import { getActiveCompany, getPropertyCompany, read, write } from '../orm.js';
 import { models as registry } from '../registry.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
@@ -50,8 +50,11 @@ export function vendorPurchaseCurrency(partner, companyId) {
   return (partner?.purchase_currency_lines ?? []).find((l) => (l.company_id ?? 1) === companyId)?.currency_id ?? null;
 }
 
-/** The company a partner property is written for: the company the user works in (Odoo's env.company). */
-const propertyCompany = (db) => getActiveCompany() ?? currentCompany(db);
+/**
+ * The company a partner property is read and written for: the company the user works in (Odoo's env.company), which
+ * is the caller's selected company on a REST call (withPropertyCompany), not the database's shared current company.
+ */
+const propertyCompany = (db) => getPropertyCompany() ?? (db ? currentCompany(db) : 1);
 
 /** `lines` with `companyId`'s purchase currency set to `currencyId` (removed when empty). */
 function setPurchaseCurrency(lines, companyId, currencyId) {
@@ -63,6 +66,29 @@ function setPurchaseCurrency(lines, companyId, currencyId) {
 function changedCurrencyCompanies(before, after) {
   const ids = new Set([...(before?.purchase_currency_lines ?? []), ...(after?.purchase_currency_lines ?? [])].map((l) => l.company_id ?? 1));
   return [...ids].filter((id) => vendorPurchaseCurrency(before, id) !== vendorPurchaseCurrency(after, id));
+}
+
+/**
+ * Odoo's res.partner.write: when the purchase currency is written, the vendor's pricelist rows take the new value,
+ * an empty one included (the row then prices in the company currency). The legacy currency name is cleared with
+ * it so it cannot bring the old currency back. The value is per company, and Odoo's record rules limit the rows
+ * to the user's companies, so only rows of the company whose currency changed are written (a row without a
+ * company is company 1's; vendor pricelist rows are never shared between companies in Mizan). Used by the ORM
+ * write and by sync, so a synced partner change moves the rows even when the client did not send them; rows that
+ * already match are left alone.
+ */
+export function propagatePurchaseCurrency(db, after, before) {
+  const companies = changedCurrencyCompanies(before, after);
+  if (!companies.length) return db;
+  let next = db;
+  for (const info of db.records['product.supplierinfo'] ?? []) {
+    const companyId = info.company_id ?? 1;
+    if (info.partner_id !== after.id || !companies.includes(companyId)) continue;
+    const currencyId = vendorPurchaseCurrency(after, companyId);
+    if ((info.currency_id ?? null) === currencyId && !info.currency) continue;
+    next = write(next, 'product.supplierinfo', info.id, { currency_id: currencyId, ...(info.currency ? { currency: null } : {}) });
+  }
+  return next;
 }
 
 /** A write of the per-company field becomes a change of the current company's row; the field itself is never stored. */
@@ -101,13 +127,17 @@ export const purchaseVendorModels = {
     ...partnerBase,
     fields: {
       ...partnerBase.fields,
-      // Company dependent (Odoo 20): shown and edited for the current company, stored in purchase_currency_lines.
-      // Changing it rewrites vendor pricelist rows, so it is read-only for users who cannot edit those.
-      property_purchase_currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency', help: 'This currency will be used for purchases from the current partner', optional: 'hide', writeRequires: 'product.supplierinfo' },
+      // Company dependent (Odoo 20): shown and edited for the current company, stored in purchase_currency_lines only.
+      // It is an editable projection, never persisted: always read from the company rows (so it cannot disagree with
+      // order defaults) and turned into a row change on write; sync drops a submitted value. Changing it rewrites
+      // vendor pricelist rows, so it is read-only for users who cannot edit those.
+      property_purchase_currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency', help: 'This currency will be used for purchases from the current partner', optional: 'hide', writeRequires: 'product.supplierinfo', editable: true, compute: (r, db) => vendorPurchaseCurrency(r, propertyCompany(db)) },
       purchase_currency_lines: {
         type: 'one2many',
         label: 'Supplier Currency by Company',
         hidden: true,
+        // Sync merges edits row by company: users changing different companies' values do not conflict.
+        mergeKey: (line) => line?.company_id ?? 1,
         fields: {
           company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
           currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency' },
@@ -118,12 +148,6 @@ export const purchaseVendorModels = {
       purchase_incoterm_location: { type: 'char', label: 'Vendor Incoterm Location' },
       // Scans every purchase order: evaluated only when a view reads it.
       purchase_order_count: { type: 'integer', label: 'Purchase Order Count', readonly: true, lazy: true, compute: (r, db) => purchaseOrderCount(db, r) },
-    },
-    onRead: (r, db, activeCompany) => {
-      const base = partnerBase.onRead?.(r, db, activeCompany) ?? r;
-      return base?.purchase_currency_lines?.length
-        ? { ...base, property_purchase_currency_id: vendorPurchaseCurrency(base, activeCompany ?? currentCompany(db)) }
-        : base;
     },
     prepareCreate: (db, vals) => {
       const prepared = partnerBase.prepareCreate?.(db, vals) ?? { db, vals };
@@ -140,24 +164,8 @@ export const purchaseVendorModels = {
       ?? (ctx?.allowed && !ctx.allowed.has('product.supplierinfo') && changedCurrencyCompanies(before, after).length
         ? 'Only users who can edit vendor pricelists can change the Supplier Currency'
         : null),
-    // Odoo's res.partner.write: when the purchase currency is written, the vendor's pricelist rows take the new value,
-    // an empty one included (the row then prices in the company currency). The legacy currency name is cleared with
-    // it so it cannot bring the old currency back. The value is per company, and Odoo's record rules limit the rows
-    // to the user's companies, so only rows of the company whose currency changed are written (a row without a
-    // company is company 1's; vendor pricelist rows are never shared between companies in Mizan).
-    onWrite: (db, after, before, vals) => {
-      let next = partnerBase.onWrite ? partnerBase.onWrite(db, after, before, vals) : db;
-      const companies = changedCurrencyCompanies(before, after);
-      if (!companies.length) return next;
-      for (const info of next.records['product.supplierinfo'] ?? []) {
-        const companyId = info.company_id ?? 1;
-        if (info.partner_id !== after.id || !companies.includes(companyId)) continue;
-        const currencyId = vendorPurchaseCurrency(after, companyId);
-        if ((info.currency_id ?? null) === currencyId && !info.currency) continue;
-        next = write(next, 'product.supplierinfo', info.id, { currency_id: currencyId, ...(info.currency ? { currency: null } : {}) });
-      }
-      return next;
-    },
+    // Odoo's res.partner.write moves the vendor pricelist rows with the purchase currency (propagatePurchaseCurrency).
+    onWrite: (db, after, before, vals) => propagatePurchaseCurrency(partnerBase.onWrite ? partnerBase.onWrite(db, after, before, vals) : db, after, before),
     form: {
       ...partnerBase.form,
       smart: [...(partnerBase.form.smart ?? []),
@@ -178,12 +186,21 @@ export const purchaseVendorModels = {
     // The confirmation date belongs to the server's state change, never to the submitted values: it is stamped
     // with this process's clock when the order enters a confirmed state (a create in that state included), kept as
     // stored on every other write, and a client cannot move it (sync calls this with the stored order as `before`).
+    // An incoming value that is missing (a sync merge removes a field the client dropped) keeps the stored date too.
     finalizeWrite: (db, vals, before) => {
       const out = purchaseBase.finalizeWrite?.(db, vals, before) ?? vals;
       const state = 'state' in out ? out.state : before?.state;
       if (CONFIRMED.includes(state) && !CONFIRMED.includes(before?.state)) return { ...out, date_approve: new Date().toISOString() };
-      if (!('date_approve' in out) || (out.date_approve ?? null) === (before?.date_approve ?? null)) return out;
+      if ((out.date_approve ?? null) === (before?.date_approve ?? null)) return out;
       return { ...out, date_approve: before?.date_approve ?? null };
+    },
+    // A create takes no confirmation date from its values either: createDefaults stamps it when the order is created
+    // confirmed, and a draft has none (Odoo shows the field read-only and sets it only in button_approve).
+    prepareCreate: (db, vals) => {
+      const prepared = purchaseBase.prepareCreate?.(db, vals) ?? { db, vals };
+      if (!prepared.vals || !('date_approve' in prepared.vals)) return prepared;
+      const { date_approve: _ignored, ...rest } = prepared.vals;
+      return { ...prepared, vals: rest };
     },
     // Only values the order declares are proposed: the currency and the buyer appear once the modules that
     // add `currency_id` and `user_id` to the order are composed before this one.

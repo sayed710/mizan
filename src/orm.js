@@ -34,6 +34,17 @@ export const SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.ca
 let activeCompany = null; // null = no filtering (server, tests)
 export const setActiveCompany = (id) => { activeCompany = Number(id) || null; };
 export const getActiveCompany = () => activeCompany;
+// Company that company-dependent (Odoo company_dependent) fields are read and written for when it is not the active
+// company: a REST call runs as its caller's selected company without filtering records by it.
+let propertyCompany = null;
+/** Run `fn` with company-dependent fields read and written for `companyId` (Odoo's env.company). */
+export function withPropertyCompany(companyId, fn) {
+  const previous = propertyCompany;
+  propertyCompany = Number(companyId) || null;
+  try { return fn(); } finally { propertyCompany = previous; }
+}
+/** The company company-dependent fields belong to in this call, or null to use the database's current company. */
+export const getPropertyCompany = () => propertyCompany ?? activeCompany;
 let activeAudit = null; // audit return ID in context for account.account.audit_status
 export const setActiveAudit = (id) => { activeAudit = Number(id) || null; };
 export const getActiveAudit = () => activeAudit;

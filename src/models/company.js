@@ -126,7 +126,10 @@ export const NESTED_COMPANY_FIELDS = {
   'consolidation.period': ['rate_ids'],
 };
 
-const nestedCompany = (model, field, line) => line?.company_id ?? (line && model === 'res.partner' && field === 'followup_lines' ? 1 : null);
+// In these arrays a row without a company is company 1's, the rule their models read them with, so the access check
+// and the hidden-row merge treat it as company 1's too.
+const COMPANY_ONE_ROWS = { 'res.partner': new Set(['followup_lines', 'purchase_currency_lines']) };
+const nestedCompany = (model, field, line) => line?.company_id ?? (line && COMPANY_ONE_ROWS[model]?.has(field) ? 1 : null);
 
 /**
  * Scopes nested per-company arrays within a record:

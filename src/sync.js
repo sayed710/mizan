@@ -27,6 +27,7 @@ import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/payme
 import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
+import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
   dropMissingStoredLinks,
@@ -480,14 +481,32 @@ function merge(model, stored, raw, base, visibleStored = stored) {
   }
   const label = models[model].label ?? model;
   if (!stored) throw new ConflictError(`${label} #${raw.id} was deleted by someone else; reload and try again`);
-  const stale = Object.keys(base).find((k) => same(visibleStored[k]) !== same(base[k]));
-  if (stale) throw new ConflictError(`${label} #${raw.id} was changed by someone else (${stale}); your edit was not saved, reload and try again`);
+  const conflict = (k) => new ConflictError(`${label} #${raw.id} was changed by someone else (${k}); your edit was not saved, reload and try again`);
+  // `mergeKey` arrays (one row per company) are merged row by row: only the rows this edit changed must be unchanged.
+  const keyOf = (k) => models[model].fields?.[k]?.mergeKey;
+  const stale = Object.keys(base).find((k) => !keyOf(k) && same(visibleStored[k]) !== same(base[k]));
+  if (stale) throw conflict(stale);
   const out = { ...stored };
   for (const k of Object.keys(base)) {
-    if (k in raw) out[k] = raw[k];
+    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], base[k], k in raw ? raw[k] : [], () => conflict(k));
+    else if (k in raw) out[k] = raw[k];
     else delete out[k];
   }
   return out;
+}
+
+/** Rows the edit added, changed or removed (by `keyOf`) replace the stored ones; a row someone else changed meanwhile conflicts. */
+function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict) {
+  const index = (rows) => new Map((Array.isArray(rows) ? rows : []).map((row) => [keyOf(row), row]));
+  const [before, after, current] = [index(base), index(raw), index(visibleStored)];
+  const changed = [...new Set([...before.keys(), ...after.keys()])].filter((key) => same(before.get(key)) !== same(after.get(key)));
+  if (changed.some((key) => same(current.get(key)) !== same(before.get(key)))) throw conflict();
+  const out = index(stored);
+  for (const key of changed) {
+    if (after.has(key)) out.set(key, after.get(key));
+    else out.delete(key);
+  }
+  return [...out.values()];
 }
 /** Models whose `name` is a legal document number from `nextName`. */
 const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
@@ -1561,6 +1580,16 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;
+    }
+    // A vendor's purchase currency moves its pricelist rows on the server too, as the ORM write does (rows the
+    // client already sent with the new currency are left as they are).
+    if (model === 'res.partner' && rec.purchase_currency_lines !== before?.purchase_currency_lines) {
+      const nextDb = propagatePurchaseCurrency({ ...db, records, seq: stagedSeq }, rec, before);
+      if (nextDb.records !== records) {
+        growth += json(nextDb.records['product.supplierinfo']) - json(records['product.supplierinfo']);
+        records = nextDb.records;
+        seen.records = records;
+      }
     }
     if (model === 'res.company' && !before && !uninstalled?.has('account.followup.level') && !uninstalled?.has('mail.template')) {
       const nextDb = ensureFollowUpLevels({ ...db, records, seq: stagedSeq }, rec.id);

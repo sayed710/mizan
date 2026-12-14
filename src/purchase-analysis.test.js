@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregate, applyFilters, create, read, search, write } from './orm.js';
+import { aggregate, applyFilters, create, read, search, withPropertyCompany, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { apps, findLeaf, models } from './models/index.js';
@@ -403,4 +403,128 @@ test('vendor purchase currency needs vendor pricelist rights; other partner edit
   assert.equal(read(applyDiff(base, diffDb(base, renamed), { allowed: sales }), 'res.partner', 7).purchase_incoterm_location, 'Damietta');
   // A Purchase user may change it.
   assert.equal(read(applyDiff(base, diffDb(base, changed), { allowed: writableModelsForApps(['purchase']) }), 'res.partner', 7).property_purchase_currency_id, eur.id);
+});
+
+// Qodo round 3: the per-company Supplier Currency through restricted sync, REST, partner-only sync and concurrent edits.
+const vendorCompanies = () => {
+  const s = seed();
+  const currencies = search(s, 'res.currency');
+  const eur = currencies.find((c) => c.name === 'EUR');
+  const other = currencies.find((c) => !['EUR', 'USD'].includes(c.name) && c.id !== read(s, 'res.company', 1).currency_id);
+  const co = createCompanyWithDefaultInvoiceJournals(s, { name: 'Third Vendor Co' });
+  const home = create(co.db, 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 10 });
+  const away = create(home.db, 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 9, company_id: co.id });
+  return { base: away.db, eur, other, co: co.id, home: home.id, away: away.id };
+};
+const withPartner = (db, vals) => ({ ...db, records: { ...db.records, 'res.partner': db.records['res.partner'].map((p) => (p.id === 7 ? { ...p, ...vals } : p)) } });
+
+test('a currency row without a company is company 1\'s for access checks and restricted snapshots too', async () => {
+  const { scopeNestedCompanyArrays } = await import('./models/company.js');
+  const { base, eur, other, co } = vendorCompanies();
+  for (const row of [{ currency_id: eur.id }, { company_id: null, currency_id: eur.id }]) {
+    // A user without company 1 cannot store company 1's default by leaving the company out.
+    const forged = withPartner(base, { purchase_currency_lines: [row] });
+    assert.throws(() => applyDiff(base, diffDb(base, forged), { companies: new Set([co]) }), /No access to this company/);
+    // Company 1's users see it, the other company's users do not, and their own edit keeps it.
+    const stored = applyDiff(base, diffDb(base, forged));
+    const partner = stored.records['res.partner'].find((p) => p.id === 7);
+    assert.equal(scopeNestedCompanyArrays('res.partner', partner, new Set([1])).purchase_currency_lines.length, 1);
+    assert.equal(scopeNestedCompanyArrays('res.partner', partner, new Set([co])).purchase_currency_lines.length, 0);
+    const restricted = { ...stored, records: { ...stored.records, 'res.partner': stored.records['res.partner'].map((p) => (p.id === 7 ? scopeNestedCompanyArrays('res.partner', p, new Set([co])) : p)) } };
+    const edit = withPartner(restricted, { purchase_currency_lines: [{ company_id: co, currency_id: other.id }] });
+    const saved = applyDiff(stored, diffDb(restricted, edit), { companies: new Set([co]) });
+    assert.equal(vendorCurrency(saved, 1), eur.id, "company 1's hidden row is kept");
+    assert.equal(vendorCurrency(saved, co), other.id);
+  }
+});
+
+const vendorCurrency = (db, companyId) => withPropertyCompany(companyId, () => read(db, 'res.partner', 7).property_purchase_currency_id);
+
+test('REST vendor edits set the Supplier Currency of the caller\'s selected company, not the database default', async () => {
+  const { handleApi } = await import('../server/api.js');
+  const { base, eur, co, home, away } = vendorCompanies();
+  assert.equal(base.settings?.current_company_id ?? 1, 1);
+  const call = (db, method, path, body) => handleApi({ method, path, query: new URLSearchParams(), body, db, user: { name: 'Second', login: 'second', isAdmin: true }, companies: new Set([1, co]), company: co });
+  const patched = call(base, 'PATCH', '/api/v1/res.partner/7', { property_purchase_currency_id: eur.id });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.property_purchase_currency_id, eur.id, 'the response shows the caller\'s company value');
+  assert.equal(vendorCurrency(patched.db, co), eur.id);
+  assert.equal(vendorCurrency(patched.db, 1), null, "the database's current company keeps its own value");
+  assert.deepEqual([read(patched.db, 'product.supplierinfo', away).currency_id, read(patched.db, 'product.supplierinfo', home).currency_id ?? null], [eur.id, null]);
+  const made = call(base, 'POST', '/api/v1/res.partner', { name: 'REST vendor', property_purchase_currency_id: eur.id });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(read(made.db, 'res.partner', made.body.id).purchase_currency_lines, [{ company_id: co, currency_id: eur.id }]);
+  assert.equal(call(patched.db, 'GET', '/api/v1/res.partner/7').body.property_purchase_currency_id, eur.id);
+});
+
+test('a partner-only sync of the Supplier Currency still moves the vendor pricelist rows, once', () => {
+  const { base, eur, home, away } = vendorCompanies();
+  const changed = write(base, 'res.partner', 7, { property_purchase_currency_id: eur.id });
+  const full = diffDb(base, changed);
+  const partnerOnly = { ...full, upserts: { 'res.partner': full.upserts['res.partner'] }, bases: { 'res.partner': full.bases['res.partner'] }, messages: [] };
+  const server = applyDiff(base, partnerOnly);
+  assert.equal(read(server, 'product.supplierinfo', home).currency_id, eur.id);
+  assert.equal(read(server, 'product.supplierinfo', away).currency_id ?? null, null, "another company's row is not touched");
+  // A client that sent the rows too, with an unrelated price edit, keeps its edit and gets the same currency.
+  const priced = write(changed, 'product.supplierinfo', home, { price: 8 });
+  const both = applyDiff(base, diffDb(base, priced));
+  assert.deepEqual([read(both, 'product.supplierinfo', home).currency_id, read(both, 'product.supplierinfo', home).price], [eur.id, 8]);
+  // Clearing it through a partner-only sync clears the rows as well.
+  const cleared = write(server, 'res.partner', 7, { property_purchase_currency_id: null });
+  const clearDiff = diffDb(server, cleared);
+  const clearedServer = applyDiff(server, { ...clearDiff, upserts: { 'res.partner': clearDiff.upserts['res.partner'] }, bases: { 'res.partner': clearDiff.bases['res.partner'] }, messages: [] });
+  assert.equal(read(clearedServer, 'product.supplierinfo', home).currency_id ?? null, null);
+});
+
+test('the Supplier Currency is never stored on the partner: a submitted value is dropped and the display follows the company rows', async () => {
+  const { writableModelsForApps } = await import('./models/index.js');
+  const { base, eur } = vendorCompanies();
+  assert.ok(models['res.partner'].fields.property_purchase_currency_id.compute, 'a projection of the company rows');
+  // A client without vendor pricelist rights sends the scalar alone: nothing is stored and nothing displays.
+  const forged = withPartner(base, { property_purchase_currency_id: eur.id });
+  const synced = applyDiff(base, diffDb(base, forged), { allowed: writableModelsForApps(['sales']) });
+  assert.equal('property_purchase_currency_id' in synced.records['res.partner'].find((p) => p.id === 7), false);
+  assert.equal(read(synced, 'res.partner', 7).property_purchase_currency_id, null);
+  // A stored value from elsewhere is not shown either: only the rows count.
+  assert.equal(read(withPartner(base, { property_purchase_currency_id: eur.id }), 'res.partner', 7).property_purchase_currency_id, null);
+});
+
+test('edits of different companies\' Supplier Currency on one vendor merge; the same company\'s edits still conflict', () => {
+  const { base, eur, other, co } = vendorCompanies();
+  const seeded = withPropertyCompany(co, () => write(base, 'res.partner', 7, { property_purchase_currency_id: other.id }));
+  const start = applyDiff(base, diffDb(base, seeded));
+  const asCompany = (companyId, currencyId) => withPropertyCompany(companyId, () => write(start, 'res.partner', 7, { property_purchase_currency_id: currencyId }));
+  const first = applyDiff(start, diffDb(start, asCompany(1, eur.id)));
+  // Another user, from the same snapshot, clears the second company's value.
+  const second = applyDiff(first, diffDb(start, asCompany(co, null)));
+  assert.deepEqual([vendorCurrency(second, 1), vendorCurrency(second, co)], [eur.id, null]);
+  // Two users changing the same company's value from the same snapshot: the second one is refused.
+  assert.throws(() => applyDiff(first, diffDb(start, asCompany(1, other.id))), /changed by someone else \(purchase_currency_lines\)/);
+});
+
+test('the confirmation date survives a sync that drops it, and a create never takes it from its values', () => {
+  const p = product(seed());
+  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: '2026-12-01', order_line: [{ product_id: p.id, qty: 1, price_unit: 5, tax: 0 }] });
+  const confirmed = applyDiff(po.db, diffDb(po.db, run(po.db, 'purchase.order', po.id, 'Confirm Order')));
+  const stamped = read(confirmed, 'purchase.order', po.id).date_approve;
+  assert.ok(stamped);
+  // The client's copy lost the field (a field deletion in the diff) alongside an unrelated edit.
+  const dropped = { ...confirmed, records: { ...confirmed.records, 'purchase.order': confirmed.records['purchase.order'].map((o) => {
+    if (o.id !== po.id) return o;
+    const { date_approve: _gone, ...rest } = o;
+    return { ...rest, origin: 'dropped' };
+  }) } };
+  const diff = diffDb(confirmed, dropped);
+  assert.ok('date_approve' in diff.bases['purchase.order'][po.id], 'the diff removes the field');
+  const kept = applyDiff(confirmed, diff);
+  assert.deepEqual([read(kept, 'purchase.order', po.id).date_approve, read(kept, 'purchase.order', po.id).origin], [stamped, 'dropped']);
+
+  const historical = '2020-01-01T00:00:00.000Z';
+  const draft = create(p.db, 'purchase.order', { partner_id: 7, date_approve: historical, order_line: [] });
+  assert.equal(read(draft.db, 'purchase.order', draft.id).date_approve ?? null, null, 'a draft has no confirmation date');
+  const started = new Date().toISOString();
+  for (const value of [null, historical]) {
+    const made = create(p.db, 'purchase.order', { partner_id: 7, state: 'purchase', date_approve: value, order_line: [] });
+    assert.ok(read(made.db, 'purchase.order', made.id).date_approve >= started, 'an order created confirmed is stamped now');
+  }
 });
