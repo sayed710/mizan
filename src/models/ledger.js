@@ -1180,18 +1180,19 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
         discount_percentage: discountPercent,
         discount_tax_computation: discountTaxComputation(term),
       } : {}),
-      // What the cash rounding added to a tax when posted (document currency), on the first counterpart, which always
-      // stays: the decision then outlives later edits of the rounding, the term or the tax settings.
-      ...(index === 0 && move.invoice_cash_rounding_id ? { cash_rounding_tax_doc: adjustTax ? diffDoc : 0 } : {}),
     };
   });
-  return [
+  const journal = [
     ...counterparts,
     ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds, groupTaxId, taxGroupId]) => ({ account_id, ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: sale ? 'Sales' : 'Purchases', ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, ...(groupTaxId != null ? { group_tax_id: groupTaxId } : {}), ...(taxGroupId != null ? { tax_group_id: taxGroupId } : {}), tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
     ...taxes.map((g) => ({ account_id: g.account_id, ...(!sale && (() => { const account = read(db, 'account.account', g.account_id); return ['asset_fixed', 'asset_non_current'].includes(account?.account_type) || ['draft', 'validate'].includes(account?.create_asset) || Boolean(account?.asset_model_id); })() ? { asset_tax_sources: allocateJournalSources(g.amount, g.asset_sources ?? [], 1 / rate, ownCurrency) } : {}), partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, ...(g.group_tax_id != null ? { group_tax_id: g.group_tax_id } : {}), tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
     ...roundingLines,
-  ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base)
-    .map((line) => stornoLine(line, move.is_storno));
+  ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base);
+  // What the cash rounding added to the taxes when posted (document currency), on the first counterpart that is kept,
+  // so the decision outlives later edits of the rounding, the term or the tax settings, and a tax it wiped out.
+  const recordAt = move.invoice_cash_rounding_id ? journal.findIndex((line) => counterparts.includes(line)) : -1;
+  if (recordAt >= 0) journal[recordAt] = { ...journal[recordAt], cash_rounding_tax_doc: adjustTax ? diffDoc : 0 };
+  return journal.map((line) => stornoLine(line, move.is_storno));
 }
 
 /** Recover a bill line's share from its protected posted journal item, never current configuration. */

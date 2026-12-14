@@ -264,11 +264,12 @@ function fitPostedMixedTaxes(move, entries, errors) {
     if (line.tax_id != null && places.has(`id:${Number(line.tax_id)}`)) continue;
     const named = clean(line.tax_name);
     if (!named) continue;
+    // The place kept by that very name, and every taxed place known by that name that has no line of its own yet.
     const direct = places.get(`name:${named}`);
-    if (direct) { direct.lines.push(line); continue; }
-    const aliases = [...places.entries()].filter(([key, place]) => key.startsWith('id:') && place.names.has(named) && !place.lines.some((l) => l.tax_id != null));
-    if (aliases.length > 1) errors.push(`The posted tax ${named} matches more than one tax on the lines; ETA cannot export it`);
-    if (aliases.length === 1) aliases[0][1].lines.push(line);
+    const aliases = [...places.entries()].filter(([key, place]) => key.startsWith('id:') && place.names.has(named) && !place.lines.some((l) => l.tax_id != null)).map(([, place]) => place);
+    const matches = [...(direct ? [direct] : []), ...aliases];
+    if (matches.length > 1) errors.push(`The posted tax ${named} matches more than one tax on the lines; ETA cannot export it`);
+    if (matches.length === 1) matches[0].lines.push(line);
   }
   const items = entries.map((entry) => [...entry.line.taxableItems]);
   for (const place of places.values()) {
@@ -309,53 +310,47 @@ function postedTaxDoc(move, line) {
 }
 
 /**
- * How an older entry's posted tax rows compare with the taxes rebuilt under one tax rounding policy: false when they
- * match, true when exactly one differs by what the total moved (a cash rounding put it there), null when the policy
- * cannot have produced them. Rows are paired by account and tax name, which posting copies from the tax it rebuilds.
+ * Whether an older entry's posted tax rows are exactly the taxes rebuilt under one tax rounding policy, with the
+ * discount share it was posted with. Rows are paired by tax id, or by name where a row or tax has no id.
  */
-function policyExplainsTaxes(db, move, method, ctx, booked, unit) {
-  const key = (accountId, name) => `${accountId ?? ''}|${clean(name)}`;
+function policyReproducesTaxes(db, move, method, ctx, unit) {
+  const key = (taxId, name) => (taxId != null ? `id:${Number(taxId)}` : `name:${clean(name)}`);
   const diffs = new Map();
-  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
-    diffs.set(key(group.account_id, group.tax_name), (diffs.get(key(group.account_id, group.tax_name)) ?? 0) - group.document_amount);
-  }
-  for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
-    diffs.set(key(line.account_id, line.tax_name), (diffs.get(key(line.account_id, line.tax_name)) ?? 0) + postedTaxDoc(move, line));
-  }
-  const moved = [...diffs.values()].filter((d) => Math.abs(d) >= unit / 2);
-  if (!moved.length) return false;
-  if (moved.length > 1) return null;
-  const raw = Math.abs(rawInvoiceTotalDoc(db, move, method, null, { discountFactor: ctx.mixed }));
-  return Math.abs(Math.abs(moved[0]) - Math.abs(booked - raw)) < unit / 2 ? true : null;
+  const add = (k, amount) => diffs.set(k, (diffs.get(k) ?? 0) + amount);
+  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) add(key(group.tax_id, group.tax_name), -group.document_amount);
+  for (const line of (move.line_ids ?? []).filter(isTaxLine)) add(key(line.tax_id, line.tax_name), postedTaxDoc(move, line));
+  return [...diffs.values()].every((d) => Math.abs(d) < unit / 2);
 }
 
 /**
  * Whether a cash rounding moved a posted tax. Posting records on the first counterpart what the rounding added to the
- * taxes, which later edits of the rounding method, the payment term or the tax rounding policy cannot change. Entries
- * posted before that record are rebuilt with the discount share they were posted with, under each tax rounding policy
- * the company could have had, and nothing is taken from the rounding method's current settings: a policy whose taxes
- * match the posted rows, or differ in one row by what the total moved, could have produced them. Returns null when no
- * policy could, or those that could disagree: the entry cannot tell.
+ * taxes, which later edits of the rounding method, the payment term or the tax rounding policy cannot change.
+ * Entries posted before that record are rebuilt with the discount share they were posted with, under each tax
+ * rounding policy the company could have had, and nothing is taken from the rounding method's current settings: one
+ * policy that reproduces every posted tax row and the total shows that nothing was adjusted; otherwise the total
+ * before rounding is compared with the booked one, and when the policies disagree the entry cannot tell (null).
  */
 function postedTaxAdjusted(db, move, ctx) {
   const lines = move.line_ids ?? [];
   const unit = Number(ctx.docCurrency?.rounding) || 0.01;
   const recorded = lines.filter((l) => l.cash_rounding_tax_doc != null);
   if (recorded.length) return recorded.some((l) => Math.abs(Number(l.cash_rounding_tax_doc) || 0) >= unit / 2);
-  if (!move.invoice_cash_rounding_id || lines.some(isRoundingLine) || !lines.some(isTaxLine)) return false;
+  // An older entry with no tax rows may still have had its only tax wiped out by the rounding, so it is rebuilt too.
+  if (!move.invoice_cash_rounding_id || lines.some(isRoundingLine)) return false;
   const booked = bookedReceivableDoc(db, move);
   if (booked == null) return false;
   const outcomes = new Set();
-  let explained = false;
   for (const method of ['round_per_line', 'round_globally']) {
     try {
-      const outcome = policyExplainsTaxes(db, move, method, ctx, booked, unit);
-      if (outcome != null) { outcomes.add(outcome); explained = true; }
+      const moved = Math.abs(Math.abs(rawInvoiceTotalDoc(db, move, method, null, { discountFactor: ctx.mixed })) - booked) >= unit / 2;
+      if (!moved && policyReproducesTaxes(db, move, method, ctx, unit)) return false;
+      outcomes.add(moved);
     } catch (err) {
       if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      outcomes.add(null);
     }
   }
-  return explained && outcomes.size === 1 ? [...outcomes][0] : null;
+  return outcomes.size === 1 ? [...outcomes][0] : null;
 }
 
 /** What a negative down payment line takes off: its net and each tax's amount in EGP, with the taxes it was posted with. */

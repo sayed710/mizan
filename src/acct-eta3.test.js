@@ -597,3 +597,65 @@ test('ETA 22q: an older entry whose tax rows rule out the policy that would need
   const db = withLines(ctx.db, id, unrecorded);
   assert.deepEqual(buildEta(db, read(db, 'account.move', id)).errors, []);
 });
+
+const AMBIGUOUS = 'The posted tax VAT 14% matches more than one tax on the lines; ETA cannot export it';
+const plainLine = (ctx, price_unit, taxIds) => models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty: 1, price_unit, tax_ids: taxIds }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+
+test('ETA 22r: the cash rounding record survives a first installment of nothing', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  const term = ctx.make('account.payment.term', { name: '0% now, 100% in 30 days', line_ids: [{ value: 0, value_type: 'percent', nb_days: 0, delay_type: 'days_after' }, { value: 100, value_type: 'percent', nb_days: 30, delay_type: 'days_after' }] });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const small = [0, 1, 2].map(() => ({ price_unit: 0.05 }));
+  const id = postInvoice(ctx, [{ price_unit: 1000 }, ...small], { invoice_payment_term_id: term, invoice_cash_rounding_id: cents });
+  const move = read(ctx.db, 'account.move', id);
+  assert.deepEqual(move.line_ids.filter((l) => l.cash_rounding_tax_doc != null).map((l) => l.cash_rounding_tax_doc), [0]);
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  assert.ok(!buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.some((e) => e === ADJUSTED || e === INDETERMINATE));
+});
+
+test('ETA 22s: an older entry whose only policy difference is a small tax still files', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  taxLike(ctx, { name: 'Table 10%', amount_type: 'percent', amount: 10, eta_tax_type: 'T2', eta_sub_type: 'Tbl01' });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ price_unit: 1000 }, ...[0, 1, 2].map(() => ({ price_unit: 0.05, taxName: 'Table 10%' }))], { invoice_cash_rounding_id: cents });
+  const db = withLines(ctx.db, id, unrecorded);
+  assert.deepEqual(buildEta(db, read(db, 'account.move', id)).errors, []);
+});
+
+test('ETA 22t: two taxes sharing a name are told apart by id in an older entry', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const twin = taxLike(ctx, { ...read(ctx.db, 'account.tax', vat), id: undefined, name: 'VAT 14%', sequence: 99 });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const small = (tax) => [0, 1, 2].map(() => ({ prepared: plainLine(ctx, 0.05, [tax]) }));
+  const id = postInvoice(ctx, [{ price_unit: 1000 }, ...small(vat), ...small(twin)], { invoice_cash_rounding_id: cents });
+  const db = withLines(ctx.db, id, unrecorded);
+  const { errors } = buildEta(db, read(db, 'account.move', id));
+  assert.ok(!errors.includes(ADJUSTED) && !errors.includes(INDETERMINATE), errors.join('; '));
+});
+
+test('ETA 22u: older name-only tax rows that fit two places are refused, not given to one', () => {
+  const ctx = egSetup();
+  const unlink = ({ tax_id: _taxId, ...rest }) => rest;
+  const named = prepare(ctx, { price_unit: 200 });
+  const { tax_ids: _taxIds, ...nameOnly } = { ...unlink(named), tax_breakdown: named.tax_breakdown.map(unlink) };
+  const id = postInvoice(ctx, [{ prepared: prepare(ctx, { price_unit: 100 }) }, { prepared: { ...nameOnly, tax_ids: [] } }], { invoice_payment_term_id: mixedTerm(ctx) });
+  const legacy = withLines(ctx.db, id, ({ tax_id: _taxId, ...line }) => line);
+  assert.ok(buildEta(legacy, read(legacy, 'account.move', id)).errors.includes(AMBIGUOUS));
+});
+
+test('ETA 22v: an older mixed-discount entry whose only tax the rounding wiped out is refused, a tax-free one files', () => {
+  const ctx = egSetup();
+  const table = taxLike(ctx, { name: 'Table 10 fixed', amount_type: 'fixed', amount: 10, eta_tax_type: 'T3', eta_sub_type: 'Tbl02' });
+  const down = roundingMethod(ctx, { rounding: 100, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const wiped = postInvoice(ctx, [{ prepared: plainLine(ctx, 0, [table]) }, { prepared: plainLine(ctx, 100, []) }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: down });
+  assert.equal(receivableOf(ctx.db, wiped), 100);
+  const free = postInvoice(ctx, [{ prepared: plainLine(ctx, 100, []) }], { invoice_cash_rounding_id: down });
+  const db = withLines(withLines(ctx.db, wiped, unrecorded), free, unrecorded);
+  assert.ok(!read(db, 'account.move', wiped).line_ids.some((l) => l.tax_name === 'Table 10 fixed'));
+  assert.ok(buildEta(db, read(db, 'account.move', wiped)).errors.includes(ADJUSTED));
+  assert.deepEqual(buildEta(db, read(db, 'account.move', free)).errors, []);
+});
