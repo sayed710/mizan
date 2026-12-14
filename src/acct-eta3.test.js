@@ -501,3 +501,59 @@ test('ETA 22k: a foreign tax round-down too small to show in pounds is still ref
   assert.equal(Math.abs(vat.reduce((s, l) => s + (Number(l.amount_currency) || 0), 0)), 13.5);
   assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes(ADJUSTED));
 });
+
+const INDETERMINATE = 'The posted entry does not show whether its cash rounding adjusted the tax; ETA cannot export it';
+/** The same database with the move's journal lines changed by `edit`, as an entry posted by an older version would read. */
+const withLines = (db, id, edit) => ({ ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => (m.id !== id ? m : { ...m, line_ids: m.line_ids.map(edit) })) } });
+const unrecorded = ({ cash_rounding_doc: _recorded, ...line }) => line;
+
+test('ETA 22l: editing the cash rounding method or the payment term after posting does not change whether a tax was adjusted', () => {
+  const ctx = egSetup();
+  const term = mixedTerm(ctx);
+  const down = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const adjusted = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_payment_term_id: term, invoice_cash_rounding_id: down });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const clean = postInvoice(ctx, [{ price_unit: 100 }], { invoice_payment_term_id: term, invoice_cash_rounding_id: cents });
+  assert.equal(receivableOf(ctx.db, clean), 113.72);
+  const decide = (id) => buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors;
+  assert.ok(decide(adjusted).includes(ADJUSTED));
+  assert.deepEqual(decide(clean), []);
+  ctx.db = write(ctx.db, 'account.cash.rounding', cents, { rounding: 1, rounding_method: 'DOWN' });
+  ctx.db = write(ctx.db, 'account.cash.rounding', down, { rounding: 0.01, rounding_method: 'HALF-UP' });
+  ctx.db = write(ctx.db, 'account.payment.term', term, { discount_tax_computation: 'excluded' });
+  assert.ok(decide(adjusted).includes(ADJUSTED));
+  assert.deepEqual(decide(clean), []);
+  // An entry posted before the rounding was recorded is rebuilt with the discount it was posted with, not the term's.
+  const legacy = withLines(ctx.db, clean, unrecorded);
+  assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', clean)).errors, []);
+});
+
+test('ETA 22m: a tax line that rounded to nothing does not make an older entry look rounded', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const untaxed = models['account.move'].fields.invoice_line_ids.onchange({ name: 'Service', product_id: ctx.product, qty: 1, price_unit: 100, tax_ids: [] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+  const rounding = roundingMethod(ctx, { rounding: 0.05, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: untaxed }, { price_unit: 0.03 }], { invoice_cash_rounding_id: rounding });
+  assert.equal(receivableOf(ctx.db, id), 100.03);
+  assert.ok(read(ctx.db, 'account.move', id).line_ids.some((l) => l.tax_name === 'VAT 14%' && !l.debit && !l.credit));
+  for (const db of [ctx.db, withLines(ctx.db, id, unrecorded)]) {
+    const { errors } = buildEta(db, read(db, 'account.move', id));
+    assert.ok(!errors.includes(ADJUSTED) && !errors.includes(INDETERMINATE), errors.join('; '));
+  }
+});
+
+test('ETA 22n: a tax renamed between two lines is fitted once under a mixed discount', () => {
+  const ctx = egSetup();
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const before = prepare(ctx, { price_unit: 100 });
+  ctx.db = write(ctx.db, 'account.tax', vat, { name: 'VAT 14% standard' });
+  const after = prepare(ctx, { price_unit: 100, taxName: 'VAT 14% standard' });
+  assert.notEqual(before.tax_name, after.tax_name);
+  const id = postInvoice(ctx, [{ prepared: before }, { prepared: after }], { invoice_payment_term_id: mixedTerm(ctx) });
+  assert.equal(roundTo(postedTax(ctx.db, id)), 27.44);
+  const document = exported(ctx, id);
+  assert.equal(roundTo(document.invoiceLines.reduce((s, l) => s + l.taxableItems.reduce((t, item) => t + item.amount, 0), 0)), 27.44);
+  // A line booked by name only, before tax lines carried an id, still goes to that tax once.
+  const legacy = withLines(ctx.db, id, ({ tax_id: _taxId, ...line }) => line);
+  assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', id)).errors, []);
+});
