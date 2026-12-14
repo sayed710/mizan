@@ -391,7 +391,9 @@ function postedTaxAdjusted(db, move, ctx) {
     try {
       const unmapped = { ...move, fiscal_position_id: null };
       const groups = invoiceTaxGroups(db, unmapped, method, options);
-      if (groups.map((g) => Number(g.account_id)).sort((a, b) => a - b).join(',') !== bookedAccounts) return false;
+      // Posting books no row for a group with no tax and no base in either currency, so only the rest are compared.
+      const kept = groups.filter((g) => Number(g.amount) || Number(g.document_amount) || Number(g.base));
+      if (kept.map((g) => Number(g.account_id)).sort((a, b) => a - b).join(',') !== bookedAccounts) return false;
       return !movedBy(unmapped, groups, method) && policyReproducesTaxes(move, groups, unit);
     } catch (err) {
       // A setting that only the unmapped rebuild needs, such as an account that has since left the company, proves nothing.
