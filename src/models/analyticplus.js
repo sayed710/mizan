@@ -209,13 +209,15 @@ function draftPlanApplicability(db, plan, line, move) {
   }
   const code = accountId ? read(db, 'account.account', accountId)?.code ?? null : null;
   if (code != null) return applicabilityForAccount(db, plan, line, move, code);
-  const ifMatched = applicabilityForAccount(db, plan, line, move, null, true);
-  const ifMissed = applicabilityForAccount(db, plan, line, move, '');
-  return ifMatched === ifMissed ? ifMatched : 'optional';
+  // The account is not chosen yet. Any real code matches no configured prefix, or exactly the prefixes that its longest
+  // matching configured prefix matches, so trying no prefix and each configured prefix covers every outcome.
+  const prefixes = new Set((plan?.applicability_ids ?? []).flatMap((r) => String(r.account_prefix ?? '').split(',').map((p) => p.trim()).filter(Boolean)));
+  const outcomes = new Set(['', ...prefixes].map((candidate) => applicabilityForAccount(db, plan, line, move, candidate)));
+  return outcomes.size === 1 ? [...outcomes][0] : 'optional';
 }
 
-/** Score the plan's applicability rules for an account code; `prefixesMatch` treats every prefix rule as matching its longest prefix. */
-function applicabilityForAccount(db, plan, line, move, code, prefixesMatch = false) {
+/** Score the plan's applicability rules for an account code. */
+function applicabilityForAccount(db, plan, line, move, code) {
   const targetCompany = (move && 'company_id' in move ? move.company_id : line?.company_id) ?? 1;
   const isInvoiceDoc = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move?.move_type);
   const domain = isInvoiceDoc
@@ -239,7 +241,7 @@ function applicabilityForAccount(db, plan, line, move, code, prefixesMatch = fal
     }
     const prefixStr = String(r.account_prefix ?? '').trim();
     if (prefixStr) {
-      const prefixes = prefixStr.split(',').map((p) => p.trim()).filter((p) => p && (prefixesMatch || code.startsWith(p)));
+      const prefixes = prefixStr.split(',').map((p) => p.trim()).filter((p) => p && code.startsWith(p));
       if (!prefixes.length) continue;
       prefixLen = Math.max(...prefixes.map((p) => p.length));
       score += 1;

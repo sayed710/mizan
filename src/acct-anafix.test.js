@@ -53,3 +53,30 @@ test('choosing a deferred product before its dates keeps the allocation instead 
   const kept = lineOnchange({ qty: 1, price_unit: 0, analytic_distribution: { [first.id]: 100 }, product_id: product.id }, 'product_id', db, bill);
   assert.deepEqual(kept.analytic_distribution, { [first.id]: 100 });
 });
+
+test('clearing a bill line account keeps a share that a shorter account prefix still allows', async () => {
+  const { read, search, write } = await import('./orm.js');
+  let db = seed();
+  const [first, second] = search(db, 'account.analytic.account');
+  // Bills cannot use the plan, except on accounts under 6, and again not under 61.
+  db = write(db, 'account.analytic.plan', second.plan_id, { applicability_ids: [
+    { business_domain: 'bill', applicability: 'unavailable' },
+    { business_domain: 'bill', account_prefix: '6', applicability: 'optional' },
+    { business_domain: 'bill', account_prefix: '61', applicability: 'unavailable' },
+  ] });
+  // A company without a purchase journal yet has no fallback account for the line.
+  const company = create(db, 'res.company', { name: 'Anafix No Journal' });
+  db = company.db;
+  assert.equal(search(db, 'account.journal').some((j) => j.company_id === company.id), false);
+  const bill = { move_type: 'in_invoice', partner_id: 2, company_id: company.id };
+  const cleared = lineOnchange({ qty: 1, price_unit: 10, account_id: null, analytic_distribution: { [first.id]: 100, [second.id]: 100 } }, 'account_id', db, bill);
+  assert.deepEqual(cleared.analytic_distribution, { [first.id]: 100, [second.id]: 100 });
+  // With every prefix outcome unavailable, the share still goes.
+  db = write(db, 'account.analytic.plan', second.plan_id, { applicability_ids: [
+    { business_domain: 'bill', applicability: 'unavailable' },
+    { business_domain: 'bill', account_prefix: '61', applicability: 'unavailable' },
+  ] });
+  const dropped = lineOnchange({ qty: 1, price_unit: 10, account_id: null, analytic_distribution: { [first.id]: 100, [second.id]: 100 } }, 'account_id', db, bill);
+  assert.deepEqual(dropped.analytic_distribution, { [first.id]: 100 });
+  assert.ok(read(db, 'account.analytic.plan', second.plan_id));
+});
