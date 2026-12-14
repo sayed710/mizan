@@ -111,7 +111,8 @@ export function chooseAlternative(db, poId) {
   if (!po?.requisition_id || agreement(db, po.requisition_id).type !== 'tender') throw new Error('Select a tender quotation');
   if (orders(db, po.requisition_id).some((p) => p.state === 'purchase')) throw new Error('An alternative has already been chosen');
   const confirmed = confirmOrder(db, po).db;
-  return orders(confirmed, po.requisition_id).filter((p) => p.id !== poId && draft(p))
+  // Quotations still waiting for approval lose too: they could no longer be approved once a winner is confirmed.
+  return orders(confirmed, po.requisition_id).filter((p) => p.id !== poId && (draft(p) || p.state === 'to approve'))
     .reduce((next, p) => write(next, 'purchase.order', p.id, { state: 'cancel' }), confirmed);
 }
 

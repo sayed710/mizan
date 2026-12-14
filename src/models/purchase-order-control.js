@@ -46,6 +46,8 @@ const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_
 const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
 
 const base = () => billControlModels['purchase.order'];
+/** Alternatives a chosen tender quotation cancels: open quotations, including those still waiting for approval. */
+const openAlternative = (p) => ['draft', 'sent', 'to approve'].includes(p.state);
 const button = (label) => base().form.buttons.find((b) => b.label === label);
 
 /**
@@ -53,12 +55,15 @@ const button = (label) => base().form.buttons.find((b) => b.label === label);
  * approval is confirmed the same way: the base button accepts only quotations, so it is handed the order as one.
  */
 function approve(db, r) {
-  const tender = r.state === 'to approve' && r.alternative_chosen && r.requisition_id;
+  // The buyer's choice counts only for the call for tenders it was made on: an order moved to another agreement since,
+  // or to a blanket order, is approved as an ordinary quotation and cancels nothing.
+  const tender = r.state === 'to approve' && r.requisition_id != null && r.alternative_chosen === r.requisition_id
+    && read(db, 'purchase.requisition', r.requisition_id)?.type === 'tender';
   const others = tender ? search(db, 'purchase.order').filter((p) => p.requisition_id === r.requisition_id && p.id !== r.id) : [];
   if (others.some((p) => confirmed(p.state))) throw new Error('An alternative has already been chosen');
   const out = button('Confirm Order').run(db, { ...r, state: r.state === 'to approve' ? 'sent' : r.state });
   // A tender quotation chosen by a buyer waited for approval with its alternatives open; they are cancelled now.
-  return { ...out, db: others.filter((p) => ['draft', 'sent'].includes(p.state)).reduce((next, p) => write(next, 'purchase.order', p.id, { state: 'cancel' }), out.db) };
+  return { ...out, db: others.filter(openAlternative).reduce((next, p) => write(next, 'purchase.order', p.id, { state: 'cancel' }), out.db) };
 }
 
 /** Confirm Order: approve at once when allowed, otherwise check the order exactly as a confirmation would and wait for a manager. */
@@ -73,7 +78,7 @@ function confirm(db, r) {
 function chooseAlternative(db, r) {
   if (approvalAllowed(db, r)) return button('Choose Alternative').run(db, r);
   button('Choose Alternative').run(db, r); // dry run: tender and agreement checks
-  return { db: write(db, 'purchase.order', r.id, { state: 'to approve', alternative_chosen: true }) };
+  return { db: write(db, 'purchase.order', r.id, { state: 'to approve', alternative_chosen: r.requisition_id }) };
 }
 
 /** Vendor Reference on the bill, as Odoo 17/18 copied partner_ref into the bill's reference. */
@@ -109,12 +114,17 @@ export const purchaseOrderControlModels = {
         state: { ...fields.state, options: [...fields.state.options.filter(([k]) => k !== 'purchase' && k !== 'cancel'), ['to approve', 'To Approve'], ...fields.state.options.filter(([k]) => k === 'purchase' || k === 'cancel')] },
         partner_id: { ...fields.partner_id, readonly: (r) => ['cancel', 'purchase'].includes(r?.state) },
         partner_ref: { type: 'char', label: 'Vendor Reference', copy: false, help: "Reference of the sales order or bid sent by the vendor. It's used to do the matching when you receive the products as this reference is usually written on the delivery order sent by your vendor." },
-        date_approve: { type: 'datetime', label: 'Order Date', readonly: true, copy: false },
+        // Shown only on confirmed and cancelled orders, as Odoo's form (invisible="state not in ('purchase', 'cancel')"),
+        // so a quotation reopened with Set to Draft does not show the previous confirmation.
+        date_approve: { type: 'datetime', label: 'Order Date', readonly: true, copy: false, hideWhen: (r) => !['purchase', 'cancel'].includes(r?.state) },
         user_id: { type: 'many2one', relation: 'hr.employee', label: 'Buyer' },
         priority: { type: 'selection', label: 'Priority', options: [['0', 'Normal'], ['1', 'Urgent']] },
         locked: { type: 'boolean', label: 'Locked', readonly: true, copy: false, tracking: true, help: 'Locked Purchase Orders cannot be modified.' },
-        acknowledged: { type: 'boolean', label: 'Acknowledged', readonly: true, copy: false, tracking: true, help: 'It indicates that the vendor has acknowledged the receipt of the purchase order.' },
-        alternative_chosen: { type: 'boolean', label: 'Chosen Alternative', readonly: true, hidden: true, copy: false },
+        // Odoo 20 never resets it: button_draft writes only the state and button_approve does not touch it, so a reconfirmed
+        // order stays acknowledged (and Acknowledge stays hidden) as in Odoo. A reopened quotation just does not show it.
+        acknowledged: { type: 'boolean', label: 'Acknowledged', readonly: true, copy: false, tracking: true, help: 'It indicates that the vendor has acknowledged the receipt of the purchase order.', hideWhen: (r) => !confirmed(r?.state) },
+        // The call for tenders a buyer chose this quotation on while it waits for approval (cleared once it leaves To Approve).
+        alternative_chosen: { type: 'many2one', relation: 'purchase.requisition', label: 'Chosen Alternative', readonly: true, hidden: true, copy: false },
       },
       defaults: (...args) => ({ ...purchase.defaults?.(...args), priority: '0', locked: false, acknowledged: false }),
       createDefaults: (db, vals) => {
@@ -127,8 +137,9 @@ export const purchaseOrderControlModels = {
         if (own) return own;
         if (!ctx) return null;
         // On the server (sync), a confirmation carries what button_approve writes: its date and the company's lock.
-        if (before && confirmed(r.state) && !confirmed(before.state)) {
-          if (!r.date_approve || r.date_approve === (before.date_approve ?? null)) return DATE_APPROVE_ERROR;
+        // An order created already confirmed (created and confirmed in one save) must carry them too.
+        if (confirmed(r.state) && !confirmed(before?.state)) {
+          if (!r.date_approve || (before && r.date_approve === (before.date_approve ?? null))) return DATE_APPROVE_ERROR;
           if (lockConfirmedPo(db, r) && !r.locked) return AUTO_LOCK_ERROR;
         }
         if (ctx.isAdmin !== false) return null;
@@ -144,11 +155,17 @@ export const purchaseOrderControlModels = {
         if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot(r.order_line))) return TAXES_ERROR;
         return null;
       },
-      // A confirmation also sends the vendor and lines it was made from, so it is refused if someone changed them since.
-      syncPinnedFields: (before, after) => (confirmed(after?.state) && !confirmed(before?.state) ? ['partner_id', 'currency_id', 'company_id', 'dropship_partner_id', 'order_line'] : []),
+      // A confirmation also sends the vendor, lines and agreement it was checked against (and whose ordered quantities
+      // it updates), so it is refused if someone changed them since.
+      syncPinnedFields: (before, after) => (confirmed(after?.state) && !confirmed(before?.state) ? ['partner_id', 'currency_id', 'company_id', 'dropship_partner_id', 'order_line', 'requisition_id'] : []),
       // Odoo's button_approve: the confirmation date, and the lock when the company locks confirmed orders.
       onWrite: (db, after, before, vals) => {
         let next = purchase.onWrite?.(db, after, before, vals) ?? db;
+        // A tender choice lasts while the order waits for approval on that agreement: approval, cancel, Set to Draft or
+        // a change of agreement drops it.
+        if (after.alternative_chosen != null && (after.state !== 'to approve' || after.requisition_id !== after.alternative_chosen)) {
+          next = write(next, 'purchase.order', after.id, { alternative_chosen: null });
+        }
         if (confirmed(after.state) && !confirmed(before?.state)) {
           next = write(next, 'purchase.order', after.id, { date_approve: new Date().toISOString(), ...(lockConfirmedPo(next, after) ? { locked: true } : {}) });
         }
@@ -183,7 +200,8 @@ export const purchaseOrderControlModels = {
             if (b.label === 'Cancel') {
               return [{ ...b, when: (r, db) => b.when(r, db) && !r.locked, run: cancel },
                 // Odoo's button_draft writes only the state: the previous Order Date and the vendor's acknowledgement stay
-                // (Odoo 20 keeps acknowledged on reconfirmation too; button_approve then writes a new date_approve).
+                // stored but hidden on the quotation (Odoo 20 keeps acknowledged on reconfirmation too; button_approve then
+                // writes a new date_approve). The tender choice is dropped by onWrite.
                 { label: 'Set to Draft', when: (r) => r.state === 'cancel', run: (db, r) => ({ db: write(db, 'purchase.order', r.id, { state: 'draft' }) }) }];
             }
             return [b];

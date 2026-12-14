@@ -343,9 +343,18 @@ test('Set to Draft keeps the order date and acknowledgement, as Odoo 20 button_d
   db = run(db, 'purchase.order', po, 'Set to Draft');
   assert.equal(read(db, 'purchase.order', po).date_approve, '2026-01-01T00:00:00.000Z');
   assert.equal(read(db, 'purchase.order', po).acknowledged, true);
+  // The reopened quotation does not show the previous confirmation (Odoo's form hides both outside confirmed orders).
+  const { date_approve: dateField, acknowledged: ackField } = models['purchase.order'].fields;
+  assert.equal(dateField.hideWhen(read(db, 'purchase.order', po)), true);
+  assert.equal(ackField.hideWhen(read(db, 'purchase.order', po)), true);
+  db = write(db, 'purchase.order', po, { order_line: read(db, 'purchase.order', po).order_line.map((l) => ({ ...l, qty: 12 })) });
   db = run(db, 'purchase.order', po, 'Confirm Order');
   assert.notEqual(read(db, 'purchase.order', po).date_approve, '2026-01-01T00:00:00.000Z');
+  assert.equal(dateField.hideWhen(read(db, 'purchase.order', po)), false);
+  assert.equal(ackField.hideWhen(read(db, 'purchase.order', po)), false);
+  // Odoo 20 keeps the acknowledgement on reconfirmation (only action_acknowledge writes it), so Acknowledge stays hidden.
   assert.equal(read(db, 'purchase.order', po).acknowledged, true);
+  assert.ok(!visible(db, po).includes('Acknowledge'));
 });
 
 test('Create Bill copies the vendor reference when the order is not in the active company', () => {
@@ -359,4 +368,113 @@ test('Create Bill copies the vendor reference when the order is not in the activ
   const bill = (db.records['account.move'] ?? []).find((m) => m.purchase_id === po && m.move_type === 'in_invoice');
   assert.equal(bill.company_id, 1);
   assert.equal(bill.ref, 'SO-4471');
+});
+
+// Review fixes, round 2 (PR #410).
+const agreementWith = (db, product, vals) => {
+  const out = create(db, 'purchase.requisition', { line_ids: [{ product_id: product, product_qty: 20, price_unit: 40 }], ...vals });
+  return { db: run(out.db, 'purchase.requisition', out.id, 'Confirm'), id: out.id };
+};
+const ordered = (db, id) => read(db, 'purchase.requisition', id).line_ids.map((l) => l.qty_ordered ?? 0);
+
+test('sync: a manager approval is refused when the buyer linked, moved or removed the agreement since', () => {
+  let { start, db, po, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const a = agreementWith(db, product, { type: 'blanket', vendor_id: 2 });
+  const b = agreementWith(a.db, product, { type: 'blanket', vendor_id: 2 });
+  const q = newQuotationFromRequisition(b.db, a.id);
+  const base = sync(start, q.db, ADMIN);
+  // An order without agreement: the buyer links one while the manager approves the old copy.
+  let waiting = sync(base, asClerk(() => run(base, 'purchase.order', po, 'Confirm Order')));
+  let approved = run(waiting, 'purchase.order', po, 'Approve Order');
+  let edited = sync(waiting, write(waiting, 'purchase.order', po, { requisition_id: a.id }));
+  assert.throws(() => applyDiff(edited, diffDb(waiting, approved), ADMIN), /was changed by someone else \(requisition_id\)/);
+  assert.equal(read(edited, 'purchase.order', po).state, 'to approve');
+  // An order on agreement A moved to B (or taken off it): the stale approval and its update of A are both refused.
+  waiting = sync(base, asClerk(() => run(base, 'purchase.order', q.id, 'Confirm Order')));
+  assert.equal(read(waiting, 'purchase.order', q.id).state, 'to approve');
+  approved = run(waiting, 'purchase.order', q.id, 'Approve Order');
+  assert.deepEqual(ordered(approved, a.id), [20], 'the approval updates the agreement it was checked against');
+  for (const requisition_id of [b.id, null]) {
+    edited = sync(waiting, write(waiting, 'purchase.order', q.id, { requisition_id }));
+    assert.throws(() => applyDiff(edited, diffDb(waiting, approved), ADMIN), /was changed by someone else \(requisition_id\)/);
+    assert.equal(read(edited, 'purchase.order', q.id).state, 'to approve');
+    assert.deepEqual(ordered(edited, a.id), [0]);
+    assert.equal(receipts(edited, q.id).length, 0);
+  }
+  // Approving the current order works.
+  const after = sync(edited, run(edited, 'purchase.order', q.id, 'Approve Order'), ADMIN);
+  assert.equal(read(after, 'purchase.order', q.id).state, 'purchase');
+});
+
+test('tender: a pending choice moved to another agreement, or cancelled and reset, cancels no other quotation', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const t = agreementWith(db, product, { type: 'tender' });
+  const k = agreementWith(t.db, product, { type: 'blanket', vendor_id: 2 });
+  const a = newQuotationFromRequisition(k.db, t.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, t.id, { partnerId: 4 });
+  const kq = newQuotationFromRequisition(b.db, k.id);
+  const base = sync(start, kq.db, ADMIN);
+  db = asClerk(() => run(base, 'purchase.order', a.id, 'Choose Alternative'));
+  assert.equal(read(db, 'purchase.order', a.id).alternative_chosen, t.id, 'the choice records the call for tenders');
+  const chosen = sync(base, db);
+  // The buyer moves the pending quotation to the blanket order: the choice is dropped.
+  const moved = sync(chosen, write(chosen, 'purchase.order', a.id, { requisition_id: k.id }));
+  assert.equal(read(moved, 'purchase.order', a.id).alternative_chosen ?? null, null);
+  // Even a stored stale choice (an older client) does not count for another agreement.
+  for (const start2 of [moved, strip(moved, a.id, { alternative_chosen: t.id })]) {
+    const approved = sync(start2, run(start2, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+    assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
+    assert.equal(read(approved, 'purchase.order', kq.id).state, 'draft', "the blanket order's other quotation stays open");
+    assert.equal(read(approved, 'purchase.order', b.id).state, 'draft');
+    assert.equal(read(approved, 'purchase.order', a.id).alternative_chosen ?? null, null);
+  }
+  // Cancel and Set to Draft drop the choice; an ordinary confirmation afterwards is approved as a plain quotation.
+  db = asClerk(() => run(chosen, 'purchase.order', a.id, 'Cancel'));
+  assert.equal(read(db, 'purchase.order', a.id).alternative_chosen ?? null, null);
+  db = asClerk(() => run(db, 'purchase.order', a.id, 'Set to Draft'));
+  db = asClerk(() => run(db, 'purchase.order', a.id, 'Confirm Order'));
+  const waiting = sync(chosen, db);
+  assert.equal(read(waiting, 'purchase.order', a.id).state, 'to approve');
+  const approved = sync(waiting, run(waiting, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+  assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
+  assert.equal(read(approved, 'purchase.order', b.id).state, 'draft');
+});
+
+test('tender: choosing a winner also cancels alternatives waiting for approval', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const t = agreementWith(db, product, { type: 'tender' });
+  const a = newQuotationFromRequisition(t.db, t.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, t.id, { partnerId: 4 });
+  const c = newQuotationFromRequisition(b.db, t.id, { partnerId: 2 });
+  const base = sync(start, c.db, ADMIN);
+  // A is chosen and B submitted for approval: approving A cancels B (and the draft C).
+  db = asClerk(() => run(base, 'purchase.order', a.id, 'Choose Alternative'));
+  db = asClerk(() => run(db, 'purchase.order', b.id, 'Confirm Order'));
+  const waiting = sync(base, db);
+  assert.deepEqual([a.id, b.id].map((id) => read(waiting, 'purchase.order', id).state), ['to approve', 'to approve']);
+  const approved = sync(waiting, run(waiting, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+  assert.deepEqual([a.id, b.id, c.id].map((id) => read(approved, 'purchase.order', id).state), ['purchase', 'cancel', 'cancel']);
+  assert.ok(!search(approved, 'purchase.order').some((p) => p.state === 'to approve'), 'nothing is left in the approval queue');
+  // B waits for approval and a manager chooses A at once: B is cancelled too.
+  db = asClerk(() => run(base, 'purchase.order', b.id, 'Confirm Order'));
+  const pending = sync(base, db);
+  const picked = sync(pending, run(pending, 'purchase.order', a.id, 'Choose Alternative'), ADMIN);
+  assert.deepEqual([a.id, b.id, c.id].map((id) => read(picked, 'purchase.order', id).state), ['purchase', 'cancel', 'cancel']);
+});
+
+test('sync: an order created already confirmed must carry its order date and the required lock', () => {
+  const { start, db, product } = setup({ po_lock: 'lock' });
+  const base = sync(start, db, ADMIN);
+  const fresh = create(base, 'purchase.order', { partner_id: 2, order_line: [{ product_id: product, qty: 2, price_unit: 40, tax: 0 }] });
+  const confirmedNew = asClerk(() => run(fresh.db, 'purchase.order', fresh.id, 'Confirm Order'));
+  assert.ok(read(confirmedNew, 'purchase.order', fresh.id).date_approve);
+  assert.equal(read(confirmedNew, 'purchase.order', fresh.id).locked, true);
+  assert.throws(() => sync(base, strip(confirmedNew, fresh.id, { date_approve: null })), /order date is set when the purchase order is confirmed/);
+  assert.throws(() => sync(base, strip(confirmedNew, fresh.id, { date_approve: null }), ADMIN), /order date is set/);
+  assert.throws(() => sync(base, strip(confirmedNew, fresh.id, { locked: false })), /locks purchase orders when they are confirmed/);
+  // Created and confirmed in one save, with both fields: accepted.
+  const out = sync(base, confirmedNew);
+  assert.equal(read(out, 'purchase.order', fresh.id).state, 'purchase');
+  assert.equal(read(out, 'purchase.order', fresh.id).locked, true);
+  assert.equal(receipts(out, fresh.id).length, 1);
 });

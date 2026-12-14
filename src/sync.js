@@ -278,7 +278,8 @@ export function diffDb(prev, next) {
       if (!b) continue;
       // A model may pin fields an edit depends on without changing them (a purchase confirmation pins its lines).
       const pinned = models[model]?.syncPinnedFields?.(b, r) ?? [];
-      const fields = [...new Set([...Object.keys(b), ...Object.keys(r)])].filter((k) => persisted(model, k) && (pinned.includes(k) || same(b[k]) !== same(r[k])));
+      // Pinned fields are compared even when neither snapshot has them, so a link added by someone else conflicts too.
+      const fields = [...new Set([...Object.keys(b), ...Object.keys(r), ...pinned])].filter((k) => persisted(model, k) && (pinned.includes(k) || same(b[k]) !== same(r[k])));
       (bases[model] ??= {})[r.id] = Object.fromEntries(fields.map((k) => [k, b[k] ?? null]));
     }
     if (removed.length) deletes[model] = removed;
