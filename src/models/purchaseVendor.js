@@ -4,6 +4,7 @@ import { read, write } from '../orm.js';
 import { models as registry } from '../registry.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
+import { companyFilter } from './company.js';
 
 const partnerBase = countryGroupModels['res.partner'];
 const purchaseBase = billControlModels['purchase.order'];
@@ -29,12 +30,18 @@ export function partnerFamilyIds(db, partnerId) {
   return out;
 }
 
-/** Purchase orders of the partner and its contacts (Odoo `purchase_order_count`). */
+/**
+ * Purchase orders of the partner and its contacts (Odoo `purchase_order_count`), in the selected companies only:
+ * the same company filter as the Purchases smart button and its list.
+ */
 export function purchaseOrderCount(db, partner) {
   if (!partner?.id) return 0;
   const family = new Set(partnerFamilyIds(db, partner.id));
-  return (db.records['purchase.order'] ?? []).filter((po) => family.has(po.partner_id)).length;
+  return companyFilter(db, db.records['purchase.order'] ?? [], 'purchase.order').filter((po) => family.has(po.partner_id)).length;
 }
+
+/** Whether the composed purchase order declares `field` (the order currency and buyer come from other modules). */
+const orderDeclares = (field) => Boolean(registry['purchase.order']?.fields?.[field]);
 
 /**
  * Order values that follow the vendor: its purchase currency (empty means the company currency), buyer,
@@ -51,6 +58,8 @@ export function vendorOrderDefaults(db, partnerId) {
   };
 }
 
+const CONFIRMED = ['purchase', 'done'];
+
 const PURCHASE_GROUP = ['buyer_id', 'property_supplier_payment_term_id', 'property_purchase_currency_id',
   { field: 'purchase_incoterm_id', label: 'Incoterm' }, { field: 'purchase_incoterm_location', label: 'Incoterm Location' }, 'purchase_warn_msg'];
 
@@ -66,14 +75,20 @@ export const purchaseVendorModels = {
       // Scans every purchase order: evaluated only when a view reads it.
       purchase_order_count: { type: 'integer', label: 'Purchase Order Count', readonly: true, lazy: true, compute: (r, db) => purchaseOrderCount(db, r) },
     },
-    // Odoo moves the vendor's pricelist rows to its new purchase currency.
+    // Odoo's res.partner.write: when the purchase currency is written, every pricelist row of the vendor takes the
+    // new value, an empty one included (the row then prices in the company currency). The legacy currency name is
+    // cleared with it so it cannot bring the old currency back. As in Odoo, the rows are written with the caller's
+    // own rights (no sudo): a user who may edit partners but not vendor pricelists cannot change this field, while
+    // their other partner edits are unaffected. The value is one per partner: Odoo's is company dependent, and
+    // Mizan stores partner properties once for all companies.
     onWrite: (db, after, before, vals) => {
       let next = partnerBase.onWrite ? partnerBase.onWrite(db, after, before, vals) : db;
-      const currencyId = vals?.property_purchase_currency_id;
-      if (currencyId && currencyId !== before?.property_purchase_currency_id) {
-        for (const info of next.records['product.supplierinfo'] ?? []) {
-          if (info.partner_id === after.id && info.currency_id !== currencyId) next = write(next, 'product.supplierinfo', info.id, { currency_id: currencyId });
-        }
+      if (!vals || !('property_purchase_currency_id' in vals)) return next;
+      const currencyId = vals.property_purchase_currency_id ?? null;
+      if (currencyId === (before?.property_purchase_currency_id ?? null)) return next;
+      for (const info of next.records['product.supplierinfo'] ?? []) {
+        if (info.partner_id !== after.id || ((info.currency_id ?? null) === currencyId && !info.currency)) continue;
+        next = write(next, 'product.supplierinfo', info.id, { currency_id: currencyId, ...(info.currency ? { currency: null } : {}) });
       }
       return next;
     },
@@ -89,18 +104,33 @@ export const purchaseVendorModels = {
   },
   'purchase.order': {
     ...purchaseBase,
+    fields: {
+      ...purchaseBase.fields,
+      // Odoo's button_approve stamps the confirmation date that Purchase Analysis measures (Days to Confirm).
+      date_approve: { type: 'datetime', label: 'Order Date', readonly: true, copy: false },
+    },
+    onWrite: (db, after, before, vals) => {
+      let next = purchaseBase.onWrite?.(db, after, before, vals) ?? db;
+      if (CONFIRMED.includes(after.state) && !CONFIRMED.includes(before?.state) && !after.date_approve) {
+        next = write(next, 'purchase.order', after.id, { date_approve: new Date().toISOString() });
+      }
+      return next;
+    },
+    // Only values the order declares are proposed: the currency and the buyer appear once the modules that
+    // add `currency_id` and `user_id` to the order are composed before this one.
     onchange: (r, key, db) => ({
       ...purchaseBase.onchange?.(r, key, db),
-      ...(key === 'partner_id' && db ? vendorOrderDefaults(db, r.partner_id) : {}),
+      ...(key === 'partner_id' && db ? Object.fromEntries(Object.entries(vendorOrderDefaults(db, r.partner_id)).filter(([field]) => orderDeclares(field))) : {}),
     }),
-    // Orders created without the form (reordering rules, agreements, approvals) take the vendor's incoterm and
-    // currency too, as Odoo's stored computes do; explicit values in `vals` still win.
+    // Orders created without the form (reordering rules, agreements, approvals) take the vendor's currency,
+    // incoterm and location, as Odoo's stored computes do; explicit values in `vals` still win. The vendor's
+    // buyer is left out on purpose: Odoo sets it in onchange_partner_id only, so a programmatic create keeps
+    // the order's own buyer default.
     createDefaults: (db, vals) => {
       const base = purchaseBase.createDefaults?.(db, vals) ?? {};
       if (!vals?.partner_id) return base;
       const { user_id: _buyer, currency_id: currencyId, ...vendor } = vendorOrderDefaults(db, vals.partner_id);
-      const currencyDeclared = Boolean(registry['purchase.order']?.fields?.currency_id);
-      return { ...base, ...vendor, ...(currencyDeclared && currencyId ? { currency_id: currencyId } : {}) };
+      return { ...base, ...vendor, ...(orderDeclares('currency_id') && currencyId ? { currency_id: currencyId } : {}) };
     },
   },
 };

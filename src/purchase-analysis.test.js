@@ -5,7 +5,10 @@ import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { apps, findLeaf, models } from './models/index.js';
 import { postMove } from './models/accounting.js';
+import { addDays, today } from './models/common.js';
+import { setCompanies } from './models/company.js';
 import { daysBetween, purchaseReportLines } from './models/purchaseReport.js';
+import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
 
 const button = (model, label) => models[model].form.buttons.find((b) => b.label === label);
 const run = (db, model, id, label, values) => {
@@ -42,7 +45,7 @@ test('purchase analysis follows an order from RFQ through partial and full recei
   assert.equal(goods.country_id, read(db, 'res.partner', 7).country_id);
   assert.equal(goods.weight, 20);
   assert.equal(goods.delay_pass, 7, 'days to receive: planned arrival minus order deadline');
-  assert.equal(goods.delay, null, 'days to confirm stay empty until a confirmation date is stored');
+  assert.equal(goods.delay, null, 'days to confirm stay empty until the order is confirmed');
   const report = models['purchase.report'];
   const filtered = (ids) => applyFilters('purchase.report', rows(db, po.id), ids, db).length;
   assert.equal(filtered(['quotes']), 2);
@@ -51,6 +54,10 @@ test('purchase analysis follows an order from RFQ through partial and full recei
   // Confirm, then receive 4 of 10 (a backorder keeps the rest).
   db = run(db, 'purchase.order', po.id, 'Confirm Order');
   assert.equal(filtered(['orders']), 2);
+  // Confirming stamps the confirmation date (Odoo's button_approve), so Days to Confirm is measured.
+  const approved = read(db, 'purchase.order', po.id).date_approve;
+  assert.ok(approved, 'Confirm Order stores date_approve');
+  assert.equal(rows(db, po.id)[0].delay, daysBetween(approved, '2026-12-01'));
   const first = receive(db, po.id, 4);
   db = first.db;
   [goods] = rows(db, po.id);
@@ -61,6 +68,7 @@ test('purchase analysis follows an order from RFQ through partial and full recei
   // order line that sync's relation check does not find.)
   const replayed = applyDiff(po.db, diffDb(po.db, db));
   assert.deepEqual(rows(replayed, po.id), rows(db, po.id));
+  assert.equal(read(replayed, 'purchase.order', po.id).date_approve, approved, 'the confirmation date survives sync');
   assert.equal(goods.effective_date, done.date_done, 'effective date is the first done receipt');
   assert.equal(goods.days_to_arrival, daysBetween(done.date_done, '2026-12-01'));
 
@@ -112,17 +120,82 @@ test('purchase analysis converts foreign-currency orders and order units to comp
   assert.deepEqual([unknown.untaxed_total, unknown.price_total, unknown.price_average, unknown.qty_ordered], [null, null, null, 24]);
 });
 
-test('purchase analysis reads buyer and confirmation date when the order stores them, and filters by order deadline', () => {
+test('purchase analysis: Last 365 Days is a lower bound on the order deadline, relative to today as in Odoo', () => {
   const p = product(seed());
-  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: '2026-12-01', order_line: [{ product_id: p.id, qty: 1, price_unit: 5, tax: 0 }] });
-  const db = { ...po.db, records: { ...po.db.records, 'purchase.order': po.db.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, user_id: 2, date_approve: '2026-12-03 12:00:00' } : o)) } };
-  const [row] = rows(db, po.id);
-  assert.equal(row.user_id, 2);
-  assert.equal(row.delay, 2.5);
-  const old = { ...db, records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, date_order: '2020-01-01' } : o)) } };
-  assert.equal(applyFilters('purchase.report', rows(old, po.id), ['order_date_last_year'], old).length, 0);
-  assert.equal(applyFilters('purchase.report', rows(db, po.id), ['order_date_last_year'], db).length, 1);
+  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: addDays(today(), -10), order_line: [{ product_id: p.id, qty: 1, price_unit: 5, tax: 0 }] });
+  // The buyer field belongs to another purchase module; store it the way that module will.
+  const db = { ...po.db, records: { ...po.db.records, 'purchase.order': po.db.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, user_id: 2 } : o)) } };
+  assert.equal(rows(db, po.id)[0].user_id, 2);
+  const at = (date) => {
+    const moved = { ...db, records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, date_order: date } : o)) } };
+    return applyFilters('purchase.report', rows(moved, po.id), ['order_date_last_year'], moved).length;
+  };
+  assert.equal(at(addDays(today(), -10)), 1);
+  assert.equal(at(addDays(today(), -365)), 1, 'the first day of the window is in');
+  assert.equal(at(addDays(today(), -366)), 0, 'the day before it is out');
+  assert.equal(at(addDays(today(), 400)), 1, "Odoo's domain has no upper bound: a future deadline stays in");
+  assert.equal(at(null), 0);
   assert.equal(daysBetween(null, '2026-12-01'), null);
+});
+
+test('purchase analysis bills by the product current policy, like billing, even after the order was saved', () => {
+  const p = product(seed());
+  const po = create(p.db, 'purchase.order', { partner_id: 7, order_line: [{ product_id: p.id, qty: 5, price_unit: 10, tax: 0 }] });
+  let db = run(po.db, 'purchase.order', po.id, 'Confirm Order');
+  assert.equal(rows(db, po.id)[0].qty_to_be_billed, 0, 'on received quantities: nothing received yet');
+  db = write(db, 'product', p.id, { purchase_method: 'purchase' });
+  assert.equal(read(db, 'purchase.order', po.id).order_line[0].purchase_method, 'receive', 'the stored line keeps its old policy');
+  assert.equal(rows(db, po.id)[0].qty_to_be_billed, 5, 'the report follows the product, as Create Bill does');
+});
+
+test('purchase analysis: unconvertible amounts make their group unavailable instead of a partial total', () => {
+  const p = product(seed());
+  const eur = search(p.db, 'res.currency').find((c) => c.name === 'EUR');
+  const a = create(p.db, 'purchase.order', { partner_id: 7, order_line: [{ product_id: p.id, qty: 1, price_unit: 100, tax: 0 }] });
+  const b = create(a.db, 'purchase.order', { partner_id: 7, order_line: [{ product_id: p.id, qty: 1, price_unit: 90, tax: 0 }] });
+  const zero = create(b.db, 'purchase.order', { partner_id: 7, order_line: [{ product_id: p.id, qty: 1, price_unit: 0, tax: 0 }] });
+  const withEur = { ...zero.db, records: { ...zero.db.records, 'purchase.order': zero.db.records['purchase.order'].map((o) => (o.id === b.id ? { ...o, currency_id: eur.id } : o)) } };
+  const db = { ...withEur, records: { ...withEur.records, 'res.currency': withEur.records['res.currency'].map((c) => (c.id === eur.id ? { ...c, rate_ids: [] } : c)) } };
+  const measure = (list, m) => aggregate(list, m, 'purchase.report');
+  const [ok] = rows(db, a.id), [noRate] = rows(db, b.id), [free] = rows(db, zero.id);
+  assert.deepEqual([noRate.untaxed_total, noRate.qty_ordered], [null, 1]);
+  assert.equal(measure([ok, noRate], 'untaxed_total'), null, 'a mixed group shows no total');
+  assert.equal(measure([ok, noRate], 'price_total'), null);
+  assert.equal(measure([ok, noRate], 'price_average'), null);
+  assert.equal(measure([noRate], 'untaxed_total'), null, 'a group with no convertible row shows no total, not zero');
+  assert.equal(measure([ok, noRate], 'qty_ordered'), 2, 'quantities are still added');
+  assert.equal(measure([ok, free], 'untaxed_total'), 100, 'a genuine zero is a zero');
+  assert.equal(measure([free], 'untaxed_total'), 0);
+  // A company whose currency is not configured: the amounts cannot be expressed in it, so they are unavailable.
+  const unset = { ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((c) => (c.id === 1 ? { ...c, currency_id: null } : c)) } };
+  const [bare] = rows(unset, a.id);
+  assert.deepEqual([bare.untaxed_total, bare.price_total, bare.price_average, bare.currency_id, bare.qty_ordered], [null, null, null, null, 1]);
+});
+
+test('purchase analysis consolidates companies with different currencies into the current company currency', () => {
+  const p = product(seed());
+  const eur = search(p.db, 'res.currency').find((c) => c.name === 'EUR');
+  const usd = read(p.db, 'res.company', 1).currency_id;
+  const co = createCompanyWithDefaultInvoiceJournals(p.db, { name: 'EUR Purchases Co', currency_id: eur.id });
+  const home = create(co.db, 'purchase.order', { partner_id: 7, order_line: [{ product_id: p.id, qty: 1, price_unit: 100, tax: 0 }] });
+  const away = create(home.db, 'purchase.order', { partner_id: 7, company_id: co.id, order_line: [{ product_id: p.id, qty: 2, price_unit: 45, tax: 0 }] });
+  const both = setCompanies(away.db, { current: 1, allowed: [1, co.id] });
+  const [h] = rows(both, home.id), [w] = rows(both, away.id);
+  assert.equal(w.untaxed_total, 100, '90 EUR at 0.9 EUR per USD today');
+  assert.equal(w.price_average, 50);
+  assert.deepEqual([h.currency_id, w.currency_id], [usd, usd]);
+  assert.equal(aggregate([h, w], 'untaxed_total', 'purchase.report'), 200, 'one currency in the grand total');
+  // Seen from the EUR company the same orders total in EUR.
+  const fromEur = setCompanies(away.db, { current: co.id, allowed: [1, co.id] });
+  assert.deepEqual([rows(fromEur, home.id)[0].untaxed_total, rows(fromEur, away.id)[0].untaxed_total], [90, 90]);
+  assert.equal(rows(fromEur, away.id)[0].currency_id, eur.id);
+  // One company selected: its own currency, no conversion.
+  const alone = setCompanies(away.db, { current: co.id, allowed: [co.id] });
+  assert.deepEqual([rows(alone, away.id)[0].untaxed_total, rows(alone, away.id)[0].currency_id], [90, eur.id]);
+  // Without a rate to consolidate, the other company's amounts are unavailable rather than mixed in.
+  const noRate = { ...both, records: { ...both.records, 'res.currency': both.records['res.currency'].map((c) => (c.id === eur.id ? { ...c, rate_ids: [] } : c)) } };
+  assert.equal(rows(noRate, away.id)[0].untaxed_total, null);
+  assert.equal(aggregate([...rows(noRate, home.id), ...rows(noRate, away.id)], 'untaxed_total', 'purchase.report'), null);
 });
 
 test('Purchase menus: Reporting opens the analysis and Configuration lists settings and product setup', () => {
@@ -135,25 +208,49 @@ test('Purchase menus: Reporting opens the analysis and Configuration lists setti
   assert.deepEqual(models['purchase.report'].views, ['graph', 'pivot', 'list']);
 });
 
+// The order currency and buyer fields come from other purchase modules; compose them in for a test.
+function withOrderFields(fn) {
+  const def = models['purchase.order'];
+  models['purchase.order'] = { ...def, fields: { ...def.fields, currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency' }, user_id: { type: 'many2one', relation: 'hr.employee', label: 'Buyer' } } };
+  try { return fn(); } finally { models['purchase.order'] = def; }
+}
+
 test('vendor purchase defaults: currency, buyer, incoterm and location follow the vendor on the order', () => {
   let db = seed();
   const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
   db = write(db, 'res.partner', 7, { property_purchase_currency_id: eur.id, buyer_id: 2, purchase_incoterm_id: 1, purchase_incoterm_location: 'Alexandria' });
   const onchange = (r) => models['purchase.order'].onchange(r, 'partner_id', db);
-  const changed = onchange({ partner_id: 7, incoterm_id: 3, order_line: [] });
-  assert.equal(changed.currency_id, eur.id);
-  assert.equal(changed.user_id, 2);
-  assert.equal(changed.incoterm_id, 1);
-  assert.equal(changed.incoterm_location, 'Alexandria');
-  // A vendor without a purchase currency puts the order back on the company currency (empty) and keeps the rest.
-  const plain = onchange({ partner_id: 2, incoterm_id: 3, incoterm_location: 'Port', user_id: 1, currency_id: eur.id, order_line: [] });
-  assert.equal(plain.currency_id, null);
-  assert.equal('incoterm_id' in plain || 'incoterm_location' in plain || 'user_id' in plain, false);
+
+  // Only fields the order declares are proposed, so a form save never carries a value sync would drop.
+  const own = onchange({ partner_id: 7, incoterm_id: 3, order_line: [] });
+  assert.deepEqual([own.incoterm_id, own.incoterm_location], [1, 'Alexandria']);
+  for (const key of Object.keys(own)) assert.ok(models['purchase.order'].fields[key], `${key} is declared on purchase.order`);
+  const rfq = create(db, 'purchase.order', { partner_id: 2, order_line: [] });
+  const saved = write(rfq.db, 'purchase.order', rfq.id, { partner_id: 7, ...onchange({ ...read(rfq.db, 'purchase.order', rfq.id), partner_id: 7 }) });
+  const synced = applyDiff(rfq.db, diffDb(rfq.db, saved));
+  assert.deepEqual([read(synced, 'purchase.order', rfq.id).incoterm_id, read(synced, 'purchase.order', rfq.id).incoterm_location], [1, 'Alexandria']);
+
+  withOrderFields(() => {
+    const changed = onchange({ partner_id: 7, incoterm_id: 3, order_line: [] });
+    assert.deepEqual([changed.currency_id, changed.user_id, changed.incoterm_id, changed.incoterm_location], [eur.id, 2, 1, 'Alexandria']);
+    // A vendor without a purchase currency puts the order back on the company currency (empty) and keeps the rest.
+    const plain = onchange({ partner_id: 2, incoterm_id: 3, incoterm_location: 'Port', user_id: 1, currency_id: eur.id, order_line: [] });
+    assert.equal(plain.currency_id, null);
+    assert.equal('incoterm_id' in plain || 'incoterm_location' in plain || 'user_id' in plain, false);
+    // Programmatic creates take the vendor currency (a stored compute in Odoo) but not its buyer (onchange only).
+    const made = create(db, 'purchase.order', { partner_id: 7, order_line: [] });
+    assert.equal(read(made.db, 'purchase.order', made.id).currency_id, eur.id);
+    assert.equal(read(made.db, 'purchase.order', made.id).user_id ?? null, null);
+    const usd = read(db, 'res.company', 1).currency_id;
+    const chosen = create(db, 'purchase.order', { partner_id: 7, currency_id: usd, order_line: [] });
+    assert.equal(read(chosen.db, 'purchase.order', chosen.id).currency_id, usd, 'an explicit currency wins');
+  });
 
   // Orders created without the form take the vendor's incoterm too; explicit values win.
   const po = create(db, 'purchase.order', { partner_id: 7, order_line: [] });
   assert.equal(read(po.db, 'purchase.order', po.id).incoterm_id, 1);
   assert.equal(read(po.db, 'purchase.order', po.id).incoterm_location, 'Alexandria');
+  assert.equal('currency_id' in read(po.db, 'purchase.order', po.id), false, 'no undeclared currency is stored');
   const explicit = create(po.db, 'purchase.order', { partner_id: 7, incoterm_id: 2, order_line: [] });
   assert.equal(read(explicit.db, 'purchase.order', explicit.id).incoterm_id, 2);
 });
@@ -162,11 +259,23 @@ test('vendor purchase currency moves the vendor pricelist rows, and the partner 
   let db = seed();
   const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
   const info = create(db, 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 10 });
-  const other = create(info.db, 'product.supplierinfo', { partner_id: 2, product_id: 1, price: 11 });
+  const legacy = create(info.db, 'product.supplierinfo', { partner_id: 7, product_id: 2, price: 12, currency: 'SAR' });
+  const other = create(legacy.db, 'product.supplierinfo', { partner_id: 2, product_id: 1, price: 11 });
   const base = other.db;
   db = write(other.db, 'res.partner', 7, { property_purchase_currency_id: eur.id });
   assert.equal(read(db, 'product.supplierinfo', info.id).currency_id, eur.id);
+  assert.equal(read(db, 'product.supplierinfo', legacy.id).currency_id, eur.id);
   assert.equal(read(db, 'product.supplierinfo', other.id).currency_id ?? null, null);
+  // An unrelated partner edit leaves the rows alone.
+  const renamed = write(db, 'res.partner', 7, { purchase_incoterm_location: 'Damietta' });
+  assert.equal(renamed.records['product.supplierinfo'], db.records['product.supplierinfo']);
+
+  // Clearing the currency clears the rows too (Odoo writes the empty value), legacy currency names included.
+  const cleared = write(db, 'res.partner', 7, { property_purchase_currency_id: null });
+  assert.equal(read(cleared, 'product.supplierinfo', info.id).currency_id, null);
+  assert.deepEqual([read(cleared, 'product.supplierinfo', legacy.id).currency_id, read(cleared, 'product.supplierinfo', legacy.id).currency ?? null], [null, null]);
+  const clearedSync = applyDiff(db, diffDb(db, cleared));
+  assert.equal(read(clearedSync, 'product.supplierinfo', legacy.id).currency ?? null, null);
 
   const contact = create(db, 'res.partner', { name: 'Pharos buyer desk', parent_id: 7, type: 'contact' });
   const before = read(contact.db, 'res.partner', 7).purchase_order_count;
@@ -182,4 +291,17 @@ test('vendor purchase currency moves the vendor pricelist rows, and the partner 
   const replayed = applyDiff(base, diffDb(base, db));
   assert.equal(read(replayed, 'product.supplierinfo', info.id).currency_id, eur.id);
   assert.equal(read(replayed, 'res.partner', 7).property_purchase_currency_id, eur.id);
+});
+
+test('vendor purchase count follows the selected companies, like the Purchases button', async () => {
+  const { viewRecords } = await import('./companyView.js');
+  const co = createCompanyWithDefaultInvoiceJournals(seed(), { name: 'Second Purchases Co' });
+  const home = create(co.db, 'purchase.order', { partner_id: 7, order_line: [] });
+  const away = create(home.db, 'purchase.order', { partner_id: 7, company_id: co.id, order_line: [] });
+  const button = (db) => viewRecords(db, 'purchase.order').filter((r) => r.partner_id === 7).length;
+  const both = setCompanies(away.db, { current: 1, allowed: [1, co.id] });
+  const one = setCompanies(away.db, { current: 1, allowed: [1] });
+  assert.equal(read(both, 'res.partner', 7).purchase_order_count, button(both));
+  assert.equal(read(one, 'res.partner', 7).purchase_order_count, button(one));
+  assert.equal(read(both, 'res.partner', 7).purchase_order_count - read(one, 'res.partner', 7).purchase_order_count, 1, 'the deselected company order is not counted');
 });

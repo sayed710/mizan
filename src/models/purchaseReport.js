@@ -1,7 +1,7 @@
 // Purchase Analysis (Odoo 20 `purchase.report`, with the purchase_stock additions): a read-only model built from
 // live purchase order lines, one row per line, like Mizan's Invoice Analysis (invoiceReport.js).
 import { read } from '../orm.js';
-import { commercialPartnerId, monthFilters, today } from './common.js';
+import { addDays, commercialPartnerId, monthFilters, today } from './common.js';
 import { companyCurrencyRecord, documentCurrency, round } from '../money.js';
 import { conversionRate } from './currency.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
@@ -32,7 +32,10 @@ function uomRatio(db, lineUomId, refUomId) {
   return Number(from.ratio) / Number(to.ratio);
 }
 
-/** Services are billed on ordered quantities; goods follow the product's bill control (billcontrol.js). */
+/**
+ * Services are billed on ordered quantities; goods follow the product's current bill control, as billing itself
+ * does (billcontrol.js) and as Odoo's report reads product_tmpl_id.purchase_method.
+ */
 const billPolicy = (product) => (product?.type === 'service' ? 'purchase' : product?.purchase_method ?? 'receive');
 
 /**
@@ -46,11 +49,41 @@ export function orderEffectiveDate(db, order, pickingsByOrder = null) {
   return dates.length ? dates.reduce((min, d) => (epoch(d) < epoch(min) ? d : min)) : null;
 }
 
+/** The company currency, or null when it is not configured. */
+function companyCurrencyOrNull(db, companyId) {
+  try { return companyCurrencyRecord(db, companyId); } catch { return null; }
+}
+
+/**
+ * Odoo's consolidation_rate (res.currency.rate.consolidation.mixin): when the selected companies keep books in
+ * more than one currency, each company's amounts are converted to the current company's currency at today's
+ * rate, so totals never add unlike currencies. Returns the currency amounts are reported in and, per company
+ * currency, the factor to apply (null when no rate is available: the amounts are then unavailable).
+ */
+function consolidation(db) {
+  const current = db.settings?.current_company_id ?? 1;
+  const allowed = db.settings?.allowed_company_ids ?? [current];
+  const target = companyCurrencyOrNull(db, current);
+  const currencies = new Set(allowed.map((id) => companyCurrencyOrNull(db, id)?.id ?? null));
+  if (currencies.size <= 1) return { currency: null, factor: () => 1 };
+  const date = today();
+  return {
+    currency: target,
+    factor: (own) => {
+      if (!target || !own) return null;
+      if (own.id === target.id) return 1;
+      try { return conversionRate(db, own.id, target.id, date, current); } catch { return null; }
+    },
+  };
+}
+
 /**
  * Read-only rows of Odoo 20 `purchase.report`: one per purchase order line (sections and notes skipped), with
- * quantities in the product's reference unit and amounts in the company currency at the order date.
- * Fields owned by other purchase modules (buyer `user_id`, confirmation date `date_approve`, `effective_date`)
- * are read when the order carries them and are null otherwise.
+ * quantities in the product's reference unit and amounts in the company currency at the order date (consolidated
+ * into the current company's currency when the selected companies use several). An amount that cannot be
+ * converted (a currency or rate is missing) is null, and the report's totals for its group are then unavailable.
+ * The confirmation date `date_approve` is stamped when an order is confirmed (purchaseVendor.js). Fields owned by
+ * other purchase modules (buyer `user_id`, `effective_date`) are read when the order carries them, null otherwise.
  */
 export function purchaseReportLines(db) {
   const rows = [];
@@ -60,6 +93,7 @@ export function purchaseReportLines(db) {
     if (!pickingsByOrder.has(p.purchase_id)) pickingsByOrder.set(p.purchase_id, []);
     pickingsByOrder.get(p.purchase_id).push(p);
   }
+  const consolidated = consolidation(db);
   for (const order of db.records['purchase.order'] ?? []) {
     const companyId = order.company_id ?? 1;
     let ownCurr, docCurr;
@@ -71,11 +105,17 @@ export function purchaseReportLines(db) {
       docCurr = null;
     }
     const date = order.date_order ?? today();
-    let rate = 1;
-    if (ownCurr && docCurr && docCurr.id !== ownCurr.id) {
-      try { rate = conversionRate(db, ownCurr.id, docCurr.id, date, companyId); } catch { rate = null; }
+    // A rate of 1 only once both currencies are known and equal: without them the amounts are unavailable.
+    let rate = null;
+    if (ownCurr && docCurr) {
+      if (docCurr.id === ownCurr.id) rate = 1;
+      else {
+        try { rate = conversionRate(db, ownCurr.id, docCurr.id, date, companyId); } catch { rate = null; }
+      }
     }
-    const toCompany = (amount) => (rate == null || !(rate > 0) ? null : round(number(amount) / rate));
+    const factor = rate > 0 ? consolidated.factor(ownCurr) : null;
+    const valid = factor != null && factor > 0;
+    const toCompany = (amount) => (valid ? round(round(number(amount) / rate) * factor) : null);
     const partner = order.partner_id ? read(db, 'res.partner', order.partner_id) : null;
     const commercialId = order.partner_id ? commercialPartnerId(db, order.partner_id) : null;
     const effectiveDate = orderEffectiveDate(db, order, pickingsByOrder);
@@ -89,10 +129,10 @@ export function purchaseReportLines(db) {
       const qtyOrdered = number(line.qty) * ratio;
       const qtyReceived = number(line.qty_delivered) * ratio;
       const qtyBilled = number(line.qty_invoiced) * ratio;
-      const policy = line.purchase_method ?? billPolicy(product);
+      const policy = product ? billPolicy(product) : (line.purchase_method ?? 'receive');
       const taxes = computeLineTaxes(line, { currency: docCurr, side: 'invoice' });
       const planned = line.date_planned ?? order.date_planned ?? null;
-      const average = qtyOrdered && rate > 0 ? round((number(line.qty) * number(line.price_unit)) / rate / qtyOrdered) : null;
+      const average = qtyOrdered && valid ? round(((number(line.qty) * number(line.price_unit)) / rate / qtyOrdered) * factor) : null;
       rows.push({
         id: order.id * 10000 + index + 1,
         order_id: order.id,
@@ -109,7 +149,7 @@ export function purchaseReportLines(db) {
         product_id: line.product_id ?? null,
         category_id: product?.categ_id ?? null,
         uom_id: refUomId,
-        currency_id: ownCurr?.id ?? null,
+        currency_id: (consolidated.currency ?? ownCurr)?.id ?? null,
         delay,
         delay_pass: daysBetween(planned, order.date_order),
         days_to_arrival: daysBetween(effectiveDate ?? planned, order.date_order),
@@ -139,8 +179,7 @@ export const purchaseReportModels = {
     records: purchaseReportLines,
     openHash: (r) => (r?.order_id ? `#/open/purchase.order/${r.order_id}` : null),
     views: ['graph', 'pivot', 'list'],
-    // Odoo charts untaxed totals by confirmation date; the order date is used here because the confirmation
-    // date is only set on orders confirmed once a module stores it.
+    // Charted by order deadline: unlike the confirmation date, every row (RFQs included) has one.
     graph: { groupBy: 'date_order', measure: 'untaxed_total' },
     pivot: { row: 'category_id', measure: 'untaxed_total' },
     searchFields: ['order_id', 'partner_id', 'product_id', 'user_id', 'category_id', 'company_id'],
@@ -151,7 +190,9 @@ export const purchaseReportModels = {
       ],
       [
         ...monthFilters('date_order', 'Order Deadline'),
-        { id: 'order_date_last_year', label: 'Order Deadline: Last 365 Days', fn: (r) => daysBetween(today(), r.date_order) != null && daysBetween(today(), r.date_order) <= 365 },
+        // Odoo's domain is [('date_order', '>=', 'today -365d')]: a lower bound only, so an order whose deadline
+        // is still ahead stays in the default view on purpose.
+        { id: 'order_date_last_year', label: 'Order Deadline: Last 365 Days', fn: (r) => Boolean(r.date_order) && String(r.date_order).slice(0, 10) >= addDays(today(), -365) },
       ],
       monthFilters('date_approve', 'Confirmation Date', (r) => (r.date_approve ? String(r.date_approve) : null)),
     ],
@@ -186,10 +227,13 @@ export const purchaseReportModels = {
       delay_pass: ro({ type: 'float', label: 'Days to Receive', groupOperator: 'avg', help: 'Amount of time between date planned and order by date for each purchase order line.' }),
       days_to_arrival: ro({ type: 'float', label: 'Effective Days To Arrival', groupOperator: 'avg' }),
       nbr_lines: ro({ type: 'integer', label: '# of Lines', measure: true }),
-      price_total: ro({ type: 'monetary', label: 'Total', currency: 'company', optional: 'show' }),
-      untaxed_total: ro({ type: 'monetary', label: 'Untaxed Total', currency: 'company', optional: 'hide' }),
-      // Odoo averages the cost weighted by ordered quantity, not row by row.
-      price_average: ro({ type: 'monetary', label: 'Average Cost', currency: 'company', groupOperator: 'avg', avgWeight: 'qty_ordered' }),
+      // `unavailableIfNull`: a group holding an amount that could not be converted shows no total (aggregate
+      // returns null, drawn as a dash) instead of a partial one; a real zero stays zero.
+      price_total: ro({ type: 'monetary', label: 'Total', currency: 'company', optional: 'show', unavailableIfNull: true }),
+      untaxed_total: ro({ type: 'monetary', label: 'Untaxed Total', currency: 'company', optional: 'hide', unavailableIfNull: true }),
+      // Odoo averages the cost weighted by ordered quantity, not row by row. A line with no ordered quantity has
+      // no average of its own (weight 0), so availability follows the untaxed total.
+      price_average: ro({ type: 'monetary', label: 'Average Cost', currency: 'company', groupOperator: 'avg', avgWeight: 'qty_ordered', unavailableIfNull: 'untaxed_total' }),
       weight: ro({ type: 'float', label: 'Gross Weight' }),
       volume: ro({ type: 'float', label: 'Volume' }),
       qty_ordered: ro({ type: 'float', label: 'Qty Ordered', optional: 'hide' }),
