@@ -245,3 +245,144 @@ test("a line's expected arrival defaults to the order date plus the vendor's lea
   db = sync(base, db);
   assert.equal(read(db, 'purchase.order', po).order_line[0].date_planned, '2026-12-17');
 });
+
+test('the vendor form extends the last contact definition: address fields and reminder preferences save and sync together', async () => {
+  const { countryGroupModels } = await import('./models/countrygroup.js');
+  const latest = countryGroupModels['res.partner'];
+  for (const [name, def] of Object.entries(latest.fields)) assert.equal(models['res.partner'].fields[name], def, `${name} comes from the last contact definition`);
+  const start = seed();
+  const next = write(start, 'res.partner', 2, { street: '12 Nile St', zip: '11511', state: 'Cairo', receipt_reminder_email: true, reminder_date_before_receipt: 4 });
+  const synced = sync(start, next);
+  const vendor = read(synced, 'res.partner', 2);
+  assert.deepEqual([vendor.street, vendor.zip, vendor.state, vendor.receipt_reminder_email, vendor.reminder_date_before_receipt], ['12 Nile St', '11511', 'Cairo', true, 4]);
+});
+
+test('lead-time planning needs no exchange rate: a vendor line priced in a currency without rates still plans the line', async () => {
+  const { vendorPrice } = await import('./models/routes.js');
+  let { db, po, goods, planned } = setup();
+  const gbp = create(db, 'res.currency', { name: 'GBP', symbol: '£', rate_ids: [] });
+  db = create(gbp.db, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 30, min_qty: 1, delay: 5, currency_id: gbp.id }).db;
+  const order = { ...read(db, 'purchase.order', po), date_order: '2026-12-14' };
+  assert.throws(() => vendorPrice(db, goods, { partnerId: 2, date: '2026-12-14', currencyId: null }), /GBP/, 'pricing that vendor line needs a GBP rate');
+  const def = models['purchase.order'].fields.order_line;
+  const line = def.onchange({ ...def.newLine(order, db), product_id: goods, qty: 2 }, 'product_id', db, order);
+  assert.equal(line.date_planned, '2026-12-19', 'order date + 5 lead days, without converting the price');
+  assert.notEqual(line.date_planned, planned);
+});
+
+test("changing the RFQ vendor replans the lines the new vendor's pricelist covers; the order deadline alone replans nothing (Odoo)", () => {
+  let { db, po, goods, service, planned } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: goods, price: 30, min_qty: 1, delay: 6 }).db;
+  db = write(db, 'purchase.order', po, { date_order: '2026-12-14', order_line: [...read(db, 'purchase.order', po).order_line, { product_id: service, qty: 1, price_unit: 100, tax: 0, date_planned: planned }] });
+  db = write(db, 'purchase.order', po, { partner_id: 3 });
+  let order = read(db, 'purchase.order', po);
+  assert.deepEqual(order.order_line.map((l) => l.date_planned), ['2026-12-20', planned], 'the covered line takes the new lead days, the other keeps its date');
+  assert.equal(order.date_planned, '2026-12-20', 'the order expects its earliest line');
+  db = write(db, 'purchase.order', po, { partner_id: 1 });
+  assert.deepEqual(read(db, 'purchase.order', po).order_line.map((l) => l.date_planned), ['2026-12-20', planned], 'a vendor without a pricelist leaves the dates (Odoo)');
+  db = write(db, 'purchase.order', po, { partner_id: 3 });
+  db = write(db, 'purchase.order', po, { date_order: '2026-12-20' });
+  assert.equal(read(db, 'purchase.order', po).order_line[0].date_planned, '2026-12-20', 'date_order is not a dependency of the line date in Odoo');
+});
+
+test('quotes made without the line editor plan undated lines on the vendor lead time; a chosen tender quote schedules its receipt on that date', async () => {
+  const { confirmRequisition, newQuotationFromRequisition, chooseAlternative } = await import('./models/purchaseplus.js');
+  // Buy on order: the procured RFQ is confirmed unchanged.
+  let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 30, min_qty: 1, delay: 4 }).db;
+  const start = db;
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }] });
+  db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+  const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
+  const arrival = addDays(rfq.date_order, 4);
+  assert.equal(rfq.order_line[0].date_planned, arrival);
+  assert.equal(rfq.date_planned, arrival);
+  let base = db = sync(start, db, ADMIN);
+  db = run(db, 'purchase.order', rfq.id, 'Confirm Order');
+  assert.equal(pickings(db, rfq.id)[0].scheduled_date, arrival);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', rfq.id).order_line[0].date_promised, arrival);
+  const dated = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: 4, qty: 1, price_unit: 30, tax: 0, date_planned: '2027-01-30' }] });
+  assert.equal(read(dated.db, 'purchase.order', dated.id).order_line[0].date_planned, '2027-01-30', 'an explicit date is kept');
+
+  // Tender: Choose Alternative confirms through the shared confirmation.
+  db = create(seed(), 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 18, min_qty: 1, delay: 8 }).db;
+  const tender = create(db, 'purchase.requisition', { type: 'tender', date_start: '2026-01-01', date_end: '2027-12-31', line_ids: [{ product_id: 1, product_qty: 10 }] });
+  db = confirmRequisition(tender.db, tender.id);
+  const quote = newQuotationFromRequisition(db, tender.id, { partnerId: 7 });
+  const expected = read(quote.db, 'purchase.order', quote.id).date_planned;
+  assert.equal(expected, addDays(read(quote.db, 'purchase.order', quote.id).date_order, 8));
+  db = chooseAlternative(quote.db, quote.id);
+  assert.equal(read(db, 'purchase.order', quote.id).state, 'purchase');
+  assert.deepEqual(pickings(db, quote.id).map((p) => p.scheduled_date), [expected], 'the receipt is scheduled on the expected arrival, not today');
+});
+
+test('a new promise on a confirmed order becomes every line promise and survives a clerk sync; confirmation keeps distinct line promises', () => {
+  let { start, db, po, goods, planned } = setup();
+  const early = addDays(today(), 4);
+  db = write(db, 'purchase.order', po, { order_line: [{ ...read(db, 'purchase.order', po).order_line[0], date_planned: planned }, { product_id: goods, qty: 1, price_unit: 40, tax: 0, date_planned: early }] });
+  let base = db = sync(start, db, ADMIN);
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  let order = read(db, 'purchase.order', po);
+  assert.deepEqual(order.order_line.map((l) => l.date_promised), [planned, early], 'each line promises its own date on confirmation');
+  assert.equal(order.date_promised, early);
+  base = db = sync(base, db);
+  const promise = addDays(today(), 12);
+  db = write(db, 'purchase.order', po, { date_promised: promise });
+  db = sync(base, db);
+  order = read(db, 'purchase.order', po);
+  assert.equal(order.date_promised, promise);
+  assert.deepEqual(order.order_line.map((l) => l.date_promised), [promise, promise]);
+});
+
+test('late receipts follow Odoo: the order date with any line short, and only while a receipt is still open', () => {
+  let { db, po, goods } = setup({ date_planned: addDays(today(), -2) });
+  db = write(db, 'purchase.order', po, { order_line: [{ ...read(db, 'purchase.order', po).order_line[0], date_planned: addDays(today(), -2) }, { product_id: goods, qty: 3, price_unit: 40, tax: 0, date_planned: addDays(today(), 20) }] });
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  const [receipt] = pickings(db, po);
+  db = write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m, i) => ({ ...m, quantity: i === 0 ? m.qty : 0 })) });
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  assert.equal(filter('late_receipt').fn(read(db, 'purchase.order', po), db), true, 'Odoo keeps the order late on its earliest date while another line is short');
+  const backorder = pickings(db, po).find((p) => p.state !== 'done');
+  db = write(db, 'stock.picking', backorder.id, { state: 'cancel' });
+  assert.equal(read(db, 'stock.picking', backorder.id).state, 'cancel');
+  assert.equal(filter('late_receipt').fn(read(db, 'purchase.order', po), db), false, 'no receipt is open any more');
+  assert.equal(field(db, po, 'is_late'), false);
+  assert.equal(field(db, po, 'receipt_status'), 'full', 'the status refreshes with the transfers');
+});
+
+test('cancelling one purchase keeps the sale delivery another purchase still supplies', () => {
+  let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }] });
+  db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+  const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
+  const second = create(db, 'purchase.order', { partner_id: 3, sale_id: sale.id, order_line: [{ ...rfq.order_line[0], qty: 2 }] });
+  db = run(second.db, 'purchase.order', second.id, 'Confirm Order');
+  db = write(db, 'purchase.order', rfq.id, { order_line: rfq.order_line.map((l) => ({ ...l, propagate_cancel: true })) });
+  const delivery = search(db, 'stock.picking').find((p) => p.sale_id === sale.id && p.picking_type !== 'incoming');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  const after = read(db, 'stock.picking', delivery.id);
+  assert.notEqual(after.state, 'cancel');
+  assert.deepEqual(after.move_ids, delivery.move_ids, 'the move still waits for the other purchase');
+  db = run(db, 'purchase.order', second.id, 'Cancel');
+  assert.equal(read(db, 'stock.picking', delivery.id).move_ids[0].procurement_route, 'stock', 'with no purchase left the delivery is served from stock');
+});
+
+test('Deliver To only accepts an active warehouse of the order company; a company change picks that company warehouse', () => {
+  let { start, db, po } = setup();
+  const loc = create(db, 'stock.location', { name: 'Old Stock', usage: 'internal', company_id: 1 });
+  const old = create(loc.db, 'stock.warehouse', { name: 'Old WH', code: 'OWH', lot_stock_id: loc.id, company_id: 1, active: false });
+  db = old.db;
+  assert.throws(() => write(db, 'purchase.order', po, { warehouse_id: old.id }), /archived/);
+  assert.throws(() => write(db, 'purchase.order', po, { warehouse_id: 999 }), /existing warehouse/);
+  assert.throws(() => create(db, 'purchase.order', { partner_id: 2, warehouse_id: old.id, order_line: [] }), /archived/);
+  const company = create(db, 'res.company', { name: 'Second Co' });
+  const loc2 = create(company.db, 'stock.location', { name: 'Second Stock', usage: 'internal', company_id: company.id });
+  const other = create(loc2.db, 'stock.warehouse', { name: 'Second WH', code: 'SWH', lot_stock_id: loc2.id, company_id: company.id });
+  db = other.db;
+  assert.throws(() => write(db, 'purchase.order', po, { warehouse_id: other.id }), /order company/);
+  assert.throws(() => sync(start, write(db, 'purchase.order', po, { warehouse_id: old.id }, { isAdmin: true })), /archived/, 'refused on the server too');
+  assert.equal(models['purchase.order'].onchange({ ...read(db, 'purchase.order', po), company_id: company.id }, 'company_id', db).warehouse_id, other.id);
+  const drop = create(db, 'purchase.order', { partner_id: 2, dropship_partner_id: 1, order_line: [] });
+  assert.equal(read(drop.db, 'purchase.order', drop.id).warehouse_id ?? null, null, 'a dropship order needs no warehouse');
+});

@@ -1147,7 +1147,9 @@ export const salesModels = {
           run: (db, r) => {
             if ((r.order_line ?? []).some((l) => read(db, 'product', l.product_id)?.type === 'combo')) throw new Error('Combo products cannot be purchased');
             const confirmed = write(incrementPartnerRank(db, r.partner_id, 'supplier_rank'), 'purchase.order', r.id, { state: 'purchase' });
-            if (!r.dropship_partner_id) return { db: createPicking(confirmed, { type: 'incoming', partner_id: r.partner_id, origin: r.name, lines: r.order_line, link: { purchase_id: r.id } }) };
+            // The transfers are scheduled for the expected arrival (Odoo's move date = line date_planned).
+            const scheduled_date = read(confirmed, 'purchase.order', r.id)?.date_planned || undefined;
+            if (!r.dropship_partner_id) return { db: createPicking(confirmed, { type: 'incoming', partner_id: r.partner_id, origin: r.name, lines: r.order_line, link: { purchase_id: r.id }, scheduled_date }) };
             const moves = r.order_line.map((l, i) => ({ product_id: l.product_id, qty: toStock(confirmed, l, Number(l.qty)), so_line: l.so_line, po_line: i }));
             let next = confirmed;
             const external = (name) => {
@@ -1157,7 +1159,7 @@ export const salesModels = {
             };
             const source = external('Vendors');
             const destination = external('Customers');
-            return { db: create(next, 'stock.picking', { picking_type: 'dropship', state: 'ready', partner_id: r.dropship_partner_id, origin: r.name, sale_id: r.sale_id, purchase_id: r.id, company_id: r.company_id, location_id: source, location_dest_id: destination, move_ids: moves }).db };
+            return { db: create(next, 'stock.picking', { picking_type: 'dropship', state: 'ready', ...(scheduled_date ? { scheduled_date } : {}), partner_id: r.dropship_partner_id, origin: r.name, sale_id: r.sale_id, purchase_id: r.id, company_id: r.company_id, location_id: source, location_dest_id: destination, move_ids: moves }).db };
           },
         },
         { label: 'Create Bill', when: (r) => r.state === 'purchase' && invoiceStatus(r, 'purchase') === 'to_invoice', run: (db, r) => invoiceFrom(db, r, 'in_invoice', 'purchase_id') },
