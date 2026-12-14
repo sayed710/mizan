@@ -8429,7 +8429,7 @@ Object.assign(accountingModels, {
       },
       method_progress_factor: { type: 'float', label: 'Degressive Factor' },
       method_mode: { type: 'selection', label: 'Based On', options: [['duration', 'Duration'], ['rate', 'Rate']] },
-      method_rate: { type: 'float', label: 'Rate' },
+      method_rate: { type: 'float', label: 'Rate', widget: 'percentage' },
       prorata_computation_type: { type: 'selection', label: 'Computation', options: [['none', 'No Prorata'], ['constant_periods', 'Constant Periods'], ['daily_computation', 'Based on days per period']] },
       prorata_date: { type: 'date', label: 'Prorata Date' },
       prorata: { type: 'boolean', label: 'Prorata Temporis' },

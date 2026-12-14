@@ -1,6 +1,6 @@
 import { read } from '../orm.js';
 import { priceFor } from './pricelist.js';
-import { convert, convertPrice, uomForLegacy } from './uom.js';
+import { convert, convertPrice, productLineUomId, uomForLegacy } from './uom.js';
 import { computeLineTaxes, lineUntaxed, mapTax, productTax, replaceTaxSnapshot, taxLabel, taxRepartitionLine, taxBreakdown, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { cashRound, documentCurrency, roundCurrency } from '../money.js';
 import { mixedDiscountFactor } from './terms.js';
@@ -283,7 +283,7 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     if (!['product_id', 'uom_id'].includes(key) && !(key === 'qty' && record?.pricelist_id)) return line;
     const product = read(db, 'product', line.product_id);
     const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-    const uom_id = line.uom_id || (priceField === 'cost' ? product?.uom_po_id ?? product?.uom_id : product?.uom_id);
+    const uom_id = line.uom_id || productLineUomId(db, product, priceField === 'cost');
     const qty = uom_id && stock ? convert(db, line.qty, uom_id, stock, { round: false }) : line.qty;
     const base = product?.[priceField] ?? 0;
     const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;

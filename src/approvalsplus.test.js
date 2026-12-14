@@ -171,7 +171,7 @@ test('purchase approval creates exactly one linked draft RFQ with mapped prices 
   assert.equal(po.state, 'draft');
   assert.equal(po.partner_id, 2);
   assert.ok(po.order_line.every((line) => line.id != null && line.purchase_line_key && line.purchase_method));
-  assert.deepEqual(po.order_line.map(({ id, purchase_line_key, purchase_method, ...line }) => line), [{ product_id: 1, qty: 2, price_unit: 95, tax: 14 }]);
+  assert.deepEqual(po.order_line.map(({ id, purchase_line_key, purchase_method, ...line }) => line), [{ product_id: 1, qty: 2, price_unit: 95, tax: 14, uom_id: search(done, 'uom.uom').find((u) => u.name === 'Units').id }]);
   assert.throws(() => approve(done, stale, 1), /pending approver/);
 });
 

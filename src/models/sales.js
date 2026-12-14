@@ -596,6 +596,10 @@ export function saleCustomerWarnings(db, order) {
   return warnings;
 }
 
+const withDoneQuantity = (vals) => (vals.move_ids
+  ? { ...vals, move_ids: vals.move_ids.map((l) => (l.quantity == null || l.quantity === '' ? { ...l, quantity: Number(l.qty) || 0 } : l)) }
+  : vals);
+
 export const salesModels = {
   'stock.picking': {
     label: 'Transfers',
@@ -626,6 +630,9 @@ export const salesModels = {
       },
     },
     defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
+    // A transfer becoming done records the done quantity on every move, so the Quantity column reads what was moved.
+    prepareCreate: (db, vals) => ({ db, vals: vals.state === 'done' ? withDoneQuantity(vals) : vals }),
+    prepareWrite: (db, vals, before) => ({ db, vals: vals.state === 'done' && before.state !== 'done' ? withDoneQuantity({ move_ids: before.move_ids, ...vals }) : vals }),
     protectDelete: (db, r) => {
       if (r.state === 'done') return 'Completed transfers cannot be deleted; create a return instead';
       if ((db.records['stock.picking'] ?? []).some((p) => p.move_orig_picking_id === r.id)) return 'Referenced transfers cannot be deleted';

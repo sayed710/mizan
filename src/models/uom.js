@@ -46,13 +46,21 @@ export function uomForLegacy(db, code) {
   return units(db).find((r) => r.name === names[code] && r.category_id === category?.id) ?? null;
 }
 
+/**
+ * The unit a document line starts in. A purchase line takes the product's purchase unit, then its stock unit
+ * (a legacy unit code included, so every bought product shows a unit); a sales line keeps only an explicit unit.
+ */
+export const productLineUomId = (db, product, purchase = false) => (purchase
+  ? product && (product.uom_po_id ?? product.uom_id ?? uomForLegacy(db, product.uom ?? 'unit')?.id ?? null)
+  : product?.uom_id ?? null);
+
 /** Convert an explicitly unit-bearing order line to stock units; legacy lines stay unchanged. */
 export function lineToStockQty(db, line, product) {
   const qty = finite(line.qty ?? 0, 'Quantity');
   if (!line.uom_id) return qty;
   const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   if (!stock) throw new Error('Set the product stock unit of measure before converting');
-  return convert(db, qty, line.uom_id, stock);
+  return line.uom_id === stock ? qty : convert(db, qty, line.uom_id, stock);
 }
 
 /** Fresh, seed-independent category specifications, with ratios in reference units. */

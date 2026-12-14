@@ -2729,7 +2729,7 @@ export const assetModels = {
       already_depreciated: { type: 'monetary', label: 'Depreciated at Import', readonly: readonlyWhenNotDraft },
       method: { type: 'selection', label: 'Method', options: [['linear', 'Straight Line'], ['degressive', 'Declining'], ['degressive_then_linear', 'Declining then Straight Line'], ['no_depreciation', 'No Depreciation']], readonly: (r) => Boolean(r?.model_id) || readonlyWhenNotDraft(r) },
       method_mode: { type: 'selection', label: 'Based On', options: [['duration', 'Duration'], ['rate', 'Rate']], readonly: readonlyWhenNotDraft },
-      method_rate: { type: 'float', label: 'Rate', readonly: readonlyWhenNotDraft },
+      method_rate: { type: 'float', label: 'Rate', widget: 'percentage', readonly: readonlyWhenNotDraft },
       method_number: { type: 'float', label: 'Duration', readonly: readonlyWhenNotDraft },
       method_period: { type: 'selection', label: 'Period', options: [['1', 'Months'], ['12', 'Years']], readonly: readonlyWhenNotDraft },
       method_progress_factor: { type: 'float', label: 'Declining Factor', readonly: readonlyWhenNotDraft },
