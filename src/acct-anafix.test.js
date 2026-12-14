@@ -36,3 +36,20 @@ test('the kept distribution drops plans the new product makes unavailable, so th
   const changed = lineOnchange({ qty: 1, price_unit: 0, analytic_distribution: { [first.id]: 60, [second.id]: 100, [`${first.id},${second.id}`]: 40 }, product_id: 5 }, 'product_id', db, bill);
   assert.deepEqual(changed.analytic_distribution, { [first.id]: 100 });
 });
+
+test('choosing a deferred product before its dates keeps the allocation instead of failing the edit', async () => {
+  const { search, write } = await import('./orm.js');
+  let db = seed();
+  const deferredExpense = create(db, 'account.account', { code: '132900', name: 'Test Deferred Expense', account_type: 'asset_current', company_id: 1 });
+  db = write(deferredExpense.db, 'res.company', 1, { deferred_expense_account_id: deferredExpense.id });
+  const productAccount = create(db, 'account.account', { code: '699911', name: 'Deferred Expense Product Account', account_type: 'expense', company_id: 1, is_deferred: true });
+  const product = create(productAccount.db, 'product', { name: 'Deferred Service', type: 'service', list_price: 100, cost: 100, property_account_expense_id: productAccount.id });
+  db = product.db;
+  const [first, second] = search(db, 'account.analytic.account');
+  // The second plan is unavailable on accounts starting 6999; the product's original account is known before its dates are.
+  db = write(db, 'account.analytic.plan', second.plan_id, { applicability_ids: [{ business_domain: 'bill', account_prefix: '6999', applicability: 'unavailable' }] });
+  const changed = lineOnchange({ qty: 1, price_unit: 0, analytic_distribution: { [first.id]: 100, [second.id]: 100 }, product_id: product.id }, 'product_id', db, bill);
+  assert.deepEqual(changed.analytic_distribution, { [first.id]: 100 }, 'the resolved original account still drops the plan its prefix makes unavailable');
+  const kept = lineOnchange({ qty: 1, price_unit: 0, analytic_distribution: { [first.id]: 100 }, product_id: product.id }, 'product_id', db, bill);
+  assert.deepEqual(kept.analytic_distribution, { [first.id]: 100 });
+});

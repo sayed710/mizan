@@ -2852,7 +2852,7 @@ const invoiceLineField = {
     }
     if (isDoc && ['product_id', 'account_id'].includes(key)) {
       // As in Odoo, a distribution model replaces the line's distribution; without one the line keeps its own, less plans the edit made unavailable.
-      return withTaxIds({ ...updated, analytic_distribution: defaultDistributionForLine(db, updated, moveWithJournal, availableDistribution(db, updated.analytic_distribution, updated, moveWithJournal)) });
+      return withTaxIds({ ...updated, analytic_distribution: defaultDistributionForLine(db, updated, moveWithJournal, () => availableDistribution(db, updated.analytic_distribution, updated, moveWithJournal)) });
     }
     if (isDoc && ['deferred_start_date', 'deferred_end_date'].includes(key)) {
       const prevLine = context?.previous ?? (context && !Array.isArray(context.invoice_line_ids) && (context.product_id || context.account_id) ? context : null) ?? (move?.invoice_line_ids?.find((l) => (line.line_id && l.line_id === line.line_id) || (line.id && l.id === line.id))) ?? null;
