@@ -6,6 +6,7 @@ import { vendorPrice } from './routes.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { documentCurrency, roundCurrency } from '../money.js';
 import { currentActor, employeeFor } from './actor.js';
+import { rateAt } from './currency.js';
 
 export { vendorPrice };
 
@@ -62,17 +63,24 @@ export function agreementLineSubtotal(line, db = null, record = null) {
  * Return a new order with matching vendor prices, preserving unmatched lines. A line of a blanket order's RFQ whose
  * product is on the agreement takes the agreement line's price, converted to the line's unit, ahead of any vendor
  * pricelist row (Odoo's purchase_requisition `_compute_price_unit_and_date_planned_and_name`: exact unit first,
- * then the product alone).
+ * then the product alone). Odoo copies the amount as it is because linking the agreement gives the RFQ the agreement's
+ * currency (`_onchange_requisition_id`); Mizan links without that onchange, so an RFQ in another currency gets the
+ * amount converted at the order date (the same amount when the currencies match, as in Odoo).
  */
 export function applyVendorPrices(db, order) {
   const req = order.requisition_id ? read(db, 'purchase.requisition', order.requisition_id) : null;
   const agreed = isBlanket(req) ? productLinesOf(req) : [];
+  const date = order.date_order || today();
+  const from = req?.currency_id ?? null;
+  const to = order.currency_id ?? null;
+  const inOrderCurrency = (amount) => (from === to ? amount : amount / rateAt(db, from, date, order.company_id ?? null) * rateAt(db, to, date, order.company_id ?? null));
   return { ...order, order_line: (order.order_line ?? []).map((l) => {
     const own = isDisplayLine(l) ? null : agreed.find((a) => a.product_id === l.product_id && a.uom_id === l.uom_id) ?? agreed.find((a) => a.product_id === l.product_id);
     if (own) {
-      const from = lineUnit(db, own);
-      const to = lineUnit(db, l);
-      return { ...l, price_unit: from && to && from !== to ? convertPrice(db, Number(own.price_unit), from, to) : Number(own.price_unit) };
+      const fromUnit = lineUnit(db, own);
+      const toUnit = lineUnit(db, l);
+      const price = fromUnit && toUnit && fromUnit !== toUnit ? convertPrice(db, Number(own.price_unit), fromUnit, toUnit) : Number(own.price_unit);
+      return { ...l, price_unit: inOrderCurrency(price) };
     }
     const price = vendorPrice(db, l.product_id, { partnerId: order.partner_id, qty: l.qty, date: order.date_order || today(), currencyId: order.currency_id, companyId: order.company_id, uomId: l.uom_id, requisitionId: order.requisition_id ?? null });
     return price ? { ...l, price_unit: price.price } : { ...l };
@@ -230,7 +238,8 @@ const supplierInfoPlan = (db, r) => {
     const vals = { partner_id: r.vendor_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null };
     if (Object.entries(vals).some(([k, v]) => (s[k] ?? null) !== v)) updates.push([s.id, vals]);
   }
-  return { updates, stale, missing: wanted.filter((l) => !kept.has(l.product_id)) };
+  // One row per product, priced from the line `byProduct` keeps, even when old data holds two lines for a product.
+  return { updates, stale, missing: [...byProduct.values()].filter((l) => !kept.has(l.product_id)) };
 };
 
 const syncSupplierInfo = (db, r) => {
@@ -258,12 +267,16 @@ const afterAgreementSave = (db, r) => {
 };
 
 /**
- * A stored agreement's vendor price rows and ordered quantities, brought in line with its lines exactly as a save does.
+ * A stored agreement's vendor price rows and ordered quantities, brought in line with its lines exactly as a save does,
+ * after the same line rules a save checks (it throws their message when the stored lines break them).
  * The upgrade uses it for blanket orders confirmed before agreements kept vendor price rows.
  */
 export const refreshAgreementVendorPrices = (db, id) => {
   const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === id);
-  return r ? afterAgreementSave(db, r) : db;
+  if (!r) return db;
+  const error = agreementGuard(db, r, r);
+  if (error) throw new Error(error);
+  return afterAgreementSave(db, r);
 };
 
 /** Line rules Odoo checks on save: a section or note has no product, a product line has one. */
@@ -284,17 +297,48 @@ const agreementGuard = (db, before, r) => {
 const purchase = salesModels['purchase.order'];
 const isBlanket = (r) => r?.type === 'blanket';
 
+/*
+ * A blanket order's vendor price row mirrors its line (Odoo writes the line's price, product and unit through to it),
+ * and sync checks that the two match on every agreement save. Mizan also checks it when the row itself is saved or
+ * deleted, so a pricelist edit cannot leave a rate the agreement does not hold: the fields the agreement sets are
+ * read-only on such a row (sequence, lead days, minimum quantity and dates stay editable, as in Odoo), and the row
+ * goes only when the agreement no longer wants it (line removed, agreement closed, cancelled or reset).
+ */
+const AGREEMENT_ROW_FIELDS = ['partner_id', 'product_id', 'price', 'currency_id', 'uom_id', 'purchase_requisition_id'];
+const AGREEMENT_ROW_ERROR = 'This vendor price comes from a blanket order; change the line on the purchase agreement instead.';
+const ownedRow = (r) => !!r?.purchase_requisition_id;
+const storedAgreement = (db, id) => (db.records['purchase.requisition'] ?? []).find((x) => x.id === id) ?? null;
+const agreementRowGuard = (db, before, after) => {
+  if (!ownedRow(before) && !ownedRow(after)) return null;
+  if (before && AGREEMENT_ROW_FIELDS.every((k) => (before[k] ?? null) === (after[k] ?? null))) return null;
+  if (before && (before.purchase_requisition_id ?? null) !== (after.purchase_requisition_id ?? null)) return AGREEMENT_ROW_ERROR;
+  const r = storedAgreement(db, after.purchase_requisition_id);
+  const line = r && r.type === 'blanket' && r.state === 'ongoing' && r.vendor_id
+    ? productLinesOf(r).filter((l) => l.product_id === after.product_id && Number(l.price_unit) > 0).at(-1) : null;
+  if (!line) return AGREEMENT_ROW_ERROR;
+  const expected = { partner_id: r.vendor_id, product_id: line.product_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null };
+  return Object.entries(expected).every(([k, v]) => (after[k] ?? null) === v) ? null : AGREEMENT_ROW_ERROR;
+};
+/** A row may go only when the agreement, as it stands after the delete, no longer wants a row for its product. */
+const agreementRowDelete = (db, row, finalDb) => {
+  if (!ownedRow(row)) return null;
+  const state = finalDb ?? { ...db, records: { ...db.records, 'product.supplierinfo': (db.records['product.supplierinfo'] ?? []).filter((s) => s.id !== row.id) } };
+  const r = storedAgreement(state, row.purchase_requisition_id);
+  return r && supplierInfoPlan(state, r).missing.some((l) => l.product_id === row.product_id) ? AGREEMENT_ROW_ERROR : null;
+};
+const ownedReadonly = (r) => ownedRow(r);
+
 export const purchasePlusModels = {
   'product.supplierinfo': {
     label: 'Vendor Pricelists',
     fields: {
-      partner_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor', required: true },
-      product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true },
+      partner_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor', required: true, readonly: ownedReadonly },
+      product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true, readonly: ownedReadonly },
       min_qty: { type: 'float', label: 'Minimum Quantity' },
-      price: { type: 'monetary', label: 'Price', required: true },
+      price: { type: 'monetary', label: 'Price', required: true, readonly: ownedReadonly },
       currency: { type: 'char', label: 'Currency' },
-      currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency' },
-      uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure' },
+      currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', readonly: ownedReadonly },
+      uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure', readonly: ownedReadonly },
       delay: { type: 'integer', label: 'Lead Days' },
       date_start: { type: 'date', label: 'Start Date' },
       date_end: { type: 'date', label: 'End Date' },
@@ -303,6 +347,8 @@ export const purchasePlusModels = {
       purchase_requisition_id: { type: 'many2one', relation: 'purchase.requisition', label: 'Agreement', readonly: true },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
+    guard: (db, before, after) => agreementRowGuard(db, before, after),
+    protectDelete: (db, row, finalDb) => agreementRowDelete(db, row, finalDb),
     list: ['partner_id', 'product_id', 'min_qty', 'price', 'currency_id', 'delay', 'date_start', 'date_end', 'sequence', 'purchase_requisition_id'],
     form: { title: 'product_id', groups: [['partner_id', 'product_id'], ['min_qty', 'uom_id', 'price', 'currency_id', 'delay'], ['date_start', 'date_end', 'sequence', 'purchase_requisition_id']] },
   },
@@ -348,7 +394,9 @@ export const purchasePlusModels = {
     protectDelete: (db, r) => (['draft', 'cancel'].includes(r.state) ? null : 'You can only delete draft or cancelled requisitions.'),
     // Odoo's purchase.order.requisition_id has no ondelete, so it is set null: deleting a draft or cancelled agreement
     // keeps its quotations, confirmed ones included, and only removes their link.
-    onUnlink: (db, r) => orders(db, r.id).reduce((acc, p) => write(acc, 'purchase.order', p.id, { requisition_id: null }), db),
+    // Every stored quotation, archived or in another company included: the reference check reads storage, so a
+    // quotation the default search hides would otherwise keep the link and block the delete.
+    onUnlink: (db, r) => (db.records['purchase.order'] ?? []).filter((p) => p.requisition_id === r.id).reduce((acc, p) => write(acc, 'purchase.order', p.id, { requisition_id: null }), db),
     searchFields: ['name', 'reference', 'vendor_id'],
     filters: [
       [{ id: 'my_agreements', label: 'My Agreements', fn: (r, db) => Boolean(r.user_id) && r.user_id === currentEmployeeId(db) }],

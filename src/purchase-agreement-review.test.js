@@ -59,11 +59,18 @@ test('replenishment buys on the blanket order whose vendor price wins: linked RF
   db = run(db, PO, linked.id, 'Confirm Order').db;
   assert.deepEqual(remainingQty(db, req.id).map((l) => [l.qty_ordered, l.remaining]), [[8, 2]]);
 
-  // More than the remaining quantity on a new linked RFQ cannot be confirmed.
+  // A demand the agreement can no longer cover goes to the next eligible vendor instead (vendor 3's plain row).
   db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 5 });
   db = orderOrderpoints(db, [op.id]);
+  assert.equal(search(db, PO).filter((o) => o.requisition_id === req.id && o.state === 'draft').length, 0);
+  const fallback = search(db, PO).find((o) => o.origin === 'Replenishment' && o.partner_id === 3 && o.state === 'draft');
+  assert.deepEqual([fallback.requisition_id ?? null, ...fallback.order_line.map((l) => [l.qty, l.price_unit])], [null, [5, 40]]);
+  // A demand it still covers is linked, and raising that RFQ above the remaining quantity afterwards cannot be confirmed.
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 2 });
+  db = orderOrderpoints(db, [op.id]);
   const second = search(db, PO).find((o) => o.requisition_id === req.id && o.state === 'draft');
-  assert.equal(second.order_line[0].qty, 5);
+  assert.equal(second.order_line[0].qty, 2);
+  db = write(db, PO, second.id, { order_line: second.order_line.map((l) => ({ ...l, qty: 5 })) });
   assert.throws(() => run(db, PO, second.id, 'Confirm Order'), /remaining quantity/);
 });
 
@@ -160,7 +167,8 @@ test('vendor prices stay with the merged agreement: a concurrent add-line and cl
   assert.throws(() => applyDiff(afterAdd, closeDiff, { isAdmin: true }), /no longer match its lines/);
   const afterClose = applyDiff(base, closeDiff, { isAdmin: true });
   assert.equal(agreementSupplierInfos(afterClose, req.id).length, 0);
-  assert.throws(() => applyDiff(afterClose, addDiff, { isAdmin: true }), /no longer match its lines/);
+  // The added line's new row is refused by the row's own check before the agreement's.
+  assert.throws(() => applyDiff(afterClose, addDiff, { isAdmin: true }), /no longer match its lines|comes from a blanket order/);
   // Saves that agree with the stored agreement still go through.
   assert.equal(read(applyDiff(afterAdd, diffDb(afterAdd, closeRequisition(afterAdd, req.id)), { isAdmin: true }), REQ, req.id).state, 'done');
 });

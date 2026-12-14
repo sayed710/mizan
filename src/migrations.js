@@ -3063,7 +3063,14 @@ function migratePurchaseAgreementVendorPrices(db) {
   let next = agreements.some((r) => r.active === undefined)
     ? { ...db, records: { ...db.records, 'purchase.requisition': agreements.map((r) => (r.active === undefined ? { ...r, active: true } : r)) } }
     : db;
-  for (const { id } of agreements.filter((r) => r.type === 'blanket' && r.state === 'ongoing')) {
+  const ongoing = agreements.filter((r) => r.type === 'blanket' && r.state === 'ongoing');
+  // New rows take ids from the counter, which startup repairs only after migrating: lift a missing or lagging one to
+  // the highest stored row first, so no new row can reuse (and overwrite) an existing vendor price's id.
+  const rows = next.records['product.supplierinfo'] ?? [];
+  const top = rows.reduce((max, s) => (s.id > max ? s.id : max), 0);
+  const counter = next.seq?.['product.supplierinfo'];
+  if (ongoing.length && (!Number.isSafeInteger(counter) || counter < top)) next = { ...next, seq: { ...next.seq, 'product.supplierinfo': top } };
+  for (const { id } of ongoing) {
     const before = next;
     try {
       next = refreshAgreementVendorPrices(before, id);

@@ -1,0 +1,227 @@
+// Purchase agreements (Qodo review round on PR #414): upgrade id safety, replenishment eligibility (company, unit,
+// dates, remaining quantity), agreement currency on linked quotes, vendor price rows owned by an agreement, and
+// deleting an agreement whose quotation storage hides from the default search.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { create, read, search, write, unlink } from './orm.js';
+import { applyDiff, diffDb } from './sync.js';
+import { seed } from './seed.js';
+import { models } from './models/index.js';
+import { ensureMainWarehouse } from './models/warehouse.js';
+import { orderOrderpoints } from './models/orderpoint.js';
+import { agreementSupplierInfos, cancelRequisition, closeRequisition, confirmRequisition, newQuotationFromRequisition } from './models/purchaseplus.js';
+import { MIGRATIONS } from './migrations.js';
+
+const REQ = 'purchase.requisition';
+const PO = 'purchase.order';
+const INFO = 'product.supplierinfo';
+const OP = 'stock.warehouse.orderpoint';
+const up = (db) => MIGRATIONS.find((m) => m.version === 108).up(db);
+const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id));
+const unitId = (db, name) => search(db, 'uom.uom').find((u) => u.name === name).id;
+const blanket = (db, vals = {}) => create(db, REQ, { type: 'blanket', vendor_id: 2, date_start: '2026-01-01', date_end: '2099-12-31', line_ids: [{ product_id: 1, product_qty: 10, price_unit: 25 }], ...vals });
+const stored = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
+const upgradeNotes = (db, id) => db.messages.filter((m) => m.model === REQ && m.res_id === id && m.kind === 'note' && m.body.startsWith('Upgrade: could not publish'));
+
+/** Old data: no agreement rows, `schema_version` 107. */
+const legacy = (db) => ({ ...db, schema_version: 107, records: { ...db.records, [INFO]: (db.records[INFO] ?? []).filter((s) => !s.purchase_requisition_id) } });
+
+/** A warehouse, a goods product, vendor 3's plain row at 40 and a manual buy rule for that product. */
+function replenishable(vals = {}) {
+  let db = ensureMainWarehouse(seed());
+  const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const p = create(db, 'product', { name: 'Guarded part', type: 'goods', cost: 9, ...vals });
+  db = create(p.db, INFO, { partner_id: 3, product_id: p.id, price: 40 }).db;
+  const op = create(db, OP, { product_id: p.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  return { db: op.db, product: p.id, op: op.id };
+}
+const replenishFor = (db, op, qty) => orderOrderpoints(write(db, OP, op, { qty_to_order_manual: qty }), [op]);
+const draftsOf = (db, product) => search(db, PO).filter((o) => o.state === 'draft' && o.origin === 'Replenishment' && (o.order_line ?? []).some((l) => l.product_id === product));
+
+test('migration 108 lifts a missing or lagging vendor price counter, so no existing row is overwritten', () => {
+  let db = seed();
+  db = create(db, INFO, { partner_id: 3, product_id: 1, price: 11 }).db;
+  db = create(db, INFO, { partner_id: 3, product_id: 1, price: 12, min_qty: 5 }).db;
+  const req = blanket(db);
+  db = confirmRequisition(req.db, req.id);
+  const old = legacy(db);
+  const plain = old.records[INFO];
+  assert.ok(plain.length >= 2);
+  for (const seq of [undefined, 0, 1, 'x']) {
+    const broken = { ...old, seq: { ...old.seq, [INFO]: seq } };
+    if (seq === undefined) delete broken.seq[INFO];
+    const migrated = up(broken);
+    const rows = migrated.records[INFO];
+    assert.equal(new Set(rows.map((s) => s.id)).size, rows.length, `counter ${seq}: ids stay unique`);
+    for (const row of plain) assert.deepEqual(stored(migrated, INFO, row.id), row, `counter ${seq}: row ${row.id} survives`);
+    assert.deepEqual(agreementSupplierInfos(migrated, req.id).map((s) => [s.product_id, s.price]), [[1, 25]]);
+    assert.ok(agreementSupplierInfos(migrated, req.id)[0].id > Math.max(...plain.map((s) => s.id)));
+    assert.equal(migrated.seq[INFO], Math.max(...rows.map((s) => s.id)));
+  }
+  // A counter already ahead of the rows (rows deleted since) is kept.
+  const ahead = up({ ...old, seq: { ...old.seq, [INFO]: 50 } });
+  assert.equal(agreementSupplierInfos(ahead, req.id)[0].id, 51);
+});
+
+test('migration 108 checks the save rules even when no ordered quantity needs a refresh: one note, no rows', () => {
+  let db = seed();
+  const kg = unitId(db, 'kg');
+  // A line in a unit of another category than the product's, and an agreement holding two lines for one product.
+  const badUnit = blanket(db);
+  db = confirmRequisition(badUnit.db, badUnit.id);
+  const twice = blanket(db);
+  db = confirmRequisition(twice.db, twice.id);
+  const old = legacy(db);
+  const broken = { ...old, records: { ...old.records, [REQ]: old.records[REQ].map((r) => {
+    if (r.id === badUnit.id) return { ...r, line_ids: r.line_ids.map((l) => ({ ...l, uom_id: kg })) };
+    if (r.id === twice.id) return { ...r, line_ids: [...r.line_ids, { product_id: 1, product_qty: 2, price_unit: 5, qty_ordered: 0 }] };
+    return r;
+  }) } };
+  // The stored ordered quantities are already right, so refreshing them writes nothing.
+  assert.ok(broken.records[REQ].every((r) => r.line_ids.every((l) => Number(l.qty_ordered ?? 0) === 0)));
+  const migrated = up(broken);
+  assert.equal(upgradeNotes(migrated, badUnit.id).length, 1);
+  assert.match(upgradeNotes(migrated, badUnit.id)[0].body, /same category/);
+  assert.equal(upgradeNotes(migrated, twice.id).length, 1);
+  assert.match(upgradeNotes(migrated, twice.id)[0].body, /one agreement line per product/);
+  assert.deepEqual([agreementSupplierInfos(migrated, badUnit.id), agreementSupplierInfos(migrated, twice.id)], [[], []], 'nothing published, no duplicate rows');
+  assert.equal(up(migrated), migrated, 'the notes are not repeated');
+});
+
+test("replenishment ignores another company's cheaper blanket order", () => {
+  const { db: base, product, op } = replenishable();
+  const other = create(base, 'res.company', { name: 'PKG6 Other Co' });
+  const req = blanket(other.db, { company_id: other.id, line_ids: [{ product_id: product, product_qty: 100, price_unit: 1 }] });
+  let db = confirmRequisition(req.db, req.id);
+  assert.equal(agreementSupplierInfos(db, req.id)[0].company_id, other.id);
+  db = replenishFor(db, op, 5);
+  const [rfq] = draftsOf(db, product);
+  assert.deepEqual([rfq.partner_id, rfq.requisition_id ?? null, rfq.company_id, rfq.order_line[0].price_unit], [3, null, 1, 40]);
+  assert.equal(search(db, PO).filter((o) => o.requisition_id === req.id).length, 0);
+  assert.equal(read(db, REQ, req.id).purchase_ids.length, 0, "the other company's agreement counts nothing");
+});
+
+test('replenishment prices a unitless stock-unit line per stock unit, for blanket and plain vendor rows', () => {
+  const seeded = seed();
+  const units = unitId(seeded, 'Units');
+  const dozens = unitId(seeded, 'Dozens');
+  // Stocked individually, bought by the dozen.
+  const { db: base, product, op } = replenishable({ uom_id: units, uom_po_id: dozens });
+  // Rows rank by their own price (as Odoo's `_select_seller`), so vendor 3's plain row is made dearer here.
+  const plainRow = search(base, INFO).find((s) => s.product_id === product);
+  const req = blanket(write(base, INFO, plainRow.id, { price: 500 }), { line_ids: [{ product_id: product, product_qty: 4, uom_id: dozens, price_unit: 120 }] });
+  let db = confirmRequisition(req.db, req.id);
+  db = replenishFor(db, op, 24);
+  const [linked] = draftsOf(db, product);
+  assert.equal(linked.requisition_id, req.id);
+  assert.deepEqual(linked.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit]), [[null, 24, 10]], '120 a dozen is 10 a unit');
+  // Rerunning updates the same line, still per unit; the agreement still covers 36 of its 48 units.
+  db = replenishFor(db, op, 36);
+  assert.deepEqual(read(db, PO, linked.id).order_line.map((l) => [l.qty, l.price_unit]), [[36, 10]]);
+  db = run(db, PO, linked.id, 'Confirm Order').db;
+  assert.equal(read(db, REQ, req.id).line_ids[0].qty_ordered, 3, '36 units are 3 dozens');
+
+  // A plain vendor row priced per dozen, on an appended line of an open replenishment RFQ.
+  let plain = create(replenishable({ uom_id: units, uom_po_id: dozens }).db, 'product', { name: 'Second part', type: 'goods', uom_id: units, uom_po_id: dozens });
+  const second = plain.id;
+  plain = create(plain.db, INFO, { partner_id: 3, product_id: second, price: 60, uom_id: dozens }).db;
+  const wh = search(plain, 'stock.warehouse').find((w) => w.code === 'WH');
+  const op2 = create(plain, OP, { product_id: second, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const firstOp = search(op2.db, OP).find((o) => o.product_id !== second).id;
+  plain = replenishFor(op2.db, firstOp, 6);
+  plain = replenishFor(plain, op2.id, 12);
+  const [rfq] = draftsOf(plain, second);
+  assert.deepEqual(rfq.order_line.find((l) => l.product_id === second).price_unit, 5, '60 a dozen is 5 a unit on an appended line');
+});
+
+test('replenishment skips a blanket order past its end date, but uses one that has not started yet (as Odoo)', () => {
+  const { db: base, product, op } = replenishable();
+  const ended = blanket(base, { date_start: '2020-01-01', date_end: '2020-12-31', line_ids: [{ product_id: product, product_qty: 100, price_unit: 2 }] });
+  let db = confirmRequisition(ended.db, ended.id);
+  db = replenishFor(db, op, 5);
+  const [fallback] = draftsOf(db, product);
+  assert.deepEqual([fallback.partner_id, fallback.requisition_id ?? null, fallback.order_line[0].price_unit], [3, null, 40]);
+
+  const { db: base2, product: p2, op: op2 } = replenishable();
+  const future = blanket(base2, { date_start: '2099-01-01', date_end: '2099-12-31', line_ids: [{ product_id: p2, product_qty: 100, price_unit: 2 }] });
+  let db2 = confirmRequisition(future.db, future.id);
+  db2 = replenishFor(db2, op2, 5);
+  const [linked] = draftsOf(db2, p2);
+  // Odoo's agreement rows carry no dates (`_create_supplier_info`), so an agreement not started yet still wins.
+  assert.deepEqual([linked.partner_id, linked.requisition_id, linked.order_line[0].price_unit], [2, future.id, 2]);
+});
+
+test("applying vendor prices converts a blanket price into the quotation's currency", () => {
+  let db = seed();
+  const eur = create(db, 'res.currency', { name: 'PKG6-CUR', rate_ids: [{ date: '2020-01-01', rate: 0.5 }] });
+  const req = blanket(eur.db, { currency_id: eur.id, line_ids: [{ product_id: 1, product_qty: 10, price_unit: 40 }] });
+  db = confirmRequisition(req.db, req.id);
+  // A company-currency quotation linked by hand, and the agreement's own quotation in its currency.
+  const manual = create(db, PO, { partner_id: 2, requisition_id: req.id, order_line: [{ product_id: 1, qty: 2, price_unit: 0, tax: 0 }] });
+  const applied = run(manual.db, PO, manual.id, 'Apply Vendor Prices').db;
+  assert.equal(read(applied, PO, manual.id).currency_id ?? null, null);
+  assert.equal(read(applied, PO, manual.id).order_line[0].price_unit, 80, '40 at 0.5 to the company currency');
+  const own = newQuotationFromRequisition(applied, req.id);
+  const ownApplied = run(own.db, PO, own.id, 'Apply Vendor Prices').db;
+  assert.equal(read(ownApplied, PO, own.id).order_line[0].price_unit, 40, 'same currency: the amount as it is, as Odoo copies it');
+  const server = applyDiff(db, diffDb(db, ownApplied), { isAdmin: true });
+  assert.equal(read(server, PO, manual.id).order_line[0].price_unit, 80);
+  // The linked quotation confirms at the converted price.
+  const confirmed = run(applied, PO, manual.id, 'Confirm Order').db;
+  assert.equal(read(confirmed, PO, manual.id).state, 'purchase');
+});
+
+test("a blanket order's vendor price rows change only through the agreement, locally and through sync", () => {
+  let db = seed();
+  const plainRow = create(db, INFO, { partner_id: 3, product_id: 1, price: 30 });
+  const req = blanket(plainRow.db);
+  db = confirmRequisition(req.db, req.id);
+  const [row] = agreementSupplierInfos(db, req.id);
+  const fields = models[INFO].fields;
+  assert.deepEqual(['partner_id', 'product_id', 'price', 'currency_id', 'uom_id'].map((k) => fields[k].readonly(row)), [true, true, true, true, true]);
+  assert.equal(fields.price.readonly(read(db, INFO, plainRow.id)), false, 'other rows stay editable');
+
+  // Direct edits of what the agreement sets, and deleting a row it still wants, are refused.
+  assert.throws(() => write(db, INFO, row.id, { price: 1 }), /comes from a blanket order/);
+  assert.throws(() => write(db, INFO, row.id, { purchase_requisition_id: null }), /comes from a blanket order/);
+  assert.throws(() => unlink(db, INFO, [row.id]), /comes from a blanket order/);
+  assert.throws(() => create(db, INFO, { partner_id: 2, product_id: 1, price: 3, purchase_requisition_id: req.id }), /comes from a blanket order/);
+  // Fields the agreement does not set stay editable.
+  assert.equal(read(write(db, INFO, row.id, { sequence: 1, delay: 4 }), INFO, row.id).delay, 4);
+  // The same through sync.
+  const edited = { ...stored(db, INFO, row.id), price: 1 };
+  assert.throws(() => applyDiff(db, { upserts: { [INFO]: [edited] } }, { isAdmin: true }), /comes from a blanket order/);
+  assert.throws(() => applyDiff(db, { deletes: { [INFO]: [row.id] } }, { isAdmin: true }), /comes from a blanket order/);
+
+  // Agreement saves still carry the row along, locally and through sync: new price, then closure removes it.
+  const repriced = write(db, REQ, req.id, { line_ids: [{ ...read(db, REQ, req.id).line_ids[0], price_unit: 22 }] });
+  assert.equal(agreementSupplierInfos(repriced, req.id)[0].price, 22);
+  const server = applyDiff(db, diffDb(db, repriced), { isAdmin: true });
+  assert.equal(agreementSupplierInfos(server, req.id)[0].price, 22);
+  const closed = closeRequisition(repriced, req.id);
+  assert.deepEqual(agreementSupplierInfos(closed, req.id), []);
+  assert.deepEqual(agreementSupplierInfos(applyDiff(server, diffDb(repriced, closed), { isAdmin: true }), req.id), []);
+  // Removing a line drops its row too.
+  const extra = create(db, 'product', { name: 'Second line', type: 'goods' });
+  const twoLines = write(extra.db, REQ, req.id, { line_ids: [...read(extra.db, REQ, req.id).line_ids, { product_id: extra.id, product_qty: 1, price_unit: 3 }] });
+  const oneLine = write(twoLines, REQ, req.id, { line_ids: read(twoLines, REQ, req.id).line_ids.slice(0, 1) });
+  assert.deepEqual(agreementSupplierInfos(oneLine, req.id).map((s) => s.product_id), [1]);
+  assert.deepEqual(agreementSupplierInfos(applyDiff(twoLines, diffDb(twoLines, oneLine), { isAdmin: true }), req.id).map((s) => s.product_id), [1]);
+});
+
+test('deleting an agreement clears the link of a quotation the default search hides, locally and through sync', () => {
+  let db = seed();
+  const req = blanket(db);
+  db = confirmRequisition(req.db, req.id);
+  const quote = newQuotationFromRequisition(db, req.id);
+  db = cancelRequisition(quote.db, req.id);
+  // A quotation archived in storage (as stored data can hold it) still references the agreement there.
+  db = { ...db, records: { ...db.records, [PO]: db.records[PO].map((p) => (p.id === quote.id ? { ...p, active: false } : p)) } };
+  assert.equal(search(db, PO).some((p) => p.id === quote.id), false);
+  const deleted = unlink(db, REQ, [req.id]);
+  assert.equal(read(deleted, REQ, req.id) ?? null, null);
+  assert.deepEqual([stored(deleted, PO, quote.id).requisition_id ?? null, stored(deleted, PO, quote.id).state], [null, 'cancel'], 'the quotation stays, unlinked');
+  const server = applyDiff(db, diffDb(db, deleted), { isAdmin: true });
+  assert.equal(read(server, REQ, req.id) ?? null, null);
+  assert.equal(stored(server, PO, quote.id).requisition_id ?? null, null);
+});

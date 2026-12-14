@@ -2631,6 +2631,7 @@ const ar = {
   'Cancelled by the agreement associated to this quotation.': 'أُلغي بواسطة الاتفاقية المرتبطة بعرض السعر هذا.',
   "The unit of a purchase agreement line must be in the same category as the product's unit.": 'يجب أن تكون وحدة بند اتفاقية الشراء من نفس فئة وحدة المنتج.',
   'The vendor prices of this agreement no longer match its lines; reload the agreement and try again.': 'أسعار المورد لهذه الاتفاقية لم تعد مطابقة لبنودها؛ أعد تحميل الاتفاقية وحاول مرة أخرى.',
+  'This vendor price comes from a blanket order; change the line on the purchase agreement instead.': 'سعر المورد هذا مصدره أمر شامل؛ عدّل البند في اتفاقية الشراء بدلاً من ذلك.',
   'Price Difference': 'فرق السعر', Revaluation: 'إعادة التقييم', 'Landed Cost': 'تكلفة الوصول',
   'Theoretical Quantity': 'الكمية النظرية', Reward: 'المكافأة', 'Parent Menu': 'القائمة الأم', 'Permanent (301)': 'دائم (301)',
   'Temporary (302)': 'مؤقت (302)', Features: 'المميزات', Dynamic: 'ديناميكي', 'Inner Content': 'المحتوى الداخلي', Hidden: 'مخفي',

@@ -93,11 +93,15 @@ export function procure(db, order) {
 //   rule does, so its confirmation is checked against the blanket's remaining quantity.
 // Rows rank together by sequence then price; an agreement row gets no priority here, as in Odoo's `_select_seller`.
 // A linked blanket RFQ takes the agreement line's own price instead (see applyVendorPrices).
-export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId } = {}) {
+// `companyId` keeps only rows of that company or of none (Odoo's `_get_filtered_supplier`); `accept` lets a caller
+// drop further rows (replenishment drops blanket orders that cannot serve the demand, see blanketCanServe).
+export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId, accept = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
+    && (!companyId || !s.company_id || s.company_id === companyId)
     && (requisitionId === undefined || !s.purchase_requisition_id || s.purchase_requisition_id === requisitionId)
+    && (!accept || accept(s))
     && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
@@ -109,6 +113,34 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
   const unitPrice = info.uom_id && orderUnit ? convertPrice(db, info.price, info.uom_id, orderUnit) : Number(info.price);
   const price = unitPrice / rateAt(db, sourceCurrency, date, companyId) * rateAt(db, currencyId, date, companyId);
   return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id, ...(info.purchase_requisition_id ? { requisition_id: info.purchase_requisition_id } : {}) };
+}
+
+/**
+ * Whether a blanket order's vendor price can serve a replenishment of `qty` of a product (in `uomId`; none: the stock
+ * unit) on `date`. Mizan rules, not Odoo's (Odoo 20 has neither the expiry job nor the remaining-quantity check on
+ * confirmation): the agreement must belong to `companyId`, must not be past its end date (blanketExpiryCheck closes it
+ * then), and must still have that much left, or confirming the RFQ would be refused. An agreement that has not started
+ * yet still serves, as in Odoo, whose agreement rows carry no dates (`_create_supplier_info`). The remaining quantity
+ * is counted as purchaseplus.js `remainingQty` does (which imports this module, so it cannot be reused here).
+ */
+export function blanketCanServe(db, requisitionId, productId, qty, { uomId = null, date = today(), companyId = null } = {}) {
+  const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === requisitionId);
+  if (!r || r.type !== 'blanket' || r.state !== 'ongoing') return false;
+  if (companyId && (r.company_id ?? 1) !== companyId) return false;
+  if (r.date_end && r.date_end < date) return false;
+  const line = (r.line_ids ?? []).find((l) => !l.display_type && l.product_id === productId);
+  if (!line) return false;
+  const product = read(db, 'product', productId);
+  const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id ?? null;
+  const lineUnit = line.uom_id ?? stock;
+  const inLineUnit = (q, unit) => {
+    const from = unit ?? stock;
+    return from && lineUnit && from !== lineUnit ? convert(db, Number(q || 0), from, lineUnit, { round: false }) : Number(q || 0);
+  };
+  const ordered = search(db, 'purchase.order').filter((p) => p.requisition_id === r.id && p.state === 'purchase')
+    .flatMap((p) => p.order_line ?? []).filter((l) => l.product_id === productId)
+    .reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
+  return inLineUnit(qty, uomId) <= Number(line.product_qty || 0) - ordered + 1e-9;
 }
 
 /**

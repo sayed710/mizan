@@ -1,7 +1,8 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { vendorPrice } from './routes.js';
+import { blanketCanServe, vendorPrice } from './routes.js';
+import { uomForLegacy } from './uom.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -148,13 +149,19 @@ export function orderOrderpoints(db, ids) {
       }).db;
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
+      const companyId = op.company_id ?? 1;
+      // Replenishment lines carry no unit: their quantity is in the product's stock unit, so every price is taken in it.
+      const stockUnit = prod?.uom_id ?? uomForLegacy(next, prod?.uom ?? 'unit')?.id ?? null;
+      // Only this company's rows compete (Odoo's `_get_filtered_supplier`), and a blanket order competes only while it
+      // can serve the demand (blanketCanServe); otherwise the next eligible vendor wins.
+      const serves = (s) => !s.purchase_requisition_id || blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId });
+      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && (!s.company_id || s.company_id === companyId));
       let bestQty = qty;
-      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
+      let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
         const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
         bestQty = Math.max(qty, minSupp);
-        best = vendorPrice(next, op.product_id, { qty: bestQty, companyId: op.company_id });
+        best = vendorPrice(next, op.product_id, { qty: bestQty, companyId, uomId: stockUnit, accept: serves });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor
@@ -164,7 +171,7 @@ export function orderOrderpoints(db, ids) {
       const requisition = best?.requisition_id ? read(next, 'purchase.requisition', best.requisition_id) : null;
       const requisitionId = requisition?.id ?? null;
       const priceUnit = requisition
-        ? vendorPrice(next, op.product_id, { partnerId: vendor, qty: bestQty, companyId: op.company_id, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? best.price
+        ? vendorPrice(next, op.product_id, { partnerId: vendor, qty: bestQty, companyId, uomId: stockUnit, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? best.price
         : best?.price ?? (Number(prod?.cost) || 0);
       const tax = productTax(next, prod, 'purchase', null, op.company_id ?? 1) ?? { tax: 0 };
 
@@ -180,10 +187,10 @@ export function orderOrderpoints(db, ids) {
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
           const newQty = qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today(), requisitionId })?.price ?? line.price_unit;
+          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id ?? stockUnit, date: existingRfq.date_order || today(), requisitionId })?.price ?? line.price_unit;
           lines[lineIdx] = { ...line, qty: newQty, price_unit: newPrice };
         } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today(), requisitionId })?.price ?? priceUnit;
+          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: stockUnit, date: existingRfq.date_order || today(), requisitionId })?.price ?? priceUnit;
           lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...tax });
         }
         const vals = {
