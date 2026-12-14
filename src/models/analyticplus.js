@@ -600,6 +600,21 @@ function budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodF
   };
 }
 
+/**
+ * Whether an analytic item counts toward a budget's achieved amount. An Expense or Revenue budget leaves out the
+ * balance sheet items of journal entries, so the counterpart of an accrual entry, which carries the expense's
+ * analytic distribution as in Odoo 20 (purchase/wizard/accrued_orders.py 'Accrued total'), does not cancel the
+ * accrued expense while the entry stands. Odoo's budget report reads an Expense budget from expense accounts and a
+ * Revenue budget from income accounts, and a "Both" budget from every item; Mizan applies that only to journal
+ * entries: invoice and bill lines keep counting on the account they post to, because Mizan posts perpetually valued
+ * goods bills to the Stock Interim account and those bills are the purchase cost a project budget follows.
+ */
+function budgetCountsItem(db, budget, item) {
+  if (budget.budget_type === 'both' || item.general_account == null || !item.move_id) return true;
+  const account = read(db, 'account.account', item.general_account);
+  return !account || isIncomeOrExpenseAccount(account) || read(db, 'account.move', item.move_id)?.move_type !== 'entry';
+}
+
 /** Report budget line planned, actual, committed, variance and achievement on one [from, to] period basis. */
 export function budgetReport(db, budgetId, atDate = today(), { period = {}, company_id: selectedCompanyId = null, analyticAccountIds = null } = {}) {
   const budget = read(db, 'account.budget', budgetId);
@@ -633,7 +648,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     if (line.account_id && !targetAccount) throw new Error('Budget account not found');
     const analytic_lines = line.analytic_account_id
       ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, general_account: line.general_account, posted_only: true })
-          .filter((item) => !targetAccount || item.general_account === targetAccount.id)
+          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && budgetCountsItem(db, budget, item))
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing

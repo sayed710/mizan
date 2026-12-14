@@ -5,7 +5,7 @@ import { today } from './common.js';
 import { rateAt } from './currency.js';
 import { billControlModels } from './billcontrol.js';
 import { purchaseLineId } from './purchase-links.js';
-import { accrualWizardSpec, createAccrualEntry, hasAccrualRows } from './purchase-accrual.js';
+import { accrualWizardSpec, createAccrualEntry, hasAccrualRows, receivedManually } from './purchase-accrual.js';
 
 /** Bills and refunds of an order (Odoo `invoice_ids`): linked by the order itself or by one of its lines. */
 export function orderBills(db, order) {
@@ -35,6 +35,27 @@ function convertCost(line, key, db, record) {
   return rate === 1 ? line : { ...line, price_unit: (Number(line.price_unit) || 0) * rate };
 }
 
+/**
+ * Server-side rule of the Received cell (Odoo 20 purchase_views.xml: `qty_received` is shown once the order is
+ * confirmed and is readonly unless `qty_received_method == 'manual'`): a service line's received quantity is
+ * recorded by hand, only on a confirmed order and never below zero. Goods lines are filled by their receipts, which
+ * write the same field, so they are not checked here; the form never offers them for editing.
+ */
+export function receivedQtyError(db, before, after) {
+  if (!before) return null;
+  const previous = before.order_line ?? [];
+  const byId = new Map(previous.filter((l) => l.id != null).map((l) => [l.id, l]));
+  for (const [index, line] of (after.order_line ?? []).entries()) {
+    if (!receivedManually(db, line)) continue;
+    const old = line.id != null && byId.size ? byId.get(line.id) : previous[index];
+    const qty = Number(line.qty_delivered ?? 0);
+    if (qty === (Number(old?.qty_delivered) || 0)) continue;
+    if (!Number.isFinite(qty) || qty < 0) return 'Received quantities cannot be negative';
+    if (after.state !== 'purchase') return 'The received quantity of a service can only be recorded on a confirmed purchase order';
+  }
+  return null;
+}
+
 export const purchaseAccountingModels = {
   get 'purchase.order'() {
     const purchase = billControlModels['purchase.order'];
@@ -48,11 +69,14 @@ export const purchaseAccountingModels = {
           onchange: (line, key, db, record) => convertCost(lines.onchange ? lines.onchange(line, key, db, record) : line, key, db, record),
           fields: {
             ...lines.fields,
+            // Odoo's Received cell: editable on the service lines of a confirmed order (receivedQtyError guards it).
+            qty_delivered: { ...lines.fields.qty_delivered, editableWhenLocked: (line, db, order) => order?.state === 'purchase' && receivedManually(db, line) },
             accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true, copy: false,
               help: "Accrual entries generated for this line, so it isn't accrued again while one is still standing (posted, not yet reversed or cancelled)." },
           },
         },
       },
+      guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals) ?? receivedQtyError(db, before, after),
       filters: [
         ...(purchase.filters ?? []),
         [

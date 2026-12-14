@@ -9,6 +9,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
 import { postAutoPostMoves } from './models/accounting.js';
+import { budgetReport } from './models/analyticplus.js';
 
 const CLERK = { isAdmin: false, author: 'Clerk' };
 const sync = (base, next) => applyDiff(base, diffDb(base, next), CLERK);
@@ -445,7 +446,7 @@ test('a service received quantity is undated, as Odoo 20: a close at an earlier 
   assert.deepEqual(accrualRows(db, order(db, po.id), '2026-01-31').map((r) => [r.received, r.invoiced, r.qtyToBill]), [[2, 0, 2]]);
 });
 
-test('accrual label prints the unit price at the currency decimals as Odoo formatLang, the amount uses the unrounded price', () => {
+test('accrual label prints the unit price at the currency decimals as Odoo formatLang, unless that rounds a non-zero price to zero', () => {
   const ctx = setup();
   const po = confirmedOrder(ctx.db, { order_line: [{ product_id: ctx.service, qty: 1000, price_unit: 0.004, tax: 0 }] });
   let db = sync(ctx.db, po.db);
@@ -453,7 +454,11 @@ test('accrual label prints the unit price at the currency decimals as Odoo forma
   db = sync(db, write(db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 1000 })) }));
   const { lines } = accrualEntryLines(db, [order(db, po.id)], { date: today() });
   assert.deepEqual([lines[0].debit, lines[1].credit], [4, 4], '1000 x 0.004');
-  assert.match(lines[0].name, /; 0\.0 Units Billed, 1000\.0 Units Received at \$0\.00 each$/);
+  assert.match(lines[0].name, /; 0\.0 Units Billed, 1000\.0 Units Received at \$0\.004 each$/, 'a price the currency rounds to zero keeps its decimals');
+  const priced = (price) => accrualEntryLines(db, [{ ...order(db, po.id), order_line: order(db, po.id).order_line.map((l) => ({ ...l, price_unit: price })) }], { date: today() }).lines[0].name;
+  assert.match(priced(0.0045), / at \$0\.0045 each$/);
+  assert.match(priced(1 / 300), / at \$0\.003333 each$/, 'at most six decimals');
+  assert.match(priced(12.345), / at \$12\.35 each$/, 'otherwise the currency decimals, as Odoo formatLang');
 });
 
 test('billed not received: a foreign bill converts at the rate it posted at, not the rate table', () => {
@@ -508,9 +513,9 @@ test('a due scheduled reversal frees the line as Odoo 20, posted or not; one who
   assert.equal(rows(off, tomorrow), 0, 'a draft reversal that will never post leaves the entry standing');
 });
 
-// The buyer's UI path for a service's received quantity is Package 3's "Received Quantities" button
-// (branch claude/purchase-pkg3-receipts, Odoo's inline Received cell, parity evidence E086). This test is the merge
-// dependency: it runs once that button is composed in, and is skipped on this branch alone.
+// On this branch the buyer types a service's received quantity in the order's Received cell (Odoo's inline cell,
+// parity evidence E086; src/purchase-received-services.test.js). Package 3 (branch claude/purchase-pkg3-receipts)
+// adds a "Received Quantities" button writing the same field: this test runs once that button is composed in.
 const receivedQuantities = button('purchase.order', 'Received Quantities');
 test('recording a service received quantity from the order form makes it a bill to receive', { skip: !receivedQuantities && 'needs Package 3 (Received Quantities)' }, () => {
   const ctx = setup();
@@ -522,4 +527,53 @@ test('recording a service received quantity from the order form makes it a bill 
   assert.equal(filter('bill_to_receive').fn(order(db, po.id), db), true);
   const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
   assert.deepEqual(read(out.db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.debit, l.credit]), [[25, 100, 0], [ctx.btr, 0, 100]]);
+});
+
+/** Two analytic accounts (projects) of the default plan. */
+function projects(db) {
+  const planId = search(db, 'account.analytic.plan')[0].id;
+  const a = create(db, 'account.analytic.account', { name: 'Project A', plan_id: planId });
+  const b = create(a.db, 'account.analytic.account', { name: 'Project B', plan_id: planId });
+  return { db: b.db, a: a.id, b: b.id };
+}
+
+test('manual accrual: the expense takes the shared distribution of the lines, or each project its share when they differ', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const manual = (lines) => {
+    const po = confirmedOrder(p.db, { order_line: lines.map((analytic_distribution) => ({ product_id: ctx.periodic, qty: 5, price_unit: 10, tax: 0, analytic_distribution })) });
+    return accrualEntryLines(po.db, [order(po.db, po.id)], { date: today(), amount: 30, account_id: ctx.btr }).lines.map((l) => [l.name, l.debit, l.credit, l.analytic_distribution ?? null]);
+  };
+  // Every line on Project A: exactly Odoo 20's first-line distribution.
+  assert.deepEqual(manual([{ [p.a]: 100 }, { [p.a]: 100 }]), [['Manual entry', 30, 0, { [p.a]: 100 }], ['Accrued total', 0, 30, { [p.a]: 100 }]]);
+  // Equal lines on two projects: half each, not all on the first line's project.
+  assert.deepEqual(manual([{ [p.a]: 100 }, { [p.b]: 100 }]), [['Manual entry', 30, 0, { [p.a]: 50, [p.b]: 50 }], ['Accrued total', 0, 30, { [p.a]: 50, [p.b]: 50 }]]);
+  // A line without a distribution leaves its share unallocated.
+  assert.deepEqual(manual([{ [p.a]: 100 }, null])[0], ['Manual entry', 30, 0, { [p.a]: 50 }]);
+});
+
+test('an accrued expense shows in the expense budget of its project until the reversal posts; the counterpart does not cancel it', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const po = confirmedOrder(p.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(p.db, po.db);
+  db = sync(db, write(db, 'purchase.order', po.id, { order_line: order(db, po.id).order_line.map((l) => ({ ...l, qty_delivered: 2 })) }));
+  const tomorrow = addDays(today(), 1);
+  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow });
+  db = sync(db, out.db);
+  // As Odoo 20, both sides of the entry carry the line's distribution.
+  assert.deepEqual(read(db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.debit, l.credit, l.analytic_distribution]),
+    [[25, 100, 0, { [p.a]: 100 }], [ctx.btr, 0, 100, { [p.a]: 100 }]]);
+  const year = today().slice(0, 4);
+  const budget = (type) => {
+    const made = create(db, 'account.budget', { name: `Project A ${type}`, budget_type: type, company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [{ analytic_account_id: p.a, planned: type === 'expense' ? 1000 : -1000 }] });
+    return (d, period) => budgetReport(made.db === db ? d : { ...d, records: { ...d.records, 'account.budget': made.db.records['account.budget'] } }, made.id, today(), { period })[0];
+  };
+  const expense = budget('expense');
+  assert.deepEqual([expense(db, { to: today() }).practical, expense(db, { to: today() }).achieved_amount], [-100, 100], 'the accrued expense counts, the balance sheet counterpart does not');
+  const both = budget('both');
+  assert.equal(both(db, { to: today() }).practical, 0, 'a "Both" budget counts every analytic item, as Odoo');
+  const reversed = postAutoPostMoves(db, tomorrow);
+  assert.equal(expense(reversed, { to: tomorrow }).achieved_amount, 0, 'the reversal takes the accrued expense back out');
+  assert.equal(expense(reversed, { to: today() }).achieved_amount, 100, 'up to the accrual date it still shows');
 });

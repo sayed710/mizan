@@ -16,7 +16,7 @@ import { invoicedQtyParts, linesWithAddedQty, linesWithRemovedQty, purchaseLines
 import { isSectionOrNote } from './taxes.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
-import { companyCurrencyRecord, documentCurrency, formatCurrency, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, currencyDecimalPlaces, documentCurrency, formatCurrency, roundCurrency } from '../money.js';
 import { t } from '../i18n.js';
 
 const EPS = 1e-9;
@@ -38,6 +38,12 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
   && !isPeriodicValuation(db, product, companyOf(order));
 
 /**
+ * A line whose received quantity is entered by hand (Odoo `qty_received_method` 'manual'): a service. Goods are
+ * received through receipts (purchase_stock's 'stock_moves'), so their received quantity is never typed.
+ */
+export const receivedManually = (db, line) => productLine(line) && read(db, 'product', line.product_id)?.type === 'service';
+
+/**
  * Received quantity of each order line as of `date`, in the line's unit. On or after today it is the stored
  * received quantity, a receipt validated with a later effective date included: as Odoo 20 (`_date_in_the_past`),
  * only a past date is replayed, so today's close sees every validated receipt. Before today the order's done
@@ -52,9 +58,9 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
  * the line now (live evidence E086: the buyer edits the Received cell, no date is kept). Mizan keeps no history to
  * replay either.
  *
- * The buyer records that quantity on a confirmed order with Package 3's "Received Quantities" button
- * (src/models/purchase-receipts.js, branch claude/purchase-pkg3-receipts), which writes `qty_delivered` on the
- * service lines; this package reads it and depends on that one for the UI path.
+ * The buyer types that quantity in the Received cell of the service line on the confirmed order, as in Odoo 20
+ * (purchase_views.xml: `qty_received` readonly unless `qty_received_method == 'manual'`, shown once the order is
+ * confirmed); see purchaseaccounting.js for the editable cell and the server-side guard.
  */
 export function receivedQtyAt(db, order, date = today()) {
   const stored = order.order_line ?? [];
@@ -69,7 +75,7 @@ export function receivedQtyAt(db, order, date = today()) {
       lines = (p.return_of ? linesWithRemovedQty : linesWithAddedQty)(db, { ...order, order_line: lines }, 'qty_delivered', moves);
     }
   }
-  return lines.map((l, i) => Number((read(db, 'product', l.product_id)?.type === 'service' ? stored[i] : l)?.qty_delivered) || 0);
+  return lines.map((l, i) => Number((receivedManually(db, l) ? stored[i] : l)?.qty_delivered) || 0);
 }
 
 /**
@@ -213,10 +219,20 @@ const uomName = (db, line, product) => read(db, 'uom.uom', line.uom_id || produc
  * language of the user creating it, as Odoo 20 builds them with `_()` and as deferred.js stores its labels: the
  * stored text is the ledger's text from then on and is not translated again when shown.
  *
- * The unit price is printed at the order currency's decimal places, deliberately as Odoo 20
- * (`formatLang(env, price_unit, currency_obj=order.currency_id)` rounds to `currency.decimal_places`): a sub-cent
- * price shows rounded in the label while the amounts use the unrounded price.
+ * The unit price is printed at the order currency's decimal places, as Odoo 20
+ * (`formatLang(env, price_unit, currency_obj=order.currency_id)` rounds to `currency.decimal_places`), except a
+ * sub-unit price that would print as zero (1,000 at $0.004 accrue $4): that one is printed with the decimals the
+ * price itself has (unitPriceText), so the label never says "$0.00 each" for an amount that is not zero.
  */
+/** Most decimals a unit price is printed with when the currency's own would round it to zero (Mizan keeps no Product Price precision setting). */
+const PRICE_DIGITS = 6;
+/** The unit price in the currency's format; a non-zero price the currency rounds to zero keeps its own decimals. */
+export function unitPriceText(price, currency) {
+  if (roundCurrency(price, currency) !== 0 || !price) return formatCurrency(price, currency);
+  const decimals = (String(Math.abs(Math.round(price * 10 ** PRICE_DIGITS) / 10 ** PRICE_DIGITS)).split('.')[1] ?? '').length;
+  return formatCurrency(price, { ...currency, rounding: Number(`1e-${Math.max(decimals, currencyDecimalPlaces(currency))}`) });
+}
+
 function rowAmounts(db, order, row, date) {
   const currency = documentCurrency(db, order);
   const company = companyCurrencyRecord(db, companyOf(order));
@@ -224,7 +240,7 @@ function rowAmounts(db, order, row, date) {
   const amountCurrency = roundCurrency(subtotal, currency);
   const amount = roundCurrency(amountCurrency / rateAt(db, order.currency_id, date, companyOf(order)), company);
   const uom = uomName(db, row.line, row.product);
-  const label = t(`${orderDisplayName(order)} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} ${uom} Billed, ${qtyText(row.received)} ${uom} Received at ${formatCurrency(priceUnit, currency)} each`);
+  const label = t(`${orderDisplayName(order)} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} ${uom} Billed, ${qtyText(row.received)} ${uom} Received at ${unitPriceText(priceUnit, currency)} each`);
   return { amount, amountCurrency, label };
 }
 
@@ -302,6 +318,13 @@ function mergeLines(lines, company) {
   });
 }
 
+/** Whether two analytic distributions allocate the same percentages (an empty one equals none). */
+const sameDistribution = (a, b) => {
+  const left = Object.entries(a ?? {}).filter(([, pct]) => Number(pct));
+  const right = new Map(Object.entries(b ?? {}).filter(([, pct]) => Number(pct)));
+  return left.length === right.size && left.every(([key, pct]) => Math.abs(Number(pct) - Number(right.get(key))) < EPS);
+};
+
 /** First general journal of the company (Odoo `_compute_journal_id`). */
 export const defaultAccrualJournal = (db, companyId) => records(db, 'account.journal')
   .filter((j) => j.type === 'general' && j.active !== false && (!j.company_id || j.company_id === companyId))
@@ -334,12 +357,16 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       const ratio = orderTotal ? amounts([l], documentCurrency(db, order)).total / orderTotal : 0;
       for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * ratio;
     }
-    // As Odoo 20 (account/wizard/accrued_orders.py `_compute_move_vals`, manual branch: `distribution =
-    // order_line.analytic_distribution` of `product_lines[0]` on the 'Manual entry' line): the manual expense line
-    // takes the first product line's analytic distribution, the counterpart the order-wide one weighted by line totals.
+    // The manual expense line is charged to every project of the order. Odoo 20 (account/wizard/accrued_orders.py
+    // `_compute_move_vals`, manual branch) puts `product_lines[0].analytic_distribution` on it: when every product line
+    // shares one distribution that is exactly what an Odoo user sees, and Mizan does the same. When the lines are
+    // split between projects, the first line's distribution would charge the whole amount to the first project, so
+    // the expense takes the order-wide distribution weighted by line totals instead, the one Odoo already gives the
+    // 'Accrued total' counterpart: each project carries its share and nothing is charged twice.
+    const shared = lines.every((l) => sameDistribution(l.analytic_distribution, first.analytic_distribution));
     const plain = { ...order, currency_id: null };
     return {
-      lines: [entryLine(db, plain, total, total, productAccount, t('Manual entry'), first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, t('Accrued total'), distribution)],
+      lines: [entryLine(db, plain, total, total, productAccount, t('Manual entry'), shared ? first.analytic_distribution : distribution), entryLine(db, plain, -total, -total, accrual, t('Accrued total'), distribution)],
       covered: [], balance: total,
     };
   }

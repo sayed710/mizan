@@ -3278,6 +3278,8 @@ const ar = {
   'Entries can only be created for a single company at a time.': 'لا يمكن إنشاء القيود إلا لشركة واحدة في كل مرة.',
   'Cannot create an accrual entry with orders in different currencies.': 'لا يمكن إنشاء قيد استحقاق لأوامر بعملات مختلفة.',
   'Select a miscellaneous journal of the company': 'اختر دفتر يومية متنوعات تابعاً للشركة',
+  'Received quantities cannot be negative': 'لا يمكن أن تكون الكميات المستلمة سالبة',
+  'The received quantity of a service can only be recorded on a confirmed purchase order': 'لا يمكن تسجيل الكمية المستلمة من خدمة إلا على أمر شراء مؤكد',
   'Periodic (at closing)': 'دوري (عند الإقفال)',
   'Perpetual (at invoicing)': 'مستمر (عند الفوترة)',
   'Average Cost (AVCO)': 'متوسط التكلفة (AVCO)',

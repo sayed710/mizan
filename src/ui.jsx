@@ -468,7 +468,9 @@ export function OptionalColsMenu({ items, optionalState, onToggle }) {
 }
 
 /** Editable one2many table driven by `field.fields`; `field.onchange` reacts to sub-field edits. */
-function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly, record }) {
+// `unlockable`: the lines are read-only because the form is locked (its state), not because the user may not edit, so a
+// column with `editableWhenLocked(line, db, record)` stays editable on the lines it allows (Odoo's per-line readonly).
+function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly, record, unlockable = false }) {
   const multiCompany = isMultiCompany(db);
   const allCols = (field.columnsFor?.(record, db) ?? Object.entries(field.fields)).filter(([, f]) => !f.hidden && (!f.multiCompanyOnly || multiCompany));
   const optionalCols = allCols.filter(([, f]) => f.optional === 'show' || f.optional === 'hide');
@@ -568,15 +570,16 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                   // A field may explain a value it has no record for (e.g. a tax rate with no tax record).
                   const rateText = (Array.isArray(cellVal) ? !cellVal.length : !cellVal) ? f.rateOnlyText?.(l) : null;
                   const cellPlaceholder = k === 'product_id' ? t('Select a product…') : (f.placeholder ? t(f.placeholder) : undefined);
+                  const unlocked = readonly && unlockable && typeof f.editableWhenLocked === 'function' && Boolean(f.editableWhenLocked(l, db, record));
                   return (
                     <td key={k} className={isNumeric(f) ? 'num' : ''}>
                       {f.hideWhen?.(cellRec, db)
                         ? null
                         // A column can be shown without an input inside an editable table (for example a generated entry);
                         // it stays an ordinary field for the server, unlike `readonly`.
-                        : readonly || f.displayOnly === true
+                        : (readonly && !unlocked) || f.displayOnly === true
                           ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : (rateText ?? display(db, f, cellVal, cellRec)))
-                          : <><FieldInput db={db} field={f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
+                          : <><FieldInput db={db} field={unlocked ? { ...f, readonly: false } : f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
                     </td>
                   );
                 })}
@@ -1265,7 +1268,7 @@ export function PropertiesField({
   );
 }
 
-export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null }) {
+export function FieldInput({ db, model, fieldName, field, value, onChange, id, readonly, disabled = false, placeholder, record, label, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null, unlockable = false }) {
   const isReadonly = readonly || fieldReadonly(field, record, db, { isNew, stored });
   const isRequired = fieldRequired(field, record, db, isNew);
   if (field.type === 'properties_definition') {
@@ -1289,7 +1292,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       />
     );
   }
-  if (field.type === 'one2many') return <Lines db={db} model={model} fieldName={fieldName} id={id} field={field} value={value} onChange={onChange} readonly={isReadonly} record={record} />;
+  if (field.type === 'one2many') return <Lines db={db} model={model} fieldName={fieldName} id={id} field={field} value={value} onChange={onChange} readonly={isReadonly} record={record} unlockable={unlockable} />;
   if (field.type === 'many2many' && field.openDirect && (isReadonly || field.compute)) {
     return <span className="readonly">{(Array.isArray(value) ? value : []).map((valId, i) => {
       const related = read(db, field.relation, valId);
