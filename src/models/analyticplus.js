@@ -226,6 +226,20 @@ export function planApplicability(db, plan, line, move = null) {
   return plan?.default_applicability || 'optional';
 }
 
+/** The shares of `distribution` on plans still available to the line; an account on an unavailable plan leaves its combined key. */
+export function availableDistribution(db, distribution, line, move) {
+  const plans = new Map(search(db, 'account.analytic.plan').map((plan) => [plan.id, plan]));
+  return Object.entries(distribution ?? {}).reduce((kept, [key, percent]) => {
+    const accounts = distributionKeyAccounts(key).filter((accountId) => {
+      const plan = plans.get(read(db, 'account.analytic.account', accountId)?.plan_id);
+      return !plan || planApplicability(db, plan, line, move) !== 'unavailable';
+    });
+    if (!accounts.length) return kept;
+    const nextKey = accounts.join(',');
+    return { ...kept, [nextKey]: (kept[nextKey] ?? 0) + percent };
+  }, {});
+}
+
 /** Require a positive product-line allocation for every mandatory plan. */
 export function checkMandatoryPlans(db, move, { systemGenerated = false } = {}) {
   const isInvoiceDoc = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move?.move_type);

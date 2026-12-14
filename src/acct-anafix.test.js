@@ -24,3 +24,15 @@ test('a line with no distribution and no model stays without one', () => {
   const changed = lineOnchange({ qty: 1, price_unit: 0, product_id: 5 }, 'product_id', seed(), bill);
   assert.deepEqual(changed.analytic_distribution ?? {}, {});
 });
+
+test('the kept distribution drops plans the new product makes unavailable, so the bill still posts', async () => {
+  const { read, search, write } = await import('./orm.js');
+  let db = seed();
+  const [first, second] = search(db, 'account.analytic.account');
+  assert.notEqual(first.plan_id, second.plan_id);
+  // The second account's plan is unavailable on bills.
+  const plan = read(db, 'account.analytic.plan', second.plan_id);
+  db = write(db, 'account.analytic.plan', plan.id, { applicability_ids: [{ business_domain: 'bill', applicability: 'unavailable' }] });
+  const changed = lineOnchange({ qty: 1, price_unit: 0, analytic_distribution: { [first.id]: 60, [second.id]: 100, [`${first.id},${second.id}`]: 40 }, product_id: 5 }, 'product_id', db, bill);
+  assert.deepEqual(changed.analytic_distribution, { [first.id]: 100 });
+});
