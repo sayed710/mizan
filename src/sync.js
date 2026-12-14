@@ -312,7 +312,8 @@ function danglingLink(records, upserts, stored) {
     if (model === 'account.move.line' && typeof id === 'string') {
       return (records['account.move'] ?? []).some((move) => (move.invoice_line_ids ?? []).some((line) => line.line_id === id));
     }
-    if (!ids.has(model)) ids.set(model, new Set((records[model] ?? []).map((r) => r.id)));
+    // A model computed from others (purchase.order.line from the orders' lines) has no stored records of its own.
+    if (!ids.has(model)) ids.set(model, new Set((models[model].records ? models[model].records({ records }) : records[model] ?? []).map((r) => r.id)));
     return ids.get(model).has(id);
   };
   const before = (model, id) => (stored[model] ?? []).find((r) => r.id === id);
