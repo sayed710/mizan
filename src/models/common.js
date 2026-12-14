@@ -284,7 +284,8 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     const product = read(db, 'product', line.product_id);
     const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
     const uom_id = line.uom_id || productLineUomId(db, product, priceField === 'cost');
-    const qty = uom_id && stock ? convert(db, line.qty, uom_id, stock, { round: false }) : line.qty;
+    // A fresh line may not carry a quantity yet; it converts as zero.
+    const qty = uom_id && stock ? convert(db, Number(line.qty) || 0, uom_id, stock, { round: false }) : line.qty;
     const base = product?.[priceField] ?? 0;
     const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;
     const tax = key === 'product_id' ? (productTax(db, product, priceField === 'cost' ? 'purchase' : 'sale', record?.fiscal_position_id, record?.company_id) ?? taxSnapshot(null)) : null;
