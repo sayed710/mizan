@@ -478,3 +478,56 @@ test('sync: an order created already confirmed must carry its order date and the
   assert.equal(read(out, 'purchase.order', fresh.id).locked, true);
   assert.equal(receipts(out, fresh.id).length, 1);
 });
+
+// Review fixes, round 3 (PR #410).
+test('sync: a tender award is refused when a pending quotation it cancels was moved to another agreement since', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const t = agreementWith(db, product, { type: 'tender' });
+  const t2 = agreementWith(t.db, product, { type: 'tender' });
+  const a = newQuotationFromRequisition(t2.db, t.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, t.id, { partnerId: 4 });
+  const base = sync(start, b.db, ADMIN);
+  // B waits for approval as an ordinary quotation; a buyer then moves it to the other call for tenders.
+  const pending = sync(base, asClerk(() => run(base, 'purchase.order', b.id, 'Confirm Order')));
+  const moved = sync(pending, write(pending, 'purchase.order', b.id, { requisition_id: t2.id }));
+  const awards = [
+    // Deferred: A was chosen by a buyer and the manager approves it from a copy taken before the move.
+    ['Approve Order', sync(pending, asClerk(() => run(pending, 'purchase.order', a.id, 'Choose Alternative')))],
+    // Immediate: the manager chooses A from a copy taken before the move.
+    ['Choose Alternative', pending],
+  ];
+  for (const [label, from] of awards) {
+    const current = from === pending ? moved : sync(moved, asClerk(() => run(moved, 'purchase.order', a.id, 'Choose Alternative')));
+    assert.throws(() => applyDiff(current, diffDb(from, run(from, 'purchase.order', a.id, label)), ADMIN), /was changed by someone else \(requisition_id\)/);
+    assert.equal(read(current, 'purchase.order', b.id).state, 'to approve');
+    // Retried on current data, the award leaves the moved quotation alone.
+    const retried = sync(current, run(current, 'purchase.order', a.id, label), ADMIN);
+    assert.equal(read(retried, 'purchase.order', a.id).state, 'purchase');
+    assert.equal(read(retried, 'purchase.order', b.id).state, 'to approve');
+    assert.equal(read(retried, 'purchase.order', b.id).requisition_id, t2.id);
+  }
+});
+
+test('sync: a stale tender choice is refused, and a merged one never outlives its agreement', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const t = agreementWith(db, product, { type: 'tender' });
+  const t2 = agreementWith(t.db, product, { type: 'tender' });
+  const a = newQuotationFromRequisition(t2.db, t.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, t.id, { partnerId: 4 });
+  const base = sync(start, b.db, ADMIN);
+  // One buyer chooses A on the call for tenders while another moves A to the other one.
+  const choice = diffDb(base, asClerk(() => run(base, 'purchase.order', a.id, 'Choose Alternative')));
+  const moved = sync(base, write(base, 'purchase.order', a.id, { requisition_id: t2.id }));
+  assert.throws(() => applyDiff(moved, choice, CLERK), /was changed by someone else \(requisition_id\)/);
+  // A client that does not pin the agreement: the server merges the move and the choice, and drops the choice.
+  const unpinned = { ...choice, bases: { ...choice.bases, 'purchase.order': { ...choice.bases['purchase.order'], [a.id]: { ...choice.bases['purchase.order'][a.id] } } } };
+  delete unpinned.bases['purchase.order'][a.id].requisition_id;
+  let merged = applyDiff(moved, unpinned, CLERK);
+  assert.deepEqual([read(merged, 'purchase.order', a.id).state, read(merged, 'purchase.order', a.id).requisition_id], ['to approve', t2.id]);
+  assert.equal(read(merged, 'purchase.order', a.id).alternative_chosen ?? null, null);
+  // Moved back to the first call for tenders, A is approved as an ordinary quotation: B stays open.
+  merged = sync(merged, write(merged, 'purchase.order', a.id, { requisition_id: t.id }));
+  const approved = sync(merged, run(merged, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+  assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
+  assert.equal(read(approved, 'purchase.order', b.id).state, 'draft');
+});
