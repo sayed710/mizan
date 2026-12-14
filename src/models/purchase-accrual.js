@@ -17,6 +17,7 @@ import { isSectionOrNote } from './taxes.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency, roundCurrency } from '../money.js';
+import { t } from '../i18n.js';
 
 const EPS = 1e-9;
 const records = (db, model) => db.records?.[model] ?? [];
@@ -45,6 +46,15 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
  * quantity is the one set on the line (Odoo's manual `qty_received_manual`), whatever the date and whether they are
  * billed on ordered or received quantities, so a service billed before anything is recorded as received is billed
  * not received.
+ *
+ * Deliberately as Odoo 20, a service's received quantity is undated: `_prepare_qty_received` returns
+ * `qty_received_manual` for a past date too, so a close at any date, earlier ones included, sees the quantity set on
+ * the line now (live evidence E086: the buyer edits the Received cell, no date is kept). Mizan keeps no history to
+ * replay either.
+ *
+ * The buyer records that quantity on a confirmed order with Package 3's "Received Quantities" button
+ * (src/models/purchase-receipts.js, branch claude/purchase-pkg3-receipts), which writes `qty_delivered` on the
+ * service lines; this package reads it and depends on that one for the UI path.
  */
 export function receivedQtyAt(db, order, date = today()) {
   const stored = order.order_line ?? [];
@@ -188,7 +198,17 @@ export const orderDisplayName = (order) => (order.partner_ref ? `${order.name} (
 /** Name of the line's unit: its own, else the product's purchase unit, else its unit. */
 const uomName = (db, line, product) => read(db, 'uom.uom', line.uom_id || product?.uom_po_id || product?.uom_id)?.name || 'Units';
 
-/** (company amount, order-currency amount, label) of a row (Odoo `_get_purchase_accrual_amounts_and_label`). */
+/**
+ * (company amount, order-currency amount, label) of a row (Odoo `_get_purchase_accrual_amounts_and_label`).
+ *
+ * The label, like every text this entry stores (line labels, references, the chatter note), is written in the
+ * language of the user creating it, as Odoo 20 builds them with `_()` and as deferred.js stores its labels: the
+ * stored text is the ledger's text from then on and is not translated again when shown.
+ *
+ * The unit price is printed at the order currency's decimal places, deliberately as Odoo 20
+ * (`formatLang(env, price_unit, currency_obj=order.currency_id)` rounds to `currency.decimal_places`): a sub-cent
+ * price shows rounded in the label while the amounts use the unrounded price.
+ */
 function rowAmounts(db, order, row, date) {
   const currency = documentCurrency(db, order);
   const company = companyCurrencyRecord(db, companyOf(order));
@@ -196,7 +216,7 @@ function rowAmounts(db, order, row, date) {
   const amountCurrency = roundCurrency(subtotal, currency);
   const amount = roundCurrency(amountCurrency / rateAt(db, order.currency_id, date, companyOf(order)), company);
   const uom = uomName(db, row.line, row.product);
-  const label = `${orderDisplayName(order)} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} ${uom} Billed, ${qtyText(row.received)} ${uom} Received at ${formatCurrency(priceUnit, currency)} each`;
+  const label = t(`${orderDisplayName(order)} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} ${uom} Billed, ${qtyText(row.received)} ${uom} Received at ${formatCurrency(priceUnit, currency)} each`);
   return { amount, amountCurrency, label };
 }
 
@@ -310,7 +330,7 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     // distribution, the counterpart the order-wide one weighted by line totals.
     const plain = { ...order, currency_id: null };
     return {
-      lines: [entryLine(db, plain, total, total, productAccount, 'Manual entry', first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, 'Accrued total', distribution)],
+      lines: [entryLine(db, plain, total, total, productAccount, t('Manual entry'), first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, t('Accrued total'), distribution)],
       covered: [], balance: total,
     };
   }
@@ -335,7 +355,7 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       // As Odoo 20 `_get_accrual_main_line_vals`: the counterpart carries the line's analytic distribution too.
       const distribution = row.line.analytic_distribution ?? null;
       lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution));
-      counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, 'Accrued total', distribution));
+      counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, t('Accrued total'), distribution));
       balance += value;
     }
     lines.push(...mergeLines(counterparts, company));
@@ -394,11 +414,11 @@ export function createAccrualEntry(db, ids, values = {}) {
   const accrualType = balance >= 0 ? 'Bills to receive' : 'Billed not received';
   const made = create(db, 'account.move', {
     move_type: 'entry', state: 'draft', name: '/', company_id: companyId, journal_id: journal.id,
-    date, invoice_date: date, ref: `${accrualType} entry as of ${date}`,
+    date, invoice_date: date, ref: t(`${accrualType} entry as of ${date}`),
     auto_reverse: true, reverse_date: reversalDate, reverse_journal_id: journal.id,
     line_ids: lines,
   });
-  let next = postMove(made.db, made.id, { reversalRef: `Reversal of: ${read(made.db, 'account.move', made.id).ref}` });
+  let next = postMove(made.db, made.id, { reversalRef: t(`Reversal of: ${read(made.db, 'account.move', made.id).ref}`) });
   const entry = read(next, 'account.move', made.id);
   const reversal = records(next, 'account.move').find((m) => m.reversed_entry_id === entry.id);
   const reversalName = reversal?.name && reversal.name !== '/' ? reversal.name : (reversal?.ref ?? '');
@@ -409,7 +429,7 @@ export function createAccrualEntry(db, ids, values = {}) {
     next = write(next, 'purchase.order', order.id, {
       order_line: current.order_line.map((l, i) => (indexes.has(i) ? { ...l, accrual_move_ids: [...new Set([...(l.accrual_move_ids ?? []), entry.id])] } : l)),
     });
-    next = postNote(next, 'purchase.order', order.id, `Accrual entry created on ${date}: ${entry.name}. And its reverse entry: ${reversalName}.`);
+    next = postNote(next, 'purchase.order', order.id, t(`Accrual entry created on ${date}: ${entry.name}. And its reverse entry: ${reversalName}.`));
   }
   return { db: next, id: entry.id, reversal_id: reversal?.id ?? null, go: `#/accounting/entries/${entry.id}` };
 }

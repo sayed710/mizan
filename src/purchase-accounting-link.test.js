@@ -430,3 +430,27 @@ test('Bill to Receive and Prepaid Expense filters leave out perpetually valued g
   const extra = postedBill(db, po.id, today(), [{ product_id: ctx.perpetual, purchase_line_id: lineOf(db, po.id, ctx.perpetual).id, qty: 2, price_unit: 7, tax: 0 }]);
   assert.equal(filter('prepaid_expense').fn(order(extra.db, po.id), extra.db), false);
 });
+
+test('a service received quantity is undated, as Odoo 20: a close at an earlier date sees the quantity set on the line now', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { date_order: '2026-01-05', order_line: [{ product_id: ctx.service, qty: 3, price_unit: 100, tax: 0 }] });
+  let db = sync(ctx.db, po.db);
+  assert.deepEqual(receivedQtyAt(db, order(db, po.id), '2026-01-31'), [0]);
+  // Set on the line later (Odoo's Received cell, qty_received_manual): there is no receipt date to replay.
+  const current = order(db, po.id);
+  db = sync(db, write(db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 2 })) }));
+  assert.deepEqual(receivedQtyAt(db, order(db, po.id), '2026-01-31'), [2], 'a past cutoff sees the manual quantity, as Odoo _prepare_qty_received');
+  assert.deepEqual(receivedQtyAt(db, order(db, po.id), today()), [2]);
+  assert.deepEqual(accrualRows(db, order(db, po.id), '2026-01-31').map((r) => [r.received, r.invoiced, r.qtyToBill]), [[2, 0, 2]]);
+});
+
+test('accrual label prints the unit price at the currency decimals as Odoo formatLang, the amount uses the unrounded price', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { order_line: [{ product_id: ctx.service, qty: 1000, price_unit: 0.004, tax: 0 }] });
+  let db = sync(ctx.db, po.db);
+  const current = order(db, po.id);
+  db = sync(db, write(db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 1000 })) }));
+  const { lines } = accrualEntryLines(db, [order(db, po.id)], { date: today() });
+  assert.deepEqual([lines[0].debit, lines[1].credit], [4, 4], '1000 x 0.004');
+  assert.match(lines[0].name, /; 0\.0 Units Billed, 1000\.0 Units Received at \$0\.00 each$/);
+});
