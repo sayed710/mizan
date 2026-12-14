@@ -824,8 +824,9 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       if (ap.posted && ap.move_id === bp.move_id) {
         continue;
       }
-      // Exception: reverseDepreciation moves line from posted -> unposted when move is reversed by a posted reversal
-      if (!ap.posted && ap.move_id === null) {
+      // Exception: reverseDepreciation moves line from posted -> unposted when move is reversed by a posted reversal,
+      // on a running asset only: a paused one is resumed first.
+      if (!ap.posted && ap.move_id === null && before.state !== 'paused') {
         const hasReversal = (db.records['account.move'] ?? []).some(
           (m) => m.state === 'posted'
             && m.reversed_entry_id === bp.move_id

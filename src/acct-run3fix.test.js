@@ -1120,19 +1120,37 @@ test('QODO R4-3: a resume written without shifting the board is rejected locally
   assert.equal(read(resumed, 'account.asset', asset.id).state, 'open');
 });
 
-test('QODO R5-1: reversing a depreciation entry of a paused asset keeps it paused, through sync too', () => {
+test('QODO R5-1: a paused asset is resumed before its depreciation is reversed, locally and through sync', () => {
   const asset = monthlyAsset(seed(), { name: 'Paused Reversal', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
   let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
   db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
-  const april = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-04-30');
-  const reversed = synced(db, reverseDepreciation(db, read(db, 'account.move', april.move_id), { date: '2026-05-20' }));
-  const after = read(reversed, 'account.asset', asset.id);
-  assert.equal(after.state, 'paused');
-  assert.equal(after.pause_date, '2026-05-15');
-  assert.deepEqual(after.pause_intervals ?? [], read(db, 'account.asset', asset.id).pause_intervals ?? []);
-  const line = after.depreciation_ids.find((l) => l.date === '2026-04-30');
-  assert.equal(line.posted, false);
-  assert.equal(line.move_id, null);
+  const paused = read(db, 'account.asset', asset.id);
+  const march = paused.depreciation_ids.find((l) => l.date === '2026-03-31');
+  assert.throws(() => reverseDepreciation(db, read(db, 'account.move', march.move_id), { date: '2026-05-20' }), /Resume the asset before reversing its depreciation/);
+  // An older client that still reverses it while paused sends the asset paused with a reopened installment: refused.
+  const running = { ...db, records: { ...db.records, 'account.asset': db.records['account.asset'].map((a) => (a.id === asset.id ? { ...a, state: 'open' } : a)) } };
+  const reopened = reverseDepreciation(running, read(running, 'account.move', march.move_id), { date: '2026-05-20' });
+  const stillPaused = { ...reopened, records: { ...reopened.records, 'account.asset': reopened.records['account.asset'].map((a) => (a.id === asset.id ? { ...a, state: 'paused', pause_date: paused.pause_date } : a)) } };
+  assert.throws(() => synced(db, stillPaused), /Posted depreciation lines cannot be modified/);
+  assert.equal(read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-03-31').posted, true);
+});
+
+test('QODO R6-1: reversing a historical installment after a resume keeps its date and posts it again on that date', () => {
+  const asset = monthlyAsset(seed(), { name: 'Resumed Reversal', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  db = synced(db, resumeAsset(db, read(db, 'account.asset', asset.id), '2026-06-14'));
+  const march = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-03-31');
+  db = synced(db, reverseDepreciation(db, read(db, 'account.move', march.move_id), { date: '2026-06-20' }));
+  const reopened = read(db, 'account.asset', asset.id);
+  assert.equal(reopened.state, 'open');
+  const dates = reopened.depreciation_ids.map((l) => l.date);
+  assert.equal(new Set(dates).size, dates.length);
+  assert.equal(reopened.depreciation_ids.find((l) => l.date === '2026-03-31').posted, false);
+  db = synced(db, postDepreciation(db, reopened, '2026-06-30'));
+  const reposted = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-03-31');
+  assert.equal(reposted.posted, true);
+  assert.equal(read(db, 'account.move', reposted.move_id).date, '2026-03-31');
 });
 
 test('QODO R5-2: sync refuses a disposal partial row whose running balances disagree with the ledger', () => {

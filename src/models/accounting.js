@@ -1401,6 +1401,9 @@ export function reverseDepreciation(db, move, options = {}) {
   const asset = (db.records['account.asset'] ?? []).find((a) => (a.depreciation_ids ?? []).some((line) => line.posted && line.move_id === move.id));
   if (!asset || move.state !== 'posted' || asset.disposal_date) throw new Error('Select an active posted depreciation entry');
   if ((db.records['account.move'] ?? []).some((m) => m.state === 'posted' && m.reversed_entry_id === move.id)) throw new Error('This depreciation has already been reversed');
+  // A paused asset posts nothing, so a reopened installment could neither be posted again nor disposed of, and resuming
+  // would shift it onto a later posted date. The asset is resumed first; its reopened installment then posts as usual.
+  if (asset.state === 'paused') throw new Error('Resume the asset before reversing its depreciation');
   const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
   const revDate = opts.date ?? today();
   // A reversal cannot be booked before the depreciation it reverses (Qodo 52).
@@ -1413,8 +1416,7 @@ export function reverseDepreciation(db, move, options = {}) {
   const ref = reason ? `Reversal of ${move.name}, ${reason}` : `Reversal of ${move.name}`;
   const reversed = postEntry(db, { journal: revJournal, company: move.company_id ?? 1, date: revDate, ref, archivedOriginIds: [move.id], lines: move.line_ids.map(reversalLine) });
   const linked = postAnalytic(write(reversed.db, 'account.move', reversed.id, { reversed_entry_id: move.id }), reversed.id);
-  // A paused asset stays paused: unposting a line is not a resume, so its pause date and history stay as they are.
-  return write(linked, 'account.asset', asset.id, { state: asset.state === 'paused' ? 'paused' : 'open', depreciation_ids: asset.depreciation_ids.map((l) => l.move_id === move.id ? { ...l, posted: false, move_id: null } : l) });
+  return write(linked, 'account.asset', asset.id, { state: 'open', depreciation_ids: asset.depreciation_ids.map((l) => l.move_id === move.id ? { ...l, posted: false, move_id: null } : l) });
 }
 
 /** Reverse one posted journal entry: the action behind the form button and the list action. */
