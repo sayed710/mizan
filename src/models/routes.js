@@ -117,13 +117,14 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
 
 /**
  * Whether a blanket order's vendor price can serve a replenishment of `qty` of a product (in `uomId`; none: the stock
- * unit) on `date`. Mizan rules, not Odoo's (Odoo 20 has neither the expiry job nor the remaining-quantity check on
+ * unit) on `date`, together with `alongside`, the lines ({ qty, uom_id }) of that product already on the draft RFQ it
+ * would extend, which its confirmation counts too. Mizan rules, not Odoo's (Odoo 20 has neither the expiry job nor the remaining-quantity check on
  * confirmation): the agreement must belong to `companyId`, must not be past its end date (blanketExpiryCheck closes it
  * then), and must still have that much left, or confirming the RFQ would be refused. An agreement that has not started
  * yet still serves, as in Odoo, whose agreement rows carry no dates (`_create_supplier_info`). The remaining quantity
  * is counted as purchaseplus.js `remainingQty` does (which imports this module, so it cannot be reused here).
  */
-export function blanketCanServe(db, requisitionId, productId, qty, { uomId = null, date = today(), companyId = null } = {}) {
+export function blanketCanServe(db, requisitionId, productId, qty, { uomId = null, date = today(), companyId = null, alongside = [] } = {}) {
   const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === requisitionId);
   if (!r || r.type !== 'blanket' || r.state !== 'ongoing') return false;
   if (companyId && (r.company_id ?? 1) !== companyId) return false;
@@ -140,7 +141,8 @@ export function blanketCanServe(db, requisitionId, productId, qty, { uomId = nul
   const ordered = search(db, 'purchase.order').filter((p) => p.requisition_id === r.id && p.state === 'purchase')
     .flatMap((p) => p.order_line ?? []).filter((l) => l.product_id === productId)
     .reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
-  return inLineUnit(qty, uomId) <= Number(line.product_qty || 0) - ordered + 1e-9;
+  const pending = alongside.reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
+  return inLineUnit(qty, uomId) + pending <= Number(line.product_qty || 0) - ordered + 1e-9;
 }
 
 /**

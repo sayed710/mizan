@@ -1211,7 +1211,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   const stored = (model, id) => (db.records[model] ?? []).find((r) => r.id === id) ?? null;
   const effectiveReadable = readable ?? allowed ?? null;
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
+  // `deleting`: the ids this save deletes, so a guard can accept the cleanup a delete makes (locks.js, agreement links).
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db, deleting: d.deletes ?? {}, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
   const preSeen = { ...db, records };
   for (let i = 0; i < changed.length; i += 1) {
     const [model] = changed[i];

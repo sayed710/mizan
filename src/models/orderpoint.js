@@ -2,7 +2,7 @@
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
 import { blanketCanServe, vendorPrice } from './routes.js';
-import { uomForLegacy } from './uom.js';
+import { convert, uomForLegacy } from './uom.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -86,6 +86,15 @@ export function getForecast(db, op) {
   return onHand + incomingReceiptQty + incomingMoQty - outgoingDeliveryQty;
 }
 
+/**
+ * A vendor price row's minimum quantity in `unitId` (the stock unit): the minimum is in the row's own unit when it has
+ * one, as vendorPrice compares it; a row without a unit states it in the order unit already.
+ */
+function minQtyIn(db, row, unitId) {
+  const min = Number(row.min_qty) || 0;
+  return min > 0 && row.uom_id && unitId && row.uom_id !== unitId ? convert(db, min, row.uom_id, unitId) : min;
+}
+
 /** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
 export function computeQtyToOrder(db, op) {
   const forecast = getForecast(db, op);
@@ -99,13 +108,15 @@ export function computeQtyToOrder(db, op) {
   const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
   const prod = read(db, 'product', op.product_id);
   if (suppliers.length > 0) {
+    // The quantity is in the stock unit, so each minimum is converted from its row's unit (2 dozens: 24 units).
+    const stockUnit = prod?.uom_id ?? uomForLegacy(db, prod?.uom ?? 'unit')?.id ?? null;
     let vendorMin = 0;
     if (prod?.vendor_id) {
       const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
-      vendorMin = Number(match?.min_qty) || 0;
+      vendorMin = match ? minQtyIn(db, match, stockUnit) : 0;
     }
     if (!vendorMin) {
-      vendorMin = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
+      vendorMin = Math.min(...suppliers.map((s) => minQtyIn(db, s, stockUnit)));
     }
     if (vendorMin > 0) needed = Math.max(needed, vendorMin);
   }
@@ -152,14 +163,30 @@ export function orderOrderpoints(db, ids) {
       const companyId = op.company_id ?? 1;
       // Replenishment lines carry no unit: their quantity is in the product's stock unit, so every price is taken in it.
       const stockUnit = prod?.uom_id ?? uomForLegacy(next, prod?.uom ?? 'unit')?.id ?? null;
+      // The draft replenishment RFQ this rule would extend for a vendor and agreement (none: a new RFQ is made).
+      const draftFor = (partnerId, requisitionId) => search(next, 'purchase.order').find(
+        (po) => po.partner_id === partnerId && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id)
+          && (po.requisition_id ?? null) === requisitionId,
+      );
       // Only this company's rows compete (Odoo's `_get_filtered_supplier`), and a blanket order competes only while it
-      // can serve the demand (blanketCanServe); otherwise the next eligible vendor wins.
-      const serves = (s) => !s.purchase_requisition_id || blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId });
+      // can serve the demand (blanketCanServe); otherwise the next eligible vendor wins. The demand is what the RFQ it
+      // would extend then holds for the product: its other lines plus this rule's quantity (which replaces this rule's
+      // own line), so two rules cannot together put more on one RFQ than the agreement has left.
+      const serves = (s) => {
+        if (!s.purchase_requisition_id) return true;
+        const lines = draftFor(s.partner_id, s.purchase_requisition_id)?.order_line ?? [];
+        const own = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
+        const alongside = lines.filter((l, i) => i !== own && !l.display_type && l.product_id === op.product_id);
+        return blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId, alongside });
+      };
       const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && (!s.company_id || s.company_id === companyId));
       let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
-        const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
+        // No row's minimum is met: pick a vendor as if the smallest minimum (in the stock unit) were ordered, as Odoo's
+        // `_pick_supplier` drops the minimum quantity to find one. The RFQ line still orders the demand itself, as
+        // Odoo's `_prepare_purchase_order_line_from_procurement` orders the procurement quantity, not the minimum.
+        const minSupp = Math.min(...suppliers.map((s) => minQtyIn(next, s, stockUnit)));
         bestQty = Math.max(qty, minSupp);
         best = vendorPrice(next, op.product_id, { qty: bestQty, companyId, uomId: stockUnit, accept: serves });
       }
@@ -176,10 +203,7 @@ export function orderOrderpoints(db, ids) {
       const tax = productTax(next, prod, 'purchase', null, op.company_id ?? 1) ?? { tax: 0 };
 
       // Check for existing draft RFQ to extend/merge
-      const existingRfq = search(next, 'purchase.order').find(
-        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id)
-          && (po.requisition_id ?? null) === requisitionId,
-      );
+      const existingRfq = draftFor(vendor, requisitionId);
 
       if (existingRfq) {
         const lines = [...(existingRfq.order_line ?? [])];

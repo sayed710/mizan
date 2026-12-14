@@ -1,6 +1,7 @@
 // Purchase agreements (Qodo review round on PR #414): upgrade id safety, replenishment eligibility (company, unit,
 // dates, remaining quantity), agreement currency on linked quotes, vendor price rows owned by an agreement, and
-// deleting an agreement whose quotation storage hides from the default search.
+// deleting an agreement whose quotation storage hides from the default search. Later round: vendor minimums in a pack
+// unit, two rules sharing one blanket order's remaining quantity, and a buyer's agreement delete unlinking locked quotations.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write, unlink } from './orm.js';
@@ -224,4 +225,71 @@ test('deleting an agreement clears the link of a quotation the default search hi
   const server = applyDiff(db, diffDb(db, deleted), { isAdmin: true });
   assert.equal(read(server, REQ, req.id) ?? null, null);
   assert.equal(stored(server, PO, quote.id).requisition_id ?? null, null);
+});
+
+test('replenishment finds a vendor whose minimum is in its own pack unit, and orders the demand itself (as Odoo)', () => {
+  const seeded = seed();
+  const units = unitId(seeded, 'Units');
+  const dozens = unitId(seeded, 'Dozens');
+  // Stocked individually, no default vendor, one vendor selling at least two dozens at 60 a dozen.
+  let { db, product, op } = replenishable({ uom_id: units, vendor_id: null });
+  const plainRow = search(db, INFO).find((s) => s.product_id === product);
+  db = write(db, INFO, plainRow.id, { min_qty: 2, uom_id: dozens, price: 60 });
+  const manual = replenishFor(db, op, 5);
+  const [rfq] = draftsOf(manual, product);
+  assert.ok(rfq, 'a quote is made for the only vendor');
+  // Odoo's `_pick_supplier` drops the minimum to find a vendor; the line orders the procurement quantity.
+  assert.deepEqual([rfq.partner_id, rfq.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit])], [3, [[null, 5, 5]]]);
+  // The computed quantity is raised to that minimum in the stock unit: 24 units, not 2.
+  const computed = orderOrderpoints(db, [op]);
+  assert.deepEqual(draftsOf(computed, product)[0].order_line.map((l) => [l.qty, l.price_unit]), [[24, 5]]);
+  // Through sync too.
+  const server = applyDiff(db, diffDb(db, manual), { isAdmin: false, author: 'test' });
+  assert.deepEqual(draftsOf(server, product)[0].order_line.map((l) => l.qty), [5]);
+});
+
+test("two rules on one product cannot together put more on a blanket order's RFQ than the agreement has left", () => {
+  const { db: base, product, op } = replenishable();
+  // A second location with its own rule for the same product.
+  const location = create(base, 'stock.location', { name: 'PKG6 second stock', usage: 'internal', company_id: 1 });
+  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 second warehouse', code: 'PK6', company_id: 1, lot_stock_id: location.id });
+  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  let db = confirmRequisition(req.db, req.id);
+  db = replenishFor(db, op, 6);
+  db = replenishFor(db, op2.id, 6);
+  const linked = draftsOf(db, product).find((o) => o.requisition_id === req.id);
+  const plain = draftsOf(db, product).find((o) => !o.requisition_id);
+  assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 6]], 'the agreement keeps the first six');
+  assert.deepEqual([plain.partner_id, plain.order_line.map((l) => [l.orderpoint_id, l.qty, l.price_unit])], [3, [[op2.id, 6, 40]]], 'the next vendor takes the rest');
+  // Rerunning the first rule replaces its own line instead of counting it twice: 8 of the 10 still fit.
+  db = replenishFor(db, op, 8);
+  assert.deepEqual(read(db, PO, linked.id).order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 8]]);
+  // The agreement's RFQ confirms, which it could not if both rules had landed on it.
+  const confirmed = run(db, PO, linked.id, 'Confirm Order').db;
+  assert.equal(read(confirmed, PO, linked.id).state, 'purchase');
+  // Once 8 are bought only 2 are left: a new 6 goes to the next vendor.
+  const after = replenishFor(confirmed, op2.id, 6);
+  assert.equal(draftsOf(after, product).filter((o) => o.requisition_id === req.id).length, 0);
+});
+
+test('a buyer deleting a cancelled agreement unlinks its locked quotations through sync, and only then', () => {
+  let db = seed();
+  const req = blanket(db);
+  db = confirmRequisition(req.db, req.id);
+  const quote = newQuotationFromRequisition(db, req.id);
+  db = cancelRequisition(quote.db, req.id);
+  assert.equal(read(db, PO, quote.id).state, 'cancel');
+  db = { ...db, records: { ...db.records, [PO]: db.records[PO].map((p) => (p.id === quote.id ? { ...p, active: false } : p)) } };
+  const buyer = { isAdmin: false, author: 'Buyer', login: 'buyer' };
+  const deleted = unlink(db, REQ, [req.id]);
+  const server = applyDiff(db, diffDb(db, deleted), buyer);
+  assert.equal(read(server, REQ, req.id) ?? null, null);
+  assert.deepEqual([stored(server, PO, quote.id).requisition_id ?? null, stored(server, PO, quote.id).state], [null, 'cancel']);
+  // Without deleting the agreement, the locked quotation's link stays locked for a buyer.
+  const unlinked = { ...db, records: { ...db.records, [PO]: db.records[PO].map((p) => (p.id === quote.id ? { ...p, requisition_id: null } : p)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, unlinked), buyer), /locked: Purchase Agreement/);
+  // Deleting the agreement does not open the quotation's other fields.
+  const alsoEdited = { ...deleted, records: { ...deleted.records, [PO]: deleted.records[PO].map((p) => (p.id === quote.id ? { ...p, incoterm_location: 'Port X' } : p)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, alsoEdited), buyer), /locked/);
 });
