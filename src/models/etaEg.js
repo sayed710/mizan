@@ -6,7 +6,7 @@ import { allocateCents, findCompanyCurrencyRecord, documentCurrency } from '../m
 import { commercialPartnerId, companyRoundingMethod, today, validDate } from './common.js';
 import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
-import { invoiceCurrencyRate, rawInvoiceTotalDoc } from './ledger.js';
+import { invoiceCurrencyRate, invoiceTaxGroups, rawInvoiceTotalDoc } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote, taxRowsFactor } from './taxes.js';
 import { mixedDiscountFactor } from './terms.js';
 import { ETA_LOCKED_STATES } from './finance.js';
@@ -253,13 +253,22 @@ function fitPostedMixedTaxes(move, entries, errors) {
     place.at.push([i, j]);
     places.set(key, place);
   }));
-  // Every posted tax line goes to one place at most: its tax's, else the one place its name belongs to.
-  for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
+  // Every posted tax line goes to one place at most: its tax's by id; a line without an id to the place kept by that
+  // very name, else to the one taxed place known by that name whose own line is not already on the entry.
+  const taxLines = (move.line_ids ?? []).filter(isTaxLine);
+  for (const line of taxLines) {
     const own = line.tax_id != null ? places.get(`id:${Number(line.tax_id)}`) : null;
+    if (own) own.lines.push(line);
+  }
+  for (const line of taxLines) {
+    if (line.tax_id != null && places.has(`id:${Number(line.tax_id)}`)) continue;
     const named = clean(line.tax_name);
-    const matches = own ? [own] : named ? [...places.values()].filter((place) => place.names.has(named)) : [];
-    if (matches.length > 1) errors.push(`The posted tax ${named} matches more than one tax on the lines; ETA cannot export it`);
-    if (matches.length === 1) matches[0].lines.push(line);
+    if (!named) continue;
+    const direct = places.get(`name:${named}`);
+    if (direct) { direct.lines.push(line); continue; }
+    const aliases = [...places.entries()].filter(([key, place]) => key.startsWith('id:') && place.names.has(named) && !place.lines.some((l) => l.tax_id != null));
+    if (aliases.length > 1) errors.push(`The posted tax ${named} matches more than one tax on the lines; ETA cannot export it`);
+    if (aliases.length === 1) aliases[0][1].lines.push(line);
   }
   const items = entries.map((entry) => [...entry.line.taxableItems]);
   for (const place of places.values()) {
@@ -293,32 +302,60 @@ function bookedReceivableDoc(db, move) {
   return Math.abs(lines.reduce((s, l) => s + (l.amount_currency != null ? Number(l.amount_currency) || 0 : (Number(l.debit) || 0) - (Number(l.credit) || 0)), 0));
 }
 
+/** A posted tax row's amount in the document currency, in the document's own direction. */
+function postedTaxDoc(move, line) {
+  const net = line.amount_currency != null && line.currency_id != null ? -(Number(line.amount_currency) || 0) : (Number(line.credit) || 0) - (Number(line.debit) || 0);
+  return move.move_type === 'out_refund' ? -net : net;
+}
+
 /**
- * Whether a cash rounding moved a posted tax. Posting records on each tax line what the rounding added to it, which
- * later edits of the rounding method, the payment term or the tax rounding policy cannot change. Entries posted before
- * that record are read from the booked total instead: a rounding that changed the total and booked no rounding item put
- * its difference into a tax. Their total before rounding is rebuilt with the discount share they were posted with,
- * under each tax rounding policy the company could have had, and nothing about the rounding method is taken from its
- * current settings. Returns null when those policies disagree: the entry cannot tell.
+ * How an older entry's posted tax rows compare with the taxes rebuilt under one tax rounding policy: false when they
+ * match, true when exactly one differs by what the total moved (a cash rounding put it there), null when the policy
+ * cannot have produced them. Rows are paired by account and tax name, which posting copies from the tax it rebuilds.
+ */
+function policyExplainsTaxes(db, move, method, ctx, booked, unit) {
+  const key = (accountId, name) => `${accountId ?? ''}|${clean(name)}`;
+  const diffs = new Map();
+  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
+    diffs.set(key(group.account_id, group.tax_name), (diffs.get(key(group.account_id, group.tax_name)) ?? 0) - group.document_amount);
+  }
+  for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
+    diffs.set(key(line.account_id, line.tax_name), (diffs.get(key(line.account_id, line.tax_name)) ?? 0) + postedTaxDoc(move, line));
+  }
+  const moved = [...diffs.values()].filter((d) => Math.abs(d) >= unit / 2);
+  if (!moved.length) return false;
+  if (moved.length > 1) return null;
+  const raw = Math.abs(rawInvoiceTotalDoc(db, move, method, null, { discountFactor: ctx.mixed }));
+  return Math.abs(Math.abs(moved[0]) - Math.abs(booked - raw)) < unit / 2 ? true : null;
+}
+
+/**
+ * Whether a cash rounding moved a posted tax. Posting records on the first counterpart what the rounding added to the
+ * taxes, which later edits of the rounding method, the payment term or the tax rounding policy cannot change. Entries
+ * posted before that record are rebuilt with the discount share they were posted with, under each tax rounding policy
+ * the company could have had, and nothing is taken from the rounding method's current settings: a policy whose taxes
+ * match the posted rows, or differ in one row by what the total moved, could have produced them. Returns null when no
+ * policy could, or those that could disagree: the entry cannot tell.
  */
 function postedTaxAdjusted(db, move, ctx) {
   const lines = move.line_ids ?? [];
-  if (!move.invoice_cash_rounding_id || lines.some(isRoundingLine) || !lines.some(isTaxLine)) return false;
   const unit = Number(ctx.docCurrency?.rounding) || 0.01;
-  const recorded = lines.filter((l) => l.cash_rounding_doc != null);
-  if (recorded.length) return recorded.some((l) => Math.abs(Number(l.cash_rounding_doc) || 0) >= unit / 2);
+  const recorded = lines.filter((l) => l.cash_rounding_tax_doc != null);
+  if (recorded.length) return recorded.some((l) => Math.abs(Number(l.cash_rounding_tax_doc) || 0) >= unit / 2);
+  if (!move.invoice_cash_rounding_id || lines.some(isRoundingLine) || !lines.some(isTaxLine)) return false;
   const booked = bookedReceivableDoc(db, move);
   if (booked == null) return false;
   const outcomes = new Set();
+  let explained = false;
   for (const method of ['round_per_line', 'round_globally']) {
     try {
-      outcomes.add(Math.abs(Math.abs(rawInvoiceTotalDoc(db, move, method, null, { discountFactor: ctx.mixed })) - booked) >= unit / 2);
+      const outcome = policyExplainsTaxes(db, move, method, ctx, booked, unit);
+      if (outcome != null) { outcomes.add(outcome); explained = true; }
     } catch (err) {
       if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
-      outcomes.add(null);
     }
   }
-  return outcomes.size === 1 ? [...outcomes][0] : null;
+  return explained && outcomes.size === 1 ? [...outcomes][0] : null;
 }
 
 /** What a negative down payment line takes off: its net and each tax's amount in EGP, with the taxes it was posted with. */

@@ -505,7 +505,7 @@ test('ETA 22k: a foreign tax round-down too small to show in pounds is still ref
 const INDETERMINATE = 'The posted entry does not show whether its cash rounding adjusted the tax; ETA cannot export it';
 /** The same database with the move's journal lines changed by `edit`, as an entry posted by an older version would read. */
 const withLines = (db, id, edit) => ({ ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => (m.id !== id ? m : { ...m, line_ids: m.line_ids.map(edit) })) } });
-const unrecorded = ({ cash_rounding_doc: _recorded, ...line }) => line;
+const unrecorded = ({ cash_rounding_tax_doc: _recorded, ...line }) => line;
 
 test('ETA 22l: editing the cash rounding method or the payment term after posting does not change whether a tax was adjusted', () => {
   const ctx = egSetup();
@@ -556,4 +556,44 @@ test('ETA 22n: a tax renamed between two lines is fitted once under a mixed disc
   // A line booked by name only, before tax lines carried an id, still goes to that tax once.
   const legacy = withLines(ctx.db, id, ({ tax_id: _taxId, ...line }) => line);
   assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', id)).errors, []);
+});
+
+test('ETA 22o: a cash rounding that wipes a tax out entirely is still refused', () => {
+  const ctx = egSetup();
+  const table = taxLike(ctx, { name: 'Table 10 fixed', amount_type: 'fixed', amount: 10, eta_tax_type: 'T3', eta_sub_type: 'Tbl02' });
+  const line = (price_unit, taxIds) => models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty: 1, price_unit, tax_ids: taxIds }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+  // 0 + 10 table tax, 10 + 1.37 VAT after the 2% mixed discount, and 88.63 untaxed: 110, rounded down to 100.
+  const down = roundingMethod(ctx, { rounding: 100, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: line(0, [table]) }, { prepared: line(10, [ctx.tax('sale', 'VAT 14%')]) }, { prepared: line(88.63, []) }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: down });
+  const move = read(ctx.db, 'account.move', id);
+  assert.equal(receivableOf(ctx.db, id), 100);
+  assert.ok(!move.line_ids.some((l) => l.tax_name === 'Table 10 fixed'), 'the wiped-out tax has no journal row');
+  assert.ok(buildEta(ctx.db, move).errors.includes(ADJUSTED));
+});
+
+test('ETA 22p: a tax kept by name only and the same tax by id are each filed once under a mixed discount', () => {
+  const ctx = egSetup();
+  const withId = prepare(ctx, { price_unit: 100 });
+  const unlink = ({ tax_id: _taxId, ...rest }) => rest;
+  const { tax_ids: _taxIds, ...nameOnly } = { ...unlink(prepare(ctx, { price_unit: 200 })), tax_breakdown: prepare(ctx, { price_unit: 200 }).tax_breakdown.map(unlink) };
+  const id = postInvoice(ctx, [{ prepared: withId }, { prepared: { ...nameOnly, tax_ids: [] } }], { invoice_payment_term_id: mixedTerm(ctx) });
+  const vatRows = read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_name === 'VAT 14%' && !l.tax_grid_base && !l.tax_zero);
+  assert.equal(vatRows.length, 2, 'one row by id and one by name');
+  assert.ok(vatRows.some((l) => l.tax_id == null) && vatRows.some((l) => l.tax_id != null));
+  const document = exported(ctx, id);
+  const filed = document.invoiceLines.map((l) => roundTo(l.taxableItems.reduce((s, item) => s + item.amount, 0)));
+  const booked = vatRows.map((l) => roundTo((l.credit || 0) - (l.debit || 0)));
+  assert.deepEqual(filed.sort((a, b) => a - b), booked.sort((a, b) => a - b));
+});
+
+test('ETA 22q: an older entry whose tax rows rule out the policy that would need a cash adjustment still files', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  taxLike(ctx, { name: 'Table 10%', amount_type: 'percent', amount: 10, eta_tax_type: 'T2', eta_sub_type: 'Tbl01' });
+  // VAT and the 10% table tax each round higher line by line than together, so the two policies give other totals.
+  const small = (taxName) => [0, 1, 2].map(() => ({ price_unit: 0.05, taxName }));
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ price_unit: 1000 }, ...small('VAT 14%'), ...small('Table 10%')], { invoice_cash_rounding_id: cents });
+  const db = withLines(ctx.db, id, unrecorded);
+  assert.deepEqual(buildEta(db, read(db, 'account.move', id)).errors, []);
 });

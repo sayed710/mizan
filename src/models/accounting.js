@@ -3457,8 +3457,8 @@ const lineItem = {
     tax_base: { type: 'monetary', label: 'Tax Base', currency: 'company', hidden: true },
     tax_base_signed: { type: 'boolean', label: 'Tax Base', hidden: true },
     tax_zero: { type: 'boolean', label: 'Tax', hidden: true },
-    // What the invoice's cash rounding added to this tax when posted (document currency), so the decision outlives later edits of the rounding, term or tax settings.
-    cash_rounding_doc: { type: 'monetary', label: 'Cash Rounding', hidden: true, readonly: true },
+    // What the invoice's cash rounding added to its taxes when posted (document currency), kept on the first counterpart.
+    cash_rounding_tax_doc: { type: 'monetary', label: 'Cash Rounding', hidden: true, readonly: true },
     tax_side: { type: 'selection', label: 'Tax', hidden: true, options: [['sale', 'Sales'], ['purchase', 'Purchases']] },
     tax_id: { type: 'many2one', relation: 'account.tax', label: 'Tax', hidden: true },
     group_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Originator Group of Taxes', readonly: true, hidden: true },
