@@ -1150,7 +1150,7 @@ export const salesModels = {
             // The transfers are scheduled for the expected arrival (Odoo's move date = line date_planned).
             const scheduled_date = read(confirmed, 'purchase.order', r.id)?.date_planned || undefined;
             if (!r.dropship_partner_id) return { db: createPicking(confirmed, { type: 'incoming', partner_id: r.partner_id, origin: r.name, lines: r.order_line, link: { purchase_id: r.id }, scheduled_date }) };
-            const moves = r.order_line.map((l, i) => ({ product_id: l.product_id, qty: toStock(confirmed, l, Number(l.qty)), so_line: l.so_line, po_line: i }));
+            const moves = r.order_line.map((l, i) => ({ product_id: l.product_id, qty: toStock(confirmed, l, Number(l.qty)), so_line: l.so_line, po_line: i, ...(l.date_planned ? { date: l.date_planned } : {}) }));
             let next = confirmed;
             const external = (name) => {
               let location = (next.records['stock.location'] ?? []).find((l) => l.name === name && l.usage === 'view' && (l.company_id ?? 1) === (r.company_id ?? 1));

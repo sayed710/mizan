@@ -386,3 +386,137 @@ test('Deliver To only accepts an active warehouse of the order company; a compan
   const drop = create(db, 'purchase.order', { partner_id: 2, dropship_partner_id: 1, order_line: [] });
   assert.equal(read(drop.db, 'purchase.order', drop.id).warehouse_id ?? null, null, 'a dropship order needs no warehouse');
 });
+
+test("an inter-company quote plans its lines on the buying company's vendor lines, never the seller company's", async () => {
+  const { createCompany, ensureMainCompany, interCompanyRules } = await import('./models/company.js');
+  const main = ensureMainCompany(seed());
+  let db = createCompany(main, { name: 'Buyer Co', currency_id: read(main, 'res.company', 1).currency_id, intercompany_rule: 'sale_purchase' }).db;
+  db = write(db, 'product', 2, { company_id: null });
+  const seller = read(db, 'res.company', 1).partner_id;
+  const start = db = create(db, 'product.supplierinfo', { partner_id: seller, product_id: 2, price: 30, min_qty: 1, delay: 9, company_id: 1 }).db;
+  const quote = (base) => {
+    const sale = create(base, 'sale.order', { company_id: 1, partner_id: read(base, 'res.company', 2).partner_id, order_line: [{ product_id: 2, qty: 3, price_unit: 42, tax: 0 }] });
+    const after = interCompanyRules(write(sale.db, 'sale.order', sale.id, { state: 'sale' }), sale.id);
+    return { db: after, po: read(after, 'purchase.order', read(after, 'sale.order', sale.id).auto_purchase_id) };
+  };
+  let { po } = quote(db);
+  assert.equal(po.company_id, 2);
+  assert.equal(po.order_line[0].date_planned, undefined, "the seller company's 9 lead days do not plan the buyer's quote");
+  db = create(start, 'product.supplierinfo', { partner_id: seller, product_id: 2, price: 31, min_qty: 1, delay: 3, company_id: 2 }).db;
+  let made;
+  ({ db: made, po } = quote(db));
+  assert.equal(po.order_line[0].date_planned, addDays(po.date_order, 3), "the buyer company's own vendor line plans it");
+  assert.equal(po.date_planned, addDays(po.date_order, 3));
+  assert.equal(read(sync(db, made, ADMIN), 'purchase.order', po.id).date_planned, addDays(po.date_order, 3), 'replayed on the server');
+});
+
+test('a vendor line in another unit category, expired or not, never blocks a buy-on-order sale; another vendor line still plans it', () => {
+  let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  const kg = search(db, 'uom.uom').find((u) => u.name === 'kg');
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 25, min_qty: 2, delay: 1, uom_id: kg.id, date_end: addDays(today(), -30) }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 26, min_qty: 2, delay: 2, uom_id: kg.id, sequence: 1 }).db;
+  const confirm = (base) => {
+    const sale = create(base, 'sale.order', { partner_id: 1, order_line: [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }] });
+    const after = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+    return { db: after, rfq: search(after, 'purchase.order').find((p) => p.sale_id === sale.id) };
+  };
+  let { rfq } = confirm(db);
+  assert.equal(rfq.state, 'draft', 'the sale confirms and procures');
+  assert.equal(rfq.order_line[0].date_planned, undefined, 'no vendor line applies: the line keeps no planned date');
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 30, min_qty: 1, delay: 4 }).db;
+  const next = confirm(db);
+  rfq = next.rfq;
+  assert.equal(rfq.order_line[0].date_planned, addDays(rfq.date_order, 4), 'the applicable vendor line plans it');
+  assert.equal(read(sync(db, next.db, ADMIN), 'purchase.order', rfq.id).date_planned, addDays(rfq.date_order, 4));
+});
+
+test('replenishment adding a product to its open quote plans the new line on its lead time and moves the arrival earlier', async () => {
+  const { ensureMainWarehouse } = await import('./models/warehouse.js');
+  const { orderOrderpoints } = await import('./models/orderpoint.js');
+  let db = ensureMainWarehouse(seed());
+  const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const slow = create(db, 'product', { name: 'Slow part', type: 'goods', cost: 10, vendor_id: 2 });
+  const fast = create(slow.db, 'product', { name: 'Fast part', type: 'goods', cost: 20, vendor_id: 2 });
+  db = create(fast.db, 'product.supplierinfo', { partner_id: 2, product_id: slow.id, price: 9, delay: 10 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: fast.id, price: 19, delay: 2 }).db;
+  const rule = (base, product) => create(base, 'stock.warehouse.orderpoint', { product_id: product, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const op1 = rule(db, slow.id);
+  const op2 = rule(op1.db, fast.id);
+  db = orderOrderpoints(op2.db, [op1.id]);
+  const rfq = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment');
+  assert.equal(rfq.date_planned, addDays(rfq.date_order, 10));
+  const base = db;
+  db = orderOrderpoints(db, [op2.id]);
+  const order = read(db, 'purchase.order', rfq.id);
+  assert.deepEqual(order.order_line.map((l) => l.date_planned), [addDays(rfq.date_order, 10), addDays(rfq.date_order, 2)], 'the added line is planned; the first keeps its date');
+  assert.equal(order.date_planned, addDays(rfq.date_order, 2), 'the order expects its earliest line');
+  const replayed = read(sync(base, db, ADMIN), 'purchase.order', rfq.id);
+  assert.equal(replayed.date_planned, addDays(rfq.date_order, 2));
+  db = write(db, 'purchase.order', rfq.id, { order_line: [...order.order_line, { product_id: fast.id, qty: 1, price_unit: 19, tax: 0, date_planned: '2027-03-01' }] });
+  assert.equal(read(db, 'purchase.order', rfq.id).order_line[2].date_planned, '2027-03-01', 'an explicit line date is kept');
+});
+
+test('a backorder holding only later lines is scheduled on their own date, for receipts and dropship transfers', () => {
+  const early = addDays(today(), 3);
+  const late = addDays(today(), 15);
+  for (const dropship of [false, true]) {
+    let { start, db, po, goods } = setup(dropship ? { dropship_partner_id: 1 } : {});
+    const lamp = read(db, 'purchase.order', po).order_line[0];
+    db = write(db, 'purchase.order', po, { order_line: [{ ...lamp, date_planned: early }, { product_id: goods, qty: 2, price_unit: 40, tax: 0, date_planned: late }] });
+    let base = db = sync(start, db, ADMIN);
+    db = run(db, 'purchase.order', po, 'Confirm Order');
+    base = db = sync(base, db);
+    const [transfer] = pickings(db, po);
+    assert.equal(transfer.picking_type, dropship ? 'dropship' : 'incoming');
+    assert.equal(transfer.scheduled_date, early, 'the transfer is scheduled on the earliest line');
+    db = write(db, 'stock.picking', transfer.id, { move_ids: transfer.move_ids.map((m, i) => ({ ...m, quantity: i === 0 ? m.qty : 0 })) });
+    db = run(db, 'stock.picking', transfer.id, 'Validate');
+    db = sync(base, db);
+    const backorder = pickings(db, po).find((p) => p.state !== 'done');
+    assert.equal(backorder.backorder_id, transfer.id);
+    assert.equal(backorder.scheduled_date, late, `the ${dropship ? 'dropship' : 'receipt'} backorder keeps the later line's date`);
+    assert.equal(backorder.scheduled_date < today(), false);
+    if (!dropship) {
+      const moved = addDays(today(), 20);
+      db = write(db, 'purchase.order', po, { date_planned: moved });
+      const after = read(db, 'stock.picking', backorder.id);
+      assert.equal(after.scheduled_date, moved, 'a new expected arrival moves the open receipt');
+      assert.deepEqual(after.move_ids.map((m) => m.date), [moved], 'and its moves');
+    }
+  }
+});
+
+test('a purchase whose receipts were all cancelled no longer supplies the sale: cancelling the last live purchase propagates', () => {
+  let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }] });
+  db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+  const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
+  const second = create(db, 'purchase.order', { partner_id: 3, sale_id: sale.id, order_line: [{ ...rfq.order_line[0], qty: 2 }] });
+  db = run(second.db, 'purchase.order', second.id, 'Confirm Order');
+  const [dead] = pickings(db, second.id);
+  db = write(db, 'stock.picking', dead.id, { state: 'cancel' });
+  assert.equal(read(db, 'stock.picking', dead.id).state, 'cancel');
+  db = write(db, 'purchase.order', rfq.id, { order_line: rfq.order_line.map((l) => ({ ...l, propagate_cancel: true })) });
+  const base = db;
+  const delivery = search(db, 'stock.picking').find((p) => p.sale_id === sale.id && p.picking_type !== 'incoming');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  assert.equal(read(db, 'stock.picking', delivery.id).state, 'cancel', 'nothing else can deliver the goods, so the delivery is cancelled');
+  assert.equal(read(sync(base, db), 'stock.picking', delivery.id).state, 'cancel', 'replayed on the server');
+});
+
+test("the transfer index lists every transfer of an order once, in creation order, without touching the records", async () => {
+  const { orderPickings } = await import('./models/purchase-receipts.js');
+  let { db, po } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  for (let i = 0; i < 4; i++) {
+    const open = pickings(db, po).find((p) => p.state !== 'done');
+    db = write(db, 'stock.picking', open.id, { move_ids: open.move_ids.map((m) => ({ ...m, quantity: 1 })) });
+    db = run(db, 'stock.picking', open.id, 'Validate');
+  }
+  const before = [...db.records['stock.picking']];
+  const listed = orderPickings(db, read(db, 'purchase.order', po));
+  assert.deepEqual(listed.map((p) => p.id), pickings(db, po).map((p) => p.id));
+  assert.equal(listed.length, 5);
+  assert.deepEqual(db.records['stock.picking'], before);
+  assert.strictEqual(orderPickings(db, read(db, 'purchase.order', po)), listed, 'built once per transfer array');
+});

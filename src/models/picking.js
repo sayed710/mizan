@@ -153,8 +153,10 @@ export function validatePicking(db, picking, { backorder = true, apply, date = t
   });
   let backorderId = null;
   if (rest.length && backorder) {
+    // Odoo's _compute_scheduled_date: the earliest date of the moves left (a move without its own date has the transfer's).
+    const scheduled = rest.map((l) => l.date ?? picking.scheduled_date).filter(Boolean).sort()[0];
     const res = create(next, 'stock.picking', {
-      company_id: picking.company_id ?? 1, picking_type: picking.picking_type, partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: picking.scheduled_date ?? date,
+      company_id: picking.company_id ?? 1, picking_type: picking.picking_type, partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: scheduled ?? date,
       sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, carrier_id: picking.carrier_id ?? null,
       location_id: picking.location_id ?? null, location_dest_id: picking.location_dest_id ?? null, backorder_id: picking.id, return_of: picking.return_of ?? null, move_ids: rest, state: 'draft',
     });

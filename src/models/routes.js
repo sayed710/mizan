@@ -89,12 +89,24 @@ const orderUnitOf = (db, productId, uomId) => {
   return uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
 };
 
-/** The vendor pricelist line that applies (valid dates, min quantity, then sequence and price), without pricing it. */
-export function vendorLine(db, productId, { partnerId, qty = 1, date = today(), uomId = null } = {}) {
+/**
+ * The vendor pricelist line that applies (company, vendor, valid dates, min quantity, then sequence and price), without
+ * pricing it. With companyId only that company's vendor lines count (Odoo's _get_filtered_supplier for the order
+ * company). Vendor, company and dates are checked before the unit: a vendor line whose unit is in another category
+ * than the order unit cannot take the quantity, so it is skipped instead of blocking the order.
+ */
+export function vendorLine(db, productId, { partnerId, qty = 1, date = today(), uomId = null, companyId = null } = {}) {
   const orderUnit = orderUnitOf(db, productId, uomId);
+  const sameCategory = (s) => {
+    const from = read(db, 'uom.uom', orderUnit);
+    const to = read(db, 'uom.uom', s.uom_id);
+    return Boolean(from && to && from.category_id === to.category_id);
+  };
   return search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
-    && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
-    && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
+    && (companyId == null || (s.company_id ?? 1) === companyId)
+    && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date)
+    && (!s.uom_id || !orderUnit || sameCategory(s))
+    && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0] ?? null;
 }
 

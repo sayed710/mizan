@@ -86,7 +86,8 @@ const LINE_FIELDS = {
   'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule') } },
   'repair.order': { operations: { tax: hidden('float', 'Tax %') } },
   'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense') } },
-  'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number') } },
+  // date: a purchase move's planned date (its line's expected arrival), which schedules its backorder (purchase-receipts.js).
+  'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number'), date: hidden('date', 'Scheduled Date') } },
 };
 
 /**

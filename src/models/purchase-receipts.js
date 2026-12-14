@@ -26,7 +26,11 @@ export const orderPickings = (db, order) => {
   let index = pickingIndex.get(all);
   if (!index) {
     index = new Map();
-    for (const p of all) if (p.purchase_id != null) index.set(p.purchase_id, [...(index.get(p.purchase_id) ?? []), p]);
+    for (const p of all) {
+      if (p.purchase_id == null) continue;
+      const bucket = index.get(p.purchase_id);
+      if (bucket) bucket.push(p); else index.set(p.purchase_id, [p]);
+    }
     pickingIndex.set(all, index);
   }
   return index.get(order.id) ?? [];
@@ -96,7 +100,10 @@ export function receiveTarget(db, order) {
 export function sellerDatePlanned(db, order, line) {
   if (!line?.product_id || line.display_type) return null;
   const date = order?.date_order || today();
-  const seller = vendorLine(db, line.product_id, { partnerId: order?.partner_id, qty: num(line.qty), date, uomId: line.uom_id ?? null });
+  // Only the order company's vendor lines plan it (Odoo selects the seller with_company(order company)), so an
+  // inter-company quote never takes the selling company's lead time.
+  const companyId = order?.company_id ?? getActiveCompany() ?? 1;
+  const seller = vendorLine(db, line.product_id, { partnerId: order?.partner_id, qty: num(line.qty), date, uomId: line.uom_id ?? null, companyId });
   return seller ? addDays(date, num(seller.delay)) : null;
 }
 
@@ -105,6 +112,14 @@ const sellerPlanned = (db, order) => (order.order_line ?? []).map((l) => {
   const planned = productLine(l) ? sellerDatePlanned(db, order, l) : null;
   return planned ? { ...l, date_planned: planned } : l;
 });
+
+/**
+ * Undated product lines (orders made or extended by procurement, not the line editor) are planned on the vendor's lead
+ * days, as Odoo's stored line compute does when a line is created; dated lines keep their date.
+ */
+const planUndated = (db, order, orderLines) => (Array.isArray(orderLines) && orderLines.some((l) => productLine(l) && !l.date_planned)
+  ? orderLines.map((l) => (productLine(l) && !l.date_planned ? sellerPlanned(db, { ...order, order_line: [l] })[0] : l))
+  : orderLines);
 
 /** The order's warehouse must exist, be active and belong to the order's company (Odoo's check_company). */
 function warehouseError(db, r) {
@@ -133,10 +148,16 @@ function setReceived(db, r, values = {}) {
  */
 export function propagateCancel(db, order) {
   if (!order.sale_id) return db;
-  // A sale line another (not cancelled) purchase still supplies keeps its delivery move as it is: Odoo only unlinks
-  // the cancelled purchase line from a move created for several purchase lines.
+  // A sale line another purchase still supplies keeps its delivery move as it is: Odoo only unlinks the cancelled
+  // purchase line from a move created for several purchase lines, and the move's cancellation propagates once every
+  // other incoming move is cancelled (stock.move _action_cancel siblings). So an RFQ (supply still to come) or a
+  // confirmed order with a receipt that is not cancelled (open, or goods already received) still supplies; a confirmed
+  // order whose receipts were all cancelled does not.
   const others = search(db, 'purchase.order').filter((o) => o.id !== order.id && o.sale_id === order.sale_id && o.state !== 'cancel');
-  const stillSupplied = (l) => others.some((o) => lines(o).some((x) => x.so_line === l.so_line && x.product_id === l.product_id));
+  const supplies = (o, l) => o.state !== 'purchase'
+    || orderPickings(db, o).some((p) => p.state !== 'cancel' && !p.return_of && (p.move_ids ?? []).some((m) => m.product_id === l.product_id))
+    || lines(o).some((x) => x.so_line === l.so_line && x.product_id === l.product_id && num(x.qty_delivered) > 0);
+  const stillSupplied = (l) => others.some((o) => lines(o).some((x) => x.so_line === l.so_line && x.product_id === l.product_id) && supplies(o, l));
   const linked = lines(order).filter((l) => Number.isInteger(l.so_line) && !stillSupplied(l));
   if (!linked.length) return db;
   const lineOf = (m) => linked.find((l) => l.so_line === m.so_line && l.product_id === m.product_id);
@@ -219,17 +240,24 @@ export const purchaseReceiptModels = {
           ...(vals.receipt_reminder_email === undefined && partner ? { receipt_reminder_email: Boolean(partner.receipt_reminder_email), reminder_date_before_receipt: partner.reminder_date_before_receipt ?? 1 } : {}),
         };
       },
-      // Undated product lines (orders made by procurement, not the line editor) are planned on the vendor's lead days,
-      // as Odoo's stored line compute does on create; explicit dates are kept. The order expects its earliest line.
+      // Undated product lines are planned on create (planUndated); the order expects its earliest line.
       prepareCreate: (db, vals) => {
         const own = purchase.prepareCreate?.(db, vals);
         const v0 = own?.vals ?? vals;
-        const order = { ...v0, date_order: v0.date_order || today() };
-        const v = Array.isArray(v0.order_line) && v0.order_line.some((l) => productLine(l) && !l.date_planned)
-          ? { ...v0, order_line: v0.order_line.map((l) => (productLine(l) && !l.date_planned ? sellerPlanned(db, { ...order, order_line: [l] })[0] : l)) }
-          : v0;
+        const order_line = planUndated(db, { ...v0, date_order: v0.date_order || today() }, v0.order_line);
+        const v = order_line !== v0.order_line ? { ...v0, order_line } : v0;
         const first = Array.isArray(v.order_line) ? earliest(v) : null;
         return first ? { db: own?.db ?? db, vals: { ...v, date_planned: first } } : (v !== v0 ? { db: own?.db ?? db, vals: v } : own);
+      },
+      // Lines appended to an RFQ without the line editor (replenishment extending its open quote) are planned the
+      // same way; the order_line onchange then moves the expected arrival to the earliest line.
+      prepareWrite: (db, vals, before) => {
+        const own = purchase.prepareWrite?.(db, vals, before) ?? { db, vals };
+        const v = own.vals ?? vals;
+        if (!before || !['draft', 'sent'].includes(before.state) || !Array.isArray(v?.order_line)) return own;
+        const merged = { ...before, ...v, date_order: v.date_order ?? before.date_order ?? today() };
+        const order_line = planUndated(own.db ?? db, merged, v.order_line);
+        return order_line === v.order_line ? own : { ...own, vals: { ...v, order_line } };
       },
       guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals)
         // A newly chosen warehouse, or a company change, is checked; dropship orders may have none.
@@ -267,9 +295,9 @@ export const purchaseReceiptModels = {
           const order_line = (order.order_line ?? []).map((l) => (productLine(l) ? { ...l, date_promised: l.date_promised ?? l.date_planned ?? order.date_planned, qty_received_method: receivedMethod(next, l) } : l));
           next = write(next, 'purchase.order', order.id, { order_line, date_promised: order.date_promised ?? earliest({ order_line }) ?? order.date_planned ?? null });
         } else if (before?.state === 'purchase' && order.state === 'purchase' && order.date_planned && order.date_planned !== before.date_planned) {
-          // A new expected arrival moves the open receipts.
+          // A new expected arrival moves the open receipts and their moves (Odoo sets every line to the order date).
           next = orderPickings(next, order).filter((p) => OPEN.includes(p.state) && !p.return_of)
-            .reduce((acc, p) => write(acc, 'stock.picking', p.id, { scheduled_date: order.date_planned }), next);
+            .reduce((acc, p) => write(acc, 'stock.picking', p.id, { scheduled_date: order.date_planned, move_ids: (p.move_ids ?? []).map((m) => (m.date ? { ...m, date: order.date_planned } : m)) }), next);
         }
         if (before && before.state !== 'cancel' && order.state === 'cancel') next = propagateCancel(next, order);
         return next;
