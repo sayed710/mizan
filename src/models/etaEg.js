@@ -2,7 +2,7 @@
 // signed (CAdES-BES) before submission. Spec notes: sdk.invoicing.eta.gov.eg (documents/invoice-v1-0,
 // document-serialization-approach). Signing and submission need the taxpayer's token and API credentials.
 import { read, write } from '../orm.js';
-import { findCompanyCurrencyRecord, documentCurrency } from '../money.js';
+import { allocateCents, findCompanyCurrencyRecord, documentCurrency } from '../money.js';
 import { commercialPartnerId, companyRoundingMethod, today, validDate } from './common.js';
 import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
@@ -194,6 +194,7 @@ function invoiceLine(db, move, line, ctx, errors) {
   // A mixed early-payment discount keeps the full net but taxes a reduced base, which ETA states as a negative value difference.
   const valueDifference = ctx.mixed === 1 ? 0 : -r5(egp(computed.untaxed * (1 - ctx.mixed)));
   const taxableItems = [];
+  const taxIds = [];
   let taxes = 0;
   for (const component of computed.taxes) {
     const taxName = clean(component.tax_name) || component.tax_id;
@@ -207,6 +208,7 @@ function invoiceLine(db, move, line, ctx, errors) {
       errors.push(`Tax ${taxName} on line ${name} cannot be exported together with an early payment discount that reduces the tax`);
     }
     taxableItems.push(item);
+    taxIds.push(component.tax_id ?? null);
     taxes += SUBTRACTED_TAX_TYPES.has(item.taxType) ? -item.amount : item.amount;
   }
   const etaLine = {
@@ -229,7 +231,41 @@ function invoiceLine(db, move, line, ctx, errors) {
     taxableItems,
   };
   checkTaxBases(etaLine, errors, false);
-  return { line: etaLine, key: taxKey(computed.taxes, ctx.side) };
+  return { line: etaLine, key: taxKey(computed.taxes, ctx.side), taxIds };
+}
+
+/**
+ * Under a mixed early-payment discount the ledger discounts each tax in the document currency, rounds it there and
+ * only then converts it. Each tax's posted amount is shared over its lines in proportion to their own, and each line's
+ * value difference is the base that its VAT (or, without VAT, its table tax) then implies.
+ */
+function fitPostedMixedTaxes(move, entries, errors) {
+  const places = new Map();
+  entries.forEach((entry, i) => entry.taxIds.forEach((taxId, j) => {
+    if (taxId != null) places.set(Number(taxId), [...(places.get(Number(taxId)) ?? []), [i, j]]);
+  }));
+  const items = entries.map((entry) => [...entry.line.taxableItems]);
+  for (const [taxId, at] of places) {
+    const posted = postedSum(move, (l) => isTaxLine(l) && l.tax_id != null && Number(l.tax_id) === taxId);
+    const weights = at.map(([i, j]) => items[i][j].amount);
+    if (!(posted > 0) || !weights.some((w) => w > 0)) continue;
+    const shares = allocateCents(posted, weights);
+    at.forEach(([i, j], n) => { items[i][j] = { ...items[i][j], amount: r5(shares[n]) }; });
+  }
+  return entries.map((entry, i) => {
+    const taxableItems = items[i];
+    if (taxableItems.every((item, j) => item.amount === entry.line.taxableItems[j].amount)) return entry;
+    const totalTaxableFees = itemsAmount(taxableItems, TAXABLE_FEE_TYPES);
+    const vat = taxableItems.find((item) => item.taxType === 'T1' && item.rate > 0);
+    const table = taxableItems.find((item) => item.taxType === 'T2' && item.rate > 0);
+    const base = vat
+      ? vat.amount * 100 / vat.rate - itemsAmount(taxableItems, new Set(['T2', 'T3']))
+      : table ? table.amount * 100 / table.rate - itemsAmount(taxableItems, new Set(['T3'])) : null;
+    const valueDifference = base == null ? entry.line.valueDifference : r5(base - entry.line.netTotal - totalTaxableFees);
+    const line = { ...entry.line, taxableItems, totalTaxableFees, valueDifference, total: r5(entry.line.netTotal + taxSum(taxableItems)) };
+    checkTaxBases(line, errors, true);
+    return { ...entry, line };
+  });
 }
 
 /** What a negative down payment line takes off: its net and each tax's amount in EGP, with the taxes it was posted with. */
@@ -270,7 +306,41 @@ function reduceLine(line, cut, taxCuts) {
   };
 }
 
-/** Spread each advance deduction over the lines taxed the same way, by net and by each tax's own amount, as extra line discount. */
+/** The ETA types whose amounts make up the base of a percentage tax of `taxType`, beyond the net. */
+const baseTypes = (taxType) => (taxType === 'T1' ? new Set([...TAXABLE_FEE_TYPES, 'T2', 'T3']) : taxType === 'T2' ? new Set([...TAXABLE_FEE_TYPES, 'T3']) : new Set());
+// Percentage taxes are cut after the amounts their base includes: fees and fixed table tax, then table tax, then VAT.
+const cutOrder = (item) => (!(item?.rate > 0) ? 0 : item.taxType === 'T1' ? 2 : 1);
+
+/**
+ * Each tax's cut of an advance deduction on the lines taxed the same way. Fixed amounts are shared by what each line
+ * carries; a percentage tax is shared by how much the cuts already made lower that line's base for it, so every line
+ * keeps its tax on its own new base, and the cuts still add up to the posted deduction.
+ */
+function baseAwareTaxCuts(deduction, lines, netCuts) {
+  const result = new Array(deduction.taxes.length);
+  const order = deduction.taxes.map((_, j) => j).sort((a, b) => cutOrder(lines[0].taxableItems[a]) - cutOrder(lines[0].taxableItems[b]) || a - b);
+  for (const j of order) {
+    const amount = deduction.taxes[j];
+    const capacities = lines.map((line) => line.taxableItems[j]?.amount ?? 0);
+    const item = lines[0].taxableItems[j];
+    if (!(item?.rate > 0) || !(amount > 0)) {
+      result[j] = spread(amount, capacities);
+      continue;
+    }
+    const included = baseTypes(item.taxType);
+    const baseCuts = lines.map((line, n) => netCuts[n] + line.taxableItems.reduce((sum, other, k) => sum + (k !== j && included.has(other.taxType) && result[k] ? result[k].cuts[n] : 0), 0));
+    if (!baseCuts.some((cut) => cut > 0) || baseCuts.some((cut) => cut < 0)) {
+      result[j] = spread(amount, capacities);
+      continue;
+    }
+    const cuts = allocateCents(amount, baseCuts).map(r5);
+    const over = cuts.reduce((sum, cut, n) => sum + Math.max(0, cut - capacities[n]), 0);
+    result[j] = { cuts: cuts.map((cut, n) => Math.min(cut, capacities[n])), left: r5(over) };
+  }
+  return result;
+}
+
+/** Spread each advance deduction over the lines taxed the same way, by net and by each tax's base, as extra line discount. */
 function deductAdvances(entries, deductions, errors) {
   const lines = entries.map((entry) => entry.line);
   for (const deduction of deductions) {
@@ -285,7 +355,7 @@ function deductAdvances(entries, deductions, errors) {
       continue;
     }
     const net = spread(deduction.net, targets.map((i) => lines[i].netTotal));
-    const taxes = deduction.taxes.map((amount, j) => spread(amount, targets.map((i) => lines[i].taxableItems[j]?.amount ?? 0)));
+    const taxes = baseAwareTaxCuts(deduction, targets.map((i) => lines[i]), net.cuts);
     if (taxes.some((tax) => tax.left > 0.01)) {
       errors.push(`The tax of the down payment deduction of ${deduction.net} exceeds the tax of the invoice lines taxed the same way`);
       continue;
@@ -336,7 +406,8 @@ function documentTotals(db, move, invoiceLines, foreign, errors) {
   if (receivable == null || (move.invoice_cash_rounding_id && !rounding)) return { totalAmount, extraDiscountAmount };
   const exportedTax = r5(invoiceLines.reduce((s, l) => s + taxSum(l.taxableItems), 0));
   const bookedTax = postedSum(move, isTaxLine);
-  if (-rounded > 0.01) {
+  // Any posted upward rounding raises the receivable above the lines, however small; ETA has no adjustment that adds.
+  if (rounded < 0) {
     errors.push(`Cash rounding raises the total by ${r5(-rounded)}, which ETA cannot carry as a document adjustment`);
   } else if (Math.abs(bookedTax - exportedTax) > tolerance) {
     // A cash rounding that adjusts the biggest tax leaves no rounding item and books a tax its line cannot show.
@@ -406,7 +477,10 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
   const regular = lines.filter((l) => !isAdvanceDeduction(l));
   const deductions = lines.filter(isAdvanceDeduction).map((l) => advanceDeduction(l, ctx));
   if (deductions.length && ctx.mixed !== 1) errors.push('Down payments cannot be exported together with an early payment discount that reduces the tax');
-  const entries = regular.map((line, index) => invoiceLine(db, move, line, { ...ctx, index }, errors));
+  const lineEntries = regular.map((line, index) => invoiceLine(db, move, line, { ...ctx, index }, errors));
+  // A rounding that adjusts the biggest tax is refused below; its posted tax is not a discounted tax to share.
+  const taxRounding = move.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', move.invoice_cash_rounding_id)?.strategy === 'biggest_tax' : false;
+  const entries = ctx.mixed !== 1 && move.state === 'posted' && !taxRounding ? fitPostedMixedTaxes(move, lineEntries, errors) : lineEntries;
   const invoiceLines = deductAdvances(entries, deductions, errors);
   const taxTotals = new Map();
   for (const line of invoiceLines) for (const item of line.taxableItems) taxTotals.set(item.taxType, r5((taxTotals.get(item.taxType) ?? 0) + item.amount));

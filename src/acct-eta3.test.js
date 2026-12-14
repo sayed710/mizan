@@ -105,6 +105,14 @@ test('ETA 19: a cash rounding line that raises the total is reported precisely',
   assert.deepEqual(errors, ['Cash rounding raises the total by 0.43, which ETA cannot carry as a document adjustment']);
 });
 
+test('ETA 19a: a one-piastre upward rounding is refused too, not filed below the posted total', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100.04, taxName: '0% Exports' }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.05, rounding_method: 'UP', strategy: 'add_invoice_line' }) });
+  assert.equal(receivableOf(ctx.db, id), 100.05);
+  const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, ['Cash rounding raises the total by 0.01, which ETA cannot carry as a document adjustment']);
+});
+
 test('ETA 19b: the posted rounding item decides the export, not the rounding method as it reads today', () => {
   const ctx = egSetup();
   const roundingId = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'add_invoice_line' });
@@ -163,6 +171,22 @@ test('ETA 22: a mixed early-payment discount lowers the tax base through the val
 const mixedTerm = (ctx, percent = 2, mode = 'mixed') => ctx.make('account.payment.term', {
   name: percent + '% 10 Net 30 ' + mode, early_discount: true, discount_percent: percent, discount_days: 10, discount_tax_computation: mode,
   line_ids: [{ value: 100, value_type: 'percent', nb_days: 30, delay_type: 'days_after' }],
+});
+
+test('ETA 22a: a foreign invoice with a mixed discount files the VAT the ledger booked and keeps the line equation', () => {
+  const ctx = egSetup();
+  const usd = ctx.db.records['res.currency'].find((c) => c.name === 'USD');
+  ctx.db = write(ctx.db, 'res.currency', read(ctx.db, 'res.company', ctx.co).currency_id, { rate_ids: [{ date: '2026-01-01', rate: 50, company_id: null }] });
+  const id = postInvoice(ctx, [{ price_unit: 102 }], { currency_id: usd.id, invoice_payment_term_id: mixedTerm(ctx) });
+  // 14.28 USD of VAT, 2% off in dollars (13.99 USD), is 699.50 EGP as posted, not 102 x 50 x 14% x 98% = 699.72.
+  assert.equal(roundTo(postedTax(ctx.db, id)), 699.5);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  const [line] = document.invoiceLines;
+  const [vat] = line.taxableItems;
+  assert.equal(vat.amount, 699.5);
+  assert.ok(Math.abs(Math.round((line.netTotal + line.valueDifference) * vat.rate * 1000) / 100000 - vat.amount) <= 0.01, 'VAT is the rate of the net plus the value difference');
+  assert.deepEqual(document.taxTotals, [{ taxType: 'T1', amount: 699.5 }]);
 });
 
 test('ETA 22b: many small lines under global rounding keep the tax the ledger booked for the group', () => {
@@ -304,6 +328,25 @@ test('ETA 25b: a fixed tax is deducted from the lines that carry it, never beyon
   const [one, nine] = document.invoiceLines;
   assert.deepEqual([one.taxableItems[0].amount, nine.taxableItems[0].amount], [5, 45]);
   assert.deepEqual([one.netTotal, nine.netTotal], [50, 45]);
+});
+
+test('ETA 25e: a partial delivery with different prices, a fixed table tax and VAT deducts the advance VAT from each line\'s new base', () => {
+  const ctx = egSetup();
+  const table = taxLike(ctx, { name: 'Table 10 fixed base', amount_type: 'fixed', amount: 10, eta_tax_type: 'T3', eta_sub_type: 'Tbl02', include_base_amount: true, sequence: 0 });
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const taxed = (price_unit, qty) => models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty, price_unit, tax_ids: [table, vat] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+  const id = postInvoice(ctx, [
+    { prepared: taxed(1000, 1) },
+    { prepared: taxed(10, 9) },
+    { prepared: withAdvanceKey(taxed(300, 1), -1) },
+  ]);
+  const document = exported(ctx, id);
+  for (const line of document.invoiceLines) {
+    const fixed = line.taxableItems.find((i) => i.taxType === 'T3').amount;
+    const vatItem = line.taxableItems.find((i) => i.taxType === 'T1');
+    assert.ok(Math.abs(Math.round((line.netTotal + fixed) * 14) / 100 - vatItem.amount) <= 0.01, `VAT follows the new base on line ${line.netTotal}`);
+  }
+  assert.equal(document.taxTotals.find((t) => t.taxType === 'T1').amount, roundTo(postedTax(ctx.db, id) - document.taxTotals.find((t) => t.taxType === 'T3').amount));
 });
 
 test('ETA 25c: an advance posted at another rate of the same tax cannot be deducted from a line taxed at the new rate', () => {
