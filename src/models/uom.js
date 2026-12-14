@@ -178,3 +178,22 @@ export const uomModels = {
     form: { title: 'name', groups: [['product_id', 'qty'], ['barcode', 'sales', 'purchase']] },
   },
 };
+
+/**
+ * Fill what older records lack: a unit on purchase order lines and the done quantity on moves of done transfers.
+ * Runs once on upgrade, and on the seed, whose units exist only after its orders are created.
+ */
+export function backfillLineUnitsAndDoneQuantities(db) {
+  const products = new Map((db.records.product ?? []).map((p) => [p.id, p]));
+  const orders = (db.records['purchase.order'] ?? []).map((po) => (po.order_line ?? []).some((l) => !l.uom_id)
+    ? { ...po, order_line: po.order_line.map((l) => {
+      if (l.uom_id || !products.has(l.product_id)) return l;
+      const uom_id = productLineUomId(db, products.get(l.product_id), true);
+      return uom_id ? { ...l, uom_id } : l;
+    }) }
+    : po);
+  const pickings = (db.records['stock.picking'] ?? []).map((p) => p.state === 'done' && (p.move_ids ?? []).some((m) => m.quantity == null || m.quantity === '')
+    ? { ...p, move_ids: p.move_ids.map((m) => (m.quantity == null || m.quantity === '' ? { ...m, quantity: Number(m.qty) || 0 } : m)) }
+    : p);
+  return { ...db, records: { ...db.records, 'purchase.order': orders, 'stock.picking': pickings } };
+}

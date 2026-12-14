@@ -30,6 +30,7 @@ import { INCOTERMS_2020 } from './models/accounting.js';
 import { migrateLegacyRentalBilling } from './models/rentalbilling.js';
 import { followUpSignedDelay, migrateDefaultFollowUpLevels, returnTaxLock } from './models/finance.js';
 import { defaultCashFlowActivity } from './models/reports.js';
+import { backfillLineUnitsAndDoneQuantities } from './models/uom.js';
 import { normalizeReconcileRule } from './models/reconcile.js';
 import { ensureStatementReports, migrateStatementGrowthDirections } from './models/statementReports.js';
 import { deferredEntryTypeForKind, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod } from './models/deferred.js';
@@ -3048,6 +3049,7 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
 } });
 MIGRATIONS.push({ version: 106, name: 'uae-emirates', up: ensureCountries });
 MIGRATIONS.push({ version: 107, name: 'followup-levels-and-mail-templates', up: migrateDefaultFollowUpLevels });
+MIGRATIONS.push({ version: 108, name: 'purchase-line-units-and-done-quantities', up: backfillLineUnitsAndDoneQuantities });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

@@ -128,3 +128,26 @@ test('the asset rate input edits the percentage and hands back the stored fracti
   assert.equal(input.props.value, 1 / 3);
   assert.match(renderToStaticMarkup(input), /value="33\.33"/);
 });
+
+test('UINOTES2 migration 108: older purchase lines get their unit and done moves their quantity', async () => {
+  const { migrate } = await import('./migrations.js');
+  const { seed: freshSeed } = await import('./seed.js');
+  const { read: readRecord } = await import('./orm.js');
+  const seeded = freshSeed();
+  assert.ok(readRecord(seeded, 'purchase.order', 2).order_line.every((l) => l.uom_id), 'seeded orders carry a unit');
+  const legacy = {
+    ...seeded,
+    schema_version: 107,
+    records: {
+      ...seeded.records,
+      'purchase.order': seeded.records['purchase.order'].map((po) => ({ ...po, order_line: po.order_line.map((l) => ({ ...l, uom_id: null })) })),
+      'stock.picking': [...(seeded.records['stock.picking'] ?? []), { id: 9901, name: 'WH/OLD', picking_type: 'incoming', state: 'done', move_ids: [{ product_id: 4, qty: 7 }, { product_id: 1, qty: 2, quantity: 2 }] }],
+    },
+  };
+  const upgraded = migrate(legacy);
+  assert.equal(upgraded.schema_version, 108);
+  assert.ok(upgraded.records['purchase.order'].every((po) => po.order_line.every((l) => l.uom_id)));
+  const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
+  assert.ok(done.length > 0);
+  assert.ok(done.every((p) => p.move_ids.every((m) => m.quantity === (Number(m.qty) || 0))));
+});
