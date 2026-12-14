@@ -27,7 +27,9 @@ function twoCurrencies() {
 }
 
 const render = (db, records, groupBy = []) => renderToStaticMarkup(createElement(List, { db, model: 'purchase.report', records, open: () => {}, selected: new Set(), setSelected: () => {}, groupBy }));
-const cells = (html) => [...html.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1].replace(/<[^>]+>/g, '').replace(/[‎‏⁦-⁩]/g, '').trim());
+// Cell text for assertions: drop tags, then any stray angle bracket, so no markup can survive the strip.
+const textOf = (cell) => cell.replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/[‎‏⁦-⁩]/g, '').trim();
+const cells = (html) => [...html.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => textOf(m[1]));
 
 test('purchase analysis list shows consolidated amounts in the report currency and totals them without converting again', () => {
   const { db, rows } = twoCurrencies();
