@@ -317,12 +317,12 @@ function postedTaxDoc(move, line) {
  * tagging under different names, or of different amounts, must each be matched under their own name and, where every
  * posted row kept it, their tax closing flag; rows that still cannot be told apart prove nothing.
  */
-function policyReproducesTaxes(db, move, method, ctx, unit) {
+function policyReproducesTaxes(move, groups, unit) {
   const traits = (row) => JSON.stringify([row.group_tax_id ?? null, [...(row.tax_tag_ids ?? [])].map(Number).sort((a, b) => a - b)]);
   const identity = (row) => `${row.tax_id != null ? `id:${Number(row.tax_id)}` : `name:${clean(row.tax_name)}`}|${traits(row)}`;
   const add = (map, k, row) => map.set(k, [...(map.get(k) ?? []), row]);
   const rebuilt = new Map();
-  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
+  for (const group of groups) {
     add(rebuilt, identity(group), { name: clean(group.tax_name), closing: group.use_in_tax_closing === true, amount: group.document_amount });
   }
   const posted = new Map();
@@ -382,9 +382,18 @@ function postedTaxAdjusted(db, move, ctx) {
   const outcomes = new Set();
   for (const method of ['round_per_line', 'round_globally']) {
     try {
-      const moved = Math.abs(Math.abs(rawInvoiceTotalDoc(db, move, method, null, { discountFactor: ctx.mixed })) - booked) >= unit / 2;
-      if (!moved && policyReproducesTaxes(db, move, method, ctx, unit)) return false;
-      outcomes.add(moved);
+      const options = { discountFactor: ctx.mixed };
+      const movedBy = (groups) => Math.abs(Math.abs(rawInvoiceTotalDoc(db, move, method, groups, options)) - booked) >= unit / 2;
+      const current = invoiceTaxGroups(db, move, method, options);
+      if (!movedBy(current) && policyReproducesTaxes(move, current, unit)) return false;
+      // Today's fiscal position may map together accounts that kept tax rows apart when posted, so the accounts the
+      // lines were posted with are tried too; they must still reproduce the booked total and every tax row.
+      if (move.fiscal_position_id != null) {
+        const unmapped = { ...move, fiscal_position_id: null };
+        const posted = invoiceTaxGroups(db, unmapped, method, options);
+        if (Math.abs(Math.abs(rawInvoiceTotalDoc(db, unmapped, method, posted, options)) - booked) < unit / 2 && policyReproducesTaxes(move, posted, unit)) return false;
+      }
+      outcomes.add(movedBy(current));
     } catch (err) {
       if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
       outcomes.add(null);

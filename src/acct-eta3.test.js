@@ -756,3 +756,31 @@ test('ETA 22ac: an older uneven split of one tax told apart only by its closing 
   const swapped = withLines(legacy, id, (l) => (l.tax_id !== split ? l : { ...l, use_in_tax_closing: !l.use_in_tax_closing }));
   assert.ok(buildEta(swapped, read(swapped, 'account.move', id)).errors.includes(INDETERMINATE));
 });
+
+test('ETA 22ad: an older entry whose tax accounts a fiscal position now maps together still files when unchanged', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const oldAccount = read(ctx.db, 'account.tax', vat).invoice_repartition_line_ids.find((row) => row.repartition_type === 'tax').account_id;
+  const { id: _id, code, name, ...first } = read(ctx.db, 'account.account', oldAccount);
+  const newAccount = ctx.make('account.account', { ...first, code: `${code}9`, name: `${name} (new)` });
+  ctx.db = write(ctx.db, 'account.tax', vat, { invoice_label: 'VAT' });
+  // A 0.03 line carries less than a piastre of VAT, so its row under the old name and account is booked as zero.
+  const old = prepare(ctx, { price_unit: 0.03 });
+  const moveTo = (rows) => rows.map((row) => (row.repartition_type === 'tax' ? { ...row, account_id: newAccount } : row));
+  const tax = read(ctx.db, 'account.tax', vat);
+  ctx.db = write(ctx.db, 'account.tax', vat, { name: 'VAT 14% standard', invoice_repartition_line_ids: moveTo(tax.invoice_repartition_line_ids), refund_repartition_line_ids: moveTo(tax.refund_repartition_line_ids) });
+  // 1000.15 of new lines carry 140.02 together, but 140.03 line by line, so only the global policy fits the total.
+  const renamed = [1000, 0.05, 0.05, 0.05].map((price_unit) => ({ prepared: prepare(ctx, { price_unit, taxName: 'VAT 14% standard' }) }));
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: old }, ...renamed], { invoice_cash_rounding_id: cents });
+  const vatRows = read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_id === vat && !l.tax_zero && !l.tax_grid_base);
+  assert.deepEqual(vatRows.map((l) => [l.tax_name, l.credit]), [['VAT 14%', 0], ['VAT 14% standard', 140.02]]);
+  assert.notEqual(vatRows[0].account_id, vatRows[1].account_id);
+  // Mapping the old account onto the new one today merges the two rows when rebuilt, under the old name.
+  const position = ctx.make('account.fiscal.position', { name: 'Merged VAT', company_id: ctx.co, account_ids: [{ account_src_id: oldAccount, account_dest_id: newAccount }] });
+  const legacy = withLines(ctx.db, id, unrecorded);
+  assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', id)).errors, []);
+  const mapped = { ...legacy, records: { ...legacy.records, 'account.move': legacy.records['account.move'].map((m) => (m.id !== id ? m : { ...m, fiscal_position_id: position })) } };
+  assert.deepEqual(buildEta(mapped, read(mapped, 'account.move', id)).errors, []);
+});
