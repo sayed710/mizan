@@ -2,7 +2,7 @@
 // signed (CAdES-BES) before submission. Spec notes: sdk.invoicing.eta.gov.eg (documents/invoice-v1-0,
 // document-serialization-approach). Signing and submission need the taxpayer's token and API credentials.
 import { read, write } from '../orm.js';
-import { findCompanyCurrencyRecord, documentCurrency } from '../money.js';
+import { findCompanyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { commercialPartnerId, companyRoundingMethod, today, validDate } from './common.js';
 import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
@@ -33,6 +33,11 @@ const r5 = (v) => {
   const n = Math.round((Number(v) || 0) * 1e5) / 1e5;
   return Object.is(n, -0) ? 0 : n;
 };
+
+const itemsAmount = (items, types) => r5(items.filter((i) => types.has(i.taxType)).reduce((s, i) => s + i.amount, 0));
+const taxSum = (items) => r5(items.reduce((s, i) => s + (SUBTRACTED_TAX_TYPES.has(i.taxType) ? -i.amount : i.amount), 0));
+/** An advance deduction is a negative down payment line: ETA items cannot be negative, so it is spread as a discount. */
+const isAdvanceDeduction = (line) => Boolean(line.down_payment_key) && Number(line.qty) < 0;
 
 /** Whether the document's company files Egyptian VAT (Egypt chart or Egypt VAT return). */
 export function isEgyptCompany(db, companyOrMove) {
@@ -142,13 +147,9 @@ function invoiceLine(db, move, line, ctx, errors) {
   const itemCode = clean(product?.eta_item_code);
   const unitType = unitCode(db, line);
   const qty = Number(line.qty) || 0;
-  // ponytail: advances and their deductions have no ETA mapping yet; report that alone instead of product/quantity errors.
-  if (line.down_payment_key) errors.push(`Down payment line ${name} cannot be exported to ETA yet`);
-  else {
-    if (!itemType || !itemCode) errors.push(`Set the ETA item type and code of the product on line ${name}`);
-    if (!unitType) errors.push(`Set the UN/ECE code of the unit on line ${name}`);
-    if (!(qty > 0)) errors.push(`Line ${name} needs a positive quantity`);
-  }
+  if (!itemType || !itemCode) errors.push(`Set the ETA item type and code of the product on line ${name}`);
+  if (!unitType) errors.push(`Set the UN/ECE code of the unit on line ${name}`);
+  if (!(qty > 0)) errors.push(`Line ${name} needs a positive quantity`);
   // Payment-stage withholding stays out: it is not part of the posted receivable.
   const options = { currency: ctx.docCurrency, roundingMethod: ctx.roundingMethod, side: ctx.side };
   const computed = computeLineTaxes(line, options);
@@ -163,30 +164,34 @@ function invoiceLine(db, move, line, ctx, errors) {
   const unitEgp = ctx.foreign ? r5(unitSold * exchangeRate) : unitSold;
   const salesTotal = r5(qty * unitEgp);
   const discountAmount = r5(salesTotal - netTotal);
+  // A mixed early-payment discount keeps the full net but taxes a reduced base, which ETA states as a negative value difference.
+  const valueDifference = ctx.mixed === 1 ? 0 : -r5(egp(computed.untaxed * (1 - ctx.mixed)));
   const taxableItems = [];
   let taxes = 0;
   for (const component of computed.taxes) {
     const factor = taxRowsFactor(component, ctx.side);
     if (Math.abs(factor - 1) > 1e-6) errors.push(`Tax ${clean(component.tax_name) || component.tax_id} on line ${name} does not book its full amount, which ETA cannot represent`);
-    const amountEgp = egp(component.amount * factor);
+    const booked = component.amount * factor * ctx.mixed;
+    const amountEgp = egp(ctx.mixed === 1 ? booked : roundCurrency(booked, ctx.docCurrency));
     const item = lineTaxItems(db, component, amountEgp, errors, name);
     if (!item) continue;
     taxableItems.push(item);
     taxes += SUBTRACTED_TAX_TYPES.has(item.taxType) ? -item.amount : item.amount;
   }
-  const amountOf = (types) => r5(taxableItems.filter((i) => types.has(i.taxType)).reduce((s, i) => s + i.amount, 0));
+  const amountOf = (types) => itemsAmount(taxableItems, types);
   const totalTaxableFees = amountOf(TAXABLE_FEE_TYPES);
   const tableTax = amountOf(new Set(['T2', 'T3']));
   // ETA computes table tax (T2) on the net plus taxable fees and fixed table tax, and VAT on that plus all table tax.
   const fixedTableTax = amountOf(new Set(['T3']));
   const offBase = (item, base) => Math.abs(r5(base * item.rate / 100) - item.amount) > 0.01;
   for (const table of taxableItems.filter((i) => i.taxType === 'T2')) {
-    if ((totalTaxableFees || fixedTableTax) && offBase(table, netTotal + totalTaxableFees + fixedTableTax)) errors.push(`Table tax on line ${name} must be computed on the net amount plus fees`);
+    if ((totalTaxableFees || fixedTableTax || valueDifference) && offBase(table, netTotal + valueDifference + totalTaxableFees + fixedTableTax)) errors.push(`Table tax on line ${name} must be computed on the net amount plus fees`);
   }
   for (const vat of taxableItems.filter((i) => i.taxType === 'T1')) {
-    if ((totalTaxableFees || tableTax) && offBase(vat, netTotal + totalTaxableFees + tableTax)) errors.push(`VAT on line ${name} must be computed on the net amount plus fees and table tax`);
+    if ((totalTaxableFees || tableTax || valueDifference) && offBase(vat, netTotal + valueDifference + totalTaxableFees + tableTax)) errors.push(`VAT on line ${name} must be computed on the net amount plus fees and table tax`);
   }
-  return {
+  const key = JSON.stringify(computed.taxes.map((component) => component.tax_id ?? component.tax_name ?? null));
+  const etaLine = {
     description: name,
     itemType,
     itemCode,
@@ -195,7 +200,7 @@ function invoiceLine(db, move, line, ctx, errors) {
     internalCode: clean(product?.default_code) || String(line.product_id ?? ''),
     salesTotal,
     total: r5(netTotal + taxes),
-    valueDifference: 0,
+    valueDifference,
     totalTaxableFees,
     netTotal,
     itemsDiscount: 0,
@@ -206,6 +211,60 @@ function invoiceLine(db, move, line, ctx, errors) {
     discount: { rate: Math.abs(r5(salesTotal * discountRate / 100) - discountAmount) <= 0.01 ? r5(discountRate) : 0, amount: discountAmount },
     taxableItems,
   };
+  return { line: etaLine, key };
+}
+
+/** What a negative down payment line takes off: its net and each tax's amount in EGP, with the taxes it was posted with. */
+function advanceDeduction(line, ctx) {
+  const computed = computeLineTaxes(line, { currency: ctx.docCurrency, roundingMethod: ctx.roundingMethod, side: ctx.side });
+  const egp = (docAmount) => r5(Math.abs(Number(docAmount) || 0) / ctx.rate);
+  return {
+    key: JSON.stringify(computed.taxes.map((component) => component.tax_id ?? component.tax_name ?? null)),
+    net: egp(computed.untaxed),
+    taxes: computed.taxes.map((component) => egp(component.amount * taxRowsFactor(component, ctx.side))),
+  };
+}
+
+/** Spread each advance deduction over the lines taxed the same way, in proportion to their net, as extra line discount. */
+function deductAdvances(entries, deductions, errors) {
+  const lines = entries.map((entry) => entry.line);
+  for (const deduction of deductions) {
+    const targets = entries.flatMap((entry, i) => (entry.key === deduction.key ? [i] : []));
+    const pool = r5(targets.reduce((s, i) => s + lines[i].netTotal, 0));
+    if (!targets.length) {
+      errors.push(`Down payment deduction of ${deduction.net} has no invoice line taxed the same way`);
+      continue;
+    }
+    if (deduction.net > pool + 0.01) {
+      errors.push(`Down payment deduction of ${deduction.net} exceeds the ${pool} net of the invoice lines taxed the same way`);
+      continue;
+    }
+    let netLeft = deduction.net;
+    const taxLeft = [...deduction.taxes];
+    targets.forEach((i, n) => {
+      const line = lines[i];
+      const share = pool ? line.netTotal / pool : 0;
+      const last = n === targets.length - 1;
+      const cut = Math.min(last ? netLeft : r5(deduction.net * share), line.netTotal);
+      netLeft = r5(netLeft - cut);
+      const taxableItems = line.taxableItems.map((item, j) => {
+        const taxCut = last ? taxLeft[j] ?? 0 : r5((deduction.taxes[j] ?? 0) * share);
+        taxLeft[j] = r5((taxLeft[j] ?? 0) - taxCut);
+        return { ...item, amount: r5(item.amount - taxCut) };
+      });
+      const netTotal = r5(line.netTotal - cut);
+      const amount = r5(line.discount.amount + cut);
+      lines[i] = {
+        ...line,
+        netTotal,
+        discount: { rate: line.salesTotal ? r5(amount * 100 / line.salesTotal) : 0, amount },
+        taxableItems,
+        totalTaxableFees: itemsAmount(taxableItems, TAXABLE_FEE_TYPES),
+        total: r5(netTotal + taxSum(taxableItems)),
+      };
+    });
+  }
+  return lines;
 }
 
 /** Company-currency receivable booked by the posted document, or null before posting. */
@@ -247,6 +306,7 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
     side: move.move_type === 'out_refund' ? 'refund' : 'invoice',
     foreign: clean(docCurrency?.name) !== 'EGP',
     currencyCode: clean(docCurrency?.name),
+    mixed: mixedDiscountFactor(move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null),
   };
   if (!validDate(move.invoice_date)) errors.push('Set the invoice date');
   else if (move.invoice_date > today()) errors.push('ETA does not accept invoices dated in the future');
@@ -269,20 +329,40 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
   }
   const lines = (move.invoice_line_ids ?? []).filter((l) => !isSectionOrNote(l));
   if (!lines.length) errors.push('The document has no invoice lines');
-  const invoiceLines = lines.map((line, index) => invoiceLine(db, move, line, { ...ctx, index }, errors));
+  const regular = lines.filter((l) => !isAdvanceDeduction(l));
+  const deductions = lines.filter(isAdvanceDeduction).map((l) => advanceDeduction(l, ctx));
+  if (deductions.length && ctx.mixed !== 1) errors.push('Down payments cannot be exported together with an early payment discount that reduces the tax');
+  const entries = regular.map((line, index) => invoiceLine(db, move, line, { ...ctx, index }, errors));
+  const invoiceLines = deductAdvances(entries, deductions, errors);
   const taxTotals = new Map();
   for (const line of invoiceLines) for (const item of line.taxableItems) taxTotals.set(item.taxType, r5((taxTotals.get(item.taxType) ?? 0) + item.amount));
   const sum = (key) => r5(invoiceLines.reduce((s, l) => s + l[key], 0));
   const totalSalesAmount = sum('salesTotal');
   const totalDiscountAmount = r5(invoiceLines.reduce((s, l) => s + l.discount.amount, 0));
-  const totalAmount = sum('total');
-  if (move.invoice_cash_rounding_id) errors.push('Cash rounding cannot be exported to ETA; remove it from the invoice');
-  const term = move.invoice_payment_term_id ? read(db, 'account.payment.term', move.invoice_payment_term_id) : null;
-  if (mixedDiscountFactor(term) !== 1) errors.push('Early payment discounts that reduce the tax cannot be exported to ETA');
+  const itemsTotal = sum('total');
   const receivable = bookedReceivable(db, move);
   // Domestic totals match to the piastre; foreign lines may each round once more on conversion.
-  if (receivable != null && Math.abs(receivable - totalAmount) > (ctx.foreign ? 0.01 * invoiceLines.length : 0) + 0.01) {
-    errors.push(`The ETA total ${totalAmount} does not match the posted receivable ${receivable} (cash rounding and early payment discounts are not supported)`);
+  const tolerance = ctx.foreign ? 0.01 * invoiceLines.length : 0;
+  // The posted receivable is the truth: what cash rounding took off the line totals is the document's extra discount.
+  let extraDiscountAmount = 0;
+  let explained = false;
+  if (move.invoice_cash_rounding_id) {
+    explained = true;
+    const rounding = read(db, 'account.cash.rounding', move.invoice_cash_rounding_id);
+    if (!rounding) errors.push('Cash rounding cannot be exported to ETA; remove it from the invoice');
+    else if (receivable != null) {
+      const diff = r5(receivable - itemsTotal);
+      // A rounding moves the total by less than one rounding step; any larger gap is a real mismatch, not rounding.
+      const step = r5((Number(rounding.rounding) || 0) / ctx.rate);
+      // ETA has no negative extra discount, so a rounding that raises the total has no field to live in.
+      if (diff > tolerance + 0.01) errors.push(`Cash rounding raises the total by ${diff}, which ETA cannot carry as a document adjustment`);
+      else if (-diff > step + tolerance + 0.01) errors.push(`The ETA total ${itemsTotal} does not match the posted receivable ${receivable}`);
+      else extraDiscountAmount = Math.max(-diff, 0);
+    }
+  }
+  const totalAmount = r5(itemsTotal - extraDiscountAmount);
+  if (!explained && receivable != null && Math.abs(receivable - totalAmount) > tolerance + 0.01) {
+    errors.push(`The ETA total ${totalAmount} does not match the posted receivable ${receivable}`);
   }
   const document = {
     issuer: accepted?.issuer ?? (company ? issuer(db, company, errors) : null),
@@ -299,7 +379,7 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
     netAmount: r5(totalSalesAmount - totalDiscountAmount),
     taxTotals: [...taxTotals].map(([taxType, amount]) => ({ taxType, amount })),
     totalAmount,
-    extraDiscountAmount: 0,
+    extraDiscountAmount,
     totalItemsDiscountAmount: 0,
   };
   return { document, errors: [...new Set(errors)] };

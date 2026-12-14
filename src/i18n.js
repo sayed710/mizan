@@ -5338,7 +5338,7 @@ const ar = {
   'Record ETA Acceptance': 'تسجيل قبول مصلحة الضرائب',
   'Set the invoice date': 'حدد تاريخ الفاتورة',
   'Cash rounding cannot be exported to ETA; remove it from the invoice': 'لا يمكن تصدير تقريب النقدية لمصلحة الضرائب؛ أزله من الفاتورة',
-  'Early payment discounts that reduce the tax cannot be exported to ETA': 'لا يمكن تصدير خصومات السداد المبكر التي تخفض الضريبة لمصلحة الضرائب',
+  'Down payments cannot be exported together with an early payment discount that reduces the tax': 'لا يمكن تصدير الدفعات المقدمة مع خصم سداد مبكر يخفض الضريبة لمصلحة الضرائب',
   'Download the ETA JSON before recording its acceptance': 'نزّل ملف JSON لمصلحة الضرائب قبل تسجيل قبوله',
   'ETA Person Buyer Threshold': 'حد المشتري الفرد لدى مصلحة الضرائب',
   'Invoices to individuals at or above this EGP total need the buyer national ID and address': 'الفواتير للأفراد بهذا الإجمالي بالجنيه أو أكثر تحتاج الرقم القومي للمشتري وعنوانه',
