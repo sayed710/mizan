@@ -83,7 +83,9 @@ export function withLocks(models) {
           && before.state === 'posted' && r.state === 'draft'
           && ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(before.move_type)
           && (r.line_ids ?? []).length === 0;
-        const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f)
+        // A field the form leaves editable on the locked record (form.unlockedFields) is not refused here either.
+        const unlocked = typeof model.form.unlockedFields === 'function' ? model.form.unlockedFields(before, db) ?? [] : model.form.unlockedFields ?? [];
+        const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f) && !unlocked.includes(f)
           && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset)));
         const changed = fields.filter((f) => !same(model.fields[f], before[f], r[f]));
         if (name === 'sign.request' && before.state !== 'sent') {

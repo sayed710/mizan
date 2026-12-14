@@ -1327,6 +1327,36 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   );
 }
 
+/** Purchase settings kept on the company, as Odoo's res.config.settings shows them: approval levels and locking. */
+function PurchaseSection({ company, readOnly, onWriteCompany }) {
+  const fields = models['res.company']?.fields ?? {};
+  if (!fields.po_double_validation || !fields.po_lock) return null;
+  const twoStep = company?.po_double_validation === 'two_step';
+  return (
+    <section className="settings-purchase" aria-label={t('Purchase')}>
+      <h2>{t('Purchase')}</h2>
+      <div className="settings-block" data-block="purchase_orders">
+        <h3>{t('Orders')}</h3>
+        <SettingRow id="po_order_approval" label="Purchase Order Approval" description="Request managers to approve orders above a minimum amount">
+          <input id="po_order_approval" type="checkbox" checked={twoStep} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ po_double_validation: e.target.checked ? 'two_step' : 'one_step' })} />
+        </SettingRow>
+        {twoStep && (
+          <SettingRow id="po_double_validation_amount" label="Minimum Amount" description="Minimum amount for which a double validation is required">
+            <input id="po_double_validation_amount" type="number" min="0" step="any" disabled={readOnly || !company}
+              value={company?.po_double_validation_amount ?? 5000}
+              onChange={(e) => onWriteCompany({ po_double_validation_amount: e.target.value === '' ? 0 : Number(e.target.value) })} />
+          </SettingRow>
+        )}
+        <SettingRow id="lock_confirmed_po" label="Lock Confirmed Orders" description="Automatically lock confirmed orders to prevent editing">
+          <input id="lock_confirmed_po" type="checkbox" checked={company?.po_lock === 'lock'} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ po_lock: e.target.checked ? 'lock' : 'edit' })} />
+        </SettingRow>
+      </div>
+    </section>
+  );
+}
+
 export function Settings() {
   const db = useDb();
   const [status, setStatus] = useState(null);
@@ -1450,6 +1480,7 @@ export function Settings() {
           </div>
         </div>
         <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} onEnsureTransferAccount={provisionTransferAccount} />
+        <PurchaseSection company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
         <h3>{t('Data')}</h3>
         <p className="muted">{t('Records stored')}: {total}</p>
         <div className="row">

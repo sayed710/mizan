@@ -297,6 +297,7 @@ const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
   'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
+  'po_lock', 'po_double_validation', 'po_double_validation_amount',
   'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
   'account_sale_tax_id', 'account_purchase_tax_id', 'account_price_include', 'tax_calculation_rounding_method', 'tax_exigibility', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id', 'account_purchase_receipt_fiscal_position_id',
   'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'automatic_entry_default_journal_id',
@@ -341,6 +342,8 @@ export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
 
 export const INVENTORY_VALUATION_OPTIONS = [['periodic', 'Periodic (at closing)'], ['real_time', 'Perpetual (at invoicing)']];
 export const INVENTORY_PERIOD_OPTIONS = [['manual', 'Manual'], ['daily', 'Daily'], ['monthly', 'Monthly']];
+export const PO_LOCK_OPTIONS = [['edit', 'Allow to edit purchase orders'], ['lock', 'Confirmed purchase orders are not editable']];
+export const PO_DOUBLE_VALIDATION_OPTIONS = [['one_step', 'Confirm purchase orders in one step'], ['two_step', 'Get 2 levels of approvals to confirm a purchase order']];
 
 export const BILL_DIGITIZATION_MODES = [
   ['no_send', 'Do not digitize'],
@@ -429,6 +432,9 @@ function companyGuard(db, before, r, ctx) {
     if (affected.some((product) => (db.records['stock.valuation.layer'] ?? []).some((layer) => layer.product_id === product.id && (layer.company_id ?? 1) === r.id) || (db.records['stock.quant'] ?? []).some((quant) => quant.product_id === product.id && (quant.company_id ?? 1) === r.id && Number(quant.quantity)) || ((product.company_id ?? 1) === r.id && Number(product.qty_available)))) return 'Inventory valuation cannot change while affected stock or valuation history exists';
   }
   if (r.inventory_period != null && r.inventory_period !== '' && !INVENTORY_PERIOD_OPTIONS.some(([key]) => key === r.inventory_period)) return 'Select a valid inventory period';
+  if (r.po_lock != null && !PO_LOCK_OPTIONS.some(([key]) => key === r.po_lock)) return 'Select a valid purchase order modification setting';
+  if (r.po_double_validation != null && !PO_DOUBLE_VALIDATION_OPTIONS.some(([key]) => key === r.po_double_validation)) return 'Select a valid level of approvals';
+  if (r.po_double_validation_amount != null && r.po_double_validation_amount !== '' && !(Number(r.po_double_validation_amount) >= 0)) return 'The double validation amount must be zero or more';
   if (r.account_stock_journal_id && (before?.account_stock_journal_id ?? null) !== r.account_stock_journal_id) {
     const journal = record(db, 'account.journal', r.account_stock_journal_id);
     if (!isValidCompanyJournal(journal, r.id, 'general', { requireActive: true })) return 'Stock Journal must be an active general journal shared with or belonging to this company';
@@ -1189,6 +1195,10 @@ export const companyModels = {
       tax_cash_basis_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Cash Basis Journal' },
       account_storno: { type: 'boolean', label: 'Storno accounting', default: false },
       three_way_matching: { type: 'boolean', label: 'Three-Way Matching' },
+      // Purchase approval and lock settings (purchase-order-control.js); unset means one step and editable orders.
+      po_lock: { type: 'selection', label: 'Purchase Order Modification', options: PO_LOCK_OPTIONS, help: 'Purchase Order Modification used when you want to purchase order editable after confirm' },
+      po_double_validation: { type: 'selection', label: 'Levels of Approvals', options: PO_DOUBLE_VALIDATION_OPTIONS, help: 'Provide a double validation mechanism for purchases' },
+      po_double_validation_amount: { type: 'monetary', label: 'Double validation amount', help: 'Minimum amount for which a double validation is required' },
       autopost_bills: { type: 'boolean', label: 'Auto-post bills', default: false },
       extract_in_invoice_digitalization_mode: { type: 'selection', label: 'Bill Digitization', options: BILL_DIGITIZATION_MODES },
       audit_trail: { type: 'boolean', label: 'Restrictive Audit Trail' },
