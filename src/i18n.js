@@ -1273,6 +1273,7 @@ const ar = {
   'Select an existing unit of measure': 'اختر وحدة قياس موجودة',
   'Unit ratio and rounding must be positive': 'يجب أن تكون نسبة الوحدة وتقريبها موجبين',
   'Cannot convert units from different categories': 'لا يمكن التحويل بين وحدات من فئات مختلفة',
+  'The vendor unit must be in the same category as the product unit': 'يجب أن تكون وحدة المورد من نفس فئة وحدة المنتج',
   'Set the product stock unit of measure before converting': 'حدّد وحدة قياس مخزون المنتج قبل التحويل',
   'Select a packaging for this product': 'اختر تعبئة لهذا المنتج',
   'Packaging quantity must be positive': 'يجب أن تكون كمية التعبئة موجبة',

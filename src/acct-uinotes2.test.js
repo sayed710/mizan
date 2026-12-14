@@ -448,3 +448,70 @@ test('a purchase line created without a unit is received exactly as counted in s
   const receipt = search(confirmed, 'stock.picking').find((p) => p.purchase_id === order.id);
   assert.equal(receipt.move_ids.find((m) => m.product_id === product.id).qty, 0.3);
 });
+
+const ruleSetup = async () => {
+  const orderpoint = await import('./models/orderpoint.js');
+  const { ensureMainWarehouse } = await import('./models/warehouse.js');
+  Object.assign(models, orderpoint.orderpointModels);
+  const db = ensureMainWarehouse(seed());
+  const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const rule = (d, productId, vals = {}) => create(d, 'stock.warehouse.orderpoint', { product_id: productId, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: 'buy', ...vals });
+  return { ...orderpoint, db, rule };
+};
+
+test('a vendor row in a unit that cannot convert is refused, and one already stored does not stop replenishment', async () => {
+  const { computeQtyToOrder, orderOrderpoints, db, rule } = await ruleSetup();
+  const units = unitId(db, 'Units');
+  const kg = unitId(db, 'kg');
+  const product = create(db, 'product', { name: 'Washers', type: 'goods', cost: 1, uom_id: units, uom_po_id: unitId(db, 'Dozens') });
+  assert.throws(() => create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 5, uom_id: kg, price: 3 }), /same category as the product unit/);
+  const valid = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 1, uom_id: units, price: 2 });
+  // A row saved before units were checked, in kilograms, by another vendor.
+  const stray = { ...read(valid.db, 'product.supplierinfo', valid.id), id: valid.id + 1, partner_id: 3, min_qty: 5, uom_id: kg, price: 1 };
+  const stored = { ...valid.db, records: { ...valid.db.records, 'product.supplierinfo': [...valid.db.records['product.supplierinfo'], stray] } };
+  const op = rule(stored, product.id);
+  assert.equal(computeQtyToOrder(op.db, read(op.db, 'stock.warehouse.orderpoint', op.id)), 10);
+  const next = orderOrderpoints(op.db, [op.id]);
+  const rfq = search(next, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.order_line.some((l) => l.product_id === product.id));
+  assert.equal(rfq.partner_id, 2);
+  assert.equal(rfq.order_line.find((l) => l.product_id === product.id).qty, 10);
+});
+
+test('a manufacturing rule makes what it is short, whatever a vendor minimum is', async () => {
+  const { computeQtyToOrder, orderOrderpoints, db, rule } = await ruleSetup();
+  const product = create(db, 'product', { name: 'Shelf', type: 'goods', cost: 1, uom_id: unitId(db, 'Units'), route: 'mto_make' });
+  const bom = create(product.db, 'mrp.bom', { name: 'Shelf BoM', product_id: product.id, product_qty: 1, components: [] });
+  const info = create(bom.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 2, uom_id: unitId(db, 'Dozens'), price: 6 });
+  for (const vals of [{ route_id: 'manufacture' }, { route_id: null }]) {
+    const op = rule(info.db, product.id, vals);
+    assert.equal(computeQtyToOrder(op.db, read(op.db, 'stock.warehouse.orderpoint', op.id)), 10);
+    const next = orderOrderpoints(op.db, [op.id]);
+    assert.deepEqual(search(next, 'mrp.production').filter((m) => m.product_id === product.id).map((m) => m.product_qty), [10]);
+  }
+});
+
+test('an expired vendor minimum does not raise what a rule orders from the default vendor', async () => {
+  const { computeQtyToOrder, orderOrderpoints, db, rule } = await ruleSetup();
+  const product = create(db, 'product', { name: 'Hinges', type: 'goods', cost: 3, uom_id: unitId(db, 'Units'), vendor_id: 2 });
+  const info = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 2, uom_id: unitId(db, 'Dozens'), price: 6, date_end: '2000-01-31' });
+  const op = rule(info.db, product.id);
+  assert.equal(computeQtyToOrder(op.db, read(op.db, 'stock.warehouse.orderpoint', op.id)), 10);
+  const next = orderOrderpoints(op.db, [op.id]);
+  const rfq = search(next, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.order_line.some((l) => l.product_id === product.id));
+  assert.equal(rfq.partner_id, 2);
+  const line = rfq.order_line.find((l) => l.product_id === product.id);
+  assert.equal(line.qty, 10);
+  assert.equal(line.price_unit, 3);
+});
+
+test('an order at exactly a vendor minimum set in another unit gets that vendor price', async () => {
+  const { vendorPrice } = await import('./models/routes.js');
+  const db = seed();
+  const product = create(db, 'product', { name: 'Cable', type: 'goods', cost: 1, uom_id: unitId(db, 'm') });
+  const base = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 0, uom_id: unitId(db, 'm'), price: 10, sequence: 20 });
+  // 35 cm converts to 0.35000000000000003 m.
+  const tier = create(base.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 35, uom_id: unitId(db, 'cm'), price: 0.08, sequence: 10 });
+  const at = (qty) => vendorPrice(tier.db, product.id, { qty, uomId: unitId(db, 'm') }).price;
+  assert.equal(Math.round(at(0.35) * 100) / 100, 8);
+  assert.equal(at(0.34), 10);
+});

@@ -1,7 +1,7 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { supplierMinQty, vendorPrice } from './routes.js';
+import { supplierMinQty, usableSuppliers, vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
 import { convert, stockUomId } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
@@ -86,6 +86,9 @@ export function getForecast(db, op) {
   return onHand + incomingReceiptQty + incomingMoQty - outgoingDeliveryQty;
 }
 
+/** Whether a reordering rule manufactures or buys: its own route, else the product's. */
+export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
+
 /** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
 export function computeQtyToOrder(db, op) {
   const forecast = getForecast(db, op);
@@ -95,19 +98,19 @@ export function computeQtyToOrder(db, op) {
 
   let needed = max - forecast;
 
-  // Vendor minimum quantity check
-  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
+  // Vendor minimum quantity check: only a rule that buys orders from a vendor, and only from a line valid today.
   const prod = read(db, 'product', op.product_id);
-  if (suppliers.length > 0) {
+  if (orderpointRoute(op, prod) !== 'manufacture') {
     // Each vendor minimum is in that vendor's unit; the rule counts in stock units.
     const stockUnit = stockUomId(db, prod);
+    const suppliers = usableSuppliers(db, prod, stockUnit, { productId: op.product_id });
     const minOf = (s) => supplierMinQty(db, prod, s, stockUnit);
     let vendorMin = 0;
     if (prod?.vendor_id) {
       const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
       vendorMin = match ? minOf(match) : 0;
     }
-    if (!vendorMin) {
+    if (!vendorMin && suppliers.length > 0) {
       vendorMin = Math.min(...suppliers.map(minOf));
     }
     if (vendorMin > 0) needed = Math.max(needed, vendorMin);
@@ -137,7 +140,7 @@ export function orderOrderpoints(db, ids) {
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    const route = op.route_id || (prod?.route === 'mto_make' ? 'manufacture' : 'buy');
+    const route = orderpointRoute(op, prod);
 
     if (route === 'manufacture') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
@@ -152,9 +155,9 @@ export function orderOrderpoints(db, ids) {
       }).db;
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
       // The rule's quantity is in stock units: its price lookup and its order line use that unit too.
       const stockUnit = stockUomId(next, prod);
+      const suppliers = usableSuppliers(next, prod, stockUnit, { productId: op.product_id });
       const inStock = stockUnit ? { uomId: stockUnit } : {};
       const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
       let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });

@@ -2,7 +2,7 @@ import { create, read, search, write, postNote } from '../orm.js';
 import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
-import { vendorPrice } from './routes.js';
+import { supplierUnitFits, vendorPrice } from './routes.js';
 import { stockUomId } from './uom.js';
 
 export { vendorPrice };
@@ -151,6 +151,13 @@ export const purchasePlusModels = {
       sequence: { type: 'integer', label: 'Sequence' },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
+    // A vendor unit must convert to the product's own unit, or its minimum and price could never be read.
+    guard: (db, before, after) => {
+      if (before && before.uom_id === after.uom_id && before.product_id === after.product_id) return null;
+      if (after.uom_id == null) return null;
+      const product = read(db, 'product', after.product_id);
+      return supplierUnitFits(db, product, after, stockUomId(db, product)) ? null : 'The vendor unit must be in the same category as the product unit';
+    },
     list: ['partner_id', 'product_id', 'min_qty', 'price', 'currency_id', 'delay', 'date_start', 'date_end', 'sequence'],
     form: { title: 'product_id', groups: [['partner_id', 'product_id'], ['min_qty', 'uom_id', 'price', 'currency_id', 'delay'], ['date_start', 'date_end', 'sequence']] },
   },
