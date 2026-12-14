@@ -670,9 +670,10 @@ test('QODO 4: Resumed monthly asset disposed before shifted board date uses the 
   const disposed = disposeAsset(db, resumed, { date: '2026-06-01', lossAccountId: lossAcc });
   const after = read(disposed, 'account.asset', made.id);
   const partialLine = after.depreciation_ids.find((l) => l.date === '2026-06-01');
-  // Shifted period 2026-05-01..2026-06-13 is 43/30 long, 13 of those days paused (05-16..05-28): active 30/30.
-  // Elapsed 2026-05-01..2026-06-01 is 31/30, active 18/30, so the paused days earn nothing.
-  const expected = Math.round(Math.round(nextLine.amount * 100) * (18 / 30)) / 100;
+  // Constant periods: 2026-05-01..2026-06-13 is 1 + 13/30 months; the pause 05-16..05-28 is 13/31 of May.
+  // Elapsed 2026-05-01..2026-06-01 is 1 + 1/30 months, less the same pause, so the paused days earn nothing.
+  const pause = 13 / 31;
+  const expected = Math.round(Math.round(nextLine.amount * 100) * ((1 + 1 / 30 - pause) / (1 + 13 / 30 - pause))) / 100;
   assert.equal(partialLine.amount, expected);
   assert.ok(partialLine.amount > 50, 'Must include May + June 1, not just 1 June day');
 });
@@ -1028,4 +1029,52 @@ test('QODO R2-2: resuming records the pause period, through sync too', () => {
   db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
   db = synced(db, resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-28'));
   assert.deepEqual(read(db, 'account.asset', asset.id).pause_intervals, [{ from: '2026-05-15', to: '2026-05-28' }]);
+});
+
+test('QODO R3-1: pause history cannot be written directly, locally or through sync', () => {
+  const asset = monthlyAsset(seed(), { name: 'Guarded Pauses', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  const forged = { pause_intervals: [{ from: '2026-02-01', to: '2026-06-30' }] };
+  assert.throws(() => write(asset.db, 'account.asset', asset.id, forged), /Pause history changes only by resuming the asset/);
+  assert.throws(() => write(asset.db, 'account.asset', asset.id, { pause_intervals: 'oops' }), /Pause history/);
+  const tampered = { ...asset.db, records: { ...asset.db.records, 'account.asset': asset.db.records['account.asset'].map((a) => (a.id === asset.id ? { ...a, ...forged } : a)) } };
+  assert.throws(() => synced(asset.db, tampered));
+});
+
+test('QODO R3-2: the first active day after a fully paused 31-day month still accrues', () => {
+  const asset = monthlyAsset(seed(), { name: 'May Paused', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = pauseAsset(db, read(db, 'account.asset', asset.id), '2026-04-30');
+  db = resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-31');
+  const resumed = read(db, 'account.asset', asset.id);
+  assert.ok(partialDepreciationCents(resumed, '2026-06-01') > 0);
+});
+
+test('QODO R3-3: a paused asset whose pause date is now locked books its accrual on the open disposal date', () => {
+  const asset = monthlyAsset(seed(), { name: 'Locked Pause', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  db = write(db, 'res.company', 1, { lock_date: '2026-05-31' });
+  const disposed = disposeAsset(db, read(db, 'account.asset', asset.id), { date: '2026-06-15', lossAccountId: asset.lossAcc });
+  const after = read(synced(db, disposed), 'account.asset', asset.id);
+  const partial = after.depreciation_ids.find((l) => l.posted && l.date === '2026-06-15');
+  assert.ok(partial && partial.amount > 0);
+  assert.ok(!after.depreciation_ids.some((l) => l.date === '2026-05-15'));
+});
+
+test('QODO R3-4: resuming a daily linear asset shifts its installments without changing their amounts', () => {
+  const asset = monthlyAsset(seed(), { name: 'Daily Resume', acquisition_date: '2026-01-15', prorata_date: '2026-01-15', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  const before = read(asset.db, 'account.asset', asset.id).depreciation_ids;
+  const paused = pauseAsset(asset.db, read(asset.db, 'account.asset', asset.id), '2026-01-20');
+  const resumed = read(resumeAsset(paused, read(paused, 'account.asset', asset.id), '2026-01-25'), 'account.asset', asset.id).depreciation_ids;
+  assert.deepEqual(resumed.map((l) => l.amount), before.map((l) => l.amount));
+  assert.deepEqual(resumed.map((l) => l.date), before.map((l) => addDays(l.date, 5)));
+});
+
+test('QODO R3-5: an earning end before the current period (revised schedule) does not cancel the disposal accrual', () => {
+  const asset = {
+    id: 1, state: 'open', method: 'linear', prorata: true, prorata_computation_type: 'daily_computation', method_number: 12, method_period: '1',
+    acquisition_date: '2025-01-01', prorata_date: '2025-01-01', original_value: 3000, salvage_value: 0, already_depreciated: 0,
+    depreciation_ids: [{ date: '2026-12-31', amount: 2000, posted: true }, { date: '2027-01-31', amount: 100, posted: false }, { date: '2027-12-31', amount: 900, posted: false }],
+  };
+  assert.equal(partialDepreciationCents(asset, '2027-01-15'), Math.round(10000 * 15 / 31));
 });

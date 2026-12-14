@@ -2,6 +2,7 @@
 import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write, writeManyAtomic } from '../orm.js';
 import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
+import { recordLockDate } from './finance.js';
 import { invoiceTaxGroups, journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
 import { cents, findCompanyCurrencyRecord } from '../money.js';
@@ -334,8 +335,23 @@ export function assetSaleInvoiceLineOptions(db, asset, date) {
   }));
 }
 
+/** Pause history feeds disposal accruals, so it only grows by resuming: one pause, from the recorded pause date. */
+function pauseHistoryError(before, asset) {
+  const prior = before?.pause_intervals ?? [];
+  const next = asset.pause_intervals ?? [];
+  if (JSON.stringify(prior) === JSON.stringify(next)) return null;
+  const added = Array.isArray(next) ? next.at(-1) : null;
+  const valid = before?.state === 'paused' && asset.state === 'open' && Boolean(before.pause_date)
+    && next.length === prior.length + 1 && JSON.stringify(next.slice(0, -1)) === JSON.stringify(prior)
+    && added && Object.keys(added).length === 2 && added.from === before.pause_date
+    && validDate(added.to) && added.to >= added.from;
+  return valid ? null : 'Pause history changes only by resuming the asset';
+}
+
 export function validateAssetIntegrity(db, before, asset, vals) {
   const company = asset.company_id ?? 1;
+  const pauseErr = pauseHistoryError(before, asset);
+  if (pauseErr) return pauseErr;
   if ((before?.refund_move_ids ?? []).some((id) => !(asset.refund_move_ids ?? []).includes(id))) return 'Asset refund links cannot be removed';
   const refundRoot = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : asset;
   for (const id of asset.refund_move_ids ?? []) {
@@ -1672,13 +1688,13 @@ export function partialCutoff(asset, date) {
   return null;
 }
 
-/** Days in `[from, to]` the asset spent paused (resume shifts the board by these days). */
-function pausedDaysWithin(asset, from, to) {
-  return (asset.pause_intervals ?? []).reduce((sum, { from: paused, to: resumed }) => {
-    const a = Math.max(dayNumber(from), dayNumber(paused) + 1);
-    const b = Math.min(dayNumber(to), dayNumber(resumed));
-    return sum + Math.max(0, b - a + 1);
-  }, 0);
+/** Pause periods clipped to `[from, to]`, each as its first and last paused day (resume shifts the board by these days). */
+function pausedSpans(asset, from, to) {
+  return (asset.pause_intervals ?? []).flatMap(({ from: paused, to: resumed }) => {
+    const first = addDays(paused, 1) > from ? addDays(paused, 1) : from;
+    const last = resumed < to ? resumed : to;
+    return first <= last ? [[first, last]] : [];
+  });
 }
 
 /** Last day a daily linear schedule earns depreciation, moved by the paused days (null for other schedules). */
@@ -1692,12 +1708,12 @@ function dailyEarningEnd(asset) {
   return addDays(addMonthsClamped(start, months), paused - 1);
 }
 
-/** Active (unpaused) length of `[from, to]` in the asset's prorata unit: days, or 30-day months. */
+/** Active (unpaused) length of `[from, to]` in the asset's prorata unit, pauses measured in that same unit. */
 function activeLength(asset, computation, from, to) {
-  const paused = pausedDaysWithin(asset, from, to);
-  return computation === 'constant_periods'
-    ? constantPeriodLength(from, to) - paused / 30
-    : dayNumber(to) - dayNumber(from) + 1 - paused;
+  const length = computation === 'constant_periods'
+    ? constantPeriodLength
+    : (a, b) => dayNumber(b) - dayNumber(a) + 1;
+  return pausedSpans(asset, from, to).reduce((sum, [a, b]) => sum - length(a, b), length(from, to));
 }
 
 /** Company currency step in cents, so a partial accrual books exactly as the ledger rounds it. */
@@ -1722,12 +1738,21 @@ export function partialDepreciationCents(asset, date, stepCents = 1) {
   const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
   if (!nextLine || cutoff >= nextLine.date) return 0;
   const earnEnd = dailyEarningEnd(asset);
-  const end = earnEnd && earnEnd < nextLine.date ? earnEnd : nextLine.date;
+  // A revised schedule no longer ends where the original life did; an end before this period is not its end.
+  const end = earnEnd && earnEnd >= start && earnEnd < nextLine.date ? earnEnd : nextLine.date;
   const totalLen = activeLength(asset, computation, start, end);
   const elapsedLen = activeLength(asset, computation, start, cutoff < end ? cutoff : end);
   if (!(totalLen > 0) || !(elapsedLen > 0)) return 0;
   const raw = Math.round(cents(nextLine.amount) * Math.min(1, elapsedLen / totalLen) / stepCents) * stepCents;
   return Math.min(remaining, Math.max(0, raw));
+}
+
+/** A paused asset's accrual is dated at its pause date, as Odoo posts it on pausing; in a locked period, at the disposal date. */
+export function partialBookingDate(db, asset, upTo) {
+  const cutoff = partialCutoff(asset, upTo);
+  if (!cutoff || cutoff === upTo) return cutoff;
+  const lock = recordLockDate(db, { company_id: asset.company_id ?? 1, date: cutoff, journal_id: asset.journal_id ?? null, state: 'posted', line_ids: [] });
+  return lock && cutoff <= lock ? upTo : cutoff;
 }
 
 /** Accumulated depreciation cents (posted + already_depreciated + partial accrual up to `date`). */
@@ -1773,7 +1798,7 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false,
   if (!(partialCents > 0)) return next;
   const partialAmount = partialCents / 100;
   // A paused asset earned depreciation only up to its pause date, so the entry is dated there.
-  const bookDate = partialCutoff(current, upTo);
+  const bookDate = partialBookingDate(next, current, upTo);
   const { db: booked, id } = postEntry(next, {
     journal, date: bookDate, ref: `${current.name} depreciation ${bookDate}`,
     ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
@@ -1869,7 +1894,7 @@ export function pauseAsset(db, asset, date = today(), note = '') {
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
-/** Shift remaining periods by the paused days and recompute their residual amounts. */
+/** Shift remaining periods by the paused days; amounts are recomputed, except on daily linear schedules. */
 export function resumeAsset(db, asset, date = today(), note = '') {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'paused') throw new Error('Only a paused asset can be resumed');
@@ -1884,7 +1909,11 @@ export function resumeAsset(db, asset, date = today(), note = '') {
   const pending = (asset.depreciation_ids ?? []).filter((line) => !line.posted);
   const accumulated = cents(asset.already_depreciated) + postedCents(asset);
   const dates = pending.map((line) => addDays(line.date, days));
-  const board = pending.length ? depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null })) : [];
+  // A daily linear schedule earns by active days, which a pause only moves: its installments keep their amounts.
+  const keepAmounts = assetProrataComputation(asset) === 'daily_computation' && (asset.method || 'linear') === 'linear';
+  const board = !pending.length ? [] : keepAmounts
+    ? pending.map((line, index) => ({ ...line, date: dates[index], posted: false, move_id: null }))
+    : depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null }));
   const pause_intervals = [...(asset.pause_intervals ?? []), { from: asset.pause_date, to: date }];
   const next = write(db, 'account.asset', asset.id, { state: 'open', pause_date: null, pause_intervals, depreciation_ids: [...posted, ...board] });
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
