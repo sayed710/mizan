@@ -6,6 +6,18 @@ import { computeLineTaxes, isSectionOrNote } from './taxes.js';
 import { documentCurrency, roundCurrency } from '../money.js';
 
 /**
+ * Prepare order lines (RFQs, purchase and sales orders) for printing: sections, subsections and notes print as
+ * headings and notes, as on the form, without the invoice-only subtotal and collapse rules.
+ */
+export function prepareOrderPrintLines(lines = []) {
+  return (Array.isArray(lines) ? lines : []).map((line, index) => ({
+    line, index, visible: true, hidePrices: false,
+    isSection: line?.display_type === 'line_section', isSubsection: line?.display_type === 'line_subsection', isNote: line?.display_type === 'line_note',
+    showSubtotal: false, subtotalAmount: 0, lineAmount: subtotal(line),
+  }));
+}
+
+/**
  * Prepare invoice lines for PDF/print rendering, applying Odoo 20 section/subsection
  * collapse_composition (hide component lines, show section subtotal) and collapse_prices
  * (hide component line prices, show section subtotal). Only affects printing.

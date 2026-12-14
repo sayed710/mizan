@@ -24,6 +24,7 @@ import { accountBudgetItems } from './financial-budget.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
+import { withOrderSections } from './purchase-layout.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
@@ -2805,7 +2806,8 @@ const invoiceLineField = {
       const poLines = search(db, 'purchase.order').filter((po) => (po.company_id ?? 1) === (moveWithJournal.company_id ?? 1) && (!moveWithJournal.partner_id || sameCommercialPartner(db, po.partner_id, moveWithJournal.partner_id))).flatMap((po) => po.order_line ?? []);
       const pid = updated.purchase_line_id ?? line.purchase_line_id;
       if (key === 'purchase_line_id' && pid != null) {
-        const poLine = poLines.find((p) => p.id === pid);
+        // Sections and notes of the order are layout, not billable lines: their zero amounts are never copied onto a product row.
+        const poLine = poLines.find((p) => p.id === pid && !p.display_type);
         if (poLine) {
           const prod = poLine.product_id ? read(db, 'product', poLine.product_id) : null;
           updated = {
@@ -2894,7 +2896,7 @@ const invoiceLineField = {
     procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
-    purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
+    purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = !line.display_type && db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
 
     down_payment_key: { type: 'char', label: 'Down Payment', readonly: true, hidden: true },
     rental_id: { type: 'many2one', relation: 'sale.rental', label: 'Rental', readonly: true, hidden: true },
@@ -7102,7 +7104,10 @@ export const accountingModels = {
             purchase_line_id: id,
             qty: toBill,
           };
-        }).filter((l) => Number(l.qty) > 0);
+        }).filter((l) => !l.display_type && Number(l.qty) > 0);
+        // The order's sections and notes come with the billed lines, laid out as the order's Create Bill does; they keep
+        // their order line, so clearing or changing the order drops them and reselecting it does not repeat them.
+        const orderLayout = withOrderSections(po, unbilledLines);
         const dueInfo = termDue(db, { ...r, partner_id: po.partner_id, invoice_payment_term_id: po.payment_term_id ?? null }, { clear: true });
         const rate = (!r.state || r.state === 'draft')
           ? defaultInvoiceCurrencyRate(db, { ...r, company_id: po.company_id ?? 1, currency_id: po.currency_id ?? null })
@@ -7115,7 +7120,7 @@ export const accountingModels = {
           ...(rate !== undefined ? { invoice_currency_rate: rate } : {}),
           invoice_payment_term_id: po.payment_term_id ?? null,
           invoice_origin: po.name ?? r.invoice_origin,
-          invoice_line_ids: [...baseLines, ...unbilledLines.filter((line) => !baseLines.some((existing) => existing.purchase_line_id === line.purchase_line_id))],
+          invoice_line_ids: [...baseLines, ...orderLayout.filter((line) => !baseLines.some((existing) => existing.purchase_line_id === line.purchase_line_id))],
           ...dueInfo,
         };
       }

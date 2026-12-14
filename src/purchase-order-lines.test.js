@@ -6,6 +6,10 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { selectedSeller, withOrderSections } from './models/purchase-order-lines.js';
 import { vendorWarnings } from './models/crm.js';
+import { chooseAlternative, confirmRequisition, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
+import { rateAt } from './models/currency.js';
+import { createCompany } from './models/company.js';
+import { prepareOrderPrintLines } from './models/invoicePrint.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -188,4 +192,159 @@ test('a typed price is kept through confirm, receipt, bill and sync replay', () 
   assert.equal(bill.invoice_line_ids.find((l) => l.product_id === lamp).price_unit, 31);
   db = sync(base, db);
   assert.ok(read(db, 'account.move', bill.id));
+});
+
+// Review fixes (PR #412).
+
+test('a blanket quotation with a section, subsection and note confirms, and its lines keep the agreed price', () => {
+  let { db, lamp } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 1 }).db;
+  const agreement = create(db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: lamp, product_qty: 100, price_unit: 25 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  const quote = newQuotationFromRequisition(db, agreement.id);
+  db = quote.db;
+  let order = read(db, 'purchase.order', quote.id);
+  const onchange = lineDef().onchange;
+  let line = onchange({ ...order.order_line[0], qty: 30 }, 'qty', db, order);
+  assert.equal(line.price_unit, 25, 'the agreed price, not the matching vendor pricelist line (35)');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  assert.equal(onchange({ ...line, uom_id: dozen.id }, 'uom_id', db, order).price_unit, 300, 'the agreed unit price converted to the line unit');
+  // Odoo's purchase_requisition sets the agreed price on every quantity change, a typed one included.
+  assert.equal(onchange({ ...line, price_unit: 20, qty: 31 }, 'qty', db, order).price_unit, 25);
+  db = write(db, 'purchase.order', order.id, { order_line: [section('Agreement'), section('Lot A', 'line_subsection'), line, section('Deliver in one lot', 'line_note')] });
+  db = run(db, 'purchase.order', order.id, 'Confirm Order');
+  order = read(db, 'purchase.order', order.id);
+  assert.equal(order.state, 'purchase');
+  assert.deepEqual(search(db, 'stock.picking').filter((p) => p.purchase_id === order.id).flatMap((p) => p.move_ids.map((m) => m.product_id)), [lamp]);
+  assert.equal(remainingQty(db, agreement.id)[0].remaining, 70);
+});
+
+test('choosing a dropship tender alternative with a note ships only its products, keeping their order line indexes', () => {
+  let { db, lamp, bulb } = setup();
+  const tender = create(db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: lamp, product_qty: 4 }, { product_id: bulb, product_qty: 8 }] });
+  db = confirmRequisition(tender.db, tender.id);
+  const quote = newQuotationFromRequisition(db, tender.id, { partnerId: 2 });
+  db = quote.db;
+  const lines = read(db, 'purchase.order', quote.id).order_line;
+  db = write(db, 'purchase.order', quote.id, { dropship_partner_id: 1, order_line: [section('Customer delivery', 'line_note'), ...lines] });
+  db = chooseAlternative(db, quote.id);
+  const [transfer] = search(db, 'stock.picking').filter((p) => p.purchase_id === quote.id);
+  assert.equal(transfer.picking_type, 'dropship');
+  assert.deepEqual(transfer.move_ids.map((m) => [m.product_id, m.po_line]), [[lamp, 1], [bulb, 2]]);
+});
+
+test('the order vendor reprices automatic lines: a product picked before the vendor, and a vendor switch', () => {
+  let { db, lamp } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: lamp, price: 20, min_qty: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 1 }).db;
+  const onchange = lineDef().onchange;
+  const draft = { partner_id: null, state: 'draft', date_order: '2026-12-01', company_id: 1, order_line: [] };
+  // Without a vendor, Odoo's _select_seller considers every vendor's lines; choosing the vendor reprices.
+  const line = onchange({ ...lineDef().newLine(draft, db), product_id: lamp, qty: 2 }, 'product_id', db, draft);
+  assert.equal(line.price_unit, 20);
+  const typed = { ...line, product_id: lamp, price_unit: 18, technical_price_unit: 20 };
+  const change = (r, partner) => models['purchase.order'].onchange({ ...r, partner_id: partner }, 'partner_id', db, {}).order_line;
+  let lines = change({ ...draft, order_line: [section('S'), line, typed] }, 2);
+  assert.deepEqual(lines.map((l) => [l.price_unit, l.technical_price_unit ?? null]), [[0, null], [35, 35], [18, 20]], 'the vendor price; sections and typed prices stay');
+  lines = change({ ...draft, partner_id: 2, order_line: lines }, 1);
+  assert.equal(lines[1].price_unit, 40, 'a vendor without a pricelist line pays the cost, not the previous vendor price');
+  assert.equal(models['purchase.order'].onchange({ ...draft, state: 'purchase', partner_id: 1, order_line: [line] }, 'partner_id', db, {}).order_line, undefined, 'confirmed orders are not repriced');
+});
+
+test('the cost fallback is converted into a foreign order currency', () => {
+  let { db, lamp } = setup();
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 30, min_qty: 10, currency_id: eur.id }).db;
+  const order = { partner_id: 2, state: 'draft', date_order: '2026-12-01', company_id: 1, currency_id: eur.id, order_line: [] };
+  const rate = rateAt(db, eur.id, '2026-12-01', 1);
+  assert.notEqual(rate, 1);
+  const onchange = lineDef().onchange;
+  let line = onchange({ ...lineDef().newLine(order, db), product_id: lamp, qty: 10 }, 'product_id', db, order);
+  assert.ok(Math.abs(line.price_unit - 30) < 1e-9, 'the vendor price in its own currency');
+  line = onchange({ ...line, qty: 5 }, 'qty', db, order);
+  assert.ok(Math.abs(line.price_unit - 40 * rate) < 1e-9, 'below the minimum, the USD cost in EUR');
+  assert.equal(onchange({ ...lineDef().newLine(order, db), product_id: lamp, qty: 1 }, 'product_id', db, { ...order, partner_id: 1 }).price_unit, 40 * rate);
+});
+
+test('Apply Vendor Prices sets an automatic price that later quantity changes keep following', () => {
+  let { db, po, lamp } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 30, min_qty: 50 }).db;
+  const priced = (r) => r.order_line.find((l) => l.product_id === lamp);
+  db = write(db, 'purchase.order', po, { order_line: read(db, 'purchase.order', po).order_line.map((l) => (l.product_id === lamp ? { ...l, technical_price_unit: 40 } : l)) });
+  db = run(db, 'purchase.order', po, 'Apply Vendor Prices');
+  const order = read(db, 'purchase.order', po);
+  assert.deepEqual([priced(order).price_unit, priced(order).technical_price_unit], [35, 35]);
+  assert.equal(lineDef().onchange({ ...priced(order), qty: 60 }, 'qty', db, order).price_unit, 30);
+});
+
+test('a missing exchange rate applies the line edit, keeps the price and shows on the form until a price is typed', () => {
+  let { db, lamp } = setup();
+  const made = create(db, 'res.currency', { name: 'XTS', symbol: 'X', rate_ids: [] });
+  db = create(made.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 9, min_qty: 1, currency_id: made.id }).db;
+  const order = { partner_id: 2, state: 'draft', date_order: '2026-12-01', company_id: 1, order_line: [] };
+  const onchange = lineDef().onchange;
+  const line = onchange({ ...lineDef().newLine(order, db), product_id: lamp, qty: 3 }, 'product_id', db, order);
+  assert.equal(line.product_id, lamp);
+  assert.equal(line.name, 'Warm white, boxed');
+  assert.equal(Number(line.price_unit) || 0, 0, 'no unconverted price is taken');
+  const warnings = (lines) => models['purchase.order'].form.warnings({ ...order, order_line: lines }, db).map((w) => w.message);
+  assert.deepEqual(warnings([line]), ['No XTS exchange rate is configured']);
+  const typed = onchange({ ...line, price_unit: 12 }, 'price_unit', db, order);
+  assert.deepEqual(warnings([typed]), []);
+  assert.equal(onchange({ ...typed, qty: 4 }, 'qty', db, order).price_unit, 12);
+});
+
+test('selecting the order on a draft bill brings its sections and notes, without repeating them or touching typed notes', () => {
+  let { db, po, lamp, bulb } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  const receipt = search(db, 'stock.picking').find((p) => p.purchase_id === po);
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  const onchange = (r, previous = {}) => ({ ...r, ...models['account.move'].onchange(r, 'purchase_id', db, { previous }) });
+  const mine = { display_type: 'line_note', name: 'Checked by stores', product_id: null, qty: 0, price_unit: 0 };
+  const empty = { move_type: 'in_invoice', partner_id: 2, state: 'draft', invoice_line_ids: [mine] };
+  let bill = onchange({ ...empty, purchase_id: po });
+  const shape = (b) => b.invoice_line_ids.map((l) => [l.display_type ?? 'product', l.name ?? l.product_id]);
+  assert.deepEqual(shape(bill), [['line_note', 'Checked by stores'], ['line_section', 'Lighting'], ['product', 'Warm white, boxed'], ['line_note', 'Spare parts note'], ['product', 'E27 bulbs']]);
+  assert.deepEqual(shape(onchange(bill, bill)), shape(bill), 'reselecting the order adds nothing');
+  bill = onchange({ ...bill, purchase_id: null }, { ...bill });
+  assert.deepEqual(shape(bill), [['line_note', 'Checked by stores']], 'clearing the order drops its sections and notes only');
+  assert.ok([lamp, bulb].every(Boolean));
+});
+
+test('the bill line purchase line picker leaves out sections and notes and never copies them onto a product row', () => {
+  let { db, po, lamp } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  const order = read(db, 'purchase.order', po);
+  const field = models['account.move'].fields.invoice_line_ids.fields.purchase_line_id;
+  const candidates = search(db, 'purchase.order.line').filter((l) => l.purchase_id === po && field.domain(l, { company_id: 1, parent_partner_id: 2 }, db));
+  assert.deepEqual(candidates.map((l) => l.product_id).filter(Boolean).length, candidates.length);
+  assert.equal(candidates.length, 2);
+  const note = order.order_line.find((l) => l.display_type === 'line_note');
+  const move = { move_type: 'in_invoice', partner_id: 2, company_id: 1, state: 'draft' };
+  const row = models['account.move'].fields.invoice_line_ids.onchange({ product_id: lamp, name: 'Lamp', qty: 3, price_unit: 40, purchase_line_id: note.id }, 'purchase_line_id', db, move);
+  assert.deepEqual([row.product_id, row.name, row.qty, row.price_unit], [lamp, 'Lamp', 3, 40]);
+});
+
+test('printed RFQs and orders show sections, subsections and notes as headings and notes', () => {
+  const lines = [section('Lighting'), section('Lamps', 'line_subsection'), { product_id: 1, name: 'Lamp', qty: 2, price_unit: 5, tax: 0 }, section('Boxed', 'line_note')];
+  const out = prepareOrderPrintLines(lines);
+  assert.deepEqual(out.map((l) => [l.isSection, l.isSubsection, l.isNote, l.showSubtotal]), [[true, false, false, false], [false, true, false, false], [false, false, false, false], [false, false, true, false]]);
+  assert.equal(out[2].lineAmount, 10);
+});
+
+test('a shared variant of another company\'s template brings neither its warning nor its description', () => {
+  let { db } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = updateSettings(beta.db, { group_warning_purchase: true });
+  const template = create(db, 'product', { name: 'Beta lamp', type: 'goods', cost: 5, company_id: beta.id, description_purchase: 'Beta only', purchase_line_warn_msg: 'Beta warning' });
+  const variant = create(template.db, 'product', { name: 'Beta lamp red', type: 'goods', cost: 5, variant_of: template.id });
+  db = variant.db;
+  const order = { partner_id: 2, state: 'draft', date_order: '2026-12-01', company_id: 1, order_line: [] };
+  const line = lineDef().onchange({ ...lineDef().newLine(order, db), product_id: variant.id }, 'product_id', db, order);
+  assert.equal(line.name, '');
+  assert.deepEqual(vendorWarnings(db, { ...order, order_line: [line] }), []);
+  const own = lineDef().onchange({ ...lineDef().newLine(order, db), product_id: variant.id }, 'product_id', db, { ...order, company_id: beta.id });
+  assert.equal(own.name, 'Beta only', 'the template company still inherits it');
+  assert.deepEqual(vendorWarnings(db, { ...order, company_id: beta.id, order_line: [own] }).map((w) => w.message), ['Beta lamp red - Beta warning']);
 });

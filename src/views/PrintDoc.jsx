@@ -10,7 +10,7 @@ import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
-import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines, printableInvoiceSigner } from '../models/invoicePrint.js';
+import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, prepareOrderPrintLines, preparePrintInvoiceLines, printableInvoiceSigner } from '../models/invoicePrint.js';
 import { moveDocumentTitle } from '../models/accounting.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
@@ -304,7 +304,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
   const rawLines = rec[layout.lines] ?? [];
   const preparedLines = model === 'account.move'
     ? preparePrintInvoiceLines(rawLines, { db, move: rec })
-    : rawLines.map((line, index) => ({ line, index, visible: true, hidePrices: false, isSection: false, isSubsection: false, isNote: false, showSubtotal: false, subtotalAmount: 0, lineAmount: subtotal(line) }));
+    : prepareOrderPrintLines(rawLines);
   const PRICE_HIDDEN_KEYS = new Set(['price_unit', 'discount', 'tax_id', 'tax_ids']);
   return (
     <article className="paper paper-doc">

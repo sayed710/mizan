@@ -20,7 +20,8 @@ const agreement = (db, id) => {
 export function applyVendorPrices(db, order) {
   return { ...order, order_line: (order.order_line ?? []).map((l) => {
     const price = vendorPrice(db, l.product_id, { partnerId: order.partner_id, qty: l.qty, date: order.date_order || today(), currencyId: order.currency_id, companyId: order.company_id, uomId: l.uom_id });
-    return price ? { ...l, price_unit: price.price } : { ...l };
+    // The applied price is automatic (technical_price_unit, purchase-order-lines.js): later quantity or unit changes keep following the tiers.
+    return price ? { ...l, price_unit: price.price, technical_price_unit: price.price } : { ...l };
   }) };
 }
 
@@ -92,9 +93,11 @@ const confirmOrder = (db, r) => {
     if (req.type === 'blanket') {
       if (r.partner_id !== req.vendor_id) throw new Error('Use the blanket order vendor');
       const remaining = remainingQty(db, req.id);
-      const products = new Set((r.order_line ?? []).map((l) => l.product_id));
+      // Sections and notes (display_type) are not ordered products.
+      const productLines = (r.order_line ?? []).filter((l) => !l.display_type);
+      const products = new Set(productLines.map((l) => l.product_id));
       for (const product of products) {
-        const qty = r.order_line.filter((l) => l.product_id === product).reduce((sum, l) => sum + Number(l.qty), 0);
+        const qty = productLines.filter((l) => l.product_id === product).reduce((sum, l) => sum + Number(l.qty), 0);
         if (!(qty > 0) || qty > (remaining.find((l) => l.product_id === product)?.remaining ?? 0)) throw new Error('Quantity exceeds the blanket order remaining quantity');
       }
     }

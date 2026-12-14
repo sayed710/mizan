@@ -603,6 +603,8 @@ export function vendorWarnings(db, record) {
     const product = read(db, 'product', line.product_id);
     if (!product || (product.company_id && product.company_id !== docCompany)) continue;
     const source = product.variant_of ? read(db, 'product', product.variant_of) ?? product : product;
+    // The template that carries the warning must be visible to the document's company too, not only the variant.
+    if (source.company_id && source.company_id !== docCompany) continue;
     const msg = typeof source.purchase_line_warn_msg === 'string' ? source.purchase_line_warn_msg.trim() : '';
     const message = msg && (product.name ? `${product.name} - ${msg}` : msg);
     if (!message || seen.has(message)) continue;
