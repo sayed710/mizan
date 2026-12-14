@@ -9,7 +9,7 @@
 import { create, postNote, read, write } from '../orm.js';
 import { addDays, amounts, today } from './common.js';
 import { rateAt } from './currency.js';
-import { invoiceLineOriginalAccount, isValidAccrualAccount, resolveDocumentJournal } from './ledger.js';
+import { invoiceCurrencyRate, invoiceLineOriginalAccount, isValidAccrualAccount, resolveDocumentJournal } from './ledger.js';
 import { purchaseLineId } from './purchase-links.js';
 import { categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { invoicedQtyParts, linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver, toStock } from './sales.js';
@@ -76,8 +76,9 @@ export function receivedQtyAt(db, order, date = today()) {
  * Billed quantity of each order line as of `date`: bills less refunds that are not cancelled and whose bill date
  * is on or before `date` (Odoo `qty_invoiced_at_date`); on or after today, the stored billed quantity.
  *
- * Deliberately as Odoo 20, confirmed on a live Odoo (parity evidence E080/E081): draft bills and refunds count as
- * billed, so a received line covered by a draft bill is no longer "to receive" and is not accrued; and the
+ * Deliberately as Odoo 20, confirmed on a live Odoo (parity evidence E080/E081) and in its source
+ * (purchase/models/purchase_order_line.py `_prepare_qty_invoiced`: every bill line whose move is `not in ['cancel']`):
+ * draft bills and refunds count as billed, so a received line covered by a draft bill is no longer "to receive" and is not accrued; and the
  * quantity goes by the bill date (`invoice_date`) while the billed value of a prepaid line goes by the accounting
  * date of posted bills (postedBilledValue), as Odoo's `_get_invoice_lines` and `_get_purchase_accrual_qty_and_price_unit` do.
  */
@@ -90,12 +91,16 @@ export function invoicedQtyAt(db, order, date = today()) {
 
 /**
  * An accrual entry still standing at `date`: posted by then and not reversed by then (Odoo `_get_active_accrual_domain`).
- * As in Odoo 20, a non-cancelled reversal counts from its own date even while it is still a draft waiting to be
- * auto-posted on that date: the reversal is scheduled to post then, so from that date the line is free to accrue again.
+ * As in Odoo 20 (account/models/account_move.py `_get_active_accrual_domain`: "its reversal is not yet posted or its
+ * planned posted date is not reached yet"), a reversal counts from its own date even while it is still a draft
+ * scheduled to auto-post on that date (`postAutoPostMoves` posts it then, as Odoo's auto-post cron does), so from that
+ * date the line is free to accrue again. A draft reversal no longer scheduled to post (its auto-post switched off)
+ * has no planned posting date: it does not count, so the entry stays active and the line is not accrued twice.
  */
+const reversalCounts = (m) => m.state === 'posted' || (m.state === 'draft' && Boolean(m.auto_post) && m.auto_post !== 'no');
 export function activeAccrual(db, move, date) {
   if (!move || move.state !== 'posted' || !(moveDate(move) <= date)) return false;
-  return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && m.state !== 'cancel' && moveDate(m) <= date);
+  return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && reversalCounts(m) && moveDate(m) <= date);
 }
 
 /**
@@ -125,8 +130,9 @@ export const hasAccrualRows = (db, order, mode) => accrualRows(db, order, today(
   .some((row) => !perpetualGoods(db, order, row.product) && (mode === 'prepaid_expense' ? row.amountToBill < 0 : row.amountToBill > 0));
 
 /**
- * `value` of `move` (in its currency) in the order's currency: to the company currency at the bill's date, then to
- * the order currency at `date`. A bill in the order's currency is taken as is.
+ * `value` of `move` (in its currency) in the order's currency: to the company currency at the rate the bill posted
+ * at (its stored rate, else the rate table at its date: `invoiceCurrencyRate`), so the value is the expense the bill
+ * booked; then to the order currency at `date`. A bill in the order's currency is taken as is.
  */
 function inOrderCurrency(db, order, move, value, date) {
   const companyId = companyOf(order);
@@ -134,14 +140,16 @@ function inOrderCurrency(db, order, move, value, date) {
   const from = move.currency_id ?? company;
   const to = order.currency_id ?? company;
   if (from === to) return value;
-  return value / rateAt(db, from, moveDate(move), companyId) * rateAt(db, to, date, companyId);
+  return value / invoiceCurrencyRate(db, move) * rateAt(db, to, date, companyId);
 }
 
 /**
  * Untaxed value of the posted bill lines of order line `index` accounted for up to `date` (refunds negative), in
  * the order's currency. Lines linked to the order line count in full; lines of bills linked to the order only by
  * its header fill the order lines by product the way their quantities do (sales.js `invoicedQtyParts`), so the
- * order line takes the share of that product's unlinked value that it takes of its unlinked quantity.
+ * order line takes the share of that product's unlinked value that it takes of its unlinked quantity. The allocation
+ * is signed (sales.js `linesWithAddedQty`): unlinked credits beyond the unlinked bills take quantity back off the
+ * billed lines, and their (negative) value goes with it.
  */
 function postedBilledValue(db, order, index, date) {
   const line = order.order_line[index];
@@ -326,8 +334,9 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       const ratio = orderTotal ? amounts([l], documentCurrency(db, order)).total / orderTotal : 0;
       for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * ratio;
     }
-    // As Odoo 20 `_compute_move_vals`: the manual expense line takes the first product line's analytic
-    // distribution, the counterpart the order-wide one weighted by line totals.
+    // As Odoo 20 (account/wizard/accrued_orders.py `_compute_move_vals`, manual branch: `distribution =
+    // order_line.analytic_distribution` of `product_lines[0]` on the 'Manual entry' line): the manual expense line
+    // takes the first product line's analytic distribution, the counterpart the order-wide one weighted by line totals.
     const plain = { ...order, currency_id: null };
     return {
       lines: [entryLine(db, plain, total, total, productAccount, t('Manual entry'), first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, t('Accrued total'), distribution)],
@@ -341,7 +350,8 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     const counterparts = [];
     for (const row of accrualRows(db, order, date)) {
       if (perpetualGoods(db, order, row.product)) continue;
-      // As Odoo 20 (`order_lines_with_entries |= order_lines`): every line accrued at this date is linked to the
+      // As Odoo 20 (account/wizard/accrued_orders.py `_compute_move_vals`: `order_lines_with_entries |= order_lines`
+    // before the company-currency `is_zero` check in `_get_accrual_main_line_vals`): every line accrued at this date is linked to the
       // entry, one whose amount rounds to zero in the company currency included, so while the entry stands it is
       // settled at this date's quantities and only accrued again once the entry is reversed.
       covered.push({ orderId: order.id, index: row.index });
@@ -352,7 +362,8 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       if (!accrual) throw new Error(kind === 'bills_to_receive'
         ? 'Set a Bills to Receive Account on the product category or the company, or choose an Accrual Account'
         : 'Set a Billed Not Received Account on the product category or the company, or choose an Accrual Account');
-      // As Odoo 20 `_get_accrual_main_line_vals`: the counterpart carries the line's analytic distribution too.
+      // As Odoo 20 (purchase/wizard/accrued_orders.py `_get_accrual_main_line_vals`: the 'Accrued total' counterpart
+      // is built with `analytic_distribution=distribution`, the line's own): the counterpart carries it too.
       const distribution = row.line.analytic_distribution ?? null;
       lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution));
       counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, t('Accrued total'), distribution));

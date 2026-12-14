@@ -72,9 +72,19 @@ export function linesWithAddedQty(db, order, field, moves) {
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - take);
     if (take) put(l, take);
   }
+  // Billing is signed: a product's unlinked credits beyond its unlinked bills (a credit note linked to the order only
+  // by its header) take billed quantity back off the matching lines, from the last one backwards, down to zero.
+  if (field === 'qty_invoiced') {
+    for (const l of [...lines].reverse()) {
+      const n = Math.min(toStock(db, l, Number(l[field]) || 0), -(left.get(l.product_id) ?? 0));
+      if (n <= 1e-9) continue;
+      left.set(l.product_id, left.get(l.product_id) + n);
+      put(l, -n);
+    }
+  }
   return lines;
 }
-const addLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithAddedQty(db, order, field, moves) });
+const addLineQty =(db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithAddedQty(db, order, field, moves) });
 
 /**
  * Take returned quantities (stock units) back off the order lines' `field`: from the line each move came from, and

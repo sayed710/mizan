@@ -8,6 +8,7 @@ import { defaultTaxRepartitionLines, replaceTaxSnapshot, taxSnapshot } from './m
 import { applyDiff, diffDb } from './sync.js';
 import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
+import { postAutoPostMoves } from './models/accounting.js';
 
 const CLERK = { isAdmin: false, author: 'Clerk' };
 const sync = (base, next) => applyDiff(base, diffDb(base, next), CLERK);
@@ -453,4 +454,72 @@ test('accrual label prints the unit price at the currency decimals as Odoo forma
   const { lines } = accrualEntryLines(db, [order(db, po.id)], { date: today() });
   assert.deepEqual([lines[0].debit, lines[1].credit], [4, 4], '1000 x 0.004');
   assert.match(lines[0].name, /; 0\.0 Units Billed, 1000\.0 Units Received at \$0\.00 each$/);
+});
+
+test('billed not received: a foreign bill converts at the rate it posted at, not the rate table', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { date_order: '2026-03-01', order_line: [{ product_id: ctx.periodic, qty: 5, price_unit: 10, tax: 0 }] });
+  const line = lineOf(po.db, po.id, ctx.periodic);
+  // 120 EUR posted at 2 EUR per USD (60 USD) while the rate table says 4 EUR per USD (30 USD) on that date.
+  const billed = postedBill(po.db, po.id, '2026-03-05', [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 5, price_unit: 24, tax: 0 }], { currency_id: 2, invoice_currency_rate: 2 });
+  const payable = read(billed.db, 'account.move', billed.id).line_ids.find((l) => read(billed.db, 'account.account', l.account_id)?.account_type === 'liability_payable');
+  assert.equal(payable.credit, 60, 'the bill booked 60 USD');
+  const out = createAccrualEntry(billed.db, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(out.db, out.id), [[0, 60]], 'the accrual reclassifies what the bill booked');
+});
+
+test('billed not received: a posted credit linked to the order only by its header reduces the line-linked bill', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { date_order: '2026-03-01', order_line: [{ product_id: ctx.periodic, qty: 1, price_unit: 100, tax: 0 }] });
+  db = po.db;
+  const line = lineOf(db, po.id, ctx.periodic);
+  db = postedBill(db, po.id, '2026-03-05', [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 1, price_unit: 100, tax: 0 }]).db;
+  db = postedBill(db, po.id, '2026-03-06', [{ product_id: ctx.periodic, qty: 0.2, price_unit: 100, tax: 0 }], { move_type: 'in_refund' }).db;
+  assert.deepEqual(invoicedQtyAt(db, order(db, po.id), '2026-03-10'), [0.8], 'the header-only credit takes 0.2 back off the line');
+  assert.equal(Math.round(order(db, po.id).order_line[0].qty_invoiced * 1e6) / 1e6, 0.8, 'the stored billed quantity agrees');
+  const out = createAccrualEntry(db, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(out.db, out.id), [[0, 80]], '100 billed less the 20 credited');
+  assert.match(read(out.db, 'account.move', out.id).line_ids[0].name, /; 0\.8 Units Billed, 0\.0 Units Received at \$100\.00 each$/);
+  // Replayed through sync, the bill and the credit give the same entry.
+  const synced = sync(ctx.db, db);
+  const again = createAccrualEntry(synced, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(again.db, again.id), [[0, 80]]);
+});
+
+test('a due scheduled reversal frees the line as Odoo 20, posted or not; one whose auto-post is switched off does not', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0 }] });
+  let db = sync(ctx.db, po.db);
+  const current = order(db, po.id);
+  db = sync(db, write(db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 2 })) }));
+  const tomorrow = addDays(today(), 1);
+  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow });
+  db = sync(db, out.db);
+  const reversal = search(db, 'account.move').find((m) => m.reversed_entry_id === out.id);
+  assert.deepEqual([reversal.state, reversal.auto_post], ['draft', 'at_date']);
+  const rows = (d, date) => accrualRows(d, order(d, po.id), date).length;
+  assert.equal(rows(db, today()), 0, 'the entry stands today');
+  assert.equal(rows(db, tomorrow), 1, 'on the reversal date the line is free even before the reversal posts (Odoo _get_active_accrual_domain)');
+  const posted = postAutoPostMoves(db, tomorrow);
+  assert.equal(read(posted, 'account.move', reversal.id).state, 'posted');
+  assert.equal(rows(posted, tomorrow), 1, 'and after it posts');
+  const off = write(db, 'account.move', reversal.id, { auto_post: 'no' });
+  assert.equal(rows(off, tomorrow), 0, 'a draft reversal that will never post leaves the entry standing');
+});
+
+// The buyer's UI path for a service's received quantity is Package 3's "Received Quantities" button
+// (branch claude/purchase-pkg3-receipts, Odoo's inline Received cell, parity evidence E086). This test is the merge
+// dependency: it runs once that button is composed in, and is skipped on this branch alone.
+const receivedQuantities = button('purchase.order', 'Received Quantities');
+test('recording a service received quantity from the order form makes it a bill to receive', { skip: !receivedQuantities && 'needs Package 3 (Received Quantities)' }, () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0 }] });
+  let db = sync(ctx.db, po.db);
+  assert.equal(filter('bill_to_receive').fn(order(db, po.id), db), false, 'nothing received yet');
+  assert.ok(receivedQuantities.when(order(db, po.id), db));
+  db = sync(db, receivedQuantities.run(db, order(db, po.id), { line_0: 2 }).db);
+  assert.equal(filter('bill_to_receive').fn(order(db, po.id), db), true);
+  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
+  assert.deepEqual(read(out.db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.debit, l.credit]), [[25, 100, 0], [ctx.btr, 0, 100]]);
 });
