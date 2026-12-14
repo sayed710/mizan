@@ -597,6 +597,18 @@ export function vendorWarnings(db, record) {
       message,
     });
   }
+  // The products' purchase warnings (purchase_line_warn_msg), as "Product - message".
+  for (const line of record.invoice_line_ids ?? record.order_line ?? []) {
+    if (!line?.product_id || line.display_type) continue;
+    const product = read(db, 'product', line.product_id);
+    if (!product || (product.company_id && product.company_id !== docCompany)) continue;
+    const source = product.variant_of ? read(db, 'product', product.variant_of) ?? product : product;
+    const msg = typeof source.purchase_line_warn_msg === 'string' ? source.purchase_line_warn_msg.trim() : '';
+    const message = msg && (product.name ? `${product.name} - ${msg}` : msg);
+    if (!message || seen.has(message)) continue;
+    seen.add(message);
+    warnings.push({ key: `vendor-product-warning-${product.id}`, level: 'warning', message });
+  }
   return warnings;
 }
 

@@ -57,6 +57,7 @@ const FIELDS = {
   'pos.session': { config_id: m2o('pos.config', 'Point of Sale') },
   product: { qty_rented: hidden('float', 'Quantity Rented') }, // extra.js: rented stock stays in valuation
   'project.project': { last_update_status: hidden('selection', 'Last Update Status', { options: [['on_track', 'On Track'], ['at_risk', 'At Risk'], ['off_track', 'Off Track'], ['on_hold', 'On Hold'], ['done', 'Done']] }) },
+  'purchase.order': { currency_id: m2o('res.currency', 'Currency') }, // billcontrol.js: bills keep the order currency
   'purchase.requisition': { partner_id: m2o('res.partner', 'Partner') },
   'res.partner': { supplier_rank: hidden('integer', 'Supplier Rank') },
   'sale.order': {
