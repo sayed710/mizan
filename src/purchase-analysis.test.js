@@ -67,8 +67,11 @@ test('purchase analysis follows an order from RFQ through partial and full recei
   // later "Create Bill" is refused on main today for an unrelated reason: its bill line links to a purchase
   // order line that sync's relation check does not find.)
   const replayed = applyDiff(po.db, diffDb(po.db, db));
-  assert.deepEqual(rows(replayed, po.id), rows(db, po.id));
-  assert.equal(read(replayed, 'purchase.order', po.id).date_approve, approved, 'the confirmation date survives sync');
+  const timeless = (list) => list.map(({ date_approve: _d, delay: _delay, ...rest }) => rest);
+  assert.deepEqual(timeless(rows(replayed, po.id)), timeless(rows(db, po.id)));
+  // The peer stamps the confirmation with its own clock; the submitted time is not taken as is.
+  const peerApproved = read(replayed, 'purchase.order', po.id).date_approve;
+  assert.ok(peerApproved && peerApproved >= approved, 'the confirmation date is stamped where the confirmation is applied');
   assert.equal(goods.effective_date, done.date_done, 'effective date is the first done receipt');
   assert.equal(goods.days_to_arrival, daysBetween(done.date_done, '2026-12-01'));
 
@@ -304,4 +307,100 @@ test('vendor purchase count follows the selected companies, like the Purchases b
   assert.equal(read(both, 'res.partner', 7).purchase_order_count, button(both));
   assert.equal(read(one, 'res.partner', 7).purchase_order_count, button(one));
   assert.equal(read(both, 'res.partner', 7).purchase_order_count - read(one, 'res.partner', 7).purchase_order_count, 1, 'the deselected company order is not counted');
+  // An archived order leaves the Purchases list, so it leaves the count too.
+  const archived = write(both, 'purchase.order', home.id, { active: false });
+  assert.equal(read(archived, 'res.partner', 7).purchase_order_count, button(archived));
+  assert.equal(read(archived, 'res.partner', 7).purchase_order_count, read(both, 'res.partner', 7).purchase_order_count - 1);
+});
+
+test('the confirmation date is server-owned: stamped on confirmation, kept on other edits, never taken from a client', () => {
+  const p = product(seed());
+  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: '2026-12-01', order_line: [{ product_id: p.id, qty: 1, price_unit: 5, tax: 0 }] });
+  const base = po.db;
+  const order = (db) => read(db, 'purchase.order', po.id);
+  // A client that confirms with a back-dated timestamp: the server stamps its own time instead.
+  const forged = { ...base, records: { ...base.records, 'purchase.order': base.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, state: 'purchase', date_approve: '2020-01-01T00:00:00.000Z' } : o)) } };
+  const started = new Date().toISOString();
+  const server = applyDiff(base, diffDb(base, forged));
+  assert.equal(order(server).state, 'purchase');
+  assert.ok(order(server).date_approve >= started, 'a genuine confirmation is stamped with the server clock');
+  const stamped = order(server).date_approve;
+  // Moving the date of a confirmed order is ignored; so is an unrelated edit sending a different value.
+  const moved = { ...server, records: { ...server.records, 'purchase.order': server.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, date_approve: '2020-01-01T00:00:00.000Z', origin: 'late' } : o)) } };
+  const kept = applyDiff(server, diffDb(server, moved));
+  assert.equal(order(kept).date_approve, stamped);
+  assert.equal(order(kept).origin, 'late', 'the rest of the edit is applied');
+  // A draft cannot carry a confirmation date, locally or through sync.
+  const draftDate = { ...base, records: { ...base.records, 'purchase.order': base.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, date_approve: '2020-01-01T00:00:00.000Z' } : o)) } };
+  assert.equal(order(applyDiff(base, diffDb(base, draftDate))).date_approve ?? null, null);
+  assert.equal(order(write(base, 'purchase.order', po.id, { date_approve: '2020-01-01T00:00:00.000Z' })).date_approve ?? null, null);
+  // Locally the ORM keeps the stored date on later writes too, and an order created confirmed is stamped.
+  const confirmed = run(base, 'purchase.order', po.id, 'Confirm Order');
+  const local = order(confirmed).date_approve;
+  assert.ok(local);
+  assert.equal(order(write(confirmed, 'purchase.order', po.id, { date_approve: '2020-01-01T00:00:00.000Z' })).date_approve, local);
+  const direct = create(base, 'purchase.order', { partner_id: 7, state: 'purchase', order_line: [] });
+  assert.ok(read(direct.db, 'purchase.order', direct.id).date_approve);
+});
+
+test('vendor purchase currency is kept per company, as Odoo 20 company_dependent: orders and pricelist rows follow their own company', () => {
+  const s = seed();
+  const currencies = search(s, 'res.currency');
+  const eur = currencies.find((c) => c.name === 'EUR');
+  const other = currencies.find((c) => !['EUR', 'USD'].includes(c.name) && c.id !== read(s, 'res.company', 1).currency_id);
+  const co = createCompanyWithDefaultInvoiceJournals(s, { name: 'Second Vendor Co' });
+  const home = create(co.db, 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 10 });
+  const away = create(home.db, 'product.supplierinfo', { partner_id: 7, product_id: 1, price: 9, company_id: co.id });
+  const base = away.db;
+  const asCompany = (db, id) => setCompanies(db, { current: id, allowed: [id] });
+  // Each company sets its own default while working in it.
+  let db = write(asCompany(base, 1), 'res.partner', 7, { property_purchase_currency_id: eur.id });
+  db = write(asCompany(db, co.id), 'res.partner', 7, { property_purchase_currency_id: other.id });
+  assert.equal(read(asCompany(db, 1), 'res.partner', 7).property_purchase_currency_id, eur.id, "company 1 keeps its value");
+  assert.equal(read(asCompany(db, co.id), 'res.partner', 7).property_purchase_currency_id, other.id);
+  assert.equal(read(db, 'product.supplierinfo', home.id).currency_id, eur.id, "company 1's pricelist row follows company 1");
+  assert.equal(read(db, 'product.supplierinfo', away.id).currency_id, other.id, "the second company's row follows its own value");
+  // Clearing company 1's value clears only company 1's rows.
+  const cleared = write(asCompany(db, 1), 'res.partner', 7, { property_purchase_currency_id: null });
+  assert.equal(read(cleared, 'product.supplierinfo', home.id).currency_id, null);
+  assert.equal(read(cleared, 'product.supplierinfo', away.id).currency_id, other.id);
+  assert.equal(read(asCompany(cleared, co.id), 'res.partner', 7).property_purchase_currency_id, other.id);
+  assert.equal('property_purchase_currency_id' in cleared.records['res.partner'].find((p) => p.id === 7), false, 'only the per-company rows are stored');
+
+  // Orders resolve the vendor currency with their own company, whichever company the user looks from.
+  withOrderFields(() => {
+    const onchange = (r) => models['purchase.order'].onchange(r, 'partner_id', asCompany(db, 1));
+    assert.equal(onchange({ partner_id: 7, company_id: co.id, order_line: [] }).currency_id, other.id);
+    assert.equal(onchange({ partner_id: 7, company_id: 1, order_line: [] }).currency_id, eur.id);
+    const made = create(asCompany(db, 1), 'purchase.order', { partner_id: 7, company_id: co.id, order_line: [] });
+    assert.equal(read(made.db, 'purchase.order', made.id).currency_id, other.id);
+  });
+
+  // Sync replay keeps both companies' values and rows; a user limited to one company cannot touch the other's value.
+  const replayed = applyDiff(base, diffDb(base, db));
+  assert.deepEqual([read(replayed, 'product.supplierinfo', home.id).currency_id, read(replayed, 'product.supplierinfo', away.id).currency_id], [eur.id, other.id]);
+  assert.equal(read(asCompany(replayed, co.id), 'res.partner', 7).property_purchase_currency_id, other.id);
+  const foreign = write(asCompany(base, 1), 'res.partner', 7, { property_purchase_currency_id: eur.id });
+  const partnerOnly = { ...diffDb(base, foreign), upserts: { 'res.partner': diffDb(base, foreign).upserts['res.partner'] } };
+  assert.throws(() => applyDiff(base, partnerOnly, { companies: new Set([co.id]) }), /No access to this company/);
+});
+
+test('vendor purchase currency needs vendor pricelist rights; other partner edits do not', async () => {
+  const { canEditPropertyDefinitions, writableModelsForApps } = await import('./models/index.js');
+  const base = seed();
+  const eur = search(base, 'res.currency').find((c) => c.name === 'EUR');
+  const sales = writableModelsForApps(['sales']);
+  assert.ok(sales.has('res.partner') && !sales.has('product.supplierinfo'), 'a Sales user edits partners but not vendor pricelists');
+  // The form shows the field read-only to that user (FormView locks `writeRequires` fields it cannot write).
+  assert.equal(models['res.partner'].fields.property_purchase_currency_id.writeRequires, 'product.supplierinfo');
+  assert.equal(canEditPropertyDefinitions({ apps: ['sales'] }, 'product.supplierinfo', { server: true }), false);
+  assert.equal(canEditPropertyDefinitions({ apps: ['purchase'] }, 'product.supplierinfo', { server: true }), true);
+  // The server refuses the change itself with a clear message, before any pricelist row is involved...
+  const changed = write(base, 'res.partner', 7, { property_purchase_currency_id: eur.id });
+  assert.throws(() => applyDiff(base, diffDb(base, changed), { allowed: sales }), /Only users who can edit vendor pricelists can change the Supplier Currency/);
+  // ...while an unrelated edit of the same vendor goes through.
+  const renamed = write(base, 'res.partner', 7, { purchase_incoterm_location: 'Damietta' });
+  assert.equal(read(applyDiff(base, diffDb(base, renamed), { allowed: sales }), 'res.partner', 7).purchase_incoterm_location, 'Damietta');
+  // A Purchase user may change it.
+  assert.equal(read(applyDiff(base, diffDb(base, changed), { allowed: writableModelsForApps(['purchase']) }), 'res.partner', 7).property_purchase_currency_id, eur.id);
 });

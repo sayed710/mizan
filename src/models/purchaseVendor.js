@@ -1,10 +1,10 @@
 // Vendor purchase defaults on the partner (Odoo 20 purchase/models/res_partner.py) and the purchase order's
 // reaction to a vendor change (purchase.order onchange_partner_id, _compute_currency_id, _compute_incoterm_id).
-import { read, write } from '../orm.js';
+import { getActiveCompany, read, write } from '../orm.js';
 import { models as registry } from '../registry.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
-import { companyFilter } from './company.js';
+import { companyFilter, currentCompany } from './company.js';
 
 const partnerBase = countryGroupModels['res.partner'];
 const purchaseBase = billControlModels['purchase.order'];
@@ -37,7 +37,39 @@ export function partnerFamilyIds(db, partnerId) {
 export function purchaseOrderCount(db, partner) {
   if (!partner?.id) return 0;
   const family = new Set(partnerFamilyIds(db, partner.id));
-  return companyFilter(db, db.records['purchase.order'] ?? [], 'purchase.order').filter((po) => family.has(po.partner_id)).length;
+  // Archived orders are left out, as search() leaves them out of the Purchases button's list.
+  return companyFilter(db, db.records['purchase.order'] ?? [], 'purchase.order').filter((po) => po.active !== false && family.has(po.partner_id)).length;
+}
+
+/**
+ * The vendor's purchase currency in `companyId`. Odoo 20 declares `property_purchase_currency_id` company_dependent,
+ * so each company keeps its own value: Mizan stores one `purchase_currency_lines` row per company (a row without a
+ * company belongs to company 1, as everywhere in Mizan). No row means the company currency.
+ */
+export function vendorPurchaseCurrency(partner, companyId) {
+  return (partner?.purchase_currency_lines ?? []).find((l) => (l.company_id ?? 1) === companyId)?.currency_id ?? null;
+}
+
+/** The company a partner property is written for: the company the user works in (Odoo's env.company). */
+const propertyCompany = (db) => getActiveCompany() ?? currentCompany(db);
+
+/** `lines` with `companyId`'s purchase currency set to `currencyId` (removed when empty). */
+function setPurchaseCurrency(lines, companyId, currencyId) {
+  const rest = (lines ?? []).filter((l) => (l.company_id ?? 1) !== companyId);
+  return currencyId == null || currencyId === '' ? rest : [...rest, { company_id: companyId, currency_id: currencyId }];
+}
+
+/** Companies whose purchase currency differs between two versions of a partner. */
+function changedCurrencyCompanies(before, after) {
+  const ids = new Set([...(before?.purchase_currency_lines ?? []), ...(after?.purchase_currency_lines ?? [])].map((l) => l.company_id ?? 1));
+  return [...ids].filter((id) => vendorPurchaseCurrency(before, id) !== vendorPurchaseCurrency(after, id));
+}
+
+/** A write of the per-company field becomes a change of the current company's row; the field itself is never stored. */
+function storePurchaseCurrency(db, vals, before = null) {
+  if (!vals || !('property_purchase_currency_id' in vals)) return vals;
+  const { property_purchase_currency_id: currencyId, ...rest } = vals;
+  return { ...rest, purchase_currency_lines: setPurchaseCurrency(rest.purchase_currency_lines ?? before?.purchase_currency_lines, propertyCompany(db), currencyId ?? null) };
 }
 
 /** Whether the composed purchase order declares `field` (the order currency and buyer come from other modules). */
@@ -48,10 +80,11 @@ const orderDeclares = (field) => Boolean(registry['purchase.order']?.fields?.[fi
  * incoterm and incoterm location. Odoo recomputes the currency on every vendor change and keeps the order's
  * buyer, incoterm and location when the vendor has none.
  */
-export function vendorOrderDefaults(db, partnerId) {
+export function vendorOrderDefaults(db, partnerId, companyId = propertyCompany(db)) {
   const partner = partnerId ? read(db, 'res.partner', partnerId) : null;
   return {
-    currency_id: partner?.property_purchase_currency_id ?? null,
+    // Resolved with the order's company, not the company the user is looking from.
+    currency_id: vendorPurchaseCurrency(partner, companyId),
     ...(partner?.buyer_id ? { user_id: partner.buyer_id } : {}),
     ...(partner?.purchase_incoterm_id ? { incoterm_id: partner.purchase_incoterm_id } : {}),
     ...(partner?.purchase_incoterm_location ? { incoterm_location: partner.purchase_incoterm_location } : {}),
@@ -68,26 +101,59 @@ export const purchaseVendorModels = {
     ...partnerBase,
     fields: {
       ...partnerBase.fields,
-      property_purchase_currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency', help: 'This currency will be used for purchases from the current partner', optional: 'hide' },
+      // Company dependent (Odoo 20): shown and edited for the current company, stored in purchase_currency_lines.
+      // Changing it rewrites vendor pricelist rows, so it is read-only for users who cannot edit those.
+      property_purchase_currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency', help: 'This currency will be used for purchases from the current partner', optional: 'hide', writeRequires: 'product.supplierinfo' },
+      purchase_currency_lines: {
+        type: 'one2many',
+        label: 'Supplier Currency by Company',
+        hidden: true,
+        fields: {
+          company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+          currency_id: { type: 'many2one', relation: 'res.currency', label: 'Supplier Currency' },
+        },
+      },
       buyer_id: { type: 'many2one', relation: 'hr.employee', label: 'Buyer', optional: 'hide' },
       purchase_incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Vendor Incoterm', domain: (r) => r.active !== false, help: 'International Commercial Terms are a series of predefined commercial terms used in international transactions.' },
       purchase_incoterm_location: { type: 'char', label: 'Vendor Incoterm Location' },
       // Scans every purchase order: evaluated only when a view reads it.
       purchase_order_count: { type: 'integer', label: 'Purchase Order Count', readonly: true, lazy: true, compute: (r, db) => purchaseOrderCount(db, r) },
     },
-    // Odoo's res.partner.write: when the purchase currency is written, every pricelist row of the vendor takes the
-    // new value, an empty one included (the row then prices in the company currency). The legacy currency name is
-    // cleared with it so it cannot bring the old currency back. As in Odoo, the rows are written with the caller's
-    // own rights (no sudo): a user who may edit partners but not vendor pricelists cannot change this field, while
-    // their other partner edits are unaffected. The value is one per partner: Odoo's is company dependent, and
-    // Mizan stores partner properties once for all companies.
+    onRead: (r, db, activeCompany) => {
+      const base = partnerBase.onRead?.(r, db, activeCompany) ?? r;
+      return base?.purchase_currency_lines?.length
+        ? { ...base, property_purchase_currency_id: vendorPurchaseCurrency(base, activeCompany ?? currentCompany(db)) }
+        : base;
+    },
+    prepareCreate: (db, vals) => {
+      const prepared = partnerBase.prepareCreate?.(db, vals) ?? { db, vals };
+      return { ...prepared, vals: storePurchaseCurrency(prepared.db, prepared.vals) };
+    },
+    prepareWrite: (db, vals, before) => {
+      const prepared = partnerBase.prepareWrite?.(db, vals, before) ?? { db, vals };
+      return { ...prepared, vals: storePurchaseCurrency(prepared.db, prepared.vals, before) };
+    },
+    // The supplier currency rewrites vendor pricelist rows (onWrite below), so only a user who may write those may
+    // change it; every other partner edit stays open to them. Checked here, before any row is touched, with a clear
+    // message instead of a late refusal of the whole save.
+    guard: (db, before, after, ctx, vals) => partnerBase.guard?.(db, before, after, ctx, vals)
+      ?? (ctx?.allowed && !ctx.allowed.has('product.supplierinfo') && changedCurrencyCompanies(before, after).length
+        ? 'Only users who can edit vendor pricelists can change the Supplier Currency'
+        : null),
+    // Odoo's res.partner.write: when the purchase currency is written, the vendor's pricelist rows take the new value,
+    // an empty one included (the row then prices in the company currency). The legacy currency name is cleared with
+    // it so it cannot bring the old currency back. The value is per company, and Odoo's record rules limit the rows
+    // to the user's companies, so only rows of the company whose currency changed are written (a row without a
+    // company is company 1's; vendor pricelist rows are never shared between companies in Mizan).
     onWrite: (db, after, before, vals) => {
       let next = partnerBase.onWrite ? partnerBase.onWrite(db, after, before, vals) : db;
-      if (!vals || !('property_purchase_currency_id' in vals)) return next;
-      const currencyId = vals.property_purchase_currency_id ?? null;
-      if (currencyId === (before?.property_purchase_currency_id ?? null)) return next;
+      const companies = changedCurrencyCompanies(before, after);
+      if (!companies.length) return next;
       for (const info of next.records['product.supplierinfo'] ?? []) {
-        if (info.partner_id !== after.id || ((info.currency_id ?? null) === currencyId && !info.currency)) continue;
+        const companyId = info.company_id ?? 1;
+        if (info.partner_id !== after.id || !companies.includes(companyId)) continue;
+        const currencyId = vendorPurchaseCurrency(after, companyId);
+        if ((info.currency_id ?? null) === currencyId && !info.currency) continue;
         next = write(next, 'product.supplierinfo', info.id, { currency_id: currencyId, ...(info.currency ? { currency: null } : {}) });
       }
       return next;
@@ -109,18 +175,21 @@ export const purchaseVendorModels = {
       // Odoo's button_approve stamps the confirmation date that Purchase Analysis measures (Days to Confirm).
       date_approve: { type: 'datetime', label: 'Order Date', readonly: true, copy: false },
     },
-    onWrite: (db, after, before, vals) => {
-      let next = purchaseBase.onWrite?.(db, after, before, vals) ?? db;
-      if (CONFIRMED.includes(after.state) && !CONFIRMED.includes(before?.state) && !after.date_approve) {
-        next = write(next, 'purchase.order', after.id, { date_approve: new Date().toISOString() });
-      }
-      return next;
+    // The confirmation date belongs to the server's state change, never to the submitted values: it is stamped
+    // with this process's clock when the order enters a confirmed state (a create in that state included), kept as
+    // stored on every other write, and a client cannot move it (sync calls this with the stored order as `before`).
+    finalizeWrite: (db, vals, before) => {
+      const out = purchaseBase.finalizeWrite?.(db, vals, before) ?? vals;
+      const state = 'state' in out ? out.state : before?.state;
+      if (CONFIRMED.includes(state) && !CONFIRMED.includes(before?.state)) return { ...out, date_approve: new Date().toISOString() };
+      if (!('date_approve' in out) || (out.date_approve ?? null) === (before?.date_approve ?? null)) return out;
+      return { ...out, date_approve: before?.date_approve ?? null };
     },
     // Only values the order declares are proposed: the currency and the buyer appear once the modules that
     // add `currency_id` and `user_id` to the order are composed before this one.
     onchange: (r, key, db) => ({
       ...purchaseBase.onchange?.(r, key, db),
-      ...(key === 'partner_id' && db ? Object.fromEntries(Object.entries(vendorOrderDefaults(db, r.partner_id)).filter(([field]) => orderDeclares(field))) : {}),
+      ...(key === 'partner_id' && db ? Object.fromEntries(Object.entries(vendorOrderDefaults(db, r.partner_id, r.company_id ?? propertyCompany(db))).filter(([field]) => orderDeclares(field))) : {}),
     }),
     // Orders created without the form (reordering rules, agreements, approvals) take the vendor's currency,
     // incoterm and location, as Odoo's stored computes do; explicit values in `vals` still win. The vendor's
@@ -128,9 +197,12 @@ export const purchaseVendorModels = {
     // the order's own buyer default.
     createDefaults: (db, vals) => {
       const base = purchaseBase.createDefaults?.(db, vals) ?? {};
-      if (!vals?.partner_id) return base;
-      const { user_id: _buyer, currency_id: currencyId, ...vendor } = vendorOrderDefaults(db, vals.partner_id);
-      return { ...base, ...vendor, ...(orderDeclares('currency_id') && currencyId ? { currency_id: currencyId } : {}) };
+      // Created already confirmed (the ORM's create runs no finalizeWrite): stamped like a confirmation.
+      const approved = CONFIRMED.includes(vals?.state) ? { date_approve: new Date().toISOString() } : {};
+      if (!vals?.partner_id) return { ...base, ...approved };
+      const companyId = vals.company_id ?? base.company_id ?? getActiveCompany() ?? 1;
+      const { user_id: _buyer, currency_id: currencyId, ...vendor } = vendorOrderDefaults(db, vals.partner_id, companyId);
+      return { ...base, ...approved, ...vendor, ...(orderDeclares('currency_id') && currencyId ? { currency_id: currencyId } : {}) };
     },
   },
 };

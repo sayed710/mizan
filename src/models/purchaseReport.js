@@ -227,13 +227,15 @@ export const purchaseReportModels = {
       delay_pass: ro({ type: 'float', label: 'Days to Receive', groupOperator: 'avg', help: 'Amount of time between date planned and order by date for each purchase order line.' }),
       days_to_arrival: ro({ type: 'float', label: 'Effective Days To Arrival', groupOperator: 'avg' }),
       nbr_lines: ro({ type: 'integer', label: '# of Lines', measure: true }),
+      // Amounts are already in the row's reporting currency (`currency_id`, the same on every row): shown in it and
+      // totalled as they are (`consolidated`), never converted again from the originating company's currency.
       // `unavailableIfNull`: a group holding an amount that could not be converted shows no total (aggregate
       // returns null, drawn as a dash) instead of a partial one; a real zero stays zero.
-      price_total: ro({ type: 'monetary', label: 'Total', currency: 'company', optional: 'show', unavailableIfNull: true }),
-      untaxed_total: ro({ type: 'monetary', label: 'Untaxed Total', currency: 'company', optional: 'hide', unavailableIfNull: true }),
+      price_total: ro({ type: 'monetary', label: 'Total', currencyField: 'currency_id', consolidated: true, optional: 'show', unavailableIfNull: true }),
+      untaxed_total: ro({ type: 'monetary', label: 'Untaxed Total', currencyField: 'currency_id', consolidated: true, optional: 'hide', unavailableIfNull: true }),
       // Odoo averages the cost weighted by ordered quantity, not row by row. A line with no ordered quantity has
       // no average of its own (weight 0), so availability follows the untaxed total.
-      price_average: ro({ type: 'monetary', label: 'Average Cost', currency: 'company', groupOperator: 'avg', avgWeight: 'qty_ordered', unavailableIfNull: 'untaxed_total' }),
+      price_average: ro({ type: 'monetary', label: 'Average Cost', currencyField: 'currency_id', consolidated: true, groupOperator: 'avg', avgWeight: 'qty_ordered', unavailableIfNull: 'untaxed_total' }),
       weight: ro({ type: 'float', label: 'Gross Weight' }),
       volume: ro({ type: 'float', label: 'Volume' }),
       qty_ordered: ro({ type: 'float', label: 'Qty Ordered', optional: 'hide' }),

@@ -121,7 +121,7 @@ export function setCompanies(db, { current, allowed }) {
 
 export const NESTED_COMPANY_FIELDS = {
   'account.journal': ['secure_chain_heads'],
-  'res.partner': ['followup_lines'],
+  'res.partner': ['followup_lines', 'purchase_currency_lines'],
   'consolidation.chart': ['company_ids'],
   'consolidation.period': ['rate_ids'],
 };
