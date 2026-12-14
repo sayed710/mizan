@@ -497,7 +497,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   };
   const addSpecialLine = (displayType) => {
     const base = field.newLine?.(record, db) ?? {};
-    onChange([...value, { ...base, ...replaceTaxSnapshot(taxSnapshot(null)), tax_source_id: null, tax_ids: [], display_type: displayType, name: '', qty: 0, price_unit: 0 }]);
+    const line = { ...base, ...replaceTaxSnapshot(taxSnapshot(null)), tax_source_id: null, tax_ids: [], display_type: displayType, name: '', qty: 0, product_qty: 0, price_unit: 0 };
+    // Keep only the fields this line declares, as the server would (agreement lines carry no taxes).
+    onChange([...value, Object.fromEntries(Object.entries(line).filter(([k]) => k in field.fields))]);
   };
 
   return (
