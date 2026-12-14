@@ -76,6 +76,11 @@ const canResetAsset = (db, asset) => ['open', 'cancel'].includes(asset.state)
   && (!db || !search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id || (child.main_variant_id === asset.id && !['draft', 'cancel'].includes(child.state))));
 
 const postedCents = (asset) => (asset.depreciation_ids ?? []).filter((l) => l.posted).reduce((s, l) => s + cents(l.amount), 0);
+/** Running balances shown on a disposal's partial board row, from the asset just before that row is posted. */
+export const partialLineBalances = (asset, partialCents) => ({
+  cumulated: (cents(asset.already_depreciated) + postedCents(asset) + partialCents) / 100,
+  remaining: (cents(asset.original_value) - cents(asset.already_depreciated) - postedCents(asset) - partialCents) / 100,
+});
 const remainingUnpostedCount = (asset, upTo = null) => {
   const unposted = (asset?.depreciation_ids ?? []).filter((l) => !l.posted);
   const atDate = upTo ? unposted.filter((l) => l.date > upTo) : unposted;
@@ -1815,8 +1820,7 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false,
   const afterEntry = postAnalytic(booked, id);
   const postedLines = (current.depreciation_ids ?? []).filter((l) => l.posted);
   const remainingLines = (current.depreciation_ids ?? []).filter((l) => !l.posted);
-  const cumulated = (cents(current.already_depreciated) + postedCents(current) + partialCents) / 100;
-  const remainingAfter = (cents(current.original_value) - cents(current.already_depreciated) - postedCents(current) - partialCents) / 100;
+  const { cumulated, remaining: remainingAfter } = partialLineBalances(current, partialCents);
   const lines = [...postedLines, { date: bookDate, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
   const fullyDepreciated = remainingLines.length === 0 || partialCents === remainingDepreciableCents(current);
   return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : current.state });

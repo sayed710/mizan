@@ -1413,7 +1413,8 @@ export function reverseDepreciation(db, move, options = {}) {
   const ref = reason ? `Reversal of ${move.name}, ${reason}` : `Reversal of ${move.name}`;
   const reversed = postEntry(db, { journal: revJournal, company: move.company_id ?? 1, date: revDate, ref, archivedOriginIds: [move.id], lines: move.line_ids.map(reversalLine) });
   const linked = postAnalytic(write(reversed.db, 'account.move', reversed.id, { reversed_entry_id: move.id }), reversed.id);
-  return write(linked, 'account.asset', asset.id, { state: 'open', depreciation_ids: asset.depreciation_ids.map((l) => l.move_id === move.id ? { ...l, posted: false, move_id: null } : l) });
+  // A paused asset stays paused: unposting a line is not a resume, so its pause date and history stay as they are.
+  return write(linked, 'account.asset', asset.id, { state: asset.state === 'paused' ? 'paused' : 'open', depreciation_ids: asset.depreciation_ids.map((l) => l.move_id === move.id ? { ...l, posted: false, move_id: null } : l) });
 }
 
 /** Reverse one posted journal entry: the action behind the form button and the list action. */

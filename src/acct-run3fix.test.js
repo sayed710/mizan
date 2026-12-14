@@ -8,7 +8,7 @@ import './models/index.js';
 import { apps, models } from './models/index.js';
 import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
-import { postMove, registerPayment, resequenceMoves, residual } from './models/accounting.js';
+import { postMove, registerPayment, resequenceMoves, residual, reverseDepreciation } from './models/accounting.js';
 import { accountId, journalItems, reconciledJournalItems } from './models/ledger.js';
 import { assetStepCents, confirmAsset, createLedgerVariant, partialDepreciationCents, disposeAsset, modifyAsset, pauseAsset, postDepreciation, resumeAsset } from './models/assets.js';
 import { addDays, today, total } from './models/common.js';
@@ -1118,4 +1118,37 @@ test('QODO R4-3: a resume written without shifting the board is rejected locally
   assert.throws(() => synced(db, tampered));
   const resumed = synced(db, resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-28'));
   assert.equal(read(resumed, 'account.asset', asset.id).state, 'open');
+});
+
+test('QODO R5-1: reversing a depreciation entry of a paused asset keeps it paused, through sync too', () => {
+  const asset = monthlyAsset(seed(), { name: 'Paused Reversal', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  const april = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-04-30');
+  const reversed = synced(db, reverseDepreciation(db, read(db, 'account.move', april.move_id), { date: '2026-05-20' }));
+  const after = read(reversed, 'account.asset', asset.id);
+  assert.equal(after.state, 'paused');
+  assert.equal(after.pause_date, '2026-05-15');
+  assert.deepEqual(after.pause_intervals ?? [], read(db, 'account.asset', asset.id).pause_intervals ?? []);
+  const line = after.depreciation_ids.find((l) => l.date === '2026-04-30');
+  assert.equal(line.posted, false);
+  assert.equal(line.move_id, null);
+});
+
+test('QODO R5-2: sync refuses a disposal partial row whose running balances disagree with the ledger', () => {
+  const asset = monthlyAsset(seed(), { name: 'Partial Balances', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  db = write(db, 'res.company', 1, { lock_date: '2026-05-31' });
+  const disposed = disposeAsset(db, read(db, 'account.asset', asset.id), { date: '2026-06-30', lossAccountId: asset.lossAcc });
+  const local = read(disposed, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-06-30');
+  const posted = read(db, 'account.asset', asset.id).depreciation_ids.filter((l) => l.posted).reduce((sum, l) => sum + Math.round(l.amount * 100), 0);
+  assert.equal(Math.round(local.cumulated * 100), posted + Math.round(local.amount * 100));
+  assert.equal(Math.round(local.remaining * 100), 120000 - posted - Math.round(local.amount * 100));
+  assert.ok(synced(db, disposed));
+  const tamper = (patch) => ({ ...disposed, records: { ...disposed.records, 'account.asset': disposed.records['account.asset'].map((a) => (a.id === asset.id
+    ? { ...a, depreciation_ids: a.depreciation_ids.map((l) => (l.date === '2026-06-30' ? { ...l, ...patch } : l)) }
+    : a)) } });
+  assert.throws(() => synced(db, tamper({ cumulated: local.cumulated + 50 })));
+  assert.throws(() => synced(db, tamper({ remaining: local.remaining - 50 })));
 });

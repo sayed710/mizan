@@ -24,7 +24,7 @@ import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js
 import { isRevaluationMovePair } from './models/closing.js';
 import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
-import { assetStepCents, partialBookingDate, partialDepreciationCents } from './models/assets.js';
+import { assetStepCents, partialBookingDate, partialDepreciationCents, partialLineBalances } from './models/assets.js';
 import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, isDocumentNumberLine, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
@@ -137,10 +137,15 @@ function generatedAssetMove(seen, original, move, changed) {
     const afterDueLines = (before.depreciation_ids ?? []).map((entry) => (
       !entry.posted && !isPausedPartialDisposal && entry.date <= cutoffDate ? { ...entry, posted: true } : entry
     ));
-    const expectedPartialCents = partialDepreciationCents({ ...before, depreciation_ids: afterDueLines }, cutoffDate, assetStepCents(seen, before));
+    const dueAsset = { ...before, depreciation_ids: afterDueLines };
+    const expectedPartialCents = partialDepreciationCents(dueAsset, cutoffDate, assetStepCents(seen, before));
     if (!(expectedPartialCents > 0)) return false;
     const partialLine = afterLines.get(partialDate);
     if (!partialLine?.posted || !partialLine.move_id || Math.round(Number(partialLine.amount) * 100) !== expectedPartialCents) return false;
+    // The board row's running balances follow from the posted lines and the partial amount, as the local disposal writes them.
+    const balances = partialLineBalances(dueAsset, expectedPartialCents);
+    if (Math.round(Number(partialLine.cumulated) * 100) !== Math.round(balances.cumulated * 100)
+      || Math.round(Number(partialLine.remaining) * 100) !== Math.round(balances.remaining * 100)) return false;
     const linkedMove = (seen.records['account.move'] ?? []).find((record) => record.id === partialLine.move_id);
     if (!changed.some(([model, record]) => model === 'account.move' && record.id === partialLine.move_id)
       || !depreciationMoveMatches(seen, asset, partialLine, linkedMove)) return false;
