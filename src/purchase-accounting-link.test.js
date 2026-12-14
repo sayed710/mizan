@@ -4,6 +4,7 @@ import { create, read, search, write } from './orm.js';
 import { addDays, today } from './models/common.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
+import { defaultTaxRepartitionLines, replaceTaxSnapshot, taxSnapshot } from './models/taxes.js';
 import { applyDiff, diffDb } from './sync.js';
 import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
@@ -55,7 +56,7 @@ function bill(db, poId, date) {
   return { db: run(dated, 'account.move', id, 'Confirm'), id };
 }
 
-test('order currency: product cost converts at the order date unless the vendor has a pricelist row', () => {
+test('order currency: product cost converts at the order date, vendor prices come from Apply Vendor Prices', () => {
   const { db, service } = setup();
   const lines = models['purchase.order'].fields.order_line;
   const record = { partner_id: 2, currency_id: 2, date_order: '2026-02-15', company_id: 1 };
@@ -66,7 +67,12 @@ test('order currency: product cost converts at the order date unless the vendor 
   // Another field changing keeps the price, as Odoo keeps the price when only the order's currency changes.
   assert.equal(lines.onchange({ product_id: service, qty: 3, price_unit: 55 }, 'qty', db, record).price_unit, 55);
   const withSeller = create(db, 'product.supplierinfo', { partner_id: 2, product_id: service, price: 90, currency_id: 2 }).db;
-  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', withSeller, record).price_unit, 100, 'vendor pricelists are applied by Apply Vendor Prices');
+  // A vendor row does not leave the company-currency cost on a foreign order: the cost is converted, and the vendor
+  // price is applied by Apply Vendor Prices, already in the order's currency.
+  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', withSeller, record).price_unit, 200);
+  const apply = models['purchase.order'].form.buttons.find((b) => b.label === 'Apply Vendor Prices');
+  const rfq = create(withSeller, 'purchase.order', { ...record, order_line: [{ product_id: service, qty: 1, price_unit: 200, tax: 0 }] });
+  assert.equal(order(apply.run(rfq.db, order(rfq.db, rfq.id)).db, rfq.id).order_line[0].price_unit, 90);
 });
 
 test('foreign-currency order: receipt valued at the receipt date rate, bill in the order currency at the bill date rate', () => {
@@ -330,4 +336,97 @@ test('services accrue their received quantity, not the ordered one: billed not r
 test('product category form lists the purchase accrual accounts after the expense account', () => {
   const group = models['product.category'].form.tabs.find((t) => t.label === 'Accounting').groups[0];
   assert.deepEqual(group.slice(0, 4), ['property_account_income_categ_id', 'property_account_expense_categ_id', 'property_account_bills_to_receive_id', 'property_account_billed_not_received_id']);
+});
+
+/** Post a bill (or refund) of `poId` dated `date` with `lines`; `vals` adds header fields such as a currency. */
+function postedBill(db, poId, date, lines, vals = {}) {
+  const made = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, purchase_id: poId, invoice_date: date, date, invoice_line_ids: lines, ...vals });
+  return { db: run(made.db, 'account.move', made.id, 'Confirm'), id: made.id };
+}
+const expenseOf = (db, id) => read(db, 'account.move', id).line_ids.filter((l) => l.account_id === 24).map((l) => [l.debit, l.credit]);
+
+test('billed not received with a price-included tax accrues the untaxed billed value once, in full and after a partial receipt', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const taxAccount = search(db, 'account.account').find((a) => a.code === '131000');
+  const tax = create(db, 'account.tax', { name: 'VAT 20% included', amount: 20, amount_type: 'percent', type_tax_use: 'purchase', price_include: true, ...defaultTaxRepartitionLines(taxAccount.id, []) });
+  db = tax.db;
+  const included = replaceTaxSnapshot(taxSnapshot(read(db, 'account.tax', tax.id), db));
+  const po = confirmedOrder(db, { date_order: '2026-03-01', order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 120, ...included }] });
+  db = po.db;
+  const line = lineOf(db, po.id, ctx.periodic);
+  db = postedBill(db, po.id, '2026-03-05', [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 2, price_unit: 120, ...included }]).db;
+  const full = createAccrualEntry(db, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(full.db, full.id), [[0, 200]], '2 x 120 tax included is 200 untaxed, not 166.67');
+  db = receive(db, po.id, '2026-03-20', { [ctx.periodic]: 1 });
+  const partial = createAccrualEntry(db, [po.id], { date: '2026-03-25', reversal_date: '2026-03-26' });
+  assert.deepEqual(expenseOf(partial.db, partial.id), [[0, 100]], '200 billed less 1 received at 100 untaxed');
+});
+
+test('billed not received: a bill in another currency than the order is converted to the order currency', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { date_order: '2026-02-01', order_line: [{ product_id: ctx.periodic, qty: 5, price_unit: 10, tax: 0 }] });
+  const line = lineOf(po.db, po.id, ctx.periodic);
+  // 5 x 24 EUR on 5 February, 2 EUR per USD: 60 USD.
+  const billed = postedBill(po.db, po.id, '2026-02-05', [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 5, price_unit: 24, tax: 0 }], { currency_id: 2 });
+  assert.equal(read(billed.db, 'account.move', billed.id).currency_id, 2);
+  const out = createAccrualEntry(billed.db, [po.id], { date: '2026-02-10', reversal_date: '2026-02-11' });
+  assert.deepEqual(expenseOf(out.db, out.id), [[0, 60]]);
+});
+
+test('billed not received: a posted bill linked to the order only by its header carries its value to the lines it fills', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { date_order: '2026-03-01', order_line: [
+    { product_id: ctx.periodic, qty: 3, price_unit: 10, tax: 0 },
+    { product_id: ctx.periodic, qty: 2, price_unit: 10, tax: 0 },
+  ] });
+  db = postedBill(po.db, po.id, '2026-03-05', [{ product_id: ctx.periodic, qty: 5, price_unit: 12, tax: 0 }]).db;
+  assert.deepEqual(invoicedQtyAt(db, order(db, po.id), '2026-03-10'), [3, 2], 'the unlinked bill line fills both lines');
+  const out = createAccrualEntry(db, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(out.db, out.id), [[0, 36], [0, 24]], '3 and 2 of the 5 billed at 12');
+  const sale = read(out.db, 'account.move', out.id).line_ids.filter((l) => l.account_id === ctx.bnr);
+  assert.deepEqual(sale.map((l) => [l.debit, l.credit]), [[60, 0]]);
+  // Replayed through sync, the bill gives the same entry.
+  const synced = sync(ctx.db, db);
+  const again = createAccrualEntry(synced, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  assert.deepEqual(expenseOf(again.db, again.id), [[0, 36], [0, 24]]);
+});
+
+test('accrual defaults must be balance sheet accounts: a saved income or expense account is refused with a clear error', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const expense = search(db, 'account.account').find((a) => a.account_type === 'expense' && a.active !== false);
+  const categ = create(db, 'product.category', { name: 'Misconfigured', property_valuation: 'periodic', property_account_bills_to_receive_id: expense.id });
+  const product = create(categ.db, 'product', { name: 'Toner', type: 'service', categ_id: categ.id, purchase_method: 'purchase', property_account_expense_id: 24 });
+  db = product.db;
+  const po = confirmedOrder(db, { order_line: [{ product_id: product.id, qty: 4, price_unit: 5, tax: 0 }] });
+  const current = order(po.db, po.id);
+  db = write(po.db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 4 })) });
+  const values = { date: today(), reversal_date: addDays(today(), 1) };
+  assert.throws(() => createAccrualEntry(db, [po.id], values), /The Bills to Receive Account of the product category or the company must be a balance sheet account/);
+  // The company form refuses saving one; a value stored before that check was added is refused at posting.
+  assert.throws(() => write(db, 'res.company', 1, { account_bills_to_receive_id: expense.id }), /Select an active balance sheet Bills to Receive Account belonging to this company/);
+  const cleared = write(db, 'product.category', categ.id, { property_account_bills_to_receive_id: null });
+  const companyOnly = { ...cleared, records: { ...cleared.records, 'res.company': cleared.records['res.company'].map((c) => (c.id === 1 ? { ...c, account_bills_to_receive_id: expense.id } : c)) } };
+  assert.throws(() => createAccrualEntry(companyOnly, [po.id], values), /must be a balance sheet account/);
+  // A profit and loss account passed as the wizard's Accrual Account is not used as the counterpart.
+  const picked = createAccrualEntry(companyOnly, [po.id], { ...values, account_id: ctx.btr });
+  assert.deepEqual(read(picked.db, 'account.move', picked.id).line_ids.map((l) => [l.account_id, l.debit, l.credit]), [[24, 20, 0], [ctx.btr, 0, 20]]);
+  assert.throws(() => createAccrualEntry(companyOnly, [po.id], { ...values, account_id: expense.id }), /must be a balance sheet account/);
+  assert.equal(read(write(db, 'res.company', 1, { account_bills_to_receive_id: ctx.catBtr }), 'res.company', 1).account_bills_to_receive_id, ctx.catBtr);
+});
+
+test('Bill to Receive and Prepaid Expense filters leave out perpetually valued goods, as the entry does', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { order_line: [{ product_id: ctx.perpetual, qty: 3, price_unit: 7, tax: 0 }] });
+  db = sync(db, po.db);
+  db = sync(db, receive(db, po.id, today(), { [ctx.perpetual]: 3 }));
+  assert.equal(accrualRows(db, order(db, po.id), today()).length, 1, 'the line is received and not billed');
+  assert.equal(filter('bill_to_receive').fn(order(db, po.id), db), false);
+  assert.throws(() => createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) }), /anything to invoice/);
+  db = sync(db, bill(db, po.id, today()).db);
+  const extra = postedBill(db, po.id, today(), [{ product_id: ctx.perpetual, purchase_line_id: lineOf(db, po.id, ctx.perpetual).id, qty: 2, price_unit: 7, tax: 0 }]);
+  assert.equal(filter('prepaid_expense').fn(order(extra.db, po.id), extra.db), false);
 });

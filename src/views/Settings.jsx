@@ -287,7 +287,7 @@ export function validateCompanySettingWrite(db, company, vals) {
       return 'Select an active account belonging to this company';
     }
   }
-  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id', 'account_bills_to_receive_id', 'account_billed_not_received_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const account = (db.records['account.account'] ?? []).find((x) => x.id === vals[field]);
     if (!isValidAccrualAccount(account) || !accountInCompany(account, company.id)) {
@@ -1057,6 +1057,18 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
               field: 'revenue_accrual_account_id',
               label: fields['revenue_accrual_account_id']?.label ?? 'Revenue Accrual Account',
               description: 'Default balance sheet account preselected for accrued revenue cut-off entries.',
+              candidateFn: (a) => isValidAccrualAccount(a),
+            },
+            {
+              field: 'account_bills_to_receive_id',
+              label: fields['account_bills_to_receive_id']?.label ?? 'Bills to Receive Account',
+              description: 'Counterpart of purchase accrual entries for what was received but not billed yet, when the product category sets none.',
+              candidateFn: (a) => isValidAccrualAccount(a),
+            },
+            {
+              field: 'account_billed_not_received_id',
+              label: fields['account_billed_not_received_id']?.label ?? 'Billed Not Received Account',
+              description: 'Counterpart of purchase accrual entries for what was billed but not received yet, when the product category sets none.',
               candidateFn: (a) => isValidAccrualAccount(a),
             },
           ].filter(({ field }) => hasField(field));

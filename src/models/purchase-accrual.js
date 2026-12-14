@@ -9,10 +9,10 @@
 import { create, postNote, read, write } from '../orm.js';
 import { addDays, amounts, today } from './common.js';
 import { rateAt } from './currency.js';
-import { invoiceLineOriginalAccount, resolveDocumentJournal } from './ledger.js';
+import { invoiceLineOriginalAccount, isValidAccrualAccount, resolveDocumentJournal } from './ledger.js';
 import { purchaseLineId } from './purchase-links.js';
 import { categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
-import { linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver } from './sales.js';
+import { invoicedQtyParts, linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver, toStock } from './sales.js';
 import { isSectionOrNote } from './taxes.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
@@ -38,7 +38,9 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
 
 /**
  * Received quantity of each order line as of `date`, in the line's unit. On or after today it is the stored
- * received quantity; before today the order's done receipts (and their returns) dated up to `date` are replayed
+ * received quantity, a receipt validated with a later effective date included: as Odoo 20 (`_date_in_the_past`),
+ * only a past date is replayed, so today's close sees every validated receipt. Before today the order's done
+ * receipts (and their returns) dated up to `date` are replayed
  * exactly as validating them filled the lines. Services are never received through a receipt: their received
  * quantity is the one set on the line (Odoo's manual `qty_received_manual`), whatever the date and whether they are
  * billed on ordered or received quantities, so a service billed before anything is recorded as received is billed
@@ -63,6 +65,11 @@ export function receivedQtyAt(db, order, date = today()) {
 /**
  * Billed quantity of each order line as of `date`: bills less refunds that are not cancelled and whose bill date
  * is on or before `date` (Odoo `qty_invoiced_at_date`); on or after today, the stored billed quantity.
+ *
+ * Deliberately as Odoo 20, confirmed on a live Odoo (parity evidence E080/E081): draft bills and refunds count as
+ * billed, so a received line covered by a draft bill is no longer "to receive" and is not accrued; and the
+ * quantity goes by the bill date (`invoice_date`) while the billed value of a prepaid line goes by the accounting
+ * date of posted bills (postedBilledValue), as Odoo's `_get_invoice_lines` and `_get_purchase_accrual_qty_and_price_unit` do.
  */
 export function invoicedQtyAt(db, order, date = today()) {
   const lines = date < today()
@@ -71,7 +78,11 @@ export function invoicedQtyAt(db, order, date = today()) {
   return lines.map((l) => Number(l.qty_invoiced) || 0);
 }
 
-/** An accrual entry still standing at `date`: posted by then and not reversed by then (Odoo `_get_active_accrual_domain`). */
+/**
+ * An accrual entry still standing at `date`: posted by then and not reversed by then (Odoo `_get_active_accrual_domain`).
+ * As in Odoo 20, a non-cancelled reversal counts from its own date even while it is still a draft waiting to be
+ * auto-posted on that date: the reversal is scheduled to post then, so from that date the line is free to accrue again.
+ */
 export function activeAccrual(db, move, date) {
   if (!move || move.state !== 'posted' || !(moveDate(move) <= date)) return false;
   return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && m.state !== 'cancel' && moveDate(m) <= date);
@@ -96,31 +107,72 @@ export function accrualRows(db, order, date = today()) {
   });
 }
 
-/** Search filters "Bill to Receive" (`bill_to_receive`) and "Prepaid Expense" (`prepaid_expense`) on orders, as of today. */
+/**
+ * Search filters "Bill to Receive" (`bill_to_receive`) and "Prepaid Expense" (`prepaid_expense`) on orders, as of
+ * today. Perpetually valued goods are left out, as the accrual entry leaves them out (see the header).
+ */
 export const hasAccrualRows = (db, order, mode) => accrualRows(db, order, today())
-  .some((row) => (mode === 'prepaid_expense' ? row.amountToBill < 0 : row.amountToBill > 0));
+  .some((row) => !perpetualGoods(db, order, row.product) && (mode === 'prepaid_expense' ? row.amountToBill < 0 : row.amountToBill > 0));
 
-/** Untaxed value of the posted bill lines of an order line dated up to `date` (refunds negative), in the bill currency. */
-function postedBilledValue(db, order, line, date) {
-  let total = 0;
-  for (const m of records(db, 'account.move')) {
-    if (m.state !== 'posted' || !['in_invoice', 'in_refund'].includes(m.move_type) || !(moveDate(m) <= date)) continue;
-    const sign = m.move_type === 'in_refund' ? -1 : 1;
-    for (const l of m.invoice_line_ids ?? []) {
-      if (l.product_id !== line.product_id || purchaseLineId(db, l, m.purchase_id) !== line.id) continue;
-      total += sign * amounts([l], documentCurrency(db, m)).untaxed;
-    }
-  }
-  return total;
+/**
+ * `value` of `move` (in its currency) in the order's currency: to the company currency at the bill's date, then to
+ * the order currency at `date`. A bill in the order's currency is taken as is.
+ */
+function inOrderCurrency(db, order, move, value, date) {
+  const companyId = companyOf(order);
+  const company = companyCurrencyRecord(db, companyId).id;
+  const from = move.currency_id ?? company;
+  const to = order.currency_id ?? company;
+  if (from === to) return value;
+  return value / rateAt(db, from, moveDate(move), companyId) * rateAt(db, to, date, companyId);
 }
 
-/** (qty to bill, unit price) of a row (Odoo `_get_purchase_accrual_qty_and_price_unit`). */
-function rowQtyAndPrice(db, order, row, date) {
+/**
+ * Untaxed value of the posted bill lines of order line `index` accounted for up to `date` (refunds negative), in
+ * the order's currency. Lines linked to the order line count in full; lines of bills linked to the order only by
+ * its header fill the order lines by product the way their quantities do (sales.js `invoicedQtyParts`), so the
+ * order line takes the share of that product's unlinked value that it takes of its unlinked quantity.
+ */
+function postedBilledValue(db, order, index, date) {
+  const line = order.order_line[index];
+  const include = (m) => m.state === 'posted' && ['in_invoice', 'in_refund'].includes(m.move_type) && moveDate(m) <= date;
+  let linked = 0;
+  let poolValue = 0;
+  let poolQty = 0;
+  for (const m of records(db, 'account.move')) {
+    if (!include(m)) continue;
+    const sign = m.move_type === 'in_refund' ? -1 : 1;
+    for (const l of m.invoice_line_ids ?? []) {
+      if (l.product_id !== line.product_id || l.down_payment_key) continue;
+      const key = purchaseLineId(db, l, m.purchase_id);
+      const value = sign * inOrderCurrency(db, order, m, amounts([l], documentCurrency(db, m)).untaxed, date);
+      if (key != null && key === line.id) linked += value;
+      else if (key == null && m.purchase_id === order.id) {
+        poolValue += value;
+        poolQty += sign * toStock(db, l, Number(l.qty) || 0);
+      }
+    }
+  }
+  if (Math.abs(poolQty) < EPS) return linked;
+  const { lines, unlinked } = invoicedQtyParts(db, 'purchase.order', order, include);
+  const filled = linesWithAddedQty(db, { ...order, order_line: lines }, 'qty_invoiced', unlinked)[index];
+  return linked + poolValue * (toStock(db, filled, filled.qty_invoiced - lines[index].qty_invoiced) / poolQty);
+}
+
+/**
+ * Unit price and untaxed subtotal (order currency) of a row (Odoo `_get_purchase_accrual_qty_and_price_unit`).
+ * Received ahead of billing: the difference at the order price, tax excluded. Billed ahead of receipt: what was
+ * billed less the received quantity at the order price, both untaxed already, so no tax is taken off again (Odoo 20
+ * recomputes the tax-excluded value from the derived unit price, taking a price-included tax off twice; without a
+ * price-included tax both give the same amount).
+ */
+function rowValue(db, order, row, date) {
+  const currency = documentCurrency(db, order);
   const price = discountedPrice(row.line);
-  if (row.qtyToBill >= 0) return price;
-  // Billed ahead of receipt: value the difference at what was actually billed, not the order price.
-  const valueToInvoice = postedBilledValue(db, order, row.line, date) - row.received * price;
-  return -valueToInvoice / row.qtyToBill;
+  const untaxed = (qty) => amounts([{ ...row.line, qty: Math.abs(qty), price_unit: price, discount: 0 }], currency).untaxed * Math.sign(qty);
+  if (row.qtyToBill >= 0) return { priceUnit: price, subtotal: untaxed(row.qtyToBill) };
+  const valueToInvoice = postedBilledValue(db, order, row.index, date) - untaxed(row.received);
+  return { priceUnit: -valueToInvoice / row.qtyToBill, subtotal: -valueToInvoice };
 }
 
 const ellipsis = (text, size) => (text.length > size ? `${text.slice(0, size - 3)}...` : text);
@@ -140,9 +192,7 @@ const uomName = (db, line, product) => read(db, 'uom.uom', line.uom_id || produc
 function rowAmounts(db, order, row, date) {
   const currency = documentCurrency(db, order);
   const company = companyCurrencyRecord(db, companyOf(order));
-  const priceUnit = rowQtyAndPrice(db, order, row, date);
-  // Prices that include tax accrue their tax-excluded value.
-  const subtotal = Math.sign(row.qtyToBill) * amounts([{ ...row.line, qty: Math.abs(row.qtyToBill), price_unit: priceUnit, discount: 0 }], currency).untaxed;
+  const { priceUnit, subtotal } = rowValue(db, order, row, date);
   const amountCurrency = roundCurrency(subtotal, currency);
   const amount = roundCurrency(amountCurrency / rateAt(db, order.currency_id, date, companyOf(order)), company);
   const uom = uomName(db, row.line, row.product);
@@ -158,21 +208,31 @@ function expenseAccount(db, order, line) {
   return account;
 }
 
+/** An active balance sheet account of the company: the accrual counterpart never posts to profit and loss. */
 const usableAccount = (db, id, companyId) => {
   const account = id ? read(db, 'account.account', id) : null;
-  return account && account.active !== false && !account.deprecated && accountInCompany(account, companyId) ? account.id : null;
+  return account && isValidAccrualAccount(account) && accountInCompany(account, companyId) ? account.id : null;
 };
 
 /**
  * The category's Bills to Receive (`kind` 'bills_to_receive') or Billed Not Received ('billed_not_received')
- * account, falling back to the company's (Odoo `_get_category_account`).
+ * account, falling back to the company's (Odoo `_get_category_account`). An archived account, or one of another
+ * company, is skipped; a saved account that is not a balance sheet account (income, expense, receivable, payable)
+ * is refused rather than posting both sides of the accrual to profit and loss.
  */
 export function purchaseAccrualAccount(db, product, kind, companyId = 1) {
   const [categoryField, companyField] = kind === 'billed_not_received'
     ? ['property_account_billed_not_received_id', 'account_billed_not_received_id']
     : ['property_account_bills_to_receive_id', 'account_bills_to_receive_id'];
-  return usableAccount(db, categoryProperty(db, product?.categ_id, categoryField, companyId), companyId)
-    ?? usableAccount(db, read(db, 'res.company', companyId)?.[companyField], companyId);
+  for (const id of [categoryProperty(db, product?.categ_id, categoryField, companyId), read(db, 'res.company', companyId)?.[companyField]]) {
+    const account = id ? read(db, 'account.account', id) : null;
+    if (!account || account.active === false || account.deprecated || !accountInCompany(account, companyId)) continue;
+    if (!isValidAccrualAccount(account)) throw new Error(kind === 'billed_not_received'
+      ? 'The Billed Not Received Account of the product category or the company must be a balance sheet account'
+      : 'The Bills to Receive Account of the product category or the company must be a balance sheet account');
+    return account.id;
+  }
+  return null;
 }
 
 /** One entry line; `balance` is debit-positive in company currency, `amountCurrency` in the order's currency. */
@@ -246,6 +306,8 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       const ratio = orderTotal ? amounts([l], documentCurrency(db, order)).total / orderTotal : 0;
       for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * ratio;
     }
+    // As Odoo 20 `_compute_move_vals`: the manual expense line takes the first product line's analytic
+    // distribution, the counterpart the order-wide one weighted by line totals.
     const plain = { ...order, currency_id: null };
     return {
       lines: [entryLine(db, plain, total, total, productAccount, 'Manual entry', first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, 'Accrued total', distribution)],
@@ -259,6 +321,9 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     const counterparts = [];
     for (const row of accrualRows(db, order, date)) {
       if (perpetualGoods(db, order, row.product)) continue;
+      // As Odoo 20 (`order_lines_with_entries |= order_lines`): every line accrued at this date is linked to the
+      // entry, one whose amount rounds to zero in the company currency included, so while the entry stands it is
+      // settled at this date's quantities and only accrued again once the entry is reversed.
       covered.push({ orderId: order.id, index: row.index });
       const { amount: value, amountCurrency, label } = rowAmounts(db, order, row, date);
       if (Math.abs(value) < EPS) continue;
@@ -267,6 +332,7 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       if (!accrual) throw new Error(kind === 'bills_to_receive'
         ? 'Set a Bills to Receive Account on the product category or the company, or choose an Accrual Account'
         : 'Set a Billed Not Received Account on the product category or the company, or choose an Accrual Account');
+      // As Odoo 20 `_get_accrual_main_line_vals`: the counterpart carries the line's analytic distribution too.
       const distribution = row.line.analytic_distribution ?? null;
       lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution));
       counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, 'Accrued total', distribution));

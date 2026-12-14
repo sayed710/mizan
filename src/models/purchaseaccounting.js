@@ -5,7 +5,6 @@ import { today } from './common.js';
 import { rateAt } from './currency.js';
 import { billControlModels } from './billcontrol.js';
 import { purchaseLineId } from './purchase-links.js';
-import { vendorPrice } from './routes.js';
 import { accrualWizardSpec, createAccrualEntry, hasAccrualRows } from './purchase-accrual.js';
 
 /** Bills and refunds of an order (Odoo `invoice_ids`): linked by the order itself or by one of its lines. */
@@ -24,14 +23,14 @@ const billsTarget = (order, db) => {
 };
 
 /**
- * Product cost in the order's currency (Odoo 20 `_compute_price_unit_and_date_planned_and_name`): without a vendor
- * pricelist row for the order's vendor, the line takes the product cost converted from the company currency at the
- * order date. Changing the order's currency later does not reprice existing lines, as in Odoo.
+ * Product cost in the order's currency (Odoo 20 `_compute_price_unit_and_date_planned_and_name`): the line takes the
+ * product cost converted from the company currency at the order date. Vendor pricelist rows are applied by Apply
+ * Vendor Prices (already in the order's currency), so a vendor row never leaves a company-currency cost on a foreign
+ * order. Changing the order's currency later does not reprice existing lines, as in Odoo.
  */
 function convertCost(line, key, db, record) {
   if (!['product_id', 'uom_id'].includes(key) || !line.product_id || !record?.currency_id) return line;
   const date = record.date_order || today();
-  if (vendorPrice(db, line.product_id, { partnerId: record.partner_id, qty: line.qty, date, currencyId: record.currency_id, companyId: record.company_id, uomId: line.uom_id })) return line;
   const rate = rateAt(db, record.currency_id, date, record.company_id ?? 1);
   return rate === 1 ? line : { ...line, price_unit: (Number(line.price_unit) || 0) * rate };
 }

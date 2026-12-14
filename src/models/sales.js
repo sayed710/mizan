@@ -45,7 +45,7 @@ const stockUnitOf = (db, l) => {
   return p?.uom_id ?? uomForLegacy(db, p?.uom ?? 'unit')?.id;
 };
 /** An order-line quantity in the product's stock unit (and back), unrounded. */
-const toStock = (db, l, qty) => (l.uom_id ? convert(db, qty, l.uom_id, stockUnitOf(db, l), { round: false }) : qty);
+export const toStock = (db, l, qty) => (l.uom_id ? convert(db, qty, l.uom_id, stockUnitOf(db, l), { round: false }) : qty);
 const fromStock = (db, l, qty) => (l.uom_id ? convert(db, qty, stockUnitOf(db, l), l.uom_id, { round: false }) : qty);
 /** The order line a stock move came from (moves of order transfers carry `so_line`), when it still matches. */
 const sourceLine = (order, m) => (Number.isInteger(m.so_line) && order.order_line[m.so_line]?.product_id === m.product_id ? m.so_line : null);
@@ -188,7 +188,7 @@ export function syncInvoicedQty(db, move) {
  * Invoiced quantity per order line over the non-cancelled invoices and refunds of `order` that `include` accepts
  * (refunds count negative): `lines` carry what links to a line, `unlinked` what still fills lines by product.
  */
-function invoicedQtyParts(db, model, order, include = () => true) {
+export function invoicedQtyParts(db, model, order, include = () => true) {
   const sale = model === 'sale.order';
   const field = sale ? 'sale_id' : 'purchase_id';
   const moves = search(db, 'account.move').filter((m) => m.state !== 'cancel' && include(m) && (m[field] === order.id || (!sale && (m.invoice_line_ids ?? []).some((line) => (order.order_line ?? []).some((item) => item.id === purchaseLineId(db, line, m.purchase_id))))));

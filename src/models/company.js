@@ -656,12 +656,13 @@ function companyGuard(db, before, r, ctx) {
       return 'Purchase Receipt Fiscal Position must be an active fiscal position shared with or belonging to this company';
     }
   }
-  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id', 'account_bills_to_receive_id', 'account_billed_not_received_id']) {
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
     if (err) return err;
   }
-  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id']) {
+  // Accrual counterparts, the purchase accrual defaults included, must be balance sheet accounts.
+  for (const field of ['expense_accrual_account_id', 'revenue_accrual_account_id', 'account_bills_to_receive_id', 'account_billed_not_received_id']) {
     if (!r[field]) continue;
     const acc = record(db, 'account.account', r[field]);
     if (!isValidAccrualAccount(acc) || !accountInCompany(acc, r.id)) {
