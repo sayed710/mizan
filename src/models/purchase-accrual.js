@@ -16,7 +16,7 @@ import { invoicedQtyParts, linesWithAddedQty, linesWithRemovedQty, purchaseLines
 import { isSectionOrNote } from './taxes.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
-import { companyCurrencyRecord, currencyDecimalPlaces, documentCurrency, formatCurrency, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, currencyDecimalPlaces, documentCurrency, formatCurrency, round, roundCurrency } from '../money.js';
 import { t } from '../i18n.js';
 
 const EPS = 1e-9;
@@ -107,6 +107,32 @@ const reversalCounts = (m) => m.state === 'posted' || (m.state === 'draft' && Bo
 export function activeAccrual(db, move, date) {
   if (!move || move.state !== 'posted' || !(moveDate(move) <= date)) return false;
   return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && reversalCounts(m) && moveDate(m) <= date);
+}
+
+/**
+ * Quantity of each order line (by index) that its automatic accrual entries put into the actuals of the period
+ * `[from, to]`: entries posted on a date in the period whose reversal has not posted by `to`. It is the quantity the
+ * entry accrued (received minus billed then, negative for billed not received), stored on the line when the entry is
+ * created; an entry made before that was stored falls back to the quantities at its date. Budgets take it out of the
+ * order's open commitment so an accrued cost is not counted both as achieved and as committed.
+ */
+export function accruedQtyInPeriod(db, order, { from = null, to = null } = {}) {
+  const atDate = new Map();
+  const quantitiesAt = (date) => {
+    if (!atDate.has(date)) atDate.set(date, [receivedQtyAt(db, order, date), invoicedQtyAt(db, order, date)]);
+    return atDate.get(date);
+  };
+  const moves = records(db, 'account.move');
+  return (order.order_line ?? []).map((line, index) => (line.accrual_move_ids ?? []).reduce((sum, id) => {
+    const move = read(db, 'account.move', id);
+    const date = moveDate(move);
+    if (move?.state !== 'posted' || !date || (from && date < from) || (to && date > to)) return sum;
+    if (moves.some((m) => m.reversed_entry_id === move.id && m.state === 'posted' && (!to || moveDate(m) <= to))) return sum;
+    const stored = Number(line.accrual_qty?.[id]);
+    if (Number.isFinite(stored)) return sum + stored;
+    const [received, invoiced] = quantitiesAt(date);
+    return sum + (received[index] - invoiced[index]);
+  }, 0));
 }
 
 /**
@@ -229,7 +255,8 @@ const PRICE_DIGITS = 6;
 /** The unit price in the currency's format; a non-zero price the currency rounds to zero keeps its own decimals. */
 export function unitPriceText(price, currency) {
   if (roundCurrency(price, currency) !== 0 || !price) return formatCurrency(price, currency);
-  const decimals = (String(Math.abs(Math.round(price * 10 ** PRICE_DIGITS) / 10 ** PRICE_DIGITS)).split('.')[1] ?? '').length;
+  // Symmetric rounding of the magnitude, so -0.0000005 needs the same six decimals as 0.0000005.
+  const decimals = (String(Math.abs(round(price, PRICE_DIGITS))).split('.')[1] ?? '').length;
   return formatCurrency(price, { ...currency, rounding: Number(`1e-${Math.max(decimals, currencyDecimalPlaces(currency))}`) });
 }
 
@@ -351,11 +378,17 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
       ? productProperty(db, product, 'property_stock_valuation_account_id', companyId) ?? expenseAccount(db, order, first)
       : expenseAccount(db, order, first);
     const total = roundCurrency(Number(amount), company);
-    const orderTotal = lines.reduce((s, l) => s + amounts([l], documentCurrency(db, order)).total, 0);
+    // Order-wide distribution weighted by line totals (Odoo's 'Accrued total' ratio `price_total / total`). An order
+    // whose totals give no usable weight (a zero total) is weighted by the lines' absolute totals instead, and evenly
+    // when every line is zero, so a manual amount on a zero-priced order still reaches its projects: Odoo's ratio of 0
+    // would leave the counterpart without analytics and the expense on the first line's project alone (parity evidence E121).
+    const totals = lines.map((l) => amounts([l], documentCurrency(db, order)).total);
+    const orderTotal = totals.reduce((s, v) => s + v, 0);
+    const absolute = totals.reduce((s, v) => s + Math.abs(v), 0);
+    const weight = (i) => (Math.abs(orderTotal) > EPS ? totals[i] / orderTotal : absolute > EPS ? Math.abs(totals[i]) / absolute : 1 / lines.length);
     const distribution = {};
-    for (const l of lines) {
-      const ratio = orderTotal ? amounts([l], documentCurrency(db, order)).total / orderTotal : 0;
-      for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * ratio;
+    for (const [i, l] of lines.entries()) {
+      for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * weight(i);
     }
     // The manual expense line is charged to every project of the order. Odoo 20 (account/wizard/accrued_orders.py
     // `_compute_move_vals`, manual branch) puts `product_lines[0].analytic_distribution` on it: when every product line
@@ -381,7 +414,7 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     // before the company-currency `is_zero` check in `_get_accrual_main_line_vals`): every line accrued at this date is linked to the
       // entry, one whose amount rounds to zero in the company currency included, so while the entry stands it is
       // settled at this date's quantities and only accrued again once the entry is reversed.
-      covered.push({ orderId: order.id, index: row.index });
+      covered.push({ orderId: order.id, index: row.index, qty: row.qtyToBill });
       const { amount: value, amountCurrency, label } = rowAmounts(db, order, row, date);
       if (Math.abs(value) < EPS) continue;
       const kind = row.qtyToBill > 0 ? 'bills_to_receive' : 'billed_not_received';
@@ -465,7 +498,10 @@ export function createAccrualEntry(db, ids, values = {}) {
     if (!indexes.size) continue;
     const current = read(next, 'purchase.order', order.id);
     next = write(next, 'purchase.order', order.id, {
-      order_line: current.order_line.map((l, i) => (indexes.has(i) ? { ...l, accrual_move_ids: [...new Set([...(l.accrual_move_ids ?? []), entry.id])] } : l)),
+      order_line: current.order_line.map((l, i) => (indexes.has(i) ? {
+        ...l, accrual_move_ids: [...new Set([...(l.accrual_move_ids ?? []), entry.id])],
+        accrual_qty: { ...(l.accrual_qty ?? {}), [entry.id]: covered.find((c) => c.orderId === order.id && c.index === i).qty },
+      } : l)),
     });
     next = postNote(next, 'purchase.order', order.id, t(`Accrual entry created on ${date}: ${entry.name}. And its reverse entry: ${reversalName}.`));
   }

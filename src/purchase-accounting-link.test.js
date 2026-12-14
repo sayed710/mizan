@@ -6,7 +6,7 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { defaultTaxRepartitionLines, replaceTaxSnapshot, taxSnapshot } from './models/taxes.js';
 import { applyDiff, diffDb } from './sync.js';
-import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
+import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt, unitPriceText } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
 import { postAutoPostMoves } from './models/accounting.js';
 import { budgetReport } from './models/analyticplus.js';
@@ -576,4 +576,86 @@ test('an accrued expense shows in the expense budget of its project until the re
   const reversed = postAutoPostMoves(db, tomorrow);
   assert.equal(expense(reversed, { to: tomorrow }).achieved_amount, 0, 'the reversal takes the accrued expense back out');
   assert.equal(expense(reversed, { to: today() }).achieved_amount, 100, 'up to the accrual date it still shows');
+});
+
+test('budget committed spend counts an accrued receipt once: before the accrual, while it stands, after its reversal and once billed', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const year = today().slice(0, 4);
+  const tomorrow = addDays(today(), 1);
+  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [{ analytic_account_id: p.a, planned: 1000 }] });
+  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(made.db, po.db);
+  const figures = (d, to) => { const [l] = budgetReport(d, made.id, today(), { period: { to } }); return [l.achieved_amount, l.committed_amount]; };
+  db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 1 }));
+  assert.deepEqual(figures(db, today()), [0, 100], 'received 1 of 2, not accrued: the whole order is committed');
+  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow });
+  db = sync(db, out.db);
+  assert.deepEqual(lineOf(db, po.id, ctx.periodic).accrual_qty, { [out.id]: 1 }, 'the line keeps the quantity the entry accrued');
+  assert.deepEqual(figures(db, today()), [50, 100], 'the accrued unit is achieved, only the unreceived one stays committed');
+  db = postAutoPostMoves(db, tomorrow);
+  assert.deepEqual(figures(db, tomorrow), [0, 100], 'the reversal commits the received unit again');
+  assert.deepEqual(figures(db, today()), [50, 100], 'up to the accrual date it is still achieved');
+  db = bill(db, po.id, today()).db;
+  assert.deepEqual(figures(db, tomorrow), [50, 100], 'billed: achieved through the bill, the rest committed');
+  assert.deepEqual(figures(db, today()), [100, 100], 'while the accrual stands next to the bill, nothing is committed twice');
+});
+
+test('a billed-not-received accrual commits its unreceived quantity back', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const year = today().slice(0, 4);
+  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(today(), 31), lines: [{ analytic_account_id: p.a, planned: 1000 }] });
+  // Ordered-quantity service: billed in full (2) before anything is received.
+  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(made.db, bill(po.db, po.id, today()).db);
+  const figures = (d) => { const [l] = budgetReport(d, made.id, today(), { period: { to: today() } }); return [l.achieved_amount, l.committed_amount]; };
+  assert.deepEqual(figures(db), [100, 100]);
+  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
+  db = sync(db, out.db);
+  assert.deepEqual(lineOf(db, po.id, ctx.service).accrual_qty, { [out.id]: -2 });
+  assert.deepEqual(figures(db), [0, 100], 'the unreceived cost leaves the actuals and is committed again');
+});
+
+test('budget lines naming a balance sheet account keep its analytic activity; a broad project budget leaves out accrual counterparts only', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const year = today().slice(0, 4);
+  const tomorrow = addDays(today(), 1);
+  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [
+    { analytic_account_id: p.a, planned: 1000 },
+    { analytic_account_id: p.a, account_id: ctx.btr, planned: 1000 },
+    { account_id: ctx.btr, planned: 1000 },
+  ] });
+  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(made.db, po.db);
+  db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 2 }));
+  db = sync(db, createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow }).db);
+  // A plain miscellaneous entry (not reversing automatically) on the same balance sheet account, on Project A.
+  const misc = create(db, 'account.move', { move_type: 'entry', state: 'draft', name: '/', company_id: 1, journal_id: search(db, 'account.journal').find((j) => j.type === 'general').id, date: today(),
+    line_ids: [{ account_id: 25, debit: 30, credit: 0, name: 'Cost' }, { account_id: ctx.btr, debit: 0, credit: 30, name: 'Accrued by hand', analytic_distribution: { [p.a]: 100 } }] });
+  db = run(misc.db, 'account.move', misc.id, 'Confirm');
+  const practical = (d) => budgetReport(d, made.id, today(), { period: { to: today() } }).map((l) => l.practical);
+  // Broad line: the accrued expense (-100) and the plain entry's balance sheet item (+30); not the accrual counterpart.
+  // Lines naming the account: the account's whole activity (counterpart +100, plain entry +30), with or without the project.
+  assert.deepEqual(practical(db), [-70, 130, 130]);
+});
+
+test('manual accrual on a zero-priced order still charges each project its share', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const po = confirmedOrder(p.db, { order_line: [
+    { product_id: ctx.periodic, qty: 5, price_unit: 0, tax: 0, analytic_distribution: { [p.a]: 100 } },
+    { product_id: ctx.periodic, qty: 5, price_unit: 0, tax: 0, analytic_distribution: { [p.b]: 100 } },
+  ] });
+  const { lines } = accrualEntryLines(po.db, [order(po.db, po.id)], { date: today(), amount: 30, account_id: ctx.btr });
+  assert.deepEqual(lines.map((l) => [l.name, l.debit, l.credit, l.analytic_distribution]),
+    [['Manual entry', 30, 0, { [p.a]: 50, [p.b]: 50 }], ['Accrued total', 0, 30, { [p.a]: 50, [p.b]: 50 }]]);
+});
+
+test('a sub-cent unit price keeps its decimals with either sign', () => {
+  const usd = read(seed(), 'res.currency', 1);
+  assert.equal(unitPriceText(0.0000005, usd), '$0.000001');
+  assert.equal(unitPriceText(-0.0000005, usd), '-$0.000001');
+  assert.equal(unitPriceText(-0.004, usd), '-$0.004');
 });

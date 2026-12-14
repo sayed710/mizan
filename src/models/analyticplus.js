@@ -1,4 +1,5 @@
 import { purchaseLineId } from './purchase-links.js';
+import { accruedQtyInPeriod } from './purchase-accrual.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
@@ -549,9 +550,12 @@ function budgetCommitmentLines(db, budgetLine, { from, to, company_id }) {
   return search(db, 'purchase.order').filter((order) => ['purchase', 'done'].includes(order.state) && (order.company_id ?? 1) === company_id
     && inPeriod({ date: dayOf(order.date_order) }, from, to)).flatMap((order) => {
     const billed = postedPurchaseQuantities(db, order);
-    return (order.order_line ?? []).flatMap((line) => {
+    // A received-not-billed quantity an accrual entry already puts into this period's actuals is not committed again
+    // (and a billed-not-received one is committed back); once the reversal posts the open quantity is committed again.
+    const accrued = accruedQtyInPeriod(db, order, { from, to });
+    return (order.order_line ?? []).flatMap((line, index) => {
       if (isSectionOrNote(line)) return [];
-      const qty = Math.max(0, (Number(line.qty) || 0) - (billed.get(line.id) ?? 0));
+      const qty = Math.max(0, (Number(line.qty) || 0) - (billed.get(line.id) ?? 0) - accrued[index]);
       if (!qty) return [];
       const distribution = distributionOfLine(line, db, { ...order, move_type: 'in_invoice' });
       const normalized = normalizeDistribution(distribution, db);
@@ -600,19 +604,26 @@ function budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodF
   };
 }
 
+/** An accrual: an entry set to reverse automatically (as the Bills to Receive entry is), or the reversal of one. */
+function accrualMove(db, move) {
+  if (!move || move.move_type !== 'entry') return false;
+  return Boolean(move.auto_reverse || (move.reversed_entry_id && read(db, 'account.move', move.reversed_entry_id)?.auto_reverse));
+}
+
 /**
- * Whether an analytic item counts toward a budget's achieved amount. An Expense or Revenue budget leaves out the
- * balance sheet items of journal entries, so the counterpart of an accrual entry, which carries the expense's
- * analytic distribution as in Odoo 20 (purchase/wizard/accrued_orders.py 'Accrued total'), does not cancel the
- * accrued expense while the entry stands. Odoo's budget report reads an Expense budget from expense accounts and a
- * Revenue budget from income accounts, and a "Both" budget from every item; Mizan applies that only to journal
- * entries: invoice and bill lines keep counting on the account they post to, because Mizan posts perpetually valued
- * goods bills to the Stock Interim account and those bills are the purchase cost a project budget follows.
+ * Whether an analytic item counts toward a budget line's achieved amount. Mizan rule, unconfirmed against Odoo (its
+ * budget report is Enterprise code; parity evidence E120): an Expense or Revenue budget line that targets no general
+ * account (neither an account nor a code prefix) leaves out the balance sheet items of accruals, that is of entries
+ * set to reverse automatically and of their reversals. The counterpart of an accrual carries the expense's analytic
+ * distribution as in Odoo 20 (purchase/wizard/accrued_orders.py:84-86 'Accrued total'), so counting it would cancel
+ * the accrued expense in the project's budget while the entry stands. Every other item counts: a "Both" budget,
+ * a line that names the account or prefix it tracks, income and expense accounts, invoice and bill lines (Mizan posts
+ * perpetually valued goods bills to the Stock Interim account) and every other journal entry.
  */
-function budgetCountsItem(db, budget, item) {
-  if (budget.budget_type === 'both' || item.general_account == null || !item.move_id) return true;
+function budgetCountsItem(db, budget, line, item) {
+  if (budget.budget_type === 'both' || line.account_id || line.general_account || item.general_account == null || !item.move_id) return true;
   const account = read(db, 'account.account', item.general_account);
-  return !account || isIncomeOrExpenseAccount(account) || read(db, 'account.move', item.move_id)?.move_type !== 'entry';
+  return !account || isIncomeOrExpenseAccount(account) || !accrualMove(db, read(db, 'account.move', item.move_id));
 }
 
 /** Report budget line planned, actual, committed, variance and achievement on one [from, to] period basis. */
@@ -648,7 +659,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     if (line.account_id && !targetAccount) throw new Error('Budget account not found');
     const analytic_lines = line.analytic_account_id
       ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, general_account: line.general_account, posted_only: true })
-          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && budgetCountsItem(db, budget, item))
+          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && budgetCountsItem(db, budget, line, item))
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing

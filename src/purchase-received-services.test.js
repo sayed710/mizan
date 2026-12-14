@@ -127,3 +127,36 @@ test('the server refuses a service received quantity on an unconfirmed order or 
   // Cancelling keeps the recorded service quantity (unchanged values are never refused).
   assert.equal(read(run(setService(db, 1), 'purchase.order', ctx.id, 'Cancel'), 'purchase.order', ctx.id).state, 'cancel');
 });
+
+test('a service received quantity cannot enter with the RFQ or with the write that confirms it; an order created confirmed may carry one', () => {
+  const ctx = setup();
+  const lines = (db, qty) => order(db, ctx.id).order_line.map((l, i) => (i === 0 ? { ...l, qty_delivered: qty } : l));
+  const rfq = { partner_id: 2, order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, qty_delivered: 1 }] };
+  assert.throws(() => create(ctx.db, 'purchase.order', rfq), /only be recorded on a confirmed purchase order/, 'not on a new RFQ');
+  assert.equal(create(ctx.db, 'purchase.order', { ...rfq, order_line: [{ ...rfq.order_line[0], qty_delivered: 0 }] }).db.records['purchase.order'].length, ctx.db.records['purchase.order'].length + 1, 'a zero quantity is no receipt');
+  // Confirming and recording in one write is refused, by the ORM and by sync.
+  assert.throws(() => write(ctx.db, 'purchase.order', ctx.id, { state: 'purchase', order_line: lines(ctx.db, 1) }), /only be recorded on a confirmed purchase order/);
+  const together = { ...ctx.db, records: { ...ctx.db.records, 'purchase.order': ctx.db.records['purchase.order'].map((o) => (o.id === ctx.id ? { ...o, state: 'purchase', order_line: lines(ctx.db, 1) } : o)) } };
+  assert.throws(() => sync(ctx.db, together), /only be recorded on a confirmed purchase order/);
+  // An order created already confirmed (an import, or an order confirmed offline) keeps its services' quantities.
+  const imported = create(ctx.db, 'purchase.order', { ...rfq, state: 'purchase' });
+  assert.equal(order(imported.db, imported.id).order_line[0].qty_delivered, 1);
+  assert.equal(order(sync(ctx.db, imported.db), imported.id).order_line[0].qty_delivered, 1, 'the same by sync');
+  // A recorded quantity survives cancel, set to draft and confirming again, as it is not changed.
+  let db = sync(ctx.db, run(ctx.db, 'purchase.order', ctx.id, 'Confirm Order'));
+  db = sync(db, write(db, 'purchase.order', ctx.id, { order_line: lines(db, 1) }));
+  db = sync(db, run(db, 'purchase.order', ctx.id, 'Cancel'));
+  db = sync(db, write(db, 'purchase.order', ctx.id, { state: 'draft' }));
+  db = sync(db, run(db, 'purchase.order', ctx.id, 'Confirm Order'));
+  assert.deepEqual([order(db, ctx.id).state, order(db, ctx.id).order_line[0].qty_delivered], ['purchase', 1]);
+});
+
+test('a service received quantity must be a number', () => {
+  const ctx = setup();
+  const db = sync(ctx.db, run(ctx.db, 'purchase.order', ctx.id, 'Confirm Order'));
+  const setService = (qty) => write(db, 'purchase.order', ctx.id, { order_line: order(db, ctx.id).order_line.map((l, i) => (i === 0 ? { ...l, qty_delivered: qty } : l)) });
+  for (const bad of [true, [3], '2', NaN, Infinity]) assert.throws(() => setService(bad), /must be a number/, String(bad));
+  assert.equal(order(setService(0.25), ctx.id).order_line[0].qty_delivered, 0.25, 'fractions are fine');
+  assert.equal(order(setService(null), ctx.id).order_line[0].qty_delivered, null, 'an emptied cell is no receipt');
+  assert.throws(() => create(ctx.db, 'purchase.order', { partner_id: 2, state: 'purchase', order_line: [{ product_id: ctx.service, qty: 1, price_unit: 5, tax: 0, qty_delivered: true }] }), /must be a number/, 'also on create');
+});

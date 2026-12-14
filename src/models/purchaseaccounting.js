@@ -38,20 +38,27 @@ function convertCost(line, key, db, record) {
 /**
  * Server-side rule of the Received cell (Odoo 20 purchase_views.xml: `qty_received` is shown once the order is
  * confirmed and is readonly unless `qty_received_method == 'manual'`): a service line's received quantity is
- * recorded by hand, only on a confirmed order and never below zero. Goods lines are filled by their receipts, which
- * write the same field, so they are not checked here; the form never offers them for editing.
+ * recorded by hand, as a number, never below zero, and only on an order that is confirmed before and after the
+ * change, so neither an RFQ nor the write that confirms it can bring one in. An order created already confirmed (an
+ * import, or a sync of an order confirmed offline) may carry its services' quantities; an RFQ is created without.
+ * A value left unchanged is never refused, so cancelling, setting to draft and confirming again keep it, as in Odoo.
+ * Goods lines are filled by their receipts, which write the same field, so they are not checked here; the form never
+ * offers them for editing.
  */
 export function receivedQtyError(db, before, after) {
-  if (!before) return null;
-  const previous = before.order_line ?? [];
+  const confirmed = after.state === 'purchase' && (!before || before.state === 'purchase');
+  const previous = before?.order_line ?? [];
   const byId = new Map(previous.filter((l) => l.id != null).map((l) => [l.id, l]));
   for (const [index, line] of (after.order_line ?? []).entries()) {
     if (!receivedManually(db, line)) continue;
-    const old = line.id != null && byId.size ? byId.get(line.id) : previous[index];
-    const qty = Number(line.qty_delivered ?? 0);
+    const old = !before ? undefined : line.id != null && byId.size ? byId.get(line.id) : previous[index];
+    const raw = line.qty_delivered;
+    if (raw === old?.qty_delivered) continue;
+    if (raw != null && (typeof raw !== 'number' || !Number.isFinite(raw))) return 'The received quantity must be a number';
+    const qty = raw ?? 0;
+    if (qty < 0) return 'Received quantities cannot be negative';
     if (qty === (Number(old?.qty_delivered) || 0)) continue;
-    if (!Number.isFinite(qty) || qty < 0) return 'Received quantities cannot be negative';
-    if (after.state !== 'purchase') return 'The received quantity of a service can only be recorded on a confirmed purchase order';
+    if (!confirmed) return 'The received quantity of a service can only be recorded on a confirmed purchase order';
   }
   return null;
 }
@@ -73,6 +80,8 @@ export const purchaseAccountingModels = {
             qty_delivered: { ...lines.fields.qty_delivered, editableWhenLocked: (line, db, order) => order?.state === 'purchase' && receivedManually(db, line) },
             accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true, copy: false,
               help: "Accrual entries generated for this line, so it isn't accrued again while one is still standing (posted, not yet reversed or cancelled)." },
+            accrual_qty: { type: 'json', label: 'Accrued Quantities', readonly: true, hidden: true, copy: false,
+              help: 'Quantity each accrual entry of this line accrued, so a budget does not count it both as achieved and as committed while the entry stands.' },
           },
         },
       },
