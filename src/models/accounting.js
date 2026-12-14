@@ -2897,6 +2897,8 @@ const invoiceLineField = {
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
 
     down_payment_key: { type: 'char', label: 'Down Payment', readonly: true, hidden: true },
+    down_payment_product_id: { type: 'many2one', relation: 'product', label: 'Down Payment Product', readonly: true, hidden: true },
+    down_payment_uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Down Payment Unit', readonly: true, hidden: true },
     rental_id: { type: 'many2one', relation: 'sale.rental', label: 'Rental', readonly: true, hidden: true },
     rental_charge: { type: 'char', label: 'Type', readonly: true, hidden: true },
     account_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position', readonly: true, hidden: true },

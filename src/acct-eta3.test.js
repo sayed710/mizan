@@ -72,36 +72,60 @@ function exported(ctx, id) {
 }
 
 // 100.5 + 14% VAT (14.07) = 114.57 before rounding.
-for (const strategy of ['add_invoice_line', 'biggest_tax']) {
-  test(`ETA 18: ${strategy} cash rounding down is carried as the document extra discount`, () => {
-    const ctx = egSetup();
-    const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy }) });
-    assert.equal(receivableOf(ctx.db, id), 114.5);
-    const document = exported(ctx, id);
-    assert.equal(document.extraDiscountAmount, 0.07);
-    assert.equal(document.totalAmount, 114.5);
-    // Lines and taxes keep their own arithmetic; only the document adjusts.
-    assert.deepEqual(document.invoiceLines[0].taxableItems, [{ taxType: 'T1', amount: 14.07, subType: 'V009', rate: 14 }]);
-    assert.equal(document.invoiceLines[0].total, 114.57);
-  });
+const postedTax = (db, id) => read(db, 'account.move', id).line_ids.filter((l) => l.tax_id != null && !l.tax_zero && !l.tax_grid_base).reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0);
+const roundTo = (value) => Math.round(value * 100) / 100;
 
-  test(`ETA 19: ${strategy} cash rounding that raises the total is reported precisely`, () => {
-    const ctx = egSetup();
-    const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.5, rounding_method: 'UP', strategy }) });
-    assert.equal(receivableOf(ctx.db, id), 115);
-    const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
-    assert.deepEqual(errors, ['Cash rounding raises the total by 0.43, which ETA cannot carry as a document adjustment']);
-  });
-}
+test('ETA 18: a cash rounding line down is carried as the document extra discount, taxes as posted', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'add_invoice_line' }) });
+  assert.equal(receivableOf(ctx.db, id), 114.5);
+  const document = exported(ctx, id);
+  assert.equal(document.extraDiscountAmount, 0.07);
+  assert.equal(document.totalAmount, 114.5);
+  // Lines and taxes keep their own arithmetic; only the document adjusts, and the taxes are the booked ones.
+  assert.deepEqual(document.invoiceLines[0].taxableItems, [{ taxType: 'T1', amount: 14.07, subType: 'V009', rate: 14 }]);
+  assert.equal(document.invoiceLines[0].total, 114.57);
+  assert.equal(document.taxTotals[0].amount, roundTo(postedTax(ctx.db, id)));
+});
 
-test('ETA 19b: a shortfall larger than one rounding step is a mismatch, not an extra discount', () => {
+test('ETA 18b: a cash rounding that adjusts the biggest tax books a tax its line cannot show, so it is refused', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'biggest_tax' }) });
+  assert.equal(receivableOf(ctx.db, id), 114.5);
+  assert.equal(roundTo(postedTax(ctx.db, id)), 14);
+  const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, ['A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead']);
+});
+
+test('ETA 19: a cash rounding line that raises the total is reported precisely', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 0.5, rounding_method: 'UP', strategy: 'add_invoice_line' }) });
+  assert.equal(receivableOf(ctx.db, id), 115);
+  const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, ['Cash rounding raises the total by 0.43, which ETA cannot carry as a document adjustment']);
+});
+
+test('ETA 19b: the posted rounding item decides the export, not the rounding method as it reads today', () => {
   const ctx = egSetup();
   const roundingId = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'add_invoice_line' });
   const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_cash_rounding_id: roundingId });
-  // The method now rounds to 0.01, so the posted 0.07 gap cannot come from it.
-  ctx.db = write(ctx.db, 'account.cash.rounding', roundingId, { rounding: 0.01 });
-  const { errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
-  assert.deepEqual(errors, ['The ETA total 114.57 does not match the posted receivable 114.5']);
+  const before = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  ctx.db = write(ctx.db, 'account.cash.rounding', roundingId, { rounding: 0.01, strategy: 'biggest_tax' });
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', id)), before);
+  assert.equal(before.document.extraDiscountAmount, 0.07);
+});
+
+test('ETA 19c: a gap that comes from currency precision is a mismatch, never a discount nobody gave', () => {
+  const ctx = egSetup();
+  const usd = ctx.db.records['res.currency'].find((c) => c.name === 'USD');
+  ctx.db = write(ctx.db, 'res.currency', read(ctx.db, 'res.company', ctx.co).currency_id, { rate_ids: [{ date: '2026-01-01', rate: 50, company_id: null }] });
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  // A tax-free line leaves a biggest-tax rounding with nothing to adjust; the USD cent still rounds 0.2 EGP away.
+  const id = postInvoice(ctx, [{ price_unit: 100.004, taxName: '0% Exports' }], { currency_id: usd.id, invoice_cash_rounding_id: roundingMethod(ctx, { rounding: 50, rounding_method: 'HALF-UP', strategy: 'biggest_tax' }) });
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.equal(document.extraDiscountAmount, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^The ETA total 5000\.2 does not match the posted receivable 5000$/);
 });
 
 test('ETA 20: a cash rounding that changes nothing exports like a plain invoice', () => {
@@ -125,10 +149,7 @@ test('ETA 21: a credit note of a cash-rounded invoice repeats the rounding as ex
 
 test('ETA 22: a mixed early-payment discount lowers the tax base through the value difference', () => {
   const ctx = egSetup();
-  const term = ctx.make('account.payment.term', {
-    name: '2% 10 Net 30 Mixed', early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed',
-    line_ids: [{ value: 100, value_type: 'percent', nb_days: 30, delay_type: 'days_after' }],
-  });
+  const term = mixedTerm(ctx);
   const id = postInvoice(ctx, [{ price_unit: 1000 }, { price_unit: 500, discount: 10 }], { invoice_payment_term_id: term });
   assert.equal(receivableOf(ctx.db, id), 1648.94);
   const document = exported(ctx, id);
@@ -137,6 +158,51 @@ test('ETA 22: a mixed early-payment discount lowers the tax base through the val
   assert.deepEqual([second.netTotal, second.valueDifference, second.taxableItems[0].amount, second.total], [450, -9, 61.74, 511.74]);
   assert.deepEqual(document.taxTotals, [{ taxType: 'T1', amount: 198.94 }]);
   assert.equal(document.netAmount, 1450);
+});
+
+const mixedTerm = (ctx, percent = 2, mode = 'mixed') => ctx.make('account.payment.term', {
+  name: percent + '% 10 Net 30 ' + mode, early_discount: true, discount_percent: percent, discount_days: 10, discount_tax_computation: mode,
+  line_ids: [{ value: 100, value_type: 'percent', nb_days: 30, delay_type: 'days_after' }],
+});
+
+test('ETA 22b: many small lines under global rounding keep the tax the ledger booked for the group', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const id = postInvoice(ctx, Array.from({ length: 10 }, () => ({ price_unit: 0.03 })), { invoice_payment_term_id: mixedTerm(ctx) });
+  assert.equal(roundTo(postedTax(ctx.db, id)), 0.04);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  assert.ok(Math.abs(document.taxTotals[0].amount - 0.04) <= 0.01 && document.taxTotals[0].amount > 0);
+  assert.ok(Math.abs(document.totalAmount - receivableOf(ctx.db, id)) <= 0.01);
+});
+
+test('ETA 22c: editing the payment term after posting does not change the filed tax', () => {
+  const ctx = egSetup();
+  const term = mixedTerm(ctx);
+  const id = postInvoice(ctx, [{ price_unit: 1000 }], { invoice_payment_term_id: term });
+  const before = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(before.errors, []);
+  assert.equal(before.document.invoiceLines[0].valueDifference, -20);
+  ctx.db = write(ctx.db, 'account.payment.term', term, { discount_tax_computation: 'excluded' });
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', id)), before);
+  ctx.db = write(ctx.db, 'account.payment.term', term, { discount_tax_computation: 'mixed', discount_percent: 5 });
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', id)), before);
+  // A move posted without any early discount stays plain even when its term later becomes a mixed one.
+  const plainTerm = ctx.make('account.payment.term', { name: 'Net 30', line_ids: [{ value: 100, value_type: 'percent', nb_days: 30, delay_type: 'days_after' }] });
+  const plain = postInvoice(ctx, [{ price_unit: 1000 }], { invoice_payment_term_id: plainTerm });
+  ctx.db = write(ctx.db, 'account.payment.term', plainTerm, { early_discount: true, discount_percent: 2, discount_days: 10, discount_tax_computation: 'mixed' });
+  assert.equal(exported(ctx, plain).invoiceLines[0].valueDifference, 0);
+});
+
+test('ETA 22d: a percentage fee is not discounted by the mixed discount, so that combination is refused', () => {
+  const ctx = egSetup();
+  const stamp = read(ctx.db, 'account.tax', ctx.tax('sale', 'Stamp Duty'));
+  const { id: _id, ...fields } = stamp;
+  const fee = ctx.make('account.tax', { ...fields, name: 'Stamp 10%', amount_type: 'percent', amount: 10, eta_tax_type: 'T5', eta_sub_type: 'ST01' });
+  const plainId = postInvoice(ctx, [{ prepared: models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100, tax_ids: [fee] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co }) }]);
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', plainId)).errors, []);
+  const id = postInvoice(ctx, [{ prepared: models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty: 1, price_unit: 100, tax_ids: [fee] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co }) }], { invoice_payment_term_id: mixedTerm(ctx, 10) });
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes('Tax Stamp 10% on line Laptop cannot be exported together with an early payment discount that reduces the tax'));
 });
 
 test('ETA 23: a non-mixed early-payment discount leaves the document untouched', () => {
@@ -158,6 +224,40 @@ test('ETA 24: a down payment invoice exports as an ordinary item sale', () => {
   const document = exported(ctx, id);
   assert.equal(document.totalAmount, 570);
   assert.equal(document.invoiceLines[0].description, 'Down Payment');
+});
+
+const orderButton = (ctx, id, label, input) => {
+  const model = models['sale.order'];
+  ctx.db = model.form.buttons.find((b) => b.label === label).run(ctx.db, read(ctx.db, 'sale.order', id), input).db;
+};
+
+test('ETA 24b: an advance made from a sales order keeps the order product for ETA, on the invoice, its credit note and the final invoice', () => {
+  const ctx = egSetup();
+  const line = models['sale.order'].fields.order_line.onchange({ product_id: ctx.product, qty: 10, price_unit: 100, tax_ids: [ctx.tax('sale', 'VAT 14%')] }, 'tax_ids', ctx.db, { company_id: ctx.co });
+  const order = create(ctx.db, 'sale.order', { partner_id: ctx.buyer, company_id: ctx.co, order_line: [line] });
+  ctx.db = order.db;
+  orderButton(ctx, order.id, 'Confirm');
+  orderButton(ctx, order.id, 'Create Invoice', { method: 'percentage', amount: 50 });
+  const advance = search(ctx.db, 'account.move').find((m) => m.sale_id === order.id);
+  assert.equal(advance.invoice_line_ids[0].product_id, undefined);
+  ctx.db = postMove(ctx.db, advance.id);
+  const document = exported(ctx, advance.id);
+  assert.deepEqual([document.invoiceLines[0].itemCode, document.invoiceLines[0].unitType, document.totalAmount], ['EG-123456789-LP1', 'EA', 570]);
+  // A credit note of the advance copies the same item data.
+  ctx.db = write(ctx.db, 'account.move', advance.id, { eta_uuid: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' });
+  ctx.db = creditNote(ctx.db, read(ctx.db, 'account.move', advance.id), { date: advance.invoice_date, post: true }).db ?? ctx.db;
+  const credit = search(ctx.db, 'account.move').find((m) => m.reversed_entry_id === advance.id && m.move_type === 'out_refund');
+  if (credit.state !== 'posted') ctx.db = postMove(ctx.db, credit.id);
+  assert.equal(exported(ctx, credit.id).invoiceLines[0].itemCode, 'EG-123456789-LP1');
+  // The final invoice (after a fresh advance) deducts it from the item lines.
+  orderButton(ctx, order.id, 'Create Invoice', { method: 'percentage', amount: 50 });
+  const again = search(ctx.db, 'account.move').filter((m) => m.sale_id === order.id && m.move_type === 'out_invoice').at(-1);
+  ctx.db = postMove(ctx.db, again.id);
+  orderButton(ctx, order.id, 'Create Invoice');
+  const final = search(ctx.db, 'account.move').filter((m) => m.sale_id === order.id && m.move_type === 'out_invoice').at(-1);
+  ctx.db = postMove(ctx.db, final.id);
+  const filed = exported(ctx, final.id);
+  assert.deepEqual([filed.invoiceLines.length, filed.totalSalesAmount, filed.totalDiscountAmount, filed.totalAmount], [1, 1000, 500, 570]);
 });
 
 test('ETA 25: a final invoice deducts the advance as discount on the lines with the same taxes', () => {
@@ -183,6 +283,45 @@ test('ETA 26: an advance larger than the invoiced lines, or taxed differently, c
   assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', tooBig)).errors.includes('Down payment deduction of 150 exceeds the 100 net of the invoice lines taxed the same way'));
   const otherTax = postInvoice(ctx, [{ price_unit: 100 }, { prepared: withAdvanceKey(prepare(ctx, { price_unit: 50, taxName: '0% Exports' }), -1) }]);
   assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', otherTax)).errors.includes('Down payment deduction of 50 has no invoice line taxed the same way'));
+});
+
+const taxLike = (ctx, vals) => {
+  const { id: _id, ...fields } = read(ctx.db, 'account.tax', ctx.tax('sale', 'Stamp Duty'));
+  return ctx.make('account.tax', { ...fields, ...vals });
+};
+
+test('ETA 25b: a fixed tax is deducted from the lines that carry it, never beyond what a line carries', () => {
+  const ctx = egSetup();
+  const table = taxLike(ctx, { name: 'Table 10 fixed', amount_type: 'fixed', amount: 10, eta_tax_type: 'T3', eta_sub_type: 'Tbl02' });
+  const taxed = (price_unit, qty) => models['account.move'].fields.invoice_line_ids.onchange({ name: 'Laptop', product_id: ctx.product, qty, price_unit, tax_ids: [table] }, 'tax_ids', ctx.db, { move_type: 'out_invoice', company_id: ctx.co });
+  const id = postInvoice(ctx, [
+    { prepared: taxed(100, 1) },
+    { prepared: taxed(10, 9) },
+    { prepared: withAdvanceKey(taxed(100, 1), -0.5) },
+    { prepared: withAdvanceKey(taxed(10, 1), -4.5) },
+  ]);
+  const document = exported(ctx, id);
+  const [one, nine] = document.invoiceLines;
+  assert.deepEqual([one.taxableItems[0].amount, nine.taxableItems[0].amount], [5, 45]);
+  assert.deepEqual([one.netTotal, nine.netTotal], [50, 45]);
+});
+
+test('ETA 25c: an advance posted at another rate of the same tax cannot be deducted from a line taxed at the new rate', () => {
+  const ctx = egSetup();
+  const old = prepare(ctx, { price_unit: 50 });
+  const atTen = { ...old, tax: 10, tax_breakdown: old.tax_breakdown.map((b) => ({ ...b, tax: 10 })) };
+  const id = postInvoice(ctx, [{ price_unit: 100 }, { prepared: withAdvanceKey(atTen, -1) }]);
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes('Down payment deduction of 50 has no invoice line taxed the same way'));
+});
+
+test('ETA 25d: a high-value advance keeps its exact discount amount and sends a zero rate when the rate cannot reproduce it', () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 1000000 }, { prepared: withAdvanceKey(prepare(ctx, { price_unit: 33333.33 }), -1) }]);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  const [line] = document.invoiceLines;
+  assert.deepEqual(line.discount, { rate: 0, amount: 33333.33 });
+  assert.equal(line.netTotal, 966666.67);
 });
 
 test('ETA 27: a down payment line still needs the ETA item of its product', () => {
