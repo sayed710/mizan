@@ -44,6 +44,7 @@ import { closingModels } from './closing.js';
 import { websitePlusModels } from './websiteplus.js';
 import { repairPlusModels } from './repairplus.js';
 import { billControlModels } from './billcontrol.js';
+import { purchaseReceiptModels } from './purchase-receipts.js';
 import { frontdeskPlusModels } from './frontdeskplus.js';
 import { quotePlusModels } from './quoteplus.js';
 import { uomModels } from './uom.js';
@@ -116,6 +117,7 @@ export { today } from './common.js';
 /** Model modules in composition order: a later module's definition of a model replaces (and should extend) an earlier one. */
 export const MODEL_MODULES = { exportModels, configurableReportModels, crmModels, salesModels, accountingModels, invoiceReportModels, glReconcileModels, workModels, moreModels, mailModels, payrollModels, extraModels, mailingModels, apps2Models, apps3Models, bankModels, bankStatementModels, onlineSyncModels, pricelistModels, apps4Models, logisticsModels, routeModels, financeModels, currencyModels, batchModels, termModels, deferredModels, paymentModels, helpdeskModels, timeoffModels, posModels, assetModels, reconcileModels, taxModels, payModels, elearningModels, surveyModels, smsModels, automationModels, socialModels, spreadsheetModels, loanModels, mrpModels, crmTeamModels, projectPlusModels, fsmModels, fleetPlusModels, qualityPlusModels, maintPlusModels, eventsPlusModels, recruitPlusModels, rentalPlusModels, loyaltyModels, approvalsPlusModels, posPlusModels, planningPlusModels, signPlusModels, documentsPlusModels, analyticPlusModels, timesheetPlusModels, appraisalPlusModels, workorderModels, expensePlusModels, purchasePlusModels, subscriptionPlusModels, valuationModels, attendancePlusModels, skillsPlusModels, closingModels, websitePlusModels, repairPlusModels, billControlModels, frontdeskPlusModels, uomModels, knowledgeModels, lunchModels, livechatModels, ecommerceModels, quotePlusModels, blogModels, appointmentModels, whatsappModels, companyModels, warehouseModels, consolidationModels, quantModels, calendarModels, orderpointModels, productConfigModels, taxReturnModels, auditReportModels, resBankModels, partnerBankModels, financialBudgetModels, lockExceptionModels, paymentMethodModels, countryGroupModels };
 MODEL_MODULES.countryModels = countryModels;
+MODEL_MODULES.purchaseReceiptModels = purchaseReceiptModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,

@@ -890,6 +890,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
             <input id="group_warning_purchase" type="checkbox" checked={db.settings?.group_warning_purchase === true} disabled={readOnly}
               onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_warning_purchase: checked })); }} />
           </SettingRow>
+          <SettingRow id="group_send_reminder" label="Receipt Reminder" description="Keep receipt reminder preferences on vendors and purchase orders.">
+            <input id="group_send_reminder" type="checkbox" checked={db.settings?.group_send_reminder !== false} disabled={readOnly}
+              onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_send_reminder: checked })); }} />
+          </SettingRow>
         </div>
       )}
 

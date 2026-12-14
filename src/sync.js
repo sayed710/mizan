@@ -312,7 +312,8 @@ function danglingLink(records, upserts, stored) {
     if (model === 'account.move.line' && typeof id === 'string') {
       return (records['account.move'] ?? []).some((move) => (move.invoice_line_ids ?? []).some((line) => line.line_id === id));
     }
-    if (!ids.has(model)) ids.set(model, new Set((records[model] ?? []).map((r) => r.id)));
+    // A model listed from other records (purchase.order.line from the orders' lines) is checked against that list.
+    if (!ids.has(model)) ids.set(model, new Set((typeof models[model].records === 'function' ? models[model].records({ records }) : records[model] ?? []).map((r) => r.id)));
     return ids.get(model).has(id);
   };
   const before = (model, id) => (stored[model] ?? []).find((r) => r.id === id);
@@ -1799,6 +1800,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         }
       })(),
       ...(typeof s.group_warning_purchase === 'boolean' ? { group_warning_purchase: s.group_warning_purchase } : {}),
+      ...(typeof s.group_send_reminder === 'boolean' ? { group_send_reminder: s.group_send_reminder } : {}),
       companies: Array.isArray(s.companies)
         ? s.companies.filter((c) => c && Number.isInteger(c.id) && c.id > 0 && typeof c.name === 'string').slice(0, 20)
           .map((c) => ({ id: c.id, name: c.name.slice(0, 200), currency: /^[A-Z]{3}$/.test(c.currency ?? '') ? c.currency : 'USD' }))

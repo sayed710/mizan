@@ -1,0 +1,203 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { create, read, search, write, updateSettings } from './orm.js';
+import { applyDiff, diffDb } from './sync.js';
+import { seed } from './seed.js';
+import { models } from './models/index.js';
+import { addDays, today } from './models/common.js';
+
+const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
+const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
+const button = (label) => models['purchase.order'].form.buttons.find((x) => x.label === label);
+const run = (db, model, id, label, ...rest) => models[model].form.buttons.find((x) => x.label === label).run(db, read(db, model, id), ...rest).db;
+const visible = (db, id) => models['purchase.order'].form.buttons.filter((b) => !b.when || b.when(read(db, 'purchase.order', id), db)).map((b) => b.label);
+const sync = (base, next, user = CLERK) => applyDiff(base, diffDb(base, next), user);
+const pickings = (db, id) => search(db, 'stock.picking').filter((p) => p.purchase_id === id);
+const field = (db, id, name) => models['purchase.order'].fields[name].compute(read(db, 'purchase.order', id), db);
+const filter = (id) => models['purchase.order'].filters.flat().find((f) => f.id === id);
+
+function setup(order = {}) {
+  const start = seed();
+  const goods = create(start, 'product', { name: 'Desk lamp', type: 'goods', purchase_method: 'receive', cost: 40 });
+  const service = create(goods.db, 'product', { name: 'Installation', type: 'service', cost: 100 });
+  const planned = addDays(today(), 10);
+  const po = create(service.db, 'purchase.order', { partner_id: 2, date_planned: planned, order_line: [{ product_id: goods.id, qty: 10, price_unit: 40, tax: 0 }], ...order });
+  return { start, db: po.db, goods: goods.id, service: service.id, po: po.id, planned };
+}
+
+test('RFQ -> confirm -> partial and full receipt -> bill -> refund in a foreign currency: receipt status, promised and arrival dates, replayed on the server', () => {
+  const eur = search(seed(), 'res.currency').find((c) => c.name === 'EUR');
+  let { start, db, po, goods, planned } = setup({ currency_id: eur.id });
+  let order = read(db, 'purchase.order', po);
+  assert.equal(order.date_planned, planned);
+  assert.equal(models['purchase.order'].fields.order_line.newLine(order, db).date_planned, planned, 'new lines take the order expected arrival');
+  assert.equal(order.warehouse_id, search(db, 'stock.warehouse').find((w) => w.code === 'WH').id, 'the order delivers to the main warehouse');
+  assert.equal(field(db, po, 'receipt_status'), null, 'an RFQ has no receipt status');
+  let base = db = sync(start, db, ADMIN);
+
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  order = read(db, 'purchase.order', po);
+  assert.equal(order.date_promised, planned);
+  assert.equal(order.order_line[0].date_promised, planned);
+  assert.equal(order.order_line[0].qty_received_method, 'stock_moves');
+  const [receipt] = pickings(db, po);
+  assert.equal(receipt.scheduled_date, planned, 'the receipt is scheduled on the expected arrival');
+  assert.equal(field(db, po, 'receipt_status'), 'pending');
+  assert.equal(field(db, po, 'effective_date'), null);
+  assert.ok(!visible(db, po).includes('Receive'), 'goods are received through their receipt');
+  base = db = sync(base, db);
+
+  db = write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, quantity: 4 })) });
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  base = db = sync(base, db);
+  assert.equal(field(db, po, 'receipt_status'), 'partial');
+  assert.equal(field(db, po, 'effective_date'), read(db, 'stock.picking', receipt.id).date_done);
+  const backorder = pickings(db, po).find((p) => p.state !== 'done');
+  db = run(db, 'stock.picking', backorder.id, 'Validate');
+  base = db = sync(base, db);
+  assert.equal(field(db, po, 'receipt_status'), 'full');
+  assert.equal(read(db, 'purchase.order', po).receipt_done, true, 'the received flag keeps working');
+
+  db = run(db, 'purchase.order', po, 'Create Bill');
+  const bill = search(db, 'account.move').find((m) => m.purchase_id === po && m.move_type === 'in_invoice');
+  assert.equal(bill.currency_id, eur.id);
+  assert.equal(bill.invoice_line_ids[0].product_id, goods);
+  assert.equal(bill.invoice_line_ids[0].qty, 10);
+  base = db = sync(base, db);
+  db = run(db, 'account.move', bill.id, 'Confirm');
+  base = db = sync(base, db);
+  db = run(db, 'account.move', bill.id, 'Refund', { refund_method: 'refund', date: read(db, 'account.move', bill.id).invoice_date });
+  const refund = search(db, 'account.move').find((m) => m.move_type === 'in_refund' && m.reversed_entry_id === bill.id);
+  assert.equal(refund.currency_id, eur.id);
+  db = sync(base, db);
+  assert.ok(read(db, 'account.move', refund.id));
+});
+
+test('Receive sets every hand-received line to its ordered quantity; mixed orders take received quantities line by line', () => {
+  let { start, db, service, goods } = setup();
+  let base = db = sync(start, db, ADMIN);
+  const only = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: service, qty: 3, price_unit: 100, tax: 0 }] });
+  db = run(only.db, 'purchase.order', only.id, 'Confirm Order');
+  assert.equal(pickings(db, only.id).length, 0);
+  assert.equal(read(db, 'purchase.order', only.id).order_line[0].qty_received_method, 'manual');
+  assert.equal(field(db, only.id, 'receipt_status'), 'pending');
+  assert.ok(visible(db, only.id).includes('Receive'));
+  db = run(db, 'purchase.order', only.id, 'Receive');
+  let order = read(db, 'purchase.order', only.id);
+  assert.equal(order.order_line[0].qty_delivered, 3);
+  assert.equal(order.order_line[0].qty_received_manual, 3);
+  assert.equal(order.receipt_done, true);
+  assert.equal(field(db, only.id, 'receipt_status'), 'full');
+  assert.ok(!visible(db, only.id).includes('Receive'), 'nothing is left to receive');
+  base = db = sync(base, db);
+
+  const mixed = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: goods, qty: 2, price_unit: 40, tax: 0 }, { product_id: service, qty: 4, price_unit: 100, tax: 0 }] });
+  db = run(mixed.db, 'purchase.order', mixed.id, 'Confirm Order');
+  assert.ok(!visible(db, mixed.id).includes('Receive'), 'Receive needs every line to be received by hand');
+  assert.throws(() => run(db, 'purchase.order', mixed.id, 'Receive'), /not available/);
+  const spec = button('Received Quantities').wizard(db, read(db, 'purchase.order', mixed.id));
+  assert.deepEqual(spec.fields.map((f) => [f.name, f.label, f.default]), [['line_1', 'Installation', 0]]);
+  assert.throws(() => run(db, 'purchase.order', mixed.id, 'Received Quantities', { line_1: -1 }), /cannot be negative/);
+  db = run(db, 'purchase.order', mixed.id, 'Received Quantities', { line_1: 2.5 });
+  order = read(db, 'purchase.order', mixed.id);
+  assert.equal(order.order_line[1].qty_delivered, 2.5);
+  assert.equal(order.order_line[0].qty_delivered ?? 0, 0, 'goods lines are left to their receipt');
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', mixed.id).order_line[1].qty_delivered, 2.5);
+});
+
+test('expected arrival: lines follow the order on an RFQ, the order takes its earliest line, and a confirmed order moves its receipt', () => {
+  let { start, db, po, planned } = setup();
+  db = write(db, 'purchase.order', po, { order_line: [...read(db, 'purchase.order', po).order_line, { product_id: 1, qty: 1, price_unit: 5, tax: 0, date_planned: addDays(today(), 3) }] });
+  assert.equal(read(db, 'purchase.order', po).date_planned, addDays(today(), 3), 'the order expects its earliest line');
+  db = write(db, 'purchase.order', po, { date_planned: planned });
+  assert.deepEqual(read(db, 'purchase.order', po).order_line.map((l) => l.date_planned), [planned, planned]);
+  const onchange = models['purchase.order'].onchange({ ...read(db, 'purchase.order', po), date_planned: addDays(today(), 20) }, 'date_planned', db);
+  assert.deepEqual(onchange.order_line.map((l) => l.date_planned), [addDays(today(), 20), addDays(today(), 20)]);
+
+  let base = db = sync(start, db, ADMIN);
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  base = db = sync(base, db);
+  const later = addDays(today(), 15);
+  db = write(db, 'purchase.order', po, { date_planned: later, date_promised: later });
+  assert.ok(pickings(db, po).every((p) => p.scheduled_date === later), 'open receipts follow the new expected arrival');
+  base = db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', po).date_promised, later, 'a clerk may record the vendor promise on a confirmed order');
+  const lines = read(db, 'purchase.order', po).order_line;
+  assert.throws(() => sync(base, write(db, 'purchase.order', po, { order_line: lines.map((l) => ({ ...l, qty: 99 })) })), /lock|cannot|edit/i, 'confirmed lines stay locked');
+});
+
+test('late receipts: confirmed orders past their expected arrival with something still to receive', () => {
+  let { db, po } = setup({ date_planned: addDays(today(), -2) });
+  assert.equal(filter('late_receipt').fn(read(db, 'purchase.order', po), db), false, 'an RFQ is not late');
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  assert.equal(filter('late_receipt').fn(read(db, 'purchase.order', po), db), true);
+  assert.equal(field(db, po, 'is_late'), true);
+  db = run(db, 'stock.picking', pickings(db, po)[0].id, 'Validate');
+  assert.equal(filter('late_receipt').fn(read(db, 'purchase.order', po), db), false, 'a fully received order is not late');
+});
+
+test('Deliver To sends the receipt to the chosen warehouse; a dropship address skips our stock', () => {
+  let { db, po } = setup();
+  const loc = create(db, 'stock.location', { name: 'South Stock', usage: 'internal', company_id: 1 });
+  const south = create(loc.db, 'stock.warehouse', { name: 'South WH', code: 'SWH', lot_stock_id: loc.id, company_id: 1 });
+  db = write(south.db, 'purchase.order', po, { warehouse_id: south.id });
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  assert.ok(pickings(db, po).every((p) => p.warehouse_id === south.id));
+  assert.ok(pickings(db, po)[0].name.startsWith('SWH/IN/'));
+
+  const drop = create(db, 'purchase.order', { partner_id: 2, dropship_partner_id: 1, order_line: [{ product_id: 1, qty: 2, price_unit: 5, tax: 0 }] });
+  assert.equal(models['purchase.order'].fields.dropship_partner_id.readonly, false, 'the dropship address is entered on the RFQ');
+  db = run(drop.db, 'purchase.order', drop.id, 'Confirm Order');
+  const [transfer] = pickings(db, drop.id);
+  assert.equal(transfer.picking_type, 'dropship');
+  assert.equal(transfer.partner_id, 1);
+  db = run(db, 'stock.picking', transfer.id, 'Validate');
+  assert.equal(read(db, 'purchase.order', drop.id).order_line[0].qty_delivered, 2);
+  assert.equal(field(db, drop.id, 'receipt_status'), 'full');
+});
+
+test('cancelling a buy-on-order RFQ leaves the sale delivery to stock, or cancels it when the line propagates the cancellation', () => {
+  const procure = () => {
+    let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+    const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }] });
+    db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+    return { db, rfq: search(db, 'purchase.order').find((p) => p.sale_id === sale.id), delivery: () => search(db, 'stock.picking').find((p) => p.sale_id === sale.id) };
+  };
+  let { db, rfq } = procure();
+  assert.equal(rfq.order_line[0].propagate_cancel, undefined, 'procured lines do not propagate by default');
+  let delivery = search(db, 'stock.picking').find((p) => p.sale_id === rfq.sale_id);
+  assert.equal(delivery.state, 'waiting');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  delivery = read(db, 'stock.picking', delivery.id);
+  assert.notEqual(delivery.state, 'cancel');
+  assert.equal(delivery.move_ids[0].procurement_route, 'stock', 'the delivery is now served from stock');
+
+  ({ db, rfq } = procure());
+  db = write(db, 'purchase.order', rfq.id, { order_line: rfq.order_line.map((l) => ({ ...l, propagate_cancel: true })) });
+  delivery = search(db, 'stock.picking').find((p) => p.sale_id === rfq.sale_id);
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  assert.equal(read(db, 'stock.picking', delivery.id).state, 'cancel', 'the waiting delivery is cancelled with its purchase');
+  assert.equal(models['purchase.order'].fields.order_line.newLine({}, db).propagate_cancel, true, 'lines entered by hand propagate');
+});
+
+test('receipt reminder preferences come from the vendor and hide with the setting', () => {
+  let db = write(seed(), 'res.partner', 2, { receipt_reminder_email: true, reminder_date_before_receipt: 3 });
+  const po = create(db, 'purchase.order', { partner_id: 2, order_line: [] });
+  let order = read(po.db, 'purchase.order', po.id);
+  assert.equal(order.receipt_reminder_email, true);
+  assert.equal(order.reminder_date_before_receipt, 3);
+  const other = create(po.db, 'purchase.order', { partner_id: 3, order_line: [] });
+  assert.equal(read(other.db, 'purchase.order', other.id).receipt_reminder_email, false);
+  assert.deepEqual(models['purchase.order'].onchange({ ...order, partner_id: 3 }, 'partner_id', po.db).receipt_reminder_email, false);
+
+  const fields = models['purchase.order'].fields;
+  assert.equal(fields.receipt_reminder_email.hideWhen(order, po.db), false);
+  const off = updateSettings(po.db, { group_send_reminder: false });
+  assert.equal(fields.receipt_reminder_email.hideWhen(order, off), true);
+  assert.equal(models['res.partner'].fields.receipt_reminder_email.hideWhen(read(off, 'res.partner', 2), off), true);
+  const synced = applyDiff(po.db, diffDb(po.db, off), ADMIN);
+  assert.equal(synced.settings.group_send_reminder, false, 'the setting is kept on the server');
+  db = sync(po.db, off, CLERK);
+  assert.notEqual(db.settings.group_send_reminder, false, 'only administrators change it');
+});
