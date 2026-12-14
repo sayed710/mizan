@@ -27,13 +27,23 @@ export function approvalThreshold(db, order) {
 export function approvalAllowed(db, order, user = currentActor()) {
   if ((company(db, order)?.po_double_validation ?? 'one_step') !== 'two_step') return true;
   if (isPurchaseManager(user)) return true;
-  const total = Number(base().fields.amount_total.compute(order, db)) || 0;
-  return total < approvalThreshold(db, order);
+  // An order whose total cannot be computed (no usable currency) is not taken as free: it waits for a manager.
+  const total = base().fields.amount_total.compute(order, db);
+  if (total == null || !Number.isFinite(Number(total))) return false;
+  return Number(total) < approvalThreshold(db, order);
 }
 
 const APPROVAL_ERROR = 'Only a purchase manager can approve this purchase order.';
 const UNLOCK_ERROR = 'Only a purchase manager can unlock this purchase order.';
+const LOCKED_ERROR = 'Locked Purchase Orders cannot be modified.';
+const VENDOR_ERROR = 'The vendor of a confirmed or cancelled purchase order cannot change.';
+const TAXES_ERROR = 'The taxes of a confirmed or cancelled purchase order cannot change.';
+const DATE_APPROVE_ERROR = 'The order date is set when the purchase order is confirmed.';
+const AUTO_LOCK_ERROR = 'This company locks purchase orders when they are confirmed.';
 const confirmed = (state) => state === 'purchase';
+/** Line fields that snapshot the chosen taxes: hidden on the form, so the generic lock does not compare them. */
+const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
+const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
 
 const base = () => billControlModels['purchase.order'];
 const button = (label) => base().form.buttons.find((b) => b.label === label);
@@ -43,7 +53,12 @@ const button = (label) => base().form.buttons.find((b) => b.label === label);
  * approval is confirmed the same way: the base button accepts only quotations, so it is handed the order as one.
  */
 function approve(db, r) {
-  return button('Confirm Order').run(db, { ...r, state: r.state === 'to approve' ? 'sent' : r.state });
+  const tender = r.state === 'to approve' && r.alternative_chosen && r.requisition_id;
+  const others = tender ? search(db, 'purchase.order').filter((p) => p.requisition_id === r.requisition_id && p.id !== r.id) : [];
+  if (others.some((p) => confirmed(p.state))) throw new Error('An alternative has already been chosen');
+  const out = button('Confirm Order').run(db, { ...r, state: r.state === 'to approve' ? 'sent' : r.state });
+  // A tender quotation chosen by a buyer waited for approval with its alternatives open; they are cancelled now.
+  return { ...out, db: others.filter((p) => ['draft', 'sent'].includes(p.state)).reduce((next, p) => write(next, 'purchase.order', p.id, { state: 'cancel' }), out.db) };
 }
 
 /** Confirm Order: approve at once when allowed, otherwise check the order exactly as a confirmation would and wait for a manager. */
@@ -54,13 +69,21 @@ function confirm(db, r) {
   return { db: write(db, 'purchase.order', r.id, { state: 'to approve' }) };
 }
 
+/** Choose Alternative goes through the same approval as Confirm Order; the alternatives stay open until it is approved. */
+function chooseAlternative(db, r) {
+  if (approvalAllowed(db, r)) return button('Choose Alternative').run(db, r);
+  button('Choose Alternative').run(db, r); // dry run: tender and agreement checks
+  return { db: write(db, 'purchase.order', r.id, { state: 'to approve', alternative_chosen: true }) };
+}
+
 /** Vendor Reference on the bill, as Odoo 17/18 copied partner_ref into the bill's reference. */
 function createBill(db, r) {
   const before = new Set((db.records['account.move'] ?? []).map((m) => m.id));
   const out = button('Create Bill').run(db, r);
   const order = read(out.db, 'purchase.order', r.id);
   if (!order?.partner_ref) return out;
-  const bills = search(out.db, 'account.move').filter((m) => !before.has(m.id) && m.purchase_id === r.id && !m.ref);
+  // The bill is made in the order's company, which may not be the active one: look in every company.
+  const bills = (out.db.records['account.move'] ?? []).filter((m) => !before.has(m.id) && m.purchase_id === r.id && !m.ref);
   return { ...out, db: bills.reduce((next, m) => write(next, 'account.move', m.id, { ref: order.partner_ref }), out.db) };
 }
 
@@ -71,8 +94,8 @@ function cancel(db, r) {
 
 
 /** Header fields Odoo keeps editable on a confirmed order until it is locked (lines stay with the receipt). */
-const unlockedOnConfirmed = (r) => (confirmed(r?.state) && !r.locked
-  ? ['partner_ref', 'date_planned', 'user_id', 'priority', 'incoterm_id', 'incoterm_location', ...(r.invoice_status === 'invoiced' ? [] : ['payment_term_id', 'fiscal_position_id'])]
+const unlockedOnConfirmed = (r, db) => (confirmed(r?.state) && !r.locked
+  ? ['partner_ref', 'date_planned', 'user_id', 'priority', 'incoterm_id', 'incoterm_location', ...(base().fields.invoice_status.compute(r, db) === 'invoiced' ? [] : ['payment_term_id', 'fiscal_position_id'])]
   : []);
 
 export const purchaseOrderControlModels = {
@@ -91,6 +114,7 @@ export const purchaseOrderControlModels = {
         priority: { type: 'selection', label: 'Priority', options: [['0', 'Normal'], ['1', 'Urgent']] },
         locked: { type: 'boolean', label: 'Locked', readonly: true, copy: false, tracking: true, help: 'Locked Purchase Orders cannot be modified.' },
         acknowledged: { type: 'boolean', label: 'Acknowledged', readonly: true, copy: false, tracking: true, help: 'It indicates that the vendor has acknowledged the receipt of the purchase order.' },
+        alternative_chosen: { type: 'boolean', label: 'Chosen Alternative', readonly: true, hidden: true, copy: false },
       },
       defaults: (...args) => ({ ...purchase.defaults?.(...args), priority: '0', locked: false, acknowledged: false }),
       createDefaults: (db, vals) => {
@@ -101,11 +125,27 @@ export const purchaseOrderControlModels = {
       guard: (db, before, r, ctx, vals) => {
         const own = purchase.guard?.(db, before, r, ctx, vals);
         if (own) return own;
-        if (!ctx || ctx.isAdmin !== false) return null;
+        if (!ctx) return null;
+        // On the server (sync), a confirmation carries what button_approve writes: its date and the company's lock.
+        if (before && confirmed(r.state) && !confirmed(before.state)) {
+          if (!r.date_approve || r.date_approve === (before.date_approve ?? null)) return DATE_APPROVE_ERROR;
+          if (lockConfirmedPo(db, r) && !r.locked) return AUTO_LOCK_ERROR;
+        }
+        if (ctx.isAdmin !== false) return null;
         if (confirmed(r.state) && !confirmed(before?.state) && !approvalAllowed(db, r, ctx)) return APPROVAL_ERROR;
-        if (before?.locked && !r.locked) return UNLOCK_ERROR;
+        if (!before) return null;
+        if (before.locked && !r.locked) return UNLOCK_ERROR;
+        // A locked order changes state only once a manager unlocks it (Odoo's button_cancel refuses locked orders).
+        if (before.locked && r.state !== before.state) return r.state === 'cancel' ? `Unable to cancel purchase order(s): ${before.name}. You must first unlock them.` : LOCKED_ERROR;
+        if (!(confirmed(r.state) && !confirmed(before.state)) && (r.date_approve ?? null) !== (before.date_approve ?? null)) return DATE_APPROVE_ERROR;
+        // The vendor is read-only on confirmed and cancelled orders (Odoo's view rule), so the generic lock skips it.
+        if (['purchase', 'cancel'].includes(before.state) && r.partner_id !== before.partner_id) return VENDOR_ERROR;
+        // Mizan keeps a confirmed order's lines as approved and received; their hidden tax snapshot is part of them.
+        if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot(r.order_line))) return TAXES_ERROR;
         return null;
       },
+      // A confirmation also sends the vendor and lines it was made from, so it is refused if someone changed them since.
+      syncPinnedFields: (before, after) => (confirmed(after?.state) && !confirmed(before?.state) ? ['partner_id', 'currency_id', 'company_id', 'dropship_partner_id', 'order_line'] : []),
       // Odoo's button_approve: the confirmation date, and the lock when the company locks confirmed orders.
       onWrite: (db, after, before, vals) => {
         let next = purchase.onWrite?.(db, after, before, vals) ?? db;
@@ -125,7 +165,7 @@ export const purchaseOrderControlModels = {
         ...purchase.form,
         // A confirmed order keeps its lines (the receipt was made from them); its header stays editable until it is locked.
         lockedWhen: (r, db) => (purchase.form.lockedWhen(r, db) && r.state !== 'to approve') || Boolean(r.locked),
-        unlockedFields: (r) => unlockedOnConfirmed(r),
+        unlockedFields: (r, db) => unlockedOnConfirmed(r, db),
         statusbarHide: [...(purchase.form.statusbarHide ?? []), 'to approve'],
         ribbon: (r) => purchase.form.ribbon?.(r) ?? (r.locked ? 'Locked' : null),
         groups: [
@@ -139,8 +179,11 @@ export const purchaseOrderControlModels = {
                 { label: 'Approve Order', primary: true, admin: true, when: (r) => r.state === 'to approve' && isPurchaseManager(), run: approve }];
             }
             if (b.label === 'Create Bill') return [{ ...b, run: createBill }];
+            if (b.label === 'Choose Alternative') return [{ ...b, run: chooseAlternative }];
             if (b.label === 'Cancel') {
               return [{ ...b, when: (r, db) => b.when(r, db) && !r.locked, run: cancel },
+                // Odoo's button_draft writes only the state: the previous Order Date and the vendor's acknowledgement stay
+                // (Odoo 20 keeps acknowledged on reconfirmation too; button_approve then writes a new date_approve).
                 { label: 'Set to Draft', when: (r) => r.state === 'cancel', run: (db, r) => ({ db: write(db, 'purchase.order', r.id, { state: 'draft' }) }) }];
             }
             return [b];

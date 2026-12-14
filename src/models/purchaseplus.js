@@ -7,6 +7,8 @@ import { vendorPrice } from './routes.js';
 export { vendorPrice };
 
 const draft = (r) => ['draft', 'sent'].includes(r.state);
+// Quotations that still block closing an agreement: drafts and those waiting for approval (Odoo's action_done).
+const unresolved = (r) => ['draft', 'sent', 'to approve'].includes(r.state);
 const orders = (db, id) => search(db, 'purchase.order').filter((p) => p.requisition_id === id);
 const agreement = (db, id) => {
   const r = read(db, 'purchase.requisition', id);
@@ -117,14 +119,14 @@ export function chooseAlternative(db, poId) {
 export function closeRequisition(db, id, { force = false } = {}) {
   const r = agreement(db, id);
   if (r.state !== 'ongoing') throw new Error('Only ongoing agreements can be closed');
-  if (!force && r.type === 'blanket' && orders(db, id).some(draft)) throw new Error('Resolve draft quotations before closing the blanket order');
+  if (!force && r.type === 'blanket' && orders(db, id).some(unresolved)) throw new Error('Resolve draft quotations before closing the blanket order');
   return write(db, 'purchase.requisition', id, { state: 'done' });
 }
 
 /** Close ongoing agreements strictly past their end date. */
 export function blanketExpiryCheck(db, date = today()) {
   return search(db, 'purchase.requisition').filter((r) => r.type === 'blanket' && r.state === 'ongoing' && r.date_end && r.date_end < date)
-    .reduce((next, r) => closeRequisition(orders(next, r.id).filter(draft)
+    .reduce((next, r) => closeRequisition(orders(next, r.id).filter(unresolved)
       .reduce((acc, p) => write(acc, 'purchase.order', p.id, { state: 'cancel' }), next), r.id), db);
 }
 

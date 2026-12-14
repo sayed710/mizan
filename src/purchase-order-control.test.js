@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, matches, read, search, write } from './orm.js';
+import { create, matches, read, search, setActiveCompany, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { setActor } from './models/actor.js';
 import { approvalAllowed, approvalThreshold, lockConfirmedPo } from './models/purchase-order-control.js';
 import { duplicateValues } from './duplicate.js';
+import { blanketExpiryCheck, closeRequisition, newQuotationFromRequisition } from './models/purchaseplus.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -195,4 +196,167 @@ test('only administrators change the purchase approval and lock settings', () =>
   assert.equal(read(sync(db, write(db, 'res.company', company.id, { po_lock: 'lock' }), ADMIN), 'res.company', company.id).po_lock, 'lock');
   assert.throws(() => write(db, 'res.company', company.id, { po_double_validation_amount: -1 }), /zero or more/);
   assert.throws(() => write(db, 'res.company', company.id, { po_lock: 'never' }), /valid purchase order modification/);
+});
+
+// Review fixes (PR #410): what the server enforces on purchase orders that arrive through sync.
+const strip = (db, id, vals) => ({ ...db, records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((r) => (r.id === id ? { ...r, ...vals } : r)) } });
+
+test('sync: a confirmation must carry its order date and, when the company locks orders, the lock', () => {
+  let { start, db, po } = setup({ po_lock: 'lock' });
+  const base = sync(start, db, ADMIN);
+  const confirmed = asClerk(() => run(base, 'purchase.order', po, 'Confirm Order'));
+  assert.ok(read(confirmed, 'purchase.order', po).date_approve);
+  assert.throws(() => sync(base, strip(confirmed, po, { date_approve: null })), /order date is set when the purchase order is confirmed/);
+  assert.throws(() => sync(base, strip(confirmed, po, { locked: false })), /locks purchase orders when they are confirmed/);
+  assert.throws(() => sync(base, strip(confirmed, po, { date_approve: null, locked: false }), ADMIN), /order date is set/);
+  db = sync(base, confirmed);
+  assert.equal(read(db, 'purchase.order', po).locked, true);
+  // The date stays what the confirmation wrote: a buyer cannot rewrite it later.
+  assert.throws(() => sync(db, strip(db, po, { date_approve: '2020-01-01T00:00:00.000Z' })), /order date is set/);
+});
+
+test('sync: a buyer cannot cancel or reopen a locked order; receipts and acknowledgement still go through', () => {
+  let { start, db, po } = setup({ po_lock: 'lock' });
+  let base = sync(start, db, ADMIN);
+  base = db = sync(base, run(base, 'purchase.order', po, 'Confirm Order'), ADMIN);
+  assert.throws(() => sync(base, strip(db, po, { state: 'cancel' })), /Unable to cancel purchase order\(s\): P\d+\. You must first unlock them\./);
+  assert.throws(() => sync(base, strip(db, po, { state: 'draft' })), /Locked Purchase Orders cannot be modified/);
+  db = asClerk(() => run(db, 'purchase.order', po, 'Acknowledge'));
+  base = db = sync(base, db);
+  const picking = receipts(db, po)[0];
+  db = run(db, 'stock.picking', picking.id, 'Validate');
+  base = db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', po).order_line[0].qty_delivered, 10);
+  db = run(db, 'purchase.order', po, 'Create Bill');
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', po).order_line[0].qty_invoiced, 10);
+  assert.equal(read(db, 'purchase.order', po).state, 'purchase');
+});
+
+test('sync: a buyer cannot replace the vendor of a confirmed order, locked or not', () => {
+  for (const settings of [{}, { po_lock: 'lock' }]) {
+    let { start, db, po } = setup(settings);
+    let base = sync(start, db, ADMIN);
+    base = db = sync(base, run(base, 'purchase.order', po, 'Confirm Order'), ADMIN);
+    assert.equal(models['purchase.order'].fields.partner_id.readonly(read(db, 'purchase.order', po)), true);
+    assert.throws(() => sync(base, strip(db, po, { partner_id: 4 })), /vendor of a confirmed or cancelled purchase order cannot change/);
+    assert.equal(read(sync(base, strip(db, po, { partner_id: 4 }), ADMIN), 'purchase.order', po).partner_id, 4, 'an administrator may correct it');
+  }
+});
+
+test('sync: a manager approval made before a buyer changed the lines is refused, not merged', () => {
+  let { start, db, po } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const base = sync(start, db, ADMIN);
+  const waiting = sync(base, asClerk(() => run(base, 'purchase.order', po, 'Confirm Order')));
+  // The manager opens the waiting order and approves it; meanwhile the buyer raises the quantity.
+  const approved = run(waiting, 'purchase.order', po, 'Approve Order');
+  const order = read(waiting, 'purchase.order', po);
+  const edited = sync(waiting, write(waiting, 'purchase.order', po, { order_line: order.order_line.map((l) => ({ ...l, qty: 50 })) }));
+  assert.throws(() => applyDiff(edited, diffDb(waiting, approved), ADMIN), /was changed by someone else \(order_line\)/);
+  assert.equal(read(edited, 'purchase.order', po).state, 'to approve');
+  assert.equal(receipts(edited, po).length, 0);
+  // Approving the current order works.
+  const after = sync(edited, run(edited, 'purchase.order', po, 'Approve Order'), ADMIN);
+  assert.equal(read(after, 'purchase.order', po).state, 'purchase');
+  assert.equal(receipts(after, po)[0].move_ids[0].qty, 50);
+});
+
+test('sync: the tax snapshot of a confirmed order line cannot change', () => {
+  let { start, db, po } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 1000 });
+  let base = sync(start, db, ADMIN);
+  base = db = sync(base, asClerk(() => run(base, 'purchase.order', po, 'Confirm Order')));
+  assert.equal(read(db, 'purchase.order', po).state, 'purchase');
+  const lines = read(db, 'purchase.order', po).order_line;
+  assert.throws(() => sync(base, strip(db, po, { order_line: lines.map((l) => ({ ...l, tax: 50, tax_type: 'percent' })) })), /taxes of a confirmed or cancelled purchase order cannot change/);
+  assert.equal(models['purchase.order'].fields.amount_total.compute(read(db, 'purchase.order', po), db), 400);
+});
+
+test('two-step approval: an order whose total cannot be computed waits for a manager', () => {
+  const db = write(seed(), 'res.company', 1, { po_double_validation: 'two_step', po_double_validation_amount: 100, currency_id: null });
+  const order = { company_id: 1, date_order: '2026-01-01', state: 'draft', order_line: [{ qty: 1, price_unit: 6000, tax: 0 }] };
+  assert.equal(models['purchase.order'].fields.amount_total.compute(order, db), null);
+  assert.equal(approvalAllowed(db, order, CLERK), false);
+  assert.equal(approvalAllowed(db, order, ADMIN), true);
+});
+
+test('tender: a buyer choosing an alternative above the amount sends it to approval; the manager approval cancels the others', () => {
+  let { start, db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 300 });
+  const tender = create(db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: product, product_qty: 10, price_unit: 40 }] });
+  db = run(tender.db, 'purchase.requisition', tender.id, 'Confirm');
+  const a = newQuotationFromRequisition(db, tender.id, { partnerId: 2 });
+  const b = newQuotationFromRequisition(a.db, tender.id, { partnerId: 4 });
+  const base = sync(start, b.db, ADMIN);
+  db = asClerk(() => run(base, 'purchase.order', a.id, 'Choose Alternative'));
+  assert.equal(read(db, 'purchase.order', a.id).state, 'to approve');
+  assert.equal(read(db, 'purchase.order', b.id).state, 'draft', 'the alternative stays open until approval');
+  assert.equal(receipts(db, a.id).length, 0);
+  const waiting = sync(base, db);
+  const approved = sync(waiting, run(waiting, 'purchase.order', a.id, 'Approve Order'), ADMIN);
+  assert.equal(read(approved, 'purchase.order', a.id).state, 'purchase');
+  assert.equal(read(approved, 'purchase.order', b.id).state, 'cancel');
+  assert.equal(receipts(approved, a.id).length, 1);
+  // Under the amount the buyer's choice confirms at once, as before.
+  const cheap = setup({ po_double_validation: 'two_step', po_double_validation_amount: 5000 });
+  const t2 = create(cheap.db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: cheap.product, product_qty: 10, price_unit: 40 }] });
+  let db2 = run(t2.db, 'purchase.requisition', t2.id, 'Confirm');
+  const c = newQuotationFromRequisition(db2, t2.id, { partnerId: 2 });
+  const d = newQuotationFromRequisition(c.db, t2.id, { partnerId: 4 });
+  db2 = asClerk(() => run(d.db, 'purchase.order', c.id, 'Choose Alternative'));
+  assert.equal(read(db2, 'purchase.order', c.id).state, 'purchase');
+  assert.equal(read(db2, 'purchase.order', d.id).state, 'cancel');
+});
+
+test('blanket orders: a quotation waiting for approval blocks closing, and expiry cancels it', () => {
+  let { db, product } = setup({ po_double_validation: 'two_step', po_double_validation_amount: 1 });
+  const blanket = create(db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, date_start: '2026-01-01', date_end: '2026-01-31', line_ids: [{ product_id: product, product_qty: 20, price_unit: 40 }] });
+  db = run(blanket.db, 'purchase.requisition', blanket.id, 'Confirm');
+  const q = newQuotationFromRequisition(db, blanket.id);
+  db = asClerk(() => run(q.db, 'purchase.order', q.id, 'Confirm Order'));
+  assert.equal(read(db, 'purchase.order', q.id).state, 'to approve');
+  assert.throws(() => closeRequisition(db, blanket.id), /Resolve draft quotations/);
+  const expired = blanketExpiryCheck(db, '2026-02-01');
+  assert.equal(read(expired, 'purchase.order', q.id).state, 'cancel');
+  assert.equal(read(expired, 'purchase.requisition', blanket.id).state, 'done');
+});
+
+test('sync: payment terms and fiscal position stay editable on a confirmed order until it is fully billed', () => {
+  let { start, db, po } = setup();
+  let base = sync(start, db, ADMIN);
+  base = db = sync(base, run(base, 'purchase.order', po, 'Confirm Order'), ADMIN);
+  base = db = sync(base, write(db, 'purchase.order', po, { payment_term_id: 2 }));
+  assert.equal(read(db, 'purchase.order', po).payment_term_id, 2);
+  db = run(db, 'stock.picking', receipts(db, po)[0].id, 'Validate');
+  db = run(db, 'purchase.order', po, 'Create Bill');
+  base = db = sync(base, db, ADMIN);
+  assert.equal(models['purchase.order'].fields.invoice_status.compute(read(db, 'purchase.order', po), db), 'invoiced');
+  assert.ok(!models['purchase.order'].form.unlockedFields(read(db, 'purchase.order', po), db).includes('payment_term_id'));
+  assert.throws(() => sync(base, write(db, 'purchase.order', po, { payment_term_id: 3 })), /locked/);
+  assert.throws(() => sync(base, write(db, 'purchase.order', po, { fiscal_position_id: null, payment_term_id: 1 })), /locked/);
+});
+
+test('Set to Draft keeps the order date and acknowledgement, as Odoo 20 button_draft does; reconfirming writes a new date', () => {
+  let { db, po } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = run(db, 'purchase.order', po, 'Acknowledge');
+  db = strip(db, po, { date_approve: '2026-01-01T00:00:00.000Z' });
+  db = run(db, 'purchase.order', po, 'Cancel');
+  db = run(db, 'purchase.order', po, 'Set to Draft');
+  assert.equal(read(db, 'purchase.order', po).date_approve, '2026-01-01T00:00:00.000Z');
+  assert.equal(read(db, 'purchase.order', po).acknowledged, true);
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  assert.notEqual(read(db, 'purchase.order', po).date_approve, '2026-01-01T00:00:00.000Z');
+  assert.equal(read(db, 'purchase.order', po).acknowledged, true);
+});
+
+test('Create Bill copies the vendor reference when the order is not in the active company', () => {
+  let { db, po } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = run(db, 'stock.picking', receipts(db, po)[0].id, 'Validate');
+  setActiveCompany(99);
+  try {
+    db = run(db, 'purchase.order', po, 'Create Bill');
+  } finally { setActiveCompany(null); }
+  const bill = (db.records['account.move'] ?? []).find((m) => m.purchase_id === po && m.move_type === 'in_invoice');
+  assert.equal(bill.company_id, 1);
+  assert.equal(bill.ref, 'SO-4471');
 });
