@@ -4634,6 +4634,7 @@ const ar = {
   'The bank journal is archived': 'دفتر اليومية البنكي مؤرشف',
   'The historical currency rate is unavailable': 'سعر العملة التاريخي غير متاح',
   'Upgrade: could not book bank statement line:': 'ترقية: تعذّر قيد بند كشف الحساب البنكي:',
+  'Upgrade: could not publish the vendor prices of this blanket order:': 'ترقية: تعذّر نشر أسعار المورد لأمر الشراء الشامل هذا:',
   'Account Roots': 'جذور الحسابات',
   'Clear matching': 'مسح المطابقة',
   // Executive Summary (Odoo 20 parity)

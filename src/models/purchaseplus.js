@@ -257,6 +257,15 @@ const afterAgreementSave = (db, r) => {
   return productLinesOf(current).some((l) => Number(l.qty_ordered ?? 0) !== (ordered.get(l.product_id) ?? 0)) ? syncAgreement(next, r.id) : next;
 };
 
+/**
+ * A stored agreement's vendor price rows and ordered quantities, brought in line with its lines exactly as a save does.
+ * The upgrade uses it for blanket orders confirmed before agreements kept vendor price rows.
+ */
+export const refreshAgreementVendorPrices = (db, id) => {
+  const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === id);
+  return r ? afterAgreementSave(db, r) : db;
+};
+
 /** Line rules Odoo checks on save: a section or note has no product, a product line has one. */
 const agreementGuard = (db, before, r) => {
   for (const l of r.line_ids ?? []) {

@@ -2,6 +2,7 @@ import { accountCompanyIds } from './models/account-company.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { analyticRootPlanId, isRootAnalyticPlan, projectPlanId } from './analytic_distribution.js';
 import { purchaseLineId } from './models/purchase-links.js';
+import { refreshAgreementVendorPrices } from './models/purchaseplus.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
 import { ensureOnlinePaymentMethods, ensurePaymentMethods, migratePaymentMethods } from './models/paymentmethod.js';
 import { ensureCountries, countryIdFor, stateIdFor } from './models/country.js';
@@ -3048,6 +3049,33 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
 } });
 MIGRATIONS.push({ version: 106, name: 'uae-emirates', up: ensureCountries });
 MIGRATIONS.push({ version: 107, name: 'followup-levels-and-mail-templates', up: migrateDefaultFollowUpLevels });
+const AGREEMENT_UPGRADE_NOTE = 'Upgrade: could not publish the vendor prices of this blanket order:';
+/**
+ * Agreements are archivable (`active`, true unless set), and an ongoing blanket order publishes one vendor price row per
+ * priced line, which sync now checks on every save. Blanket orders confirmed before those rows existed get them here,
+ * built by the same code as a save (Odoo's purchase_requisition line create), archived ones included, with their
+ * ordered quantities refreshed. Draft, closed, cancelled and tender agreements are left alone. An agreement whose
+ * stored lines fail the save rules keeps its data and gets a note instead.
+ */
+function migratePurchaseAgreementVendorPrices(db) {
+  const agreements = db.records?.['purchase.requisition'];
+  if (!Array.isArray(agreements) || !agreements.length) return db;
+  let next = agreements.some((r) => r.active === undefined)
+    ? { ...db, records: { ...db.records, 'purchase.requisition': agreements.map((r) => (r.active === undefined ? { ...r, active: true } : r)) } }
+    : db;
+  for (const { id } of agreements.filter((r) => r.type === 'blanket' && r.state === 'ongoing')) {
+    const before = next;
+    try {
+      next = refreshAgreementVendorPrices(before, id);
+    } catch (error) {
+      const body = `${AGREEMENT_UPGRADE_NOTE} ${error.message}`;
+      const noted = (before.messages ?? []).some((m) => m.model === 'purchase.requisition' && m.res_id === id && m.body === body);
+      next = noted ? before : postNote(before, 'purchase.requisition', id, body);
+    }
+  }
+  return next;
+}
+MIGRATIONS.push({ version: 108, name: 'purchase-agreement-vendor-prices', up: migratePurchaseAgreementVendorPrices });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
