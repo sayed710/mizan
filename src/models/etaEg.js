@@ -379,25 +379,38 @@ function postedTaxAdjusted(db, move, ctx) {
   if (!move.invoice_cash_rounding_id || lines.some(isRoundingLine)) return false;
   const booked = bookedReceivableDoc(db, move);
   if (booked == null) return false;
+  const options = { discountFactor: ctx.mixed };
+  const movedBy = (rebuiltMove, groups, method) => Math.abs(Math.abs(rawInvoiceTotalDoc(db, rebuiltMove, method, groups, options)) - booked) >= unit / 2;
+  const programming = (err) => err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError;
+  // Today's fiscal position may map together accounts that kept tax rows apart when posted. The accounts the lines
+  // were posted with are tried too, but only when the booked tax rows sit on exactly those accounts, which a position
+  // that already merged them at posting would not leave; they must still reproduce the total and every tax row.
+  const bookedAccounts = lines.filter(isTaxLine).map((l) => Number(l.account_id)).sort((a, b) => a - b).join(',');
+  const postedApart = (method) => {
+    if (move.fiscal_position_id == null) return false;
+    try {
+      const unmapped = { ...move, fiscal_position_id: null };
+      const groups = invoiceTaxGroups(db, unmapped, method, options);
+      if (groups.map((g) => Number(g.account_id)).sort((a, b) => a - b).join(',') !== bookedAccounts) return false;
+      return !movedBy(unmapped, groups, method) && policyReproducesTaxes(move, groups, unit);
+    } catch (err) {
+      // A setting that only the unmapped rebuild needs, such as an account that has since left the company, proves nothing.
+      if (programming(err)) throw err;
+      return false;
+    }
+  };
   const outcomes = new Set();
   for (const method of ['round_per_line', 'round_globally']) {
     try {
-      const options = { discountFactor: ctx.mixed };
-      const movedBy = (groups) => Math.abs(Math.abs(rawInvoiceTotalDoc(db, move, method, groups, options)) - booked) >= unit / 2;
       const current = invoiceTaxGroups(db, move, method, options);
-      if (!movedBy(current) && policyReproducesTaxes(move, current, unit)) return false;
-      // Today's fiscal position may map together accounts that kept tax rows apart when posted, so the accounts the
-      // lines were posted with are tried too; they must still reproduce the booked total and every tax row.
-      if (move.fiscal_position_id != null) {
-        const unmapped = { ...move, fiscal_position_id: null };
-        const posted = invoiceTaxGroups(db, unmapped, method, options);
-        if (Math.abs(Math.abs(rawInvoiceTotalDoc(db, unmapped, method, posted, options)) - booked) < unit / 2 && policyReproducesTaxes(move, posted, unit)) return false;
-      }
-      outcomes.add(movedBy(current));
+      const moved = movedBy(move, current, method);
+      if (!moved && policyReproducesTaxes(move, current, unit)) return false;
+      outcomes.add(moved);
     } catch (err) {
-      if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) throw err;
+      if (programming(err)) throw err;
       outcomes.add(null);
     }
+    if (postedApart(method)) return false;
   }
   return outcomes.size === 1 ? [...outcomes][0] : null;
 }

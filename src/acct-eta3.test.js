@@ -784,3 +784,52 @@ test('ETA 22ad: an older entry whose tax accounts a fiscal position now maps tog
   const mapped = { ...legacy, records: { ...legacy.records, 'account.move': legacy.records['account.move'].map((m) => (m.id !== id ? m : { ...m, fiscal_position_id: position })) } };
   assert.deepEqual(buildEta(mapped, read(mapped, 'account.move', id)).errors, []);
 });
+
+/** A copy of the VAT account, and a fiscal position that maps it onto the VAT account. */
+function mergedVatAccounts(ctx) {
+  const vatAccount = read(ctx.db, 'account.tax', ctx.tax('sale', 'VAT 14%')).invoice_repartition_line_ids.find((row) => row.repartition_type === 'tax').account_id;
+  const { id: _id, code, name, ...fields } = read(ctx.db, 'account.account', vatAccount);
+  const source = ctx.make('account.account', { ...fields, code: `${code}8`, name: `${name} (branch)` });
+  const position = ctx.make('account.fiscal.position', { name: 'Branch VAT', company_id: ctx.co, account_ids: [{ account_src_id: source, account_dest_id: vatAccount }] });
+  return { vatAccount, source, position };
+}
+
+test('ETA 22ae: an older entry whose fiscal position merged the tax accounts at posting is not rebuilt apart', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const { source, position } = mergedVatAccounts(ctx);
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const tax = read(ctx.db, 'account.tax', vat);
+  const onSource = (rows) => rows.map((row) => (row.repartition_type === 'tax' ? { ...row, account_id: source } : row));
+  // The 0.01 line was taken while the VAT still booked to the branch account, so its snapshot keeps that account.
+  ctx.db = write(ctx.db, 'account.tax', vat, { invoice_repartition_line_ids: onSource(tax.invoice_repartition_line_ids), refund_repartition_line_ids: onSource(tax.refund_repartition_line_ids) });
+  const branch = plainLine(ctx, 0.01, [vat]);
+  ctx.db = write(ctx.db, 'account.tax', vat, { invoice_repartition_line_ids: tax.invoice_repartition_line_ids, refund_repartition_line_ids: tax.refund_repartition_line_ids });
+  // With a 2% mixed discount the VAT mapped together is 137.23, and the cash rounding takes 1137.41 down to 1137.40
+  // through it. That leaves 137.22, which is what the two accounts apart would give, the branch one rounding to nothing.
+  const fiveCts = [0, 1, 2].map(() => ({ prepared: plainLine(ctx, 0.05, [vat]) }));
+  const down = roundingMethod(ctx, { rounding: 0.05, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: branch }, { prepared: plainLine(ctx, 1000.02, [vat]) }, ...fiveCts], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: down, fiscal_position_id: position });
+  assert.equal(receivableOf(ctx.db, id), 1137.4);
+  assert.deepEqual(read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_id === vat && !l.tax_zero && !l.tax_grid_base).map((l) => l.credit), [137.22]);
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes(ADJUSTED));
+  const legacy = withLines(ctx.db, id, unrecorded);
+  assert.ok(buildEta(legacy, read(legacy, 'account.move', id)).errors.includes(ADJUSTED));
+});
+
+test('ETA 22af: an older split tax files unchanged when the account its fiscal position maps from has left the company', () => {
+  const ctx = egSetup();
+  const { vatAccount, source, position } = mergedVatAccounts(ctx);
+  const { id: _account, code, name, ...fields } = read(ctx.db, 'account.account', vatAccount);
+  const other = ctx.make('account.account', { ...fields, code: `${code}7`, name: `${name} (other)` });
+  const { id: _id, ...vat } = read(ctx.db, 'account.tax', ctx.tax('sale', 'VAT 14%'));
+  // The two rows share a name, tags and flag, so only their accounts kept them apart, one through the fiscal position.
+  const rows = [{ repartition_type: 'base', factor_percent: 100, tag_ids: [] }, { repartition_type: 'tax', factor_percent: 70, account_id: source, tag_ids: [], use_in_tax_closing: true }, { repartition_type: 'tax', factor_percent: 30, account_id: other, tag_ids: [], use_in_tax_closing: true }];
+  const split = ctx.make('account.tax', { ...vat, name: 'VAT 14% split', invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: plainLine(ctx, 1000, [split]) }], { invoice_cash_rounding_id: cents, fiscal_position_id: position });
+  assert.deepEqual(read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_id === split).map((l) => [l.account_id === other, l.credit]), [[false, 98], [true, 42]]);
+  const legacy = withLines(ctx.db, id, unrecorded);
+  const moved = { ...legacy, records: { ...legacy.records, 'account.account': legacy.records['account.account'].map((a) => (a.id !== source ? a : { ...a, company_id: ctx.co + 1000, company_ids: [ctx.co + 1000] })) } };
+  assert.deepEqual(buildEta(moved, read(moved, 'account.move', id)).errors, []);
+});
