@@ -1078,3 +1078,44 @@ test('QODO R3-5: an earning end before the current period (revised schedule) doe
   };
   assert.equal(partialDepreciationCents(asset, '2027-01-15'), Math.round(10000 * 15 / 31));
 });
+
+test('QODO R4-1: a paused asset whose locked pause accrual lands on a pending installment date disposes and syncs', () => {
+  const asset = monthlyAsset(seed(), { name: 'Locked Pause On Board Date', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  db = write(db, 'res.company', 1, { lock_date: '2026-05-31' });
+  const pendingJune = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-06-30');
+  assert.ok(pendingJune && !pendingJune.posted);
+  const disposed = disposeAsset(db, read(db, 'account.asset', asset.id), { date: '2026-06-30', lossAccountId: asset.lossAcc });
+  const after = read(synced(db, disposed), 'account.asset', asset.id);
+  const partial = after.depreciation_ids.find((l) => l.date === '2026-06-30');
+  assert.ok(partial?.posted && partial.amount > 0);
+  assert.equal(after.depreciation_ids.filter((l) => l.date === '2026-06-30').length, 1);
+  assert.equal(Math.round(partial.amount * 100), partialDepreciationCents(read(db, 'account.asset', asset.id), '2026-06-30'));
+});
+
+test('QODO R4-2: a second pause cannot start before the previous resume, locally or by a direct write', () => {
+  const asset = monthlyAsset(seed(), { name: 'Backdated Pause', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-10');
+  db = resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-20');
+  assert.throws(() => pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'), /Pause date cannot precede the last resume date/);
+  assert.throws(() => write(db, 'account.asset', asset.id, { state: 'paused', pause_date: '2026-05-15' }), /Pause date cannot precede the last resume date/);
+  // Pausing again on the resume day shares no paused days and is allowed.
+  db = pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-20');
+  db = resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-25');
+  assert.deepEqual(read(db, 'account.asset', asset.id).pause_intervals, [{ from: '2026-05-10', to: '2026-05-20' }, { from: '2026-05-20', to: '2026-05-25' }]);
+});
+
+test('QODO R4-3: a resume written without shifting the board is rejected locally and through sync, a real resume still syncs', () => {
+  const asset = monthlyAsset(seed(), { name: 'Stale Resume', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  const forged = { state: 'open', pause_date: null, pause_intervals: [{ from: '2026-05-15', to: '2026-05-28' }] };
+  assert.throws(() => write(db, 'account.asset', asset.id, forged), /Pause history changes only by resuming the asset/);
+  assert.throws(() => write(db, 'account.asset', asset.id, { state: 'open' }), /Pause history changes only by resuming the asset/);
+  const tampered = { ...db, records: { ...db.records, 'account.asset': db.records['account.asset'].map((a) => (a.id === asset.id ? { ...a, ...forged } : a)) } };
+  assert.throws(() => synced(db, tampered));
+  const resumed = synced(db, resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-28'));
+  assert.equal(read(resumed, 'account.asset', asset.id).state, 'open');
+});

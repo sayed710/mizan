@@ -111,11 +111,15 @@ function generatedAssetMove(seen, original, move, changed) {
   // A paused asset's partial line is dated at its pause date (the disposal date when that is locked), others at the disposal date.
   const partialDate = isPausedPartialDisposal ? partialBookingDate(original, before, cutoffDate) : cutoffDate;
   if (extraDates.length > 1 || (extraDates.length === 1 && (!isDisposal || extraDates[0] !== partialDate))) return false;
+  // A locked pause accrual moves to the disposal date; on a pending installment's date it takes that installment's place.
+  const replacedLine = isPausedPartialDisposal && !extraDates.length && partialDate === cutoffDate ? beforeLines.get(partialDate) : null;
+  const partialReplaces = Boolean(replacedLine && !replacedLine.posted && !replacedLine.move_id && partialDate > before.pause_date);
 
   const dueCutoff = isPausedPartialDisposal && before.pause_date < cutoffDate ? before.pause_date : cutoffDate;
   let linkedMoveCount = 0;
   for (const [date, previous] of beforeLines) {
     const current = afterLines.get(date);
+    if (partialReplaces && date === partialDate) continue;
     if (!current) {
       if (!allowDroppedFuture || previous.posted || previous.move_id || date <= dueCutoff) return false;
       continue;
@@ -129,7 +133,7 @@ function generatedAssetMove(seen, original, move, changed) {
       || !depreciationMoveMatches(seen, asset, current, linkedMove)) return false;
     if (current.move_id === move.id) linkedMoveCount++;
   }
-  if (extraDates.length === 1) {
+  if (extraDates.length === 1 || partialReplaces) {
     const afterDueLines = (before.depreciation_ids ?? []).map((entry) => (
       !entry.posted && !isPausedPartialDisposal && entry.date <= cutoffDate ? { ...entry, posted: true } : entry
     ));

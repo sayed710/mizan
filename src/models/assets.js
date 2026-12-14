@@ -335,16 +335,22 @@ export function assetSaleInvoiceLineOptions(db, asset, date) {
   }));
 }
 
-/** Pause history feeds disposal accruals, so it only grows by resuming: one pause, from the recorded pause date. */
+/** Pause history feeds disposal accruals, so it only grows by resuming: one pause, from the recorded pause date, with the board the resume computes. */
 function pauseHistoryError(before, asset) {
   const prior = before?.pause_intervals ?? [];
   const next = asset.pause_intervals ?? [];
-  if (JSON.stringify(prior) === JSON.stringify(next)) return null;
+  // A pause shares no days with an earlier one: it starts on or after the last resume.
+  const lastResume = Array.isArray(next) ? next.at(-1)?.to : null;
+  if (asset.state === 'paused' && asset.pause_date && asset.pause_date !== before?.pause_date && lastResume && asset.pause_date < lastResume) {
+    return 'Pause date cannot precede the last resume date';
+  }
+  const resuming = before?.state === 'paused' && Boolean(before.pause_date) && asset.state === 'open';
+  if (!resuming) return JSON.stringify(prior) === JSON.stringify(next) ? null : 'Pause history changes only by resuming the asset';
   const added = Array.isArray(next) ? next.at(-1) : null;
-  const valid = before?.state === 'paused' && asset.state === 'open' && Boolean(before.pause_date)
-    && next.length === prior.length + 1 && JSON.stringify(next.slice(0, -1)) === JSON.stringify(prior)
+  const valid = Array.isArray(prior) && next.length === prior.length + 1 && JSON.stringify(next.slice(0, -1)) === JSON.stringify(prior)
     && added && Object.keys(added).length === 2 && added.from === before.pause_date
-    && validDate(added.to) && added.to >= added.from;
+    && validDate(added.to) && added.to >= added.from && !asset.pause_date
+    && JSON.stringify(asset.depreciation_ids ?? []) === JSON.stringify(resumedValues(before, added.to).depreciation_ids);
   return valid ? null : 'Pause history changes only by resuming the asset';
 }
 
@@ -1890,8 +1896,26 @@ export function pauseAsset(db, asset, date = today(), note = '') {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'open') throw new Error('Only running assets can be paused');
   if ((asset.depreciation_ids ?? []).some((line) => !line.posted && line.date < date)) throw new Error('Post overdue depreciation before pausing the asset');
+  const lastResume = (asset.pause_intervals ?? []).at(-1)?.to;
+  if (lastResume && date < lastResume) throw new Error('Pause date cannot precede the last resume date');
   const next = write(db, 'account.asset', asset.id, { state: 'paused', pause_date: date });
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
+}
+
+/** The values a resume on `date` writes: the pause period is recorded and the remaining periods shift by the paused days. */
+function resumedValues(asset, date) {
+  const days = dayNumber(date) - dayNumber(asset.pause_date);
+  const posted = (asset.depreciation_ids ?? []).filter((line) => line.posted);
+  const pending = (asset.depreciation_ids ?? []).filter((line) => !line.posted);
+  const accumulated = cents(asset.already_depreciated) + postedCents(asset);
+  const dates = pending.map((line) => addDays(line.date, days));
+  // A daily linear schedule earns by active days, which a pause only moves: its installments keep their amounts.
+  const keepAmounts = assetProrataComputation(asset) === 'daily_computation' && (asset.method || 'linear') === 'linear';
+  const board = !pending.length ? [] : keepAmounts
+    ? pending.map((line, index) => ({ ...line, date: dates[index], posted: false, move_id: null }))
+    : depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null }));
+  const pause_intervals = [...(asset.pause_intervals ?? []), { from: asset.pause_date, to: date }];
+  return { state: 'open', pause_date: null, pause_intervals, depreciation_ids: [...posted, ...board] };
 }
 
 /** Shift remaining periods by the paused days; amounts are recomputed, except on daily linear schedules. */
@@ -1904,18 +1928,7 @@ export function resumeAsset(db, asset, date = today(), note = '') {
     return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
   }
   if (date < asset.pause_date) throw new Error('Resume date cannot precede the pause date');
-  const days = dayNumber(date) - dayNumber(asset.pause_date);
-  const posted = (asset.depreciation_ids ?? []).filter((line) => line.posted);
-  const pending = (asset.depreciation_ids ?? []).filter((line) => !line.posted);
-  const accumulated = cents(asset.already_depreciated) + postedCents(asset);
-  const dates = pending.map((line) => addDays(line.date, days));
-  // A daily linear schedule earns by active days, which a pause only moves: its installments keep their amounts.
-  const keepAmounts = assetProrataComputation(asset) === 'daily_computation' && (asset.method || 'linear') === 'linear';
-  const board = !pending.length ? [] : keepAmounts
-    ? pending.map((line, index) => ({ ...line, date: dates[index], posted: false, move_id: null }))
-    : depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null }));
-  const pause_intervals = [...(asset.pause_intervals ?? []), { from: asset.pause_date, to: date }];
-  const next = write(db, 'account.asset', asset.id, { state: 'open', pause_date: null, pause_intervals, depreciation_ids: [...posted, ...board] });
+  const next = write(db, 'account.asset', asset.id, resumedValues(asset, date));
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
