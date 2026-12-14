@@ -17,6 +17,14 @@ export function selectedSeller(db, order, line) {
   return vendorPrice(db, line.product_id, { partnerId: order?.partner_id, qty: Number(line.qty) || 0, date: order?.date_order || today(), currencyId: order?.currency_id ?? null, companyId: order?.company_id ?? null, uomId: line.uom_id ?? null });
 }
 
+/**
+ * Odoo 18+'s technical_price_unit: the last price the line set by itself. A price that differs from it was typed by
+ * the user and survives quantity and unit changes; a line without one (created with its price, or stored before)
+ * counts its price as automatic, as Odoo's create does.
+ */
+export const typedPrice = (line) => line?.technical_price_unit != null && Number(line.price_unit) !== Number(line.technical_price_unit);
+const automatic = (line) => ({ ...line, technical_price_unit: line.price_unit });
+
 /** Odoo 20's line description: the product's purchase description. */
 const purchaseDescription = (db, productId) => {
   const product = read(db, 'product', productId);
@@ -80,18 +88,22 @@ export const purchaseOrderLineModels = {
             name: { type: 'text', label: 'Description' },
             ...rest,
             display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']], help: 'Technical field for UX purpose.' },
+            technical_price_unit: { type: 'float', label: 'Technical Price Unit', hidden: true, readonly: true, help: 'Technical field for price computation' },
           },
           // A product, quantity or unit change prices the line from the vendor's best pricelist line (Odoo's
-          // selected_seller_id); without one the product cost applies, as before.
+          // selected_seller_id); without one the product cost applies, as before. Like Odoo 18+, the last automatic
+          // price is kept in technical_price_unit: once the price differs from it the user typed it, and a quantity or
+          // unit change leaves it alone; picking another product always reprices.
           onchange: (line, key, db, record, opts) => {
             const next = orderLine.onchange(line, key, db, record, opts);
             if (isDisplayLine(next) || !next.product_id || !['product_id', 'qty', 'uom_id'].includes(key)) return next;
+            if (key !== 'product_id' && typedPrice(line)) return { ...next, price_unit: line.price_unit, technical_price_unit: line.technical_price_unit };
             const described = key === 'product_id' ? { ...next, name: purchaseDescription(db, next.product_id) } : next;
             const seller = selectedSeller(db, record, described);
-            if (seller) return { ...described, price_unit: seller.price };
-            // Odoo keeps a hand-typed price unless the vendor has a pricelist for the product.
+            if (seller) return automatic({ ...described, price_unit: seller.price });
+            // Without a matching vendor line the automatic price stays unless the vendor has a pricelist for the product.
             const listed = key !== 'product_id' && search(db, 'product.supplierinfo').some((s) => s.product_id === next.product_id && (!record?.partner_id || s.partner_id === record.partner_id));
-            return listed ? orderLine.onchange(described, 'uom_id', db, record, opts) : described;
+            return automatic(listed ? orderLine.onchange(described, 'uom_id', db, record, opts) : described);
           },
         },
       },

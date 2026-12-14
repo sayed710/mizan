@@ -125,3 +125,67 @@ test('a product purchase warning shows on purchase orders and bills when vendor 
   const [bill] = bills(db, po);
   assert.deepEqual(models['account.move'].form.warnings(bill, db).map((w) => w.message), ['Bulb - Check the socket type']);
 });
+
+test('a typed price survives quantity and unit changes even when a vendor price line matches; a new product reprices', () => {
+  let { db, lamp, bulb } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 10 }).db;
+  const order = { partner_id: 2, date_order: '2026-12-01', company_id: 1, order_line: [] };
+  const onchange = lineDef().onchange;
+  // Picking the product sets an automatic price and remembers it (Odoo's technical_price_unit).
+  let line = onchange({ ...lineDef().newLine(order, db), product_id: lamp, qty: 10 }, 'product_id', db, order);
+  assert.equal(line.price_unit, 35);
+  assert.equal(line.technical_price_unit, 35);
+  // An automatic price still follows the quantity: below the minimum the cost applies, back above it the vendor price.
+  line = onchange({ ...line, qty: 5 }, 'qty', db, order);
+  assert.equal(line.price_unit, 40);
+  line = onchange({ ...line, qty: 12 }, 'qty', db, order);
+  assert.equal(line.price_unit, 35);
+  // The user types 33: quantity changes above and below the vendor minimum keep it (Odoo E035).
+  line = onchange({ ...line, price_unit: 33 }, 'price_unit', db, order);
+  assert.equal(line.technical_price_unit, 35, 'typing a price does not move the automatic one');
+  line = onchange({ ...line, qty: 11 }, 'qty', db, order);
+  assert.equal(line.price_unit, 33);
+  line = onchange({ ...line, qty: 3 }, 'qty', db, order);
+  assert.equal(line.price_unit, 33);
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  assert.equal(onchange({ ...line, uom_id: dozen.id }, 'uom_id', db, order).price_unit, 33, 'a unit change keeps the typed price too');
+  assert.notEqual(onchange({ ...line, price_unit: 35, uom_id: dozen.id }, 'uom_id', db, order).price_unit, 35, 'an automatic price follows the unit');
+  // Another product reprices from scratch and the price is automatic again.
+  line = onchange({ ...line, product_id: bulb }, 'product_id', db, order);
+  assert.equal(line.price_unit, 2);
+  assert.equal(line.technical_price_unit, 2);
+  line = onchange({ ...line, product_id: lamp, qty: 10 }, 'product_id', db, order);
+  assert.equal(line.price_unit, 35);
+  // A line stored without the technical price (created with its price) counts that price as automatic, as Odoo's create.
+  const stored = onchange({ product_id: lamp, qty: 3, price_unit: 35, tax: 0 }, 'qty', db, order);
+  assert.equal(stored.price_unit, 40);
+});
+
+test('a typed price is kept through confirm, receipt, bill and sync replay', () => {
+  let { start, db, po, lamp } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 1 }).db;
+  const order = read(db, 'purchase.order', po);
+  const onchange = lineDef().onchange;
+  const lines = order.order_line.map((l) => {
+    if (l.product_id !== lamp) return l;
+    const priced = onchange({ ...l }, 'product_id', db, order);
+    return onchange({ ...onchange({ ...priced, price_unit: 31 }, 'price_unit', db, order), qty: 12 }, 'qty', db, order);
+  });
+  db = write(db, 'purchase.order', po, { order_line: lines });
+  let base = db = sync(start, db, ADMIN);
+  const typed = read(db, 'purchase.order', po).order_line.find((l) => l.product_id === lamp);
+  assert.deepEqual([typed.price_unit, typed.technical_price_unit, typed.qty], [31, 35, 12], 'the technical price syncs with the line');
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  const receipt = search(db, 'stock.picking').find((p) => p.purchase_id === po);
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  base = db = sync(base, db);
+  const autofill = models['account.move'].onchange({ move_type: 'in_invoice', partner_id: 2, purchase_id: po, invoice_line_ids: [] }, 'purchase_id', db, {});
+  const filled = autofill.invoice_line_ids.find((l) => l.product_id === lamp);
+  assert.equal(filled.price_unit, 31);
+  assert.equal('technical_price_unit' in filled, false, 'the technical price stays on the order line');
+  db = run(db, 'purchase.order', po, 'Create Bill');
+  const [bill] = bills(db, po);
+  assert.equal(bill.invoice_line_ids.find((l) => l.product_id === lamp).price_unit, 31);
+  db = sync(base, db);
+  assert.ok(read(db, 'account.move', bill.id));
+});
