@@ -1327,10 +1327,14 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   );
 }
 
-export function Settings() {
+export function Settings({ leaf } = {}) {
   const db = useDb();
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
+  // An app's Configuration > Settings entry opens the shared page at that app's block (e.g. Purchase: vendor bills).
+  useEffect(() => {
+    if (leaf?.block) document.querySelector(`.settings-block[data-block="${leaf.block}"]`)?.scrollIntoView?.({ block: 'start' });
+  }, [leaf?.block]);
   const company = (db.records['res.company'] ?? []).find((c) => c.id === currentCompany(db).id);
   const total = Object.values(db.records).reduce((s, recs) => s + recs.length, 0);
   // The server keeps company-wide settings for administrators; others see them read-only instead of edits that vanish.

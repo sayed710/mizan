@@ -11,7 +11,7 @@ const MAX_SLICES = SERIES.length - 1;
 export const measuresOf = (model) => [
   ['__count', 'Count'],
   ...Object.entries(models[model]?.fields ?? {})
-    .filter(([, f]) => ['monetary', 'float'].includes(f.type) && !f.hidden && f.groupOperator !== false && f.groupOperator !== null && f.groupOperator !== 'none' && f.measure !== false)
+    .filter(([, f]) => (['monetary', 'float'].includes(f.type) || (f.type === 'integer' && f.measure === true)) && !f.hidden && f.groupOperator !== false && f.groupOperator !== null && f.groupOperator !== 'none' && f.measure !== false)
     .map(([k, f]) => [k, f.label]),
 ];
 

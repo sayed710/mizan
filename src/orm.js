@@ -732,6 +732,13 @@ export function aggregate(records, measure, model = null) {
   if (measure === '__count') return records.length;
   if (model && (models[model]?.fields?.[measure]?.groupOperator === false || models[model]?.fields?.[measure]?.measure === false)) return null;
   if (model && models[model]?.fields?.[measure]?.groupOperator === 'avg') {
+    // `avgWeight`: weight each value by another numeric field (e.g. an average cost by ordered quantity).
+    const weight = models[model].fields[measure].avgWeight;
+    if (weight) {
+      const rows = records.filter((r) => r[measure] != null && r[measure] !== '' && Number.isFinite(Number(r[measure])));
+      const total = rows.reduce((s, r) => s + (Number(r[weight]) || 0), 0);
+      return total ? rows.reduce((s, r) => s + Number(r[measure]) * (Number(r[weight]) || 0), 0) / total : null;
+    }
     const values = records
       .map((r) => r[measure])
       .filter((v) => v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)));
