@@ -84,12 +84,19 @@ export function procure(db, order) {
   return { db: next, stockLines };
 }
 
-/** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
+/**
+ * A product's vendor pricelist lines, of one vendor when given. With `companyId`, only that company's lines, as Odoo's
+ * _get_filtered_supplier for the document's company; a line stored without a company belongs to the main company, as
+ * every Mizan record (orm.js), so the lookup does not depend on the active company of the UI.
+ */
+export const supplierLines = (db, productId, { partnerId = null, companyId = null } = {}) => search(db, 'product.supplierinfo')
+  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && (companyId == null || (s.company_id ?? 1) === companyId));
+
+/** Best vendor pricelist line for a product (of `companyId` when given): valid dates, min quantity, then sequence and price. */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
-    && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
+  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
   if (!info) return null;

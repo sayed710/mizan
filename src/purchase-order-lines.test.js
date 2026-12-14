@@ -348,3 +348,117 @@ test('a shared variant of another company\'s template brings neither its warning
   assert.equal(own.name, 'Beta only', 'the template company still inherits it');
   assert.deepEqual(vendorWarnings(db, { ...order, company_id: beta.id, order_line: [own] }).map((w) => w.message), ['Beta lamp red - Beta warning']);
 });
+
+// Review fixes (PR #412, round 3).
+
+test('blanket quantities count in the agreement unit: 10 dozen do not pass for 10 units, and legacy lines count as units', () => {
+  let { db, start } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const made = create(db, 'product', { name: 'Screw box', type: 'goods', purchase_method: 'receive', cost: 6, uom_id: units.id });
+  const agreement = create(made.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: made.id, product_qty: 24, price_unit: 5 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  let base = db = sync(start, db, ADMIN);
+  const quote = newQuotationFromRequisition(db, agreement.id);
+  db = quote.db;
+  const [legacy] = read(db, 'purchase.order', quote.id).order_line;
+  assert.equal(legacy.uom_id ?? null, null, 'quotations keep the agreement unit implicitly');
+  const order = read(db, 'purchase.order', quote.id);
+  const inDozens = lineDef().onchange({ ...legacy, uom_id: dozen.id, qty: 24 }, 'uom_id', db, order);
+  assert.equal(inDozens.price_unit, 60, 'the agreed unit price per dozen');
+  db = write(db, 'purchase.order', quote.id, { order_line: [inDozens] });
+  assert.throws(() => run(db, 'purchase.order', quote.id, 'Confirm Order'), /Quantity exceeds the blanket order remaining quantity/);
+  db = write(db, 'purchase.order', quote.id, { order_line: [{ ...inDozens, qty: 1.5 }] });
+  db = run(db, 'purchase.order', quote.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => [l.qty_ordered, l.remaining]), [[18, 6]], '1.5 dozen consume 18 units');
+  base = db = sync(base, db);
+  const second = newQuotationFromRequisition(db, agreement.id);
+  db = second.db;
+  assert.equal(read(db, 'purchase.order', second.id).order_line[0].qty, 6);
+  db = run(db, 'purchase.order', second.id, 'Confirm Order');
+  assert.equal(remainingQty(db, agreement.id)[0].remaining, 0);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.requisition', agreement.id).line_ids[0].qty_ordered, 24, 'the server replay keeps the ordered quantity');
+});
+
+test('a price that could not be updated is pending: sending or confirming retries and stores it, or refuses while the rate is missing', () => {
+  let { db, lamp, bulb, start } = setup();
+  const made = create(db, 'res.currency', { name: 'XTS', symbol: 'X', rate_ids: [] });
+  db = create(made.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 9, min_qty: 1, currency_id: made.id }).db;
+  const quote = create(db, 'purchase.order', { partner_id: 2, date_order: '2026-12-01', order_line: [] });
+  db = quote.db;
+  let base = db = sync(start, db, ADMIN);
+  const order = read(db, 'purchase.order', quote.id);
+  const onchange = lineDef().onchange;
+  // A typed bulb price, then the product changes to the lamp, whose vendor price needs the missing rate.
+  const bulbLine = onchange({ ...lineDef().newLine(order, db), product_id: bulb, qty: 2 }, 'product_id', db, order);
+  const typed = onchange({ ...bulbLine, price_unit: 7 }, 'price_unit', db, order);
+  const stale = onchange({ ...typed, product_id: lamp }, 'product_id', db, order);
+  assert.deepEqual([stale.price_unit, stale.price_pending], [7, true], 'the bulb price is kept but no longer counts as typed');
+  db = write(db, 'purchase.order', quote.id, { order_line: [stale] });
+  assert.throws(() => run(db, 'purchase.order', quote.id, 'Confirm Order'), /No XTS exchange rate is configured/);
+  assert.throws(() => write(db, 'purchase.order', quote.id, { state: 'sent' }), /No XTS exchange rate is configured/, 'Send RFQ too');
+  assert.equal(read(db, 'purchase.order', quote.id).state, 'draft');
+
+  // The rate arrives: the form says the price is out of date, and confirming stores the vendor price.
+  db = write(db, 'res.currency', made.id, { rate_ids: [{ date: '2026-01-01', rate: 2 }] });
+  const warnings = models['purchase.order'].form.warnings(read(db, 'purchase.order', quote.id), db).map((w) => w.message);
+  assert.deepEqual(warnings, ['Some unit prices are out of date: they are updated when the RFQ is sent or the order is confirmed']);
+  db = run(db, 'purchase.order', quote.id, 'Confirm Order');
+  const [line] = read(db, 'purchase.order', quote.id).order_line;
+  assert.deepEqual([read(db, 'purchase.order', quote.id).state, line.price_unit, line.technical_price_unit, line.price_pending], ['purchase', 4.5, 4.5, undefined]);
+  const [receipt] = search(db, 'stock.picking').filter((p) => p.purchase_id === quote.id);
+  assert.deepEqual(receipt.move_ids.map((m) => m.product_id), [lamp]);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', quote.id).order_line[0].price_unit, 4.5, 'the server replay keeps the stored price');
+
+  // Typing a price settles a pending line; a chosen tender alternative is refused while its price is pending.
+  assert.equal(onchange({ ...stale, price_unit: 7 }, 'price_unit', db, order).price_pending, undefined);
+  let other = setup();
+  const xts = create(other.db, 'res.currency', { name: 'XTS', symbol: 'X', rate_ids: [] });
+  other.db = create(xts.db, 'product.supplierinfo', { partner_id: 2, product_id: other.lamp, price: 9, min_qty: 1, currency_id: xts.id }).db;
+  const tender = create(other.db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: other.lamp, product_qty: 4 }] });
+  other.db = confirmRequisition(tender.db, tender.id);
+  const alt = create(other.db, 'purchase.order', { partner_id: 2, requisition_id: tender.id, order_line: [{ ...stale, product_id: other.lamp }] });
+  assert.throws(() => run(alt.db, 'purchase.order', alt.id, 'Choose Alternative'), /No XTS exchange rate is configured/);
+  assert.throws(() => chooseAlternative(alt.db, alt.id), /No XTS exchange rate is configured/, 'the shared confirmation path refuses it too');
+});
+
+test('vendor pricelists and blanket agreements of another company never price an order', () => {
+  let { db, lamp } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = create(beta.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 35, min_qty: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 20, min_qty: 1, company_id: beta.id }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: lamp, price: 15, min_qty: 1, company_id: beta.id }).db;
+  const onchange = lineDef().onchange;
+  const draft = { partner_id: 2, state: 'draft', date_order: '2026-12-01', company_id: 1, order_line: [] };
+  const line = onchange({ ...lineDef().newLine(draft, db), product_id: lamp, qty: 2 }, 'product_id', db, draft);
+  assert.equal(line.price_unit, 35, 'only the order company\'s pricelist, both being present');
+  assert.equal(onchange({ ...lineDef().newLine(draft, db), product_id: lamp, qty: 2 }, 'product_id', db, { ...draft, company_id: beta.id }).price_unit, 20);
+  const moved = models['purchase.order'].onchange({ ...draft, company_id: beta.id, order_line: [line] }, 'company_id', db, {}).order_line;
+  assert.equal(moved[0].price_unit, 20, 'changing the company reprices from its own pricelist');
+  // Vendor 3 has a pricelist in Beta only: in company 1 a quantity change keeps the price, as for an unlisted vendor.
+  const kept = { ...line, price_unit: 50, technical_price_unit: 50 };
+  assert.equal(onchange({ ...kept, qty: 3 }, 'qty', db, { ...draft, partner_id: 3 }).price_unit, 50);
+
+  // A Beta blanket agreement is not offered to, does not price and cannot be saved on a company 1 quotation.
+  const agreement = create(db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, company_id: beta.id, line_ids: [{ product_id: lamp, product_qty: 100, price_unit: 25 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  const field = models['purchase.order'].fields.requisition_id;
+  assert.equal(field.domain(read(db, 'purchase.requisition', agreement.id), draft, db), false);
+  assert.equal(field.domain(read(db, 'purchase.requisition', agreement.id), { ...draft, company_id: beta.id }, db), true);
+  const linked = { ...draft, requisition_id: agreement.id };
+  assert.equal(onchange({ ...line, qty: 4 }, 'qty', db, linked).price_unit, 35, 'the vendor price, not the foreign agreement\'s 25');
+  assert.throws(() => create(db, 'purchase.order', { ...linked, order_line: [line] }), /The purchase agreement belongs to another company/);
+
+  // A Beta quotation of the agreement moved to company 1 loses the agreed price and cannot be saved or confirmed.
+  const quote = newQuotationFromRequisition(db, agreement.id);
+  db = quote.db;
+  const order = read(db, 'purchase.order', quote.id);
+  assert.equal(order.company_id, beta.id);
+  const moved1 = models['purchase.order'].onchange({ ...order, company_id: 1 }, 'company_id', db, {}).order_line;
+  assert.equal(moved1[0].price_unit, 35);
+  assert.throws(() => write(db, 'purchase.order', quote.id, { company_id: 1, order_line: moved1 }), /The purchase agreement belongs to another company/);
+  const raw = { ...db, records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((p) => (p.id === quote.id ? { ...p, company_id: 1 } : p)) } };
+  assert.throws(() => run(raw, 'purchase.order', quote.id, 'Confirm Order'), /The purchase agreement belongs to another company/);
+});

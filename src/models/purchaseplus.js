@@ -3,6 +3,7 @@ import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
 import { vendorPrice } from './routes.js';
+import { convert, uomForLegacy } from './uom.js';
 
 export { vendorPrice };
 
@@ -25,13 +26,29 @@ export function applyVendorPrices(db, order) {
   }) };
 }
 
-/** Return agreement lines with ordered and remaining quantities from confirmed POs. */
+/**
+ * The one unit an agreement line's quantity and price are in: the product's unit, as Odoo 20's agreement line uom_id
+ * (_compute_uom_id). An order line without a unit is in it too, as its stock moves read it (sales.js toStock).
+ */
+export function agreementUnit(db, productId) {
+  const product = read(db, 'product', productId);
+  return product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id ?? null;
+}
+
+/** An order line's quantity in its agreement unit, as Odoo's _compute_ordered_qty converts each line before summing. */
+export function agreementQty(db, line) {
+  const qty = Number(line.qty || 0);
+  const basis = agreementUnit(db, line.product_id);
+  return line.uom_id && basis && line.uom_id !== basis ? convert(db, qty, line.uom_id, basis, { round: false }) : qty;
+}
+
+/** Return agreement lines with ordered and remaining quantities (in the agreement unit) from confirmed POs. */
 export function remainingQty(db, requisitionId) {
   const r = agreement(db, requisitionId);
   const confirmed = orders(db, r.id).filter((p) => p.state === 'purchase');
   return (r.line_ids ?? []).map((l) => {
-    const qty_ordered = confirmed.flatMap((p) => p.order_line ?? []).filter((p) => p.product_id === l.product_id)
-      .reduce((sum, p) => sum + Number(p.qty || 0), 0);
+    const qty_ordered = confirmed.flatMap((p) => p.order_line ?? []).filter((p) => p.product_id === l.product_id && !p.display_type)
+      .reduce((sum, p) => sum + agreementQty(db, p), 0);
     return { ...l, qty_ordered, remaining: Math.max(0, Number(l.product_qty) - qty_ordered) };
   });
 }
@@ -90,6 +107,8 @@ const confirmOrder = (db, r) => {
   if (r.requisition_id) {
     const req = agreement(db, r.requisition_id);
     if (req.state !== 'ongoing') throw new Error('The agreement must be ongoing');
+    // Odoo offers only agreements of the order's company (purchase_requisition's requisition_id domain).
+    if ((req.company_id ?? 1) !== (r.company_id ?? 1)) throw new Error('The purchase agreement belongs to another company');
     if (req.type === 'blanket') {
       if (r.partner_id !== req.vendor_id) throw new Error('Use the blanket order vendor');
       const remaining = remainingQty(db, req.id);
@@ -97,7 +116,8 @@ const confirmOrder = (db, r) => {
       const productLines = (r.order_line ?? []).filter((l) => !l.display_type);
       const products = new Set(productLines.map((l) => l.product_id));
       for (const product of products) {
-        const qty = productLines.filter((l) => l.product_id === product).reduce((sum, l) => sum + Number(l.qty), 0);
+        // Each line counts in the agreement unit, so 10 dozen do not pass for 10 units.
+        const qty = productLines.filter((l) => l.product_id === product).reduce((sum, l) => sum + agreementQty(db, l), 0);
         if (!(qty > 0) || qty > (remaining.find((l) => l.product_id === product)?.remaining ?? 0)) throw new Error('Quantity exceeds the blanket order remaining quantity');
       }
     }
