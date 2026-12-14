@@ -89,10 +89,13 @@ const orderUnitOf = (db, productId, uomId) => {
   return uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
 };
 
+/** Odoo's _get_filtered_supplier company rule: a vendor line of the company, or one without a company (shared). */
+export const supplierInCompany = (s, companyId) => companyId == null || !s.company_id || s.company_id === companyId;
+
 /**
  * The vendor pricelist line that applies (company, vendor, valid dates, min quantity, then sequence and price), without
- * pricing it. With companyId only that company's vendor lines count (Odoo's _get_filtered_supplier for the order
- * company). Vendor, company and dates are checked before the unit: a vendor line whose unit is in another category
+ * pricing it. With companyId only that company's vendor lines and shared ones count (Odoo's _get_filtered_supplier for
+ * the order company). Vendor, company and dates are checked before the unit: a vendor line whose unit is in another category
  * than the order unit cannot take the quantity, so it is skipped instead of blocking the order.
  */
 export function vendorLine(db, productId, { partnerId, qty = 1, date = today(), uomId = null, companyId = null } = {}) {
@@ -103,17 +106,20 @@ export function vendorLine(db, productId, { partnerId, qty = 1, date = today(), 
     return Boolean(from && to && from.category_id === to.category_id);
   };
   return search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
-    && (companyId == null || (s.company_id ?? 1) === companyId)
+    && supplierInCompany(s, companyId)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date)
     && (!s.uom_id || !orderUnit || sameCategory(s))
     && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0] ?? null;
 }
 
-/** Best vendor pricelist line for a product (vendorLine), priced in the order's unit and currency. */
+/**
+ * Best vendor pricelist line for a product (vendorLine), priced in the order's unit and currency. The order company
+ * picks the vendor line too, so a quote's price and its lead time (sellerDatePlanned) come from the same line.
+ */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const orderUnit = orderUnitOf(db, productId, uomId);
-  const info = vendorLine(db, productId, { partnerId, qty, date, uomId });
+  const info = vendorLine(db, productId, { partnerId, qty, date, uomId, companyId });
   if (!info) return null;
   const targetCurrency = companyCurrencyRecord(db, companyId);
   const legacyCurrency = info.currency && search(db, 'res.currency').find((c) => c.name === info.currency);

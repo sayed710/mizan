@@ -1,7 +1,7 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { vendorPrice } from './routes.js';
+import { supplierInCompany, vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -95,7 +95,8 @@ export function computeQtyToOrder(db, op) {
   let needed = max - forecast;
 
   // Vendor minimum quantity check
-  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
+  // Only the vendor lines the order company can use (the quote is made for op.company_id ?? 1).
+  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id && supplierInCompany(s, op.company_id ?? 1));
   const prod = read(db, 'product', op.product_id);
   if (suppliers.length > 0) {
     let vendorMin = 0;
@@ -148,11 +149,13 @@ export function orderOrderpoints(db, ids) {
       }).db;
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
-      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
+      // Price and vendor come from the new quote's company (op.company_id ?? 1), the company that plans its lead time.
+      const companyId = op.company_id ?? 1;
+      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && supplierInCompany(s, companyId));
+      let best = vendorPrice(next, op.product_id, { qty, companyId });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
         const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
-        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id });
+        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor

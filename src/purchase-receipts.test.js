@@ -520,3 +520,169 @@ test("the transfer index lists every transfer of an order once, in creation orde
   assert.deepEqual(db.records['stock.picking'], before);
   assert.strictEqual(orderPickings(db, read(db, 'purchase.order', po)), listed, 'built once per transfer array');
 });
+
+const twoLineOrder = (order = {}) => {
+  const early = addDays(today(), 3);
+  const late = addDays(today(), 15);
+  let { start, db, po, goods } = setup(order);
+  const lamp = read(db, 'purchase.order', po).order_line[0];
+  db = write(db, 'purchase.order', po, { order_line: [{ ...lamp, date_planned: early }, { product_id: goods, qty: 2, price_unit: 40, tax: 0, date_planned: late }] });
+  return { start, db, po, goods, early, late };
+};
+const receiveFirstLine = (db, transfer) => run(write(db, 'stock.picking', transfer.id, { move_ids: transfer.move_ids.map((m, i) => ({ ...m, quantity: i === 0 ? m.qty : 0 })) }), 'stock.picking', transfer.id, 'Validate');
+
+test("a two-step receipt's backorder and its new internal step are scheduled on the remaining lines, not the earlier ones", () => {
+  let { start, db, po, early, late } = twoLineOrder();
+  db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
+  let base = db = sync(start, db, ADMIN);
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  base = db = sync(base, db);
+  const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
+  const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
+  assert.deepEqual([input.state, stock.state, input.scheduled_date, stock.scheduled_date], ['ready', 'waiting', early, early]);
+  db = sync(base, receiveFirstLine(db, input));
+  const backorder = pickings(db, po).find((p) => p.backorder_id === input.id);
+  const next = pickings(db, po).find((p) => p.move_orig_picking_id === backorder.id);
+  assert.equal(backorder.scheduled_date, late);
+  assert.equal(next.picking_type, 'internal');
+  assert.equal(next.scheduled_date, late, "the backorder's own internal step is not late before its goods are due");
+  assert.equal(models['stock.picking'].filters.flat().find((f) => f.id === 'late').fn(next, db), false);
+  assert.equal(read(db, 'stock.picking', stock.id).scheduled_date, early, 'the step moving the goods already received keeps its date');
+});
+
+test('rescheduling an open receipt or dropship transfer moves its moves, so a backorder made afterwards keeps the new date', () => {
+  for (const dropship of [false, true]) {
+    let { start, db, po } = twoLineOrder(dropship ? { dropship_partner_id: 1 } : {});
+    let base = db = sync(start, db, ADMIN);
+    db = run(db, 'purchase.order', po, 'Confirm Order');
+    base = db = sync(base, db);
+    const [transfer] = pickings(db, po);
+    const moved = addDays(today(), 25);
+    db = write(db, 'stock.picking', transfer.id, { scheduled_date: moved });
+    base = db = sync(base, db);
+    assert.deepEqual(read(db, 'stock.picking', transfer.id).move_ids.map((m) => m.date), [moved, moved], 'Odoo: a set Scheduled Date is the date of every move');
+    db = sync(base, receiveFirstLine(db, read(db, 'stock.picking', transfer.id)));
+    const backorder = pickings(db, po).find((p) => p.backorder_id === transfer.id);
+    assert.equal(backorder.scheduled_date, moved, `the ${dropship ? 'dropship' : 'receipt'} backorder keeps the rescheduled date`);
+  }
+});
+
+test("a vendor pricelist line made from the form in a secondary company belongs to it and plans that company's quotes only", async () => {
+  const { newDefaults } = await import('./views/formDefaults.js');
+  const { createCompany, ensureMainCompany } = await import('./models/company.js');
+  const main = ensureMainCompany(seed());
+  const made = createCompany(main, { name: 'Second Co', currency_id: read(main, 'res.company', 1).currency_id });
+  const second = made.id ?? search(made.db, 'res.company').find((c) => c.name === 'Second Co').id;
+  const goods = create(made.db, 'product', { name: 'Desk lamp', type: 'goods', cost: 40 });
+  const start = updateSettings(goods.db, { current_company_id: second, allowed_company_ids: [second] });
+  const info = models['product.supplierinfo'];
+  assert.equal(info.fields.company_id.multiCompanyOnly, true);
+  assert.ok(info.list.includes('company_id') && info.form.groups.flat().includes('company_id'), 'the owner shows in multi-company databases');
+  const initial = newDefaults(start, 'product.supplierinfo', { model: 'product.supplierinfo' }, new URLSearchParams(), null);
+  assert.equal(initial.company_id, second, 'the form starts in the current company');
+  const saved = create(start, 'product.supplierinfo', { ...initial, partner_id: 2, product_id: goods.id, price: 30, min_qty: 1, delay: 6 });
+  const db = sync(start, saved.db);
+  assert.equal(read(db, 'product.supplierinfo', saved.id).company_id, second, 'replayed on the server with its company');
+  const quote = (company) => {
+    const po = create(db, 'purchase.order', { partner_id: 2, company_id: company, order_line: [{ product_id: goods.id, qty: 2, price_unit: 30, tax: 0 }] });
+    return read(po.db, 'purchase.order', po.id);
+  };
+  const own = quote(second);
+  assert.equal(own.order_line[0].date_planned, addDays(own.date_order, 6), "the buyer's own lead time plans the quote");
+  assert.equal(quote(1).order_line[0].date_planned, undefined, "another company's quote does not use it");
+});
+
+test('replenishment prices and plans a quote from the same company vendor line', async () => {
+  const { ensureMainWarehouse } = await import('./models/warehouse.js');
+  const { orderOrderpoints, computeQtyToOrder } = await import('./models/orderpoint.js');
+  const { createCompany, ensureMainCompany } = await import('./models/company.js');
+  const main = ensureMainCompany(ensureMainWarehouse(seed()));
+  const made = createCompany(main, { name: 'Second Co', currency_id: read(main, 'res.company', 1).currency_id });
+  const second = made.id ?? search(made.db, 'res.company').find((c) => c.name === 'Second Co').id;
+  const wh = search(made.db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const part = create(made.db, 'product', { name: 'Part', type: 'goods', cost: 20, vendor_id: 2 });
+  let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 5, min_qty: 100, delay: 1, company_id: second }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
+  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: 1 });
+  assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 10, "the other company's minimum quantity does not apply");
+  const base = rule.db;
+  db = orderOrderpoints(base, [rule.id]);
+  const rfq = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment');
+  assert.equal(rfq.company_id, 1);
+  assert.equal(rfq.order_line[0].price_unit, 9, "the company's own price, not the other company's cheaper one");
+  assert.equal(rfq.order_line[0].date_planned, addDays(rfq.date_order, 10), 'and its lead time');
+  assert.equal(read(sync(base, db, ADMIN), 'purchase.order', rfq.id).order_line[0].price_unit, 9, 'replayed on the server');
+});
+
+const buyOnOrder = (saleLines = [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }], steps = 'one_step') => {
+  let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  db = write(db, 'stock.warehouse', search(db, 'stock.warehouse').find((w) => w.code === 'WH').id, { reception_steps: steps });
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: saleLines });
+  db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
+  const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
+  db = write(db, 'purchase.order', rfq.id, { order_line: rfq.order_line.map((l) => ({ ...l, propagate_cancel: true })) });
+  const delivery = search(db, 'stock.picking').find((p) => p.sale_id === sale.id && p.picking_type === 'outgoing');
+  return { db, sale: sale.id, rfq: read(db, 'purchase.order', rfq.id), delivery };
+};
+const secondPurchase = (db, sale, orderLines) => {
+  const po = create(db, 'purchase.order', { partner_id: 3, sale_id: sale, order_line: orderLines });
+  return { db: run(po.db, 'purchase.order', po.id, 'Confirm Order'), po: po.id };
+};
+
+test('a sibling receipt done and then returned in full still holds the sale delivery, as in Odoo', () => {
+  let { db, sale, rfq, delivery } = buyOnOrder();
+  let po;
+  ({ db, po } = secondPurchase(db, sale, [{ ...rfq.order_line[0], qty: 2 }]));
+  const [receipt] = pickings(db, po);
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  db = run(db, 'stock.picking', receipt.id, 'Return');
+  const back = search(db, 'stock.picking').find((p) => p.return_of === receipt.id);
+  db = run(db, 'stock.picking', back.id, 'Validate');
+  assert.equal(read(db, 'purchase.order', po).order_line[0].qty_delivered, 0, 'the vendor took the goods back');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  const after = read(db, 'stock.picking', delivery.id);
+  assert.notEqual(after.state, 'cancel', 'a done sibling move is never cancelled, so Odoo does not propagate the cancellation');
+  assert.deepEqual(after.move_ids, delivery.move_ids);
+});
+
+test('goods received and not yet delivered keep supplying the sale when the other purchase is cancelled', () => {
+  let { db, sale, rfq, delivery } = buyOnOrder();
+  let po;
+  ({ db, po } = secondPurchase(db, sale, [{ ...rfq.order_line[0], qty: 2 }]));
+  db = run(db, 'stock.picking', pickings(db, po)[0].id, 'Validate');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  assert.notEqual(read(db, 'stock.picking', delivery.id).state, 'cancel');
+  assert.equal(read(db, 'stock.picking', delivery.id).move_ids[0].procurement_route, 'mto_buy', 'the delivery still takes the received goods');
+});
+
+test("the same product on two sale lines: a sibling purchase only supplies the sale line its own lines and transfers serve", () => {
+  const twoLines = [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }, { product_id: 4, qty: 3, price_unit: 35, tax: 0 }];
+  let { db, sale, rfq, delivery } = buyOnOrder(twoLines);
+  assert.deepEqual(rfq.order_line.map((l) => l.so_line), [0, 1], 'one purchase line per sale line');
+  let po;
+  ({ db, po } = secondPurchase(db, sale, rfq.order_line.map((l) => ({ ...l, qty: 2 }))));
+  const [receipt] = pickings(db, po);
+  // Only the second sale line's goods arrive; the first line's backorder is cancelled.
+  db = run(write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, quantity: m.so_line === 1 ? m.qty : 0 })) }), 'stock.picking', receipt.id, 'Validate');
+  const backorder = pickings(db, po).find((p) => p.backorder_id === receipt.id);
+  db = write(db, 'stock.picking', backorder.id, { state: 'cancel' });
+  const base = db;
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  const after = read(db, 'stock.picking', delivery.id);
+  assert.notEqual(after.state, 'cancel');
+  assert.deepEqual(after.move_ids.map((m) => m.so_line), [1], "the first sale line's move is cancelled; the second still waits for its received goods");
+  assert.deepEqual(read(sync(base, db), 'stock.picking', delivery.id).move_ids.map((m) => m.so_line), [1], 'replayed on the server');
+});
+
+test('a waiting internal step whose receipt was cancelled does not supply the sale', () => {
+  let { db, sale, rfq, delivery } = buyOnOrder(undefined, 'two_steps');
+  let po;
+  ({ db, po } = secondPurchase(db, sale, [{ ...rfq.order_line[0], qty: 2 }]));
+  const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
+  const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
+  assert.equal(stock.state, 'waiting');
+  db = write(db, 'stock.picking', input.id, { state: 'cancel' });
+  assert.equal(read(db, 'stock.picking', stock.id).state, 'waiting', 'the internal step is left waiting');
+  db = run(db, 'purchase.order', rfq.id, 'Cancel');
+  assert.equal(read(db, 'stock.picking', delivery.id).state, 'cancel', 'its goods can never come, so the sale delivery is cancelled');
+});

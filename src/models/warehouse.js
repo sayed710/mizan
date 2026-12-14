@@ -192,7 +192,8 @@ export function validateWarehousePicking(db, picking, options = {}) {
     const specs = suffix.map((p) => ({ warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
       picking_type: p.picking_type, move_ids: bo.move_ids.map((l) => ({ ...l })) }));
     next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
-      carrier_id: r.carrier_id, scheduled_date: r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
+      // The backorder's later steps share its date (from its own moves), not the validated transfer's earlier one.
+      carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
   }
   return next;
 }

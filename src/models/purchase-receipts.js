@@ -1,11 +1,14 @@
 // Purchase receipts (Odoo purchase / purchase_stock): receipt status, the Receive button opening the receipts, manual received
 // quantities for lines that no transfer receives, promised and arrival dates, late receipts, the warehouse the
 // goods are delivered to, receipt reminder preferences and what cancelling an order does to the sale delivery
-// that waited for it. Extends billcontrol.js's purchase.order and countrygroup.js's res.partner (the last ones before it).
+// that waited for it. Extends billcontrol.js's purchase.order, countrygroup.js's res.partner, warehouse.js's stock.picking
+// and purchaseplus.js's product.supplierinfo (the last ones before it).
 import { getActiveCompany, read, search, write } from '../orm.js';
 import { addDays, today } from './common.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
+import { purchasePlusModels } from './purchaseplus.js';
+import { warehouseModels } from './warehouse.js';
 import { reservePicking } from './picking.js';
 import { vendorLine } from './routes.js';
 
@@ -149,15 +152,35 @@ function setReceived(db, r, values = {}) {
 export function propagateCancel(db, order) {
   if (!order.sale_id) return db;
   // A sale line another purchase still supplies keeps its delivery move as it is: Odoo only unlinks the cancelled
-  // purchase line from a move created for several purchase lines, and the move's cancellation propagates once every
-  // other incoming move is cancelled (stock.move _action_cancel siblings). So an RFQ (supply still to come) or a
-  // confirmed order with a receipt that is not cancelled (open, or goods already received) still supplies; a confirmed
-  // order whose receipts were all cancelled does not.
+  // purchase line from a move created for several purchase lines (purchase_stock button_cancel), and the move's
+  // cancellation propagates once every sibling incoming move is cancelled (stock.move _action_cancel siblings_states).
+  // Supply is judged for the exact sale line, as Odoo links a delivery move to the purchase lines created for it: a
+  // transfer move counts only through the purchase line it receives (its line index: so_line on receipts, po_line on
+  // dropship transfers). An RFQ (supply still to come), an open transfer whose earlier steps were not cancelled (a step
+  // after a cancelled one can never be validated here), or a done receipt keep the move; a confirmed order whose
+  // transfers were all cancelled does not. A done receipt counts even after its goods went back to the vendor or out
+  // to the customer: Odoo's sibling rule only asks whether the move is cancelled, and a done move never is.
   const others = search(db, 'purchase.order').filter((o) => o.id !== order.id && o.sale_id === order.sale_id && o.state !== 'cancel');
-  const supplies = (o, l) => o.state !== 'purchase'
-    || orderPickings(db, o).some((p) => p.state !== 'cancel' && !p.return_of && (p.move_ids ?? []).some((m) => m.product_id === l.product_id))
-    || lines(o).some((x) => x.so_line === l.so_line && x.product_id === l.product_id && num(x.qty_delivered) > 0);
-  const stillSupplied = (l) => others.some((o) => lines(o).some((x) => x.so_line === l.so_line && x.product_id === l.product_id) && supplies(o, l));
+  const forSaleLine = (x, l) => Boolean(x) && productLine(x) && x.so_line === l.so_line && x.product_id === l.product_id;
+  const purchaseLineOf = (o, p, m) => {
+    const ix = p.picking_type === 'dropship' ? m.po_line : m.so_line;
+    if (Number.isInteger(ix)) return o.order_line?.[ix] ?? null;
+    const same = lines(o).filter((x) => x.product_id === m.product_id);
+    return same.length === 1 ? same[0] : null; // a move without its line index is only resolved when unambiguous
+  };
+  const viable = (p) => {
+    const seen = new Set();
+    for (let prev = p.move_orig_picking_id; prev != null && !seen.has(prev);) {
+      seen.add(prev);
+      const step = read(db, 'stock.picking', prev);
+      if (!step || step.state === 'cancel') return false;
+      prev = step.move_orig_picking_id;
+    }
+    return true;
+  };
+  const supplies = (o, l) => o.state !== 'purchase' || orderPickings(db, o).some((p) => !p.return_of
+    && (p.state === 'done' || (OPEN.includes(p.state) && viable(p))) && (p.move_ids ?? []).some((m) => forSaleLine(purchaseLineOf(o, p, m), l)));
+  const stillSupplied = (l) => others.some((o) => lines(o).some((x) => forSaleLine(x, l)) && supplies(o, l));
   const linked = lines(order).filter((l) => Number.isInteger(l.so_line) && !stillSupplied(l));
   if (!linked.length) return db;
   const lineOf = (m) => linked.find((l) => l.so_line === m.so_line && l.product_id === m.product_id);
@@ -177,6 +200,39 @@ const RECEIPT_STATUS = [['pending', 'Not Received'], ['partial', 'Partially Rece
 const reminderHidden = (_r, db) => db?.settings?.group_send_reminder === false;
 
 export const purchaseReceiptModels = {
+  // Vendor pricelist lines belong to a company (Odoo's product.supplierinfo company_id, default the current company), so a
+  // buyer's line plans and prices their own company's quotes; an empty company shares the line. Extends purchaseplus.js.
+  get 'product.supplierinfo'() {
+    const info = purchasePlusModels['product.supplierinfo'];
+    return {
+      ...info,
+      fields: { ...info.fields, company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, optional: 'hide', placeholder: 'Visible to all' } },
+      createDefaults: (db, vals) => ({
+        ...info.createDefaults?.(db, vals),
+        ...(vals.company_id === undefined ? { company_id: getActiveCompany() ?? db.settings?.current_company_id ?? 1 } : {}),
+      }),
+      list: [...info.list, 'company_id'],
+      form: { ...info.form, groups: [...info.form.groups.slice(0, -1), [...info.form.groups.at(-1), 'company_id']] },
+    };
+  },
+
+  // Odoo's stock.picking _set_scheduled_date (the inverse of Scheduled Date): a date set on an open transfer becomes the
+  // date of its moves, so a backorder made after a reschedule takes the new date rather than the purchase line's.
+  // Purchase moves keep their own line dates only until the transfer itself is rescheduled. Extends warehouse.js.
+  get 'stock.picking'() {
+    const picking = warehouseModels['stock.picking'];
+    return {
+      ...picking,
+      prepareWrite: (db, vals, before) => {
+        const own = picking.prepareWrite?.(db, vals, before) ?? { db, vals };
+        const v = own.vals ?? vals;
+        if (!before || !OPEN.includes(before.state) || !v?.scheduled_date || v.scheduled_date === before.scheduled_date) return own;
+        const moves = v.move_ids ?? before.move_ids ?? [];
+        return { ...own, vals: { ...v, move_ids: moves.map((m) => (m.date ? { ...m, date: v.scheduled_date } : m)) } };
+      },
+    };
+  },
+
   get 'res.partner'() {
     const partner = countryGroupModels['res.partner'];
     const tabs = partner.form.tabs.map((tab) => (tab.label !== 'Sales & Purchase' ? tab : {
