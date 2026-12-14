@@ -58,14 +58,25 @@ export const productLineUomId = (db, product, purchase = false) => (purchase
   ? product && (product.uom_po_id ?? stockUomId(db, product))
   : product?.uom_id ?? null);
 
-/** Convert an explicitly unit-bearing order line to stock units; legacy lines stay unchanged. */
+/**
+ * Convert an explicitly unit-bearing order line to stock units, rounded up to the stock unit's step; legacy lines stay
+ * unchanged. A line whose stock unit was only filled in for it (`uom_implicit`, see `implicitStockUnit`) was counted in
+ * stock units already, so its quantity stays exactly as it was.
+ */
 export function lineToStockQty(db, line, product) {
   const qty = finite(line.qty ?? 0, 'Quantity');
   if (!line.uom_id) return qty;
   const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   if (!stock) throw new Error('Set the product stock unit of measure before converting');
+  if (line.uom_implicit && line.uom_id === stock) return qty;
   return convert(db, qty, line.uom_id, stock);
 }
+
+/** The stock unit filled in for a line that arrived without one, marked so its quantity is never rounded to the unit's step. */
+export const implicitStockUnit = (db, product) => {
+  const uom_id = stockUomId(db, product);
+  return uom_id ? { uom_id, uom_implicit: true } : {};
+};
 
 /** Fresh, seed-independent category specifications, with ratios in reference units. */
 export function defaultUoms() {
@@ -194,8 +205,7 @@ export function backfillLineUnitsAndDoneQuantities(db) {
   const orders = (db.records['purchase.order'] ?? []).map((po) => (po.order_line ?? []).some((l) => !l.uom_id)
     ? { ...po, order_line: po.order_line.map((l) => {
       if (l.uom_id || !products.has(l.product_id)) return l;
-      const uom_id = stockUomId(db, products.get(l.product_id));
-      return uom_id ? { ...l, uom_id } : l;
+      return { ...l, ...implicitStockUnit(db, products.get(l.product_id)) };
     }) }
     : po);
   const pickings = (db.records['stock.picking'] ?? []).map((p) => p.state === 'done' && (p.move_ids ?? []).some((m) => m.quantity == null || m.quantity === '')

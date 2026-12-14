@@ -13,7 +13,7 @@ import { reservePicking, returnableQty, returnPicking, validatePicking } from '.
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
-import { convert, convertPrice, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
@@ -103,10 +103,9 @@ function removeLineQty(db, model, order, field, moves) {
 function undelivered(db, order) {
   const left = new Map();
   for (const l of order.order_line ?? []) {
-    const p = read(db, 'product', l.product_id);
-    const stock = p?.uom_id ?? uomForLegacy(db, p?.uom ?? 'unit')?.id;
     const qty = Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0));
-    left.set(l.product_id, (left.get(l.product_id) ?? 0) + (l.uom_id ? convert(db, qty, l.uom_id, stock) : qty)); // rounded up like the transfer demand
+    // Rounded up like the transfer demand.
+    left.set(l.product_id, (left.get(l.product_id) ?? 0) + lineToStockQty(db, { ...l, qty }, read(db, 'product', l.product_id)));
   }
   return left;
 }

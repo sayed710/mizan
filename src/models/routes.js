@@ -7,7 +7,7 @@ import { isPeriodicValuation, productProperty } from './productconfig-helpers.js
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { getForecast, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
-import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy } from './uom.js';
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
@@ -84,12 +84,22 @@ export function procure(db, order) {
   return { db: next, stockLines };
 }
 
+/** The unit a vendor pricelist line's minimum quantity and price are in: its own unit, else the product's purchase unit. */
+export const supplierUomId = (db, product, info) => info?.uom_id ?? product?.uom_po_id ?? stockUomId(db, product);
+
+/** A vendor pricelist line's minimum quantity, counted in `uomId`. */
+export const supplierMinQty = (db, product, info, uomId) => {
+  const min = Number(info?.min_qty) || 0;
+  const unit = supplierUomId(db, product, info);
+  return min && unit && uomId && unit !== uomId ? convert(db, min, unit, uomId, { round: false }) : min;
+};
+
 /** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
-    && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
+    && supplierMinQty(db, product, s, orderUnit) <= qty
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
   if (!info) return null;
@@ -97,7 +107,8 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
   const legacyCurrency = info.currency && search(db, 'res.currency').find((c) => c.name === info.currency);
   const sourceCurrency = info.currency_id ?? legacyCurrency?.id ?? null;
   if (info.currency && !sourceCurrency && info.currency !== targetCurrency.name) throw new Error(`Currency ${info.currency} not found`);
-  const unitPrice = info.uom_id && orderUnit ? convertPrice(db, info.price, info.uom_id, orderUnit) : Number(info.price);
+  const infoUnit = supplierUomId(db, product, info);
+  const unitPrice = infoUnit && orderUnit ? convertPrice(db, info.price, infoUnit, orderUnit) : Number(info.price);
   const price = unitPrice / rateAt(db, sourceCurrency, date, companyId) * rateAt(db, currencyId, date, companyId);
   return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id };
 }

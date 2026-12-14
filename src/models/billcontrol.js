@@ -8,7 +8,7 @@ import { stockAccount, valuationModels } from './valuation.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { documentCurrency, round, roundCurrency } from '../money.js';
 import { sameCommercialPartner } from './reconcile.js';
-import { stockUomId } from './uom.js';
+import { implicitStockUnit } from './uom.js';
 
 const number = (n) => Number(n) || 0;
 // Services never get a receipt, so they are always billed on ordered quantities.
@@ -42,10 +42,7 @@ const status = (r, db) => {
   return lines.every((l) => l.billed >= l.ordered) ? 'invoiced' : 'no';
 };
 // A line that arrives without a unit (from a generator, an import or an older client) counts in stock units.
-const unitOf = (db, l) => {
-  const uom_id = stockUomId(db, read(db, 'product', l.product_id));
-  return uom_id ? { uom_id } : {};
-};
+const unitOf = (db, l) => implicitStockUnit(db, read(db, 'product', l.product_id));
 const policyLines = (db, r) => {
   let nextId = Math.max(0, ...(db.records['purchase.order'] ?? []).flatMap((po) => (po.order_line ?? []).map((l) => Number(l.id) || 0)), ...(r.order_line ?? []).map((l) => Number(l.id) || 0));
   return (r.order_line ?? []).map((l) => ({

@@ -75,7 +75,8 @@ export function compareAlternatives(db, requisitionId) {
   return (r.line_ids ?? []).map((l) => {
     const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => ({
       po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total,
-      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order })?.delay ?? null,
+      // A line without a unit counts in stock units, so the vendor's minimum is checked in the line's own unit.
+      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order, uomId: x.uom_id ?? stockUomId(db, read(db, 'product', x.product_id)) })?.delay ?? null,
     })));
     const best = Math.min(...alternatives.map((a) => a.price));
     return { product_id: l.product_id, alternatives: alternatives.map((a) => ({ ...a, best: a.price === best })) };

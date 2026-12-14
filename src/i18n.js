@@ -2125,7 +2125,7 @@ const ar = {
   'Product (empty = all)': 'المنتج (فارغ = الكل)', 'Fixed Price': 'سعر ثابت', 'Discount %': 'الخصم %',
   gantt: 'مخطط جانت',
   'Add Company': 'إضافة شركة',
-  Theme: 'المظهر', Light: 'فاتح', Dark: 'داكن', Auto: 'تلقائي', 'Unit of Measure': 'وحدة القياس', Units: 'وحدات', Hours: 'ساعات',
+  Theme: 'المظهر', Light: 'فاتح', Dark: 'داكن', Auto: 'تلقائي', 'Unit of Measure': 'وحدة القياس', 'Stock Unit Filled In': 'وحدة المخزون مُعبّأة تلقائياً', Units: 'وحدات', Hours: 'ساعات',
   'Variant of': 'متغير من', 'Variant Values': 'قيم المتغير', 'Generate Variants': 'إنشاء المتغيرات', Variants: 'المتغيرات', 'Attributes': 'الخصائص',
   'Data Recycle': 'تدوير البيانات', 'Cap Table': 'جدول الملكية', Transactions: 'المعاملات', 'Recycle Rules': 'قواعد التدوير',
   Shareholder: 'المساهم', Shares: 'الأسهم', Ownership: 'نسبة الملكية', Issuance: 'إصدار', Transfer: 'نقل', 'Buy-back': 'إعادة شراء', Post: 'ترحيل',

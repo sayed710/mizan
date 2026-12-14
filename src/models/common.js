@@ -225,6 +225,8 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
   fields: {
     product_id: { type: 'many2one', relation: 'product', label: 'Product' },
     uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure' },
+    // Set when the stock unit was filled in for a line that came without one: its quantity is never rounded to the unit step.
+    uom_implicit: { type: 'boolean', label: 'Stock Unit Filled In', hidden: true },
     qty: { type: 'float', label: 'Quantity' },
     price_unit: { type: 'monetary', label: 'Unit Price' },
     discount: { type: 'float', label: 'Disc.%' },
@@ -290,7 +292,9 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     const base = product?.[priceField] ?? 0;
     const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;
     const tax = key === 'product_id' ? (productTax(db, product, priceField === 'cost' ? 'purchase' : 'sale', record?.fiscal_position_id, record?.company_id) ?? taxSnapshot(null)) : null;
-    return { ...line, ...(uom_id ? { uom_id } : key === 'product_id' && line.uom_id ? { uom_id: null } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
+    // Picking a unit or a product makes the line's unit a chosen one, so its quantity rounds to that unit's step.
+    const { uom_implicit: _implicit, ...chosen } = line;
+    return { ...(key === 'qty' ? line : chosen), ...(uom_id ? { uom_id } : key === 'product_id' && line.uom_id ? { uom_id: null } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
   },
 });
 

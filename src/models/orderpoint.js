@@ -1,7 +1,7 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { vendorPrice } from './routes.js';
+import { supplierMinQty, vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
 import { convert, stockUomId } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
@@ -99,13 +99,16 @@ export function computeQtyToOrder(db, op) {
   const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
   const prod = read(db, 'product', op.product_id);
   if (suppliers.length > 0) {
+    // Each vendor minimum is in that vendor's unit; the rule counts in stock units.
+    const stockUnit = stockUomId(db, prod);
+    const minOf = (s) => supplierMinQty(db, prod, s, stockUnit);
     let vendorMin = 0;
     if (prod?.vendor_id) {
       const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
-      vendorMin = Number(match?.min_qty) || 0;
+      vendorMin = match ? minOf(match) : 0;
     }
     if (!vendorMin) {
-      vendorMin = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
+      vendorMin = Math.min(...suppliers.map(minOf));
     }
     if (vendorMin > 0) needed = Math.max(needed, vendorMin);
   }
@@ -156,7 +159,7 @@ export function orderOrderpoints(db, ids) {
       const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
       let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
-        const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
+        const minSupp = Math.min(...suppliers.map((s) => supplierMinQty(next, prod, s, stockUnit)));
         best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id, ...inStock });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
@@ -176,7 +179,7 @@ export function orderOrderpoints(db, ids) {
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
           // An existing line in another unit takes the new quantity in its own unit.
-          const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id) : qty;
+          const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id, { round: false }) : qty;
           const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id ?? stockUnit, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
           lines[lineIdx] = { ...line, ...(line.uom_id ? {} : lineUnit), qty: newQty, price_unit: newPrice };
         } else {
