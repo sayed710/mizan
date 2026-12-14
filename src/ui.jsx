@@ -477,7 +477,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
 
   const cols = allCols.filter(([k, f]) => !f.optional || isVisible(k, f.optional !== 'hide'));
   const totalCols = field.totalColumns?.(record, db) ?? [];
-  const priced = 'price_unit' in field.fields;
+  const priced = 'price_unit' in field.fields && field.subtotal !== false;
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');
   const hasSubsection = displayOpts.some(([v]) => v === 'line_subsection');

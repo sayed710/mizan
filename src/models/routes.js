@@ -85,10 +85,13 @@ export function procure(db, order) {
 }
 
 /** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
-export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
+// `requisitionId` is given for a purchase order (null when it has no agreement): a row a blanket order created then
+// prices only that agreement's orders, as Odoo's purchase_requisition filters sellers.
+export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
+    && (requisitionId === undefined || !s.purchase_requisition_id || s.purchase_requisition_id === requisitionId)
     && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
