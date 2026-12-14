@@ -110,12 +110,12 @@ test('a payment dated in a later period reports the paid share in the payment pe
   assert.deepEqual([january.base, january.tax], [500, 50]);
 });
 
-test('a credit note on a half paid invoice releases the refunded base and tax negatively', () => {
+test('a credit note keeps the paid share reported until the credit note is settled, then nets to zero', () => {
   const { db: posted, tax, invoiceId, tags } = setup();
   const half = payMove(posted, invoiceId, 550, '2026-12-05');
   const note = creditNote(half, move(half, invoiceId));
   const refunded = postMove(note.db, note.id);
-  // The invoice is now settled by the payment and the credit note, so all of it is released.
+  // Posting the credit note changes nothing yet: its own release, negative, is booked when the credit note is paid.
   assert.deepEqual(reported(refunded, tax, tags), { base: 500, tax: 50, baseTotal: 500, gridBase: 500, gridTax: 50 });
   const settled = payMove(refunded, note.id, 1100, '2026-12-07');
   assert.deepEqual(reported(settled, tax, tags), { base: 0, tax: 0, baseTotal: 0, gridBase: 0, gridTax: 0 });
@@ -142,10 +142,11 @@ test('unreconciling the payment takes the base and tax back out of the report', 
   assert.deepEqual(reported(repaid, tax, tags), { base: 1000, tax: 100, baseTotal: 1000, gridBase: 1000, gridTax: 100 });
 });
 
-test('the cash basis report option does not double count released cash basis tax', () => {
+test('released cash basis tax is reported once: the invoice transition line does not add to the release', () => {
   const { db: posted, tax, invoiceId } = setup();
   const half = payMove(posted, invoiceId, 550, '2026-12-05');
-  const row = (db, options) => taxesByTax(db, { ...PERIOD, ...options }).find((r) => r.tax_id === tax.id);
-  assert.deepEqual([row(half, { cashBasis: true }).base, row(half, { cashBasis: true }).tax], [500, 50]);
-  assert.equal(row(posted, { cashBasis: true }), undefined);
+  const rows = (db) => taxesByTax(db, PERIOD).filter((r) => r.tax_id === tax.id);
+  // One row for the tax, carrying only the released half; the unpaid invoice alone reports nothing.
+  assert.deepEqual(rows(half).map((r) => [r.base, r.tax]), [[500, 50]]);
+  assert.deepEqual(rows(posted).map((r) => [r.base, r.tax]), []);
 });
