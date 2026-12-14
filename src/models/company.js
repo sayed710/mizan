@@ -306,7 +306,7 @@ const CONTROL_FIELDS = [
   'account_revaluation_income_provision_account_id',
   'deferred_revenue_journal_id', 'deferred_expense_journal_id',
   'deferred_revenue_account_id', 'deferred_expense_account_id',
-  'expense_accrual_account_id', 'revenue_accrual_account_id',
+  'expense_accrual_account_id', 'revenue_accrual_account_id', 'account_bills_to_receive_id', 'account_billed_not_received_id',
   'generate_deferred_revenue_entries_method', 'generate_deferred_expense_entries_method',
   'deferred_revenue_amount_computation_method', 'deferred_expense_amount_computation_method',
   'deferred_revenue_periodicity', 'deferred_expense_periodicity',
@@ -656,7 +656,7 @@ function companyGuard(db, before, r, ctx) {
       return 'Purchase Receipt Fiscal Position must be an active fiscal position shared with or belonging to this company';
     }
   }
-  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id']) {
+  for (const field of ['account_revaluation_expense_provision_account_id', 'account_revaluation_income_provision_account_id', 'account_journal_suspense_account_id', 'deferred_revenue_account_id', 'deferred_expense_account_id', 'gain_account_id', 'loss_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'income_early_payment_discount_account_id', 'expense_early_payment_discount_account_id', 'account_discount_income_allocation_id', 'account_discount_expense_allocation_id', 'withholding_tax_base_account_id', 'rental_deposit_account_id', 'rental_withheld_deposit_account_id', 'account_bills_to_receive_id', 'account_billed_not_received_id']) {
     if (!r[field]) continue;
     const err = companyAccountError(db, r[field], r.id, `Select an active ${companyModels['res.company'].fields[field]?.label ?? field} belonging to this company`);
     if (err) return err;
@@ -1124,6 +1124,9 @@ export const companyModels = {
       deferred_revenue_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Revenue Account' },
       deferred_expense_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Expense Account' },
       expense_accrual_account_id: { type: 'many2one', relation: 'account.account', label: 'Expense Accrual Account' },
+      // Company defaults for the product categories' purchase accrual accounts (Odoo 20 purchase/models/res_company.py).
+      account_bills_to_receive_id: { type: 'many2one', relation: 'account.account', label: 'Bills to Receive Account' },
+      account_billed_not_received_id: { type: 'many2one', relation: 'account.account', label: 'Billed Not Received Account' },
       revenue_accrual_account_id: { type: 'many2one', relation: 'account.account', label: 'Revenue Accrual Account' },
       generate_deferred_revenue_entries_method: { type: 'selection', label: 'Generate Revenue Entries', options: DEFERRED_REVENUE_GENERATION_OPTIONS },
       generate_deferred_expense_entries_method: { type: 'selection', label: 'Generate Expense Entries', options: DEFERRED_EXPENSE_GENERATION_OPTIONS },

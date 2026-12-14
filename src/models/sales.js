@@ -54,7 +54,7 @@ const sourceLine = (order, m) => (Number.isInteger(m.so_line) && order.order_lin
  * Add per-product quantities to the order lines' `field` (qty_delivered / qty_invoiced). A delivered move goes to the
  * line it came from; everything else fills the matching lines in order.
  */
-function addLineQty(db, model, order, field, moves) {
+export function linesWithAddedQty(db, order, field, moves) {
   const left = new Map();
   const lines = order.order_line.map((l) => ({ ...l }));
   const room = (l) => toStock(db, l, (Number(l.qty) || 0) - (Number(l[field]) || 0));
@@ -72,14 +72,15 @@ function addLineQty(db, model, order, field, moves) {
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - take);
     if (take) put(l, take);
   }
-  return write(db, model, order.id, { order_line: lines });
+  return lines;
 }
+const addLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithAddedQty(db, order, field, moves) });
 
 /**
  * Take returned quantities (stock units) back off the order lines' `field`: from the line each move came from, and
  * anything unlinked from the last matching line backwards.
  */
-function removeLineQty(db, model, order, field, moves) {
+export function linesWithRemovedQty(db, order, field, moves) {
   const left = new Map();
   const lines = order.order_line.map((l) => ({ ...l }));
   const have = (l) => toStock(db, l, Number(l[field]) || 0);
@@ -96,8 +97,9 @@ function removeLineQty(db, model, order, field, moves) {
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - n);
     if (n) take(l, n);
   }
-  return write(db, model, order.id, { order_line: lines });
+  return lines;
 }
+const removeLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithRemovedQty(db, order, field, moves) });
 
 /** Per product, the order quantity not delivered yet, in stock units. */
 function undelivered(db, order) {
@@ -171,28 +173,44 @@ export function cancelOrder(db, model, order) {
 export function syncInvoicedQty(db, move) {
   const sale = Boolean(move.sale_id);
   const model = sale ? 'sale.order' : 'purchase.order';
-  const field = sale ? 'sale_id' : 'purchase_id';
   const orders = search(db, model).filter((order) => sale ? order.id === move.sale_id : order.id === move.purchase_id
     || (move.invoice_line_ids ?? []).some((line) => (order.order_line ?? []).some((item) => item.id === purchaseLineId(db, line, move.purchase_id))));
   let next = db;
   for (const order of orders) {
-    const moves = search(next, 'account.move').filter((m) => m.state !== 'cancel' && (m[field] === order.id || (!sale && (m.invoice_line_ids ?? []).some((line) => (order.order_line ?? []).some((item) => item.id === purchaseLineId(next, line, m.purchase_id))))));
-    const lines = order.order_line.map((line) => ({ ...line, qty_invoiced: 0 }));
-    const byKey = new Map(lines.map((line, i) => [sale ? line.sale_line_key : line.id, i]).filter(([key]) => key));
-    const unlinked = [];
-    for (const m of moves) for (const line of m.invoice_line_ids ?? []) {
-      if (line.down_payment_key) continue;
-      const qty = (['out_refund', 'in_refund'].includes(m.move_type) ? -1 : 1) * (Number(line.qty) || 0);
-      const key = sale ? line.sale_line_key : purchaseLineId(next, line, m.purchase_id);
-      const ix = key ? byKey.get(key) : undefined;
-      if (ix !== undefined && lines[ix].product_id === line.product_id) lines[ix].qty_invoiced += fromStock(next, lines[ix], toStock(next, line, qty));
-      else if (!key && m[field] === order.id) unlinked.push({ ...line, qty });
-    }
+    const { lines, unlinked } = invoicedQtyParts(next, model, order);
     next = write(next, model, order.id, { order_line: lines });
     next = addLineQty(next, model, read(next, model, order.id), 'qty_invoiced', unlinked);
   }
   return next;
 }
+
+/**
+ * Invoiced quantity per order line over the non-cancelled invoices and refunds of `order` that `include` accepts
+ * (refunds count negative): `lines` carry what links to a line, `unlinked` what still fills lines by product.
+ */
+function invoicedQtyParts(db, model, order, include = () => true) {
+  const sale = model === 'sale.order';
+  const field = sale ? 'sale_id' : 'purchase_id';
+  const moves = search(db, 'account.move').filter((m) => m.state !== 'cancel' && include(m) && (m[field] === order.id || (!sale && (m.invoice_line_ids ?? []).some((line) => (order.order_line ?? []).some((item) => item.id === purchaseLineId(db, line, m.purchase_id))))));
+  const lines = order.order_line.map((line) => ({ ...line, qty_invoiced: 0 }));
+  const byKey = new Map(lines.map((line, i) => [sale ? line.sale_line_key : line.id, i]).filter(([key]) => key));
+  const unlinked = [];
+  for (const m of moves) for (const line of m.invoice_line_ids ?? []) {
+    if (line.down_payment_key) continue;
+    const qty = (['out_refund', 'in_refund'].includes(m.move_type) ? -1 : 1) * (Number(line.qty) || 0);
+    const key = sale ? line.sale_line_key : purchaseLineId(db, line, m.purchase_id);
+    const ix = key ? byKey.get(key) : undefined;
+    if (ix !== undefined && lines[ix].product_id === line.product_id) lines[ix].qty_invoiced += fromStock(db, lines[ix], toStock(db, line, qty));
+    else if (!key && m[field] === order.id) unlinked.push({ ...line, qty });
+  }
+  return { lines, unlinked };
+}
+
+/** Invoiced quantities of a purchase order's lines counting only the bills and refunds `include` accepts; changes nothing. */
+export const purchaseLinesInvoicedOver = (db, order, include) => {
+  const { lines, unlinked } = invoicedQtyParts(db, 'purchase.order', order, include);
+  return linesWithAddedQty(db, { ...order, order_line: lines }, 'qty_invoiced', unlinked);
+};
 
 /** Undeducted posted advances, retaining their original tax and account snapshots. */
 function advanceDeductions(db, order, exceptId = null) {
@@ -1111,6 +1129,9 @@ export const salesModels = {
       date_planned: { type: 'date', label: 'Expected Arrival' },
       state: orderState([['draft', 'RFQ'], ['sent', 'RFQ Sent'], ['purchase', 'Purchase Order'], ['cancel', 'Cancelled']]),
       receipt_done: { type: 'boolean', label: 'Received', readonly: true },
+      // Empty means the company currency, as on journal entries; the order's prices, totals, bills and
+      // receipt valuation all read it through documentCurrency / rateAt.
+      currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', emptyAsCompanyCurrency: true, domain: (c) => c.active !== false },
       payment_term_id: { type: 'many2one', relation: 'account.payment.term', label: 'Payment Terms' },
       fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Incoterm', domain: (r) => r.active !== false },
@@ -1170,7 +1191,7 @@ export const salesModels = {
       ribbon: (r) => (r.receipt_done ? 'Received' : null),
       title: 'name',
       warnings: (r, db) => vendorWarnings(db, r),
-      groups: [['partner_id', 'origin', 'dropship_partner_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'date_planned', 'payment_term_id', 'fiscal_position_id']],
+      groups: [['partner_id', 'origin', 'dropship_partner_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'date_planned', 'currency_id', 'payment_term_id', 'fiscal_position_id']],
       tabs: [{ label: 'Products', fields: ['order_line'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
       chatter: true,

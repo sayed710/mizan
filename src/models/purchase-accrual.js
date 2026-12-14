@@ -1,0 +1,343 @@
+// Purchase accruals at a date (Odoo 20 account/wizard/accrued_orders.py and purchase/wizard/accrued_orders.py):
+// what each confirmed order line had received and been billed for as of a date, the "Bill to Receive" /
+// "Prepaid Expense" search on orders, and the reversing accrual entry booked from those differences.
+//
+// Deliberate difference from Odoo 20: goods valued perpetually are left out of the entry. Mizan still posts
+// Dr Stock / Cr Stock Interim (Received) at receipt and clears the interim account when the bill posts, so the
+// interim account already carries what was received and not billed (and billed and not received) for them.
+// Odoo 20 dropped interim accounts and books those goods through `_get_accrual_pending_cogs_vals` instead.
+import { create, postNote, read, write } from '../orm.js';
+import { addDays, amounts, today } from './common.js';
+import { rateAt } from './currency.js';
+import { invoiceLineOriginalAccount, resolveDocumentJournal } from './ledger.js';
+import { purchaseLineId } from './purchase-links.js';
+import { categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
+import { linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver } from './sales.js';
+import { isSectionOrNote } from './taxes.js';
+import { postMove } from './accounting.js';
+import { accountInCompany } from './account-company.js';
+import { companyCurrencyRecord, documentCurrency, formatCurrency, roundCurrency } from '../money.js';
+
+const EPS = 1e-9;
+const records = (db, model) => db.records?.[model] ?? [];
+const moveDate = (m) => m?.date ?? m?.invoice_date ?? null;
+const companyOf = (order) => order.company_id ?? 1;
+
+/** Last day of the month before `date` (the wizard's default accrual date). */
+export const endOfPreviousMonth = (date = today()) => addDays(`${date.slice(0, 7)}-01`, -1);
+
+/** A product line of the order, not a section or a note. */
+const productLine = (line) => Boolean(line?.product_id) && !line.display_type && !isSectionOrNote(line);
+
+/** Unit price after the line discount, tax treatment as entered (Odoo `price_unit_discounted`). */
+const discountedPrice = (line) => (Number(line.price_unit) || 0) * (1 - (Number(line.discount) || 0) / 100);
+
+/** How the line is billed: on ordered ('purchase') or received ('receive') quantities. */
+const billPolicy = (db, line) => {
+  const product = read(db, 'product', line.product_id);
+  return line.purchase_method ?? product?.purchase_method ?? (product?.type === 'service' ? 'purchase' : 'receive');
+};
+
+/**
+ * Goods that Mizan values perpetually: received into stock through the interim account. Dropshipped goods never
+ * enter stock and their bills post to expense, so they accrue like services.
+ */
+export const perpetualGoods = (db, order, product) => product?.type === 'goods' && !order.dropship_partner_id
+  && !isPeriodicValuation(db, product, companyOf(order));
+
+/**
+ * Received quantity of each order line as of `date`, in the line's unit. On or after today it is the stored
+ * received quantity; before today the order's done receipts (and their returns) dated up to `date` are replayed
+ * exactly as validating them filled the lines. Mizan does not track received quantities for services: a service
+ * billed on ordered quantities counts as received in full, any other keeps its stored quantity.
+ */
+export function receivedQtyAt(db, order, date = today()) {
+  let lines = order.order_line ?? [];
+  if (date < today()) {
+    lines = lines.map((l) => ({ ...l, qty_delivered: 0 }));
+    const done = records(db, 'stock.picking')
+      .filter((p) => p.purchase_id === order.id && p.state === 'done' && (!p.sale_id || p.picking_type === 'dropship') && p.date_done && p.date_done <= date)
+      .sort((a, b) => a.date_done.localeCompare(b.date_done) || a.id - b.id);
+    for (const p of done) {
+      const moves = p.picking_type === 'dropship' ? (p.move_ids ?? []).map((m) => ({ ...m, so_line: m.po_line })) : (p.move_ids ?? []);
+      lines = (p.return_of ? linesWithRemovedQty : linesWithAddedQty)(db, { ...order, order_line: lines }, 'qty_delivered', moves);
+    }
+  }
+  return lines.map((l) => {
+    if (read(db, 'product', l.product_id)?.type === 'service' && billPolicy(db, l) === 'purchase') return Number(l.qty) || 0;
+    return Number(l.qty_delivered) || 0;
+  });
+}
+
+/**
+ * Billed quantity of each order line as of `date`: bills less refunds that are not cancelled and whose bill date
+ * is on or before `date` (Odoo `qty_invoiced_at_date`); on or after today, the stored billed quantity.
+ */
+export function invoicedQtyAt(db, order, date = today()) {
+  const lines = date < today()
+    ? purchaseLinesInvoicedOver(db, order, (m) => Boolean(m.invoice_date) && m.invoice_date <= date)
+    : order.order_line ?? [];
+  return lines.map((l) => Number(l.qty_invoiced) || 0);
+}
+
+/** An accrual entry still standing at `date`: posted by then and not reversed by then (Odoo `_get_active_accrual_domain`). */
+export function activeAccrual(db, move, date) {
+  if (!move || move.state !== 'posted' || !(moveDate(move) <= date)) return false;
+  return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && m.state !== 'cancel' && moveDate(m) <= date);
+}
+
+/**
+ * Lines of a confirmed order whose received and billed quantities differ at `date` (Odoo `_get_accrual_lines`):
+ * product lines only, without an accrual entry still standing at `date`, with a non-zero amount to bill.
+ * `qtyToBill` is positive for received-not-billed ("Bill to Receive") and negative for billed-not-received.
+ */
+export function accrualRows(db, order, date = today()) {
+  if (order?.state !== 'purchase') return [];
+  const received = receivedQtyAt(db, order, date);
+  const invoiced = invoicedQtyAt(db, order, date);
+  return (order.order_line ?? []).flatMap((line, index) => {
+    if (!productLine(line)) return [];
+    if ((line.accrual_move_ids ?? []).some((id) => activeAccrual(db, read(db, 'account.move', id), date))) return [];
+    const qtyToBill = received[index] - invoiced[index];
+    const amountToBill = qtyToBill * discountedPrice(line);
+    if (Math.abs(qtyToBill) < EPS || Math.abs(amountToBill) < EPS) return [];
+    return [{ index, line, product: read(db, 'product', line.product_id), received: received[index], invoiced: invoiced[index], qtyToBill, amountToBill }];
+  });
+}
+
+/** Search filters "Bill to Receive" (`bill_to_receive`) and "Prepaid Expense" (`prepaid_expense`) on orders, as of today. */
+export const hasAccrualRows = (db, order, mode) => accrualRows(db, order, today())
+  .some((row) => (mode === 'prepaid_expense' ? row.amountToBill < 0 : row.amountToBill > 0));
+
+/** Untaxed value of the posted bill lines of an order line dated up to `date` (refunds negative), in the bill currency. */
+function postedBilledValue(db, order, line, date) {
+  let total = 0;
+  for (const m of records(db, 'account.move')) {
+    if (m.state !== 'posted' || !['in_invoice', 'in_refund'].includes(m.move_type) || !(moveDate(m) <= date)) continue;
+    const sign = m.move_type === 'in_refund' ? -1 : 1;
+    for (const l of m.invoice_line_ids ?? []) {
+      if (l.product_id !== line.product_id || purchaseLineId(db, l, m.purchase_id) !== line.id) continue;
+      total += sign * amounts([l], documentCurrency(db, m)).untaxed;
+    }
+  }
+  return total;
+}
+
+/** (qty to bill, unit price) of a row (Odoo `_get_purchase_accrual_qty_and_price_unit`). */
+function rowQtyAndPrice(db, order, row, date) {
+  const price = discountedPrice(row.line);
+  if (row.qtyToBill >= 0) return price;
+  // Billed ahead of receipt: value the difference at what was actually billed, not the order price.
+  const valueToInvoice = postedBilledValue(db, order, row.line, date) - row.received * price;
+  return -valueToInvoice / row.qtyToBill;
+}
+
+const ellipsis = (text, size) => (text.length > size ? `${text.slice(0, size - 3)}...` : text);
+const qtyText = (qty) => String(Math.round(qty * 10000) / 10000);
+
+/** (company amount, order-currency amount, label) of a row (Odoo `_get_purchase_accrual_amounts_and_label`). */
+function rowAmounts(db, order, row, date) {
+  const currency = documentCurrency(db, order);
+  const company = companyCurrencyRecord(db, companyOf(order));
+  const priceUnit = rowQtyAndPrice(db, order, row, date);
+  // Prices that include tax accrue their tax-excluded value.
+  const subtotal = Math.sign(row.qtyToBill) * amounts([{ ...row.line, qty: Math.abs(row.qtyToBill), price_unit: priceUnit, discount: 0 }], currency).untaxed;
+  const amountCurrency = roundCurrency(subtotal, currency);
+  const amount = roundCurrency(amountCurrency / rateAt(db, order.currency_id, date, companyOf(order)), company);
+  const label = `${order.name} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} Billed, ${qtyText(row.received)} Received at ${formatCurrency(priceUnit, currency)} each`;
+  return { amount, amountCurrency, label };
+}
+
+/** The account the order's bill would post the line to (product or category expense account, fiscal position applied). */
+function expenseAccount(db, order, line) {
+  const bill = { move_type: 'in_invoice', company_id: companyOf(order), fiscal_position_id: order.fiscal_position_id ?? null, purchase_id: order.id };
+  const { account, error } = invoiceLineOriginalAccount(db, bill, { product_id: line.product_id }, resolveDocumentJournal(db, bill));
+  if (!account) throw new Error(error || 'No valid account for the invoice company');
+  return account;
+}
+
+const usableAccount = (db, id, companyId) => {
+  const account = id ? read(db, 'account.account', id) : null;
+  return account && account.active !== false && !account.deprecated && accountInCompany(account, companyId) ? account.id : null;
+};
+
+/**
+ * The category's Bills to Receive (`kind` 'bills_to_receive') or Billed Not Received ('billed_not_received')
+ * account, falling back to the company's (Odoo `_get_category_account`).
+ */
+export function purchaseAccrualAccount(db, product, kind, companyId = 1) {
+  const [categoryField, companyField] = kind === 'billed_not_received'
+    ? ['property_account_billed_not_received_id', 'account_billed_not_received_id']
+    : ['property_account_bills_to_receive_id', 'account_bills_to_receive_id'];
+  return usableAccount(db, categoryProperty(db, product?.categ_id, categoryField, companyId), companyId)
+    ?? usableAccount(db, read(db, 'res.company', companyId)?.[companyField], companyId);
+}
+
+/** One entry line; `balance` is debit-positive in company currency, `amountCurrency` in the order's currency. */
+const entryLine = (db, order, balance, amountCurrency, accountId, name, distribution) => {
+  const foreign = order.currency_id && order.currency_id !== companyCurrencyRecord(db, companyOf(order)).id;
+  return {
+    account_id: accountId, name,
+    debit: balance > 0 ? balance : 0, credit: balance < 0 ? -balance : 0,
+    ...(foreign ? { currency_id: order.currency_id, amount_currency: amountCurrency } : {}),
+    ...(distribution && Object.keys(distribution).length ? { analytic_distribution: distribution } : {}),
+  };
+};
+
+/**
+ * Merge counterpart lines sharing an account and currency, blending their analytic distributions by weight
+ * (Odoo `_merge_aml_vals`). Lines of one order share its currency, so their foreign amounts are summed.
+ */
+function mergeLines(lines, company) {
+  const groups = new Map();
+  for (const l of lines) {
+    const key = `${l.account_id}|${l.currency_id ?? ''}`;
+    groups.set(key, [...(groups.get(key) ?? []), l]);
+  }
+  return [...groups.values()].map((group) => {
+    if (group.length === 1) return group[0];
+    const balances = group.map((l) => l.debit - l.credit);
+    const total = roundCurrency(balances.reduce((s, b) => s + b, 0), company);
+    const weight = balances.reduce((s, b) => s + Math.abs(b), 0);
+    const distribution = {};
+    group.forEach((l, i) => {
+      for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * (weight ? Math.abs(balances[i]) / weight : 0);
+    });
+    const { analytic_distribution, ...first } = group[0];
+    return {
+      ...first, debit: total > 0 ? total : 0, credit: total < 0 ? -total : 0,
+      ...(first.currency_id ? { amount_currency: group.reduce((s, l) => s + (Number(l.amount_currency) || 0), 0) } : {}),
+      ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}),
+    };
+  });
+}
+
+/** First general journal of the company (Odoo `_compute_journal_id`). */
+export const defaultAccrualJournal = (db, companyId) => records(db, 'account.journal')
+  .filter((j) => j.type === 'general' && j.active !== false && (!j.company_id || j.company_id === companyId))
+  .sort((a, b) => a.id - b.id)[0]?.id ?? null;
+
+const NOTHING_TO_ACCRUE = "There doesn't appear to be anything to invoice for the selected order. However, you can use the amount field to force an accrual entry.";
+
+/**
+ * Lines of the accrual entry for `orders` at `date` (Odoo `_compute_move_vals`), with the order lines it covers.
+ * `amount` forces a manual accrual for a single order.
+ */
+export function accrualEntryLines(db, orders, { date, account_id: accountId = null, amount = null } = {}) {
+  const companyId = companyOf(orders[0]);
+  const company = companyCurrencyRecord(db, companyId);
+  const manual = orders.length === 1 && Number(amount) && (orders[0].order_line ?? []).some(productLine);
+  if (manual) {
+    const order = orders[0];
+    const lines = (order.order_line ?? []).filter(productLine);
+    const first = lines[0];
+    const product = read(db, 'product', first.product_id);
+    const accrual = usableAccount(db, accountId, companyId);
+    if (!accrual) throw new Error('Select an Accrual Account to accrue a manual amount');
+    const productAccount = perpetualGoods(db, order, product)
+      ? productProperty(db, product, 'property_stock_valuation_account_id', companyId) ?? expenseAccount(db, order, first)
+      : expenseAccount(db, order, first);
+    const total = roundCurrency(Number(amount), company);
+    const orderTotal = lines.reduce((s, l) => s + amounts([l], documentCurrency(db, order)).total, 0);
+    const distribution = {};
+    for (const l of lines) {
+      const ratio = orderTotal ? amounts([l], documentCurrency(db, order)).total / orderTotal : 0;
+      for (const [account, pct] of Object.entries(l.analytic_distribution ?? {})) distribution[account] = (distribution[account] ?? 0) + pct * ratio;
+    }
+    const plain = { ...order, currency_id: null };
+    return {
+      lines: [entryLine(db, plain, total, total, productAccount, 'Manual entry', first.analytic_distribution), entryLine(db, plain, -total, -total, accrual, 'Accrued total', distribution)],
+      covered: [], balance: total,
+    };
+  }
+  const lines = [];
+  const covered = [];
+  let balance = 0;
+  for (const order of orders) {
+    const counterparts = [];
+    for (const row of accrualRows(db, order, date)) {
+      if (perpetualGoods(db, order, row.product)) continue;
+      covered.push({ orderId: order.id, index: row.index });
+      const { amount: value, amountCurrency, label } = rowAmounts(db, order, row, date);
+      if (Math.abs(value) < EPS) continue;
+      const kind = row.qtyToBill > 0 ? 'bills_to_receive' : 'billed_not_received';
+      const accrual = usableAccount(db, accountId, companyId) ?? purchaseAccrualAccount(db, row.product, kind, companyId);
+      if (!accrual) throw new Error(kind === 'bills_to_receive'
+        ? 'Set a Bills to Receive Account on the product category or the company, or choose an Accrual Account'
+        : 'Set a Billed Not Received Account on the product category or the company, or choose an Accrual Account');
+      const distribution = row.line.analytic_distribution ?? null;
+      lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution));
+      counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, 'Accrued total', distribution));
+      balance += value;
+    }
+    lines.push(...mergeLines(counterparts, company));
+  }
+  if (!lines.length) throw new Error(orders.length === 1 ? NOTHING_TO_ACCRUE : 'There is nothing to accrue for the selected orders at this date.');
+  return { lines, covered, balance };
+}
+
+/** Wizard of the "Accrued Expense Entry" action (Odoo `account.accrued.orders.wizard` form). */
+export function accrualWizardSpec(db, ids) {
+  const orders = ids.map((id) => read(db, 'purchase.order', id)).filter(Boolean);
+  const companyId = orders[0] ? companyOf(orders[0]) : (db.settings?.current_company_id ?? 1);
+  const date = endOfPreviousMonth();
+  return {
+    title: 'Make Accrual Entries',
+    fields: [
+      { name: 'journal_id', type: 'many2one', relation: 'account.journal', label: 'Journal', required: true, default: defaultAccrualJournal(db, companyId),
+        domain: (j) => j.type === 'general' && j.active !== false && (!j.company_id || j.company_id === companyId) },
+      { name: 'account_id', type: 'many2one', relation: 'account.account', label: 'Accrual Account',
+        help: 'Leave empty to use the Bills to Receive or Billed Not Received account of each product category, or of the company.',
+        domain: (a) => a.active !== false && !a.deprecated && accountInCompany(a, companyId) && ['liability_current', 'asset_current', 'asset_prepayments'].includes(a.account_type) },
+      { name: 'amount', type: 'monetary', label: 'Amount', invisible: () => orders.length !== 1,
+        help: 'Specify an arbitrary value that will be accrued on a default account for the entire order, regardless of the products on the different lines.' },
+      { name: 'date', type: 'date', label: 'Date', required: true, default: date },
+      { name: 'reversal_date', type: 'date', label: 'Reversal Date', required: true, default: addDays(date, 1) },
+    ],
+    // Odoo `_compute_reversal_date`: moving the date past the reversal date moves the reversal to the next day.
+    onchange: (values, name) => (name === 'date' && values.date && (!values.reversal_date || values.reversal_date <= values.date)
+      ? { reversal_date: addDays(values.date, 1) } : {}),
+  };
+}
+
+/**
+ * Book the accrual entry of `ids` (purchase orders) at `values.date`, reversed on `values.reversal_date`
+ * (Odoo `create_entries`). The entry is posted; its reversal is posted now when its date has come, else scheduled.
+ * The covered order lines record the entry so they are not accrued again while it stands.
+ */
+export function createAccrualEntry(db, ids, values = {}) {
+  const orders = [...new Set(ids)].map((id) => read(db, 'purchase.order', id)).filter(Boolean);
+  if (!orders.length) throw new Error('Please select at least one item from the list.');
+  const { date, reversal_date: reversalDate } = values;
+  if (!date || !reversalDate) throw new Error('Set the accrual date and the reversal date');
+  if (reversalDate <= date) throw new Error('Reversal date must be posterior to date.');
+  const companyId = companyOf(orders[0]);
+  if (orders.some((o) => companyOf(o) !== companyId)) throw new Error('Entries can only be created for a single company at a time.');
+  const companyCurrency = companyCurrencyRecord(db, companyId).id;
+  if (new Set(orders.map((o) => o.currency_id ?? companyCurrency)).size > 1) throw new Error('Cannot create an accrual entry with orders in different currencies.');
+  const journalId = Number(values.journal_id) || defaultAccrualJournal(db, companyId);
+  const journal = journalId ? read(db, 'account.journal', journalId) : null;
+  if (!journal || journal.type !== 'general' || (journal.company_id && journal.company_id !== companyId)) throw new Error('Select a miscellaneous journal of the company');
+  const { lines, covered, balance } = accrualEntryLines(db, orders, { date, account_id: values.account_id ? Number(values.account_id) : null, amount: values.amount });
+  const accrualType = balance >= 0 ? 'Bills to receive' : 'Billed not received';
+  const made = create(db, 'account.move', {
+    move_type: 'entry', state: 'draft', name: '/', company_id: companyId, journal_id: journal.id,
+    date, invoice_date: date, ref: `${accrualType} entry as of ${date}`,
+    auto_reverse: true, reverse_date: reversalDate, reverse_journal_id: journal.id,
+    line_ids: lines,
+  });
+  let next = postMove(made.db, made.id);
+  const entry = read(next, 'account.move', made.id);
+  const reversal = records(next, 'account.move').find((m) => m.reversed_entry_id === entry.id);
+  const reversalName = reversal?.name && reversal.name !== '/' ? reversal.name : (reversal?.ref ?? '');
+  for (const order of orders) {
+    const indexes = new Set(covered.filter((c) => c.orderId === order.id).map((c) => c.index));
+    if (!indexes.size) continue;
+    const current = read(next, 'purchase.order', order.id);
+    next = write(next, 'purchase.order', order.id, {
+      order_line: current.order_line.map((l, i) => (indexes.has(i) ? { ...l, accrual_move_ids: [...new Set([...(l.accrual_move_ids ?? []), entry.id])] } : l)),
+    });
+    next = postNote(next, 'purchase.order', order.id, `Accrual entry created on ${date}: ${entry.name}. And its reverse entry: ${reversalName}.`);
+  }
+  return { db: next, id: entry.id, reversal_id: reversal?.id ?? null, go: `#/accounting/entries/${entry.id}` };
+}

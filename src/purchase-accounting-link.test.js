@@ -1,0 +1,274 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { create, read, search, write } from './orm.js';
+import { addDays, today } from './models/common.js';
+import { models } from './models/index.js';
+import { seed } from './seed.js';
+import { applyDiff, diffDb } from './sync.js';
+import { accrualRows, accrualWizardSpec, createAccrualEntry, endOfPreviousMonth, invoicedQtyAt, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
+import { orderBills } from './models/purchaseaccounting.js';
+
+const CLERK = { isAdmin: false, author: 'Clerk' };
+const sync = (base, next) => applyDiff(base, diffDb(base, next), CLERK);
+const button = (model, label) => models[model].form.buttons.find((b) => b.label === label);
+const run = (db, model, id, label, ...rest) => button(model, label).run(db, read(db, model, id), ...rest).db;
+const filter = (id) => models['purchase.order'].filters.flat().find((f) => f.id === id);
+const accrualAction = models['purchase.order'].listActions.find((a) => a.label === 'Accrued Expense Entry');
+const order = (db, id) => read(db, 'purchase.order', id);
+const lineOf = (db, id, productId) => order(db, id).order_line.find((l) => l.product_id === productId);
+
+/** Seed plus accrual accounts, a foreign currency with fixed rates and three kinds of product. */
+function setup() {
+  let db = seed();
+  const mk = (vals) => { const r = create(db, 'account.account', vals); db = r.db; return r.id; };
+  const btr = mk({ code: '211500', name: 'Bills to Receive', account_type: 'liability_current' });
+  const bnr = mk({ code: '131500', name: 'Billed Not Received', account_type: 'asset_current' });
+  const catBtr = mk({ code: '211600', name: 'Category Bills to Receive', account_type: 'liability_current' });
+  db = write(db, 'res.company', 1, { account_bills_to_receive_id: btr, account_billed_not_received_id: bnr });
+  // 1 USD (company currency) buys 2 EUR until March 2026, then 4 EUR.
+  db = write(db, 'res.currency', 2, { rate_ids: [{ date: '2025-01-01', rate: 2 }, { date: '2026-03-01', rate: 4 }] });
+  const mkProduct = (vals) => { const r = create(db, 'product', vals); db = r.db; return r.id; };
+  const service = mkProduct({ name: 'Consulting', type: 'service', cost: 100, purchase_method: 'purchase', property_account_expense_id: 25 });
+  const periodic = mkProduct({ name: 'Paper reams', type: 'goods', cost: 5, valuation: 'manual_periodic', purchase_method: 'receive', property_account_expense_id: 24 });
+  const perpetual = mkProduct({ name: 'Chairs (perpetual)', type: 'goods', cost: 7, cost_method: 'average', purchase_method: 'receive' });
+  return { db, btr, bnr, catBtr, service, periodic, perpetual };
+}
+
+function confirmedOrder(db, vals) {
+  const po = create(db, 'purchase.order', { partner_id: 2, ...vals });
+  return { db: run(po.db, 'purchase.order', po.id, 'Confirm Order'), id: po.id };
+}
+
+/** Validate the order's open receipt on `date`, receiving `qty` per product (the rest becomes a backorder). */
+function receive(db, poId, date, qty) {
+  const picking = search(db, 'stock.picking').find((p) => p.purchase_id === poId && ['ready', 'waiting', 'draft'].includes(p.state));
+  const moves = picking.move_ids.map((m) => ({ ...m, quantity: qty[m.product_id] ?? 0 }));
+  const ready = write(db, 'stock.picking', picking.id, { move_ids: moves });
+  return run(ready, 'stock.picking', picking.id, 'Validate', {}, { date });
+}
+
+/** Create the order's bill, date it and post it. */
+function bill(db, poId, date) {
+  const out = button('purchase.order', 'Create Bill').run(db, order(db, poId));
+  const id = Number(out.go.split('/').pop());
+  const dated = write(out.db, 'account.move', id, { invoice_date: date, date });
+  return { db: run(dated, 'account.move', id, 'Confirm'), id };
+}
+
+test('order currency: product cost converts at the order date unless the vendor has a pricelist row', () => {
+  const { db, service } = setup();
+  const lines = models['purchase.order'].fields.order_line;
+  const record = { partner_id: 2, currency_id: 2, date_order: '2026-02-15', company_id: 1 };
+  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', db, record).price_unit, 200);
+  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', db, { ...record, date_order: '2026-04-01' }).price_unit, 400);
+  // Company currency: the cost as is.
+  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', db, { ...record, currency_id: null }).price_unit, 100);
+  // Another field changing keeps the price, as Odoo keeps the price when only the order's currency changes.
+  assert.equal(lines.onchange({ product_id: service, qty: 3, price_unit: 55 }, 'qty', db, record).price_unit, 55);
+  const withSeller = create(db, 'product.supplierinfo', { partner_id: 2, product_id: service, price: 90, currency_id: 2 }).db;
+  assert.equal(lines.onchange({ product_id: service, qty: 1 }, 'product_id', withSeller, record).price_unit, 100, 'vendor pricelists are applied by Apply Vendor Prices');
+});
+
+test('foreign-currency order: receipt valued at the receipt date rate, bill in the order currency at the bill date rate', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { currency_id: 2, date_order: '2026-02-01', order_line: [{ product_id: ctx.perpetual, qty: 4, price_unit: 20, tax: 0 }] });
+  db = po.db;
+  const received = receive(db, po.id, '2026-02-10', { [ctx.perpetual]: 4 });
+  const layer = search(received, 'stock.valuation.layer').find((l) => l.product_id === ctx.perpetual && !read(db, 'stock.valuation.layer', l.id));
+  assert.equal(layer.value, 40, '4 x 20 EUR at 2 EUR per USD');
+  // Sync replays receipts dated within a day of the server's date only, so this past-dated one is not synced.
+  db = received;
+  const billed = bill(db, po.id, '2026-03-10');
+  const move = read(billed.db, 'account.move', billed.id);
+  assert.equal(move.currency_id, 2);
+  assert.equal(move.state, 'posted');
+  const payable = move.line_ids.find((l) => l.account_type === 'liability_payable' || read(billed.db, 'account.account', l.account_id)?.account_type === 'liability_payable');
+  assert.equal(payable.credit, 20, '80 EUR at 4 EUR per USD');
+  assert.equal(payable.amount_currency, -80);
+  db = sync(db, billed.db);
+  assert.equal(order(db, po.id).invoice_status, 'invoiced');
+});
+
+test('Bill to Receive and Prepaid Expense filters follow partial receipts, bills and refunds', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { order_line: [{ product_id: ctx.periodic, qty: 10, price_unit: 5, tax: 0 }] });
+  db = po.db;
+  const btr = (d) => filter('bill_to_receive').fn(order(d, po.id), d);
+  const prepaid = (d) => filter('prepaid_expense').fn(order(d, po.id), d);
+  assert.deepEqual([btr(db), prepaid(db)], [false, false], 'nothing received or billed');
+  db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 4 }));
+  assert.deepEqual([btr(db), prepaid(db)], [true, false], 'received 4, billed 0');
+  const first = bill(db, po.id, today());
+  db = sync(db, first.db);
+  assert.deepEqual([btr(db), prepaid(db)], [false, false], 'received 4, billed 4');
+  const line = lineOf(db, po.id, ctx.periodic);
+  const extra = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, purchase_id: po.id, invoice_date: today(), date: today(),
+    invoice_line_ids: [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 3, price_unit: 5, tax: 0 }] });
+  db = sync(db, run(extra.db, 'account.move', extra.id, 'Confirm'));
+  assert.deepEqual([btr(db), prepaid(db)], [false, true], 'received 4, billed 7');
+  const refunded = button('account.move', 'Refund').run(db, read(db, 'account.move', extra.id), { refund_method: 'refund', reason: '', date: today() });
+  const refund = search(refunded.db, 'account.move').find((m) => m.move_type === 'in_refund' && m.reversed_entry_id === extra.id);
+  const posted = refund.state === 'posted' ? refunded.db : run(refunded.db, 'account.move', refund.id, 'Confirm');
+  db = sync(db, posted);
+  assert.equal(lineOf(db, po.id, ctx.periodic).qty_invoiced, 4);
+  assert.deepEqual([btr(db), prepaid(db)], [false, false], 'refund takes the extra billing back');
+  // A draft RFQ never matches.
+  const rfq = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: ctx.periodic, qty: 1, price_unit: 5, qty_delivered: 1 }] });
+  assert.equal(filter('bill_to_receive').fn(order(rfq.db, rfq.id), rfq.db), false);
+});
+
+test('Bills smart button counts the order bills and refunds and opens them', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 100, tax: 0 }] });
+  db = bill(po.db, po.id, today()).db;
+  const smart = models['purchase.order'].form.smart.find((s) => s.label === 'Bills');
+  assert.equal(smart.value(db, order(db, po.id)), 1);
+  const billId = orderBills(db, order(db, po.id))[0].id;
+  assert.equal(smart.target(order(db, po.id), db), `accounting/bills/${billId}`);
+  const refunded = button('account.move', 'Refund').run(db, read(db, 'account.move', billId), { refund_method: 'refund', reason: '', date: today() });
+  db = refunded.db;
+  const ids = orderBills(db, order(db, po.id)).map((m) => m.id);
+  assert.equal(smart.value(db, order(db, po.id)), 2);
+  assert.equal(smart.target(order(db, po.id), db), `accounting/entries?view=list&rel=id:${ids.join(',')}`);
+});
+
+test('accrual accounts: the category account wins over the company default', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const product = read(db, 'product', ctx.periodic);
+  assert.equal(purchaseAccrualAccount(db, product, 'bills_to_receive', 1), ctx.btr);
+  assert.equal(purchaseAccrualAccount(db, product, 'billed_not_received', 1), ctx.bnr);
+  const categ = create(db, 'product.category', { name: 'Stationery', property_account_bills_to_receive_id: ctx.catBtr });
+  db = write(categ.db, 'product', ctx.periodic, { categ_id: categ.id });
+  assert.equal(purchaseAccrualAccount(db, read(db, 'product', ctx.periodic), 'bills_to_receive', 1), ctx.catBtr);
+  assert.equal(purchaseAccrualAccount(db, read(db, 'product', ctx.periodic), 'billed_not_received', 1), ctx.bnr);
+  const company = models['res.company'];
+  assert.equal(company.fields.account_bills_to_receive_id.label, 'Bills to Receive Account');
+  assert.equal(company.fields.account_billed_not_received_id.label, 'Billed Not Received Account');
+});
+
+/** An order with a service, periodic and perpetual goods: received 4 + 3 on 20 Jan, the other 6 on 10 Feb, billed in full on 15 Feb. */
+function januaryOrder(extra = {}) {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { date_order: '2026-01-10', order_line: [
+    { product_id: ctx.service, qty: 2, price_unit: 100, tax: 0 },
+    { product_id: ctx.periodic, qty: 10, price_unit: 5, tax: 0, discount: 10 },
+    { product_id: ctx.perpetual, qty: 3, price_unit: 7, tax: 0 },
+  ], ...extra });
+  db = sync(ctx.db, po.db);
+  // Sync replays receipts dated within a day of the server's date only: these past receipts stay local.
+  db = receive(db, po.id, '2026-01-20', { [ctx.periodic]: 4, [ctx.perpetual]: 3 });
+  db = receive(db, po.id, '2026-02-10', { [ctx.periodic]: 6 });
+  const billed = bill(db, po.id, '2026-02-15');
+  db = sync(db, billed.db);
+  return { ...ctx, db, po: po.id, billId: billed.id };
+}
+
+test('quantities at a date replay receipts and bills dated up to it', () => {
+  const ctx = januaryOrder();
+  const po = order(ctx.db, ctx.po);
+  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-01-31'), [2, 4, 3], 'service billed on ordered quantities counts as received');
+  assert.deepEqual(invoicedQtyAt(ctx.db, po, '2026-01-31'), [0, 0, 0]);
+  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-02-12'), [2, 10, 3]);
+  assert.deepEqual(invoicedQtyAt(ctx.db, po, '2026-02-20'), [2, 10, 3]);
+  assert.deepEqual(receivedQtyAt(ctx.db, po, today()), po.order_line.map((l, i) => (i === 0 ? 2 : l.qty_delivered)));
+  assert.deepEqual(accrualRows(ctx.db, po, '2026-02-20'), [], 'nothing to accrue once billed');
+});
+
+test('accrued expense entry as of a past date: services and periodic goods, perpetual goods left out, reversal on the next day', () => {
+  const ctx = januaryOrder();
+  let db = ctx.db;
+  const spec = accrualWizardSpec(db, [ctx.po]);
+  const defaults = Object.fromEntries(spec.fields.map((f) => [f.name, f.default ?? null]));
+  assert.equal(defaults.date, endOfPreviousMonth());
+  assert.equal(defaults.reversal_date, addDays(endOfPreviousMonth(), 1));
+  assert.equal(read(db, 'account.journal', defaults.journal_id).type, 'general');
+  assert.deepEqual(spec.onchange({ ...defaults, date: '2026-03-31', reversal_date: '2026-03-01' }, 'date'), { reversal_date: '2026-04-01' });
+  assert.deepEqual(spec.onchange({ ...defaults, date: '2026-01-31', reversal_date: '2026-03-01' }, 'date'), {}, 'a later reversal date stays');
+  assert.throws(() => createAccrualEntry(db, [ctx.po], { ...defaults, date: '2026-01-31', reversal_date: '2026-01-31' }), /Reversal date must be posterior to date/);
+
+  const out = accrualAction.run(db, [ctx.po], { ...defaults, date: '2026-01-31', reversal_date: '2026-02-01' });
+  const entry = read(out.db, 'account.move', out.id);
+  assert.equal(entry.state, 'posted');
+  assert.equal(entry.date, '2026-01-31');
+  assert.equal(entry.ref, 'Bills to receive entry as of 2026-01-31');
+  assert.equal(entry.purchase_id ?? null, null, 'the accrual is not a bill of the order');
+  const byAccount = (id) => entry.line_ids.filter((l) => l.account_id === id);
+  assert.deepEqual(byAccount(25).map((l) => [l.debit, l.credit]), [[200, 0]], 'service: 2 x 100');
+  assert.deepEqual(byAccount(24).map((l) => [l.debit, l.credit]), [[18, 0]], 'periodic goods: 4 x 5 less 10%');
+  assert.match(byAccount(24)[0].name, /; 0 Billed, 4 Received at \$4\.50 each$/);
+  assert.deepEqual(byAccount(ctx.btr).map((l) => [l.debit, l.credit, l.name]), [[0, 218, 'Accrued total']], 'one merged counterpart');
+  assert.equal(entry.line_ids.length, 3, 'perpetual goods sit on the stock interim account already');
+  const reversal = search(out.db, 'account.move').find((m) => m.reversed_entry_id === entry.id);
+  assert.equal(reversal.date, '2026-02-01');
+  assert.equal(reversal.state, 'posted');
+  const lines = order(out.db, ctx.po).order_line;
+  assert.deepEqual(lines.map((l) => l.accrual_move_ids ?? []), [[entry.id], [entry.id], []]);
+  assert.ok(out.db.messages.some((m) => m.model === 'purchase.order' && m.res_id === ctx.po && String(m.body).startsWith(`Accrual entry created on 2026-01-31: ${entry.name}. And its reverse entry: ${reversal.name}.`)));
+
+  db = sync(db, out.db);
+  // The lines carry an accrual still standing on 31 January: a second run for that date has nothing to accrue.
+  assert.throws(() => createAccrualEntry(db, [ctx.po], { ...defaults, date: '2026-01-31', reversal_date: '2026-02-01' }), /anything to invoice/);
+  // On 12 February the January accrual is reversed and the second receipt is in: accrue again.
+  const feb = createAccrualEntry(db, [ctx.po], { ...defaults, date: '2026-02-12', reversal_date: addDays(today(), 10) });
+  const febEntry = read(feb.db, 'account.move', feb.id);
+  assert.deepEqual(febEntry.line_ids.filter((l) => l.account_id === 24).map((l) => l.debit), [45], '10 received at 4.50');
+  const scheduled = search(feb.db, 'account.move').find((m) => m.reversed_entry_id === feb.id);
+  assert.equal(scheduled.state, 'draft', 'a reversal in the future waits for its date');
+  assert.equal(scheduled.auto_post, 'at_date');
+  assert.equal(scheduled.date, addDays(today(), 10));
+  db = sync(db, feb.db);
+  assert.equal(read(db, 'account.move', feb.id).state, 'posted');
+});
+
+test('billed before received: Billed not received entry valued at the billed price, mixed currencies refused', () => {
+  const ctx = setup();
+  let db = ctx.db;
+  const po = confirmedOrder(db, { date_order: '2026-03-01', order_line: [{ product_id: ctx.periodic, qty: 5, price_unit: 10, tax: 0 }] });
+  db = po.db;
+  const line = lineOf(db, po.id, ctx.periodic);
+  const early = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, purchase_id: po.id, invoice_date: '2026-03-05', date: '2026-03-05',
+    invoice_line_ids: [{ product_id: ctx.periodic, purchase_line_id: line.id, qty: 5, price_unit: 12, tax: 0 }] });
+  db = run(early.db, 'account.move', early.id, 'Confirm');
+  db = receive(db, po.id, '2026-03-20', { [ctx.periodic]: 2 });
+  const out = createAccrualEntry(db, [po.id], { date: '2026-03-10', reversal_date: '2026-03-11' });
+  const entry = read(out.db, 'account.move', out.id);
+  assert.equal(entry.ref, 'Billed not received entry as of 2026-03-10');
+  assert.deepEqual(entry.line_ids.filter((l) => l.account_id === 24).map((l) => [l.debit, l.credit]), [[0, 60]], '5 billed at 12');
+  assert.deepEqual(entry.line_ids.filter((l) => l.account_id === ctx.bnr).map((l) => [l.debit, l.credit]), [[60, 0]]);
+  // After the receipt on 20 March, 2 of the 5 billed are received at the order price: 60 billed less 2 x 10.
+  const late = createAccrualEntry(out.db, [po.id], { date: '2026-03-25', reversal_date: '2026-03-26' });
+  assert.deepEqual(read(late.db, 'account.move', late.id).line_ids.filter((l) => l.account_id === 24).map((l) => l.credit), [40]);
+
+  const foreign = confirmedOrder(db, { currency_id: 2, order_line: [{ product_id: ctx.service, qty: 1, price_unit: 10, tax: 0 }] });
+  assert.throws(() => createAccrualEntry(foreign.db, [po.id, foreign.id], { date: '2026-03-10', reversal_date: '2026-03-11' }), /Cannot create an accrual entry with orders in different currencies\./);
+});
+
+test('foreign-currency accrual converts at the accrual date and keeps the order currency amounts', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { currency_id: 2, date_order: '2026-01-05', order_line: [{ product_id: ctx.service, qty: 2, price_unit: 100, tax: 0 }] });
+  const jan = createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01' });
+  const expense = read(jan.db, 'account.move', jan.id).line_ids.find((l) => l.account_id === 25);
+  assert.deepEqual([expense.debit, expense.currency_id, expense.amount_currency], [100, 2, 200], '200 EUR at 2 EUR per USD');
+  const mar = createAccrualEntry(po.db, [po.id], { date: '2026-03-31', reversal_date: '2026-04-01' });
+  assert.equal(read(mar.db, 'account.move', mar.id).line_ids.find((l) => l.account_id === 25).debit, 50, '200 EUR at 4 EUR per USD');
+});
+
+test('manual amount accrues one order on the chosen account', () => {
+  const ctx = setup();
+  const po = confirmedOrder(ctx.db, { order_line: [{ product_id: ctx.periodic, qty: 5, price_unit: 10, tax: 0 }] });
+  assert.throws(() => createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01' }), /anything to invoice/);
+  assert.throws(() => createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01', amount: 30 }), /Select an Accrual Account/);
+  const out = createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01', amount: 30, account_id: ctx.btr });
+  const lines = read(out.db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.name, l.debit, l.credit]);
+  assert.deepEqual(lines, [[24, 'Manual entry', 30, 0], [ctx.btr, 'Accrued total', 0, 30]]);
+});
+
+test('product category form lists the purchase accrual accounts after the expense account', () => {
+  const group = models['product.category'].form.tabs.find((t) => t.label === 'Accounting').groups[0];
+  assert.deepEqual(group.slice(0, 4), ['property_account_income_categ_id', 'property_account_expense_categ_id', 'property_account_bills_to_receive_id', 'property_account_billed_not_received_id']);
+});

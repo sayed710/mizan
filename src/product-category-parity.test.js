@@ -172,6 +172,8 @@ test('form view matches Odoo 20 layout: titleLabel, placeholder, smart button, t
     assert.deepEqual(fieldLabelsOf(groups[1]), [
       'Income Account',
       'Expense Account',
+      'Bills to Receive Account',
+      'Billed Not Received Account',
       'Invoices to be Issued Account',
       'Invoiced Not Delivered Account',
     ]);
