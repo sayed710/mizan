@@ -10,7 +10,7 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { postMove, registerPayment, resequenceMoves, residual } from './models/accounting.js';
 import { accountId, journalItems, reconciledJournalItems } from './models/ledger.js';
-import { confirmAsset, createLedgerVariant, disposeAsset, modifyAsset, pauseAsset, postDepreciation, resumeAsset } from './models/assets.js';
+import { assetStepCents, confirmAsset, createLedgerVariant, partialDepreciationCents, disposeAsset, modifyAsset, pauseAsset, postDepreciation, resumeAsset } from './models/assets.js';
 import { addDays, today, total } from './models/common.js';
 import { taxSnapshot } from './models/taxes.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -517,8 +517,15 @@ test('QODO 1: Installment smaller than invoice-wide withholding keeps withhold_p
   db2 = registerPayment(db2, read(db2, 'account.move', inv2.id), { amount: '900', date: today(), journal_id: bankJournal.id, withhold: 'payment' }).db;
   const wiz2 = regBtn.wizard(db2, read(db2, 'account.move', inv2.id));
   const defs2 = wizardDefaults(wiz2);
-  assert.notEqual(defs2.withhold, 'withhold');
+  assert.equal(defs2.withhold, 'withhold_pay');
   assert.equal(defs2.amount, '50');
+  // The fully withheld installment books its prorated withholding, with nothing left to pay in cash.
+  assert.equal(defs2.withholding_line_ids.reduce((sum, l) => sum + l.amount, 0), 50);
+  assert.equal(wiz2.fields.find((f) => f.name === 'withholding_net_amount').compute(defs2), 0);
+  const baseAcc = create(db2, 'account.account', { code: '999100', name: 'Withholding Base', account_type: 'liability_current', company_id: 1 });
+  const configured = write(baseAcc.db, 'res.company', 1, { withholding_tax_base_account_id: baseAcc.id });
+  const paid = registerPayment(configured, read(configured, 'account.move', inv2.id), { ...defs2, journal_id: bankJournal.id }).db;
+  assert.equal(read(paid, 'account.move', inv2.id).amount_residual, 50);
 });
 
 test('QODO 2: Mid-period standalone variant disposal compares main and variant at the same cutoff', () => {
@@ -663,8 +670,9 @@ test('QODO 4: Resumed monthly asset disposed before shifted board date uses the 
   const disposed = disposeAsset(db, resumed, { date: '2026-06-01', lossAccountId: lossAcc });
   const after = read(disposed, 'account.asset', made.id);
   const partialLine = after.depreciation_ids.find((l) => l.date === '2026-06-01');
-  // Shifted period 2026-05-01..2026-06-13 has constant length 1 + 13/30 = 43/30; elapsed 2026-05-01..2026-06-01 = 31/30
-  const expected = Math.round(Math.round(nextLine.amount * 100) * (31 / 43)) / 100;
+  // Shifted period 2026-05-01..2026-06-13 is 43/30 long, 13 of those days paused (05-16..05-28): active 30/30.
+  // Elapsed 2026-05-01..2026-06-01 is 31/30, active 18/30, so the paused days earn nothing.
+  const expected = Math.round(Math.round(nextLine.amount * 100) * (18 / 30)) / 100;
   assert.equal(partialLine.amount, expected);
   assert.ok(partialLine.amount > 50, 'Must include May + June 1, not just 1 June day');
 });
@@ -967,4 +975,57 @@ test('FINDING 6: Legacy moves without display_type, product display_type on base
   const check = checkInalterability(secured, { journalId: securedMove.journal_id, companyId: 1 });
   assert.equal(check.length, 1);
   assert.equal(check[0].status, 'ok');
+});
+
+function monthlyAsset(db, vals) {
+  const accs = assetAccounts(db, 1);
+  const made = create(db, 'account.asset', {
+    ...accs, company_id: 1, prorata: true, salvage_value: 0, method: 'linear', method_period: '1', ...vals,
+  });
+  return { db: confirmAsset(made.db, read(made.db, 'account.asset', made.id)), id: made.id, accs, lossAcc: accountId(db, '680000', 1) };
+}
+
+const synced = (before, after) => applyDiff(before, diffDb(before, after), { isAdmin: false });
+
+test('QODO R2-1: a whole-unit company currency quantizes the partial accrual to whole units', () => {
+  const asset = monthlyAsset(seed(), { name: 'Yen Daily', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1000, method_number: 12 });
+  const db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-02-28');
+  const current = read(db, 'account.asset', asset.id);
+  const fine = partialDepreciationCents(current, '2026-03-10');
+  const whole = partialDepreciationCents(current, '2026-03-10', 100);
+  assert.notEqual(fine % 100, 0);
+  assert.equal(whole % 100, 0);
+  assert.equal(whole, Math.round(fine / 100) * 100);
+  assert.equal(assetStepCents(db, current), 1);
+});
+
+test('QODO R2-3: a daily linear asset disposed after its useful life ends but before the last posting date books the whole last installment', () => {
+  const asset = monthlyAsset(seed(), { name: 'Daily Ends Early', acquisition_date: '2026-01-15', prorata_date: '2026-01-15', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-12-31');
+  const last = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => !l.posted);
+  assert.equal(last.date, '2027-01-31');
+  const disposed = disposeAsset(db, read(db, 'account.asset', asset.id), { date: '2027-01-20', lossAccountId: asset.lossAcc });
+  const after = read(synced(db, disposed), 'account.asset', asset.id);
+  assert.equal(after.depreciation_ids.find((l) => l.date === '2027-01-20').amount, last.amount);
+  assert.equal(after.depreciation_ids.filter((l) => l.posted).reduce((sum, l) => sum + Math.round(l.amount * 100), 0), 120000);
+});
+
+test('QODO R2-4: a paused asset disposed on a pending board date dates its partial line at the pause date and syncs', () => {
+  const asset = monthlyAsset(seed(), { name: 'Paused Board Date', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'daily_computation', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  const disposed = disposeAsset(db, read(db, 'account.asset', asset.id), { date: '2026-05-31', lossAccountId: asset.lossAcc });
+  const after = read(synced(db, disposed), 'account.asset', asset.id);
+  const partial = after.depreciation_ids.find((l) => l.posted && l.date === '2026-05-15');
+  const mayLine = read(db, 'account.asset', asset.id).depreciation_ids.find((l) => l.date === '2026-05-31');
+  assert.equal(partial.amount, Math.round(mayLine.amount * 100 * 15 / 31) / 100);
+  assert.ok(!after.depreciation_ids.some((l) => l.date === '2026-05-31'));
+});
+
+test('QODO R2-2: resuming records the pause period, through sync too', () => {
+  const asset = monthlyAsset(seed(), { name: 'Resume Sync', acquisition_date: '2026-01-01', prorata_date: '2026-01-01', prorata_computation_type: 'constant_periods', original_value: 1200, method_number: 12 });
+  let db = postDepreciation(asset.db, read(asset.db, 'account.asset', asset.id), '2026-04-30');
+  db = synced(db, pauseAsset(db, read(db, 'account.asset', asset.id), '2026-05-15'));
+  db = synced(db, resumeAsset(db, read(db, 'account.asset', asset.id), '2026-05-28'));
+  assert.deepEqual(read(db, 'account.asset', asset.id).pause_intervals, [{ from: '2026-05-15', to: '2026-05-28' }]);
 });

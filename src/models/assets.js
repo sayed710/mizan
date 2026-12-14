@@ -4,7 +4,7 @@ import { create, postNote, read, search, write, writeManyAtomic } from '../orm.j
 import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
 import { invoiceTaxGroups, journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
-import { cents } from '../money.js';
+import { cents, findCompanyCurrencyRecord } from '../money.js';
 import { allocateAnalyticShares, planOf } from '../analytic_distribution.js';
 import { configuredAccount } from './configured-account.js';
 import { currentCompany } from './company.js';
@@ -594,7 +594,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
         return 'Disposal fields can only be set through Sell or Dispose';
       }
       const variantAccumulated = postedCents(asset) + cents(asset.already_depreciated);
-      const mainAccumulated = accruedDepreciationCentsAt(mainVariant, asset.disposal_date);
+      const mainAccumulated = accruedDepreciationCentsAt(db, mainVariant, asset.disposal_date);
       const excess = Math.max(0, variantAccumulated - mainAccumulated);
       if (excess > 0) {
         if (!asset.account_recovery_id) {
@@ -1665,19 +1665,54 @@ function constantPeriodLength(start, end) {
   return (startMonthDays - sd + 1) / startMonthDays + fullMonths + ed / endMonthDays;
 }
 
-/** Partial-period depreciation cents derived from the next pending line and its own period `[start, line.date]`. */
-export function partialDepreciationCents(asset, date) {
+/** Date a partial accrual runs to: the disposal date, or the pause date of a paused asset (null when none accrues). */
+export function partialCutoff(asset, date) {
+  if (asset.state === 'open') return date;
+  if (asset.state === 'paused' && asset.pause_date) return date < asset.pause_date ? date : asset.pause_date;
+  return null;
+}
+
+/** Days in `[from, to]` the asset spent paused (resume shifts the board by these days). */
+function pausedDaysWithin(asset, from, to) {
+  return (asset.pause_intervals ?? []).reduce((sum, { from: paused, to: resumed }) => {
+    const a = Math.max(dayNumber(from), dayNumber(paused) + 1);
+    const b = Math.min(dayNumber(to), dayNumber(resumed));
+    return sum + Math.max(0, b - a + 1);
+  }, 0);
+}
+
+/** Last day a daily linear schedule earns depreciation, moved by the paused days (null for other schedules). */
+function dailyEarningEnd(asset) {
+  if (assetProrataComputation(asset) !== 'daily_computation' || (asset.method || 'linear') !== 'linear') return null;
+  const start = asset.prorata_date || asset.acquisition_date;
+  const n = asset.method_mode === 'rate' ? 1 / Number(asset.method_rate) : Number(asset.method_number);
+  if (!start || !(n > 0)) return null;
+  const months = Math.round(n * (String(asset.method_period) === '12' ? 12 : 1));
+  const paused = (asset.pause_intervals ?? []).reduce((sum, i) => sum + dayNumber(i.to) - dayNumber(i.from), 0);
+  return addDays(addMonthsClamped(start, months), paused - 1);
+}
+
+/** Active (unpaused) length of `[from, to]` in the asset's prorata unit: days, or 30-day months. */
+function activeLength(asset, computation, from, to) {
+  const paused = pausedDaysWithin(asset, from, to);
+  return computation === 'constant_periods'
+    ? constantPeriodLength(from, to) - paused / 30
+    : dayNumber(to) - dayNumber(from) + 1 - paused;
+}
+
+/** Company currency step in cents, so a partial accrual books exactly as the ledger rounds it. */
+export function assetStepCents(db, asset) {
+  const step = Math.round(Number(findCompanyCurrencyRecord(db, asset?.company_id ?? 1)?.rounding ?? 0.01) * 100);
+  return step > 0 ? step : 1;
+}
+
+/** Partial-period depreciation cents derived from the next pending line and its own active period `[start, line.date]`. */
+export function partialDepreciationCents(asset, date, stepCents = 1) {
   if (asset.method === 'no_depreciation') return 0;
   const computation = assetProrataComputation(asset);
   if (computation === 'none') return 0;
-  let cutoff;
-  if (asset.state === 'open') {
-    cutoff = date;
-  } else if (asset.state === 'paused' && asset.pause_date) {
-    cutoff = date < asset.pause_date ? date : asset.pause_date;
-  } else {
-    return 0;
-  }
+  const cutoff = partialCutoff(asset, date);
+  if (!cutoff) return 0;
   if ((asset.depreciation_ids ?? []).some((l) => l.date === cutoff)) return 0;
   const remaining = remainingDepreciableCents(asset);
   if (!(remaining > 0)) return 0;
@@ -1686,20 +1721,18 @@ export function partialDepreciationCents(asset, date) {
   if (!start || cutoff < start) return 0;
   const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
   if (!nextLine || cutoff >= nextLine.date) return 0;
-  const totalLen = computation === 'constant_periods'
-    ? constantPeriodLength(start, nextLine.date)
-    : dayNumber(nextLine.date) - dayNumber(start) + 1;
-  const elapsedLen = computation === 'constant_periods'
-    ? constantPeriodLength(start, cutoff)
-    : dayNumber(cutoff) - dayNumber(start) + 1;
+  const earnEnd = dailyEarningEnd(asset);
+  const end = earnEnd && earnEnd < nextLine.date ? earnEnd : nextLine.date;
+  const totalLen = activeLength(asset, computation, start, end);
+  const elapsedLen = activeLength(asset, computation, start, cutoff < end ? cutoff : end);
   if (!(totalLen > 0) || !(elapsedLen > 0)) return 0;
-  const raw = Math.round(cents(nextLine.amount) * Math.min(1, elapsedLen / totalLen));
+  const raw = Math.round(cents(nextLine.amount) * Math.min(1, elapsedLen / totalLen) / stepCents) * stepCents;
   return Math.min(remaining, Math.max(0, raw));
 }
 
 /** Accumulated depreciation cents (posted + already_depreciated + partial accrual up to `date`). */
-const accruedDepreciationCentsAt = (asset, date) => (
-  asset ? postedCents(asset) + cents(asset.already_depreciated) + partialDepreciationCents(asset, date) : 0
+const accruedDepreciationCentsAt = (db, asset, date) => (
+  asset ? postedCents(asset) + cents(asset.already_depreciated) + partialDepreciationCents(asset, date, assetStepCents(db, asset)) : 0
 );
 
 /** Post each unposted board line dated on or before `upTo`; the asset closes once all are posted. */
@@ -1736,11 +1769,13 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false,
   }
   if (!partial) return next;
   const current = read(next, 'account.asset', asset.id) ?? asset;
-  const partialCents = partialDepreciationCents(current, upTo);
+  const partialCents = partialDepreciationCents(current, upTo, assetStepCents(next, current));
   if (!(partialCents > 0)) return next;
   const partialAmount = partialCents / 100;
+  // A paused asset earned depreciation only up to its pause date, so the entry is dated there.
+  const bookDate = partialCutoff(current, upTo);
   const { db: booked, id } = postEntry(next, {
-    journal, date: upTo, ref: `${current.name} depreciation ${upTo}`,
+    journal, date: bookDate, ref: `${current.name} depreciation ${bookDate}`,
     ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
     lines: [{ account: expAcc, debit: partialAmount, analytic_distribution: current.analytic_distribution }, { account: depAcc, credit: partialAmount }],
     company,
@@ -1751,7 +1786,7 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false,
   const remainingLines = (current.depreciation_ids ?? []).filter((l) => !l.posted);
   const cumulated = (cents(current.already_depreciated) + postedCents(current) + partialCents) / 100;
   const remainingAfter = (cents(current.original_value) - cents(current.already_depreciated) - postedCents(current) - partialCents) / 100;
-  const lines = [...postedLines, { date: upTo, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
+  const lines = [...postedLines, { date: bookDate, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
   const fullyDepreciated = remainingLines.length === 0 || partialCents === remainingDepreciableCents(current);
   return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : current.state });
 }
@@ -1850,7 +1885,8 @@ export function resumeAsset(db, asset, date = today(), note = '') {
   const accumulated = cents(asset.already_depreciated) + postedCents(asset);
   const dates = pending.map((line) => addDays(line.date, days));
   const board = pending.length ? depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null })) : [];
-  const next = write(db, 'account.asset', asset.id, { state: 'open', pause_date: null, depreciation_ids: [...posted, ...board] });
+  const pause_intervals = [...(asset.pause_intervals ?? []), { from: asset.pause_date, to: date }];
+  const next = write(db, 'account.asset', asset.id, { state: 'open', pause_date: null, pause_intervals, depreciation_ids: [...posted, ...board] });
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
@@ -1983,7 +2019,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
     const main = read(db, 'account.asset', asset.main_variant_id);
     const caughtUp = main ? postDepreciation(db, main, date) : db;
     const currentMain = main ? read(caughtUp, 'account.asset', main.id) : null;
-    const mainAccumulated = accruedDepreciationCentsAt(currentMain, date);
+    const mainAccumulated = accruedDepreciationCentsAt(caughtUp, currentMain, date);
     const prepared = prepareVariantDisposal(caughtUp, read(caughtUp, 'account.asset', asset.id), { date, mainAccumulated });
     const next = write(prepared.db, 'account.asset', asset.id, prepared.vals);
     return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
@@ -2872,6 +2908,7 @@ export const assetModels = {
         date: { type: 'date', label: 'Date' }, amount: { type: 'monetary', label: 'Value Change' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Entry' },
       } },
       pause_date: { type: 'date', label: 'Pause Date', readonly: true },
+      pause_intervals: { type: 'json', label: 'Pause Periods', readonly: true, hidden: true },
       disposal_date: { type: 'date', label: 'Disposal Date', readonly: true, hideWhen: (r) => !r?.disposal_date },
       sale_value: { type: 'monetary', label: 'Sale Price', readonly: true, hideWhen: (r) => r?.sale_value == null || r?.sale_value === '' },
       sale_invoice_id: { type: 'many2one', relation: 'account.move', label: 'Sale Invoice', readonly: true },

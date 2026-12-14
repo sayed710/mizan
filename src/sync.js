@@ -24,7 +24,7 @@ import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js
 import { isRevaluationMovePair } from './models/closing.js';
 import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
-import { partialDepreciationCents } from './models/assets.js';
+import { assetStepCents, partialCutoff, partialDepreciationCents } from './models/assets.js';
 import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, isDocumentNumberLine, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
@@ -108,7 +108,9 @@ function generatedAssetMove(seen, original, move, changed) {
   const afterLines = linesByDate(asset.depreciation_ids ?? []);
   if (!beforeLines || !afterLines || (!allowDroppedFuture && beforeLines.size !== afterLines.size)) return false;
   const extraDates = [...afterLines.keys()].filter((date) => !beforeLines.has(date));
-  if (extraDates.length > 1 || (extraDates.length === 1 && (!isDisposal || extraDates[0] !== cutoffDate))) return false;
+  // A paused asset's partial line is dated at its pause date, every other partial line at the disposal date.
+  const partialDate = isPausedPartialDisposal ? partialCutoff(before, cutoffDate) : cutoffDate;
+  if (extraDates.length > 1 || (extraDates.length === 1 && (!isDisposal || extraDates[0] !== partialDate))) return false;
 
   const dueCutoff = isPausedPartialDisposal && before.pause_date < cutoffDate ? before.pause_date : cutoffDate;
   let linkedMoveCount = 0;
@@ -131,9 +133,9 @@ function generatedAssetMove(seen, original, move, changed) {
     const afterDueLines = (before.depreciation_ids ?? []).map((entry) => (
       !entry.posted && !isPausedPartialDisposal && entry.date <= cutoffDate ? { ...entry, posted: true } : entry
     ));
-    const expectedPartialCents = partialDepreciationCents({ ...before, depreciation_ids: afterDueLines }, cutoffDate);
+    const expectedPartialCents = partialDepreciationCents({ ...before, depreciation_ids: afterDueLines }, cutoffDate, assetStepCents(seen, before));
     if (!(expectedPartialCents > 0)) return false;
-    const partialLine = afterLines.get(cutoffDate);
+    const partialLine = afterLines.get(partialDate);
     if (!partialLine?.posted || !partialLine.move_id || Math.round(Number(partialLine.amount) * 100) !== expectedPartialCents) return false;
     const linkedMove = (seen.records['account.move'] ?? []).find((record) => record.id === partialLine.move_id);
     if (!changed.some(([model, record]) => model === 'account.move' && record.id === partialLine.move_id)

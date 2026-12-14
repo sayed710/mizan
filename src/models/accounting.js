@@ -7759,7 +7759,7 @@ export const accountingModels = {
             const init = paymentAmountsFor(initialDate, initialCurrId, 'next');
             const initialWhRes = init.whTotalAmt;
             const initialNetRes = roundCurrency(Math.max(0, init.openAmt - init.whForMode), init.currRec);
-            const initialWithhold = displayWithholding && initialWhRes > 0 ? (initialNetRes > 0 ? 'withhold_pay' : (init.isInst ? 'payment' : 'withhold')) : 'payment';
+            const initialWithhold = displayWithholding && initialWhRes > 0 ? (initialNetRes > 0 || init.isInst ? 'withhold_pay' : 'withhold') : 'payment';
             const initialAmt = initialWithhold === 'withhold' ? initialWhRes : init.openAmt;
             const initialWhLines = displayWithholding && initialWithhold !== 'payment'
               ? prepareDefaultWithholdingLines(db, [r], { paymentAmount: initialAmt, payCurrencyId: initialCurrId, date: initialDate, withhold: initialWithhold })
