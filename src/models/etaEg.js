@@ -311,15 +311,33 @@ function postedTaxDoc(move, line) {
 
 /**
  * Whether an older entry's posted tax rows are exactly the taxes rebuilt under one tax rounding policy, with the
- * discount share it was posted with. Rows are paired by tax id, or by name where a row or tax has no id.
+ * discount share it was posted with: row for row, not only in sum. A row is paired with its tax by id; a row that kept
+ * only a name goes to the one rebuilt tax of that name, and a name that fits more than one proves nothing.
  */
 function policyReproducesTaxes(db, move, method, ctx, unit) {
-  const key = (taxId, name) => (taxId != null ? `id:${Number(taxId)}` : `name:${clean(name)}`);
-  const diffs = new Map();
-  const add = (k, amount) => diffs.set(k, (diffs.get(k) ?? 0) + amount);
-  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) add(key(group.tax_id, group.tax_name), -group.document_amount);
-  for (const line of (move.line_ids ?? []).filter(isTaxLine)) add(key(line.tax_id, line.tax_name), postedTaxDoc(move, line));
-  return [...diffs.values()].every((d) => Math.abs(d) < unit / 2);
+  const identity = (taxId, name) => (taxId != null ? `id:${Number(taxId)}` : `name:${clean(name)}`);
+  const rebuilt = new Map();
+  for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
+    const k = identity(group.tax_id, group.tax_name);
+    rebuilt.set(k, { name: clean(group.tax_name), amounts: [...(rebuilt.get(k)?.amounts ?? []), group.document_amount] });
+  }
+  const posted = new Map();
+  for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
+    let k = identity(line.tax_id, line.tax_name);
+    if (line.tax_id == null && !rebuilt.has(k)) {
+      const named = [...rebuilt.entries()].filter(([, group]) => group.name === clean(line.tax_name));
+      if (named.length !== 1) return false;
+      [[k]] = named;
+    }
+    posted.set(k, [...(posted.get(k) ?? []), postedTaxDoc(move, line)]);
+  }
+  const keys = new Set([...rebuilt.keys(), ...posted.keys()]);
+  const sorted = (list) => [...list].filter((a) => Math.abs(a) >= unit / 2).sort((a, b) => a - b);
+  return [...keys].every((k) => {
+    const want = sorted(rebuilt.get(k)?.amounts ?? []);
+    const got = sorted(posted.get(k) ?? []);
+    return want.length === got.length && want.every((a, n) => Math.abs(a - got[n]) < unit / 2);
+  });
 }
 
 /**

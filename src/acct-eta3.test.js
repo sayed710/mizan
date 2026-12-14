@@ -659,3 +659,30 @@ test('ETA 22v: an older mixed-discount entry whose only tax the rounding wiped o
   assert.ok(buildEta(db, read(db, 'account.move', wiped)).errors.includes(ADJUSTED));
   assert.deepEqual(buildEta(db, read(db, 'account.move', free)).errors, []);
 });
+
+test('ETA 22w: an older entry that kept only tax names is still read row by row', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  taxLike(ctx, { name: 'Table 10%', amount_type: 'percent', amount: 10, eta_tax_type: 'T2', eta_sub_type: 'Tbl01' });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const small = (taxName) => [0, 1, 2].map(() => ({ price_unit: 0.05, taxName }));
+  const id = postInvoice(ctx, [{ price_unit: 1000 }, ...small('VAT 14%'), ...small('Table 10%')], { invoice_cash_rounding_id: cents });
+  const db = withLines(ctx.db, id, ({ tax_id: _taxId, ...line }) => unrecorded(line));
+  assert.ok(read(db, 'account.move', id).line_ids.some((l) => l.tax_name === 'VAT 14%' && l.tax_id == null));
+  assert.deepEqual(buildEta(db, read(db, 'account.move', id)).errors, []);
+});
+
+test('ETA 22y: a final invoice whose balance after the advance a tax rounding takes to nothing keeps its record and is refused', async () => {
+  const { invoiceLines } = await import('./models/ledger.js');
+  const ctx = egSetup();
+  const down = roundingMethod(ctx, { rounding: 0.1, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  // 100.04 + 14.01 VAT, less the 100 + 14 advance: 0.05 left, rounded down to nothing through the VAT.
+  const draft = create(ctx.db, 'account.move', { move_type: 'out_invoice', partner_id: ctx.buyer, invoice_date: '2026-03-10', date: '2026-03-10', company_id: ctx.co, invoice_cash_rounding_id: down,
+    invoice_line_ids: [prepare(ctx, { price_unit: 100.04 }), withAdvanceKey(prepare(ctx, { price_unit: 100 }), -1)] });
+  ctx.db = draft.db;
+  const move = read(ctx.db, 'account.move', draft.id);
+  const lines = invoiceLines(ctx.db, move);
+  assert.ok(!lines.some((l) => l.name === move.name && (l.debit || l.credit)), 'no balance is left to collect');
+  assert.deepEqual(lines.filter((l) => l.cash_rounding_tax_doc != null).map((l) => l.cash_rounding_tax_doc), [-0.05]);
+  assert.ok(buildEta(ctx.db, { ...move, state: 'posted', line_ids: lines }).errors.includes(ADJUSTED));
+});

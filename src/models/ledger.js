@@ -1190,8 +1190,10 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
   ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base);
   // What the cash rounding added to the taxes when posted (document currency), on the first counterpart that is kept,
   // so the decision outlives later edits of the rounding, the term or the tax settings, and a tax it wiped out.
-  const recordAt = move.invoice_cash_rounding_id ? journal.findIndex((line) => counterparts.includes(line)) : -1;
-  if (recordAt >= 0) journal[recordAt] = { ...journal[recordAt], cash_rounding_tax_doc: adjustTax ? diffDoc : 0 };
+  // A balance the rounding took to nothing keeps no counterpart; the record then goes on the first row that is kept.
+  const counterpartAt = journal.findIndex((line) => counterparts.includes(line));
+  const recordAt = move.invoice_cash_rounding_id ? (counterpartAt >= 0 ? counterpartAt : 0) : -1;
+  if (recordAt >= 0 && journal[recordAt]) journal[recordAt] = { ...journal[recordAt], cash_rounding_tax_doc: adjustTax ? diffDoc : 0 };
   return journal.map((line) => stornoLine(line, move.is_storno));
 }
 
