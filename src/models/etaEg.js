@@ -311,32 +311,50 @@ function postedTaxDoc(move, line) {
 
 /**
  * Whether an older entry's posted tax rows are exactly the taxes rebuilt under one tax rounding policy, with the
- * discount share it was posted with: row for row, not only in sum. A row is paired with its tax by id; a row that kept
- * only a name goes to the one rebuilt tax of that name, and a name that fits more than one proves nothing.
+ * discount share it was posted with: row for row, not only in sum. A row is known by its tax (its id, or the name of a
+ * row that kept only a name) and by the parent tax and tax tags it was posted with, never by today's account mapping.
+ * A name-only row goes to the one rebuilt tax that was ever called that and tagged the same way. Rows of one tax and
+ * tagging that differ in amount must also be told apart by name; when they cannot, the pairing proves nothing.
  */
 function policyReproducesTaxes(db, move, method, ctx, unit) {
-  const identity = (taxId, name) => (taxId != null ? `id:${Number(taxId)}` : `name:${clean(name)}`);
+  const traits = (row) => JSON.stringify([row.group_tax_id ?? null, [...(row.tax_tag_ids ?? [])].map(Number).sort((a, b) => a - b)]);
+  const identity = (row) => `${row.tax_id != null ? `id:${Number(row.tax_id)}` : `name:${clean(row.tax_name)}`}|${traits(row)}`;
+  const add = (map, k, row) => map.set(k, [...(map.get(k) ?? []), row]);
   const rebuilt = new Map();
   for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
-    const k = identity(group.tax_id, group.tax_name);
-    rebuilt.set(k, { name: clean(group.tax_name), amounts: [...(rebuilt.get(k)?.amounts ?? []), group.document_amount] });
+    add(rebuilt, identity(group), { name: clean(group.tax_name), amount: group.document_amount });
   }
   const posted = new Map();
   for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
-    let k = identity(line.tax_id, line.tax_name);
+    let k = identity(line);
     if (line.tax_id == null && !rebuilt.has(k)) {
-      const named = [...rebuilt.entries()].filter(([, group]) => group.name === clean(line.tax_name));
+      // Every name a tax was rebuilt under counts, so a tax renamed between two lines still finds both of its rows.
+      const named = [...rebuilt.entries()].filter(([key, rows]) => key.endsWith(`|${traits(line)}`) && rows.some((row) => row.name === clean(line.tax_name)));
       if (named.length !== 1) return false;
       [[k]] = named;
     }
-    posted.set(k, [...(posted.get(k) ?? []), postedTaxDoc(move, line)]);
+    add(posted, k, { name: clean(line.tax_name), amount: postedTaxDoc(move, line) });
   }
+  const kept = (rows) => rows.filter((row) => Math.abs(row.amount) >= unit / 2);
+  const same = (a, b) => {
+    const x = a.map((row) => row.amount).sort((m, n) => m - n);
+    const y = b.map((row) => row.amount).sort((m, n) => m - n);
+    return x.length === y.length && x.every((amount, n) => Math.abs(amount - y[n]) < unit / 2);
+  };
+  const oneAmount = (rows) => rows.every((row) => Math.abs(row.amount - rows[0].amount) < unit / 2);
   const keys = new Set([...rebuilt.keys(), ...posted.keys()]);
-  const sorted = (list) => [...list].filter((a) => Math.abs(a) >= unit / 2).sort((a, b) => a - b);
   return [...keys].every((k) => {
-    const want = sorted(rebuilt.get(k)?.amounts ?? []);
-    const got = sorted(posted.get(k) ?? []);
-    return want.length === got.length && want.every((a, n) => Math.abs(a - got[n]) < unit / 2);
+    const want = kept(rebuilt.get(k) ?? []);
+    const got = kept(posted.get(k) ?? []);
+    if (!same(want, got)) return false;
+    if (oneAmount(want)) return true;
+    // Different amounts under one tax and tagging: each name must carry its own amounts, and only one amount.
+    const names = new Set([...want, ...got].map((row) => row.name));
+    return [...names].every((name) => {
+      const w = want.filter((row) => row.name === name);
+      const g = got.filter((row) => row.name === name);
+      return same(w, g) && oneAmount(w);
+    });
   });
 }
 

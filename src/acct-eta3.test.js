@@ -686,3 +686,38 @@ test('ETA 22y: a final invoice whose balance after the advance a tax rounding ta
   assert.deepEqual(lines.filter((l) => l.cash_rounding_tax_doc != null).map((l) => l.cash_rounding_tax_doc), [-0.05]);
   assert.ok(buildEta(ctx.db, { ...move, state: 'posted', line_ids: lines }).errors.includes(ADJUSTED));
 });
+
+test('ETA 22z: an older entry whose tagged rows of one tax carry each other\'s amounts is not read as untouched', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  const { id: _id, ...vat } = read(ctx.db, 'account.tax', ctx.tax('sale', 'VAT 14%'));
+  const account = vat.invoice_repartition_line_ids.find((row) => row.repartition_type === 'tax').account_id;
+  const [first, second] = ['Grid A', 'Grid B'].map((name) => ctx.make('account.account.tag', { name, applicability: 'taxes' }));
+  const rows = [{ repartition_type: 'base', factor_percent: 100, tag_ids: [] }, { repartition_type: 'tax', factor_percent: 70, account_id: account, tag_ids: [first], use_in_tax_closing: true }, { repartition_type: 'tax', factor_percent: 30, account_id: account, tag_ids: [second], use_in_tax_closing: true }];
+  const split = ctx.make('account.tax', { ...vat, name: 'VAT 14% split', invoice_repartition_line_ids: rows, refund_repartition_line_ids: rows });
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  // The small lines give 0.03 of VAT line by line but 0.02 together, so only one policy matches the booked total.
+  const small = [0, 1, 2].map(() => ({ price_unit: 0.05 }));
+  const id = postInvoice(ctx, [{ prepared: plainLine(ctx, 1000, [split]) }, ...small], { invoice_cash_rounding_id: cents });
+  const tagged = read(ctx.db, 'account.move', id).line_ids.filter((l) => l.tax_id === split);
+  assert.deepEqual(tagged.map((l) => l.tax_tag_ids), [[first], [second]]);
+  const legacy = withLines(ctx.db, id, unrecorded);
+  assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', id)).errors, []);
+  // The same amounts on the other tagged rows: the per-line policy no longer reproduces them, and the policies disagree.
+  const swapped = withLines(legacy, id, (l) => (l.tax_id !== split ? l : { ...l, tax_tag_ids: l.tax_tag_ids[0] === first ? [second] : [first] }));
+  assert.ok(buildEta(swapped, read(swapped, 'account.move', id)).errors.includes(INDETERMINATE));
+});
+
+test('ETA 22aa: an older name-only entry of a tax renamed between two lines is still read row by row', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  const vat = ctx.tax('sale', 'VAT 14%');
+  const before = prepare(ctx, { price_unit: 1000 });
+  ctx.db = write(ctx.db, 'account.tax', vat, { name: 'VAT 14% standard' });
+  const small = [0, 1, 2].map(() => ({ prepared: prepare(ctx, { price_unit: 0.05, taxName: 'VAT 14% standard' }) }));
+  const cents = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ prepared: before }, ...small], { invoice_cash_rounding_id: cents });
+  const legacy = withLines(ctx.db, id, ({ tax_id: _taxId, ...line }) => unrecorded(line));
+  assert.deepEqual(read(legacy, 'account.move', id).line_ids.filter((l) => l.tax_name?.startsWith('VAT 14%')).map((l) => l.tax_name).sort(), ['VAT 14%', 'VAT 14% standard']);
+  assert.deepEqual(buildEta(legacy, read(legacy, 'account.move', id)).errors, []);
+});
