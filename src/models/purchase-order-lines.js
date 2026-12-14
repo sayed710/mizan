@@ -8,7 +8,7 @@ import { productConfigModels } from './productconfig.js';
 import { supplierLines, vendorPrice } from './routes.js';
 import { rateAt } from './currency.js';
 import { convertPrice } from './uom.js';
-import { agreementUnit } from './purchaseplus.js';
+import { agreementUnit, productUnit } from './purchaseplus.js';
 import { isDisplayLine, withOrderSections } from './purchase-layout.js';
 
 export { isDisplayLine, withOrderSections };
@@ -23,8 +23,18 @@ const editable = (r) => !r?.state || ['draft', 'sent'].includes(r.state);
  */
 export function selectedSeller(db, order, line) {
   if (!line?.product_id || isDisplayLine(line)) return null;
-  return vendorPrice(db, line.product_id, { partnerId: order?.partner_id, qty: Number(line.qty) || 0, date: order?.date_order || today(), currencyId: order?.currency_id ?? null, companyId: order?.company_id ?? null, uomId: line.uom_id ?? null });
+  return vendorPrice(db, line.product_id, { partnerId: order?.partner_id, qty: Number(line.qty) || 0, date: order?.date_order || today(), currencyId: order?.currency_id ?? null, companyId: order?.company_id ?? null, uomId: pricingUnit(db, line) });
 }
+
+/**
+ * The unit a product line is priced in: its own, else the product's stock unit, which is what a line stored without a
+ * unit counts in (its quantity, receipt and agreement balance). It is never the purchase unit, which the base unit
+ * onchange would otherwise pick for such a line, pricing it per dozen while it still counts in units.
+ */
+function pricingUnit(db, line) {
+  return line.uom_id ?? productUnit(db, line.product_id);
+}
+const withPricingUnit = (db, line) => (line.uom_id || !line.product_id ? line : { ...line, uom_id: pricingUnit(db, line) });
 
 /**
  * Odoo 18+'s technical_price_unit: the last price the line set by itself. A price that differs from it was typed by
@@ -69,9 +79,10 @@ function agreementPrice(db, order, line) {
   if (!agreement || (agreement.company_id ?? 1) !== (order.company_id ?? 1)) return null;
   const agreed = agreement.type === 'blanket' ? (agreement.line_ids ?? []).find((l) => l.product_id === line.product_id) : null;
   if (!agreed) return null;
-  const basis = agreementUnit(db, line.product_id);
+  const basis = agreementUnit(db, line.product_id, agreed);
+  const unit = pricingUnit(db, line);
   const price = Number(agreed.price_unit) || 0;
-  return line.uom_id && basis && line.uom_id !== basis ? convertPrice(db, price, basis, line.uom_id) : price;
+  return unit && basis && unit !== basis ? convertPrice(db, price, basis, unit) : price;
 }
 
 /**
@@ -87,6 +98,9 @@ function automaticPrice(db, order, line, costLine, { keepUnlisted = false } = {}
   if (keepUnlisted && !supplierLines(db, line.product_id, { partnerId: order?.partner_id ?? null, companyId: order?.company_id ?? 1 }).length) return null;
   return Number(costLine().price_unit || 0) * rateAt(db, order?.currency_id ?? null, order?.date_order || today(), order?.company_id ?? null);
 }
+
+/** The line's cost in its pricing unit (the base unit onchange, given the unit so it never adopts the purchase unit). */
+const costIn = (orderLine, db, order, line, opts) => () => orderLine.onchange(withPricingUnit(db, line), 'uom_id', db, order, opts);
 
 /**
  * Pricing errors (missing currency or rate) of the order's automatic product lines, shown on the form so the buyer can
@@ -133,7 +147,7 @@ export const purchaseOrderLineModels = {
     const refreshPending = (db, order) => (order.order_line ?? []).map((l) => {
       if (!pendingPrice(l)) return l;
       const agreed = agreementPrice(db, order, l);
-      return automatic({ ...l, price_unit: agreed ?? automaticPrice(db, order, l, () => orderLine.onchange(l, 'uom_id', db, order)) });
+      return automatic({ ...l, price_unit: agreed ?? automaticPrice(db, order, l, costIn(orderLine, db, order, l)) });
     });
     return {
       ...purchase,
@@ -169,7 +183,7 @@ export const purchaseOrderLineModels = {
             if (key !== 'product_id' && typedPrice(line)) return { ...next, price_unit: line.price_unit, technical_price_unit: line.technical_price_unit };
             let price;
             try {
-              price = automaticPrice(db, record, described, () => (key === 'qty' ? orderLine.onchange(described, 'uom_id', db, record, opts) : next), { keepUnlisted: key === 'qty' });
+              price = automaticPrice(db, record, described, key === 'qty' ? costIn(orderLine, db, record, described, opts) : () => next, { keepUnlisted: key === 'qty' });
             } catch {
               // The price stays as it was, pending: a typed price or a later successful repricing settles it, and
               // sending or confirming retries it (refreshPending).
@@ -194,7 +208,7 @@ export const purchaseOrderLineModels = {
           const agreed = agreementPrice(db, order, l);
           if (agreed != null) return automatic({ ...l, price_unit: agreed });
           try {
-            return automatic({ ...l, price_unit: automaticPrice(db, order, l, () => orderLine.onchange(l, 'uom_id', db, order)) });
+            return automatic({ ...l, price_unit: automaticPrice(db, order, l, costIn(orderLine, db, order, l)) });
           } catch {
             return { ...l, price_pending: true };
           }

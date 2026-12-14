@@ -1,7 +1,7 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { vendorPrice } from './routes.js';
+import { supplierLines, vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -95,7 +95,8 @@ export function computeQtyToOrder(db, op) {
   let needed = max - forecast;
 
   // Vendor minimum quantity check
-  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
+  // The orderpoint company's vendor lines only, as the vendor lookup that orders them (orderOrderpoints).
+  const suppliers = supplierLines(db, op.product_id, { companyId: op.company_id ?? null });
   const prod = read(db, 'product', op.product_id);
   if (suppliers.length > 0) {
     let vendorMin = 0;
@@ -148,7 +149,8 @@ export function orderOrderpoints(db, ids) {
       }).db;
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
+      // The same company-scoped vendor lines as the lookup below, so the minimum retried is one that lookup can meet.
+      const suppliers = supplierLines(next, op.product_id, { companyId: op.company_id ?? null });
       let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
         const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
