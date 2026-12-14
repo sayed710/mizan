@@ -314,7 +314,8 @@ function postedTaxDoc(move, line) {
  * discount share it was posted with: row for row, not only in sum. A row is known by its tax (its id, or the name of a
  * row that kept only a name) and by the parent tax and tax tags it was posted with, never by today's account mapping.
  * A name-only row goes to the one rebuilt tax that was ever called that and tagged the same way. Rows of one tax and
- * tagging that differ in amount must also be told apart by name; when they cannot, the pairing proves nothing.
+ * tagging under different names, or of different amounts, must each be matched under their own name and, where every
+ * posted row kept it, their tax closing flag; rows that still cannot be told apart prove nothing.
  */
 function policyReproducesTaxes(db, move, method, ctx, unit) {
   const traits = (row) => JSON.stringify([row.group_tax_id ?? null, [...(row.tax_tag_ids ?? [])].map(Number).sort((a, b) => a - b)]);
@@ -322,7 +323,7 @@ function policyReproducesTaxes(db, move, method, ctx, unit) {
   const add = (map, k, row) => map.set(k, [...(map.get(k) ?? []), row]);
   const rebuilt = new Map();
   for (const group of invoiceTaxGroups(db, move, method, { discountFactor: ctx.mixed })) {
-    add(rebuilt, identity(group), { name: clean(group.tax_name), amount: group.document_amount });
+    add(rebuilt, identity(group), { name: clean(group.tax_name), closing: group.use_in_tax_closing === true, amount: group.document_amount });
   }
   const posted = new Map();
   for (const line of (move.line_ids ?? []).filter(isTaxLine)) {
@@ -333,7 +334,7 @@ function policyReproducesTaxes(db, move, method, ctx, unit) {
       if (named.length !== 1) return false;
       [[k]] = named;
     }
-    add(posted, k, { name: clean(line.tax_name), amount: postedTaxDoc(move, line) });
+    add(posted, k, { name: clean(line.tax_name), closing: line.use_in_tax_closing, amount: postedTaxDoc(move, line) });
   }
   const kept = (rows) => rows.filter((row) => Math.abs(row.amount) >= unit / 2);
   const same = (a, b) => {
@@ -347,12 +348,15 @@ function policyReproducesTaxes(db, move, method, ctx, unit) {
     const want = kept(rebuilt.get(k) ?? []);
     const got = kept(posted.get(k) ?? []);
     if (!same(want, got)) return false;
-    if (oneAmount(want)) return true;
-    // Different amounts under one tax and tagging: each name must carry its own amounts, and only one amount.
-    const names = new Set([...want, ...got].map((row) => row.name));
-    return [...names].every((name) => {
-      const w = want.filter((row) => row.name === name);
-      const g = got.filter((row) => row.name === name);
+    // A flag an older row never kept is unknown, not false, so the flag only tells rows apart when every row has it.
+    const flagged = (posted.get(k) ?? []).every((row) => typeof row.closing === 'boolean');
+    const label = (row) => (flagged ? `${row.name}|${row.closing}` : row.name);
+    const labels = new Set([...want, ...got].map(label));
+    if (labels.size <= 1 && oneAmount(want)) return true;
+    // Several names or flags, or different amounts: each label carries its own rows, of one amount.
+    return [...labels].every((name) => {
+      const w = want.filter((row) => label(row) === name);
+      const g = got.filter((row) => label(row) === name);
       return same(w, g) && oneAmount(w);
     });
   });
