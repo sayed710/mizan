@@ -157,14 +157,11 @@ export function orderOrderpoints(db, ids) {
       // Buy route: creates or extends draft RFQ for the vendor
       // The rule's quantity is in stock units: its price lookup and its order line use that unit too.
       const stockUnit = stockUomId(next, prod);
-      const suppliers = usableSuppliers(next, prod, stockUnit, { productId: op.product_id });
       const inStock = stockUnit ? { uomId: stockUnit } : {};
       const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
-      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
-      if (!best && !prod?.vendor_id && suppliers.length > 0) {
-        const minSupp = Math.min(...suppliers.map((s) => supplierMinQty(next, prod, s, stockUnit)));
-        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id, ...inStock });
-      }
+      // Only a vendor line that this very quantity reaches prices it: a computed quantity already rose to the usable
+      // vendor minimums, and a quantity set by hand is ordered as set, never priced at a larger one.
+      const best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor
 

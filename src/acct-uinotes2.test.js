@@ -515,3 +515,18 @@ test('an order at exactly a vendor minimum set in another unit gets that vendor 
   assert.equal(Math.round(at(0.35) * 100) / 100, 8);
   assert.equal(at(0.34), 10);
 });
+
+test('a quantity set by hand is ordered and priced as set, never at a larger vendor minimum', async () => {
+  const { orderOrderpoints, db, rule } = await ruleSetup();
+  const product = create(db, 'product', { name: 'Rivets', type: 'goods', cost: 4, uom_id: unitId(db, 'Units') });
+  const expired = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 0, uom_id: unitId(db, 'Units'), price: 3, date_end: '2000-01-31' });
+  const tier = create(expired.db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, min_qty: 2, uom_id: unitId(db, 'Dozens'), price: 12 });
+  const op = rule(tier.db, product.id, { qty_to_order_manual: 5 });
+  const next = orderOrderpoints(op.db, [op.id]);
+  assert.deepEqual(search(next, 'purchase.order').filter((p) => p.order_line.some((l) => l.product_id === product.id)), []);
+  // At a quantity the current tier reaches, it prices the order.
+  const enough = orderOrderpoints(write(op.db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 24 }), [op.id]);
+  const rfq = search(enough, 'purchase.order').find((p) => p.order_line.some((l) => l.product_id === product.id));
+  assert.equal(rfq.partner_id, 3);
+  assert.deepEqual(rfq.order_line.filter((l) => l.product_id === product.id).map((l) => [l.qty, l.price_unit]), [[24, 1]]);
+});
