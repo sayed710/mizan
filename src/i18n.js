@@ -5477,6 +5477,10 @@ const ar = {
   'Cannot reconcile this filing automatically without attempt metadata; manual reconciliation is required': 'تعذّرت تسوية هذا الإرسال تلقائياً بدون بيانات المحاولة؛ يلزم إجراء تسوية يدوية',
   'ETA submission claim was superseded': 'تم تجاوز حجز إرسال مصلحة الضرائب بمحاولة أخرى',
   'The ETA status changed while refreshing; reload and try again': 'تغيّرت حالة مصلحة الضرائب أثناء التحديث؛ أعد التحميل وحاول مرة أخرى',
+  Installments: 'الأقساط',
+  'Overdue Amount': 'المبلغ المستحق',
+  'Next Installment': 'القسط التالي',
+  'Full Amount': 'المبلغ الكامل',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

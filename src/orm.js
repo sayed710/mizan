@@ -192,6 +192,16 @@ const message = (model, resId, body, kind, record, source, meta = null) => ({
   ...(meta && typeof meta === 'object' ? meta : {}),
 });
 
+const MOVE_TYPE_CREATE_LABELS = {
+  entry: 'Journal Entry',
+  out_invoice: 'Customer Invoice',
+  out_refund: 'Credit Note',
+  in_invoice: 'Vendor Bill',
+  in_refund: 'Refund',
+  out_receipt: 'Sales Receipt',
+  in_receipt: 'Purchase Receipt',
+};
+
 export function create(db, model, vals, ctx = undefined) {
   assertWritable(model);
   const prepared = models[model].prepareCreate?.(db, vals);
@@ -207,12 +217,13 @@ export function create(db, model, vals, ctx = undefined) {
   const err = validate(model, rec, db, true) ?? propertiesGuard(db, model, null, rec, ctx) ?? models[model].guard?.(db, null, rec, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, rec);
+  const createdLabel = model === 'account.move' ? (MOVE_TYPE_CREATE_LABELS[rec.move_type] ?? models[model].label) : models[model].label;
   const res = {
     db: {
       ...db,
       records: { ...db.records, [model]: [...(db.records[model] ?? []), rec] },
       seq: { ...db.seq, [model]: id },
-      messages: [...db.messages, message(model, id, `${models[model].label}: record created`, 'tracking', rec)],
+      messages: [...db.messages, message(model, id, `${createdLabel}: record created`, 'tracking', rec)],
     },
     id,
   };

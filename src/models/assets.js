@@ -1652,8 +1652,47 @@ export function hasDueDepreciation(asset, upTo = today()) {
   return (asset?.depreciation_ids ?? []).some((l) => !l.posted && l.date <= upTo);
 }
 
+/** Partial-period depreciation cents from day after last posted line (or prorata start) through `date`, reusing board prorata helpers. */
+function partialDepreciationCents(asset, date) {
+  if (asset.state !== 'open' || asset.method === 'no_depreciation') return 0;
+  const computation = assetProrataComputation(asset);
+  if (computation === 'none') return 0;
+  if ((asset.depreciation_ids ?? []).some((l) => l.date === date)) return 0;
+  const remaining = remainingDepreciableCents(asset);
+  if (!(remaining > 0)) return 0;
+  const posted = (asset.depreciation_ids ?? []).filter((l) => l.posted);
+  const start = posted.length ? addDays(posted.at(-1).date, 1) : (asset.prorata_date || asset.acquisition_date);
+  if (!start || date < start) return 0;
+  const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
+  if (!nextLine || date >= nextLine.date) return 0;
+  const yearly = String(asset.method_period) === '12';
+  const method = asset.method || 'linear';
+  const n = method === 'linear' && asset.method_mode === 'rate' ? 1 / Number(asset.method_rate) : Number(asset.method_number);
+  const base = cents(asset.original_value) - cents(asset.salvage_value) - cents(asset.already_depreciated);
+  const unmodified = (asset.revaluation_ids ?? []).length === 0;
+  const [sy, sm] = start.split('-').map(Number);
+  const nextDay = addDays(date, 1);
+  const [ny, nm] = nextDay.split('-').map(Number);
+  if (computation === 'daily_computation' && method === 'linear' && unmodified && nextLine.date === periodEnd(ny, nm, yearly, 0)) {
+    const dailyStart = asset.prorata_date || asset.acquisition_date;
+    const end = addMonthsClamped(dailyStart, Math.round(n * (yearly ? 12 : 1)));
+    const dailyLength = dayNumber(end) - dayNumber(dailyStart);
+    if (dailyLength > 0) {
+      const due = Math.round(base * Math.min(dailyLength, dayNumber(date) - dayNumber(dailyStart) + 1) / dailyLength) - postedCents(asset);
+      return Math.min(remaining, Math.max(0, due));
+    }
+  }
+  const fracStart = firstFraction({ ...asset, prorata_date: start }, sy, sm, yearly, computation);
+  const fracAfter = firstFraction({ ...asset, prorata_date: nextDay }, ny, nm, yearly, computation);
+  const usedFrac = Math.max(0, fracStart - fracAfter);
+  const raw = method === 'linear' && unmodified && nextLine.date === periodEnd(ny, nm, yearly, 0)
+    ? Math.round((base / n) * usedFrac)
+    : (fracStart > 0 ? Math.round(cents(nextLine.amount) * (usedFrac / fracStart)) : 0);
+  return Math.min(remaining, Math.max(0, raw));
+}
+
 /** Post each unposted board line dated on or before `upTo`; the asset closes once all are posted. */
-export function postDepreciation(db, asset, upTo = today(), { anonymous = false } = {}) {
+export function postDepreciation(db, asset, upTo = today(), { anonymous = false, partial = false } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'open' || asset.method === 'no_depreciation') return db;
   validate(db, asset);
@@ -1661,24 +1700,48 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false 
   if (unposted.length === 0) {
     return write(db, 'account.asset', asset.id, { state: 'close' });
   }
-  if (!hasDueDepreciation(asset, upTo)) return db;
+  const due = hasDueDepreciation(asset, upTo);
+  if (!due && !partial) return db;
   const company = asset.company_id ?? 1;
   const journal = asset.main_variant_id ? asset.ledger_journal_id : (asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC');
   if (!journal) throw new Error('Select a ledger journal for the variant');
   const expAcc = asset.account_depreciation_expense_id;
   const depAcc = asset.account_depreciation_id;
-  const { db: next, lines } = (asset.depreciation_ids ?? []).reduce((acc, l) => {
-    if (l.posted || l.date > upTo) return { ...acc, lines: [...acc.lines, l] };
-    const { db: booked, id } = postEntry(acc.db, {
-      journal, date: l.date, ref: `${asset.name} depreciation ${l.date}`,
-      ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
-      lines: [{ account: expAcc, debit: l.amount, analytic_distribution: asset.analytic_distribution }, { account: depAcc, credit: l.amount }],
-      company,
-      system_generated: true,
-    });
-    return { db: postAnalytic(booked, id), lines: [...acc.lines, { ...l, posted: true, move_id: id }] };
-  }, { db, lines: [] });
-  return write(next, 'account.asset', asset.id, { depreciation_ids: lines, state: lines.every((l) => l.posted) ? 'close' : 'open' });
+  let next = db;
+  if (due) {
+    const res = (asset.depreciation_ids ?? []).reduce((acc, l) => {
+      if (l.posted || l.date > upTo) return { ...acc, lines: [...acc.lines, l] };
+      const { db: booked, id } = postEntry(acc.db, {
+        journal, date: l.date, ref: `${asset.name} depreciation ${l.date}`,
+        ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
+        lines: [{ account: expAcc, debit: l.amount, analytic_distribution: asset.analytic_distribution }, { account: depAcc, credit: l.amount }],
+        company,
+        system_generated: true,
+      });
+      return { db: postAnalytic(booked, id), lines: [...acc.lines, { ...l, posted: true, move_id: id }] };
+    }, { db: next, lines: [] });
+    next = write(res.db, 'account.asset', asset.id, { depreciation_ids: res.lines, state: res.lines.every((l) => l.posted) ? 'close' : 'open' });
+  }
+  if (!partial) return next;
+  const current = read(next, 'account.asset', asset.id) ?? asset;
+  const partialCents = partialDepreciationCents(current, upTo);
+  if (!(partialCents > 0)) return next;
+  const partialAmount = partialCents / 100;
+  const { db: booked, id } = postEntry(next, {
+    journal, date: upTo, ref: `${current.name} depreciation ${upTo}`,
+    ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
+    lines: [{ account: expAcc, debit: partialAmount, analytic_distribution: current.analytic_distribution }, { account: depAcc, credit: partialAmount }],
+    company,
+    system_generated: true,
+  });
+  const afterEntry = postAnalytic(booked, id);
+  const postedLines = (current.depreciation_ids ?? []).filter((l) => l.posted);
+  const remainingLines = (current.depreciation_ids ?? []).filter((l) => !l.posted);
+  const cumulated = (cents(current.already_depreciated) + postedCents(current) + partialCents) / 100;
+  const remainingAfter = (cents(current.original_value) - cents(current.already_depreciated) - postedCents(current) - partialCents) / 100;
+  const lines = [...postedLines, { date: upTo, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
+  const fullyDepreciated = remainingLines.length === 0 || partialCents === remainingDepreciableCents(current);
+  return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : 'open' });
 }
 
 function prepareCancelReversals(db, asset, { allowVariantCascade = false } = {}) {
@@ -1795,7 +1858,7 @@ function requireVariantRecoveryConfig(db, variant) {
 }
 
 function prepareVariantDisposal(db, variant, { date, mainAccumulated }) {
-  let next = postDepreciation(db, variant, date);
+  let next = postDepreciation(db, variant, date, { partial: true });
   const current = read(next, 'account.asset', variant.id);
   const variantAccumulated = postedCents(current) + cents(current.already_depreciated);
   const excess = Math.max(0, variantAccumulated - mainAccumulated);
@@ -1937,9 +2000,9 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   const sale = selectedLines.length ? selectedLines.reduce((sum, line) => sum + line.amount, 0) : invoice ? lineInfo.amount : cents(saleValue ?? 0);
   if (selectedLines.length && saleValue != null && cents(saleValue) !== sale) throw new Error('Sale price must match the invoice line amount');
   if (sale < 0) throw new Error('The sale price cannot be negative');
-  let depreciated = postDepreciation(db, asset, date);
+  let depreciated = postDepreciation(db, asset, date, { partial: true });
   for (const child of children) {
-    depreciated = postDepreciation(depreciated, read(depreciated, 'account.asset', child.id), date);
+    depreciated = postDepreciation(depreciated, read(depreciated, 'account.asset', child.id), date, { partial: true });
   }
   const current = read(depreciated, 'account.asset', asset.id);
   const currentChildren = children.map((c) => read(depreciated, 'account.asset', c.id));
