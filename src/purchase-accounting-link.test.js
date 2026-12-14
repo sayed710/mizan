@@ -5,7 +5,7 @@ import { addDays, today } from './models/common.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
-import { accrualRows, accrualWizardSpec, createAccrualEntry, endOfPreviousMonth, invoicedQtyAt, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
+import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
 
 const CLERK = { isAdmin: false, author: 'Clerk' };
@@ -171,21 +171,24 @@ function januaryOrder(extra = {}) {
 test('quantities at a date replay receipts and bills dated up to it', () => {
   const ctx = januaryOrder();
   const po = order(ctx.db, ctx.po);
-  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-01-31'), [2, 4, 3], 'service billed on ordered quantities counts as received');
+  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-01-31'), [0, 4, 3], 'a service is not received by billing it on ordered quantities');
   assert.deepEqual(invoicedQtyAt(ctx.db, po, '2026-01-31'), [0, 0, 0]);
-  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-02-12'), [2, 10, 3]);
+  assert.deepEqual(receivedQtyAt(ctx.db, po, '2026-02-12'), [0, 10, 3]);
   assert.deepEqual(invoicedQtyAt(ctx.db, po, '2026-02-20'), [2, 10, 3]);
-  assert.deepEqual(receivedQtyAt(ctx.db, po, today()), po.order_line.map((l, i) => (i === 0 ? 2 : l.qty_delivered)));
-  assert.deepEqual(accrualRows(ctx.db, po, '2026-02-20'), [], 'nothing to accrue once billed');
+  assert.deepEqual(receivedQtyAt(ctx.db, po, today()), po.order_line.map((l) => l.qty_delivered ?? 0));
+  // Goods are billed as received; the service billed on ordered quantities with nothing received is billed not received.
+  assert.deepEqual(accrualRows(ctx.db, po, '2026-02-20').map((r) => [r.index, r.received, r.invoiced, r.qtyToBill, r.amountToBill]), [[0, 0, 2, -2, -200]]);
 });
 
-test('accrued expense entry as of a past date: services and periodic goods, perpetual goods left out, reversal on the next day', () => {
+test('accrued expense entry as of a past date: periodic goods accrued, unreceived service and perpetual goods left out, reversal on the next day', () => {
   const ctx = januaryOrder();
   let db = ctx.db;
   const spec = accrualWizardSpec(db, [ctx.po]);
   const defaults = Object.fromEntries(spec.fields.map((f) => [f.name, f.default ?? null]));
-  assert.equal(defaults.date, endOfPreviousMonth());
-  assert.equal(defaults.reversal_date, addDays(endOfPreviousMonth(), 1));
+  assert.equal(spec.title, 'Create Bills to Receive Entry');
+  assert.equal(spec.confirmLabel, 'Create Entry');
+  assert.equal(defaults.date, today(), 'the entry is dated as of today');
+  assert.equal(defaults.reversal_date, addDays(today(), 1));
   assert.equal(read(db, 'account.journal', defaults.journal_id).type, 'general');
   assert.deepEqual(spec.onchange({ ...defaults, date: '2026-03-31', reversal_date: '2026-03-01' }, 'date'), { reversal_date: '2026-04-01' });
   assert.deepEqual(spec.onchange({ ...defaults, date: '2026-01-31', reversal_date: '2026-03-01' }, 'date'), {}, 'a later reversal date stays');
@@ -198,16 +201,17 @@ test('accrued expense entry as of a past date: services and periodic goods, perp
   assert.equal(entry.ref, 'Bills to receive entry as of 2026-01-31');
   assert.equal(entry.purchase_id ?? null, null, 'the accrual is not a bill of the order');
   const byAccount = (id) => entry.line_ids.filter((l) => l.account_id === id);
-  assert.deepEqual(byAccount(25).map((l) => [l.debit, l.credit]), [[200, 0]], 'service: 2 x 100');
+  assert.deepEqual(byAccount(25), [], 'the service billed on ordered quantities is not received yet');
   assert.deepEqual(byAccount(24).map((l) => [l.debit, l.credit]), [[18, 0]], 'periodic goods: 4 x 5 less 10%');
-  assert.match(byAccount(24)[0].name, /; 0 Billed, 4 Received at \$4\.50 each$/);
-  assert.deepEqual(byAccount(ctx.btr).map((l) => [l.debit, l.credit, l.name]), [[0, 218, 'Accrued total']], 'one merged counterpart');
-  assert.equal(entry.line_ids.length, 3, 'perpetual goods sit on the stock interim account already');
+  assert.match(byAccount(24)[0].name, new RegExp(`^${order(db, ctx.po).name} - Paper reams; 0\\.0 Units Billed, 4\\.0 Units Received at \\$4\\.50 each$`));
+  assert.deepEqual(byAccount(ctx.btr).map((l) => [l.debit, l.credit, l.name]), [[0, 18, 'Accrued total']]);
+  assert.equal(entry.line_ids.length, 2, 'perpetual goods sit on the stock interim account already');
   const reversal = search(out.db, 'account.move').find((m) => m.reversed_entry_id === entry.id);
   assert.equal(reversal.date, '2026-02-01');
   assert.equal(reversal.state, 'posted');
+  assert.equal(reversal.ref, 'Reversal of: Bills to receive entry as of 2026-01-31');
   const lines = order(out.db, ctx.po).order_line;
-  assert.deepEqual(lines.map((l) => l.accrual_move_ids ?? []), [[entry.id], [entry.id], []]);
+  assert.deepEqual(lines.map((l) => l.accrual_move_ids ?? []), [[], [entry.id], []]);
   assert.ok(out.db.messages.some((m) => m.model === 'purchase.order' && m.res_id === ctx.po && String(m.body).startsWith(`Accrual entry created on 2026-01-31: ${entry.name}. And its reverse entry: ${reversal.name}.`)));
 
   db = sync(db, out.db);
@@ -251,6 +255,10 @@ test('billed before received: Billed not received entry valued at the billed pri
 test('foreign-currency accrual converts at the accrual date and keeps the order currency amounts', () => {
   const ctx = setup();
   const po = confirmedOrder(ctx.db, { currency_id: 2, date_order: '2026-01-05', order_line: [{ product_id: ctx.service, qty: 2, price_unit: 100, tax: 0 }] });
+  assert.throws(() => createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01' }), /anything to invoice/, 'nothing received on the service yet');
+  // The service's received quantity is entered on the line (Odoo's manual received quantity).
+  const current = order(po.db, po.id);
+  po.db = write(po.db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => ({ ...l, qty_delivered: 2 })) });
   const jan = createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01' });
   const expense = read(jan.db, 'account.move', jan.id).line_ids.find((l) => l.account_id === 25);
   assert.deepEqual([expense.debit, expense.currency_id, expense.amount_currency], [100, 2, 200], '200 EUR at 2 EUR per USD');
@@ -266,6 +274,57 @@ test('manual amount accrues one order on the chosen account', () => {
   const out = createAccrualEntry(po.db, [po.id], { date: '2026-01-31', reversal_date: '2026-02-01', amount: 30, account_id: ctx.btr });
   const lines = read(out.db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.name, l.debit, l.credit]);
   assert.deepEqual(lines, [[24, 'Manual entry', 30, 0], [ctx.btr, 'Accrued total', 0, 30]]);
+});
+
+test('services accrue their received quantity, not the ordered one: billed not received until received, labels as Odoo 20.1', () => {
+  const ctx = setup();
+  let db = write(ctx.db, 'product', ctx.periodic, { name: 'MIZAN-PARITY purchase desc' });
+  const po = confirmedOrder(db, { order_line: [
+    { product_id: ctx.periodic, qty: 10, price_unit: 80, tax: 0 },
+    { product_id: ctx.service, qty: 2, price_unit: 50, tax: 0 },
+  ] });
+  db = sync(db, po.db);
+  db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 4 }));
+  const spec = accrualWizardSpec(db, [po.id]);
+  const defaults = Object.fromEntries(spec.fields.map((f) => [f.name, f.default ?? null]));
+  // Received 4 goods, nothing on the service: only the goods are bills to receive.
+  const preview = accrualEntryLines(db, [{ ...order(db, po.id), partner_ref: 'VREF1' }], { date: today() });
+  assert.equal(orderDisplayName({ name: 'P00001', partner_ref: 'VREF1' }), 'P00001 (VREF1)');
+  assert.equal(orderDisplayName({ name: 'P00001', partner_ref: '' }), 'P00001');
+  assert.deepEqual(preview.lines.map((l) => [l.name, l.debit, l.credit]), [
+    [`${order(db, po.id).name} (VREF1) - MIZAN-PARITY purc...; 0.0 Units Billed, 4.0 Units Received at $80.00 each`, 320, 0],
+    ['Accrued total', 0, 320],
+  ]);
+  const out = accrualAction.run(db, [po.id], defaults);
+  db = sync(db, out.db);
+  const entry = read(db, 'account.move', out.id);
+  assert.deepEqual([entry.state, entry.date, entry.ref], ['posted', today(), `Bills to receive entry as of ${today()}`]);
+  const reversal = search(db, 'account.move').find((m) => m.reversed_entry_id === entry.id);
+  assert.deepEqual([reversal.state, reversal.date, reversal.ref], ['draft', addDays(today(), 1), `Reversal of: Bills to receive entry as of ${today()}`]);
+
+  // The bill takes the service's ordered 2 hours and the 4 goods received: the service is billed not received.
+  const billed = bill(db, po.id, today());
+  db = sync(db, billed.db);
+  assert.ok(read(db, 'account.move', billed.id).invoice_line_ids.every((l) => !('accrual_move_ids' in l)), 'bill lines do not inherit the accrual links');
+  const rows = () => accrualRows(db, order(db, po.id), today()).map((r) => [r.product.id, r.received, r.invoiced, r.qtyToBill]);
+  assert.deepEqual(rows(), [[ctx.service, 0, 2, -2]], 'the goods still carry the standing accrual');
+  assert.equal(filter('prepaid_expense').fn(order(db, po.id), db), true);
+  const bnr = createAccrualEntry(db, [po.id], { ...defaults, date: today(), reversal_date: addDays(today(), 1) });
+  const bnrEntry = read(bnr.db, 'account.move', bnr.id);
+  assert.equal(bnrEntry.ref, `Billed not received entry as of ${today()}`);
+  assert.deepEqual(bnrEntry.line_ids.map((l) => [l.account_id, l.debit, l.credit]), [[25, 0, 100], [ctx.bnr, 100, 0]]);
+  assert.match(bnrEntry.line_ids[0].name, /; 2\.0 Units Billed, 0\.0 Units Received at \$50\.00 each$/);
+
+  // The service's received quantity is entered on the line; a refund then leaves 1 hour received and not billed.
+  const current = order(db, po.id);
+  db = sync(db, write(db, 'purchase.order', po.id, { order_line: current.order_line.map((l) => (l.product_id === ctx.service ? { ...l, qty_delivered: 1 } : l)) }));
+  assert.deepEqual(rows(), [[ctx.service, 1, 2, -1]]);
+  const billId = orderBills(db, order(db, po.id)).find((m) => m.move_type === 'in_invoice').id;
+  const refunded = button('account.move', 'Refund').run(db, read(db, 'account.move', billId), { refund_method: 'refund', reason: '', date: today() });
+  const refund = search(refunded.db, 'account.move').find((m) => m.move_type === 'in_refund' && m.reversed_entry_id === billId);
+  db = sync(db, refund.state === 'posted' ? refunded.db : run(refunded.db, 'account.move', refund.id, 'Confirm'));
+  assert.deepEqual(rows(), [[ctx.service, 1, 0, 1]], 'refunded: the received hour is a bill to receive');
+  assert.equal(filter('bill_to_receive').fn(order(db, po.id), db), true);
 });
 
 test('product category form lists the purchase accrual accounts after the expense account', () => {

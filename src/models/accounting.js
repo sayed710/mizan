@@ -1179,7 +1179,7 @@ export function suggestBillAutopost(db, bill) {
 }
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
-export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
+export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true, reversalRef = null } = {}) {
   const postingContext = anonymous ? { login: null, isAdmin: false } : { login, isAdmin };
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
@@ -1282,6 +1282,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
       const revResult = reverseEntry(posted, read(posted, 'account.move', id), r.reverse_date, {
         journal_id: r.reverse_journal_id ?? r.journal_id,
         scheduled: r.reverse_date > today(),
+        ...(reversalRef ? { reversalRef } : {}),
       });
       reversed = revResult.db;
       revMove = read(reversed, 'account.move', revResult.id);

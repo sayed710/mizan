@@ -49,7 +49,7 @@ export const purchaseAccountingModels = {
           onchange: (line, key, db, record) => convertCost(lines.onchange ? lines.onchange(line, key, db, record) : line, key, db, record),
           fields: {
             ...lines.fields,
-            accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true,
+            accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true, copy: false,
               help: "Accrual entries generated for this line, so it isn't accrued again while one is still standing (posted, not yet reversed or cancelled)." },
           },
         },

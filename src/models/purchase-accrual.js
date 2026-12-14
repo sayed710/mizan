@@ -23,20 +23,11 @@ const records = (db, model) => db.records?.[model] ?? [];
 const moveDate = (m) => m?.date ?? m?.invoice_date ?? null;
 const companyOf = (order) => order.company_id ?? 1;
 
-/** Last day of the month before `date` (the wizard's default accrual date). */
-export const endOfPreviousMonth = (date = today()) => addDays(`${date.slice(0, 7)}-01`, -1);
-
 /** A product line of the order, not a section or a note. */
 const productLine = (line) => Boolean(line?.product_id) && !line.display_type && !isSectionOrNote(line);
 
 /** Unit price after the line discount, tax treatment as entered (Odoo `price_unit_discounted`). */
 const discountedPrice = (line) => (Number(line.price_unit) || 0) * (1 - (Number(line.discount) || 0) / 100);
-
-/** How the line is billed: on ordered ('purchase') or received ('receive') quantities. */
-const billPolicy = (db, line) => {
-  const product = read(db, 'product', line.product_id);
-  return line.purchase_method ?? product?.purchase_method ?? (product?.type === 'service' ? 'purchase' : 'receive');
-};
 
 /**
  * Goods that Mizan values perpetually: received into stock through the interim account. Dropshipped goods never
@@ -48,11 +39,14 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
 /**
  * Received quantity of each order line as of `date`, in the line's unit. On or after today it is the stored
  * received quantity; before today the order's done receipts (and their returns) dated up to `date` are replayed
- * exactly as validating them filled the lines. Mizan does not track received quantities for services: a service
- * billed on ordered quantities counts as received in full, any other keeps its stored quantity.
+ * exactly as validating them filled the lines. Services are never received through a receipt: their received
+ * quantity is the one set on the line (Odoo's manual `qty_received_manual`), whatever the date and whether they are
+ * billed on ordered or received quantities, so a service billed before anything is recorded as received is billed
+ * not received.
  */
 export function receivedQtyAt(db, order, date = today()) {
-  let lines = order.order_line ?? [];
+  const stored = order.order_line ?? [];
+  let lines = stored;
   if (date < today()) {
     lines = lines.map((l) => ({ ...l, qty_delivered: 0 }));
     const done = records(db, 'stock.picking')
@@ -63,10 +57,7 @@ export function receivedQtyAt(db, order, date = today()) {
       lines = (p.return_of ? linesWithRemovedQty : linesWithAddedQty)(db, { ...order, order_line: lines }, 'qty_delivered', moves);
     }
   }
-  return lines.map((l) => {
-    if (read(db, 'product', l.product_id)?.type === 'service' && billPolicy(db, l) === 'purchase') return Number(l.qty) || 0;
-    return Number(l.qty_delivered) || 0;
-  });
+  return lines.map((l, i) => Number((read(db, 'product', l.product_id)?.type === 'service' ? stored[i] : l)?.qty_delivered) || 0);
 }
 
 /**
@@ -133,7 +124,17 @@ function rowQtyAndPrice(db, order, row, date) {
 }
 
 const ellipsis = (text, size) => (text.length > size ? `${text.slice(0, size - 3)}...` : text);
-const qtyText = (qty) => String(Math.round(qty * 10000) / 10000);
+/** A quantity as Odoo prints a float in the label: `4.0`, `2.5`. */
+const qtyText = (qty) => {
+  const rounded = Math.round(qty * 10000) / 10000;
+  return Number.isInteger(rounded) ? rounded.toFixed(1) : String(rounded);
+};
+
+/** The order's display name: its reference, then the vendor reference in parentheses when set (Odoo `_compute_display_name`). */
+export const orderDisplayName = (order) => (order.partner_ref ? `${order.name} (${order.partner_ref})` : order.name);
+
+/** Name of the line's unit: its own, else the product's purchase unit, else its unit. */
+const uomName = (db, line, product) => read(db, 'uom.uom', line.uom_id || product?.uom_po_id || product?.uom_id)?.name || 'Units';
 
 /** (company amount, order-currency amount, label) of a row (Odoo `_get_purchase_accrual_amounts_and_label`). */
 function rowAmounts(db, order, row, date) {
@@ -144,7 +145,8 @@ function rowAmounts(db, order, row, date) {
   const subtotal = Math.sign(row.qtyToBill) * amounts([{ ...row.line, qty: Math.abs(row.qtyToBill), price_unit: priceUnit, discount: 0 }], currency).untaxed;
   const amountCurrency = roundCurrency(subtotal, currency);
   const amount = roundCurrency(amountCurrency / rateAt(db, order.currency_id, date, companyOf(order)), company);
-  const label = `${order.name} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} Billed, ${qtyText(row.received)} Received at ${formatCurrency(priceUnit, currency)} each`;
+  const uom = uomName(db, row.line, row.product);
+  const label = `${orderDisplayName(order)} - ${ellipsis(row.line.name || row.product?.name || '', 20)}; ${qtyText(row.invoiced)} ${uom} Billed, ${qtyText(row.received)} ${uom} Received at ${formatCurrency(priceUnit, currency)} each`;
   return { amount, amountCurrency, label };
 }
 
@@ -276,13 +278,17 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
   return { lines, covered, balance };
 }
 
-/** Wizard of the "Accrued Expense Entry" action (Odoo `account.accrued.orders.wizard` form). */
+/**
+ * Wizard of the "Accrued Expense Entry" action (Odoo `account.accrued.orders.wizard` form, as Odoo 20.1 opens it
+ * from Bills To Receive): the entry is dated today, the "as of" date, and reversed the next day.
+ */
 export function accrualWizardSpec(db, ids) {
   const orders = ids.map((id) => read(db, 'purchase.order', id)).filter(Boolean);
   const companyId = orders[0] ? companyOf(orders[0]) : (db.settings?.current_company_id ?? 1);
-  const date = endOfPreviousMonth();
+  const date = today();
   return {
-    title: 'Make Accrual Entries',
+    title: 'Create Bills to Receive Entry',
+    confirmLabel: 'Create Entry',
     fields: [
       { name: 'journal_id', type: 'many2one', relation: 'account.journal', label: 'Journal', required: true, default: defaultAccrualJournal(db, companyId),
         domain: (j) => j.type === 'general' && j.active !== false && (!j.company_id || j.company_id === companyId) },
@@ -326,7 +332,7 @@ export function createAccrualEntry(db, ids, values = {}) {
     auto_reverse: true, reverse_date: reversalDate, reverse_journal_id: journal.id,
     line_ids: lines,
   });
-  let next = postMove(made.db, made.id);
+  let next = postMove(made.db, made.id, { reversalRef: `Reversal of: ${read(made.db, 'account.move', made.id).ref}` });
   const entry = read(next, 'account.move', made.id);
   const reversal = records(next, 'account.move').find((m) => m.reversed_entry_id === entry.id);
   const reversalName = reversal?.name && reversal.name !== '/' ? reversal.name : (reversal?.ref ?? '');
