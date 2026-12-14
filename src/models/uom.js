@@ -46,12 +46,16 @@ export function uomForLegacy(db, code) {
   return units(db).find((r) => r.name === names[code] && r.category_id === category?.id) ?? null;
 }
 
+/** The product's stock unit, a legacy unit code included. */
+export const stockUomId = (db, product) => (product ? product.uom_id ?? uomForLegacy(db, product.uom ?? 'unit')?.id ?? null : null);
+
 /**
- * The unit a document line starts in. A purchase line takes the product's purchase unit, then its stock unit
- * (a legacy unit code included, so every bought product shows a unit); a sales line keeps only an explicit unit.
+ * The unit a document line starts in when someone picks its product. A purchase line takes the product's purchase
+ * unit, then its stock unit (a legacy unit code included, so every bought product shows a unit); a sales line keeps
+ * only an explicit unit. A quantity that arrives without a unit is in stock units: see `stockUomId`.
  */
 export const productLineUomId = (db, product, purchase = false) => (purchase
-  ? product && (product.uom_po_id ?? product.uom_id ?? uomForLegacy(db, product.uom ?? 'unit')?.id ?? null)
+  ? product && (product.uom_po_id ?? stockUomId(db, product))
   : product?.uom_id ?? null);
 
 /** Convert an explicitly unit-bearing order line to stock units; legacy lines stay unchanged. */
@@ -60,7 +64,7 @@ export function lineToStockQty(db, line, product) {
   if (!line.uom_id) return qty;
   const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   if (!stock) throw new Error('Set the product stock unit of measure before converting');
-  return line.uom_id === stock ? qty : convert(db, qty, line.uom_id, stock);
+  return convert(db, qty, line.uom_id, stock);
 }
 
 /** Fresh, seed-independent category specifications, with ratios in reference units. */
@@ -181,6 +185,8 @@ export const uomModels = {
 
 /**
  * Fill what older records lack: a unit on purchase order lines and the done quantity on moves of done transfers.
+ * A purchase line without a unit counted, priced and was received and billed in stock units, so it gets the stock
+ * unit and keeps its quantities, prices and counters as they are.
  * Runs once on upgrade, and on the seed, whose units exist only after its orders are created.
  */
 export function backfillLineUnitsAndDoneQuantities(db) {
@@ -188,7 +194,7 @@ export function backfillLineUnitsAndDoneQuantities(db) {
   const orders = (db.records['purchase.order'] ?? []).map((po) => (po.order_line ?? []).some((l) => !l.uom_id)
     ? { ...po, order_line: po.order_line.map((l) => {
       if (l.uom_id || !products.has(l.product_id)) return l;
-      const uom_id = productLineUomId(db, products.get(l.product_id), true);
+      const uom_id = stockUomId(db, products.get(l.product_id));
       return uom_id ? { ...l, uom_id } : l;
     }) }
     : po);

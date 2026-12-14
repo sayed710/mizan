@@ -182,7 +182,8 @@ export function validateWarehousePicking(db, picking, options = {}) {
     ? validatePicking(db, r, { ...(options.date ? { date: options.date } : {}), apply: (d, p) => transferQuants(d, p) }).db
     : baseValidate.run(db, r, undefined, options).db;
   const done = read(next, 'stock.picking', r.id).move_ids;
-  if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map((l) => ({ ...l })) });
+  // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
+  if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map(({ quantity: _done, ...l }) => ({ ...l })) });
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,

@@ -596,9 +596,19 @@ export function saleCustomerWarnings(db, order) {
   return warnings;
 }
 
-const withDoneQuantity = (vals) => (vals.move_ids
-  ? { ...vals, move_ids: vals.move_ids.map((l) => (l.quantity == null || l.quantity === '' ? { ...l, quantity: Number(l.qty) || 0 } : l)) }
+const missingDone = (l) => l.quantity == null || l.quantity === '';
+const withDoneQuantity = (vals) => (vals.move_ids?.some(missingDone)
+  ? { ...vals, move_ids: vals.move_ids.map((l) => (missingDone(l) ? { ...l, quantity: Number(l.qty) || 0 } : l)) }
   : vals);
+/**
+ * A transfer becoming done records the done quantity on every move that lacks one, so the Quantity column reads what
+ * was moved. Runs for local writes and for synced diffs alike (a client before this change sent only `qty`).
+ */
+const completedWithDoneQuantity = (vals, before) => {
+  if ((vals.state ?? before?.state) !== 'done' || before?.state === 'done') return vals;
+  const moves = vals.move_ids ?? before?.move_ids;
+  return moves?.some(missingDone) ? { ...vals, move_ids: withDoneQuantity({ move_ids: moves }).move_ids } : vals;
+};
 
 export const salesModels = {
   'stock.picking': {
@@ -630,9 +640,8 @@ export const salesModels = {
       },
     },
     defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
-    // A transfer becoming done records the done quantity on every move, so the Quantity column reads what was moved.
-    prepareCreate: (db, vals) => ({ db, vals: vals.state === 'done' ? withDoneQuantity(vals) : vals }),
-    prepareWrite: (db, vals, before) => ({ db, vals: vals.state === 'done' && before.state !== 'done' ? withDoneQuantity({ move_ids: before.move_ids, ...vals }) : vals }),
+    prepareCreate: (db, vals) => ({ db, vals: completedWithDoneQuantity(vals, null) }),
+    finalizeWrite: (_db, vals, before) => completedWithDoneQuantity(vals, before),
     protectDelete: (db, r) => {
       if (r.state === 'done') return 'Completed transfers cannot be deleted; create a return instead';
       if ((db.records['stock.picking'] ?? []).some((p) => p.move_orig_picking_id === r.id)) return 'Referenced transfers cannot be deleted';

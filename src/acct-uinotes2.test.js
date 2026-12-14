@@ -25,19 +25,22 @@ test('a purchase line created from a legacy-unit product carries the product uni
   assert.equal(line.price_unit, 10);
 });
 
-test('a purchase line takes the product purchase unit, then its stock unit', () => {
+test('a purchase line picked in the form takes the purchase unit; one created without a unit counts in stock units', () => {
   let db = seed();
   const dozens = unitId(db, 'Dozens');
   const units = unitId(db, 'Units');
   const withPo = create(db, 'product', { name: 'Boxed', type: 'goods', uom_id: units, uom_po_id: dozens });
   const stockOnly = create(withPo.db, 'product', { name: 'Single', type: 'goods', uom_id: units });
   db = stockOnly.db;
-  const lineOf = (productId) => {
-    const out = create(db, 'purchase.order', { partner_id: 1, order_line: [{ product_id: productId, qty: 1, price_unit: 5, tax: 0 }] });
-    return read(out.db, 'purchase.order', out.id).order_line[0];
-  };
-  assert.equal(lineOf(withPo.id).uom_id, dozens);
-  assert.equal(lineOf(stockOnly.id).uom_id, units);
+  const lines = models['purchase.order'].fields.order_line;
+  const picked = (productId) => lines.onchange({ ...lines.newLine(null, db), product_id: productId }, 'product_id', db, { company_id: 1 });
+  assert.equal(picked(withPo.id).uom_id, dozens);
+  assert.equal(picked(stockOnly.id).uom_id, units);
+  // A generator or import that sends a quantity without a unit means stock units, so 12 stays 12 units, not 12 dozens.
+  const out = create(db, 'purchase.order', { partner_id: 1, order_line: [{ product_id: withPo.id, qty: 12, price_unit: 5, tax: 0 }] });
+  const line = read(out.db, 'purchase.order', out.id).order_line[0];
+  assert.equal(line.uom_id, units);
+  assert.equal(line.qty, 12);
 });
 
 test('a purchase line keeps the unit that was chosen on it', () => {
@@ -126,7 +129,12 @@ test('the asset rate input edits the percentage and hands back the stored fracti
   const field = models['account.asset'].fields.method_rate;
   const input = FieldInput({ db, model: 'account.asset', fieldName: 'method_rate', field, value: 1 / 3, onChange: () => {}, record: { state: 'draft' } });
   assert.equal(input.props.value, 1 / 3);
-  assert.match(renderToStaticMarkup(input), /value="33\.33"/);
+  assert.match(renderToStaticMarkup(input), /value="33\.3333333333"/);
+  // A stored rate above 100% shows as what it is, never as a valid-looking rounded 100.
+  const over = FieldInput({ db, model: 'account.asset', fieldName: 'method_rate', field, value: 1.00004, onChange: () => {}, record: { state: 'draft' } });
+  assert.match(renderToStaticMarkup(over), /value="100\.004"/);
+  const plain = FieldInput({ db, model: 'account.asset', fieldName: 'method_rate', field, value: 0.2, onChange: () => {}, record: { state: 'draft' } });
+  assert.match(renderToStaticMarkup(plain), /value="20"/);
 });
 
 test('UINOTES2 migration 108: older purchase lines get their unit and done moves their quantity', async () => {
@@ -150,4 +158,154 @@ test('UINOTES2 migration 108: older purchase lines get their unit and done moves
   const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
   assert.ok(done.length > 0);
   assert.ok(done.every((p) => p.move_ids.every((m) => m.quantity === (Number(m.qty) || 0))));
+});
+
+test('UINOTES2 migration 108: an older line of a product bought by the dozen keeps counting in stock units', async () => {
+  const { migrate } = await import('./migrations.js');
+  const { seed: freshSeed } = await import('./seed.js');
+  let db = freshSeed();
+  const units = unitId(db, 'Units');
+  const dozens = unitId(db, 'Dozens');
+  const product = create(db, 'product', { name: 'Bottles', type: 'goods', cost: 2, uom_id: units, uom_po_id: dozens });
+  const order = create(product.db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: product.id, qty: 12, price_unit: 2, tax: 0 }] });
+  db = order.db;
+  const legacy = {
+    ...db,
+    schema_version: 107,
+    records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((po) => (po.id === order.id ? { ...po, order_line: po.order_line.map(({ uom_id: _unit, ...l }) => l) } : po)) },
+  };
+  const upgraded = migrate(legacy);
+  const [line] = read(upgraded, 'purchase.order', order.id).order_line;
+  assert.equal(line.uom_id, units);
+  assert.equal(line.qty, 12);
+  assert.equal(line.price_unit, 2);
+  const confirmed = buttonOf('purchase.order', 'Confirm Order').run(upgraded, read(upgraded, 'purchase.order', order.id)).db;
+  const receipt = search(confirmed, 'stock.picking').find((p) => p.purchase_id === order.id);
+  assert.equal(receipt.move_ids.find((m) => m.product_id === product.id).qty, 12);
+});
+
+test('a reordering rule orders its stock-unit quantity in the stock unit when the product is bought by the dozen', async () => {
+  const { orderOrderpoints, orderpointModels } = await import('./models/orderpoint.js');
+  const { ensureMainWarehouse } = await import('./models/warehouse.js');
+  Object.assign(models, orderpointModels);
+  let db = ensureMainWarehouse(seed());
+  const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const units = unitId(db, 'Units');
+  const dozens = unitId(db, 'Dozens');
+  const product = create(db, 'product', { name: 'Caps', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens, vendor_id: 2 });
+  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 24, trigger: 'manual', route_id: 'buy' });
+  db = orderOrderpoints(rule.db, [rule.id]);
+  const rfq = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.order_line.some((l) => l.product_id === product.id));
+  const line = rfq.order_line.find((l) => l.product_id === product.id);
+  assert.equal(line.uom_id, units);
+  assert.equal(line.qty, 24);
+  assert.equal(line.price_unit, 1);
+});
+
+test('a budget reads a posted bill line without a unit in stock units, whatever the purchase default', async () => {
+  const { postMove } = await import('./models/accounting.js');
+  const { budgetReport } = await import('./models/analyticplus.js');
+  let db = seed();
+  const units = unitId(db, 'Units');
+  const dozens = unitId(db, 'Dozens');
+  const analytic = create(db, 'account.analytic.account', { name: 'Unit budget', plan_id: search(db, 'account.analytic.plan')[0].id });
+  const product = create(analytic.db, 'product', { name: 'Consulting pack', type: 'service', cost: 1, uom_id: units, uom_po_id: dozens });
+  const po = create(product.db, 'purchase.order', { partner_id: 2, company_id: 1, date_order: '2026-01-12', order_line: [{ product_id: product.id, qty: 24, uom_id: units, price_unit: 1, tax: 0, analytic_distribution: { [analytic.id]: 100 } }] });
+  db = buttonOf('purchase.order', 'Confirm Order').run(po.db, read(po.db, 'purchase.order', po.id)).db;
+  const poLine = read(db, 'purchase.order', po.id).order_line[0];
+  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, company_id: 1, invoice_date: '2026-01-15', purchase_id: po.id, invoice_line_ids: [{ product_id: product.id, qty: 12, price_unit: 1, tax: 0, purchase_line_id: poLine.id, analytic_distribution: { [analytic.id]: 100 } }] });
+  db = postMove(bill.db, bill.id);
+  const posted = read(db, 'account.move', bill.id).invoice_line_ids.find((l) => l.product_id === product.id);
+  if (posted.uom_id != null) db = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => (m.id === bill.id ? { ...m, invoice_line_ids: m.invoice_line_ids.map(({ uom_id: _u, ...l }) => l) } : m)) } };
+  const budget = create(db, 'account.budget', { name: 'Unit budget', budget_type: 'expense', company_id: 1, state: 'confirmed', date_from: '2026-01-01', date_to: '2026-12-31', lines: [{ analytic_account_id: analytic.id, planned: 1000 }] });
+  const [row] = budgetReport(budget.db, budget.id, '2026-03-01');
+  // 12 billed of 24 ordered leaves 12 committed; reading the bill in dozens would have cleared the whole order.
+  assert.equal(row.achieved_amount, 12);
+  assert.equal(row.committed_amount, 24);
+});
+
+test('picking another product on a purchase line drops the old unit for the new product unit', () => {
+  let db = seed();
+  const weighed = create(db, 'product', { name: 'Flour', type: 'goods', uom: 'kg', cost: 3 });
+  db = weighed.db;
+  const lines = models['purchase.order'].fields.order_line;
+  const first = lines.onchange({ ...lines.newLine(null, db), product_id: goods(db).id }, 'product_id', db, { company_id: 1 });
+  assert.equal(first.uom_id, unitId(db, 'Units'));
+  const swapped = lines.onchange({ ...first, product_id: weighed.id }, 'product_id', db, { company_id: 1 });
+  assert.equal(swapped.uom_id, unitId(db, 'kg'));
+  assert.equal(swapped.price_unit, 3);
+});
+
+test('a unit-bearing line rounds to its unit step even in the stock unit', async () => {
+  const { lineToStockQty } = await import('./models/uom.js');
+  let db = seed();
+  const kg = unitId(db, 'kg');
+  db = write(db, 'uom.uom', kg, { rounding: 0.25 });
+  const product = create(db, 'product', { name: 'Rice', type: 'goods', uom_id: kg });
+  assert.equal(lineToStockQty(product.db, { qty: 0.3, uom_id: kg }, read(product.db, 'product', product.id)), 0.5);
+});
+
+test('the next step of a routed receipt starts with no done quantity and validates after its demand is cut', async () => {
+  const { warehouseModels, ensureMainWarehouse, createOrderTransfers } = await import('./models/warehouse.js');
+  Object.assign(models, warehouseModels);
+  let db = ensureMainWarehouse(seed());
+  const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
+  db = write(db, 'stock.warehouse', wh, { reception_steps: 'two_steps' });
+  const validate = (d, id) => warehouseModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(d, read(d, 'stock.picking', id)).db;
+  db = createOrderTransfers(db, { type: 'incoming', warehouse_id: wh, origin: 'Routed done', lines: [{ product_id: 7, qty: 10 }] });
+  const [input, stock] = search(db, 'stock.picking').filter((p) => p.origin === 'Routed done');
+  db = validate(db, input.id);
+  assert.equal(read(db, 'stock.picking', input.id).move_ids[0].quantity, 10);
+  const next = read(db, 'stock.picking', stock.id);
+  assert.equal(next.move_ids[0].qty, 10);
+  assert.equal(next.move_ids[0].quantity ?? null, null);
+  db = write(db, 'stock.picking', stock.id, { move_ids: [{ ...next.move_ids[0], qty: 6 }] });
+  db = validate(db, stock.id);
+  const done = read(db, 'stock.picking', stock.id);
+  assert.equal(done.state, 'done');
+  assert.equal(done.move_ids[0].quantity, 6);
+});
+
+test('a completion synced from an older client fills only the missing done quantities', () => {
+  const base = seed();
+  const product = goods(base).id;
+  for (const partial of [false, true]) {
+    const out = create(base, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: product, qty: 5 }, { product_id: product, qty: 4, ...(partial ? { quantity: 2 } : {}) }] });
+    const validated = buttonOf('stock.picking', 'Validate').run(out.db, read(out.db, 'stock.picking', out.id)).db;
+    // An older client sends the completed transfer with only `qty` on moves it moved in full.
+    const stale = { ...validated, records: { ...validated.records, 'stock.picking': validated.records['stock.picking'].map((p) => (p.id === out.id
+      ? { ...p, move_ids: p.move_ids.map(({ quantity, ...m }) => (quantity === m.qty ? m : { ...m, quantity })) }
+      : p)) } };
+    assert.ok(read(stale, 'stock.picking', out.id).move_ids.some((m) => m.quantity == null));
+    const synced = applyDiff(out.db, diffDb(out.db, stale));
+    assert.deepEqual(read(synced, 'stock.picking', out.id).move_ids.map((m) => m.quantity), partial ? [5, 2] : [5, 4]);
+  }
+  // A transfer that stays open keeps its moves as they are.
+  const open = create(base, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: product, qty: 5 }] });
+  const edited = write(open.db, 'stock.picking', open.id, { note: 'x' });
+  assert.equal(read(applyDiff(open.db, diffDb(open.db, edited)), 'stock.picking', open.id).move_ids[0].quantity ?? null, null);
+});
+
+test('the Modify Depreciation rate is entered as a percentage and passed on as a fraction', async () => {
+  const { setupDom } = await import('./test-support/dom.js');
+  const { makeEl } = setupDom();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const db = seed();
+  const wizard = models['account.asset'].form.buttons.find((b) => b.label === 'Modify Depreciation').wizard(db, { method_mode: 'rate', method_rate: 0.1 });
+  const field = wizard.fields.find((f) => f.name === 'method_rate');
+  assert.equal(field.widget, 'percentage');
+  const seen = [];
+  document.createElementNS = (_namespace, tag) => document.createElement(tag);
+  const host = makeEl('div');
+  host.ownerDocument = document;
+  const root = createRoot(host);
+  await React.act(async () => root.render(React.createElement(FieldInput, { db, model: 'account.asset', fieldName: 'method_rate', field, value: 0.1, onChange: (v) => seen.push(v), record: {} })));
+  const find = (node) => (node.tagName === 'INPUT' ? node : node.childNodes?.map(find).find(Boolean));
+  const input = find(host);
+  const props = input[Object.keys(input).find((key) => key.startsWith('__reactProps$'))];
+  assert.equal(props.value, 10);
+  await React.act(async () => props.onChange({ target: { value: '20' } }));
+  assert.equal(seen.at(-1), 0.2);
+  await React.act(async () => root.unmount());
 });

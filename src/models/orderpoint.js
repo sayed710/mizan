@@ -3,6 +3,7 @@ import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
 import { vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
+import { convert, stockUomId } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
 export function childLocationIds(db, rootLocationId) {
@@ -149,10 +150,14 @@ export function orderOrderpoints(db, ids) {
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
       const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
-      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
+      // The rule's quantity is in stock units: its price lookup and its order line use that unit too.
+      const stockUnit = stockUomId(next, prod);
+      const inStock = stockUnit ? { uomId: stockUnit } : {};
+      const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
+      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
         const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
-        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id });
+        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id, ...inStock });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor
@@ -170,12 +175,13 @@ export function orderOrderpoints(db, ids) {
         const lineIdx = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
-          const newQty = qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
-          lines[lineIdx] = { ...line, qty: newQty, price_unit: newPrice };
+          // An existing line in another unit takes the new quantity in its own unit.
+          const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id) : qty;
+          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id ?? stockUnit, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
+          lines[lineIdx] = { ...line, ...(line.uom_id ? {} : lineUnit), qty: newQty, price_unit: newPrice };
         } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today() })?.price ?? priceUnit;
-          lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...tax });
+          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today(), ...inStock })?.price ?? priceUnit;
+          lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...lineUnit, ...tax });
         }
         const vals = {
           order_line: lines,
@@ -185,7 +191,7 @@ export function orderOrderpoints(db, ids) {
       } else {
         next = create(next, 'purchase.order', {
           partner_id: vendor,
-          order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...tax }],
+          order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
           origin: 'Replenishment',
           company_id: op.company_id ?? 1,
         }).db;

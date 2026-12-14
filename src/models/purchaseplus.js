@@ -3,6 +3,7 @@ import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
 import { vendorPrice } from './routes.js';
+import { stockUomId } from './uom.js';
 
 export { vendorPrice };
 
@@ -57,9 +58,11 @@ export function newQuotationFromRequisition(db, requisitionId, { partnerId } = {
   if (!read(db, 'res.partner', vendor)) throw new Error('Select a valid vendor');
   const lines = remainingQty(db, r.id).map((l) => {
     const qty = r.type === 'blanket' ? l.remaining : Number(l.product_qty);
-    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id });
     const prod = read(db, 'product', l.product_id);
-    return { product_id: l.product_id, qty, price_unit: r.type === 'blanket' ? Number(l.price_unit) : price?.price ?? prod?.cost ?? 0, ...(productTax(db, prod, 'purchase', null, r.company_id) ?? { tax: 0 }) };
+    // Agreement quantities are in stock units, so the vendor price and the new line are too.
+    const unit = stockUomId(db, prod);
+    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id, ...(unit ? { uomId: unit } : {}) });
+    return { product_id: l.product_id, qty, ...(unit ? { uom_id: unit } : {}), price_unit: r.type === 'blanket' ? Number(l.price_unit) : price?.price ?? prod?.cost ?? 0, ...(productTax(db, prod, 'purchase', null, r.company_id) ?? { tax: 0 }) };
   }).filter((l) => l.qty > 0);
   if (!lines.length) throw new Error('No quantity remains to order');
   const out = create(db, 'purchase.order', { partner_id: vendor, requisition_id: r.id, origin: r.name, order_line: lines, ...(r.currency_id ? { currency_id: r.currency_id } : {}), ...(r.company_id ? { company_id: r.company_id } : {}) });

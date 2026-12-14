@@ -283,13 +283,14 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     if (!['product_id', 'uom_id'].includes(key) && !(key === 'qty' && record?.pricelist_id)) return line;
     const product = read(db, 'product', line.product_id);
     const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-    const uom_id = line.uom_id || productLineUomId(db, product, priceField === 'cost');
+    // A new product starts in its own unit; the previous product's unit only stays for a unit or quantity edit.
+    const uom_id = (key === 'product_id' ? null : line.uom_id) || productLineUomId(db, product, priceField === 'cost');
     // A fresh line may not carry a quantity yet; it converts as zero.
     const qty = uom_id && stock ? convert(db, Number(line.qty) || 0, uom_id, stock, { round: false }) : line.qty;
     const base = product?.[priceField] ?? 0;
     const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;
     const tax = key === 'product_id' ? (productTax(db, product, priceField === 'cost' ? 'purchase' : 'sale', record?.fiscal_position_id, record?.company_id) ?? taxSnapshot(null)) : null;
-    return { ...line, ...(uom_id ? { uom_id } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
+    return { ...line, ...(uom_id ? { uom_id } : key === 'product_id' && line.uom_id ? { uom_id: null } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
   },
 });
 

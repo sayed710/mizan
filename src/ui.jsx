@@ -634,9 +634,10 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
  * Numeric input that accepts Arabic-Indic digits and separators (a type="number" input silently drops them).
  * The typed text is kept while it is being edited; an entry that is not a number is flagged instead of ignored.
  */
-// A percentage field stores the fraction (0.3333) and shows it as a percent with two decimals (33.33).
+// A percentage field stores the fraction (0.3333) and edits it as a percent (33.33). The editable value keeps
+// every stored digit (only float noise is trimmed), so a rate such as 100.004% never reads as a valid 100.
 const PERCENT_SCALE = 100;
-const scaled = (value, scale) => (scale === 1 ? value : Number((Number(value) * scale).toFixed(2)));
+const scaled = (value, scale) => (scale === 1 ? value : Number((Number(value) * scale).toPrecision(12)));
 
 function NumberInput({ id, value, onChange, integer, scale = 1, ...rest }) {
   const [draft, setDraft] = useState(null);
