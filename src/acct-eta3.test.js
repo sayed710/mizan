@@ -373,3 +373,69 @@ test('ETA 27: a down payment line still needs the ETA item of its product', () =
   const id = postInvoice(ctx, [{ prepared: bare }]);
   assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors, ['Set the ETA item type and code of the product on line Down Payment']);
 });
+
+test('ETA 22e: whether a cash rounding adjusted a mixed-discount tax is read from the entry, not from today\'s rounding setting', () => {
+  const ctx = egSetup();
+  const rounding = roundingMethod(ctx, { rounding: 0.5, rounding_method: 'DOWN', strategy: 'biggest_tax' });
+  const id = postInvoice(ctx, [{ price_unit: 100.5 }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: rounding });
+  const before = buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors;
+  assert.ok(before.includes('A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead'));
+  ctx.db = write(ctx.db, 'account.cash.rounding', rounding, { strategy: 'add_invoice_line' });
+  assert.ok(buildEta(ctx.db, read(ctx.db, 'account.move', id)).errors.includes('A cash rounding that adjusts the tax cannot be exported to ETA; use a rounding line instead'));
+  // The same strategy that left the tax alone (nothing to round) exports, and keeps exporting after the setting changes.
+  const even = roundingMethod(ctx, { rounding: 0.01, rounding_method: 'HALF-UP', strategy: 'biggest_tax' });
+  const clean = postInvoice(ctx, [{ price_unit: 1000 }], { invoice_payment_term_id: mixedTerm(ctx), invoice_cash_rounding_id: even });
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', clean)).errors, []);
+  ctx.db = write(ctx.db, 'account.cash.rounding', even, { strategy: 'add_invoice_line' });
+  assert.deepEqual(buildEta(ctx.db, read(ctx.db, 'account.move', clean)).errors, []);
+});
+
+const usdAt50 = (ctx) => {
+  ctx.db = write(ctx.db, 'res.currency', read(ctx.db, 'res.company', ctx.co).currency_id, { rate_ids: [{ date: '2026-01-01', rate: 50, company_id: null }] });
+  return ctx.db.records['res.currency'].find((c) => c.name === 'USD');
+};
+
+test('ETA 22f: a foreign per-line VAT whose provisional base is off files once the posted tax is fitted', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_per_line' });
+  const usd = usdAt50(ctx);
+  // 90.41 USD x 14% is 12.6574, rounded on its line to 12.66: the provisional EGP base misses by about 0.13, though
+  // the share of the booked VAT (29.40 USD, 1,470 EGP) that this line keeps is the same.
+  const id = postInvoice(ctx, [{ price_unit: 90.41 }, { price_unit: 123.86 }], { currency_id: usd.id, invoice_payment_term_id: mixedTerm(ctx) });
+  assert.equal(roundTo(postedTax(ctx.db, id)), 1470);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  for (const line of document.invoiceLines) {
+    const [vat] = line.taxableItems;
+    assert.ok(Math.abs(Math.round((line.netTotal + line.valueDifference) * vat.rate * 1000) / 100000 - vat.amount) <= 0.01);
+  }
+  assert.deepEqual(document.taxTotals, [{ taxType: 'T1', amount: 1470 }]);
+});
+
+test('ETA 22g: a mixed-discount VAT that rounds to nothing in dollars is filed as the zero the ledger booked', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const usd = usdAt50(ctx);
+  // 0.03 USD x 14% x 98% is 0.0041 USD, booked as 0.00; converted unrounded it would be 0.21 EGP.
+  const id = postInvoice(ctx, [{ price_unit: 0.03 }], { currency_id: usd.id, invoice_payment_term_id: mixedTerm(ctx) });
+  assert.equal(roundTo(postedTax(ctx.db, id)), 0);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(document.invoiceLines[0].taxableItems.map((item) => item.amount), [0]);
+  assert.ok(Math.abs(document.totalAmount - receivableOf(ctx.db, id)) <= 0.02);
+});
+
+test('ETA 25f: several sub-piastre advance VAT cuts keep their precision under global rounding', () => {
+  const ctx = egSetup();
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { tax_calculation_rounding_method: 'round_globally' });
+  const advance = (n) => ({ ...prepare(ctx, { price_unit: 0.1 }), name: 'Down Payment', down_payment_key: `advance-${n}`, qty: -1 });
+  const id = postInvoice(ctx, [{ price_unit: 100 }, ...[1, 2, 3, 4].map((n) => ({ prepared: advance(n) }))]);
+  // 99.60 net at 14% is 13.944, booked once as 13.94.
+  assert.equal(roundTo(postedTax(ctx.db, id)), 13.94);
+  const { document, errors } = buildEta(ctx.db, read(ctx.db, 'account.move', id));
+  assert.deepEqual(errors, []);
+  const [line] = document.invoiceLines;
+  assert.equal(line.netTotal, 99.6);
+  assert.equal(line.taxableItems[0].amount, 13.944);
+  assert.ok(Math.abs(document.totalAmount - receivableOf(ctx.db, id)) <= 0.01);
+});
