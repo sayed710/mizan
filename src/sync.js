@@ -24,7 +24,8 @@ import { companyCurrencyRecord, isCurrencyZero, roundCurrency } from './money.js
 import { isRevaluationMovePair } from './models/closing.js';
 import { isProtectedAuditMessage, messageKind, partnerAuditMeta } from './models/auditRules.js';
 import { syncJournalMethodLines, unlinkJournalMethodLines } from './models/paymentmethod.js';
-import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, taxClosingSpec } from './models/finance.js';
+import { partialDepreciationCents } from './models/assets.js';
+import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, isDocumentNumberLine, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
@@ -75,7 +76,9 @@ function generatedAssetMove(seen, original, move, changed) {
   const { asset, line } = links[0];
   if (!changed.some(([model, record]) => model === 'account.asset' && record.id === asset.id)) return false;
   const before = (original.records['account.asset'] ?? []).find((record) => record.id === asset.id);
-  if (!before || before.state !== 'open') return false;
+  const isDisposal = Boolean(asset.disposal_date && !before?.disposal_date && asset.state === 'close');
+  const isPausedPartialDisposal = isDisposal && before?.state === 'paused' && Boolean(before.pause_date);
+  if (!before || (before.state !== 'open' && !isPausedPartialDisposal)) return false;
 
   const unchangedFields = new Set([
     'id', 'state', 'depreciation_ids', 'cancelled_depreciation_ids',
@@ -96,7 +99,6 @@ function generatedAssetMove(seen, original, move, changed) {
     }
     return false;
   }
-  const isDisposal = Boolean(asset.disposal_date && !before.disposal_date && asset.state === 'close');
   const derivedChild = !isDisposal && !before.disposal_date && !asset.disposal_date && asset.state === 'close'
     ? (seen.records['account.asset'] ?? []).find((candidate) => candidate.origin_asset_id === (asset.main_variant_id || asset.id) && candidate.state !== 'cancel')
     : null;
@@ -105,17 +107,19 @@ function generatedAssetMove(seen, original, move, changed) {
   const beforeLines = linesByDate(before.depreciation_ids ?? []);
   const afterLines = linesByDate(asset.depreciation_ids ?? []);
   if (!beforeLines || !afterLines || (!allowDroppedFuture && beforeLines.size !== afterLines.size)) return false;
-  if ([...afterLines.keys()].some((date) => !beforeLines.has(date))) return false;
+  const extraDates = [...afterLines.keys()].filter((date) => !beforeLines.has(date));
+  if (extraDates.length > 1 || (extraDates.length === 1 && (!isDisposal || extraDates[0] !== cutoffDate))) return false;
 
+  const dueCutoff = isPausedPartialDisposal && before.pause_date < cutoffDate ? before.pause_date : cutoffDate;
   let linkedMoveCount = 0;
   for (const [date, previous] of beforeLines) {
     const current = afterLines.get(date);
     if (!current) {
-      if (!allowDroppedFuture || previous.posted || previous.move_id || date <= cutoffDate) return false;
+      if (!allowDroppedFuture || previous.posted || previous.move_id || date <= dueCutoff) return false;
       continue;
     }
     if (same(previous) === same(current)) continue;
-    if (previous.posted || previous.move_id || !current.posted || !current.move_id) return false;
+    if (isPausedPartialDisposal || previous.posted || previous.move_id || !current.posted || !current.move_id) return false;
     const expected = { ...previous, posted: true, move_id: current.move_id };
     if (same(expected) !== same(current)) return false;
     const linkedMove = (seen.records['account.move'] ?? []).find((record) => record.id === current.move_id);
@@ -123,8 +127,21 @@ function generatedAssetMove(seen, original, move, changed) {
       || !depreciationMoveMatches(seen, asset, current, linkedMove)) return false;
     if (current.move_id === move.id) linkedMoveCount++;
   }
+  if (extraDates.length === 1) {
+    const afterDueLines = (before.depreciation_ids ?? []).map((entry) => (
+      !entry.posted && !isPausedPartialDisposal && entry.date <= cutoffDate ? { ...entry, posted: true } : entry
+    ));
+    const expectedPartialCents = partialDepreciationCents({ ...before, depreciation_ids: afterDueLines }, cutoffDate);
+    if (!(expectedPartialCents > 0)) return false;
+    const partialLine = afterLines.get(cutoffDate);
+    if (!partialLine?.posted || !partialLine.move_id || Math.round(Number(partialLine.amount) * 100) !== expectedPartialCents) return false;
+    const linkedMove = (seen.records['account.move'] ?? []).find((record) => record.id === partialLine.move_id);
+    if (!changed.some(([model, record]) => model === 'account.move' && record.id === partialLine.move_id)
+      || !depreciationMoveMatches(seen, asset, partialLine, linkedMove)) return false;
+    if (partialLine.move_id === move.id) linkedMoveCount++;
+  }
   if (linkedMoveCount !== 1 || !depreciationMoveMatches(seen, asset, line, move)) return false;
-  const expectedState = (asset.depreciation_ids ?? []).every((candidate) => candidate.posted) ? 'close' : 'open';
+  const expectedState = isDisposal || (asset.depreciation_ids ?? []).every((candidate) => candidate.posted) ? 'close' : 'open';
   return asset.state === expectedState;
 }
 
@@ -565,7 +582,7 @@ function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
       const name = prefix + String(top + 1).padStart(digits.length, '0');
       const i = list.findIndex((x) => x.id === r.id);
       // Lines booked under the provisional number carry the final one.
-      const renameLines = (ls) => (Array.isArray(ls) ? ls.map((l) => (l?.name === r.name ? { ...l, name } : l)) : ls);
+      const renameLines = (ls) => (Array.isArray(ls) ? ls.map((l) => (isDocumentNumberLine(l, r.name) ? { ...l, name } : l)) : ls);
       list[i] = { ...r, name, ...(r.line_ids ? { line_ids: renameLines(r.line_ids) } : {}) };
       renamed.push([model, r.id, r.name, name]);
       owner.set(name, r.id);
@@ -1125,7 +1142,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         && d.bases?.[model]?.[raw.id]?.name === prior.name && raw.name !== prior.name;
       const submitted = issued && !isExplicitResequence && provisional?.[1] === issued[1] && raw.name !== prior.name ? {
         ...raw, name: prior.name,
-        ...(Array.isArray(raw.line_ids) ? { line_ids: raw.line_ids.map((l) => l?.name === raw.name ? { ...l, name: prior.name } : l) } : {}),
+        ...(Array.isArray(raw.line_ids) ? { line_ids: raw.line_ids.map((l) => (isDocumentNumberLine(l, raw.name) ? { ...l, name: prior.name } : l)) } : {}),
       } : raw;
       // FX provenance is server-derived from a newly staged settlement, never from submitted fields.
       if (model === 'account.move' && prior && (submitted.fx_payment_move_id !== prior.fx_payment_move_id || submitted.fx_invoice_id !== prior.fx_invoice_id)) {

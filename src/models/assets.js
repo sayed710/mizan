@@ -594,7 +594,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
         return 'Disposal fields can only be set through Sell or Dispose';
       }
       const variantAccumulated = postedCents(asset) + cents(asset.already_depreciated);
-      const mainAccumulated = mainVariant ? postedCents(mainVariant) + cents(mainVariant.already_depreciated) : 0;
+      const mainAccumulated = accruedDepreciationCentsAt(mainVariant, asset.disposal_date);
       const excess = Math.max(0, variantAccumulated - mainAccumulated);
       if (excess > 0) {
         if (!asset.account_recovery_id) {
@@ -1652,55 +1652,67 @@ export function hasDueDepreciation(asset, upTo = today()) {
   return (asset?.depreciation_ids ?? []).some((l) => !l.posted && l.date <= upTo);
 }
 
-/** Partial-period depreciation cents from day after last posted line (or prorata start) through `date`, reusing board prorata helpers. */
-function partialDepreciationCents(asset, date) {
-  if (asset.state !== 'open' || asset.method === 'no_depreciation') return 0;
+/** Length of inclusive `[start, end]` in constant-period months, matching `firstFraction`. */
+function constantPeriodLength(start, end) {
+  const [sy, sm, sd] = start.split('-').map(Number);
+  const [ey, em, ed] = end.split('-').map(Number);
+  const startMonthDays = Number(monthEnd(sy, sm).slice(-2));
+  if (sy === ey && sm === em) {
+    return (ed - sd + 1) / startMonthDays;
+  }
+  const endMonthDays = Number(monthEnd(ey, em).slice(-2));
+  const fullMonths = (ey - sy) * 12 + (em - sm) - 1;
+  return (startMonthDays - sd + 1) / startMonthDays + fullMonths + ed / endMonthDays;
+}
+
+/** Partial-period depreciation cents derived from the next pending line and its own period `[start, line.date]`. */
+export function partialDepreciationCents(asset, date) {
+  if (asset.method === 'no_depreciation') return 0;
   const computation = assetProrataComputation(asset);
   if (computation === 'none') return 0;
-  if ((asset.depreciation_ids ?? []).some((l) => l.date === date)) return 0;
+  let cutoff;
+  if (asset.state === 'open') {
+    cutoff = date;
+  } else if (asset.state === 'paused' && asset.pause_date) {
+    cutoff = date < asset.pause_date ? date : asset.pause_date;
+  } else {
+    return 0;
+  }
+  if ((asset.depreciation_ids ?? []).some((l) => l.date === cutoff)) return 0;
   const remaining = remainingDepreciableCents(asset);
   if (!(remaining > 0)) return 0;
   const posted = (asset.depreciation_ids ?? []).filter((l) => l.posted);
   const start = posted.length ? addDays(posted.at(-1).date, 1) : (asset.prorata_date || asset.acquisition_date);
-  if (!start || date < start) return 0;
+  if (!start || cutoff < start) return 0;
   const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
-  if (!nextLine || date >= nextLine.date) return 0;
-  const yearly = String(asset.method_period) === '12';
-  const method = asset.method || 'linear';
-  const n = method === 'linear' && asset.method_mode === 'rate' ? 1 / Number(asset.method_rate) : Number(asset.method_number);
-  const base = cents(asset.original_value) - cents(asset.salvage_value) - cents(asset.already_depreciated);
-  const unmodified = (asset.revaluation_ids ?? []).length === 0;
-  const [sy, sm] = start.split('-').map(Number);
-  const nextDay = addDays(date, 1);
-  const [ny, nm] = nextDay.split('-').map(Number);
-  if (computation === 'daily_computation' && method === 'linear' && unmodified && nextLine.date === periodEnd(ny, nm, yearly, 0)) {
-    const dailyStart = asset.prorata_date || asset.acquisition_date;
-    const end = addMonthsClamped(dailyStart, Math.round(n * (yearly ? 12 : 1)));
-    const dailyLength = dayNumber(end) - dayNumber(dailyStart);
-    if (dailyLength > 0) {
-      const due = Math.round(base * Math.min(dailyLength, dayNumber(date) - dayNumber(dailyStart) + 1) / dailyLength) - postedCents(asset);
-      return Math.min(remaining, Math.max(0, due));
-    }
-  }
-  const fracStart = firstFraction({ ...asset, prorata_date: start }, sy, sm, yearly, computation);
-  const fracAfter = firstFraction({ ...asset, prorata_date: nextDay }, ny, nm, yearly, computation);
-  const usedFrac = Math.max(0, fracStart - fracAfter);
-  const raw = method === 'linear' && unmodified && nextLine.date === periodEnd(ny, nm, yearly, 0)
-    ? Math.round((base / n) * usedFrac)
-    : (fracStart > 0 ? Math.round(cents(nextLine.amount) * (usedFrac / fracStart)) : 0);
+  if (!nextLine || cutoff >= nextLine.date) return 0;
+  const totalLen = computation === 'constant_periods'
+    ? constantPeriodLength(start, nextLine.date)
+    : dayNumber(nextLine.date) - dayNumber(start) + 1;
+  const elapsedLen = computation === 'constant_periods'
+    ? constantPeriodLength(start, cutoff)
+    : dayNumber(cutoff) - dayNumber(start) + 1;
+  if (!(totalLen > 0) || !(elapsedLen > 0)) return 0;
+  const raw = Math.round(cents(nextLine.amount) * Math.min(1, elapsedLen / totalLen));
   return Math.min(remaining, Math.max(0, raw));
 }
+
+/** Accumulated depreciation cents (posted + already_depreciated + partial accrual up to `date`). */
+const accruedDepreciationCentsAt = (asset, date) => (
+  asset ? postedCents(asset) + cents(asset.already_depreciated) + partialDepreciationCents(asset, date) : 0
+);
 
 /** Post each unposted board line dated on or before `upTo`; the asset closes once all are posted. */
 export function postDepreciation(db, asset, upTo = today(), { anonymous = false, partial = false } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
-  if (asset.state !== 'open' || asset.method === 'no_depreciation') return db;
+  const isPausedPartial = partial && asset.state === 'paused' && Boolean(asset.pause_date);
+  if ((asset.state !== 'open' && !isPausedPartial) || asset.method === 'no_depreciation') return db;
   validate(db, asset);
   const unposted = (asset.depreciation_ids ?? []).filter((l) => !l.posted);
   if (unposted.length === 0) {
-    return write(db, 'account.asset', asset.id, { state: 'close' });
+    return asset.state === 'open' ? write(db, 'account.asset', asset.id, { state: 'close' }) : db;
   }
-  const due = hasDueDepreciation(asset, upTo);
+  const due = asset.state === 'open' && hasDueDepreciation(asset, upTo);
   if (!due && !partial) return db;
   const company = asset.company_id ?? 1;
   const journal = asset.main_variant_id ? asset.ledger_journal_id : (asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC');
@@ -1741,7 +1753,7 @@ export function postDepreciation(db, asset, upTo = today(), { anonymous = false,
   const remainingAfter = (cents(current.original_value) - cents(current.already_depreciated) - postedCents(current) - partialCents) / 100;
   const lines = [...postedLines, { date: upTo, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
   const fullyDepreciated = remainingLines.length === 0 || partialCents === remainingDepreciableCents(current);
-  return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : 'open' });
+  return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : current.state });
 }
 
 function prepareCancelReversals(db, asset, { allowVariantCascade = false } = {}) {
@@ -1922,7 +1934,8 @@ function validateVariantsForDisposal(db, targetIds, date) {
   for (const variant of variants) {
     if (variant.disposal_date) continue;
     if ((variant.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-    if (!['draft', 'open'].includes(variant.state) && (variant.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+    const dueLimit = variant.state === 'paused' && variant.pause_date && variant.pause_date < date ? variant.pause_date : date;
+    if (!['draft', 'open'].includes(variant.state) && (variant.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueLimit)) throw new Error('Post due depreciation before disposing of the asset');
     if (variant.state !== 'draft') validate(db, variant);
   }
   return variants;
@@ -1960,7 +1973,8 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   if (saleValue != null && !(Number(saleValue) >= 0)) throw new Error('The sale price cannot be negative');
   if (Number(saleValue) > 0 && !invoiceId && !invoiceLines.length) throw new Error('Select the customer invoice for this sale');
   if ((asset.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-  if (asset.state !== 'open' && (asset.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+  const dueCutoff = (rec) => (rec.state === 'paused' && rec.pause_date && rec.pause_date < date ? rec.pause_date : date);
+  if (asset.state !== 'open' && (asset.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueCutoff(asset))) throw new Error('Post due depreciation before disposing of the asset');
   validate(db, asset);
   if (asset.main_variant_id) {
     if (invoiceId || invoiceLines.length || Number(saleValue || 0) > 0) {
@@ -1969,7 +1983,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
     const main = read(db, 'account.asset', asset.main_variant_id);
     const caughtUp = main ? postDepreciation(db, main, date) : db;
     const currentMain = main ? read(caughtUp, 'account.asset', main.id) : null;
-    const mainAccumulated = currentMain ? postedCents(currentMain) + cents(currentMain.already_depreciated) : 0;
+    const mainAccumulated = accruedDepreciationCentsAt(currentMain, date);
     const prepared = prepareVariantDisposal(caughtUp, read(caughtUp, 'account.asset', asset.id), { date, mainAccumulated });
     const next = write(prepared.db, 'account.asset', asset.id, prepared.vals);
     return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
@@ -1977,7 +1991,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   const children = assetDescendants(db, asset.id);
   for (const child of children) {
     if ((child.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-    if (child.state !== 'open' && (child.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+    if (child.state !== 'open' && (child.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueCutoff(child))) throw new Error('Post due depreciation before disposing of the asset');
   }
   const variants = validateVariantsForDisposal(db, [asset.id, ...children.map((c) => c.id)], date);
   if (invoiceId && invoiceLines.length) throw new Error('Select a sale invoice line');

@@ -1136,6 +1136,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
       account_id: acc,
       partner_id: move.partner_id,
       name: 'Cash Rounding',
+      display_type: 'rounding',
       ...side(diff, !sale, diffDoc),
     });
   }
@@ -1159,6 +1160,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
       account_id: counterpart,
       partner_id: move.partner_id,
       name: move.name,
+      display_type: 'payment_term',
       ...side(amount, sale, item.amount),
       ...(item.date ? { date_maturity: item.date } : {}),
       ...(discountDate ? {
@@ -1183,7 +1185,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
   };
   return [
     ...counterparts,
-    ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds, groupTaxId, taxGroupId]) => ({ account_id, ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: baseLineName(sources), ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, ...(groupTaxId != null ? { group_tax_id: groupTaxId } : {}), ...(taxGroupId != null ? { tax_group_id: taxGroupId } : {}), tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
+    ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds, groupTaxId, taxGroupId]) => ({ account_id, display_type: 'product', ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: baseLineName(sources), ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, ...(groupTaxId != null ? { group_tax_id: groupTaxId } : {}), ...(taxGroupId != null ? { tax_group_id: taxGroupId } : {}), tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
     ...taxes.map((g) => ({ account_id: g.account_id, ...(!sale && (() => { const account = read(db, 'account.account', g.account_id); return ['asset_fixed', 'asset_non_current'].includes(account?.account_type) || ['draft', 'validate'].includes(account?.create_asset) || Boolean(account?.asset_model_id); })() ? { asset_tax_sources: allocateJournalSources(g.amount, g.asset_sources ?? [], 1 / rate, ownCurrency) } : {}), partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, ...(g.group_tax_id != null ? { group_tax_id: g.group_tax_id } : {}), tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
     ...roundingLines,
   ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base)
@@ -1321,7 +1323,7 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     // Callers pass an explicit allocation; business entries receive applicable defaults from distribution models.
     const distribution = l.analytic_distribution ?? (l.analytic_account_id != null ? { [l.analytic_account_id]: 100 } : null);
     const analyticDistribution = distribution == null ? null : normalizeDistribution(distribution, db);
-    return { account_id: accId, ...(l.product_id ? { product_id: l.product_id } : {}), ...(analyticDistribution != null ? { analytic_distribution: analyticDistribution } : {}), partner_id: l.partner_id ?? null, name: l.name ?? ref, debit: Math.max(0, net), credit: Math.max(0, -net), ...currencyFields, ...((l.tax_name || l.tax_grid_base) ? { ...(l.tax_id != null ? { tax_id: l.tax_id } : {}), ...(Object.hasOwn(l, 'group_tax_id') ? { group_tax_id: l.group_tax_id } : {}), ...(l.tax_name ? { tax_name: l.tax_name } : {}), tax_base: roundCurrency(l.tax_base ?? 0, ownCurrency), ...(l.tax_base_signed ? { tax_base_signed: true } : {}), ...(l.tax_zero ? { tax_zero: true } : {}), ...(l.tax_side ? { tax_side: l.tax_side } : {}) } : {}), ...(l.tax_side ? { tax_side: l.tax_side } : {}), ...(l.type_tax_use ? { type_tax_use: l.type_tax_use } : {}), ...(l.tax_ids?.length ? { tax_ids: [...l.tax_ids] } : {}), ...(l.tax_tag_ids?.length ? { tax_tag_ids: [...l.tax_tag_ids] } : {}), ...(l.tax_grid_base ? { tax_grid_base: true, tax_side: l.tax_side } : {}), ...(l.tax_grid_release ? { tax_grid_release: true } : {}), ...(l.use_in_tax_closing != null ? { use_in_tax_closing: Boolean(l.use_in_tax_closing) } : {}) };
+    return { account_id: accId, ...(l.display_type ? { display_type: l.display_type } : {}), ...(l.product_id ? { product_id: l.product_id } : {}), ...(analyticDistribution != null ? { analytic_distribution: analyticDistribution } : {}), partner_id: l.partner_id ?? null, name: l.name ?? ref, debit: Math.max(0, net), credit: Math.max(0, -net), ...currencyFields, ...((l.tax_name || l.tax_grid_base) ? { ...(l.tax_id != null ? { tax_id: l.tax_id } : {}), ...(Object.hasOwn(l, 'group_tax_id') ? { group_tax_id: l.group_tax_id } : {}), ...(l.tax_name ? { tax_name: l.tax_name } : {}), tax_base: roundCurrency(l.tax_base ?? 0, ownCurrency), ...(l.tax_base_signed ? { tax_base_signed: true } : {}), ...(l.tax_zero ? { tax_zero: true } : {}), ...(l.tax_side ? { tax_side: l.tax_side } : {}) } : {}), ...(l.tax_side ? { tax_side: l.tax_side } : {}), ...(l.type_tax_use ? { type_tax_use: l.type_tax_use } : {}), ...(l.tax_ids?.length ? { tax_ids: [...l.tax_ids] } : {}), ...(l.tax_tag_ids?.length ? { tax_tag_ids: [...l.tax_tag_ids] } : {}), ...(l.tax_grid_base ? { tax_grid_base: true, tax_side: l.tax_side } : {}), ...(l.tax_grid_release ? { tax_grid_release: true } : {}), ...(l.use_in_tax_closing != null ? { use_in_tax_closing: Boolean(l.use_in_tax_closing) } : {}) };
   }), { systemGenerated: system_generated });
   if (!isBalanced(line_ids, companyCurrencyRecord(db, company))) throw new Error(line_ids.length ? 'The entry is not balanced.' : "Even magicians can't post nothing!");
   const isDraft = state === 'draft';
