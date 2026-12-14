@@ -85,8 +85,14 @@ export function procure(db, order) {
 }
 
 /** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
-// `requisitionId` is given for a purchase order (null when it has no agreement): a row a blanket order created then
-// prices only that agreement's orders, as Odoo's purchase_requisition filters sellers.
+// Agreement rows follow Odoo's purchase_requisition `_prepare_sellers`:
+// - `requisitionId` given (a purchase order; null when it has no agreement): a row a blanket order created prices only
+//   that agreement's orders.
+// - `requisitionId` omitted (no order yet, e.g. replenishment): every row competes, agreement rows included; the
+//   caller then links the new RFQ to the winning row's agreement (`requisition_id` in the result), as Odoo's stock
+//   rule does, so its confirmation is checked against the blanket's remaining quantity.
+// Rows rank together by sequence then price; an agreement row gets no priority here, as in Odoo's `_select_seller`.
+// A linked blanket RFQ takes the agreement line's own price instead (see applyVendorPrices).
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
@@ -102,7 +108,7 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
   if (info.currency && !sourceCurrency && info.currency !== targetCurrency.name) throw new Error(`Currency ${info.currency} not found`);
   const unitPrice = info.uom_id && orderUnit ? convertPrice(db, info.price, info.uom_id, orderUnit) : Number(info.price);
   const price = unitPrice / rateAt(db, sourceCurrency, date, companyId) * rateAt(db, currencyId, date, companyId);
-  return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id };
+  return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id, ...(info.purchase_requisition_id ? { requisition_id: info.purchase_requisition_id } : {}) };
 }
 
 /**

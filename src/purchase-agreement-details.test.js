@@ -159,6 +159,7 @@ test('agreement units: lines default to the purchase unit, quotations order in i
 test('a confirmed blanket order publishes vendor prices that follow its lines and leave on close', () => {
   let db = seed();
   const dozens = unitId(db, 'Dozens');
+  const units = unitId(db, 'Units');
   const other = create(db, 'product', { name: 'Desk lamp', type: 'goods', cost: 9 });
   db = other.db;
   const out = blanket(db, { line_ids: [{ product_id: 1, product_qty: 10, price_unit: 25 }] });
@@ -167,13 +168,13 @@ test('a confirmed blanket order publishes vendor prices that follow its lines an
   db = confirmRequisition(db, out.id);
   let [row] = agreementSupplierInfos(db, out.id);
   assert.deepEqual([row.partner_id, row.product_id, row.price, row.purchase_requisition_id, row.min_qty], [2, 1, 25, out.id, 0]);
-  assert.equal(row.uom_id, undefined);
+  assert.equal(row.uom_id, units, "a line without a unit is priced in the product's stock unit");
 
   // Line edits on the ongoing agreement update, add and remove the rows.
   const rec = read(db, REQ, out.id);
   db = write(db, REQ, out.id, { line_ids: [{ ...rec.line_ids[0], price_unit: 22, uom_id: dozens }, { product_id: other.id, product_qty: 5, price_unit: 8 }] });
   const rows = agreementSupplierInfos(db, out.id);
-  assert.deepEqual(rows.map((s) => [s.product_id, s.price, s.uom_id ?? null]), [[1, 22, dozens], [other.id, 8, null]]);
+  assert.deepEqual(rows.map((s) => [s.product_id, s.price, s.uom_id ?? null]), [[1, 22, dozens], [other.id, 8, units]]);
   assert.equal(rows[0].id, row.id, 'the row is updated in place');
   assert.throws(() => write(db, REQ, out.id, { line_ids: [{ ...read(db, REQ, out.id).line_ids[0], price_unit: 0 }] }), /unit price of 0/);
   db = write(db, REQ, out.id, { line_ids: [read(db, REQ, out.id).line_ids[0]] });

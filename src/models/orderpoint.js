@@ -149,20 +149,29 @@ export function orderOrderpoints(db, ids) {
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
       const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
+      let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
         const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
-        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id });
+        bestQty = Math.max(qty, minSupp);
+        best = vendorPrice(next, op.product_id, { qty: bestQty, companyId: op.company_id });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor
 
-      const priceUnit = best?.price ?? (Number(prod?.cost) || 0);
+      // Odoo's purchase_requisition_stock rule: when a blanket order's row wins, the RFQ is made against that agreement,
+      // in its currency, and only an RFQ of the same agreement is extended; confirming it then checks the remaining quantity.
+      const requisition = best?.requisition_id ? read(next, 'purchase.requisition', best.requisition_id) : null;
+      const requisitionId = requisition?.id ?? null;
+      const priceUnit = requisition
+        ? vendorPrice(next, op.product_id, { partnerId: vendor, qty: bestQty, companyId: op.company_id, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? best.price
+        : best?.price ?? (Number(prod?.cost) || 0);
       const tax = productTax(next, prod, 'purchase', null, op.company_id ?? 1) ?? { tax: 0 };
 
       // Check for existing draft RFQ to extend/merge
       const existingRfq = search(next, 'purchase.order').find(
-        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id),
+        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id)
+          && (po.requisition_id ?? null) === requisitionId,
       );
 
       if (existingRfq) {
@@ -171,10 +180,10 @@ export function orderOrderpoints(db, ids) {
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
           const newQty = qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
+          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today(), requisitionId })?.price ?? line.price_unit;
           lines[lineIdx] = { ...line, qty: newQty, price_unit: newPrice };
         } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today() })?.price ?? priceUnit;
+          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today(), requisitionId })?.price ?? priceUnit;
           lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...tax });
         }
         const vals = {
@@ -183,12 +192,16 @@ export function orderOrderpoints(db, ids) {
         };
         next = write(next, 'purchase.order', existingRfq.id, vals);
       } else {
-        next = create(next, 'purchase.order', {
+        const out = create(next, 'purchase.order', {
           partner_id: vendor,
           order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...tax }],
           origin: 'Replenishment',
           company_id: op.company_id ?? 1,
-        }).db;
+          ...(requisition ? { requisition_id: requisitionId, ...(requisition.currency_id ? { currency_id: requisition.currency_id } : {}) } : {}),
+        });
+        next = requisition
+          ? write(out.db, 'purchase.requisition', requisitionId, { purchase_ids: [...(requisition.purchase_ids ?? []), { purchase_id: out.id }] })
+          : out.db;
       }
     }
 

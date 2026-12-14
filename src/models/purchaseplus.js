@@ -3,7 +3,7 @@ import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
 import { vendorPrice } from './routes.js';
-import { convert, uomForLegacy } from './uom.js';
+import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { documentCurrency, roundCurrency } from '../money.js';
 import { currentActor, employeeFor } from './actor.js';
 
@@ -31,12 +31,20 @@ const stockUnit = (db, productId) => {
   const p = read(db, 'product', productId);
   return p?.uom_id ?? (p ? uomForLegacy(db, p.uom ?? 'unit')?.id ?? null : null);
 };
+/** The unit a line counts in: its own, or the product's stock unit for a line without one. */
+const lineUnit = (db, line) => line.uom_id ?? stockUnit(db, line.product_id);
 /** A purchase line's quantity in the agreement line's unit; a line without a unit counts in the product's stock unit. */
 const qtyInLineUnit = (db, poLine, agreementLine) => {
   const qty = Number(poLine.qty || 0);
-  const from = poLine.uom_id ?? stockUnit(db, poLine.product_id);
-  const to = agreementLine.uom_id ?? stockUnit(db, agreementLine.product_id);
+  const from = lineUnit(db, poLine);
+  const to = lineUnit(db, agreementLine);
   return from && to && from !== to ? convert(db, qty, from, to, { round: false }) : qty;
+};
+const unitCategory = (db, uomId) => read(db, 'uom.uom', uomId)?.category_id ?? null;
+/** Whether a unit can measure the product: same category as its stock unit (receipts convert into that unit). */
+const unitFitsProduct = (db, uomId, productId) => {
+  const stock = stockUnit(db, productId);
+  return !uomId || !stock || unitCategory(db, uomId) === unitCategory(db, stock);
 };
 
 /** Amount of an agreement line (quantity times unit price); sections and notes count zero. */
@@ -50,9 +58,22 @@ export function agreementLineSubtotal(line, db = null, record = null) {
 
 /** Select a vendor price by validity, quantity, sequence and price. */
 
-/** Return a new order with matching vendor prices, preserving unmatched lines. */
+/**
+ * Return a new order with matching vendor prices, preserving unmatched lines. A line of a blanket order's RFQ whose
+ * product is on the agreement takes the agreement line's price, converted to the line's unit, ahead of any vendor
+ * pricelist row (Odoo's purchase_requisition `_compute_price_unit_and_date_planned_and_name`: exact unit first,
+ * then the product alone).
+ */
 export function applyVendorPrices(db, order) {
+  const req = order.requisition_id ? read(db, 'purchase.requisition', order.requisition_id) : null;
+  const agreed = isBlanket(req) ? productLinesOf(req) : [];
   return { ...order, order_line: (order.order_line ?? []).map((l) => {
+    const own = isDisplayLine(l) ? null : agreed.find((a) => a.product_id === l.product_id && a.uom_id === l.uom_id) ?? agreed.find((a) => a.product_id === l.product_id);
+    if (own) {
+      const from = lineUnit(db, own);
+      const to = lineUnit(db, l);
+      return { ...l, price_unit: from && to && from !== to ? convertPrice(db, Number(own.price_unit), from, to) : Number(own.price_unit) };
+    }
     const price = vendorPrice(db, l.product_id, { partnerId: order.partner_id, qty: l.qty, date: order.date_order || today(), currencyId: order.currency_id, companyId: order.company_id, uomId: l.uom_id, requisitionId: order.requisition_id ?? null });
     return price ? { ...l, price_unit: price.price } : { ...l };
   }) };
@@ -115,6 +136,8 @@ export function compareAlternatives(db, requisitionId) {
 }
 
 /** Refresh ordered quantities on the product lines; sections and notes keep their place. */
+// Odoo computes `qty_ordered` from confirmed orders in each line's unit. Removing a line is allowed even after orders
+// (Odoo's line unlink only drops its vendor price), so a removed product simply leaves the Products tab.
 const syncAgreement = (db, id) => {
   const ordered = new Map(remainingQty(db, id).map((l) => [l.product_id, l.qty_ordered]));
   return write(db, 'purchase.requisition', id, {
@@ -191,31 +214,47 @@ export function agreementSupplierInfos(db, requisitionId) {
   return (db.records['product.supplierinfo'] ?? []).filter((s) => s.purchase_requisition_id === requisitionId);
 }
 
-const syncSupplierInfo = (db, r) => {
+/** What the agreement's vendor price rows need: rows to update, stale rows to remove and lines missing a row. */
+const supplierInfoPlan = (db, r) => {
   const wanted = r.type === 'blanket' && r.state === 'ongoing' && r.vendor_id
     ? productLinesOf(r).filter((l) => l.product_id && Number(l.price_unit) > 0) : [];
-  const existing = agreementSupplierInfos(db, r.id);
   const byProduct = new Map(wanted.map((l) => [l.product_id, l]));
   const kept = new Set();
-  let next = db;
+  const updates = [];
   const stale = [];
-  for (const s of existing) {
+  for (const s of agreementSupplierInfos(db, r.id)) {
     const line = byProduct.get(s.product_id);
     if (!line || kept.has(s.product_id)) { stale.push(s.id); continue; }
     kept.add(s.product_id);
-    const vals = { partner_id: r.vendor_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: line.uom_id ?? null };
-    if (Object.entries(vals).some(([k, v]) => (s[k] ?? null) !== v)) next = write(next, 'product.supplierinfo', s.id, vals);
+    // A line without a unit is priced in the product's stock unit, so its row says so and converts like any other.
+    const vals = { partner_id: r.vendor_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null };
+    if (Object.entries(vals).some(([k, v]) => (s[k] ?? null) !== v)) updates.push([s.id, vals]);
   }
+  return { updates, stale, missing: wanted.filter((l) => !kept.has(l.product_id)) };
+};
+
+const syncSupplierInfo = (db, r) => {
+  const { updates, stale, missing } = supplierInfoPlan(db, r);
+  let next = updates.reduce((acc, [id, vals]) => write(acc, 'product.supplierinfo', id, vals), db);
   if (stale.length) next = unlink(next, 'product.supplierinfo', stale);
-  for (const l of wanted) {
-    if (kept.has(l.product_id)) continue;
+  for (const l of missing) {
+    const uomId = lineUnit(db, l);
     next = create(next, 'product.supplierinfo', {
       partner_id: r.vendor_id, product_id: l.product_id, price: Number(l.price_unit), min_qty: 0,
-      ...(l.uom_id ? { uom_id: l.uom_id } : {}), ...(r.currency_id ? { currency_id: r.currency_id } : {}),
+      ...(uomId ? { uom_id: uomId } : {}), ...(r.currency_id ? { currency_id: r.currency_id } : {}),
       purchase_requisition_id: r.id, ...(r.company_id ? { company_id: r.company_id } : {}),
     }).db;
   }
   return next;
+};
+
+/** After a save: vendor price rows follow the lines, and ordered quantities follow a changed line unit. */
+const afterAgreementSave = (db, r) => {
+  const next = syncSupplierInfo(db, r);
+  const current = read(next, 'purchase.requisition', r.id);
+  if (!current) return next;
+  const ordered = new Map(remainingQty(next, r.id).map((l) => [l.product_id, l.qty_ordered]));
+  return productLinesOf(current).some((l) => Number(l.qty_ordered ?? 0) !== (ordered.get(l.product_id) ?? 0)) ? syncAgreement(next, r.id) : next;
 };
 
 /** Line rules Odoo checks on save: a section or note has no product, a product line has one. */
@@ -223,6 +262,7 @@ const agreementGuard = (db, before, r) => {
   for (const l of r.line_ids ?? []) {
     if (isDisplayLine(l) && l.product_id) return 'A section or note line cannot have a product.';
     if (!isDisplayLine(l) && !l.product_id) return 'A product is required on purchase agreement lines.';
+    if (!isDisplayLine(l) && !unitFitsProduct(db, l.uom_id, l.product_id)) return "The unit of a purchase agreement line must be in the same category as the product's unit.";
   }
   if (r.type === 'blanket' && r.state === 'ongoing') {
     const lines = productLinesOf(r);
@@ -275,7 +315,7 @@ export const purchasePlusModels = {
         name: { type: 'text', label: 'Line Description', optional: 'show' },
         product_qty: { type: 'float', label: 'Quantity' },
         qty_ordered: { type: 'float', label: 'Ordered Quantity', readonly: true },
-        uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit', optional: 'show' },
+        uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit', optional: 'show', domain: (u, line, db) => !line?.product_id || !db || unitFitsProduct(db, u.id, line.product_id) },
         price_unit: { type: 'monetary', label: 'Unit Price' },
         price_subtotal: { type: 'monetary', label: 'Amount', currency: 'document', compute: (l, db, record) => agreementLineSubtotal(l, db, record) },
       }, newLine: () => ({ product_qty: 1, price_unit: 0, qty_ordered: 0 }),
@@ -287,8 +327,19 @@ export const purchasePlusModels = {
     defaults: (id) => ({ name: 'PA' + pad(id), type: 'blanket', date_start: today(), state: 'draft', active: true, line_ids: [], purchase_ids: [] }),
     createDefaults: (db, vals = {}) => (vals.user_id === undefined ? { user_id: currentEmployeeId(db) } : {}),
     guard: (db, before, after) => agreementGuard(db, before, after),
-    onWrite: (db, after) => syncSupplierInfo(db, after),
+    // A blanket order created already ongoing publishes its prices at once, as Odoo's line create does.
+    onCreate: (db, rec) => syncSupplierInfo(db, rec),
+    onWrite: (db, after) => afterAgreementSave(db, after),
+    // Sync merges edits field by field, so two buyers' saves (one adding a line, one closing) could leave rows that the
+    // merged agreement no longer has; such a merge is refused and the later buyer reloads.
+    invariant: (db, rec) => {
+      const { updates, stale, missing } = supplierInfoPlan(db, rec);
+      return updates.length || stale.length || missing.length ? 'The vendor prices of this agreement no longer match its lines; reload the agreement and try again.' : null;
+    },
     protectDelete: (db, r) => (['draft', 'cancel'].includes(r.state) ? null : 'You can only delete draft or cancelled requisitions.'),
+    // Odoo's purchase.order.requisition_id has no ondelete, so it is set null: deleting a draft or cancelled agreement
+    // keeps its quotations, confirmed ones included, and only removes their link.
+    onUnlink: (db, r) => orders(db, r.id).reduce((acc, p) => write(acc, 'purchase.order', p.id, { requisition_id: null }), db),
     searchFields: ['name', 'reference', 'vendor_id'],
     filters: [
       [{ id: 'my_agreements', label: 'My Agreements', fn: (r, db) => Boolean(r.user_id) && r.user_id === currentEmployeeId(db) }],
@@ -328,7 +379,12 @@ export const purchasePlusModels = {
   },
   'purchase.order': {
     ...purchase,
-    fields: { ...purchase.fields, requisition_id: { type: 'many2one', relation: 'purchase.requisition', label: 'Purchase Agreement' } },
+    fields: {
+      ...purchase.fields,
+      requisition_id: { type: 'many2one', relation: 'purchase.requisition', label: 'Purchase Agreement' },
+      // An agreement's RFQ carries the agreement currency; declared so sync keeps it with the prices it applies to.
+      currency_id: purchase.fields.currency_id ?? { type: 'many2one', relation: 'res.currency', label: 'Currency', readonly: true, hidden: true },
+    },
     form: {
       ...purchase.form,
       groups: [...purchase.form.groups, ['requisition_id']],
