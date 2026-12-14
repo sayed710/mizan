@@ -10,6 +10,7 @@ const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
 const button = (label) => models['purchase.order'].form.buttons.find((x) => x.label === label);
 const run = (db, model, id, label, ...rest) => models[model].form.buttons.find((x) => x.label === label).run(db, read(db, model, id), ...rest).db;
+const go = (db, id, label) => button(label).run(db, read(db, 'purchase.order', id)).go;
 const visible = (db, id) => models['purchase.order'].form.buttons.filter((b) => !b.when || b.when(read(db, 'purchase.order', id), db)).map((b) => b.label);
 const sync = (base, next, user = CLERK) => applyDiff(base, diffDb(base, next), user);
 const pickings = (db, id) => search(db, 'stock.picking').filter((p) => p.purchase_id === id);
@@ -44,7 +45,8 @@ test('RFQ -> confirm -> partial and full receipt -> bill -> refund in a foreign 
   assert.equal(receipt.scheduled_date, planned, 'the receipt is scheduled on the expected arrival');
   assert.equal(field(db, po, 'receipt_status'), 'pending');
   assert.equal(field(db, po, 'effective_date'), null);
-  assert.ok(!visible(db, po).includes('Receive'), 'goods are received through their receipt');
+  assert.ok(visible(db, po).includes('Receive'), 'Receive shows while the receipt is open');
+  assert.equal(go(db, po, 'Receive'), `#/inventory/transfers/${receipt.id}`, 'one receipt opens directly');
   base = db = sync(base, db);
 
   db = write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, quantity: 4 })) });
@@ -52,10 +54,14 @@ test('RFQ -> confirm -> partial and full receipt -> bill -> refund in a foreign 
   base = db = sync(base, db);
   assert.equal(field(db, po, 'receipt_status'), 'partial');
   assert.equal(field(db, po, 'effective_date'), read(db, 'stock.picking', receipt.id).date_done);
+  assert.ok(visible(db, po).includes('Receive'), 'the backorder is still to receive');
+  assert.equal(go(db, po, 'Receive'), `#/inventory/transfers?view=list&rel=purchase_id:${po}`, 'several receipts open as a list');
   const backorder = pickings(db, po).find((p) => p.state !== 'done');
   db = run(db, 'stock.picking', backorder.id, 'Validate');
   base = db = sync(base, db);
   assert.equal(field(db, po, 'receipt_status'), 'full');
+  assert.ok(!visible(db, po).includes('Receive'), 'Receive disappears once every receipt is done');
+  assert.throws(() => run(db, 'purchase.order', po, 'Receive'), /not available/);
   assert.equal(read(db, 'purchase.order', po).receipt_done, true, 'the received flag keeps working');
 
   db = run(db, 'purchase.order', po, 'Create Bill');
@@ -73,7 +79,7 @@ test('RFQ -> confirm -> partial and full receipt -> bill -> refund in a foreign 
   assert.ok(read(db, 'account.move', refund.id));
 });
 
-test('Receive sets every hand-received line to its ordered quantity; mixed orders take received quantities line by line', () => {
+test('services have no receipt and no Receive: their received quantities are entered line by line', () => {
   let { start, db, service, goods } = setup();
   let base = db = sync(start, db, ADMIN);
   const only = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: service, qty: 3, price_unit: 100, tax: 0 }] });
@@ -81,20 +87,18 @@ test('Receive sets every hand-received line to its ordered quantity; mixed order
   assert.equal(pickings(db, only.id).length, 0);
   assert.equal(read(db, 'purchase.order', only.id).order_line[0].qty_received_method, 'manual');
   assert.equal(field(db, only.id, 'receipt_status'), 'pending');
-  assert.ok(visible(db, only.id).includes('Receive'));
-  db = run(db, 'purchase.order', only.id, 'Receive');
+  assert.ok(!visible(db, only.id).includes('Receive'), 'an order without a receipt has nothing to open');
+  db = run(db, 'purchase.order', only.id, 'Received Quantities', { line_0: 3 });
   let order = read(db, 'purchase.order', only.id);
   assert.equal(order.order_line[0].qty_delivered, 3);
   assert.equal(order.order_line[0].qty_received_manual, 3);
   assert.equal(order.receipt_done, true);
   assert.equal(field(db, only.id, 'receipt_status'), 'full');
-  assert.ok(!visible(db, only.id).includes('Receive'), 'nothing is left to receive');
   base = db = sync(base, db);
 
   const mixed = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: goods, qty: 2, price_unit: 40, tax: 0 }, { product_id: service, qty: 4, price_unit: 100, tax: 0 }] });
   db = run(mixed.db, 'purchase.order', mixed.id, 'Confirm Order');
-  assert.ok(!visible(db, mixed.id).includes('Receive'), 'Receive needs every line to be received by hand');
-  assert.throws(() => run(db, 'purchase.order', mixed.id, 'Receive'), /not available/);
+  assert.ok(visible(db, mixed.id).includes('Receive'), 'the goods line has a receipt to open');
   const spec = button('Received Quantities').wizard(db, read(db, 'purchase.order', mixed.id));
   assert.deepEqual(spec.fields.map((f) => [f.name, f.label, f.default]), [['line_1', 'Installation', 0]]);
   assert.throws(() => run(db, 'purchase.order', mixed.id, 'Received Quantities', { line_1: -1 }), /cannot be negative/);
@@ -200,4 +204,44 @@ test('receipt reminder preferences come from the vendor and hide with the settin
   assert.equal(synced.settings.group_send_reminder, false, 'the setting is kept on the server');
   db = sync(po.db, off, CLERK);
   assert.notEqual(db.settings.group_send_reminder, false, 'only administrators change it');
+});
+
+test('a cancelled receipt does not keep Receive; dropship transfers open the same way', () => {
+  let { db, po } = setup();
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  const [receipt] = pickings(db, po);
+  db = write(db, 'stock.picking', receipt.id, { state: 'cancel' });
+  assert.ok(!visible(db, po).includes('Receive'), 'every transfer is done or cancelled');
+  let drop = setup({ dropship_partner_id: 1 });
+  db = run(drop.db, 'purchase.order', drop.po, 'Confirm Order');
+  const [transfer] = pickings(db, drop.po);
+  assert.equal(go(db, drop.po, 'Receive'), `#/inventory/transfers/${transfer.id}`);
+});
+
+test("a line's expected arrival defaults to the order date plus the vendor's lead days when a vendor line matches", () => {
+  let { start, db, po, goods, planned } = setup();
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 35, min_qty: 10, delay: 3 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: goods, price: 30, min_qty: 1, delay: 9 }).db;
+  const order = { ...read(db, 'purchase.order', po), date_order: '2026-12-14' };
+  const def = models['purchase.order'].fields.order_line;
+  let line = def.newLine(order, db);
+  assert.equal(line.date_planned, planned, 'a new line starts on the order expected arrival');
+  line = def.onchange({ ...line, product_id: goods, qty: 10 }, 'product_id', db, order);
+  assert.equal(line.date_planned, '2026-12-17', 'order date + 3 lead days of this vendor');
+  const below = def.onchange({ ...def.newLine(order, db), product_id: goods, qty: 2 }, 'product_id', db, order);
+  assert.equal(below.date_planned, planned, 'no vendor line for 2 units: the default stays');
+  assert.equal(def.onchange({ ...below, qty: 12 }, 'qty', db, order).date_planned, '2026-12-17', 'reaching the vendor minimum plans with its lead days');
+  const other = def.onchange({ ...def.newLine({ ...order, partner_id: 1 }, db), product_id: goods, qty: 10 }, 'product_id', db, { ...order, partner_id: 1 });
+  assert.equal(other.date_planned, planned, 'a vendor without a vendor line keeps the default');
+  assert.equal(def.onchange({ ...line, qty: 0 }, 'qty', db, order).date_planned, '2026-12-17', 'without a matching vendor line the line keeps its date');
+
+  // The order expects its earliest line, confirms with that promise and schedules the receipt on it; replayed on the server.
+  db = write(db, 'purchase.order', po, { date_order: '2026-12-14', order_line: [line] });
+  assert.equal(read(db, 'purchase.order', po).date_planned, '2026-12-17');
+  let base = db = sync(start, db, ADMIN);
+  db = run(db, 'purchase.order', po, 'Confirm Order');
+  assert.equal(pickings(db, po)[0].scheduled_date, '2026-12-17');
+  assert.equal(read(db, 'purchase.order', po).date_promised, '2026-12-17');
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', po).order_line[0].date_planned, '2026-12-17');
 });

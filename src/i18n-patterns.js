@@ -20,7 +20,6 @@ const patterns = {
   'Configure the inter-company purchase journal for {1}': 'حدّد دفتر يومية المشتريات بين الشركات للشركة {1}',
   'Configure the default payable account for {1}': 'حدّد حساب الدائنين الافتراضي للشركة {1}',
   'Configure a product for line "{1}"': 'حدّد منتجاً للبند "{1}"',
-  "The following purchase orders {1} can't be received. Cancelled all receptions.": 'لا يمكن استلام أوامر الشراء التالية {1}. أُلغيت جميع عمليات الاستلام.',
   'Configure an expense account for {1}': 'حدّد حساب مصروف للمنتج {1}',
   'Configure purchase taxes for {1} on {2}': 'حدّد ضرائب المشتريات للشركة {1} على المنتج {2}',
   'Journal must be of type {1}': 'يجب أن يكون دفتر اليومية من النوع {1*}',

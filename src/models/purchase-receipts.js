@@ -1,4 +1,4 @@
-// Purchase receipts (Odoo purchase / purchase_stock): receipt status, the Receive button and manual received
+// Purchase receipts (Odoo purchase / purchase_stock): receipt status, the Receive button opening the receipts, manual received
 // quantities for lines that no transfer receives, promised and arrival dates, late receipts, the warehouse the
 // goods are delivered to, receipt reminder preferences and what cancelling an order does to the sale delivery
 // that waited for it. Extends billcontrol.js's purchase.order and crm.js's res.partner.
@@ -7,6 +7,7 @@ import { addDays, today } from './common.js';
 import { billControlModels } from './billcontrol.js';
 import { crmModels } from './crm.js';
 import { reservePicking } from './picking.js';
+import { vendorPrice } from './routes.js';
 
 const num = (v) => Number(v) || 0;
 const OPEN = ['draft', 'waiting', 'ready'];
@@ -53,13 +54,28 @@ function defaultWarehouse(db, vals) {
   return (eligible.find((w) => w.code === 'WH') ?? eligible[0])?.id ?? null;
 }
 
-/** Set every line's received quantity at once: Odoo's Receive, for orders whose lines are all received by hand. */
-function receiveAll(db, r) {
-  if (r.state !== 'purchase' || lines(r).some((l) => receivedMethod(db, l) !== 'manual')) {
-    throw new Error(`The following purchase orders ${r.name} can't be received. Cancelled all receptions.`);
-  }
-  const order_line = (r.order_line ?? []).map((l) => (productLine(l) ? { ...l, qty_delivered: num(l.qty), qty_received_manual: num(l.qty), qty_received_method: 'manual' } : l));
-  return write(db, 'purchase.order', r.id, { order_line, receipt_done: true });
+/** Odoo's is_shipped: the order has transfers and every one of them is done or cancelled. */
+export const isShipped = (db, order) => {
+  const pickings = orderPickings(db, order);
+  return pickings.length > 0 && pickings.every((p) => ['done', 'cancel'].includes(p.state));
+};
+
+/**
+ * Odoo's Receive (action_view_picking): shown on a confirmed order with transfers while one is not done or
+ * cancelled; it opens the transfer, or the list of the order's transfers when there are several.
+ */
+export const canReceive = (db, order) => order.state === 'purchase' && orderPickings(db, order).length > 0 && !isShipped(db, order);
+export function receiveTarget(db, order) {
+  const pickings = orderPickings(db, order);
+  return pickings.length === 1 ? `#/inventory/transfers/${pickings[0].id}` : `#/inventory/transfers?view=list&rel=purchase_id:${order.id}`;
+}
+
+/** Odoo's line date_planned from the vendor line: the order date plus the vendor's lead days, when a vendor line matches. */
+export function sellerDatePlanned(db, order, line) {
+  if (!line?.product_id || line.display_type) return null;
+  const date = order?.date_order || today();
+  const seller = vendorPrice(db, line.product_id, { partnerId: order?.partner_id, qty: num(line.qty), date, currencyId: order?.currency_id ?? null, companyId: order?.company_id ?? null, uomId: line.uom_id ?? null });
+  return seller ? addDays(date, num(seller.delay)) : null;
 }
 
 /** Received quantities typed for the lines no transfer receives. */
@@ -135,6 +151,14 @@ export const purchaseReceiptModels = {
         order_line: {
           ...orderLine,
           newLine: (record, db) => ({ ...orderLine.newLine?.(record, db), date_planned: record?.date_planned ?? addDays(today(), 7), propagate_cancel: true }),
+          // Picking a product, quantity or unit that a vendor line prices plans the line for the order date plus the
+          // vendor's lead days (Odoo's _get_date_planned); otherwise the line keeps its date.
+          onchange: (line, key, db, record, opts) => {
+            const next = orderLine.onchange ? orderLine.onchange(line, key, db, record, opts) : line;
+            if (!['product_id', 'qty', 'uom_id'].includes(key) || !next?.product_id || next.display_type) return next;
+            const planned = sellerDatePlanned(db, record, next);
+            return planned ? { ...next, date_planned: planned } : next;
+          },
           fields: {
             ...orderLine.fields,
             date_planned: { type: 'date', label: 'Expected Arrival', optional: 'hide', help: "Delivery date expected from vendor. This date respectively defaults to vendor pricelist lead time then today's date." },
@@ -216,7 +240,8 @@ export const purchaseReceiptModels = {
               return { ...out, db: orderPickings(out.db, order).filter((p) => !known.has(p.id) && OPEN.includes(p.state)).reduce((acc, p) => write(acc, 'stock.picking', p.id, { scheduled_date: date }), out.db) };
             },
           })).flatMap((b) => (b !== base('Create Bill') ? [b] : [
-            { label: 'Receive', primary: true, when: (r, db) => r.state === 'purchase' && lines(r).length > 0 && lines(r).every((l) => receivedMethod(db, l) === 'manual') && lines(r).some((l) => num(l.qty_delivered) < num(l.qty)), run: (db, r) => ({ db: receiveAll(db, r) }) },
+            { label: 'Receive', primary: true, when: (r, db) => canReceive(db, r), run: (db, r) => ({ db, go: receiveTarget(db, r) }) },
+            // Lines no transfer receives (services) take their received quantity here; Odoo edits the Received cell inline.
             {
               label: 'Received Quantities', when: (r, db) => r.state === 'purchase' && lines(r).some((l) => receivedMethod(db, l) === 'manual'),
               wizard: (db, r) => ({ title: 'Received Quantities', fields: (r.order_line ?? []).flatMap((l, i) => (productLine(l) && receivedMethod(db, l) === 'manual'
