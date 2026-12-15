@@ -135,7 +135,7 @@ test('confirmed inter-company sale creates one linked draft purchase with the se
   const purchaseTax = read(after, 'account.tax', po.order_line[0].tax_id);
   assert.equal(purchaseTax.type_tax_use, 'purchase');
   assert.ok(po.order_line.every((line) => line.id != null && line.purchase_line_key && line.purchase_method));
-  assert.deepEqual(po.order_line.map(({ id, purchase_line_key, purchase_method, ...line }) => line), [{ product_id: 2, qty: 3, price_unit: 42, discount: 5, tax: 14, tax_id: purchaseTax.id, tax_type: 'percent', tax_include: false, invoice_repartition_line_ids: purchaseTax.invoice_repartition_line_ids, refund_repartition_line_ids: purchaseTax.refund_repartition_line_ids, tax_cash_basis: false, tax_name: purchaseTax.name, ...(purchaseTax.tax_group_id != null ? { tax_group_id: purchaseTax.tax_group_id } : {}) }]);
+  assert.deepEqual(po.order_line.map(({ id, purchase_line_key, purchase_method, ...line }) => line), [{ product_id: 2, qty: 3, price_unit: 42, discount: 5, tax: 14, tax_id: purchaseTax.id, tax_type: 'percent', tax_include: false, invoice_repartition_line_ids: purchaseTax.invoice_repartition_line_ids, refund_repartition_line_ids: purchaseTax.refund_repartition_line_ids, tax_cash_basis: false, tax_name: purchaseTax.name, uom_id: search(after, 'uom.uom').find((u) => u.name === 'Units').id, uom_implicit: true, ...(purchaseTax.tax_group_id != null ? { tax_group_id: purchaseTax.tax_group_id } : {}) }]);
   assert.strictEqual(interCompanyRules(after, sale.id), after);
   assert.equal(search(after, 'purchase.order').filter((p) => p.auto_sale_id === sale.id).length, 1);
   assert.deepEqual(confirmed, snapshot);

@@ -7,7 +7,7 @@ import { isPeriodicValuation, productProperty } from './productconfig-helpers.js
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { getForecast, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
-import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy } from './uom.js';
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
@@ -84,20 +84,53 @@ export function procure(db, order) {
   return { db: next, stockLines };
 }
 
+/** The unit a vendor pricelist line's minimum quantity and price are in: its own unit, else the product's purchase unit. */
+export const supplierUomId = (db, product, info) => info?.uom_id ?? product?.uom_po_id ?? stockUomId(db, product);
+
+/** A vendor pricelist line's minimum quantity, counted in `uomId`. */
+export const supplierMinQty = (db, product, info, uomId) => {
+  const min = Number(info?.min_qty) || 0;
+  const unit = supplierUomId(db, product, info);
+  return min && unit && uomId && unit !== uomId ? convert(db, min, unit, uomId, { round: false }) : min;
+};
+
+/** Whether a vendor pricelist line can be read in `uomId`: its unit exists and is in the same category. */
+export const supplierUnitFits = (db, product, info, uomId) => {
+  const unit = supplierUomId(db, product, info);
+  if (!unit || !uomId || unit === uomId) return true;
+  const from = read(db, 'uom.uom', unit);
+  const to = read(db, 'uom.uom', uomId);
+  return Boolean(from && to && from.category_id === to.category_id && Number(from.ratio) > 0 && Number(to.ratio) > 0);
+};
+
+/** Whether a vendor pricelist line is valid on `date`. */
+export const supplierValidOn = (info, date = today()) => (!info.date_start || info.date_start <= date) && (!info.date_end || info.date_end >= date);
+
+/**
+ * The vendor pricelist lines of a product that can serve an order on `date` counted in `uomId`: valid that day, in a
+ * unit that converts. A line with a unit from another category, or a unit since deleted, cannot price the order and
+ * sets no minimum for it.
+ */
+export const usableSuppliers = (db, product, uomId, { date = today(), partnerId = null, productId = product?.id } = {}) => search(db, 'product.supplierinfo')
+  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && supplierValidOn(s, date) && supplierUnitFits(db, product, s, uomId));
+
+/** `min` is reached by `qty`, allowing for the float noise a unit conversion leaves (35 cm is 0.35000000000000003 m). */
+export const reaches = (qty, min) => min <= qty || min - qty <= Number.EPSILON * Math.max(1, Math.abs(min), Math.abs(qty)) * 8;
+
 /** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
-    && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
-    && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
+  const info = usableSuppliers(db, product, orderUnit, { date, partnerId, productId })
+    .filter((s) => reaches(qty, supplierMinQty(db, product, s, orderUnit)))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
   if (!info) return null;
   const targetCurrency = companyCurrencyRecord(db, companyId);
   const legacyCurrency = info.currency && search(db, 'res.currency').find((c) => c.name === info.currency);
   const sourceCurrency = info.currency_id ?? legacyCurrency?.id ?? null;
   if (info.currency && !sourceCurrency && info.currency !== targetCurrency.name) throw new Error(`Currency ${info.currency} not found`);
-  const unitPrice = info.uom_id && orderUnit ? convertPrice(db, info.price, info.uom_id, orderUnit) : Number(info.price);
+  const infoUnit = supplierUomId(db, product, info);
+  const unitPrice = infoUnit && orderUnit ? convertPrice(db, info.price, infoUnit, orderUnit) : Number(info.price);
   const price = unitPrice / rateAt(db, sourceCurrency, date, companyId) * rateAt(db, currencyId, date, companyId);
   return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id };
 }

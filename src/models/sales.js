@@ -13,7 +13,7 @@ import { reservePicking, returnableQty, returnPicking, validatePicking } from '.
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
-import { convert, convertPrice, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
@@ -103,10 +103,9 @@ function removeLineQty(db, model, order, field, moves) {
 function undelivered(db, order) {
   const left = new Map();
   for (const l of order.order_line ?? []) {
-    const p = read(db, 'product', l.product_id);
-    const stock = p?.uom_id ?? uomForLegacy(db, p?.uom ?? 'unit')?.id;
     const qty = Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0));
-    left.set(l.product_id, (left.get(l.product_id) ?? 0) + (l.uom_id ? convert(db, qty, l.uom_id, stock) : qty)); // rounded up like the transfer demand
+    // Rounded up like the transfer demand.
+    left.set(l.product_id, (left.get(l.product_id) ?? 0) + lineToStockQty(db, { ...l, qty }, read(db, 'product', l.product_id)));
   }
   return left;
 }
@@ -596,6 +595,20 @@ export function saleCustomerWarnings(db, order) {
   return warnings;
 }
 
+const missingDone = (l) => l.quantity == null || l.quantity === '';
+const withDoneQuantity = (vals) => (vals.move_ids?.some(missingDone)
+  ? { ...vals, move_ids: vals.move_ids.map((l) => (missingDone(l) ? { ...l, quantity: Number(l.qty) || 0 } : l)) }
+  : vals);
+/**
+ * A transfer becoming done records the done quantity on every move that lacks one, so the Quantity column reads what
+ * was moved. Runs for local writes and for synced diffs alike (a client before this change sent only `qty`).
+ */
+const completedWithDoneQuantity = (vals, before) => {
+  if ((vals.state ?? before?.state) !== 'done' || before?.state === 'done') return vals;
+  const moves = vals.move_ids ?? before?.move_ids;
+  return moves?.some(missingDone) ? { ...vals, move_ids: withDoneQuantity({ move_ids: moves }).move_ids } : vals;
+};
+
 export const salesModels = {
   'stock.picking': {
     label: 'Transfers',
@@ -626,6 +639,8 @@ export const salesModels = {
       },
     },
     defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
+    prepareCreate: (db, vals) => ({ db, vals: completedWithDoneQuantity(vals, null) }),
+    finalizeWrite: (_db, vals, before) => completedWithDoneQuantity(vals, before),
     protectDelete: (db, r) => {
       if (r.state === 'done') return 'Completed transfers cannot be deleted; create a return instead';
       if ((db.records['stock.picking'] ?? []).some((p) => p.move_orig_picking_id === r.id)) return 'Referenced transfers cannot be deleted';

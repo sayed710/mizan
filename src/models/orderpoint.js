@@ -1,8 +1,9 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { vendorPrice } from './routes.js';
+import { supplierMinQty, usableSuppliers, vendorPrice } from './routes.js';
 import { productTax } from './taxes.js';
+import { convert, stockUomId } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
 export function childLocationIds(db, rootLocationId) {
@@ -85,6 +86,9 @@ export function getForecast(db, op) {
   return onHand + incomingReceiptQty + incomingMoQty - outgoingDeliveryQty;
 }
 
+/** Whether a reordering rule manufactures or buys: its own route, else the product's. */
+export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
+
 /** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
 export function computeQtyToOrder(db, op) {
   const forecast = getForecast(db, op);
@@ -94,17 +98,20 @@ export function computeQtyToOrder(db, op) {
 
   let needed = max - forecast;
 
-  // Vendor minimum quantity check
-  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
+  // Vendor minimum quantity check: only a rule that buys orders from a vendor, and only from a line valid today.
   const prod = read(db, 'product', op.product_id);
-  if (suppliers.length > 0) {
+  if (orderpointRoute(op, prod) !== 'manufacture') {
+    // Each vendor minimum is in that vendor's unit; the rule counts in stock units.
+    const stockUnit = stockUomId(db, prod);
+    const suppliers = usableSuppliers(db, prod, stockUnit, { productId: op.product_id });
+    const minOf = (s) => supplierMinQty(db, prod, s, stockUnit);
     let vendorMin = 0;
     if (prod?.vendor_id) {
       const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
-      vendorMin = Number(match?.min_qty) || 0;
+      vendorMin = match ? minOf(match) : 0;
     }
-    if (!vendorMin) {
-      vendorMin = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
+    if (!vendorMin && suppliers.length > 0) {
+      vendorMin = Math.min(...suppliers.map(minOf));
     }
     if (vendorMin > 0) needed = Math.max(needed, vendorMin);
   }
@@ -133,7 +140,7 @@ export function orderOrderpoints(db, ids) {
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    const route = op.route_id || (prod?.route === 'mto_make' ? 'manufacture' : 'buy');
+    const route = orderpointRoute(op, prod);
 
     if (route === 'manufacture') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
@@ -148,12 +155,13 @@ export function orderOrderpoints(db, ids) {
       }).db;
     } else {
       // Buy route: creates or extends draft RFQ for the vendor
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id);
-      let best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id });
-      if (!best && !prod?.vendor_id && suppliers.length > 0) {
-        const minSupp = Math.min(...suppliers.map((s) => Number(s.min_qty) || 0));
-        best = vendorPrice(next, op.product_id, { qty: Math.max(qty, minSupp), companyId: op.company_id });
-      }
+      // The rule's quantity is in stock units: its price lookup and its order line use that unit too.
+      const stockUnit = stockUomId(next, prod);
+      const inStock = stockUnit ? { uomId: stockUnit } : {};
+      const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
+      // Only a vendor line that this very quantity reaches prices it: a computed quantity already rose to the usable
+      // vendor minimums, and a quantity set by hand is ordered as set, never priced at a larger one.
+      const best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor
 
@@ -170,12 +178,13 @@ export function orderOrderpoints(db, ids) {
         const lineIdx = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
-          const newQty = qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
-          lines[lineIdx] = { ...line, qty: newQty, price_unit: newPrice };
+          // An existing line in another unit takes the new quantity in its own unit.
+          const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id, { round: false }) : qty;
+          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id ?? stockUnit, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
+          lines[lineIdx] = { ...line, ...(line.uom_id ? {} : lineUnit), qty: newQty, price_unit: newPrice };
         } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today() })?.price ?? priceUnit;
-          lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...tax });
+          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today(), ...inStock })?.price ?? priceUnit;
+          lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...lineUnit, ...tax });
         }
         const vals = {
           order_line: lines,
@@ -185,7 +194,7 @@ export function orderOrderpoints(db, ids) {
       } else {
         next = create(next, 'purchase.order', {
           partner_id: vendor,
-          order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...tax }],
+          order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
           origin: 'Replenishment',
           company_id: op.company_id ?? 1,
         }).db;

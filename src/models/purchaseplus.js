@@ -2,7 +2,8 @@ import { create, read, search, write, postNote } from '../orm.js';
 import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
-import { vendorPrice } from './routes.js';
+import { supplierUnitFits, vendorPrice } from './routes.js';
+import { stockUomId } from './uom.js';
 
 export { vendorPrice };
 
@@ -57,9 +58,11 @@ export function newQuotationFromRequisition(db, requisitionId, { partnerId } = {
   if (!read(db, 'res.partner', vendor)) throw new Error('Select a valid vendor');
   const lines = remainingQty(db, r.id).map((l) => {
     const qty = r.type === 'blanket' ? l.remaining : Number(l.product_qty);
-    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id });
     const prod = read(db, 'product', l.product_id);
-    return { product_id: l.product_id, qty, price_unit: r.type === 'blanket' ? Number(l.price_unit) : price?.price ?? prod?.cost ?? 0, ...(productTax(db, prod, 'purchase', null, r.company_id) ?? { tax: 0 }) };
+    // Agreement quantities are in stock units, so the vendor price and the new line are too.
+    const unit = stockUomId(db, prod);
+    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id, ...(unit ? { uomId: unit } : {}) });
+    return { product_id: l.product_id, qty, ...(unit ? { uom_id: unit } : {}), price_unit: r.type === 'blanket' ? Number(l.price_unit) : price?.price ?? prod?.cost ?? 0, ...(productTax(db, prod, 'purchase', null, r.company_id) ?? { tax: 0 }) };
   }).filter((l) => l.qty > 0);
   if (!lines.length) throw new Error('No quantity remains to order');
   const out = create(db, 'purchase.order', { partner_id: vendor, requisition_id: r.id, origin: r.name, order_line: lines, ...(r.currency_id ? { currency_id: r.currency_id } : {}), ...(r.company_id ? { company_id: r.company_id } : {}) });
@@ -72,7 +75,8 @@ export function compareAlternatives(db, requisitionId) {
   return (r.line_ids ?? []).map((l) => {
     const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => ({
       po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total,
-      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order })?.delay ?? null,
+      // A line without a unit counts in stock units, so the vendor's minimum is checked in the line's own unit.
+      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order, uomId: x.uom_id ?? stockUomId(db, read(db, 'product', x.product_id)) })?.delay ?? null,
     })));
     const best = Math.min(...alternatives.map((a) => a.price));
     return { product_id: l.product_id, alternatives: alternatives.map((a) => ({ ...a, best: a.price === best })) };
@@ -147,6 +151,13 @@ export const purchasePlusModels = {
       sequence: { type: 'integer', label: 'Sequence' },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
+    // A vendor unit must convert to the product's own unit, or its minimum and price could never be read.
+    guard: (db, before, after) => {
+      if (before && before.uom_id === after.uom_id && before.product_id === after.product_id) return null;
+      if (after.uom_id == null) return null;
+      const product = read(db, 'product', after.product_id);
+      return supplierUnitFits(db, product, after, stockUomId(db, product)) ? null : 'The vendor unit must be in the same category as the product unit';
+    },
     list: ['partner_id', 'product_id', 'min_qty', 'price', 'currency_id', 'delay', 'date_start', 'date_end', 'sequence'],
     form: { title: 'product_id', groups: [['partner_id', 'product_id'], ['min_qty', 'uom_id', 'price', 'currency_id', 'delay'], ['date_start', 'date_end', 'sequence']] },
   },

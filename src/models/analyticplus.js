@@ -3,7 +3,7 @@ import { purchaseLineId } from './purchase-links.js';
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
 import { conversionRate, toCompany } from './currency.js';
-import { convert } from './uom.js';
+import { convert, stockUomId } from './uom.js';
 import { analyticActualLines, financeModels } from './finance.js';
 import { moreModels } from './more.js';
 import { analyticEligibleAccount, invoiceLines, invoiceLineAccount, invoiceLineAccountResult, isIncomeOrExpenseAccount, journalItems, registerAnalyticPostingHooks } from './ledger.js';
@@ -582,9 +582,12 @@ function postedPurchaseQuantities(db, order) {
       if (!source && move.purchase_id !== order.id) continue;
       if (!source || source.product_id !== line.product_id) throw new Error('Link each posted bill line to its purchase order line before reporting budget commitments');
       let qty = Number(line.qty) || 0;
-      if (line.uom_id !== source.uom_id) {
-        if (!line.uom_id || !source.uom_id) throw new Error('Configure units of measure on the purchase order and bill lines');
-        qty = convert(db, qty, line.uom_id, source.uom_id, { round: false });
+      // A line without a unit is in its product's stock unit, as receipt valuation and billed quantities read it.
+      const billUnit = line.uom_id ?? stockUomId(db, read(db, 'product', line.product_id));
+      const sourceUnit = source.uom_id ?? stockUomId(db, read(db, 'product', source.product_id));
+      if (billUnit !== sourceUnit) {
+        if (!billUnit || !sourceUnit) throw new Error('Configure units of measure on the purchase order and bill lines');
+        qty = convert(db, qty, billUnit, sourceUnit, { round: false });
       }
       billed.set(linkKey, (billed.get(linkKey) ?? 0) + qty * (move.move_type === 'in_refund' ? -1 : 1));
     }

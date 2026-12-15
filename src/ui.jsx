@@ -166,6 +166,7 @@ export function display(db, field, value, rec = null) {
       return money(value, currency?.name ?? currencyCode(db, context), currency);
     }
     case 'float': {
+      if (activeField.widget === 'percentage') return ltr(`${(Number(value) * PERCENT_SCALE).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`);
       const min = Array.isArray(activeField.digits) ? activeField.digits[0] : (activeField.digits == null ? 2 : 0);
       const max = Array.isArray(activeField.digits) ? activeField.digits[1] : (activeField.digits ?? 2);
       return ltr(Number(value).toLocaleString('en-US', { minimumFractionDigits: min, maximumFractionDigits: max }));
@@ -633,7 +634,12 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
  * Numeric input that accepts Arabic-Indic digits and separators (a type="number" input silently drops them).
  * The typed text is kept while it is being edited; an entry that is not a number is flagged instead of ignored.
  */
-function NumberInput({ id, value, onChange, integer, ...rest }) {
+// A percentage field stores the fraction (0.3333) and edits it as a percent (33.33). The editable value keeps
+// every stored digit (only float noise is trimmed), so a rate such as 100.004% never reads as a valid 100.
+const PERCENT_SCALE = 100;
+const scaled = (value, scale) => (scale === 1 ? value : Number((Number(value) * scale).toPrecision(12)));
+
+function NumberInput({ id, value, onChange, integer, scale = 1, ...rest }) {
   const [draft, setDraft] = useState(null);
   const [prevValue, setPrevValue] = useState(value);
   if (value !== prevValue) {
@@ -643,14 +649,14 @@ function NumberInput({ id, value, onChange, integer, ...rest }) {
   const parsed = draft == null ? null : parseAmount(draft);
   const invalid = draft != null && draft.trim() !== '' && (Number.isNaN(parsed) || (integer && !Number.isInteger(parsed)));
   return (
-    <input id={id} {...rest} type="text" inputMode="decimal" dir="ltr" value={draft ?? (value ?? '')} aria-invalid={invalid || undefined}
+    <input id={id} {...rest} type="text" inputMode="decimal" dir="ltr" value={draft ?? (Number.isFinite(Number(value)) && value !== '' && value != null ? scaled(value, scale) : (value ?? ''))} aria-invalid={invalid || undefined}
       title={invalid ? t('Enter a number') : undefined} className={invalid ? 'invalid' : undefined}
       onChange={(e) => {
         const raw = e.target.value;
         setDraft(raw);
         const n = parseAmount(raw);
         if (raw.trim() === '') onChange(null);
-        else if (!Number.isNaN(n) && (!integer || Number.isInteger(n))) onChange(n);
+        else if (!Number.isNaN(n) && (!integer || Number.isInteger(n))) onChange(n / scale);
         else onChange(NaN);
       }}
       onBlur={() => { if (!invalid) setDraft(null); }} />
@@ -1350,7 +1356,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
     case 'text': return <textarea {...a11y} value={value ?? ''} placeholder={placeholder ?? t('Add a description…')} onChange={(e) => onChange(e.target.value)} />;
     case 'integer': return <NumberInput {...a11y} placeholder={placeholder} value={value} onChange={onChange} integer />;
     case 'monetary':
-    case 'float': return <NumberInput {...a11y} placeholder={placeholder} value={value} onChange={onChange} />;
+    case 'float': return <NumberInput {...a11y} placeholder={placeholder} value={value} onChange={onChange} scale={field.widget === 'percentage' ? PERCENT_SCALE : 1} />;
     case 'date': return text('date');
     case 'datetime': return text('datetime-local', { value: value ? localInput(value) : '', onChange: (e) => onChange(pickedInstant(e.target.value, value)) });
     case 'boolean':

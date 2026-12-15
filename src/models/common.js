@@ -1,6 +1,6 @@
 import { read } from '../orm.js';
 import { priceFor } from './pricelist.js';
-import { convert, convertPrice, uomForLegacy } from './uom.js';
+import { convert, convertPrice, productLineUomId, uomForLegacy } from './uom.js';
 import { computeLineTaxes, lineUntaxed, mapTax, productTax, replaceTaxSnapshot, taxLabel, taxRepartitionLine, taxBreakdown, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { cashRound, documentCurrency, roundCurrency } from '../money.js';
 import { mixedDiscountFactor } from './terms.js';
@@ -238,6 +238,8 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
   fields: {
     product_id: { type: 'many2one', relation: 'product', label: 'Product' },
     uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure' },
+    // Set when the stock unit was filled in for a line that came without one: its quantity is never rounded to the unit step.
+    uom_implicit: { type: 'boolean', label: 'Stock Unit Filled In', hidden: true },
     qty: { type: 'float', label: 'Quantity' },
     price_unit: { type: 'monetary', label: 'Unit Price' },
     discount: { type: 'float', label: 'Disc.%' },
@@ -296,12 +298,16 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     if (!['product_id', 'uom_id'].includes(key) && !(key === 'qty' && record?.pricelist_id)) return line;
     const product = read(db, 'product', line.product_id);
     const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-    const uom_id = line.uom_id || (priceField === 'cost' ? product?.uom_po_id ?? product?.uom_id : product?.uom_id);
-    const qty = uom_id && stock ? convert(db, line.qty, uom_id, stock, { round: false }) : line.qty;
+    // A new product starts in its own unit; the previous product's unit only stays for a unit or quantity edit.
+    const uom_id = (key === 'product_id' ? null : line.uom_id) || productLineUomId(db, product, priceField === 'cost');
+    // A fresh line may not carry a quantity yet; it converts as zero.
+    const qty = uom_id && stock ? convert(db, Number(line.qty) || 0, uom_id, stock, { round: false }) : line.qty;
     const base = product?.[priceField] ?? 0;
     const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;
     const tax = key === 'product_id' ? (productTax(db, product, priceField === 'cost' ? 'purchase' : 'sale', record?.fiscal_position_id, record?.company_id) ?? taxSnapshot(null)) : null;
-    return { ...line, ...(uom_id ? { uom_id } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
+    // Picking a unit or a product makes the line's unit a chosen one, so its quantity rounds to that unit's step.
+    const { uom_implicit: _implicit, ...chosen } = line;
+    return { ...(key === 'qty' ? line : chosen), ...(uom_id ? { uom_id } : key === 'product_id' && line.uom_id ? { uom_id: null } : {}), price_unit: uom_id && stock ? convertPrice(db, price, stock, uom_id) : price, ...(tax ? { tax_source_id: null, tax_ids: [], ...replaceTaxSnapshot(tax) } : {}) };
   },
 });
 

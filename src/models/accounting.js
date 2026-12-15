@@ -7008,7 +7008,7 @@ export const accountingModels = {
             const accountId = autoFilled ? (autoAfter.error ? null : autoAfter.account) : (line.account_id ?? null);
             const accountFiscalPositionId = autoFilled ? (nextContext.fiscal_position_id ?? null) : (line.account_fiscal_position_id ?? null);
             const updated = remapKey ? invoiceLineField.onchange(line, remapKey, db, nextContext) : line;
-            return { ...updated, account_id: accountId, account_fiscal_position_id: accountFiscalPositionId, ...(remapKey ? { price_unit: line.price_unit, qty: line.qty, discount: line.discount } : {}), analytic_distribution: defaultDistributionForLine(db, { ...updated, account_id: accountId }, nextContext, line.analytic_distribution ?? {}) };
+            return { ...updated, account_id: accountId, account_fiscal_position_id: accountFiscalPositionId, ...(remapKey ? { price_unit: line.price_unit, qty: line.qty, discount: line.discount, ...(line.uom_id ? { uom_id: line.uom_id } : {}), ...(line.uom_implicit ? { uom_implicit: true } : {}) } : {}), analytic_distribution: defaultDistributionForLine(db, { ...updated, account_id: accountId }, nextContext, line.analytic_distribution ?? {}) };
           }) }
           : {};
         const companyChanged = (!context.previous && !r.id) || (r.company_id ?? null) !== (previous.company_id ?? null);
@@ -8510,7 +8510,7 @@ Object.assign(accountingModels, {
       },
       method_progress_factor: { type: 'float', label: 'Degressive Factor' },
       method_mode: { type: 'selection', label: 'Based On', options: [['duration', 'Duration'], ['rate', 'Rate']] },
-      method_rate: { type: 'float', label: 'Rate' },
+      method_rate: { type: 'float', label: 'Rate', widget: 'percentage' },
       prorata_computation_type: { type: 'selection', label: 'Computation', options: [['none', 'No Prorata'], ['constant_periods', 'Constant Periods'], ['daily_computation', 'Based on days per period']] },
       prorata_date: { type: 'date', label: 'Prorata Date' },
       prorata: { type: 'boolean', label: 'Prorata Temporis' },
