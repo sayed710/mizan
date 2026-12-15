@@ -108,7 +108,7 @@ function withStagedInputs(original, staged, changed) {
     if (model === 'purchase.order') put(model, poBeforeValidation(rec, before));
     else if (model === 'product' && before) put(model, productBeforeValidation(staged, rec, before));
     else if (model === 'account.move' && BILLS.includes(rec.move_type) && !valuationEntries.has(rec.id)) put(model, rec);
-    else if (model === 'product.category' || model === 'res.currency.rate') put(model, rec);
+    else if (model === 'product.category' || model === 'res.currency') put(model, rec);
   }
   if (!seeded.size) return original;
   const records = { ...original.records };

@@ -109,6 +109,7 @@ import { paymentMethodModels } from './paymentmethod.js';
 import { lockExceptionModels } from './lockexception.js';
 import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
+import { valuationChangeModels } from './valuation-changes.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
@@ -129,6 +130,7 @@ MODEL_MODULES.purchaseVendorModels = purchaseVendorModels;
 MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 // Last of the purchase.order chain (purchase-accounting link).
 MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
+MODEL_MODULES.valuationChangeModels = valuationChangeModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
