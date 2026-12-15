@@ -19,7 +19,7 @@ import { accountInCompany } from './account-company.js';
 import { companyCurrencyRecord, currencyDecimalPlaces, documentCurrency, formatCurrency, round, roundCurrency } from '../money.js';
 import { t } from '../i18n.js';
 
-export { receivedManually, receivedQtyAt, invoicedQtyAt, accrualContributions } from './purchase-accrual-qty.js';
+export { receivedManually, receivedQtyAt, invoicedQtyAt } from './purchase-accrual-qty.js';
 
 const EPS = 1e-9;
 const records = (db, model) => db.records?.[model] ?? [];
@@ -221,18 +221,14 @@ export function purchaseAccrualAccount(db, product, kind, companyId = 1) {
   return null;
 }
 
-/**
- * One entry line; `balance` is debit-positive in company currency, `amountCurrency` in the order's currency.
- * `provenance` holds the hidden accrual fields of the line (accounting.js journal items): see accrualEntryLines.
- */
-const entryLine = (db, order, balance, amountCurrency, accountId, name, distribution, provenance = {}) => {
+/** One entry line; `balance` is debit-positive in company currency, `amountCurrency` in the order's currency. */
+const entryLine = (db, order, balance, amountCurrency, accountId, name, distribution) => {
   const foreign = order.currency_id && order.currency_id !== companyCurrencyRecord(db, companyOf(order)).id;
   return {
     account_id: accountId, name,
     debit: balance > 0 ? balance : 0, credit: balance < 0 ? -balance : 0,
     ...(foreign ? { currency_id: order.currency_id, amount_currency: amountCurrency } : {}),
     ...(distribution && Object.keys(distribution).length ? { analytic_distribution: distribution } : {}),
-    ...provenance,
   };
 };
 
@@ -243,7 +239,7 @@ const entryLine = (db, order, balance, amountCurrency, accountId, name, distribu
 function mergeLines(lines, company) {
   const groups = new Map();
   for (const l of lines) {
-    const key = `${l.account_id}|${l.currency_id ?? ''}|${l.accrual_counterpart ? 1 : 0}`;
+    const key = `${l.account_id}|${l.currency_id ?? ''}`;
     groups.set(key, [...(groups.get(key) ?? []), l]);
   }
   return [...groups.values()].map((group) => {
@@ -316,9 +312,8 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     // the expense takes the order-wide distribution weighted by line totals instead, the one Odoo already gives the
     // 'Accrued total' counterpart: each project carries its share and nothing is charged twice.
     const shared = lines.every((l) => sameDistribution(l.analytic_distribution, first.analytic_distribution));
-    // No accrual provenance here: a manual amount is not tied to order lines (Odoo links none, no accrual_move_ids),
-    // so it takes nothing off the order's open commitment, and its counterpart keeps counting in budgets: both sides
-    // carry the distribution, so it nets to zero in the project, as in Odoo, and the cost is counted once (committed).
+    // A manual amount is not tied to order lines (Odoo links none, no accrual_move_ids). As for line accruals, budgets
+    // count its expense side only (a P&L item), next to the order's open commitment, as Odoo 20 (evidence E185).
     const plain = { ...order, currency_id: null };
     return {
       lines: [entryLine(db, plain, total, total, productAccount, t('Manual entry'), shared ? first.analytic_distribution : distribution), entryLine(db, plain, -total, -total, accrual, t('Accrued total'), distribution)],
@@ -346,14 +341,11 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
         : 'Set a Billed Not Received Account on the product category or the company, or choose an Accrual Account');
       // As Odoo 20 (purchase/wizard/accrued_orders.py `_get_accrual_main_line_vals`: the 'Accrued total' counterpart
       // is built with `analytic_distribution=distribution`, the line's own): the counterpart carries it too.
+      // Budgets count only the expense side: the counterpart is a balance sheet item (analyticplus.js
+      // isProfitLossAnalyticItem, as Odoo 20, parity evidence E185-E187).
       const distribution = row.line.analytic_distribution ?? null;
-      // Provenance for budgets (analyticplus.js): the expense line records the order line and the quantity it
-      // accrues, the counterpart is marked as such. Mizan-only hidden fields, locked with the posted lines, so a
-      // purchase user editing the order cannot change what a budget reads; the entry an Odoo user sees is unchanged.
-      const linked = row.line.id != null;
-      lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution,
-        linked ? { accrual_purchase_line_id: row.line.id, accrual_qty: row.qtyToBill } : {}));
-      counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, t('Accrued total'), distribution, linked ? { accrual_counterpart: true } : {}));
+      lines.push(entryLine(db, order, value, amountCurrency, expenseAccount(db, order, row.line), label, distribution));
+      counterparts.push(entryLine(db, order, -value, -amountCurrency, accrual, t('Accrued total'), distribution));
       balance += value;
     }
     lines.push(...mergeLines(counterparts, company));

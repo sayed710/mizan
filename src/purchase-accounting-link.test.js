@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { applyFilters, create, read, search, write } from './orm.js';
 import { addDays, today } from './models/common.js';
-import { models } from './models/index.js';
+import { menusFor, models } from './models/index.js';
 import { seed } from './seed.js';
 import { defaultTaxRepartitionLines, replaceTaxSnapshot, taxSnapshot } from './models/taxes.js';
 import { applyDiff, diffDb } from './sync.js';
 import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, invoicedQtyAt, orderDisplayName, purchaseAccrualAccount, receivedQtyAt, unitPriceText } from './models/purchase-accrual.js';
 import { orderBills } from './models/purchaseaccounting.js';
 import { postAutoPostMoves } from './models/accounting.js';
+import { reverseEntry } from './models/pay.js';
 import { budgetReport } from './models/analyticplus.js';
 
 const CLERK = { isAdmin: false, author: 'Clerk' };
@@ -552,156 +553,116 @@ test('manual accrual: the expense takes the shared distribution of the lines, or
   assert.deepEqual(manual([{ [p.a]: 100 }, null])[0], ['Manual entry', 30, 0, { [p.a]: 50 }]);
 });
 
-test('an accrued expense shows in the expense budget of its project until the reversal posts; the counterpart does not cancel it', () => {
+/** A budget of Project A (or no project) for this year, with the given lines (default: the project, no account). */
+function projectBudget(db, a, lines = [{ analytic_account_id: a, planned: 1000 }], type = 'expense') {
+  return create(db, 'account.budget', { name: `Project A ${type}`, budget_type: type, company_id: 1, date_from: `${today().slice(0, 4)}-01-01`, date_to: addDays(today(), 40), lines });
+}
+
+/** [Achieved, Committed] of a budget's first line for the period ending `to`. */
+const figures = (db, budgetId, to = today()) => { const [l] = budgetReport(db, budgetId, today(), { period: { to } }); return [l.achieved_amount, l.committed_amount]; };
+
+test('an accrued expense shows in its project budgets until the reversal posts; the balance sheet counterpart never counts', () => {
   const ctx = setup();
   const p = projects(ctx.db);
-  const po = confirmedOrder(p.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
-  let db = sync(p.db, po.db);
+  const expense = projectBudget(p.db, p.a);
+  const both = projectBudget(expense.db, p.a, [{ analytic_account_id: p.a, planned: -1000 }], 'both');
+  const po = confirmedOrder(both.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(both.db, po.db);
   db = sync(db, write(db, 'purchase.order', po.id, { order_line: order(db, po.id).order_line.map((l) => ({ ...l, qty_delivered: 2 })) }));
+  assert.deepEqual(figures(db, expense.id), [0, 100], 'received, not billed: the open order is committed');
   const tomorrow = addDays(today(), 1);
   const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow });
   db = sync(db, out.db);
-  // As Odoo 20, both sides of the entry carry the line's distribution.
+  // As Odoo 20, both sides of the entry carry the line's distribution; the entry carries nothing else.
+  assert.deepEqual(read(db, 'account.move', out.id).line_ids.map((l) => Object.keys(l).filter((k) => k.startsWith('accrual_'))), [[], []]);
   assert.deepEqual(read(db, 'account.move', out.id).line_ids.map((l) => [l.account_id, l.debit, l.credit, l.analytic_distribution]),
     [[25, 100, 0, { [p.a]: 100 }], [ctx.btr, 0, 100, { [p.a]: 100 }]]);
-  const year = today().slice(0, 4);
-  const budget = (type) => {
-    const made = create(db, 'account.budget', { name: `Project A ${type}`, budget_type: type, company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [{ analytic_account_id: p.a, planned: type === 'expense' ? 1000 : -1000 }] });
-    return (d, period) => budgetReport(made.db === db ? d : { ...d, records: { ...d.records, 'account.budget': made.db.records['account.budget'] } }, made.id, today(), { period })[0];
-  };
-  const expense = budget('expense');
-  assert.deepEqual([expense(db, { to: today() }).practical, expense(db, { to: today() }).achieved_amount], [-100, 100], 'the accrued expense counts, the balance sheet counterpart does not');
-  const both = budget('both');
-  assert.deepEqual([both(db, { to: today() }).achieved_amount, both(db, { to: today() }).committed_amount], [-100, -100],
-    'a "Both" budget shows the accrued cost once too: the counterpart is left out and nothing stays committed');
+  // As Odoo 20.1 (live evidence E185): Achieved takes the expense item only, Committed is the open order plus Achieved.
+  assert.deepEqual(figures(db, expense.id), [100, 200]);
+  assert.deepEqual(figures(db, both.id), [-100, -200], 'a "Both" budget leaves the counterpart out too');
   const reversed = postAutoPostMoves(db, tomorrow);
-  assert.equal(expense(reversed, { to: tomorrow }).achieved_amount, 0, 'the reversal takes the accrued expense back out');
-  assert.equal(expense(reversed, { to: today() }).achieved_amount, 100, 'up to the accrual date it still shows');
+  assert.deepEqual(figures(reversed, expense.id, tomorrow), [0, 100], 'the reversal takes the accrued expense back out');
+  assert.deepEqual(figures(reversed, expense.id), [100, 200], 'up to the accrual date it still shows');
+  // A reversal of the reversal brings the expense back: budgets follow the posted ledger items.
+  const reversal = search(reversed, 'account.move').find((m) => m.reversed_entry_id === out.id);
+  const again = reverseEntry(reversed, read(reversed, 'account.move', reversal.id), tomorrow);
+  assert.deepEqual(figures(again.db, expense.id, tomorrow), [100, 200]);
 });
 
-test('budget committed spend counts an accrued receipt once: before the accrual, while it stands, after its reversal and once billed', () => {
+test('budget Committed is the order not yet billed, whatever is received or accrued, plus Achieved (Odoo 20 E184-E185)', () => {
   const ctx = setup();
   const p = projects(ctx.db);
-  const year = today().slice(0, 4);
   const tomorrow = addDays(today(), 1);
-  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [{ analytic_account_id: p.a, planned: 1000 }] });
+  const made = projectBudget(p.db, p.a);
   const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
   let db = sync(made.db, po.db);
-  const figures = (d, to) => { const [l] = budgetReport(d, made.id, today(), { period: { to } }); return [l.achieved_amount, l.committed_amount]; };
   db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 1 }));
-  assert.deepEqual(figures(db, today()), [0, 100], 'received 1 of 2, not accrued: the whole order is committed');
-  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow });
-  db = sync(db, out.db);
-  assert.deepEqual(read(db, 'account.move', out.id).line_ids.map((l) => [l.accrual_purchase_line_id ?? null, l.accrual_qty ?? null, l.accrual_counterpart ?? false]),
-    [[lineOf(db, po.id, ctx.periodic).id, 1, false], [null, null, true]], 'the entry records the line and the quantity it accrued, and marks its counterpart');
-  assert.deepEqual(figures(db, today()), [50, 100], 'the accrued unit is achieved, only the unreceived one stays committed');
+  assert.deepEqual(figures(db, made.id), [0, 100], 'received 1 of 2, not accrued: the whole order is committed');
+  db = sync(db, createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow }).db);
+  assert.deepEqual(figures(db, made.id), [50, 150], 'the accrued unit is achieved; the open order stays committed');
   db = postAutoPostMoves(db, tomorrow);
-  assert.deepEqual(figures(db, tomorrow), [0, 100], 'the reversal commits the received unit again');
-  assert.deepEqual(figures(db, today()), [50, 100], 'up to the accrual date it is still achieved');
+  assert.deepEqual(figures(db, made.id, tomorrow), [0, 100], 'after the reversal only the open order is committed');
   db = bill(db, po.id, today()).db;
-  assert.deepEqual(figures(db, tomorrow), [50, 100], 'billed: achieved through the bill, the rest committed');
-  assert.deepEqual(figures(db, today()), [100, 100], 'while the accrual stands next to the bill, nothing is committed twice');
+  assert.deepEqual(figures(db, made.id, tomorrow), [50, 100], 'billed 1: achieved through the bill, 1 unit still committed');
+  assert.deepEqual(figures(db, made.id), [100, 150], 'up to the accrual date the accrual and the bill both show, as in Odoo');
 });
 
-test('a billed-not-received accrual commits its unreceived quantity back', () => {
+test('a billed-not-received accrual takes the billed cost out of Achieved while it stands', () => {
   const ctx = setup();
   const p = projects(ctx.db);
-  const year = today().slice(0, 4);
-  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(today(), 31), lines: [{ analytic_account_id: p.a, planned: 1000 }] });
+  const made = projectBudget(p.db, p.a);
   // Ordered-quantity service: billed in full (2) before anything is received.
   const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.service, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
   let db = sync(made.db, bill(po.db, po.id, today()).db);
-  const figures = (d) => { const [l] = budgetReport(d, made.id, today(), { period: { to: today() } }); return [l.achieved_amount, l.committed_amount]; };
-  assert.deepEqual(figures(db), [100, 100]);
-  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
-  db = sync(db, out.db);
-  assert.equal(read(db, 'account.move', out.id).line_ids.find((l) => l.accrual_purchase_line_id === lineOf(db, po.id, ctx.service).id).accrual_qty, -2);
-  assert.deepEqual(figures(db), [0, 100], 'the unreceived cost leaves the actuals and is committed again');
+  assert.deepEqual(figures(db, made.id), [100, 100]);
+  db = sync(db, createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) }).db);
+  assert.deepEqual(figures(db, made.id), [0, 0], 'the expense credit cancels the billed cost; the order is fully billed, nothing open');
 });
 
-test('budgets leave out the analytic items of accrual counterparts only; account-only lines read journal items as before', () => {
+test('budgets count only P&L analytic items: balance sheet items never count, accrual or not (Odoo 20 E186)', () => {
   const ctx = setup();
   const p = projects(ctx.db);
-  const year = today().slice(0, 4);
   const tomorrow = addDays(today(), 1);
-  const made = create(p.db, 'account.budget', { name: 'Project A', budget_type: 'expense', company_id: 1, date_from: `${year}-01-01`, date_to: addDays(tomorrow, 31), lines: [
+  const made = projectBudget(p.db, p.a, [
     { analytic_account_id: p.a, planned: 1000 },
     { analytic_account_id: p.a, account_id: ctx.btr, planned: 1000 },
     { account_id: ctx.btr, planned: 1000 },
-  ] });
+  ]);
   const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
   let db = sync(made.db, po.db);
   db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 2 }));
   db = sync(db, createAccrualEntry(db, [po.id], { date: today(), reversal_date: tomorrow }).db);
-  // A plain miscellaneous entry (not reversing automatically) on the same balance sheet account, on Project A.
-  const misc = create(db, 'account.move', { move_type: 'entry', state: 'draft', name: '/', company_id: 1, journal_id: search(db, 'account.journal').find((j) => j.type === 'general').id, date: today(),
-    line_ids: [{ account_id: 25, debit: 30, credit: 0, name: 'Cost' }, { account_id: ctx.btr, debit: 0, credit: 30, name: 'Accrued by hand', analytic_distribution: { [p.a]: 100 } }] });
-  db = run(misc.db, 'account.move', misc.id, 'Confirm');
-  const practical = (d) => budgetReport(d, made.id, today(), { period: { to: today() } }).map((l) => l.practical);
-  // Project lines: the accrued expense (-100) and the plain entry's balance sheet item (+30), never the accrual
-  // counterpart's analytic item, whether or not the line names its account. The line without a project reads the
-  // account's journal items: counterpart +100 and plain entry +30.
-  assert.deepEqual(practical(db), [-70, 30, 130]);
+  const journal = search(db, 'account.journal').find((j) => j.type === 'general').id;
+  // A plain entry between two balance sheet accounts with Project A on one side (E186), and one that reverses
+  // automatically with Project A on both sides: only the expense item counts.
+  const entry = (lines, extra = {}) => {
+    const made2 = create(db, 'account.move', { move_type: 'entry', state: 'draft', name: '/', company_id: 1, journal_id: journal, date: today(), line_ids: lines, ...extra });
+    db = run(made2.db, 'account.move', made2.id, 'Confirm');
+  };
+  entry([{ account_id: ctx.btr, debit: 50, credit: 0, name: 'BS test', analytic_distribution: { [p.a]: 100 } }, { account_id: ctx.catBtr, debit: 0, credit: 50, name: 'BS test' }]);
+  entry([{ account_id: 25, debit: 30, credit: 0, name: 'Cost', analytic_distribution: { [p.a]: 100 } }, { account_id: ctx.btr, debit: 0, credit: 30, name: 'Accrued by hand', analytic_distribution: { [p.a]: 100 } }],
+    { auto_reverse: true, reverse_date: tomorrow, reverse_journal_id: journal });
+  const practical = (d, to = today()) => budgetReport(d, made.id, today(), { period: { to } }).map((l) => l.practical);
+  // Project: the accrued expense (-100) and the hand entry's expense (-30). A project line on the balance sheet
+  // account: nothing. The line without a project reads the account's journal items (a Mizan line kind, unchanged):
+  // counterpart +100, BS test -50 and hand entry +30.
+  assert.deepEqual(practical(db), [-130, 0, 80]);
+  assert.deepEqual(practical(postAutoPostMoves(db, tomorrow), tomorrow), [0, 0, -50], 'both reversals take their items back');
 });
 
-/** An Expense budget of Project A for this year, with the given lines (default: the project, no account). */
-function projectBudget(db, a, lines = [{ analytic_account_id: a, planned: 1000 }], type = 'expense') {
-  return create(db, 'account.budget', { name: 'Project A', budget_type: type, company_id: 1, date_from: `${today().slice(0, 4)}-01-01`, date_to: addDays(today(), 40), lines });
-}
-
-test('a purchase-only sync cannot change what a budget takes off the commitment for a posted accrual', () => {
+test('the Analytic Items list opens on the P&L Accounts filter; the Gross Margin button opens every item', () => {
   const ctx = setup();
   const p = projects(ctx.db);
-  const made = projectBudget(p.db, p.a);
-  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.periodic, qty: 2, price_unit: 50, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
-  let db = sync(made.db, po.db);
-  db = sync(db, receive(db, po.id, today(), { [ctx.periodic]: 1 }));
+  const po = confirmedOrder(p.db, { order_line: [{ product_id: ctx.service, qty: 1, price_unit: 40, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(p.db, write(po.db, 'purchase.order', po.id, { order_line: order(po.db, po.id).order_line.map((l) => ({ ...l, qty_delivered: 1 })) }));
   const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
   db = sync(db, out.db);
-  const figures = (d) => { const [l] = budgetReport(d, made.id, today(), { period: { to: today() } }); return [l.achieved_amount, l.committed_amount]; };
-  assert.deepEqual(figures(db), [50, 100]);
-  const BUYER = { isAdmin: false, author: 'Buyer', allowed: new Set(['purchase.order']) };
-  // The buyer clears the order line's accrual link (the order keeps no accrued quantity): the budget reads the posted entry only.
-  const forged = write(db, 'purchase.order', po.id, { order_line: order(db, po.id).order_line.map((l) => ({ ...l, accrual_move_ids: [] })) });
-  const after = applyDiff(db, diffDb(db, forged), BUYER);
-  assert.deepEqual(lineOf(after, po.id, ctx.periodic).accrual_move_ids, []);
-  assert.deepEqual(figures(after), [50, 100], 'still 1 unit achieved by the accrual and 1 committed');
-  // The entry itself is out of a purchase user's reach.
-  const tampered = { ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => (m.id === out.id
-    ? { ...m, line_ids: m.line_ids.map((l) => (l.accrual_qty != null ? { ...l, accrual_qty: 2 } : l)) } : m)) } };
-  assert.throws(() => applyDiff(db, diffDb(db, tampered), BUYER), /No access to account\.move/);
-});
-
-test('a linked line whose accrual rounds to zero keeps its open commitment', () => {
-  const ctx = setup();
-  // The second line: 1 of 2 received at 0.004 accrues 0.004, which rounds to zero (no journal item); its open
-  // commitment is 2 x 0.004 = 0.01, and would round to 0.00 if the accrued unit were taken off.
-  const lines = [{ product_id: ctx.service, qty: 1, price_unit: 50, tax: 0 }, { product_id: ctx.service, qty: 2, price_unit: 0.004, tax: 0 }];
-  const made = projectBudget(ctx.db, null, [{ account_id: 25, planned: 1000 }]);
-  const po = confirmedOrder(made.db, { order_line: lines });
-  let db = sync(made.db, po.db);
-  db = sync(db, write(db, 'purchase.order', po.id, { order_line: order(db, po.id).order_line.map((l) => ({ ...l, qty_delivered: 1 })) }));
-  const figures = (d) => { const [l] = budgetReport(d, made.id, today(), { period: { to: today() } }); return [l.achieved_amount, l.committed_amount]; };
-  assert.deepEqual(figures(db), [0, 50.01]);
-  const out = createAccrualEntry(db, [po.id], { date: today(), reversal_date: addDays(today(), 1) });
-  db = sync(db, out.db);
-  assert.equal(read(db, 'account.move', out.id).line_ids.length, 2, 'only the 50.00 line produced journal items');
-  assert.equal(order(db, po.id).order_line.filter((l) => (l.accrual_move_ids ?? []).includes(out.id)).length, 2, 'both lines are covered, as Odoo');
-  assert.deepEqual(figures(db), [50, 50.01], 'the sub-cent line stays committed: no journal item put it into the actuals');
-});
-
-test('an unrelated entry reversing automatically keeps its project activity in budgets', () => {
-  const ctx = setup();
-  const p = projects(ctx.db);
-  const made = projectBudget(p.db, p.a);
-  const journal = search(made.db, 'account.journal').find((j) => j.type === 'general').id;
-  const entry = create(made.db, 'account.move', { move_type: 'entry', state: 'draft', name: '/', company_id: 1, journal_id: journal, date: today(),
-    auto_reverse: true, reverse_date: addDays(today(), 1), reverse_journal_id: journal,
-    line_ids: [{ account_id: 25, debit: 30, credit: 0, name: 'Cost' }, { account_id: ctx.btr, debit: 0, credit: 30, name: 'Accrued by hand', analytic_distribution: { [p.a]: 100 } }] });
-  const db = sync(made.db, run(entry.db, 'account.move', entry.id, 'Confirm'));
-  assert.equal(budgetReport(db, made.id, today(), { period: { to: today() } })[0].practical, 30, 'its balance sheet item on Project A counts');
-  const reversed = postAutoPostMoves(db, addDays(today(), 1));
-  assert.equal(budgetReport(reversed, made.id, today(), { period: { to: addDays(today(), 1) } })[0].practical, 0, 'and its reversal takes it back');
+  const leaf = menusFor('accounting').flatMap((m) => m.children ?? []).flatMap((m) => m.children ?? [m]).find((l) => l.key === 'analytic-items');
+  assert.deepEqual([leaf.defaultFilters, leaf.relDefaultFilters], [['profit_loss_accounts'], []]);
+  const items = search(db, 'account.analytic.line').filter((l) => l.move_id === out.id);
+  const shown = applyFilters('account.analytic.line', items, leaf.defaultFilters, db, leaf.filters);
+  assert.deepEqual(items.map((l) => l.amount).sort((x, y) => x - y), [-40, 40], 'the entry nets to zero in the project');
+  assert.deepEqual(shown.map((l) => [l.amount, l.general_account]), [[-40, 25]], 'only the expense item, as Odoo 20 (E187)');
 });
 
 test('manual accrual on a zero-priced order still charges each project its share', () => {

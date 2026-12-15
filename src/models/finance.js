@@ -5277,7 +5277,13 @@ export const analyticReportAmount = (db, line) => {
   return amount === 0 ? 0 : reportingBookedAmount(db, line, amount);
 };
 
-/** Actual amount per analytic account from posted invoice/bill lines (income positive, costs negative). */
+/**
+ * Actual amount per analytic account from posted invoice/bill lines (income positive, costs negative). Every analytic
+ * item counts, balance sheet ones included (both sides of a purchase accrual net to zero), as an Odoo 20 analytic
+ * account's balance (analytic/models/analytic_account.py `_compute_debit_credit_balance`, no account-type filter).
+ * Budgets count P&L items only (analyticplus.js isProfitLossAnalyticItem, as Odoo): the Analytic Items list with its
+ * default "P&L Accounts" filter reconciles to a budget's Achieved.
+ */
 export function analyticActuals(db, period = {}) {
   const totals = new Map();
   for (const line of analyticActualLines(db, period)) {

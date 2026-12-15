@@ -21,7 +21,9 @@ const allFind = (root, pred, out = []) => {
   for (const child of root.childNodes ?? []) allFind(child, pred, out);
   return out;
 };
-const analyticItemsLeaf = () => findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items');
+// The lines here are manual analytic items without a financial account, which the list's default "P&L Accounts"
+// filter hides (as Odoo 20): open it without that default to test plans and their filters.
+const analyticItemsLeaf = () => ({ ...findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items'), defaultFilters: [] });
 
 async function mountAnalyticList(initialDb, params = new URLSearchParams('view=list')) {
   const prevStorage = globalThis.localStorage;

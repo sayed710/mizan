@@ -38,7 +38,10 @@ test('mandatory plan applies to expense but not bank counterpart', () => {
 test('bill analytic actuals follow accounting date and budget period', () => {
   let db = seed();
   const a = create(db, 'account.analytic.account', { name: 'A', plan_id: db.records['account.analytic.plan'][0].id }); db = a.db;
-  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 1, invoice_date: '2026-01-10', date: '2026-02-10', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 30, tax: 0, analytic_distribution: { [a.id]: 100 } }] });
+  // A service, booked to an expense account: budgets count P&L analytic items only (as Odoo 20), and a perpetually
+  // valued product's bill line goes to Stock Interim, a balance sheet account.
+  const service = search(db, 'product').find((p) => p.default_code === 'SRV-002').id;
+  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 1, invoice_date: '2026-01-10', date: '2026-02-10', invoice_line_ids: [{ product_id: service, qty: 1, price_unit: 30, tax: 0, analytic_distribution: { [a.id]: 100 } }] });
   db = postMove(bill.db, bill.id);
   assert.equal(journalItems(db, { from: '2026-02-01', to: '2026-02-28' }).some((l) => l.move_id === bill.id), true);
   assert.equal(search(db, 'account.analytic.line').find((l) => l.move_id === bill.id).date, '2026-02-10');

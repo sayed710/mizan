@@ -1,5 +1,4 @@
 import { purchaseLineId } from './purchase-links.js';
-import { accrualContributions } from './purchase-accrual-qty.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
@@ -547,34 +546,21 @@ function postedPurchaseQuantities(db, order) {
 
 /** Unbilled confirmed purchase allocations in company currency (costs negative), derived on every report. */
 function budgetCommitmentLines(db, budgetLine, { from, to, company_id }) {
-  // Whether a distribution allocates to the budget line's analytic account, and whether an account is the one it targets.
-  const inAnalytic = (normalized) => !budgetLine.analytic_account_id
-    || Object.entries(normalized).some(([id, percent]) => percent > 0 && distributionKeyAccounts(id).includes(budgetLine.analytic_account_id));
-  const inAccount = (accountId) => {
-    const code = accountId ? read(db, 'account.account', accountId)?.code : '';
-    return !(budgetLine.account_id && accountId !== budgetLine.account_id) && !(budgetLine.general_account && !code?.startsWith(budgetLine.general_account));
-  };
-  // A received-not-billed quantity that an accrual entry standing in the period puts into this budget line's actuals
-  // (its expense item matches the line's analytic account and account) is not committed again, and a billed-not-
-  // received one is committed back; once the reversal posts, the open quantity is committed again. Read from the
-  // posted entries (accrualContributions), never from the order's own lines.
-  const accruals = accrualContributions(db, { from, to, company_id });
   return search(db, 'purchase.order').filter((order) => ['purchase', 'done'].includes(order.state) && (order.company_id ?? 1) === company_id
     && inPeriod({ date: dayOf(order.date_order) }, from, to)).flatMap((order) => {
     const billed = postedPurchaseQuantities(db, order);
     return (order.order_line ?? []).flatMap((line) => {
       if (isSectionOrNote(line)) return [];
-      const accrued = line.id == null ? 0 : (accruals.get(line.id) ?? [])
-        .filter((a) => inAccount(a.account_id) && inAnalytic(normalizeDistribution(a.analytic_distribution ?? {}, db)))
-        .reduce((sum, a) => sum + a.qty, 0);
-      const qty = Math.max(0, (Number(line.qty) || 0) - (billed.get(line.id) ?? 0) - accrued);
+      const qty = Math.max(0, (Number(line.qty) || 0) - (billed.get(line.id) ?? 0));
       if (!qty) return [];
       const distribution = distributionOfLine(line, db, { ...order, move_type: 'in_invoice' });
       const normalized = normalizeDistribution(distribution, db);
-      if (!inAnalytic(normalized)) return [];
+      const hasAccount = !budgetLine.analytic_account_id || Object.entries(normalized).some(([id, percent]) => percent > 0 && distributionKeyAccounts(id).includes(budgetLine.analytic_account_id));
+      if (!hasAccount) return [];
       const accountId = budgetLine.account_id || budgetLine.general_account
         ? invoiceLineAccount(db, { ...order, move_type: 'in_invoice' }, line) : null;
-      if (!inAccount(accountId)) return [];
+      const code = accountId ? read(db, 'account.account', accountId)?.code : '';
+      if ((budgetLine.account_id && accountId !== budgetLine.account_id) || (budgetLine.general_account && !code?.startsWith(budgetLine.general_account))) return [];
       const amount = -toCompany(db, documentCurrency(db, order).id, subtotal({ ...line, qty }), dayOf(order.date_order), company_id);
       const allocated = budgetLine.analytic_account_id
         ? round(allocatedShares(db, normalized, amount)
@@ -615,20 +601,16 @@ function budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodF
 }
 
 /**
- * Whether an analytic item counts toward a budget line's achieved amount: every item but those of the 'Accrued
- * total' counterpart of an automatic purchase accrual entry (and of its reversal), identified by the counterpart
- * mark the accrual workflow writes on that journal item (accrual_counterpart), not by the generic automatic reversal
- * setting, so no other entry loses budget activity. Mizan rule, unconfirmed against Odoo (its budget report is
- * Enterprise code; parity evidence E145): the counterpart carries the order line's analytic distribution as in Odoo 20
- * (purchase/wizard/accrued_orders.py:84-86), so counting it would cancel the accrued expense in every budget of the
- * project while the entry stands; leaving it out shows the accrued cost as achieved, and budgetCommitmentLines takes
- * the same quantity out of the open commitment, in every budget type. Budget lines without an analytic account read
- * journal items by account and are not affected.
+ * Whether an analytic item comes from a profit and loss account (Odoo `general_account_id.internal_group in
+ * ('income', 'expense')`, the domain of the Analytic Items "P&L Accounts" filter, account/views/
+ * account_analytic_line_views.xml:59). As Odoo 20 (live evidence E185-E187), a budget's Achieved, and so its
+ * Committed (achieved plus open purchases), counts only these items, in every budget type: a balance sheet analytic
+ * item, such as the 'Accrued total' counterpart of a purchase accrual (which carries the order line's distribution,
+ * purchase/wizard/accrued_orders.py:80-88), never counts, by its account type and not by any accrual mark. An item
+ * without a general account (a timesheet) is not a P&L item either.
  */
-function budgetCountsItem(db, item) {
-  if (!item.move_id || item.move_line_index == null) return true;
-  return !read(db, 'account.move', item.move_id)?.line_ids?.[item.move_line_index]?.accrual_counterpart;
-}
+export const isProfitLossAnalyticItem = (db, item) => Boolean(item?.general_account)
+  && isIncomeOrExpenseAccount(read(db, 'account.account', item.general_account));
 
 /** Report budget line planned, actual, committed, variance and achievement on one [from, to] period basis. */
 export function budgetReport(db, budgetId, atDate = today(), { period = {}, company_id: selectedCompanyId = null, analyticAccountIds = null } = {}) {
@@ -663,7 +645,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     if (line.account_id && !targetAccount) throw new Error('Budget account not found');
     const analytic_lines = line.analytic_account_id
       ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, general_account: line.general_account, posted_only: true })
-          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && budgetCountsItem(db, item))
+          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && isProfitLossAnalyticItem(db, item))
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing

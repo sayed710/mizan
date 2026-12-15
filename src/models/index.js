@@ -31,7 +31,7 @@ import { approvalsPlusModels } from './approvalsplus.js';
 import { posPlusModels } from './posplus.js';
 import { planningPlusModels } from './planningplus.js';
 import { signPlusModels } from './signplus.js';
-import { analyticPlusModels } from './analyticplus.js';
+import { analyticPlusModels, isProfitLossAnalyticItem } from './analyticplus.js';
 import { appraisalPlusModels } from './appraisalplus.js';
 import { workorderModels } from './workorder.js';
 import { expensePlusModels } from './expenseplus.js';
@@ -322,6 +322,12 @@ const allApps = [
             listFields: { account_id: { optional: 'show' }, plan_id: { optional: 'show' }, ref: { optional: 'hide' }, general_account: { optional: 'hide' }, move_id: { optional: 'show' }, product_id: { optional: 'hide' }, partner_id: { optional: 'hide' }, unit_amount: { optional: 'hide' }, product_uom_id: { optional: 'hide' }, company_id: { optional: 'show' }, amount: { optional: 'show' } },
             listLabels: { unit_amount: 'Quantity', general_account: 'Financial Account', move_id: 'Journal Entry' },
             groupBy: ['account_id'], groupBys: ['date', 'account_id', 'plan_id', 'general_account', 'category', 'product_id', 'partner_id'],
+            // As Odoo 20 (account_analytic_line_views.xml:59,95-99; live evidence E187): opens on "P&L Accounts", which
+            // hides balance sheet items (an accrual's 'Accrued total'); removing the filter shows every item. The
+            // analytic account's Gross Margin button (?rel=) opens unfiltered, as Odoo's account_analytic_line_action,
+            // so its list adds up to the balance the button shows.
+            filters: [...(models['account.analytic.line'].filters ?? []), [{ id: 'profit_loss_accounts', label: 'P&L Accounts', fn: (r, db) => isProfitLossAnalyticItem(db, r) }]],
+            defaultFilters: ['profit_loss_accounts'], relDefaultFilters: [],
             defaults: { category: 'other', employee_id: null, unit_amount: 0 },
             form: {
               title: 'name',

@@ -84,7 +84,8 @@ export function ActionView({ leaf, base, params }) {
   );
   const [search, setSearch] = useState(() => {
     const initial = emptySearch(model, parseRel(db, model, relRaw));
-    const defaultFilters = leaf.defaultFilters ?? models[model].defaultFilters ?? [];
+    // `relDefaultFilters`: the filters a leaf opens on from a related record's smart button (?rel=), when they differ.
+    const defaultFilters = (relRaw ? leaf.relDefaultFilters : null) ?? leaf.defaultFilters ?? models[model].defaultFilters ?? [];
     return { ...initial, filters: urlFilters.length ? urlFilters : defaultFilters, groupBy: leaf.key === 'analytic-items' ? ['analytic_line_account'] : (leaf.groupBy ?? []) };
   });
   const activePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db, search.filters) : [];

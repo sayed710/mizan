@@ -1,16 +1,13 @@
-// Received, billed and accrued quantities of purchase order lines at a date, split out of purchase-accrual.js so
-// that modules which only read these quantities (analyticplus.js for budget commitments) need not import
-// purchase-accrual.js, which imports accounting.js. analyticplus.js sits in the deferred.js -> analyticplus.js ->
-// ... -> accounting.js -> deferred.js import cycle; pulling accounting.js in from analyticplus.js made accounting.js
-// evaluate before deferred.js and lost the posting and hash-chain hooks it registers there. Keep this module a leaf:
-// it must not import accounting.js, deferred.js, company.js, analyticplus.js or purchase-accrual.js.
+// Received and billed quantities of purchase order lines at a date, split out of purchase-accrual.js so that a
+// module which only reads these quantities need not import purchase-accrual.js, which imports accounting.js (see
+// deferred-hooks-load-order.test.js for the import cycle that loses deferred.js hooks). Keep this module a leaf: it
+// must not import accounting.js, deferred.js, company.js, analyticplus.js or purchase-accrual.js.
 import { read } from '../orm.js';
 import { today } from './common.js';
 import { linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver } from './sales.js';
 import { isSectionOrNote } from './taxes.js';
 
 const records = (db, model) => db.records?.[model] ?? [];
-const moveDate = (m) => m?.date ?? m?.invoice_date ?? null;
 
 /** A product line of the order, not a section or a note. */
 export const productLine = (line) => Boolean(line?.product_id) && !line.display_type && !isSectionOrNote(line);
@@ -71,33 +68,4 @@ export function invoicedQtyAt(db, order, date = today()) {
     ? purchaseLinesInvoicedOver(db, order, (m) => Boolean(m.invoice_date) && m.invoice_date <= date)
     : order.order_line ?? [];
   return lines.map((l) => Number(l.qty_invoiced) || 0);
-}
-
-/**
- * What the automatic purchase accrual entries standing in the period `[from, to]` put into its actuals, by purchase
- * order line id: for each entry posted on a date in the period whose reversal has not posted by `to`, each expense
- * line's accrued quantity (received minus billed then, negative for billed not received), account and analytic
- * distribution. Read only from the posted entries' own journal items (accrual_purchase_line_id / accrual_qty, written
- * by createAccrualEntry and locked once posted), never from the purchase order, which purchase users may edit.
- * A line that rounded to zero in the company currency produced no journal item and contributes nothing, so its
- * open quantity stays committed. Budgets take the quantities that count for a budget line out of the order's open
- * commitment, so an accrued cost is not counted both as achieved and as committed.
- */
-export function accrualContributions(db, { from = null, to = null, company_id = null } = {}) {
-  const moves = records(db, 'account.move');
-  const reversed = new Set(moves.filter((m) => m.reversed_entry_id && m.state === 'posted' && (!to || moveDate(m) <= to)).map((m) => m.reversed_entry_id));
-  const byLine = new Map();
-  for (const move of moves) {
-    const date = moveDate(move);
-    if (move.move_type !== 'entry' || move.state !== 'posted' || move.reversed_entry_id || !date || reversed.has(move.id)) continue;
-    if ((from && date < from) || (to && date > to) || (company_id != null && (move.company_id ?? 1) !== company_id)) continue;
-    for (const line of move.line_ids ?? []) {
-      const qty = Number(line.accrual_qty);
-      if (line.accrual_purchase_line_id == null || line.accrual_counterpart || !Number.isFinite(qty)) continue;
-      const list = byLine.get(line.accrual_purchase_line_id) ?? [];
-      list.push({ qty, account_id: line.account_id ?? null, analytic_distribution: line.analytic_distribution ?? null, move_id: move.id });
-      byLine.set(line.accrual_purchase_line_id, list);
-    }
-  }
-  return byLine;
 }
