@@ -277,4 +277,58 @@ test('a cancelled transfer leaves its batch while the batch has other open trans
   assert.deepEqual(read(db, 'stock.picking.batch', batch.id).picking_lines.map((l) => l.picking_id), [b.id], 'the last transfer of a batch stays in it');
   db = sync(base, db);
   assert.equal(read(db, 'stock.picking', b.id).state, 'cancel');
+  assert.equal(read(db, 'stock.picking.batch', batch.id).state, 'cancel', 'nothing is left to validate');
+});
+
+const boughtForSale = (propagate_cancel) => {
+  const start = seed();
+  let db = write(start, 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  const so = sale(db, 4, 5);
+  const rfq = search(so.db, 'purchase.order').find((p) => p.sale_id === so.id);
+  db = write(so.db, 'purchase.order', rfq.id, { order_line: rfq.order_line.map((l) => ({ ...l, propagate_cancel })) });
+  db = sync(start, run(db, 'purchase.order', rfq.id, 'Confirm Order'), ADMIN);
+  return { db, so: so.id, receipt: byPurchase(db, rfq.id)[0], delivery: bySale(db, so.id)[0], po: rfq.id };
+};
+
+test('cancelling the rest of a partly received purchase releases the delivery to the warehouse stock', () => {
+  const { db: base, so, receipt, delivery, po } = boughtForSale(false);
+  let db = write(base, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, quantity: 2 })) });
+  db = sync(base, run(db, 'stock.picking', receipt.id, 'Validate'));
+  const backorder = byPurchase(db, po).find((p) => p.backorder_id === receipt.id);
+  db = sync(db, run(db, 'stock.picking', backorder.id, 'Cancel'));
+  assert.equal(read(db, 'stock.picking', delivery.id).move_ids[0].procurement_route, 'stock');
+  assert.equal(read(db, 'stock.picking', delivery.id).state, 'ready');
+  db = sync(db, run(db, 'stock.picking', delivery.id, 'Validate'));
+  assert.equal(read(db, 'sale.order', so).order_line[0].qty_delivered, 5, 'the whole order ships');
+});
+
+test('a delivery cancelled with its purchase leaves its batch, and the rest of the batch is validated', () => {
+  const { db: base, receipt, delivery } = boughtForSale(true);
+  const other = sale(base, 1, 1);
+  const [ready] = bySale(other.db, other.id);
+  const batch = create(other.db, 'stock.picking.batch', { picking_lines: [{ picking_id: delivery.id }, { picking_id: ready.id }] });
+  let db = sync(base, run(batch.db, 'stock.picking.batch', batch.id, 'Confirm'), ADMIN);
+  db = sync(db, run(db, 'stock.picking', receipt.id, 'Cancel'));
+  assert.deepEqual(states(db, [delivery.id, ready.id]), ['cancel', 'ready']);
+  assert.deepEqual(read(db, 'stock.picking.batch', batch.id).picking_lines.map((l) => l.picking_id), [ready.id]);
+  db = sync(db, run(db, 'stock.picking.batch', batch.id, 'Validate'));
+  assert.equal(read(db, 'stock.picking', ready.id).state, 'done');
+});
+
+test('a cancelled batch keeps its transfers, and a batch whose remaining transfers are done is done', () => {
+  const start = seed();
+  const one = sale(start, 1, 1);
+  const two = sale(one.db, 1, 1);
+  const [a] = bySale(two.db, one.id);
+  const [b] = bySale(two.db, two.id);
+  const lines = [{ picking_id: a.id }, { picking_id: b.id }];
+  const old = create(two.db, 'stock.picking.batch', { picking_lines: lines });
+  const batch = create(run(old.db, 'stock.picking.batch', old.id, 'Cancel'), 'stock.picking.batch', { picking_lines: lines });
+  let db = sync(start, run(batch.db, 'stock.picking.batch', batch.id, 'Confirm'), ADMIN);
+  db = sync(db, run(db, 'stock.picking', a.id, 'Validate'));
+  db = sync(db, run(db, 'stock.picking', b.id, 'Cancel'));
+  const kept = read(db, 'stock.picking.batch', old.id);
+  assert.deepEqual([kept.state, kept.picking_lines.map((l) => l.picking_id)], ['cancel', [a.id, b.id]]);
+  const active = read(db, 'stock.picking.batch', batch.id);
+  assert.deepEqual([active.state, active.picking_lines.map((l) => l.picking_id)], ['done', [a.id]]);
 });

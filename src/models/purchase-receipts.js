@@ -161,6 +161,8 @@ export function propagateCancel(db, order) {
   // after a cancelled one can never be validated here), or a done receipt keep the move; a confirmed order whose
   // transfers were all cancelled does not. A done receipt counts even after its goods went back to the vendor or out
   // to the customer: Odoo's sibling rule only asks whether the move is cancelled, and a done move never is.
+  // That holds for lines that propagate the cancellation. Any other line is released to stock as soon as nothing more
+  // is to come, because Odoo then asks whether every sibling is done or cancelled.
   const others = search(db, 'purchase.order').filter((o) => o.id !== order.id && o.sale_id === order.sale_id && o.state !== 'cancel');
   const forSaleLine = (x, l) => Boolean(x) && productLine(x) && x.so_line === l.so_line && x.product_id === l.product_id;
   const purchaseLineOf = (o, p, m) => {
@@ -183,7 +185,7 @@ export function propagateCancel(db, order) {
     return true;
   };
   const supplies = (o, l) => o.state !== 'purchase' || orderPickings(db, o).some((p) => !p.return_of
-    && (p.state === 'done' || (OPEN.includes(p.state) && viable(o, p, l))) && carries(o, p, l));
+    && ((p.state === 'done' && l.propagate_cancel === true) || (OPEN.includes(p.state) && viable(o, p, l))) && carries(o, p, l));
   const stillSupplied = (l) => others.some((o) => lines(o).some((x) => forSaleLine(x, l)) && supplies(o, l));
   const linked = lines(order).filter((l) => Number.isInteger(l.so_line) && !stillSupplied(l));
   if (!linked.length) return db;

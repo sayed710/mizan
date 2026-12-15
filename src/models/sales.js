@@ -3,7 +3,7 @@ import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
-import { adjustQuantity, moveValued, revalue } from './valuation.js';
+import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addShipping, applyLots, checkTrackedLine, shippingPrice } from './logistics.js';
 import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
@@ -77,6 +77,7 @@ export function linesWithAddedQty(db, order, field, moves) {
   // by its header) take billed quantity back off the matching lines, from the last one backwards, down to zero.
   if (field === 'qty_invoiced') {
     for (const l of [...lines].reverse()) {
+      if (l.is_downpayment) continue;
       const n = Math.min(toStock(db, l, Number(l[field]) || 0), -(left.get(l.product_id) ?? 0));
       if (n <= 1e-9) continue;
       left.set(l.product_id, left.get(l.product_id) + n);
@@ -210,6 +211,8 @@ export function invoicedQtyParts(db, model, order, include = () => true) {
     const qty = (['out_refund', 'in_refund'].includes(m.move_type) ? -1 : 1) * (Number(line.qty) || 0);
     const key = sale ? line.sale_line_key : purchaseLineId(db, line, m.purchase_id);
     const ix = key ? byKey.get(key) : undefined;
+    // A down payment line has no product of its own: the bill line linked to it counts as it is.
+    if (ix !== undefined && lines[ix].is_downpayment) { lines[ix].qty_invoiced += qty; continue; }
     if (ix !== undefined && lines[ix].product_id === line.product_id) lines[ix].qty_invoiced += fromStock(db, lines[ix], toStock(db, line, qty));
     else if (!key && m[field] === order.id) unlinked.push({ ...line, qty });
   }
@@ -947,7 +950,8 @@ export const salesModels = {
         {
           label: 'Revalue', when: (r) => r.type === 'goods' && Number(r.qty_available) > 0,
           ask: [{ label: 'New unit cost', type: 'number', default: (r) => String(r.cost ?? 0) }],
-          run: (db, r, [cost]) => ({ db: revalue(db, r.id, cost) }),
+          // A FIFO product keeps its layers on a cost edit, so its stock is revalued here; otherwise this is a cost edit.
+          run: (db, r, [cost]) => ({ db: costMethod(db, r.id) === 'fifo' ? revalue(db, r.id, cost) : write(db, 'product', r.id, { cost }) }),
         },
         { label: 'Generate Variants', when: (r) => !r.variant_of && (r.attribute_line_ids?.length || parseAttributes(r.attributes).length), run: (db, r) => ({ db: generateVariants(db, r) }) },
       ],

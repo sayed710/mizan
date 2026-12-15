@@ -167,6 +167,8 @@ const patterns = {
   'Lot {1} is not in stock': 'التشغيلة {1} غير موجودة في المخزون',
   'Not enough free stock for {1}: the rest is reserved for other operations': 'المخزون الحر من {1} غير كافٍ: الباقي محجوز لعمليات أخرى',
   'Stock valuation of transfer {1} does not match the server computation': 'تقييم المخزون للتحويل {1} لا يطابق حساب الخادم',
+  'The stock revaluation of {1} does not match the server computation': 'إعادة تقييم مخزون {1} لا تطابق حساب الخادم',
+  'Stock of {1} in another company must be revalued too; ask a user of all its companies to change its cost': 'يجب إعادة تقييم مخزون {1} في شركة أخرى أيضاً؛ اطلب من مستخدم له صلاحية على كل الشركات تغيير التكلفة',
   'Tax {1} has no refund distribution lines; configure the tax refund distribution before refunding this order': 'الضريبة {1} ليس لها بنود توزيع للاسترداد؛ حدّد توزيع استرداد الضريبة قبل استرداد هذا الطلب',
   'Configure the {1} account on cash journal {2}': 'حدّد حساب {1*} فرق النقدية على دفتر اليومية النقدي {2}',
   'Counted cash in the drawer (expected {1})': 'النقد المعدود في الدرج (المتوقع {1})',

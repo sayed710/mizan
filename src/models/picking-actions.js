@@ -16,7 +16,7 @@ const RESERVING = ['outgoing', 'internal'];
  * - A sale delivery bought on order (the purchase line's move_dest_ids in Odoo) follows PR #411's propagateCancel rule:
  *   once no other receipt still brings the goods, a line that propagates the cancellation cancels the delivery move,
  *   any other line releases it to be served from stock (make_to_stock).
- * - Each cancelled transfer leaves its batch when the batch still has a transfer that is not cancelled.
+ * - Each cancelled transfer, those of the sale delivery included, leaves its batch (settleBatches).
  * Odoo also sets is_locked, which Mizan does not model: a cancelled transfer is read-only (form lockedWhen) as before.
  */
 export function cancelPicking(db, picking) {
@@ -24,7 +24,7 @@ export function cancelPicking(db, picking) {
   if (!start) throw new Error('Transfer not found');
   if (start.state === 'done') throw new Error("You cannot cancel a stock move that has been set to 'Done'. Create a return in order to reverse the moves which took place.");
   let next = db;
-  const cancelled = [];
+  const cancelled = []; // this transfer and the later steps it feeds
   const seen = new Set();
   const cancel = (id) => {
     const p = read(next, 'stock.picking', id);
@@ -35,7 +35,6 @@ export function cancelPicking(db, picking) {
     for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id && OPEN.includes(x.state))) cancel(later.id);
   };
   cancel(start.id);
-  for (const p of cancelled) next = leaveBatch(next, p.id);
   // Purchase lines bought for a sale: the cancelled receipts no longer supply it. The order itself still counts as a
   // supplier through its other transfers (a done receipt, an open backorder), so it is judged as one of the "other" orders.
   const orders = new Set(cancelled.map((p) => p.purchase_id).filter((id) => id != null));
@@ -43,21 +42,25 @@ export function cancelPicking(db, picking) {
     const order = read(next, 'purchase.order', id);
     if (order?.sale_id && order.state === 'purchase' && orderPickings(next, order).length) next = propagateCancel(next, { ...order, id: null });
   }
-  return next;
+  return settleBatches(db, next);
 }
 
-/** Odoo: a cancelled transfer leaves its batch when some other transfer of the batch is not cancelled. */
-function leaveBatch(db, pickingId) {
-  let next = db;
-  for (const batch of search(next, 'stock.picking.batch')) {
-    const lines = batch.picking_lines ?? [];
-    if (!lines.some((l) => l.picking_id === pickingId)) continue;
-    const others = lines.filter((l) => l.picking_id !== pickingId);
-    if (others.some((l) => { const p = read(next, 'stock.picking', l.picking_id); return p && p.state !== 'cancel'; })) {
-      next = write(next, 'stock.picking.batch', batch.id, { picking_lines: others });
-    }
-  }
-  return next;
+/**
+ * Odoo: transfers cancelled between `before` and `db` leave their open batch when one of its other transfers is not
+ * cancelled, and the batch state follows what is left (stock.picking.batch _compute_state): cancelled when every
+ * transfer is, done when the rest are done. A batch already done or cancelled keeps its history.
+ */
+function settleBatches(before, db) {
+  const stateOf = (line) => read(db, 'stock.picking', line.picking_id)?.state;
+  const justCancelled = (line) => stateOf(line) === 'cancel' && read(before, 'stock.picking', line.picking_id)?.state !== 'cancel';
+  return search(db, 'stock.picking.batch')
+    .filter((batch) => ['draft', 'in_progress'].includes(batch.state) && (batch.picking_lines ?? []).some(justCancelled))
+    .reduce((next, batch) => {
+      const live = batch.picking_lines.filter((line) => stateOf(line) !== 'cancel');
+      if (!live.length) return write(next, 'stock.picking.batch', batch.id, { state: 'cancel' });
+      const done = live.every((line) => stateOf(line) === 'done');
+      return write(next, 'stock.picking.batch', batch.id, { picking_lines: batch.picking_lines.filter((line) => !justCancelled(line)), ...(done ? { state: 'done' } : {}) });
+    }, db);
 }
 
 /**

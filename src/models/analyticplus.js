@@ -657,6 +657,7 @@ function postedPurchaseQuantities(db, order) {
       const linkKey = purchaseLineId(db, line, order.id);
       const source = byKey.get(linkKey);
       if (!source && linkKey && purchaseLineId(db, line, null) !== null && (db.records['purchase.order'] ?? []).some((po) => po.id !== order.id && (po.order_line ?? []).some((pol) => pol.id === linkKey))) continue;
+      if (source?.is_downpayment) continue;
       if (!source && move.purchase_id !== order.id) continue;
       if (!source || source.product_id !== line.product_id) throw new Error('Link each posted bill line to its purchase order line before reporting budget commitments');
       let qty = Number(line.qty) || 0;

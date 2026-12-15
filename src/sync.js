@@ -2,7 +2,7 @@ import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
-import { syncedStockValuationError } from './syncStockValuation.js';
+import { verifySyncedValuation } from './syncStockValuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -1161,6 +1161,14 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
   return m;
 }
 
+/** Whether every entry a user without access to entries sends is new and comes with the valuation layer that posted it. */
+function bookedByValuation(d, allowed, storedRecord) {
+  const booked = new Set((d.upserts?.['stock.valuation.layer'] ?? []).filter((layer) => !storedRecord('stock.valuation.layer', layer?.id)).map((layer) => layer?.move_id));
+  const moves = d.upserts?.['account.move'] ?? [];
+  return allowed.has('stock.valuation.layer') && moves.length > 0 && !d.deletes?.['account.move']?.length
+    && moves.every((move) => booked.has(move?.id) && !storedRecord('account.move', move.id));
+}
+
 /**
  * Apply an untrusted diff to the authoritative db. Throws on invalid input. `login` is the acting user, used with
  * `author` (their name) by the approval rules in authority.js.
@@ -1177,7 +1185,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {
     if (!models[model]) throw new Error(`Unknown model ${model}`);
-    if (allowed && !allowed.has(model)) throw new Error(`No access to ${model}`);
+    if (allowed && !allowed.has(model) && !(model === 'account.move' && bookedByValuation(d, allowed, storedRecord))) throw new Error(`No access to ${model}`);
     if (readOnly?.has(model)) throw new Error(`Only Accounting users can change ${models[model].label}`);
   };
   installCustomFields(db.settings?.customFields);
@@ -1362,8 +1370,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
   const staged = { ...db, records, seq: stagedSeq };
-  const valuationError = syncedStockValuationError(db, staged, changed);
-  if (valuationError) throw new Error(valuationError);
+  const valuation = verifySyncedValuation(db, staged, changed, companies);
+  if (valuation.error) throw new Error(valuation.error);
+  // Stock users post no entries of their own: only those of the valuation the server has just computed itself.
+  if (allowed && !allowed.has('account.move') && changed.some(([model, rec]) => model === 'account.move' && !valuation.verified.has(rec.id))) throw new Error('No access to account.move');
   const revaluationMoves = generatedRevaluationMoves(staged, db, changed);
   for (const [model, counterpart] of changed) {
     if (model !== 'account.move' || stored(model, counterpart.id) || !['in_invoice', 'in_refund'].includes(counterpart.move_type) || !counterpart.intercompany_move_id) continue;

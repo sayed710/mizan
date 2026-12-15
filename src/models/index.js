@@ -48,6 +48,7 @@ import { purchaseReceiptModels } from './purchase-receipts.js';
 import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { purchaseAccountingModels } from './purchaseaccounting.js';
 import { pickingActionModels } from './picking-actions.js';
+import { linkBillButton } from './purchase-bill-link.js';
 import { frontdeskPlusModels } from './frontdeskplus.js';
 import { quotePlusModels } from './quoteplus.js';
 import { uomModels } from './uom.js';
@@ -140,6 +141,9 @@ MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
 MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
+
+// Added here: it needs the finished purchase.order, which itself builds on accounting.js.
+models['account.move'].form.buttons.push(linkBillButton);
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
 // a server action) runs through this check, so a hidden transition cannot run.
