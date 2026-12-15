@@ -71,6 +71,22 @@ test('an administrator limited to a secondary company sees the audit of shared v
     assert.deepEqual(rows.filter((r) => r.res_id === shared.id).map((r) => r.action).sort(), ['create', 'write'], 'the shared line history is visible');
     assert.ok(rows.find((r) => r.res_id === shared.id && r.action === 'write').changes.price, 'with the price change');
     assert.ok(rows.every((r) => r.res_id !== owned.id), 'history of a line company 1 owned stays with company 1');
+    // Deleting the shared line keeps its history, deletion included, visible to the company-restricted administrator.
+    const gone = create(saved.body, 'product.supplierinfo', { partner_id: 2, product_id: product, price: 5, company_id: 1 });
+    saved = await admin('POST', '/api/diff', diffDb(saved.body, gone.db));
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    next = write(saved.body, 'product.supplierinfo', gone.id, { company_id: null });
+    saved = await admin('POST', '/api/diff', diffDb(saved.body, next));
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const dropped = { ...saved.body, records: { ...saved.body.records, 'product.supplierinfo': saved.body.records['product.supplierinfo'].filter((r) => r.id !== shared.id && r.id !== gone.id) } };
+    saved = await admin('POST', '/api/diff', diffDb(saved.body, dropped));
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(read(saved.body, 'product.supplierinfo', shared.id), undefined, 'the shared line is deleted');
+    const after = (await restricted('GET', '/api/audit?model=product.supplierinfo&limit=1000')).body;
+    assert.ok(Array.isArray(after), JSON.stringify(after));
+    assert.deepEqual(after.filter((r) => r.res_id === shared.id).map((r) => r.action).sort(), ['create', 'delete', 'write'], 'the deleted shared line keeps its history and its deletion');
+    assert.deepEqual(after.filter((r) => r.res_id === gone.id).map((r) => r.action).sort(), ['delete'], 'a line company 1 owned before it was shared keeps only its shared-era deletion visible');
+    assert.ok(after.every((r) => r.res_id !== owned.id), 'history of a line company 1 owned still stays with company 1');
   } finally {
     await server.stop();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

@@ -186,13 +186,15 @@ export function validateWarehousePicking(db, picking, options = {}) {
   const done = read(next, 'stock.picking', r.id).move_ids;
   // A later step keeps its own move dates (a reschedule of that step included): Odoo splits only the validated move, whose
   // remaining part still feeds the same later moves (stock.move _prepare_move_split_vals keeps move_dest_ids).
-  // Moves carry no id across steps, so a move is matched on its product and order line, and on its lot when several
-  // moves share that line. A matched move takes its step's date for it: its own date, or none (then the step's Scheduled
-  // Date) when it has no date or the matched moves cannot be told apart and differ; an unmatched move keeps its date.
+  // Moves carry no id across steps, so a move is matched on its product and order line, and a move with a lot only on
+  // the same lot or, failing that, on moves without a lot: never on another named lot. A matched move takes its step's
+  // date for it: its own date, or none (then the step's Scheduled Date) when it has no date or the matched moves cannot
+  // be told apart and differ; an unmatched move keeps its date.
   const ownMoves = (step, l) => {
     const same = (step.move_ids ?? []).filter((m) => m.product_id === l.product_id && m.so_line === l.so_line && m.po_line === l.po_line);
-    const lot = same.length > 1 && l.lot_name ? same.filter((m) => m.lot_name === l.lot_name) : [];
-    return lot.length ? lot : same;
+    if (!l.lot_name) return same;
+    const lot = same.filter((m) => m.lot_name === l.lot_name);
+    return lot.length ? lot : same.filter((m) => !m.lot_name);
   };
   const ownDate = (step, l) => {
     const own = ownMoves(step, l);
