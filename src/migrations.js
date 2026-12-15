@@ -20,6 +20,7 @@ import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
+import { migrateSupplierinfoCompany } from './models/purchaseplus.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
 import { productProperty } from './models/productconfig-helpers.js';
@@ -3048,6 +3049,9 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
 } });
 MIGRATIONS.push({ version: 106, name: 'uae-emirates', up: ensureCountries });
 MIGRATIONS.push({ version: 107, name: 'followup-levels-and-mail-templates', up: migrateDefaultFollowUpLevels });
+// Vendor price lines saved before they had a company belonged to the main company; give them company 1 so the
+// "no company = shared by every company" rule (#411/#412) does not expose them to branches.
+MIGRATIONS.push({ version: 108, name: 'supplierinfo-company', up: migrateSupplierinfoCompany });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
