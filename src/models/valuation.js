@@ -50,7 +50,7 @@ function prepare(db, id, date, company = companyOf(db)) {
   const parsed = new Date(date);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) throw new Error('Enter a valid valuation date');
   const ls = layers(db, id, company);
-  if (ls.some((l) => l.date > date)) throw new Error('Valuation date cannot precede an existing layer');
+  if (ls.some((l) => (l.moved_on ?? l.date) > date)) throw new Error('Valuation date cannot precede an existing layer');
   const onHand = stockQuantity(db, p, company);
   const owned = onHand + ((p.company_id || 1) === company ? Number(p.qty_rented || 0) : 0);
   if (ls.length && Math.abs(quantity(ls) - owned) > 1e-8) throw new Error('Stock changed outside valuation; reconcile quantities first');
@@ -1083,7 +1083,7 @@ export function countProduct(db, { productId, counted, observed, company }) {
   }
 }
 
-export function applyCount(db, countId, { stockLine, pickingId } = {}) {
+export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) {
   const count = read(db, 'stock.inventory.count', countId);
   if (!count || count.state !== 'in_progress') throw new Error('Only an inventory in progress can be applied');
   if (!count.line_ids.length || new Set(count.line_ids.map((l) => l.product_id)).size !== count.line_ids.length) throw new Error('Select distinct stockable products');
@@ -1091,7 +1091,7 @@ export function applyCount(db, countId, { stockLine, pickingId } = {}) {
   for (const l of count.line_ids) {
     nonnegative(l.counted_qty, 'Counted quantity');
     if (product(next, l.product_id).qty_available !== l.theoretical_qty) throw new Error('Stock changed since this count started; start a fresh count');
-    next = prepare(next, l.product_id, count.date);
+    next = prepare(next, l.product_id, movedOn ?? count.date);
     const difference = l.counted_qty - l.theoretical_qty;
     if (!difference) continue;
     const p = product(next, l.product_id);
@@ -1102,7 +1102,7 @@ export function applyCount(db, countId, { stockLine, pickingId } = {}) {
       value = -used.value;
     }
     next = moveStock(next, [{ ...stockLine, product_id: p.id, qty: difference }], 1);
-    next = addLayer(next, { product_id: p.id, company_id: stockLine?.company_id ?? companyOf(next), date: count.date, reference: count.name, description: 'Physical inventory',
+    next = addLayer(next, { product_id: p.id, company_id: stockLine?.company_id ?? companyOf(next), date: count.date, ...(movedOn && movedOn !== count.date ? { moved_on: movedOn } : {}), reference: count.name, description: 'Physical inventory',
       quantity: difference, unit_cost: value / difference, value, kind: 'adjustment', picking_id: pickingId,
       remaining_qty: Math.max(0, difference), remaining_value: difference > 0 ? value : 0 });
   }
@@ -1131,7 +1131,7 @@ export const valuationModels = {
     fields: {
       product_id: { ...relation('product', 'Product'), required: true },
       product_categ_id: { ...relation('product.category', 'Product Category'), readonly: true, compute: (layer, db) => readStoredField(db, 'product', layer.product_id, 'categ_id') ?? null },
-      date: { type: 'date', label: 'Date' }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
+      date: { type: 'date', label: 'Date' }, moved_on: { type: 'date', label: 'Movement Date', readonly: true, hidden: true }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
       remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
       so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
@@ -1142,7 +1142,7 @@ export const valuationModels = {
       kind: { type: 'selection', label: 'Kind', options: [['in', 'Receipt'], ['out', 'Delivery'], ['adjustment', 'Inventory Adjustment'], ['revaluation', 'Revaluation'], ['landed', 'Landed Cost']] },
     },
     defaults: () => ({ date: today(), remaining_qty: 0, remaining_value: 0 }),
-    guard: (db, before, layer) => before && ['product_id', 'company_id', 'picking_id', 'so_line', 'date', 'quantity', 'value', 'unit_cost', 'kind', 'opening'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null)) ? 'Stock valuation history cannot be changed' : null,
+    guard: (db, before, layer) => before && ['product_id', 'company_id', 'picking_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null)) ? 'Stock valuation history cannot be changed' : null,
     protectDelete: () => 'Stock valuation history cannot be deleted',
     list: ['date', 'product_id', 'quantity', 'unit_cost', 'value', 'remaining_qty', 'remaining_value', 'reference', 'move_id'],
     groupBys: ['product_categ_id', 'product_id'],

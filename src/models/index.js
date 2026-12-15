@@ -547,7 +547,7 @@ const allApps = [
         { key: 'deliveries', label: 'Deliveries', model: 'stock.picking', domain: (r) => r.picking_type === 'outgoing', defaults: { picking_type: 'outgoing' } },
         { key: 'internal', label: 'Internal', model: 'stock.picking', domain: (r) => r.picking_type === 'internal', defaults: { picking_type: 'internal' } },
         { key: 'physical-inventory', label: 'Physical Inventory', model: 'stock.quant' },
-        { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count' },
+        { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count', domain: (r) => !r.sheet_id },
       ] },
       { key: 'products', label: 'Products', model: 'product' },
       { key: 'stock', label: 'Stock', model: 'product', view: 'list', domain: (r) => r.type === 'goods' },
