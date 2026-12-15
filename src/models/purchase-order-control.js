@@ -54,7 +54,8 @@ const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Objec
 function holdsReceivedGoods(db, r, pickings) {
   if ((r.order_line ?? []).some((l) => !l.display_type && Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type === 'goods')) return true;
   const net = new Map();
-  for (const p of pickings.filter((x) => x.state === 'done')) {
+  // Internal steps of a two or three step receipt only move the same goods on.
+  for (const p of pickings.filter((x) => x.state === 'done' && x.picking_type !== 'internal')) {
     for (const m of p.move_ids ?? []) net.set(m.product_id, (net.get(m.product_id) ?? 0) + (p.return_of ? -1 : 1) * (Number(m.quantity ?? m.qty) || 0));
   }
   return [...net.values()].some((qty) => qty > 1e-6);

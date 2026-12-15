@@ -50,10 +50,12 @@ test('a bare state change is refused when the stock side is missing, for adminis
   assert.equal(order(sync(db, run(cancelled, po, 'Set to Draft'), ADMIN), po).state, 'draft');
 });
 
+const transfer = (db, id, label) => models['stock.picking'].form.buttons.find((b) => b.label === label).run(db, read(db, 'stock.picking', id)).db;
+const transfersOf = (db, po) => search(db, 'stock.picking').filter((p) => p.purchase_id === po);
+
 test('an order whose goods arrived cannot be reopened before they are returned', () => {
   const { db: start, po } = setup();
-  const transfer = (db, id, label) => models['stock.picking'].form.buttons.find((b) => b.label === label).run(db, read(db, 'stock.picking', id)).db;
-  const pickings = (db) => search(db, 'stock.picking').filter((p) => p.purchase_id === po);
+  const pickings = (db) => transfersOf(db, po);
   const confirmed = sync(start, run(start, po, 'Confirm Order'), ADMIN);
   const received = sync(confirmed, transfer(confirmed, pickings(confirmed)[0].id, 'Validate'), ADMIN);
   const [line] = order(received, po).order_line;
@@ -66,6 +68,34 @@ test('an order whose goods arrived cannot be reopened before they are returned',
   const returning = transfer(received, pickings(received)[0].id, 'Return');
   const returned = transfer(returning, pickings(returning).find((p) => p.return_of).id, 'Validate');
   assert.equal(order(sync(received, run(returned, po, 'Cancel'), ADMIN), po).state, 'cancel');
+});
+
+test('a two-step receipt returned to the vendor frees its order, a partly returned one does not', () => {
+  const { db: start, po } = setup();
+  const wh = search(start, 'stock.warehouse')[0];
+  let db = write(start, 'stock.warehouse', wh.id, { reception_steps: 'two_steps' });
+  db = run(db, po, 'Confirm Order');
+  for (const type of ['incoming', 'internal']) db = transfer(db, transfersOf(db, po).find((p) => p.picking_type === type).id, 'Validate');
+  assert.deepEqual(transfersOf(db, po).map((p) => [p.picking_type, p.state]), [['incoming', 'done'], ['internal', 'done']]);
+  const returnQty = (qty) => {
+    const next = transfer(db, transfersOf(db, po).find((p) => p.picking_type === 'incoming').id, 'Return');
+    const back = transfersOf(next, po).find((p) => p.return_of);
+    return transfer(write(next, 'stock.picking', back.id, { location_id: wh.lot_stock_id, move_ids: back.move_ids.map((m) => ({ ...m, qty, quantity: qty })) }), back.id, 'Validate');
+  };
+  const reopened = (next) => patch(next, 'purchase.order', po, { state: 'cancel', order_line: order(next, po).order_line.map((l) => ({ ...l, qty_delivered: 0 })) });
+  assert.throws(() => sync(returnQty(4), reopened(returnQty(4)), ADMIN), /Return the received goods/);
+  const full = returnQty(10);
+  assert.equal(order(sync(full, run(full, po, 'Cancel'), ADMIN), po).state, 'cancel');
+});
+
+test('a return stays linked to the order and receipt it was made from', () => {
+  const { db: start, po } = setup();
+  let db = run(start, po, 'Confirm Order');
+  const other = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: 1, qty: 1, price_unit: 1, tax: 0 }] });
+  db = transfer(other.db, transfersOf(other.db, po)[0].id, 'Validate');
+  db = transfer(db, transfersOf(db, po)[0].id, 'Return');
+  const back = transfersOf(db, po).find((p) => p.return_of);
+  assert.throws(() => sync(db, patch(db, 'stock.picking', back.id, { purchase_id: other.id }), ADMIN), /keeps the purchase order/);
 });
 
 test('only a confirmed order can be locked, and only when the company locks orders', () => {
