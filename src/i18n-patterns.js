@@ -184,6 +184,8 @@ const patterns = {
   'Configure the down payment account on company {1}': 'حدّد حساب الدفعات المقدمة على الشركة {1}',
   '{1} quality check(s) still to do before validating': 'يتبقى {1} من فحوصات الجودة قبل الاعتماد',
   '"{1}" is not a valid quantity': '"{1}" ليست كمية صالحة',
+  '{1} @ {2}: on hand {3}, counted {4}, difference {5}': '{1} @ {2}: الكمية الفعلية {3}، المعدودة {4}، الفرق {5}',
+  'Product Quantity Updated [Accounted on {1}]': 'تم تحديث كمية المنتج [مسجل محاسبياً في {1}]',
   'Select one partner for role {1}': 'اختر شريكاً واحداً للدور {1*}',
   'Required field {1} is missing': 'الحقل المطلوب رقم {1} ناقص',
   'Enter {1} for field {2}{3}': 'أدخل قيمة من النوع {1*} للحقل رقم {2}{3}',

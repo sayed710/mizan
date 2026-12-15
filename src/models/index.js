@@ -111,6 +111,7 @@ import { lockExceptionModels } from './lockexception.js';
 import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
 import { valuationChangeModels } from './valuation-changes.js';
+import { physicalInventoryModels } from './physical-inventory.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
@@ -133,6 +134,7 @@ MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
 MODEL_MODULES.valuationChangeModels = valuationChangeModels;
 MODEL_MODULES.pickingActionModels = pickingActionModels;
+MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
