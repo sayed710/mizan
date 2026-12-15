@@ -299,4 +299,25 @@ test('migration 112 gives an existing warehouse its operation types, and leaves 
   assert.ok(codes.includes('incoming') && codes.includes('outgoing') && codes.includes('internal'));
   const again = MIGRATIONS.find((m) => m.version === 112).up(db);
   assert.equal(again.records['stock.picking.type'].length, db.records['stock.picking.type'].length);
+
+  const catBase = seed();
+  const withLegacyCats = {
+    ...catBase,
+    schema_version: 111,
+    records: {
+      ...catBase.records,
+      'product.category': [
+        ...(catBase.records['product.category'] ?? []),
+        { id: 901, name: 'Fifo Cat', removal_strategy: 'fifo' },
+        { id: 902, name: 'Lifo Cat', removal_strategy: 'lifo' },
+        { id: 903, name: 'Fefo Cat', removal_strategy: 'fefo' },
+        { id: 904, name: 'Already Set', removal_strategy: 'lifo', removal_strategy_id: 5 },
+      ],
+    },
+  };
+  const migratedCats = migrate(withLegacyCats);
+  const findCat = (id) => migratedCats.records['product.category'].find((c) => c.id === id);
+  assert.deepEqual([findCat(901).removal_strategy_id, findCat(902).removal_strategy_id, findCat(903).removal_strategy_id, findCat(904).removal_strategy_id], [1, 2, 5, 5]);
+  for (const id of [901, 902, 903, 904]) assert.equal('removal_strategy' in findCat(id), false);
+  assert.equal(migrate(migratedCats), migratedCats);
 });

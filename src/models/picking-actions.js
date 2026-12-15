@@ -65,15 +65,17 @@ function settleBatches(before, db) {
 
 /**
  * Odoo's do_unreserve: the reserved stock goes back to free stock and the transfer waits for availability again
- * ("Waiting"), until Check Availability reserves it anew. Quantities already entered stay on the lines, as Odoo keeps
- * picked move lines.
+ * ("Waiting"), until Check Availability reserves it anew. The lots it held are released with it, so the next reservation
+ * can take whichever are free then; a line whose done quantity was entered keeps its lot, as Odoo keeps picked move lines.
  */
 export function unreservePicking(db, picking) {
   const r = read(db, 'stock.picking', picking.id);
   if (!r) throw new Error('Transfer not found');
   if (r.state === 'done') throw new Error("You cannot unreserve a stock move that has been set to 'Done'.");
   if (r.state !== 'ready' || !RESERVING.includes(r.picking_type)) return db;
-  return write(db, 'stock.picking', r.id, { state: 'waiting' });
+  const picked = (l) => l.quantity != null && l.quantity !== '';
+  const move_ids = (r.move_ids ?? []).map((l) => (l.lot_name && !picked(l) ? { ...l, lot_name: '' } : l));
+  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids });
 }
 
 export const pickingActionModels = {

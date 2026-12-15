@@ -580,7 +580,7 @@ function refuseDuplicateKeys(keyOf, rows, prior, where) {
   }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
-const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
+const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
 const SEQUENCE_NAME = /^(.*\D)(\d+)$/;
 const sequencedName = (model, name) => model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null : SEQUENCE_NAME.exec(name ?? '');
 // Serialized size per db snapshot, measured once and then carried forward by what each diff adds or removes.
@@ -666,7 +666,23 @@ function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
   return { records: out, renamed };
 }
 
-
+/** The valuation layers of a renumbered transfer, and their entries, quote its reference: they follow the new one. */
+function renameTransferReferences(records, renamed) {
+  const names = new Map(renamed.filter(([model]) => model === 'stock.picking').map(([, id, from, to]) => [id, { from, to }]));
+  if (!names.size) return records;
+  const entries = new Map();
+  const layers = (records['stock.valuation.layer'] ?? []).map((layer) => {
+    const name = names.get(layer.picking_id);
+    if (!name || layer.reference !== name.from) return layer;
+    if (layer.move_id) entries.set(layer.move_id, name);
+    return { ...layer, reference: name.to, ...(layer.description === name.from ? { description: name.to } : {}) };
+  });
+  const moves = (records['account.move'] ?? []).map((move) => {
+    const name = entries.get(move.id);
+    return name && move.ref === name.from ? { ...move, ref: name.to } : move;
+  });
+  return { ...records, 'stock.valuation.layer': layers, 'account.move': moves };
+}
 
 /** Highest id in a list of records, without spreading the list into Math.max (argument limits on large models). */
 export const maxId = (recs = []) => { let top = 0; for (const r of recs) if (r.id > top) top = r.id; return top; };
@@ -1731,7 +1747,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   for (const [model, id] of numbered.renamed) {
     growth += json(numbered.records[model].find((r) => r.id === id)) - json(records[model].find((r) => r.id === id));
   }
-  records = numbered.records;
+  records = renameTransferReferences(numbered.records, numbered.renamed);
+  for (const model of ['stock.valuation.layer', 'account.move']) {
+    if (records[model] !== numbered.records[model]) growth += json(records[model]) - json(numbered.records[model]);
+  }
   const allDeletes = Object.fromEntries(
     Object.entries(d.deletes ?? {}).map(([m, ids]) => [m, new Set(Array.isArray(ids) ? ids : [])])
   );

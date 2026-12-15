@@ -4,13 +4,13 @@ import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
-import { addShipping, applyLots, checkTrackedLine, shippingPrice } from './logistics.js';
+import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
 import { reservePicking, returnableQty, returnPicking, validatePicking } from './picking.js';
-import { externalLocationId } from './stock-location.js';
+import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
@@ -699,13 +699,20 @@ export const salesModels = {
       lockedWhen: (r) => ['done', 'cancel'].includes(r.state),
       buttons: [
         // Planning a transfer also creates the quality checks its control points require.
-        { label: 'Mark as Todo', primary: true, when: (r) => r.state === 'draft', run: (db, r) => { const reserved = reservePicking(db, r); return { db: createChecks(reserved, read(reserved, 'stock.picking', r.id)) }; } },
+        { label: 'Mark as Todo', primary: true, when: (r) => r.state === 'draft', run: (db, r) => {
+          if (!(r.move_ids ?? []).length) throw new Error('Add at least one product to the transfer');
+          const method = effectivePickingType(db, r)?.reservation_method ?? 'at_confirm';
+          const reserved = ['outgoing', 'internal'].includes(r.picking_type) && method !== 'at_confirm'
+            ? write(db, 'stock.picking', r.id, { state: 'waiting' })
+            : reservePicking(db, r);
+          return { db: createChecks(reserved, read(reserved, 'stock.picking', r.id)) };
+        } },
         { label: 'Check Availability', primary: true, when: (r) => r.state === 'waiting', run: (db, r) => ({ db: reservePicking(db, r) }) },
         {
           // Done quantities below the demand ask whether the rest becomes a backorder (Odoo's backorder wizard).
           label: 'Validate', primary: true, when: (r) => ['ready', 'waiting'].includes(r.state),
           // The server replays a synced validation on the client's date, so both value it at the same rate.
-          run: (db, r, _answers, { date = today() } = {}) => {
+          run: (db, r, _answers, { date = today(), backorder } = {}) => {
             const previousCompany = getActiveCompany();
             if (previousCompany && previousCompany !== (r.company_id ?? 1)) throw new Error('Transfer is not accessible in this company');
             setActiveCompany(r.company_id ?? 1);
@@ -714,9 +721,7 @@ export const salesModels = {
               if (!quality.ok) throw new Error(`${quality.pending} quality check(s) still to do before validating`);
               const over = overDeliveryError(db, r);
               if (over) throw new Error(over);
-              const partial = (r.move_ids ?? []).some((l) => l.quantity != null && l.quantity !== '' && Number(l.quantity) < Number(l.qty));
-              const backorder = !partial || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
-              const out = validatePicking(db, r, { backorder, date, apply: (d, p, sign) => {
+              const out = validatePicking(db, r, { ...(backorder !== undefined ? { backorder } : {}), date, apply: (d, p, sign) => {
                 const original = p.return_of ? read(d, 'stock.picking', p.return_of) : null;
                 if (p.picking_type === 'dropship') {
                   let nextD = d;
@@ -727,6 +732,7 @@ export const salesModels = {
                     checkTrackedLine(product, m);
                     if (product?.tracking && product.tracking !== 'none') {
                       let lot = (nextD.records['stock.lot'] ?? []).find((l) => l.product_id === product.id && l.name === m.lot_name && (l.company_id ?? 1) === company);
+                      checkLotPermission(nextD, p, lot ?? null, 1);
                       if (!lot) {
                         const createdLot = create(nextD, 'stock.lot', { name: m.lot_name, product_id: product.id, company_id: company, qty: 0, expiration_date: m.expiration_date || null });
                         nextD = createdLot.db;

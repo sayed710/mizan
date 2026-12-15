@@ -1,12 +1,20 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { create, getActiveCompany, read, search, write } from '../orm.js';
-import { today } from './common.js';
+import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
-import { defaultStockLocationId } from './stock-location.js';
+import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
 import { removalOrder } from './location-strategy.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
+const lotNameLookup = (db) => {
+  const names = new Map();
+  return (lotId) => {
+    if (!lotId) return null;
+    if (!names.has(lotId)) names.set(lotId, read(db, 'stock.lot', lotId)?.name ?? null);
+    return names.get(lotId);
+  };
+};
 
 /** Free default-location stock after reservations in the active company. */
 export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null) {
@@ -33,6 +41,22 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   const defaultLocation = defaultStockLocationId(db, company);
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company).sort((a, b) => a.id - b.id);
   const reserved = new Map(quants.map((q) => [q.id, 0]));
+  if (!quants.length) return reserved;
+  const byLoc = new Map();
+  for (const q of quants) {
+    const bucket = byLoc.get(q.location_id);
+    if (bucket) bucket.push(q); else byLoc.set(q.location_id, [q]);
+  }
+  const orderedByLoc = new Map();
+  const orderedFor = (loc) => {
+    const key = loc ?? '';
+    if (!orderedByLoc.has(key)) {
+      const candidates = loc ? (byLoc.get(loc) ?? []) : quants;
+      orderedByLoc.set(key, candidates.length ? removalOrder(db, productId, loc, candidates) : []);
+    }
+    return orderedByLoc.get(key);
+  };
+  const lotNameOf = lotNameLookup(db);
   const demands = [];
   for (const picking of db.records['stock.picking'] ?? []) {
     if (picking.id === exceptPickingId || (picking.company_id ?? 1) !== company || picking.state !== 'ready' || !['outgoing', 'internal'].includes(picking.picking_type)) continue;
@@ -45,8 +69,8 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   demands.sort((a, b) => Number(!!b.lot) - Number(!!a.lot));
   for (const demand of demands) {
     let left = demand.qty;
-    for (const q of removalOrder(db, productId, demand.location, quants)) {
-      if ((demand.location && q.location_id !== demand.location) || (demand.lot && read(db, 'stock.lot', q.lot_id)?.name !== demand.lot)) continue;
+    for (const q of orderedFor(demand.location)) {
+      if ((demand.lot && lotNameOf(q.lot_id) !== demand.lot)) continue;
       const take = Math.min(left, Math.max(0, q.quantity - reserved.get(q.id)));
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;
       if (left <= 1e-8) break;
@@ -120,19 +144,118 @@ export function pickingAvailability(db, picking) {
   return !short ? 'available' : allocated > 0 ? 'partial' : 'none';
 }
 
-/** Mark as To Do / Check Availability: ready when the stock is there, otherwise waiting. */
+function splitTrackedLine(line, chunks, isSerial) {
+  const expanded = isSerial
+    ? chunks.flatMap((c) => (c.lotName && c.qty > 1 + 1e-8 ? Array.from({ length: Math.round(c.qty) }, () => ({ qty: 1, lotName: c.lotName })) : [c]))
+    : chunks;
+  const hasDone = line.quantity != null && line.quantity !== '';
+  let remDone = hasDone ? Number(line.quantity) || 0 : 0;
+  return expanded.map((c) => {
+    const chunkDone = hasDone ? Math.min(c.qty, remDone) : line.quantity;
+    if (hasDone) remDone -= chunkDone;
+    return {
+      ...line,
+      qty: c.qty,
+      ...(c.lotName ? { lot_name: c.lotName } : {}),
+      ...(hasDone ? { quantity: chunkDone } : {}),
+    };
+  });
+}
+
+function reserveMoveLines(db, picking) {
+  const lines = picking.move_ids ?? [];
+  if (!['outgoing', 'internal'].includes(picking.picking_type)) return { available: true, move_ids: lines };
+  if (pickingAvailability(db, picking) !== 'available') return { available: false, move_ids: lines };
+  const type = effectivePickingType(db, picking);
+  if (type && !type.use_existing_lots && !picking.return_of) return { available: true, move_ids: lines };
+  const company = picking.company_id ?? getActiveCompany() ?? 1;
+  const source = picking.location_id ?? defaultStockLocationId(db, company);
+  const lotNameOf = lotNameLookup(db);
+  const replacements = new Map();
+  const productIds = [...new Set(lines.filter((l) => {
+    const p = read(db, 'product', l.product_id);
+    return p?.type === 'goods' && ['lot', 'serial'].includes(p.tracking) && !l.lot_name && Number(l.qty) > 0;
+  }).map((l) => l.product_id))];
+  for (const productId of productIds) {
+    const product = read(db, 'product', productId);
+    const sourceQuants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company && q.location_id === source).sort((a, b) => a.id - b.id);
+    if (!sourceQuants.length) continue;
+    const reservedByOthers = quantReservationMap(db, productId, company, { exceptPickingId: picking.id });
+    const ordered = removalOrder(db, productId, source, sourceQuants);
+    const free = new Map(ordered.map((q) => [q.id, Math.max(0, q.quantity - (reservedByOthers.get(q.id) || 0))]));
+    const indexed = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.product_id === productId && Number(l.qty) > 0);
+    for (const { l } of indexed.filter(({ l }) => Boolean(l.lot_name))) {
+      let left = Number(l.qty) || 0;
+      for (const q of ordered) {
+        if (lotNameOf(q.lot_id) !== l.lot_name) continue;
+        const take = Math.min(left, free.get(q.id) || 0);
+        free.set(q.id, (free.get(q.id) || 0) - take);
+        left -= take;
+        if (left <= 1e-8) break;
+      }
+    }
+    for (const { l, i } of indexed.filter(({ l }) => !l.lot_name)) {
+      let left = Number(l.qty) || 0;
+      const chunks = [];
+      for (const q of ordered) {
+        const avail = free.get(q.id) || 0;
+        if (avail <= 1e-8) continue;
+        const take = Math.min(left, avail);
+        free.set(q.id, avail - take);
+        left -= take;
+        chunks.push({ qty: take, lotName: lotNameOf(q.lot_id) });
+        if (left <= 1e-8) break;
+      }
+      if (left <= 1e-8 && chunks.some((c) => c.lotName)) {
+        replacements.set(i, splitTrackedLine(l, chunks, product.tracking === 'serial'));
+      }
+    }
+  }
+  const move_ids = replacements.size ? lines.flatMap((l, i) => replacements.get(i) ?? [l]) : lines;
+  return { available: true, move_ids };
+}
+
+/** Mark as To Do / Check Availability: ready when the stock is there (assigning reserved lots), otherwise waiting. */
 export function reservePicking(db, picking) {
   if (!['draft', 'waiting', 'ready'].includes(picking.state)) throw new Error('Only open transfers can be reserved');
   if (!(picking.move_ids ?? []).length) throw new Error('Add at least one product to the transfer');
-  return write(db, 'stock.picking', picking.id, { state: pickingAvailability(db, picking) === 'available' ? 'ready' : 'waiting' });
+  const { available, move_ids } = reserveMoveLines(db, picking);
+  const state = available ? 'ready' : 'waiting';
+  const movesChanged = JSON.stringify(move_ids) !== JSON.stringify(picking.move_ids ?? []);
+  if (picking.state === state && !movesChanged) return db;
+  return write(db, 'stock.picking', picking.id, { state, ...(movesChanged ? { move_ids } : {}) });
+}
+
+/** Whether `picking` should auto-reserve on `at` according to its operation type's reservation policy. */
+export function shouldAutoReserve(db, picking, at = today()) {
+  if (!['outgoing', 'internal'].includes(picking.picking_type)) return true;
+  if (picking.move_orig_picking_id && read(db, 'stock.picking', picking.move_orig_picking_id)?.state !== 'done') return false;
+  const type = effectivePickingType(db, picking);
+  const method = type?.reservation_method ?? 'at_confirm';
+  if (method === 'at_confirm') return true;
+  if (method === 'manual' || !picking.scheduled_date) return false;
+  const days = (Number(picking.priority) > 0 ? type.reservation_days_before_priority : type.reservation_days_before) ?? 0;
+  return at >= addDays(dayOf(picking.scheduled_date), -(Number(days) || 0));
+}
+
+/** Scheduled job: reserve waiting transfers whose type reserves automatically and whose reservation date has come (Odoo's scheduler). */
+export function reserveDueTransfers(db, at = today()) {
+  const candidates = (db.records['stock.picking'] ?? [])
+    .filter((p) => p.state === 'waiting' && ['outgoing', 'internal'].includes(p.picking_type) && (p.move_ids ?? []).length > 0)
+    .filter((p) => shouldAutoReserve(db, p, at))
+    .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0) || (a.scheduled_date ?? '').localeCompare(b.scheduled_date ?? '') || a.id - b.id);
+  return candidates.reduce((acc, p) => {
+    const current = read(acc, 'stock.picking', p.id);
+    return current?.state === 'waiting' ? reservePicking(acc, current) : acc;
+  }, db);
 }
 
 /**
  * Validate with the done quantities (a line's `quantity`, else its demand). Anything left becomes a backorder
- * transfer when `backorder` is true; otherwise the rest is dropped. Returns { db, done, backorderId }.
+ * transfer when policy (or `backorder` for 'ask') wants one; otherwise the rest is dropped. Returns { db, done, backorderId }.
  * `apply(db, picking, sign)` moves stock and may return { db, move_ids } to supply updated done lines.
  */
-export function validatePicking(db, picking, { backorder = true, apply, date = today() }) {
+export function validatePicking(db, picking, { backorder, apply, date = today() }) {
   if (!['ready', 'waiting', 'draft'].includes(picking.state)) throw new Error('This transfer is already processed');
   const lines = picking.move_ids ?? [];
   const done = lines.map((l) => ({ ...l, qty: doneQty(l) })).filter((l) => l.qty > 0);
@@ -140,6 +263,11 @@ export function validatePicking(db, picking, { backorder = true, apply, date = t
   if (lines.some((l) => doneQty(l) < 0)) throw new Error('Quantities cannot be negative');
   if (done.some((l) => l.qty > procurementAvailable(db, picking, l) + 1e-8)) throw new Error('The order replenishment must be received or produced before delivery');
   const rest = lines.map((l) => ({ ...l, qty: (Number(l.qty) || 0) - doneQty(l), quantity: null })).filter((l) => l.qty > 0);
+  const policy = effectivePickingType(db, picking)?.create_backorder ?? 'ask';
+  const createBackorder = policy === 'always' ? true
+    : policy === 'never' ? false
+      : backorder !== undefined ? backorder
+        : !rest.length || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
   const sign = picking.picking_type === 'incoming' ? 1 : picking.picking_type === 'outgoing' ? -1 : 0;
   // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
   if (sign < 0 || picking.picking_type === 'internal') {
@@ -153,15 +281,22 @@ export function validatePicking(db, picking, { backorder = true, apply, date = t
     state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, ...l }) => l),
   });
   let backorderId = null;
-  if (rest.length && backorder) {
+  if (rest.length && createBackorder) {
     // Odoo's _compute_scheduled_date: the earliest date of the moves left (a move without its own date has the transfer's).
     const scheduled = rest.map((l) => l.date ?? picking.scheduled_date).filter(Boolean).sort()[0];
     const res = create(next, 'stock.picking', {
-      company_id: picking.company_id ?? 1, picking_type: picking.picking_type, partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: scheduled ?? date,
+      company_id: picking.company_id ?? 1, picking_type: picking.picking_type,
+      picking_type_id: picking.picking_type_id ?? null,
+      ...(picking.warehouse_id != null ? { warehouse_id: picking.warehouse_id } : {}),
+      partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: scheduled ?? date,
       sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, carrier_id: picking.carrier_id ?? null,
       location_id: picking.location_id ?? null, location_dest_id: picking.location_dest_id ?? null, backorder_id: picking.id, return_of: picking.return_of ?? null, move_ids: rest, state: 'draft',
     });
-    next = reservePicking(res.db, read(res.db, 'stock.picking', res.id));
+    const createdBo = read(res.db, 'stock.picking', res.id);
+    const boMethod = effectivePickingType(res.db, createdBo)?.reservation_method ?? 'at_confirm';
+    next = boMethod === 'at_confirm' || !['outgoing', 'internal'].includes(createdBo.picking_type)
+      ? reservePicking(res.db, createdBo)
+      : write(res.db, 'stock.picking', createdBo.id, { state: 'waiting' });
     backorderId = res.id;
   }
   return { db: next, done: appliedDone, backorderId };
