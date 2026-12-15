@@ -207,12 +207,15 @@ export function create(db, model, vals, ctx = undefined) {
   const err = validate(model, rec, db, true) ?? propertiesGuard(db, model, null, rec, ctx) ?? models[model].guard?.(db, null, rec, ctx, vals);
   if (err) throw new Error(err);
   checkDeclared(model, rec);
+  const moveTypeOptions = model === 'account.move' ? models[model]?.fields?.move_type?.options : null;
+  const moveTypeLabel = Array.isArray(moveTypeOptions) ? moveTypeOptions.find(([value]) => value === rec.move_type)?.[1] : null;
+  const createdLabel = moveTypeLabel ?? models[model].label;
   const res = {
     db: {
       ...db,
       records: { ...db.records, [model]: [...(db.records[model] ?? []), rec] },
       seq: { ...db.seq, [model]: id },
-      messages: [...db.messages, message(model, id, `${models[model].label}: record created`, 'tracking', rec)],
+      messages: [...db.messages, message(model, id, `${createdLabel}: record created`, 'tracking', rec)],
     },
     id,
   };

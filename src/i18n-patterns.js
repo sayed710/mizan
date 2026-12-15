@@ -295,6 +295,7 @@ const patterns = {
   'ETA status check failed (HTTP {1}): {2}': 'فشل التحقق من حالة مصلحة الضرائب (HTTP {1}): {2}',
   'ETA submission outcome unknown: {1}': 'نتيجة إرسال مصلحة الضرائب غير معروفة: {1}',
   'ETA submission outcome unknown (HTTP {1}): {2}': 'نتيجة إرسال مصلحة الضرائب غير معروفة (HTTP {1}): {2}',
+  '{1}: record created': '{1*}: تم إنشاء السجل',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

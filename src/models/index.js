@@ -276,6 +276,7 @@ const allApps = [
           listFields: { cost: { optional: 'hide' } },
         },
         { ...customers, defaultFilters: ['customers'], defaults: { customer_rank: 1 } },
+        { key: 'follow-ups', label: 'Follow-up Reports', type: 'report', report: 'followups' },
       ] },
       { label: 'Vendors', children: [
         {

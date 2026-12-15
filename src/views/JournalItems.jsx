@@ -6,7 +6,7 @@ import { canCreateAssetFromJournalItem, createAssetsFromJournalItems } from '../
 import { companyViewDb } from '../companyView.js';
 import { trialOpeningItems } from '../models/reports.js';
 import { cashFlowDirectDrill, cashFlowIndirectDrill } from '../models/reportDrills.js';
-import { agedBalance, agedReportDate, BUCKETS, openInstallments, taxItems } from '../models/finance.js';
+import { agedBalance, agedReportDate, BUCKETS, isCashRoundingLine, openInstallments, taxItems } from '../models/finance.js';
 import { analyticEligibleAccount, analyticMoveItems, filterByAnalytic, isLiquidityJournal, isReconcilableAccount, isValidAccrualAccount, journalItems, reconciledItemFilter } from '../models/ledger.js';
 import { resolveLineTaxes } from '../models/taxes.js';
 import { hasMultiCurrency, reportingBookedOrNull } from '../models/money.js';
@@ -219,7 +219,7 @@ export function selectTaxDrillLines(db, reportDb, items, { taxId, taxKind, taxSi
       continue;
     }
     const baseLines = moveLines.filter((line) => {
-      if (isTaxLine(line) || line.tax_line_id || ['line_section', 'line_subsection', 'line_note'].includes(line.display_type) || line.name === 'Cash Rounding') return false;
+      if (isTaxLine(line) || line.tax_line_id || ['line_section', 'line_subsection', 'line_note'].includes(line.display_type) || isCashRoundingLine(line)) return false;
       const accountType = read(db, 'account.account', line.account_id)?.account_type;
       return !['asset_receivable', 'liability_payable', 'asset_cash'].includes(accountType);
     });

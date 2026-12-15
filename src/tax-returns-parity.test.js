@@ -1315,8 +1315,9 @@ test('invoice analytic defaults follow posting accounts and refresh through form
   assert.deepEqual(changed.invoice_line_ids[0].analytic_distribution, { [b]: 100 });
   const unmatched = moveDef.onchange({ ...move, partner_id: 0, invoice_line_ids: [line] }, 'partner_id', db);
   assert.deepEqual(unmatched.invoice_line_ids[0].analytic_distribution, { [a]: 100 });
-  const clearedAccount = lineChange({ ...line, account_id: source.id }, 'account_id', db, { ...move, fiscal_position_id: null });
-  assert.deepEqual(clearedAccount.analytic_distribution, {});
+  // As in Odoo, an account no model matches keeps the distribution already on the line.
+  const unmatchedAccount = lineChange({ ...line, account_id: source.id }, 'account_id', db, { ...move, fiscal_position_id: null });
+  assert.deepEqual(unmatchedAccount.analytic_distribution, { [a]: 100 });
   const positionChanged = moveDef.onchange({ ...move, fiscal_position_id: null, invoice_line_ids: [line] }, 'fiscal_position_id', db);
   assert.deepEqual(positionChanged.invoice_line_ids[0].analytic_distribution, { [a]: 100 });
   const noCompany = moveDef.onchange({ ...move, company_id: null, invoice_line_ids: [line] }, 'company_id', db);

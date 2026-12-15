@@ -2270,7 +2270,7 @@ const ar = {
   'Based on Payment': 'حسب الدفع', 'Tax Account': 'حساب الضريبة', 'Tax Group': 'مجموعة الضريبة', 'Fiscal Positions': 'الأوضاع المالية', 'Fiscal Position': 'الوضع المالي',
   'Detect Automatically': 'اكتشاف تلقائي', 'VAT Required': 'الرقم الضريبي مطلوب', 'Legal Notes': 'ملاحظات قانونية', 'Tax Mapping': 'ربط الضرائب', 'Account Mapping': 'ربط الحسابات', 'Tax on Product': 'ضريبة المنتج',
   'Tax to Apply': 'الضريبة المطبقة', 'Account on Product': 'حساب المنتج', 'Account to Use Instead': 'الحساب البديل', 'Sales Taxes': 'ضرائب المبيعات', 'Purchase Taxes': 'ضرائب المشتريات',
-  'Value Adjustments': 'تعديلات القيمة', 'Value Change': 'تغير القيمة', 'Pause Date': 'تاريخ الإيقاف', 'Bank Account': 'الحساب البنكي', 'Principal Liability Account': 'حساب أصل القرض', 'Interest Expense Account': 'حساب مصروف الفائدة',
+  'Value Adjustments': 'تعديلات القيمة', 'Value Change': 'تغير القيمة', 'Pause Date': 'تاريخ الإيقاف', 'Pause Periods': 'فترات الإيقاف', 'Pause history changes only by resuming the asset': 'سجل الإيقاف لا يتغير إلا باستئناف الأصل', 'Pause date cannot precede the last resume date': 'تاريخ الإيقاف لا يمكن أن يسبق آخر تاريخ استئناف', 'Resume the asset before reversing its depreciation': 'استأنف الأصل قبل عكس إهلاكه', 'Bank Account': 'الحساب البنكي', 'Principal Liability Account': 'حساب أصل القرض', 'Interest Expense Account': 'حساب مصروف الفائدة',
   'Asset Name': 'اسم الأصل', 'Acquisition Date': 'تاريخ الاقتناء', 'Original Value': 'القيمة الأصلية', 'Not Depreciable Value': 'القيمة غير القابلة للإهلاك',
   'Depreciated at Import': 'مُهلك عند الاستيراد', 'Book Value': 'القيمة الدفترية', 'Depreciation Board': 'جدول الإهلاك', Depreciation: 'الإهلاك', 'Cumulative Depreciation': 'الإهلاك المتراكم',
   'Declining Factor': 'معامل التناقص', 'Prorata Temporis': 'تناسب زمني', 'Disposal Date': 'تاريخ الاستبعاد', 'Sale Price': 'سعر البيع', 'Compute Depreciation': 'احتساب الإهلاك',
@@ -5479,6 +5479,10 @@ const ar = {
   'Cannot reconcile this filing automatically without attempt metadata; manual reconciliation is required': 'تعذّرت تسوية هذا الإرسال تلقائياً بدون بيانات المحاولة؛ يلزم إجراء تسوية يدوية',
   'ETA submission claim was superseded': 'تم تجاوز حجز إرسال مصلحة الضرائب بمحاولة أخرى',
   'The ETA status changed while refreshing; reload and try again': 'تغيّرت حالة مصلحة الضرائب أثناء التحديث؛ أعد التحميل وحاول مرة أخرى',
+  Installments: 'الأقساط',
+  'Overdue Amount': 'المبلغ المستحق',
+  'Next Installment': 'القسط التالي',
+  'Full Amount': 'المبلغ الكامل',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
