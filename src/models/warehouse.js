@@ -220,13 +220,16 @@ export function validateWarehousePicking(db, picking, options = {}) {
       move_orig_picking_id: r.move_orig_picking_id ?? null });
     // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
     // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
-    // date it had: its step's Scheduled Date when that step holds it, else the backorder's date.
+    // date it had: its step's Scheduled Date when that step holds it, else the backorder's date. A step staff rescheduled
+    // as a whole passes that marker on (never inferred from a computed date), so a lot changed on the remaining receipt
+    // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
     const fallback = bo.scheduled_date ?? r.scheduled_date;
     const specs = suffix.map((p) => {
       const move_ids = bo.move_ids.map((l) => ownDate(p, l));
       const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
       return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
-        picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}) };
+        picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
+        ...(p.manual_scheduled_date ? { manual_scheduled_date: p.manual_scheduled_date } : {}) };
     });
     next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
       carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);

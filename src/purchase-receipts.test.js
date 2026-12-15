@@ -956,3 +956,32 @@ test('a waiting step rescheduled as a whole gives its date to received and backo
   const mixed = lotSplit([['LOT-A', 6, dateA], [undefined, 4, addDays(today(), 18)]], staff);
   assert.deepEqual(mixed.next.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-D', staff]], 'the reschedule moved the unlotted move too');
 });
+
+// Qodo round 8: the backorder's later step keeps the transfer-wide reschedule of the step it stands for, so a lot
+// changed on the remaining receipt is still due on the date staff set (Odoo keeps the same later move, whose date the
+// reschedule wrote: _prepare_move_split_vals keeps move_dest_ids, _set_scheduled_date writes move.date).
+test("a backorder's later step keeps the staff date when the remaining receipt records a different lot", () => {
+  const dateA = addDays(today(), 25);
+  const staff = addDays(today(), 45);
+  let { db, own, next } = lotSplit([['LOT-A', 10, dateA]], staff);
+  assert.equal(next.manual_scheduled_date, staff, 'the backorder step carries the reschedule marker');
+  const receipt = read(db, 'stock.picking', next.move_orig_picking_id);
+  assert.equal(receipt.picking_type, 'incoming');
+  db = write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, lot_name: 'LOT-E', quantity: m.qty })) });
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  const released = read(db, 'stock.picking', next.id);
+  assert.notEqual(own, staff);
+  assert.deepEqual(released.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-E', staff]], 'lot E is due on the date staff set, not the receipt date');
+  assert.equal(released.scheduled_date, staff, 'the released step is not due before the date staff set');
+});
+
+test('a backorder later step of a step never rescheduled carries no reschedule marker', () => {
+  const dateA = addDays(today(), 25);
+  let { db, own, next } = lotSplit([['LOT-A', 10, dateA]]);
+  assert.equal(next.manual_scheduled_date ?? null, null);
+  const receipt = read(db, 'stock.picking', next.move_orig_picking_id);
+  db = write(db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, lot_name: 'LOT-E', quantity: m.qty })) });
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  const released = read(db, 'stock.picking', next.id);
+  assert.deepEqual(released.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-E', own]], 'lot E keeps its own receipt date');
+});
