@@ -112,6 +112,8 @@ import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
 import { valuationChangeModels } from './valuation-changes.js';
 import { physicalInventoryModels } from './physical-inventory.js';
+import { locationFieldModels } from './location-fields.js';
+import { pickingTypeModels } from './picking-type.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
@@ -135,6 +137,8 @@ MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
 MODEL_MODULES.valuationChangeModels = valuationChangeModels;
 MODEL_MODULES.pickingActionModels = pickingActionModels;
 MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
+MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location (routes.js), product.category (productconfig.js)
+MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse and stock.picking (warehouse.js)
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
@@ -552,7 +556,7 @@ const allApps = [
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
-      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
+      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },

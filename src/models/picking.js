@@ -3,6 +3,7 @@ import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId } from './stock-location.js';
+import { removalOrder } from './location-strategy.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
@@ -44,7 +45,7 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   demands.sort((a, b) => Number(!!b.lot) - Number(!!a.lot));
   for (const demand of demands) {
     let left = demand.qty;
-    for (const q of quants) {
+    for (const q of removalOrder(db, productId, demand.location, quants)) {
       if ((demand.location && q.location_id !== demand.location) || (demand.lot && read(db, 'stock.lot', q.lot_id)?.name !== demand.lot)) continue;
       const take = Math.min(left, Math.max(0, q.quantity - reserved.get(q.id)));
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;

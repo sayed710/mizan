@@ -10,6 +10,7 @@ import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
 import { reservePicking, returnableQty, returnPicking, validatePicking } from './picking.js';
+import { externalLocationId } from './stock-location.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
@@ -1204,8 +1205,9 @@ export const salesModels = {
             const moves = r.order_line.flatMap((l, i) => (l.display_type ? [] : [{ product_id: l.product_id, qty: toStock(confirmed, l, Number(l.qty)), so_line: l.so_line, po_line: i, ...(l.date_planned ? { date: l.date_planned } : {}) }]));
             let next = confirmed;
             const external = (name) => {
-              let location = (next.records['stock.location'] ?? []).find((l) => l.name === name && l.usage === 'view' && (l.company_id ?? 1) === (r.company_id ?? 1));
-              if (!location) { const made = create(next, 'stock.location', { name, usage: 'view', company_id: r.company_id ?? 1 }); next = made.db; location = read(next, 'stock.location', made.id); }
+              const usage = name === 'Vendors' ? 'supplier' : 'customer';
+              let location = read(next, 'stock.location', externalLocationId(next, usage, r.company_id ?? 1));
+              if (!location) { const made = create(next, 'stock.location', { name, usage, company_id: r.company_id ?? 1 }); next = made.db; location = read(next, 'stock.location', made.id); }
               return location.id;
             };
             const source = external('Vendors');

@@ -1083,6 +1083,8 @@ export const companyModels = {
       inventory_period: { type: 'selection', label: 'Inventory Period', options: INVENTORY_PERIOD_OPTIONS },
       inventory_closing_last_date: { type: 'date', label: 'Inventory Closing Date', readonly: true, hidden: true },
       account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
+      // Odoo stock res.company._compute_scrap_location_id: the company's first inventory-loss location.
+      scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => (db.records['stock.location'] ?? []).filter((l) => l.usage === 'inventory' && (l.company_id ?? 1) === c.id).sort((a, b) => a.id - b.id)[0]?.id ?? null },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
       domestic_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Domestic Fiscal Position' },
       account_purchase_receipt_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Purchase Receipt Fiscal Position' },
