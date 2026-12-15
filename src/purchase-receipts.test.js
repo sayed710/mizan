@@ -892,7 +892,7 @@ test('splitting one order line into lots: each released and backorder move keeps
 
 // A receipt move with a lot takes a later step's date only from that lot's move there, or from a move without a lot:
 // another named lot's date never moves onto it (Qodo round 6).
-const lotSplit = (stockLots) => {
+const lotSplit = (stockLots, reschedule) => {
   let { start, db, po, goods } = setup();
   db = write(db, 'product', goods, { tracking: 'lot' });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
@@ -905,6 +905,7 @@ const lotSplit = (stockLots) => {
   db = write(db, 'stock.picking', input.id, { move_ids: [{ ...move, qty: 6, lot_name: 'LOT-C', date: own }, { ...move, qty: 4, lot_name: 'LOT-D', date: own }] });
   const [stockMove] = read(db, 'stock.picking', stock.id).move_ids;
   db = write(db, 'stock.picking', stock.id, { move_ids: stockLots.map(([lot, qty, date]) => ({ ...stockMove, qty, lot_name: lot, date })) });
+  if (reschedule) db = write(db, 'stock.picking', stock.id, { scheduled_date: reschedule });
   const before = sync(base, db);
   db = sync(before, receiveFirstLine(before, read(before, 'stock.picking', input.id)));
   const backorder = pickings(db, po).find((p) => p.backorder_id === input.id);
@@ -931,4 +932,27 @@ test('a received lot with no matching lot on the later step takes only an unlott
   assert.deepEqual(mixed.released.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-C', loose]], 'the unlotted move on the later step gives its date');
   assert.deepEqual(mixed.next.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-D', loose]]);
   assert.equal(mixed.next.scheduled_date, loose);
+});
+
+// Qodo round 7: the released step's Scheduled Date follows the moves it now holds (Odoo's _compute_scheduled_date), and
+// a step staff rescheduled as a whole gives its date to a received lot it does not list (Odoo's _set_scheduled_date).
+test("a released step is scheduled on the received lot's own date when it lists only a different lot", () => {
+  const dateA = addDays(today(), 25);
+  const { own, released } = lotSplit([['LOT-A', 10, dateA]]);
+  assert.deepEqual(released.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-C', own]]);
+  assert.equal(released.scheduled_date, own, 'the list, calendar and Late filter show the date of the move it holds');
+  assert.equal(released.manual_scheduled_date ?? null, null, 'rolling the date up from the moves is not a reschedule');
+});
+
+test('a waiting step rescheduled as a whole gives its date to received and backorder lots it does not list', () => {
+  const dateA = addDays(today(), 25);
+  const staff = addDays(today(), 45);
+  const { own, released, next } = lotSplit([['LOT-A', 10, dateA]], staff);
+  assert.notEqual(own, staff);
+  assert.deepEqual(released.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-C', staff]], 'lot C is due on the date staff set');
+  assert.equal(released.scheduled_date, staff);
+  assert.deepEqual(next.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-D', staff]], "the backorder's lot D is due on it too");
+  assert.equal(next.scheduled_date, staff, 'the backorder step is not due before the date staff set');
+  const mixed = lotSplit([['LOT-A', 6, dateA], [undefined, 4, addDays(today(), 18)]], staff);
+  assert.deepEqual(mixed.next.move_ids.map((m) => [m.lot_name, m.date]), [['LOT-D', staff]], 'the reschedule moved the unlotted move too');
 });

@@ -222,16 +222,21 @@ export const purchaseReceiptModels = {
   // Odoo's stock.picking _set_scheduled_date (the inverse of Scheduled Date): a date set on an open transfer becomes the
   // date of its moves, so a backorder made after a reschedule takes the new date rather than the purchase line's.
   // Purchase moves keep their own line dates only until the transfer itself is rescheduled. Extends warehouse.js.
+  // The date set is also kept as manual_scheduled_date, so a move that later enters the step (a received lot the step
+  // does not list) is due on it too. A write that names manual_scheduled_date itself is the internal rollup of the
+  // date from the moves (Odoo's _compute_scheduled_date, see validateWarehousePicking), not a reschedule.
   get 'stock.picking'() {
     const picking = warehouseModels['stock.picking'];
     return {
       ...picking,
+      fields: { ...picking.fields, manual_scheduled_date: { type: 'date', label: 'Rescheduled Date', hidden: true, readonly: true, copy: false } },
       prepareWrite: (db, vals, before) => {
         const own = picking.prepareWrite?.(db, vals, before) ?? { db, vals };
         const v = own.vals ?? vals;
         if (!before || !OPEN.includes(before.state) || !v?.scheduled_date || v.scheduled_date === before.scheduled_date) return own;
+        if (Object.hasOwn(v, 'manual_scheduled_date')) return own;
         const moves = v.move_ids ?? before.move_ids ?? [];
-        return { ...own, vals: { ...v, move_ids: moves.map((m) => (m.date ? { ...m, date: v.scheduled_date } : m)) } };
+        return { ...own, vals: { ...v, manual_scheduled_date: v.scheduled_date, move_ids: moves.map((m) => (m.date ? { ...m, date: v.scheduled_date } : m)) } };
       },
     };
   },

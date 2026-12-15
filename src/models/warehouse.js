@@ -196,13 +196,24 @@ export function validateWarehousePicking(db, picking, options = {}) {
     const lot = same.filter((m) => m.lot_name === l.lot_name);
     return lot.length ? lot : same.filter((m) => !m.lot_name);
   };
+  // A step staff rescheduled as a whole (manual_scheduled_date, set by the Scheduled Date inverse in purchase-receipts.js,
+  // Odoo's _set_scheduled_date) has every move due on that date, so a move with no own match there takes it too: a lot
+  // mismatch only stops another lot's move date from moving onto it, never the transfer-wide date.
   const ownDate = (step, l) => {
     const own = ownMoves(step, l);
-    if (!own.length) return { ...l };
+    if (!own.length) return step.manual_scheduled_date ? { ...l, date: step.manual_scheduled_date } : { ...l };
     const { date: _previous, ...move } = l;
     return own[0].date && own.every((m) => m.date === own[0].date) ? { ...move, date: own[0].date } : move;
   };
-  if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map((l) => ownDate(suffix[0], l)) });
+  if (suffix.length) {
+    // The released step is then due on its earliest move (Odoo's _compute_scheduled_date), an undated move on the step's
+    // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
+    const step = suffix[0];
+    const move_ids = done.map((l) => ownDate(step, l));
+    const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
+    next = write(next, 'stock.picking', step.id, { state: 'ready', move_ids,
+      ...(due && due !== step.scheduled_date ? { scheduled_date: due, manual_scheduled_date: step.manual_scheduled_date ?? null } : {}) });
+  }
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,
