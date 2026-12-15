@@ -11,7 +11,7 @@ import { models } from './registry.js';
 import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED_MODELS } from './orm.js';
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
-import { cleanFavorites, cleanMessage, cleanRecord } from './validate.js';
+import { cleanFavorites, cleanMessage, cleanRecord, cleanValue } from './validate.js';
 import { scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
 import { authorityDeleteRules, authorityRules } from './models/authority.js';
 import { commercialPartnerId, total } from './models/common.js';
@@ -28,6 +28,7 @@ import { assetStepCents, partialBookingDate, partialDepreciationCents, partialLi
 import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingRefs, isDocumentNumberLine, taxClosingSpec } from './models/finance.js';
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
+import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
   dropMissingStoredLinks,
@@ -304,7 +305,10 @@ export function diffDb(prev, next) {
     for (const r of changed) {
       const b = before.get(r.id);
       if (!b) continue;
-      const fields = [...new Set([...Object.keys(b), ...Object.keys(r)])].filter((k) => persisted(model, k) && same(b[k]) !== same(r[k]));
+      // A model may pin fields an edit depends on without changing them (a purchase confirmation pins its lines).
+      const pinned = models[model]?.syncPinnedFields?.(b, r) ?? [];
+      // Pinned fields are compared even when neither snapshot has them, so a link added by someone else conflicts too.
+      const fields = [...new Set([...Object.keys(b), ...Object.keys(r), ...pinned])].filter((k) => persisted(model, k) && (pinned.includes(k) || same(b[k]) !== same(r[k])));
       (bases[model] ??= {})[r.id] = Object.fromEntries(fields.map((k) => [k, b[k] ?? null]));
     }
     if (removed.length) deletes[model] = removed;
@@ -340,7 +344,8 @@ function danglingLink(records, upserts, stored) {
     if (model === 'account.move.line' && typeof id === 'string') {
       return (records['account.move'] ?? []).some((move) => (move.invoice_line_ids ?? []).some((line) => line.line_id === id));
     }
-    if (!ids.has(model)) ids.set(model, new Set((records[model] ?? []).map((r) => r.id)));
+    // A model listed from other records (purchase.order.line from the orders' lines) is checked against that list.
+    if (!ids.has(model)) ids.set(model, new Set((typeof models[model].records === 'function' ? models[model].records({ records }) : records[model] ?? []).map((r) => r.id)));
     return ids.get(model).has(id);
   };
   const before = (model, id) => (stored[model] ?? []).find((r) => r.id === id);
@@ -502,20 +507,77 @@ export const ID_WINDOW = 1_000_000;
  * the edit started from. Without a base the record is taken as sent, preserving omitted fields on locked records.
  */
 function merge(model, stored, raw, base, visibleStored = stored) {
+  const keyOf = (k) => models[model].fields?.[k]?.mergeKey;
   if (!base || typeof base !== 'object' || Array.isArray(base)) {
+    // A create (or an edit without a base) may not bring two rows for one key of a `mergeKey` array.
+    for (const k of Object.keys(raw)) if (keyOf(k)) refuseDuplicateKeys(keyOf(k), keyedRows(model, k, raw[k]), stored?.[k], `${model}.${k}`);
     // Legacy partial updates must not erase the state or content of a locked record.
     return stored && models[model].form?.lockedWhen?.(stored) ? { ...stored, ...raw } : raw;
   }
   const label = models[model].label ?? model;
   if (!stored) throw new ConflictError(`${label} #${raw.id} was deleted by someone else; reload and try again`);
-  const stale = Object.keys(base).find((k) => same(visibleStored[k]) !== same(base[k]));
-  if (stale) throw new ConflictError(`${label} #${raw.id} was changed by someone else (${stale}); your edit was not saved, reload and try again`);
+  const conflict = (k) => new ConflictError(`${label} #${raw.id} was changed by someone else (${k}); your edit was not saved, reload and try again`);
+  // `mergeKey` arrays (one row per company) are merged row by row: only the rows this edit changed must be unchanged.
+  const stale = Object.keys(base).find((k) => !keyOf(k) && same(visibleStored[k]) !== same(base[k]));
+  if (stale) throw conflict(stale);
   const out = { ...stored };
   for (const k of Object.keys(base)) {
-    if (k in raw) out[k] = raw[k];
+    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], keyedRows(model, k, base[k]), k in raw ? keyedRows(model, k, raw[k]) : [], () => conflict(k), `${model}.${k}`);
+    else if (k in raw) out[k] = raw[k];
     else delete out[k];
   }
   return out;
+}
+
+/**
+ * Rows the edit added, changed or removed (by `keyOf`) replace the stored ones; a row someone else changed meanwhile
+ * conflicts. An edit with two rows for one key is refused. When older data holds two rows for one key, the first is
+ * kept, as the model reads the first (vendorPurchaseCurrency), so an edit of another key cannot change its value.
+ */
+function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict, where) {
+  refuseDuplicateKeys(keyOf, raw, base, where);
+  const index = (rows) => {
+    const out = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) if (!out.has(keyOf(row))) out.set(keyOf(row), row);
+    return out;
+  };
+  const [before, after, current] = [index(base), index(raw), index(visibleStored)];
+  const changed = [...new Set([...before.keys(), ...after.keys()])].filter((key) => same(before.get(key)) !== same(after.get(key)));
+  if (changed.some((key) => same(current.get(key)) !== same(before.get(key)))) throw conflict();
+  const out = index(stored);
+  for (const key of changed) {
+    if (after.has(key)) out.set(key, after.get(key));
+    else out.delete(key);
+  }
+  return [...out.values()];
+}
+/**
+ * A client-sent `mergeKey` array, checked like the saved field (an array of plain rows within the row limit) before
+ * it is indexed: an omitted or empty value is the explicit clear `cleanValue` allows, anything else is refused, so a
+ * malformed value can never be read as "every row removed".
+ */
+function keyedRows(model, k, value) {
+  const cleaned = cleanValue(models[model].fields[k], value, `${model}.${k}`);
+  return cleaned ? value : [];
+}
+/** Rows by key, in one pass. */
+function groupByKey(keyOf, rows) {
+  const out = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = keyOf(row);
+    if (out.has(key)) out.get(key).push(row);
+    else out.set(key, [row]);
+  }
+  return out;
+}
+/** Refuses `rows` holding two rows for one key, unless those rows came unchanged from `prior` (older stored data). */
+function refuseDuplicateKeys(keyOf, rows, prior, where) {
+  let priorGroups;
+  for (const [key, group] of groupByKey(keyOf, rows)) {
+    if (group.length < 2) continue;
+    priorGroups ??= groupByKey(keyOf, prior);
+    if (same(group) !== same(priorGroups.get(key) ?? [])) throw new Error(`Invalid value for ${where}: only one row per company is allowed`);
+  }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
 const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
@@ -1239,7 +1301,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   const stored = (model, id) => (db.records[model] ?? []).find((r) => r.id === id) ?? null;
   const effectiveReadable = readable ?? allowed ?? null;
-  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
+  // `deleting`: the ids this save deletes, so a guard can accept the cleanup a delete makes (locks.js, agreement links).
+  const baseCtx = { isAdmin, login, name: author, companies, allowed, readable: effectiveReadable, apps, uninstalled, originalDb: db, deleting: d.deletes ?? {}, ...(invoicePdfToken ? { invoicePdfToken } : {}) };
   const preSeen = { ...db, records };
   for (let i = 0; i < changed.length; i += 1) {
     const [model] = changed[i];
@@ -1590,6 +1653,16 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       stagedSeq = nextDb.seq;
       seen.records = records;
     }
+    // A vendor's purchase currency moves its pricelist rows on the server too, as the ORM write does (rows the
+    // client already sent with the new currency are left as they are).
+    if (model === 'res.partner' && rec.purchase_currency_lines !== before?.purchase_currency_lines) {
+      const nextDb = propagatePurchaseCurrency({ ...db, records, seq: stagedSeq }, rec, before);
+      if (nextDb.records !== records) {
+        growth += json(nextDb.records['product.supplierinfo']) - json(records['product.supplierinfo']);
+        records = nextDb.records;
+        seen.records = records;
+      }
+    }
     if (model === 'res.company' && !before && !uninstalled?.has('account.followup.level') && !uninstalled?.has('mail.template')) {
       const nextDb = ensureFollowUpLevels({ ...db, records, seq: stagedSeq }, rec.id);
       if (nextDb.records !== records) {
@@ -1827,6 +1900,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
         }
       })(),
       ...(typeof s.group_warning_purchase === 'boolean' ? { group_warning_purchase: s.group_warning_purchase } : {}),
+      ...(typeof s.group_send_reminder === 'boolean' ? { group_send_reminder: s.group_send_reminder } : {}),
       companies: Array.isArray(s.companies)
         ? s.companies.filter((c) => c && Number.isInteger(c.id) && c.id > 0 && typeof c.name === 'string').slice(0, 20)
           .map((c) => ({ id: c.id, name: c.name.slice(0, 200), currency: /^[A-Z]{3}$/.test(c.currency ?? '') ? c.currency : 'USD' }))

@@ -890,6 +890,10 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
             <input id="group_warning_purchase" type="checkbox" checked={db.settings?.group_warning_purchase === true} disabled={readOnly}
               onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_warning_purchase: checked })); }} />
           </SettingRow>
+          <SettingRow id="group_send_reminder" label="Receipt Reminder" description="Keep receipt reminder preferences on vendors and purchase orders.">
+            <input id="group_send_reminder" type="checkbox" checked={db.settings?.group_send_reminder !== false} disabled={readOnly}
+              onChange={(e) => { const { checked } = e.target; commit(updateSettings(getDb(), { group_send_reminder: checked })); }} />
+          </SettingRow>
         </div>
       )}
 
@@ -1327,10 +1331,44 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   );
 }
 
-export function Settings() {
+/** Purchase settings kept on the company, as Odoo's res.config.settings shows them: approval levels and locking. */
+function PurchaseSection({ company, readOnly, onWriteCompany }) {
+  const fields = models['res.company']?.fields ?? {};
+  if (!fields.po_double_validation || !fields.po_lock) return null;
+  const twoStep = company?.po_double_validation === 'two_step';
+  return (
+    <section className="settings-purchase" aria-label={t('Purchase')}>
+      <h2>{t('Purchase')}</h2>
+      <div className="settings-block" data-block="purchase_orders">
+        <h3>{t('Orders')}</h3>
+        <SettingRow id="po_order_approval" label="Purchase Order Approval" description="Request managers to approve orders above a minimum amount">
+          <input id="po_order_approval" type="checkbox" checked={twoStep} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ po_double_validation: e.target.checked ? 'two_step' : 'one_step' })} />
+        </SettingRow>
+        {twoStep && (
+          <SettingRow id="po_double_validation_amount" label="Minimum Amount" description="Minimum amount for which a double validation is required">
+            <input id="po_double_validation_amount" type="number" min="0" step="any" disabled={readOnly || !company}
+              value={company?.po_double_validation_amount ?? 5000}
+              onChange={(e) => onWriteCompany({ po_double_validation_amount: e.target.value === '' ? 0 : Number(e.target.value) })} />
+          </SettingRow>
+        )}
+        <SettingRow id="lock_confirmed_po" label="Lock Confirmed Orders" description="Automatically lock confirmed orders to prevent editing">
+          <input id="lock_confirmed_po" type="checkbox" checked={company?.po_lock === 'lock'} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ po_lock: e.target.checked ? 'lock' : 'edit' })} />
+        </SettingRow>
+      </div>
+    </section>
+  );
+}
+
+export function Settings({ leaf } = {}) {
   const db = useDb();
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
+  // An app's Configuration > Settings entry opens the shared page at that app's block (e.g. Purchase: vendor bills).
+  useEffect(() => {
+    if (leaf?.block) document.querySelector(`.settings-block[data-block="${leaf.block}"]`)?.scrollIntoView?.({ block: 'start' });
+  }, [leaf?.block]);
   const company = (db.records['res.company'] ?? []).find((c) => c.id === currentCompany(db).id);
   const total = Object.values(db.records).reduce((s, recs) => s + recs.length, 0);
   // The server keeps company-wide settings for administrators; others see them read-only instead of edits that vanish.
@@ -1450,6 +1488,7 @@ export function Settings() {
           </div>
         </div>
         <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} onEnsureTransferAccount={provisionTransferAccount} />
+        <PurchaseSection company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
         <h3>{t('Data')}</h3>
         <p className="muted">{t('Records stored')}: {total}</p>
         <div className="row">

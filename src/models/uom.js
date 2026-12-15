@@ -23,6 +23,17 @@ function pair(db, fromId, toId) {
   return { from, to };
 }
 
+/**
+ * Whether a quantity can be converted between two units: none given, the same unit, or two existing units of one
+ * category (convert throws otherwise). Lets a caller skip a stored row whose unit cannot measure the product.
+ */
+export function unitsCompatible(db, fromUomId, toUomId) {
+  if (!fromUomId || !toUomId || fromUomId === toUomId) return true;
+  const from = read(db, 'uom.uom', fromUomId);
+  const to = read(db, 'uom.uom', toUomId);
+  return !!from && !!to && from.category_id === to.category_id;
+}
+
 /** Convert quantity; UP (away from zero), not HALF-UP, matches product quantity rounding. */
 export function convert(db, qty, fromUomId, toUomId, { round = true } = {}) {
   const { from, to } = pair(db, fromUomId, toUomId);

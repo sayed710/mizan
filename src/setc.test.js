@@ -191,8 +191,8 @@ test('migration 27 copies global three_way_matching and audit_trail to all compa
   assert.equal(read(legacyDb, 'res.company', compBId).audit_trail ?? null, null);
 
   const migrated = migrate(legacyDb);
-  assert.equal(SCHEMA_VERSION, 108);
-  assert.equal(migrated.schema_version, 108);
+  assert.equal(SCHEMA_VERSION, 110);
+  assert.equal(migrated.schema_version, 110);
 
   // Keys deleted from settings
   assert.equal('three_way_matching' in migrated.settings, false);

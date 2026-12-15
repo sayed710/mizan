@@ -105,7 +105,10 @@ function withComputed(model, vals, db) {
   return out;
 }
 
-const isFieldAdminLocked = (field) => Boolean(field?.adminOnly && isServer() && !getUser()?.isAdmin);
+// `writeRequires`: the field writes records of another model too, so it is read-only for a user who may not edit
+// that model (canEditPropertyDefinitions is the generic "may this user edit this model" check).
+const isFieldAdminLocked = (field) => Boolean((field?.adminOnly && isServer() && !getUser()?.isAdmin)
+  || (field?.writeRequires && !canEditPropertyDefinitions(getUser(), field.writeRequires, { server: isServer() })));
 
 function Field({ db, model, name, label: labelOverride, value, onChange, readonly, record, isNew = false, stored = null, canEditParent = false, onSaveDefinitions = null, readableModels = null }) {
   const field = models[model].fields[name];

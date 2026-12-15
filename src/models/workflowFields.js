@@ -57,6 +57,7 @@ const FIELDS = {
   'pos.session': { config_id: m2o('pos.config', 'Point of Sale') },
   product: { qty_rented: hidden('float', 'Quantity Rented') }, // extra.js: rented stock stays in valuation
   'project.project': { last_update_status: hidden('selection', 'Last Update Status', { options: [['on_track', 'On Track'], ['at_risk', 'At Risk'], ['off_track', 'Off Track'], ['on_hold', 'On Hold'], ['done', 'Done']] }) },
+  'purchase.order': { currency_id: m2o('res.currency', 'Currency') }, // billcontrol.js: bills keep the order currency
   'purchase.requisition': { partner_id: m2o('res.partner', 'Partner') },
   'res.partner': { supplier_rank: hidden('integer', 'Supplier Rank') },
   'sale.order': {
@@ -85,7 +86,8 @@ const LINE_FIELDS = {
   'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule') } },
   'repair.order': { operations: { tax: hidden('float', 'Tax %') } },
   'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense') } },
-  'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number') } },
+  // date: a purchase move's planned date (its line's expected arrival), which schedules its backorder (purchase-receipts.js).
+  'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number'), date: hidden('date', 'Scheduled Date') } },
 };
 
 /**

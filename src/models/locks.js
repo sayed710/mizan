@@ -83,8 +83,19 @@ export function withLocks(models) {
           && before.state === 'posted' && r.state === 'draft'
           && ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(before.move_type)
           && (r.line_ids ?? []).length === 0;
-        const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f)
-          && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset)));
+        // A field the form leaves editable on the locked record (form.unlockedFields) is not refused here either.
+        const unlocked = typeof model.form.unlockedFields === 'function' ? model.form.unlockedFields(before, db) ?? [] : model.form.unlockedFields ?? [];
+        // Deleting a purchase agreement sets its quotations' link to null (Odoo: requisition_id has no ondelete), confirmed
+        // and cancelled ones included; that clear is accepted on a locked quotation only when this same save deletes the
+        // agreement it pointed at (the delete itself is still checked: company, state, rights). The agreement must exist in
+        // the stored database: asking to delete an id that is already gone deletes nothing, so it cannot clear a stale link.
+        const deletedAgreements = ctx?.deleting?.['purchase.requisition'];
+        const isAgreementUnlink = name === 'purchase.order' && before.requisition_id != null && (r.requisition_id ?? null) === null
+          && Array.isArray(deletedAgreements) && deletedAgreements.includes(before.requisition_id)
+          && (ctx?.originalDb?.records?.['purchase.requisition'] ?? []).some((x) => x.id === before.requisition_id);
+        const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f) && !unlocked.includes(f)
+          && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset))
+          && !(isAgreementUnlink && f === 'requisition_id'));
         const changed = fields.filter((f) => !same(model.fields[f], before[f], r[f]));
         if (name === 'sign.request' && before.state !== 'sent') {
           for (const f of ['signature', 'sign_date', 'signer_ids', 'field_values']) {

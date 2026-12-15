@@ -11,7 +11,7 @@ const MAX_SLICES = SERIES.length - 1;
 export const measuresOf = (model) => [
   ['__count', 'Count'],
   ...Object.entries(models[model]?.fields ?? {})
-    .filter(([, f]) => ['monetary', 'float'].includes(f.type) && !f.hidden && f.groupOperator !== false && f.groupOperator !== null && f.groupOperator !== 'none' && f.measure !== false)
+    .filter(([, f]) => (['monetary', 'float'].includes(f.type) || (f.type === 'integer' && f.measure === true)) && !f.hidden && f.groupOperator !== false && f.groupOperator !== null && f.groupOperator !== 'none' && f.measure !== false)
     .map(([k, f]) => [k, f.label]),
 ];
 
@@ -94,8 +94,14 @@ const barPath = (x0, y0, w, h) => {
 };
 const truncate = (s, n) => (s.length > n ? s.slice(0, Math.max(3, n - 1)) + '…' : s);
 
-function Pie({ data, fmt }) {
+export function Pie({ data, fmt, complete = false }) {
   const [hover, setHover] = useState(null);
+  // `complete`: the measure needs every row (unavailableIfNull). A group whose value is unavailable would silently
+  // drop out of the denominator and the other slices would still add up to 100%, so no shares are drawn; the
+  // values stay in the data table.
+  if (complete && data.some((d) => d.value == null)) {
+    return <p className="muted pie-unavailable" role="status">{t('Shares cannot be shown: some groups have no available value. Use the data table to see each group.')}</p>;
+  }
   const sorted = [...data].filter((d) => d.value > 0).sort((a, b) => b.value - a.value);
   const slices = sorted.length > MAX_SLICES + 1
     ? [...sorted.slice(0, MAX_SLICES), { label: t('Other'), value: sorted.slice(MAX_SLICES).reduce((s, d) => s + d.value, 0) }]
@@ -162,7 +168,7 @@ export function Graph({ db, model, records, groupBy, onPickGroup, data: external
         <button type="button" className="link" onClick={() => setShowTable(!showTable)}>{t(showTable ? 'Hide data table' : 'Show data table')}</button>
       </div>
       {kind === 'pie'
-        ? <Pie data={data} fmt={fmt} />
+        ? <Pie data={data} fmt={fmt} complete={Boolean(model && models[model]?.fields?.[measure]?.unavailableIfNull)} />
         : <Cartesian data={data} kind={kind} fmt={fmt} onPick={by ? (d) => onPickGroup?.(by, d.key) : undefined} />}
       {showTable && (
         <table className="list data-table">

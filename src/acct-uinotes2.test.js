@@ -153,7 +153,7 @@ test('UINOTES2 migration 108: older purchase lines get their unit and done moves
     },
   };
   const upgraded = migrate(legacy);
-  assert.equal(upgraded.schema_version, 108);
+  assert.equal(upgraded.schema_version, 110);
   assert.ok(upgraded.records['purchase.order'].every((po) => po.order_line.every((l) => l.uom_id)));
   const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
   assert.ok(done.length > 0);
@@ -523,7 +523,9 @@ test('a quantity set by hand is ordered and priced as set, never at a larger ven
   const tier = create(expired.db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, min_qty: 2, uom_id: unitId(db, 'Dozens'), price: 12 });
   const op = rule(tier.db, product.id, { qty_to_order_manual: 5 });
   const next = orderOrderpoints(op.db, [op.id]);
-  assert.deepEqual(search(next, 'purchase.order').filter((p) => p.order_line.some((l) => l.product_id === product.id)), []);
+  // As Odoo: the vendor is found without its minimum, but no vendor line prices five units, so the RFQ is priced 0.
+  const five = search(next, 'purchase.order').filter((p) => p.order_line.some((l) => l.product_id === product.id));
+  assert.deepEqual(five.map((p) => [p.partner_id, p.order_line.map((l) => [l.qty, l.price_unit])]), [[3, [[5, 0]]]]);
   // At a quantity the current tier reaches, it prices the order.
   const enough = orderOrderpoints(write(op.db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 24 }), [op.id]);
   const rfq = search(enough, 'purchase.order').find((p) => p.order_line.some((l) => l.product_id === product.id));

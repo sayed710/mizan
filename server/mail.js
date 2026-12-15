@@ -17,7 +17,9 @@ import { generateInvoicePdf, invoicePdfFingerprint } from './invoicePdf.js';
 import { buildReportTable } from './reportTables.js';
 import { renderReportPdf } from './reportPdf.js';
 
-const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent' }, 'account.move': {}, 'audit.report': {} };
+// A resent RFQ is written as sent again, as the Send RFQ button does, so its pending prices are retried (or the send
+// refused) before the mail is rendered (purchase-order-lines.js prepareWrite).
+const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent', sent: 'sent' }, 'account.move': {}, 'audit.report': {} };
 
 const docCurrency = (db, rec) => {
   const company = read(db, 'res.company', rec.company_id ?? 1);
@@ -530,17 +532,19 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
   if (!partner || !visibleTo(effectiveCompanies, 'res.partner', partner, db) || !partner.email) {
     return { status: 400, body: { error: 'The customer has no email address' } };
   }
-  const email = { to: partner.email, ...documentEmail(db, model, rec, company) };
   const nextState = DOCUMENTS[model][rec.state];
-  let next = nextState ? write(db, model, rec.id, { state: nextState }) : db;
-  if (model === 'account.move' && rec.state === 'posted') next = write(next, model, rec.id, { is_move_sent: true });
-  next = postNote(next, model, rec.id, `Sent by email to ${partner.email}`);
   let validated;
   try {
+    // The state write can change the document (an RFQ's pending prices are repriced) or refuse it, so it runs first
+    // and the mail is rendered from the stored result.
+    let next = nextState ? write(db, model, rec.id, { state: nextState }) : db;
+    if (model === 'account.move' && rec.state === 'posted') next = write(next, model, rec.id, { is_move_sent: true });
+    next = postNote(next, model, rec.id, `Sent by email to ${partner.email}`);
     validated = applyDiff(db, diffDb(db, next), effectiveWriteOpts);
   } catch (err) {
     return preSmtpTransitionError(err);
   }
+  const email = { to: partner.email, ...documentEmail(validated, model, read(validated, model, rec.id), company) };
   await sendMail(cfg, email);
   return { status: 200, body: { ok: true }, db: validated };
 }

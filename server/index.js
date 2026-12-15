@@ -16,6 +16,7 @@ import { backupSummary, checkBackup } from '../src/backup.js';
 import { auditEntries } from '../src/audit.js';
 import { backfillAuditOwnership } from './audit-ownership.js';
 import { scopeAuditRows } from '../src/companyView.js';
+import { OPTIONAL_COMPANY_MODELS, sharedCompanyValue } from '../src/company-visibility.js';
 import { partnerAuditMeta } from '../src/models/auditRules.js';
 import { installCustomFields } from '../src/models/studio.js';
 import { claimWriter, loadRepaired, openStorage } from './storage.js';
@@ -259,6 +260,7 @@ if (!sql.prepare('PRAGMA table_info(idempotency)').all().some((c) => c.name === 
 if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_id')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_id INTEGER');
 if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'audited')) sql.exec('ALTER TABLE audit_log ADD COLUMN audited INTEGER');
 if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'company_ids')) sql.exec('ALTER TABLE audit_log ADD COLUMN company_ids TEXT');
+if (!sql.prepare('PRAGMA table_info(audit_log)').all().some((c) => c.name === 'shared')) sql.exec('ALTER TABLE audit_log ADD COLUMN shared INTEGER');
 const blobs = openBlobs(sql, { beforeWrite: ownLease });
 let db = loadRepaired(storage, (loaded) => repairSeq(migrate(loaded)));
 backfillAuditOwnership(sql, db, ownLease);
@@ -269,7 +271,7 @@ backfillAuditOwnership(sql, db, ownLease);
 /** Persist and adopt a new database state; `full` rewrites everything (reset, first start). */
 let revision = 0;
 const startedAt = Date.now().toString(36);
-const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id, audited, company_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+const logChange = sql.prepare('INSERT INTO audit_log (at, actor, model, res_id, action, changes, company_id, audited, company_ids, shared) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
 /**
  * Store `next` and log, with server time and who did it, every record it creates, changes or deletes. The log is
  * append-only: nothing in the app updates or deletes its rows. A full replace (restore, reset) is logged as one row.
@@ -289,10 +291,14 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
       const record = source.records?.[model]?.find((r) => r.id === e.res_id);
       const recCompany = record ? (model === 'res.company' ? record.id : record.company_id) : null;
       const partnerAudit = e.model === 'res.partner' ? partnerAuditMeta(db, e.res_id, next) : null;
-      const companyId = e.company_id ?? partnerAudit?.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
+      // A vendor price line without a company is shared by every company (Odoo's product_supplierinfo_comp_rule): its
+      // history stays unstamped and follows the line's visibility, unless the change moves it from an owning company. Such
+      // a row is marked shared, so once the line is deleted its history (deletion included) stays visible to every company.
+      const sharedLine = record && OPTIONAL_COMPANY_MODELS.has(model) && sharedCompanyValue(record.company_id);
+      const companyId = e.company_id ?? partnerAudit?.company_id ?? (sharedLine ? (Number(e.changes?.company_id?.[0]) || null) : (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null)));
       const audited = partnerAudit?.audited ? 1 : null;
       const companyIds = partnerAudit?.company_ids?.length ? JSON.stringify(partnerAudit.company_ids) : null;
-      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId, audited, companyIds);
+      logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId, audited, companyIds, sharedLine && !companyId ? 1 : null);
     }
   });
   epoch = nextEpoch;
@@ -305,7 +311,7 @@ const withAudit = (actor, model, resId, action, changes, step) => {
   try {
     ownLease();
     const out = step();
-    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null, null, null);
+    if (out?.changes !== 0) logChange.run(new Date().toISOString(), actor, model, typeof resId === 'function' ? resId(out) : resId ?? 0, action, JSON.stringify(changes), null, null, null, null);
     sql.exec('COMMIT');
     return out;
   } catch (e) {
@@ -468,13 +474,13 @@ const menuModelsFor = (u) => (u.isAdmin || !u.apps?.length ? null : menuModelsFo
 const readableFor = (u) => (u.isAdmin || !u.apps?.length ? null : modelsForApps(u.apps));
 /** Company ids a user may work in (null = all). */
 const companiesFor = (u) => (u.companies ? new Set(u.companies) : null);
-sql.function('audit_visible', (companyId, model, id, changes, grants, companyIds) => {
+sql.function('audit_visible', (companyId, model, id, changes, grants, companyIds, shared) => {
   if (grants === null) return 1;
   let parsedCompanyIds = null;
   if (companyIds) {
     try { parsedCompanyIds = JSON.parse(companyIds); } catch { /* ignore */ }
   }
-  const row = { company_id: companyId, ...(Array.isArray(parsedCompanyIds) ? { company_ids: parsedCompanyIds } : {}), model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id };
+  const row = { company_id: companyId, ...(Array.isArray(parsedCompanyIds) ? { company_ids: parsedCompanyIds } : {}), model: model === 'mail.message' ? JSON.parse(changes).thread?.[0] : model, res_id: id, ...(shared === 1 ? { shared: true } : {}) };
   return scopeAuditRows({ ...db, settings: { ...db.settings, allowed_company_ids: JSON.parse(grants) } }, [row]).length;
 });
 /**
@@ -1257,7 +1263,7 @@ async function api(req, res, path) {
       conditions.push(`(${subConds.join(' OR ')})`);
       params.push(...subParams);
     }
-    conditions.push('audit_visible(company_id, model, res_id, changes, ?, company_ids) = 1');
+    conditions.push('audit_visible(company_id, model, res_id, changes, ?, company_ids, shared) = 1');
     params.push(selected === null ? null : JSON.stringify(selected));
 
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';

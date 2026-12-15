@@ -6,7 +6,7 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
-import { recordReadableBy, visibleTo } from './company-visibility.js';
+import { OPTIONAL_COMPANY_MODELS, recordReadableBy, visibleTo } from './company-visibility.js';
 import {
   finalizeWriteProperties,
   onchangePropertiesForParent,
@@ -34,10 +34,22 @@ export const SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.ca
 let activeCompany = null; // null = no filtering (server, tests)
 export const setActiveCompany = (id) => { activeCompany = Number(id) || null; };
 export const getActiveCompany = () => activeCompany;
+// Company that company-dependent (Odoo company_dependent) fields are read and written for when it is not the active
+// company: a REST call runs as its caller's selected company without filtering records by it.
+let propertyCompany = null;
+/** Run `fn` with company-dependent fields read and written for `companyId` (Odoo's env.company). */
+export function withPropertyCompany(companyId, fn) {
+  const previous = propertyCompany;
+  propertyCompany = Number(companyId) || null;
+  try { return fn(); } finally { propertyCompany = previous; }
+}
+/** The company company-dependent fields belong to in this call, or null to use the database's current company. */
+export const getPropertyCompany = () => propertyCompany ?? activeCompany;
 let activeAudit = null; // audit return ID in context for account.account.audit_status
 export const setActiveAudit = (id) => { activeAudit = Number(id) || null; };
 export const getActiveAudit = () => activeAudit;
-const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (r.company_id ?? 1) === activeCompany;
+// A record of an optional-company model without a company (product.supplierinfo) is shared by every company.
+const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (OPTIONAL_COMPANY_MODELS.has(model) && !r.company_id) || (r.company_id ?? 1) === activeCompany;
 
 const computedFieldsCache = new WeakMap();
 const getComputedFields = (fields) => {
@@ -734,7 +746,17 @@ export function groupRecords(db, model, records, name, context = {}) {
 export function aggregate(records, measure, model = null) {
   if (measure === '__count') return records.length;
   if (model && (models[model]?.fields?.[measure]?.groupOperator === false || models[model]?.fields?.[measure]?.measure === false)) return null;
+  // `unavailableIfNull` (true, or the name of the field to check): one unavailable row makes the group unavailable.
+  const guard = model ? models[model]?.fields?.[measure]?.unavailableIfNull : null;
+  if (guard && records.some((r) => r[guard === true ? measure : guard] == null)) return null;
   if (model && models[model]?.fields?.[measure]?.groupOperator === 'avg') {
+    // `avgWeight`: weight each value by another numeric field (e.g. an average cost by ordered quantity).
+    const weight = models[model].fields[measure].avgWeight;
+    if (weight) {
+      const rows = records.filter((r) => r[measure] != null && r[measure] !== '' && Number.isFinite(Number(r[measure])));
+      const total = rows.reduce((s, r) => s + (Number(r[weight]) || 0), 0);
+      return total ? rows.reduce((s, r) => s + Number(r[measure]) * (Number(r[weight]) || 0), 0) / total : null;
+    }
     const values = records
       .map((r) => r[measure])
       .filter((v) => v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)));
@@ -749,6 +771,12 @@ export function applyFilters(model, records, activeIds, db = null, filterGroups 
     .map((g) => g.filter((f) => activeIds.includes(f.id)))
     .filter((g) => g.length);
   return records.filter((r) => groups.every((g) => g.some((f) => f.fn(r, db))));
+}
+
+/** The active filter ids by group, in the groups' order; ids no group declares (an old favourite) come last, one each. */
+export function activeFilterGroups(filterGroups, activeIds) {
+  const known = filterGroups.map((g) => g.filter((f) => activeIds.includes(f.id)).map((f) => f.id)).filter((g) => g.length);
+  return [...known, ...activeIds.filter((id) => !known.flat().includes(id)).map((id) => [id])];
 }
 
 /** Whether more than one active company exists (company records, else the settings list). */
