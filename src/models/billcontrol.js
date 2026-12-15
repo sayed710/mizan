@@ -1,8 +1,9 @@
 import { billLineOf, billPolicy, purchaseLineId } from './purchase-links.js';
 import { create, read, search, write } from '../orm.js';
-import { addDays, subtotal, today } from './common.js';
+import { addDays, amounts, subtotal, today } from './common.js';
+import { conversionRate } from './currency.js';
 import { dueDate } from './terms.js';
-import { invoiceCurrencyRate, resolveDocumentJournal } from './ledger.js';
+import { invoiceCurrencyRate, invoiceLineOriginalAccount, resolveDocumentJournal } from './ledger.js';
 import { purchasePlusModels } from './purchaseplus.js';
 import { stockAccount, valuationModels } from './valuation.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
@@ -24,14 +25,38 @@ const orderFor = (db, bill) => {
 const previousBills = (db, bill, po) => (db.records['account.move'] ?? []).filter((m) => m.id !== bill.id && m.move_type === 'in_invoice'
   // Only bills of this order are validated: an unrelated historical bill must not block it (Qodo 28).
   && m.state === 'posted' && m.purchase_id === po.id && orderFor(db, m)?.id === po.id);
-const totalQty = (lines, id) => lines.filter((l) => l.product_id === id).reduce((s, l) => s + number(l.qty), 0);
+const totalQty = (lines, id) => lines.filter((l) => l.product_id === id && !l.is_downpayment).reduce((s, l) => s + number(l.qty), 0);
 
 /** Return each PO line's quantities eligible for billing under its product policy. */
 export function billableLines(db, poId) {
   const po = read(db, 'purchase.order', poId);
   if (!po) throw new Error('Purchase order not found');
-  return (po.order_line ?? []).map((l) => quantities(l, billPolicy(read(db, 'product', l.product_id))));
+  const rows = (po.order_line ?? []).map((l) => quantities(l, billPolicy(read(db, 'product', l.product_id))));
+  const totalOf = (pick) => amounts(po.order_line.map((l, i) => ({ ...l, qty: pick(l, rows[i]) })).filter((l) => l.qty)).total;
+  const billed = po.order_line?.some((l) => l.is_downpayment && Number(l.qty_invoiced) > 0)
+    ? totalOf((l, row) => (l.is_downpayment ? Math.max(0, row.billed) : 0)) : 0;
+  if (!(billed > 0)) return rows;
+  // Down payments come off the next bill (Odoo bills their quantity 0 less what was invoiced), never beyond its total:
+  // the rest waits for the following bill, so a small partial bill stays a bill that can be posted.
+  const share = Math.min(1, totalOf((l, row) => (l.is_downpayment ? 0 : row.toBill)) / billed);
+  return rows.map((row, i) => (po.order_line[i].is_downpayment && row.billed > 0
+    ? { ...row, toBill: -row.billed * share, account_id: downPaymentAccount(db, po, po.order_line[i]) } : row));
 }
+
+/** The account the down payment was billed to, so its deduction clears the same account. */
+function downPaymentAccount(db, po, line) {
+  for (const bill of db.records['account.move'] ?? []) {
+    if (bill.move_type !== 'in_invoice' || bill.state === 'cancel') continue;
+    const source = (bill.invoice_line_ids ?? []).find((l) => Number(l.qty) > 0 && purchaseLineId(db, l, po.id) === line.id);
+    if (source) return source.account_id ?? invoiceLineOriginalAccount(db, bill, source, resolveDocumentJournal(db, bill)).account ?? null;
+  }
+  return null;
+}
+
+/** The order's lines to bill now, as bill lines; a down payment already billed comes as a negative quantity. */
+export const orderBillLines = (db, po, eligible = billableLines(db, po.id)) => (po.order_line ?? [])
+  .map((l, i) => ({ ...billLineOf(l), ...(eligible[i].account_id ? { account_id: eligible[i].account_id } : {}), qty: eligible[i].toBill }))
+  .filter((l) => l.qty);
 
 const status = (r, db) => {
   if (r.state !== 'purchase' || !r.order_line?.length) return 'no';
@@ -59,7 +84,7 @@ function createBill(db, r) {
   const journal = resolveDocumentJournal(db, { move_type: 'in_invoice', company_id: companyId }, { required: true }).id;
   const eligible = billableLines(db, po.id);
   if (!eligible.some((l) => l.toBill > 0)) throw new Error('Nothing is eligible for billing');
-  const lines = po.order_line.map((l, i) => ({ ...billLineOf(l), qty: eligible[i].toBill })).filter((l) => l.qty > 0);
+  const lines = orderBillLines(db, po, eligible);
   if (!lines.length) throw new Error('Nothing is eligible for billing');
   const term = read(db, 'account.payment.term', po.payment_term_id);
   const out = create(db, 'account.move', {
@@ -83,7 +108,11 @@ function matches(db, bill) {
   const used = new Map();
   const prior = previousBills(db, bill, po).flatMap((m) => (m.invoice_line_ids ?? []).map((line) => ({ ...line, purchase_line_id: purchaseLineId(db, line, po.id) })));
   const curr = documentCurrency(db, bill);
-  return (bill.invoice_line_ids ?? []).map((line) => ({ ...line, purchase_line_id: purchaseLineId(db, line, po.id) })).filter((l) => l.product_id && !['line_section', 'line_note', 'line_subsection'].includes(l.display_type)).map((l) => {
+  // The order's prices, in the bill's currency at its date.
+  const orderCurr = documentCurrency(db, po);
+  const rate = orderCurr.id === curr.id ? 1 : conversionRate(db, orderCurr.id, curr.id, bill.invoice_date ?? bill.date ?? today(), bill.company_id ?? 1);
+  if (!rate) throw new Error('Set an exchange rate between the bill and purchase order currencies first');
+  return (bill.invoice_line_ids ?? []).map((line) => ({ ...line, purchase_line_id: purchaseLineId(db, line, po.id) })).filter((l) => l.product_id && !l.is_downpayment && !['line_section', 'line_note', 'line_subsection'].includes(l.display_type)).map((l) => {
     const source = (po.order_line ?? []).filter((p) => p.product_id === l.product_id
       && (!l.purchase_line_id || p.id === l.purchase_line_id));
     const billedQty = number(l.qty);
@@ -99,7 +128,7 @@ function matches(db, bill) {
       expected += take * number(p.price_unit) * (1 - number(p.discount) / 100);
       left -= take;
     }
-    const priceDifference = roundCurrency(subtotal(l, db) - expected, curr);
+    const priceDifference = roundCurrency(subtotal(l, db) - expected * rate, curr);
     used.set(key, (used.get(key) ?? 0) + billedQty);
     const hasPriceDiff = roundCurrency(Math.abs(priceDifference), curr) > 0;
     return { product_id: l.product_id, billedQty, receivedQty, orderedQty, priceDifference,
@@ -146,7 +175,7 @@ export function priceDifferenceLines(db, bill) {
   const rate = invoiceCurrencyRate(db, bill);
   const result = [];
   for (const l of bill.invoice_line_ids ?? []) {
-    const p = read(db, 'product', l.product_id);
+    const p = !l.is_downpayment && read(db, 'product', l.product_id);
     if (p?.type !== 'goods' || isPeriodicValuation(db, p, bill.company_id ?? 1)) continue;
     const input = stockAccount(db, p, 'input', bill.company_id ?? 1);
     if (l.account_id && l.account_id !== input) continue;

@@ -130,6 +130,7 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
   // Each move remembers its order line (matched by content, each line once) so returns can go back to that line.
   const taken = new Set();
   const lineOf = (l) => {
+    if (Number.isInteger(l.order_line_index)) return { so_line: l.order_line_index };
     const ix = (order?.order_line ?? []).findIndex((o, i) => !taken.has(i) && o.product_id === l.product_id && Number(o.qty) === Number(l.qty) && Number(o.price_unit) === Number(l.price_unit));
     if (ix >= 0) taken.add(ix);
     return ix >= 0 ? { so_line: ix } : {};

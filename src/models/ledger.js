@@ -496,7 +496,7 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
         const zero = '';
         const zeroTaxId = null;
         const tags = [];
-        const key = JSON.stringify([account, zero, zeroTaxId, tags, false, distributionKey]);
+        const key = JSON.stringify([account, zero, zeroTaxId, tags, false, distributionKey, ...(l.is_downpayment ? ['downpayment'] : [])]);
         const group = byAccount.get(key) ?? { account, zero, zeroTaxId, tags, cashBasis: false, distribution, amount: 0, base: 0, lines: [] };
         group.amount += computed.untaxed;
         group.base += computed.untaxed;
@@ -513,7 +513,7 @@ export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMeth
         const groupTaxId = t.group_tax_id ?? null;
         const taxGroupId = t.tax_group_id ?? (zeroTaxId != null ? read(db, 'account.tax', zeroTaxId)?.tax_group_id ?? null : null);
         const tags = [...new Set(taxBaseTags(t, side, l))].sort((a, b) => a - b);
-        const key = JSON.stringify([account, zero, zeroTaxId, groupTaxId, taxGroupId, tags, false, distributionKey]);
+        const key = JSON.stringify([account, zero, zeroTaxId, groupTaxId, taxGroupId, tags, false, distributionKey, ...(l.is_downpayment ? ['downpayment'] : [])]);
         const group = byAccount.get(key) ?? { account, zero, zeroTaxId, groupTaxId, taxGroupId, tags, cashBasis: false, distribution, amount: 0, base: 0, lines: [] };
         if (compIndex === 0) {
           group.amount += computed.untaxed;

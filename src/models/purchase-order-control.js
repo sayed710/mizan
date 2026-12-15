@@ -130,7 +130,7 @@ function cancel(db, r) {
 
 /** Header fields Odoo keeps editable on a confirmed order until it is locked (lines stay with the receipt). */
 const unlockedOnConfirmed = (r, db) => (confirmed(r?.state) && !r.locked
-  ? ['partner_ref', 'date_planned', 'user_id', 'priority', 'incoterm_id', 'incoterm_location', ...(base().fields.invoice_status.compute(r, db) === 'invoiced' ? [] : ['payment_term_id', 'fiscal_position_id'])]
+  ? ['partner_ref', 'note', 'date_planned', 'user_id', 'priority', 'incoterm_id', 'incoterm_location', ...(base().fields.invoice_status.compute(r, db) === 'invoiced' ? [] : ['payment_term_id', 'fiscal_position_id'])]
   : []);
 
 export const purchaseOrderControlModels = {
@@ -184,8 +184,9 @@ export const purchaseOrderControlModels = {
         if (['purchase', 'cancel'].includes(before.state) && r.partner_id !== before.partner_id) return VENDOR_ERROR;
         // Its prices were approved in its currency, and Create Bill bills in it.
         if (['purchase', 'cancel'].includes(before.state) && (r.currency_id ?? null) !== (before.currency_id ?? null)) return CURRENCY_ERROR;
-        // Mizan keeps a confirmed order's lines as approved and received; their hidden tax snapshot is part of them.
-        if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot(r.order_line))) return TAXES_ERROR;
+        // Mizan keeps a confirmed order's lines as approved and received; their hidden tax snapshot is part of them. Lines a bill
+        // adds after them (purchase-bill-link.js) bring their own.
+        if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot((r.order_line ?? []).slice(0, (before.order_line ?? []).length)))) return TAXES_ERROR;
         return transitionError(db, before, r);
       },
       // A confirmation also sends the vendor, lines and agreement it was checked against (and whose ordered quantities
