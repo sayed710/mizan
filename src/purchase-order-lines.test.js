@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write, updateSettings } from './orm.js';
+import { create, read, search, write, updateSettings, setActiveCompany } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
@@ -8,11 +8,12 @@ import { selectedSeller, withOrderSections } from './models/purchase-order-lines
 import { vendorWarnings } from './models/crm.js';
 import { applyVendorPrices, chooseAlternative, compareAlternatives, confirmRequisition, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
 import { rateAt } from './models/currency.js';
-import { createCompany, setCompanies } from './models/company.js';
+import { createCompany, restrictRecords, setCompanies } from './models/company.js';
 import { newDefaults } from './views/formDefaults.js';
 import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
-import { vendorPrice } from './models/routes.js';
+import { replenish, vendorPrice } from './models/routes.js';
 import { prepareOrderPrintLines } from './models/invoicePrint.js';
+import { ensureMainWarehouse, mainWarehouse } from './models/warehouse.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -751,4 +752,134 @@ test('a tender comparison reports the lead days of the quotation company\'s vend
   assert.deepEqual(row.alternatives.map((a) => [a.partner_id, a.price, a.delay]), [[2, 12, 9]]);
   db = run(db, 'purchase.requisition', tender.id, 'Compare');
   assert.ok(db.messages.some((m) => m.model === 'purchase.requisition' && m.res_id === tender.id && String(m.body).includes('lead days 9')), 'the chatter shows Beta\'s delay');
+});
+
+// Qodo round on PR #412: shared vendor lines for branch buyers, shared lines naming another company's vendor, vendor
+// lines in another unit category, exact fractional minimums and large blanket orders.
+
+/** Put a record straight into the store, as one saved before a check existed. */
+const stored = (db, model, vals) => {
+  const id = Math.max(0, ...(db.records[model] ?? []).map((r) => r.id)) + 1;
+  return { db: { ...db, records: { ...db.records, [model]: [...(db.records[model] ?? []), { id, ...vals }] } }, id };
+};
+
+test('a branch-only buyer prices a branch RFQ from a vendor line shared by every company, not from the main company\'s', () => {
+  let { db, lamp } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = create(beta.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 31, min_qty: 1, company_id: null }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 20, min_qty: 1, company_id: 1 }).db;
+  // The database a user limited to Beta receives (sync and REST snapshots are cut by company visibility).
+  const branchDb = { ...db, records: restrictRecords(db, new Set([beta.id])).records };
+  assert.deepEqual(search(branchDb, 'product.supplierinfo').filter((s) => s.product_id === lamp).map((s) => s.price), [31], 'the shared line reaches the branch, the main company\'s does not');
+  assert.equal(vendorPrice(branchDb, lamp, { partnerId: 2, qty: 2, companyId: beta.id })?.price, 31);
+  const draft = { partner_id: 2, state: 'draft', company_id: beta.id, order_line: [] };
+  assert.equal(lineDef().onchange({ ...lineDef().newLine(draft, branchDb), product_id: lamp, qty: 2 }, 'product_id', branchDb, draft).price_unit, 31);
+  // Working in Beta (the ORM's active company) shows the shared line too, and still hides company 1's.
+  setActiveCompany(beta.id);
+  try {
+    assert.deepEqual(search(db, 'product.supplierinfo').filter((s) => s.product_id === lamp).map((s) => s.price), [31]);
+  } finally {
+    setActiveCompany(null);
+  }
+});
+
+test('a shared vendor line naming company 1\'s vendor is refused, and an older one never stops another company\'s replenishment', () => {
+  let db = seed();
+  const product = create(db, 'product', { name: 'Hinge', type: 'goods', cost: 9 });
+  db = product.db;
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = beta.db;
+  const mainVendor = create(db, 'res.partner', { name: 'Main-only vendor', company_id: 1 });
+  db = mainVendor.db;
+  assert.throws(() => create(db, 'product.supplierinfo', { partner_id: mainVendor.id, product_id: product.id, price: 1, min_qty: 1, company_id: null }),
+    /Vendor: select a record shared by every company, or set a company on this line/);
+  const owned = create(db, 'product.supplierinfo', { partner_id: mainVendor.id, product_id: product.id, price: 1, min_qty: 1, company_id: 1 });
+  assert.throws(() => write(owned.db, 'product.supplierinfo', owned.id, { company_id: null }), /Vendor: select a record shared by every company/);
+  // A line stored before the check: shared, cheapest, but its vendor is company 1's.
+  const legacy = stored(db, 'product.supplierinfo', { partner_id: mainVendor.id, product_id: product.id, price: 1, min_qty: 1, company_id: null, sequence: 10, delay: 0 });
+  db = write(legacy.db, 'product.supplierinfo', legacy.id, { price: 2 });
+  assert.equal(read(db, 'product.supplierinfo', legacy.id).price, 2, 'an older line stays editable');
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, price: 5, min_qty: 1, company_id: null }).db;
+  db = ensureMainWarehouse(db, beta.id);
+  for (const companyId of [1, beta.id]) {
+    const wh = mainWarehouse(db, companyId);
+    db = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 4, route_id: 'buy', trigger: 'auto', company_id: companyId }).db;
+  }
+  const before = search(db, 'purchase.order').length;
+  const next = replenish(db);
+  const rfqs = search(next, 'purchase.order').slice(before).map((po) => [po.company_id, po.partner_id, po.order_line[0].price_unit]).sort((a, b) => a[0] - b[0]);
+  assert.deepEqual(rfqs, [[1, mainVendor.id, 2], [beta.id, 3, 5]], 'company 1 keeps its vendor; Beta buys from the vendor it may use');
+});
+
+test('a vendor line in another unit category is refused, and an older one blocks neither manufacture nor other buy rules', () => {
+  let db = seed();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const kg = search(db, 'uom.uom').find((u) => u.name === 'kg');
+  const made = create(db, 'product', { name: 'Shelf', type: 'goods', cost: 20, uom_id: units.id });
+  const bought = create(made.db, 'product', { name: 'Bracket', type: 'goods', cost: 3, uom_id: units.id });
+  db = bought.db;
+  assert.throws(() => create(db, 'product.supplierinfo', { partner_id: 2, product_id: bought.id, price: 1, min_qty: 1, uom_id: kg.id }), /The unit of a vendor price must be in the same category as the product's unit/);
+  for (const productId of [made.id, bought.id]) db = stored(db, 'product.supplierinfo', { partner_id: 2, product_id: productId, price: 1, min_qty: 1, uom_id: kg.id, company_id: 1, sequence: 1, delay: 0 }).db;
+  // A valid vendor minimum on the manufactured product: a Manufacture rule does not buy, so it is not raised to 50.
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: made.id, price: 15, min_qty: 50, uom_id: units.id, company_id: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: bought.id, price: 2, min_qty: 1, uom_id: units.id, company_id: 1 }).db;
+  db = create(db, 'mrp.bom', { name: 'Shelf BoM', product_id: made.id, product_qty: 1, components: [{ product_id: bought.id, qty: 2 }] }).db;
+  const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const rule = (productId, route) => create(db, 'stock.warehouse.orderpoint', { product_id: productId, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 2, product_max_qty: 5, route_id: route, trigger: 'auto', company_id: 1 });
+  const make = rule(made.id, 'manufacture');
+  db = make.db;
+  const buy = rule(bought.id, 'buy');
+  db = buy.db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', make.id)), 5, 'no vendor minimum on a Manufacture rule');
+  assert.equal(vendorPrice(db, bought.id, { qty: 5, companyId: 1 })?.partner_id, 3, 'the kilogram line is skipped, not thrown on');
+  const before = { po: search(db, 'purchase.order').length, mo: search(db, 'mrp.production').length };
+  const next = replenish(db);
+  const [mo] = search(next, 'mrp.production').slice(before.mo);
+  assert.deepEqual([mo?.product_id, mo?.product_qty], [made.id, 5]);
+  const [rfq] = search(next, 'purchase.order').slice(before.po);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].product_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [3, bought.id, 5, 2]);
+});
+
+test('replenishment meets a fractional pack minimum exactly (0.7 dozen is 8.4 units), and below it gets no tier price', () => {
+  let db = seed();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const product = create(db, 'product', { name: 'Washer', type: 'goods', cost: 2, uom_id: units.id });
+  db = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 12, min_qty: 0.7, uom_id: dozen.id }).db;
+  assert.equal(vendorPrice(db, product.id, { qty: 8.4, uomId: units.id })?.price, 1, 'exactly the minimum qualifies');
+  assert.equal(vendorPrice(db, product.id, { qty: 8.39, uomId: units.id }), null, 'just below it does not');
+  const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 6, route_id: 'buy', company_id: 1 });
+  db = op.db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 8.4);
+  const before = search(db, 'purchase.order').length;
+  const [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 8.4, 1]);
+  const [small] = search(orderOrderpoints(write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 8 }), [op.id]), 'purchase.order').slice(before);
+  assert.deepEqual([small?.partner_id, small?.order_line[0].qty, small?.order_line[0].price_unit], [2, 8, 0], 'picked on the minimum, priced 0 below it');
+});
+
+test('a 20,000,000-unit blanket order keeps a 0.01 balance and refuses a 0.01 overage', () => {
+  let { db, start } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const made = create(db, 'product', { name: 'Rivet', type: 'goods', purchase_method: 'receive', cost: 1, uom_id: units.id });
+  const agreement = create(made.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: made.id, product_qty: 20000000, uom_id: units.id, price_unit: 1 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  let base = db = sync(start, db, ADMIN);
+  const order = (qty) => {
+    const quote = newQuotationFromRequisition(db, agreement.id);
+    const [line] = read(quote.db, 'purchase.order', quote.id).order_line;
+    return { db: write(quote.db, 'purchase.order', quote.id, { order_line: [{ ...line, qty }] }), id: quote.id };
+  };
+  const first = order(19999999.99);
+  db = run(first.db, 'purchase.order', first.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0.01], 'the last 0.01 is still left');
+  base = db = sync(base, db);
+  const over = order(0.02);
+  assert.throws(() => run(over.db, 'purchase.order', over.id, 'Confirm Order'), /Quantity exceeds the blanket order remaining quantity/);
+  const last = order(0.01);
+  db = run(last.db, 'purchase.order', last.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0]);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.requisition', agreement.id).line_ids[0].qty_ordered, 20000000);
 });

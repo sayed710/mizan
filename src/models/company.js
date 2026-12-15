@@ -33,7 +33,7 @@ const scoped = new Set(['account.budget', 'account.fiscal.category', 'account.re
 const sharedScoped = new Set(['product', 'account.journal']);
 const companyField = { type: 'many2one', relation: 'res.company', label: 'Company' };
 const record = (db, model, id) => (db.records[model] ?? []).find((r) => r.id === id);
-import { COMPANY_CONFIG, CONFIG_MODELS, sharedCompanyValue as shared, visibleTo } from '../company-visibility.js';
+import { COMPANY_CONFIG, CONFIG_MODELS, OPTIONAL_COMPANY_MODELS, sharedCompanyValue as shared, visibleTo } from '../company-visibility.js';
 export { visibleTo };
 
 /** Whether `journal` is a valid company journal of `type` (optionally requiring active). */
@@ -277,6 +277,20 @@ function checkCompany(db, fields, r, company) {
   return null;
 }
 
+/**
+ * A record without a company shared by every company (OPTIONAL_COMPANY_MODELS: a vendor price line) may link only
+ * vendors and products without a company, as Odoo's _check_company_domain gives company_id = False for a record without
+ * one (odoo/orm/models.py). Checked on create and when a link or the company changes, so older lines stay editable.
+ */
+function sharedLinkError(db, fields, before, r) {
+  for (const [key, field] of Object.entries(fields)) {
+    if (field.type !== 'many2one' || !['res.partner', 'product'].includes(field.relation) || !r[key]) continue;
+    if (before && before[key] === r[key] && shared(before.company_id)) continue;
+    if (!shared(record(db, field.relation, r[key])?.company_id)) return `${field.label}: select a record shared by every company, or set a company on this line`;
+  }
+  return null;
+}
+
 /** Add company fields and consistency checks while preserving model behavior. */
 export function withCompany(models) {
   return Object.fromEntries(Object.entries(models).map(([name, model]) => {
@@ -287,7 +301,8 @@ export function withCompany(models) {
       ...model,
       fields: { ...model.fields, ...link, company_id: { ...companyField, ...model.fields.company_id, ...(sharedScoped.has(name) ? {} : { default: currentCompany }) } },
       defaults: sharedScoped.has(name) ? model.defaults : (id, db) => ({ ...model.defaults?.(id, db), company_id: db ? currentCompany(db) : 1 }),
-      guard: (db, before, r, ctx, vals) => model.guard?.(db, before, r, ctx, vals) ?? checkCompany(db, model.fields, r, r.company_id),
+      guard: (db, before, r, ctx, vals) => model.guard?.(db, before, r, ctx, vals) ?? checkCompany(db, model.fields, r, r.company_id)
+        ?? (OPTIONAL_COMPANY_MODELS.has(name) && shared(r.company_id) ? sharedLinkError(db, model.fields, before, r) : null),
     }];
   }));
 }

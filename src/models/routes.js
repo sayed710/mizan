@@ -85,18 +85,50 @@ export function procure(db, order) {
 }
 
 /**
- * A product's vendor pricelist lines, of one vendor when given. With `companyId`, that company's lines and the lines
- * without a company, which every company shares (Odoo's product_supplierinfo_comp_rule and _get_filtered_supplier for the
- * document's company): a line without a company is never read as the main company's.
+ * A quantity in another unit, at full precision and cut to 12 significant digits (as purchaseplus cleanQty), so a
+ * minimum converted to the stock unit and back is the minimum again (0.7 dozen is 8.4 units, not 0.6999999999999998
+ * dozen); 12 digits leave any quantity a unit's rounding can express untouched.
+ */
+export const qtyInUnit = (db, qty, fromUomId, toUomId) => Number((fromUomId && toUomId && fromUomId !== toUomId
+  ? convert(db, Number(qty) || 0, fromUomId, toUomId, { round: false }) : Number(qty) || 0).toPrecision(12));
+
+/** Whether a record linked from a vendor line (vendor, product) is shared by every company or belongs to `companyId`. */
+const linkedIn = (db, model, id, companyId) => {
+  const company = id ? read(db, model, id)?.company_id : null;
+  return !company || company === companyId;
+};
+
+/**
+ * Whether a vendor line's unit can measure the product (none, or a unit of the stock unit's category). Mizan converts
+ * only within a category (uom.js), so a line stored in another category's unit is skipped instead of failing every
+ * lookup of the product; saving one is refused (purchaseplus.js product.supplierinfo guard).
+ */
+export const supplierUnitFits = (db, productId, uomId) => {
+  if (!uomId) return true;
+  const product = read(db, 'product', productId);
+  const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
+  const unit = read(db, 'uom.uom', uomId);
+  return Boolean(unit && (!stock || read(db, 'uom.uom', stock)?.category_id === unit.category_id));
+};
+
+/**
+ * A product's vendor pricelist lines, of one vendor when given, whose unit can measure the product. With `companyId`,
+ * that company's lines and the lines without a company, which every company shares (Odoo's product_supplierinfo_comp_rule
+ * and _get_filtered_supplier for the document's company): a line without a company is never read as the main company's.
+ * A shared line whose vendor or product belongs to another company is left out for this company (Odoo's _check_company
+ * lets a line without a company link only records without one, odoo/orm/models.py _check_company_domain; older lines are
+ * filtered here so replenishment never picks a vendor its RFQ cannot use).
  */
 export const supplierLines = (db, productId, { partnerId = null, companyId = null } = {}) => search(db, 'product.supplierinfo')
-  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && (companyId == null || !s.company_id || s.company_id === companyId));
+  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && supplierUnitFits(db, productId, s.uom_id)
+    && (companyId == null || ((!s.company_id || s.company_id === companyId) && linkedIn(db, 'res.partner', s.partner_id, companyId) && linkedIn(db, 'product', s.product_id, companyId))));
 
 /** Best vendor pricelist line for a product (of `companyId` when given): valid dates, min quantity, then sequence and price. */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
+  // The quantity is compared in the line's own unit, cut by qtyInUnit as the minimums replenishment converts are.
+  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? qtyInUnit(db, qty, orderUnit, s.uom_id) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
   if (!info) return null;

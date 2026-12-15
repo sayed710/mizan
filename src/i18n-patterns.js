@@ -12,6 +12,7 @@ const patterns = {
   'Duplicate {1} #{2} in the backup': 'السجل {1} رقم {2} مكرر في النسخة الاحتياطية',
   'Invalid {1} #{2} in the backup: {3} has the wrong structure': 'السجل {1} رقم {2} غير صالح في النسخة الاحتياطية: بنية {3} خاطئة',
   'Invalid settings.{1} in the backup': 'الإعداد {1} غير صالح في النسخة الاحتياطية',
+  '{1}: select a record shared by every company, or set a company on this line': '{1*}: اختر سجلاً مشتركاً بين كل الشركات، أو حدّد شركة لهذا البند',
   'Enter an existing record ID for {1}': 'أدخل معرّف سجل موجود للحقل {1*}',
   'Enter existing record IDs for {1}': 'أدخل معرّفات سجلات موجودة للحقل {1*}',
   '{1} cannot be duplicated; use its payment workflow': 'لا يمكن تكرار {1*}؛ استخدم مسار الدفع الخاص به',

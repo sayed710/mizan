@@ -2,7 +2,7 @@ import { create, read, search, write, postNote } from '../orm.js';
 import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
-import { vendorPrice } from './routes.js';
+import { supplierUnitFits, vendorPrice } from './routes.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 
 export { vendorPrice };
@@ -52,11 +52,23 @@ export function agreementUnit(db, productId, agreed = null) {
 const cleanQty = (qty) => Number(Number(qty).toPrecision(12));
 
 /**
+ * `a - b` cut to 12 significant digits of the larger operand, not of the result: 20,000,000 less 19,999,999.99 is 0.01,
+ * not the binary 0.0100000016391 a cut of the difference alone would keep.
+ */
+const cleanDiff = (a, b) => {
+  const scale = Math.max(Math.abs(Number(a) || 0), Math.abs(Number(b) || 0));
+  if (!scale) return 0;
+  const step = 10 ** (Math.floor(Math.log10(scale)) - 11);
+  return cleanQty(Math.round((Number(a) - Number(b)) / step) * step);
+};
+
+/**
  * The margin two agreement quantities may differ by and still be equal: each converted quantity is cut to 12 significant
  * digits, so 11 units and then 1 unit of a one-dozen agreement round to 0.083333333333 dozen left and 0.0833333333333
- * dozen asked. A relative 1e-9 absorbs that noise and is far below any quantity a unit's rounding can express.
+ * dozen asked. A relative 1e-9 absorbs that noise; it is capped below half the agreement unit's rounding (0.01 when
+ * unknown), so on a very large agreement one rounding step (0.01 of 20,000,000) still counts as left or as an overage.
  */
-const qtyTolerance = (qty) => 1e-9 * Math.max(1, Math.abs(Number(qty) || 0));
+const qtyTolerance = (db, qty, unitId) => Math.min(1e-9 * Math.max(1, Math.abs(Number(qty) || 0)), (Number(read(db, 'uom.uom', unitId)?.rounding) || 0.01) / 2);
 
 /**
  * An order line's quantity in the agreement unit `basis` (default: agreementUnit without a stored unit), as Odoo's
@@ -76,9 +88,9 @@ export function remainingQty(db, requisitionId) {
     const basis = agreementUnit(db, l.product_id, l);
     const qty_ordered = cleanQty(confirmed.flatMap((p) => p.order_line ?? []).filter((p) => p.product_id === l.product_id && !p.display_type)
       .reduce((sum, p) => sum + agreementQty(db, p, basis), 0));
-    const left = cleanQty(Number(l.product_qty) - qty_ordered);
+    const left = cleanDiff(l.product_qty, qty_ordered);
     // A remainder within conversion noise is nothing left, so an exhausted line offers no tiny quantity.
-    return { ...l, qty_ordered, remaining: left > qtyTolerance(l.product_qty) ? left : 0 };
+    return { ...l, qty_ordered, remaining: left > qtyTolerance(db, l.product_qty, basis) ? left : 0 };
   });
 }
 
@@ -170,7 +182,7 @@ const confirmOrder = (db, r) => {
         const agreed = remaining.find((l) => l.product_id === product);
         const basis = agreementUnit(db, product, agreed);
         const qty = cleanQty(productLines.filter((l) => l.product_id === product).reduce((sum, l) => sum + agreementQty(db, l, basis), 0));
-        if (!(qty > 0) || !agreed || qty - agreed.remaining > qtyTolerance(agreed.product_qty)) throw new Error('Quantity exceeds the blanket order remaining quantity');
+        if (!(qty > 0) || !agreed || cleanDiff(qty, agreed.remaining) > qtyTolerance(db, agreed.product_qty, basis)) throw new Error('Quantity exceeds the blanket order remaining quantity');
       }
     }
   }
@@ -226,6 +238,10 @@ export const purchasePlusModels = {
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
+    // Mizan converts only within a unit category, so a vendor price's unit must measure the product, as an agreement
+    // line's must (Odoo 20 has no categories); checked when the unit or product is set, so older lines stay editable.
+    guard: (db, before, after) => ((!before || before.uom_id !== after.uom_id || before.product_id !== after.product_id) && !supplierUnitFits(db, after.product_id, after.uom_id)
+      ? "The unit of a vendor price must be in the same category as the product's unit." : null),
     list: ['partner_id', 'product_id', 'min_qty', 'price', 'currency_id', 'delay', 'date_start', 'date_end', 'sequence'],
     form: { title: 'product_id', groups: [['partner_id', 'product_id'], ['min_qty', 'uom_id', 'price', 'currency_id', 'delay'], ['date_start', 'date_end', 'sequence', 'company_id']] },
   },

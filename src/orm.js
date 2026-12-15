@@ -6,7 +6,7 @@ import { distributionError, analyticPlanField, projectPlanSettingError } from '.
 import { fieldRequired } from './field-metadata.js';
 import { dateLocale } from './i18n.js';
 import { partnerAuditMeta } from './models/auditRules.js';
-import { recordReadableBy, visibleTo } from './company-visibility.js';
+import { OPTIONAL_COMPANY_MODELS, recordReadableBy, visibleTo } from './company-visibility.js';
 import {
   finalizeWriteProperties,
   onchangePropertiesForParent,
@@ -37,7 +37,8 @@ export const getActiveCompany = () => activeCompany;
 let activeAudit = null; // audit return ID in context for account.account.audit_status
 export const setActiveAudit = (id) => { activeAudit = Number(id) || null; };
 export const getActiveAudit = () => activeAudit;
-const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (r.company_id ?? 1) === activeCompany;
+// A record of an optional-company model without a company (product.supplierinfo) is shared by every company.
+const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (OPTIONAL_COMPANY_MODELS.has(model) && !r.company_id) || (r.company_id ?? 1) === activeCompany;
 
 const computedFieldsCache = new WeakMap();
 const getComputedFields = (fields) => {

@@ -11,6 +11,11 @@ export const CONFIG_MODELS = new Set(['account.tax', 'uom.category', 'uom.uom', 
 // Mirrors the ORM's shared master data (see orm.js SHARED_MODELS): only these may have no company.
 export const VISIBILITY_SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product', 'account.account', 'account.journal', 'res.currency', 'product.pricelist', 'discuss.channel',
   'mail.activity', 'hr.department', 'website.page', 'mailing.list', 'mailing.contact', 'lunch.product', 'room.room', 'appointment.type', ...CONFIG_MODELS]);
+/**
+ * Records whose company is optional: an empty company shares the record with every company, a set one keeps it to that
+ * company (Odoo's product_supplierinfo_comp_rule: company_id = False or one of the user's companies).
+ */
+export const OPTIONAL_COMPANY_MODELS = new Set(['product.supplierinfo']);
 /** Group-wide reports hold every company's figures, so only users without a company limit may use them. */
 export const GROUP_WIDE_MODELS = new Set(['consolidation.chart', 'consolidation.period']);
 
@@ -41,7 +46,7 @@ export function visibleTo(companies, model, r, db = null) {
     const audit = db && r?.audit_id ? record(db, 'account.return', r.audit_id) : null;
     return companies.has(audit ? (audit.company_id ?? 1) : (r?.company_id ?? 1));
   }
-  if (sharedCompanyValue(r?.company_id)) return VISIBILITY_SHARED_MODELS.has(model) || companies.has(1);
+  if (sharedCompanyValue(r?.company_id)) return VISIBILITY_SHARED_MODELS.has(model) || OPTIONAL_COMPANY_MODELS.has(model) || companies.has(1);
   return companies.has(r.company_id);
 }
 

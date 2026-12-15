@@ -1091,6 +1091,7 @@ const ar = {
   'The agreement must be ongoing': 'يجب أن تكون الاتفاقية سارية',
   'Quantity exceeds the blanket order remaining quantity': 'الكمية تتجاوز الكمية المتبقية في الأمر الشامل',
   'Use a unit of the product\'s unit category on each agreement line': 'استخدم في كل سطر من الاتفاقية وحدة من فئة وحدة المنتج',
+  "The unit of a vendor price must be in the same category as the product's unit.": 'يجب أن تكون وحدة سعر المورد من نفس فئة وحدة المنتج.',
   'Select a tender quotation': 'اختر عرض سعر للمناقصة',
   'An alternative has already been chosen': 'تم اختيار بديل بالفعل',
   'Only ongoing agreements can be closed': 'يمكن إغلاق الاتفاقيات السارية فقط',
