@@ -650,8 +650,8 @@ export const salesModels = {
     guard: (db, before, r) => before?.state === 'done' && ['name', 'state', 'picking_type', 'company_id', 'partner_id', 'origin', 'scheduled_date', 'date_done', 'location_id', 'location_dest_id', 'move_ids', 'sale_id', 'purchase_id', 'return_of', 'backorder_id', 'move_orig_picking_id', 'warehouse_id', 'warehouse_route', 'carrier_id', 'carrier_tracking_ref'].some((key) => stableValue(before[key]) !== stableValue(r[key]))
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
-      : before && ['purchase_id', 'return_of'].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order and the transfer it was created from' : null,
+      : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : null,
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => !!r.backorder_id }],

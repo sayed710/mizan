@@ -88,7 +88,7 @@ test('a two-step receipt returned to the vendor frees its order, a partly return
   assert.equal(order(sync(full, run(full, po, 'Cancel'), ADMIN), po).state, 'cancel');
 });
 
-test('a return stays linked to the order and receipt it was made from', () => {
+test('a purchase transfer keeps its order, its type and the receipt it returns', () => {
   const { db: start, po } = setup();
   let db = run(start, po, 'Confirm Order');
   const other = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: 1, qty: 1, price_unit: 1, tax: 0 }] });
@@ -96,6 +96,7 @@ test('a return stays linked to the order and receipt it was made from', () => {
   db = transfer(db, transfersOf(db, po)[0].id, 'Return');
   const back = transfersOf(db, po).find((p) => p.return_of);
   assert.throws(() => sync(db, patch(db, 'stock.picking', back.id, { purchase_id: other.id }), ADMIN), /keeps the purchase order/);
+  assert.throws(() => sync(db, patch(db, 'stock.picking', back.id, { picking_type: 'internal' }), ADMIN), /operation type/);
 });
 
 test('only a confirmed order can be locked, and only when the company locks orders', () => {
