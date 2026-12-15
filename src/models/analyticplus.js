@@ -150,12 +150,16 @@ export function defaultDistributionForLine(db, line, move, fallback = {}) {
   const accountId = move?.move_type === 'entry'
     ? (line.account_id ?? line.account)
     : (invoiceLineAccountResult(db, move, line).account ?? null);
-  return findAnalyticDistribution(db, {
+  // A function fallback is evaluated only when no distribution model matches.
+  const noModel = {};
+  const found = findAnalyticDistribution(db, {
     partner_id: line?.partner_id ?? move?.partner_id,
     product_id: line.product_id,
     account_id: accountId,
     company_id: move && Object.hasOwn(move, 'company_id') ? move.company_id : (line?.company_id ?? 1),
-  }, fallback);
+  }, noModel);
+  if (found !== noModel) return found;
+  return typeof fallback === 'function' ? fallback() : fallback;
 }
 
 /**
@@ -181,14 +185,44 @@ export function distributionOfLine(line, db, move) {
 
 /** Determine the winning applicability for a plan on a given move line context. */
 export function planApplicability(db, plan, line, move = null) {
+  const isInvoiceDoc = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move?.move_type);
+  const accountId = isInvoiceDoc ? (invoiceLineAccount(db, move, line) ?? line?.account_id ?? null) : (line?.account_id ?? null);
+  return applicabilityForAccount(db, plan, line, move, accountId ? read(db, 'account.account', accountId)?.code || '' : '');
+}
+
+/**
+ * The applicability of a plan while the line is still being edited: the account comes from the
+ * draft-safe resolver (the original account of a deferred line whose dates are not set yet), and
+ * when no account can be resolved, account-prefix rules stay undecided, so the plan is unavailable
+ * only if it is unavailable whether or not those prefixes match.
+ */
+function draftPlanApplicability(db, plan, line, move) {
+  const isInvoiceDoc = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move?.move_type);
+  let accountId = line?.account_id ?? null;
+  if (isInvoiceDoc) {
+    try {
+      const resolved = invoiceLineAccountResult(db, move, line);
+      accountId = resolved.account ?? resolved.original ?? accountId;
+    } catch {
+      // An incomplete document keeps the line's own account, if any.
+    }
+  }
+  const code = accountId ? read(db, 'account.account', accountId)?.code ?? null : null;
+  if (code != null) return applicabilityForAccount(db, plan, line, move, code);
+  // The account is not chosen yet. Any real code matches no configured prefix, or exactly the prefixes that its longest
+  // matching configured prefix matches, so trying no prefix and each configured prefix covers every outcome.
+  const prefixes = new Set((plan?.applicability_ids ?? []).flatMap((r) => String(r.account_prefix ?? '').split(',').map((p) => p.trim()).filter(Boolean)));
+  const outcomes = new Set(['', ...prefixes].map((candidate) => applicabilityForAccount(db, plan, line, move, candidate)));
+  return outcomes.size === 1 ? [...outcomes][0] : 'optional';
+}
+
+/** Score the plan's applicability rules for an account code. */
+function applicabilityForAccount(db, plan, line, move, code) {
   const targetCompany = (move && 'company_id' in move ? move.company_id : line?.company_id) ?? 1;
   const isInvoiceDoc = ['out_invoice', 'in_invoice', 'out_refund', 'in_refund'].includes(move?.move_type);
   const domain = isInvoiceDoc
     ? (['out_invoice', 'out_refund'].includes(move.move_type) ? 'invoice' : 'bill')
     : move?.move_type === 'entry' ? 'general' : null;
-
-  const accountId = isInvoiceDoc ? (invoiceLineAccount(db, move, line) ?? line?.account_id ?? null) : (line?.account_id ?? null);
-  const code = accountId ? read(db, 'account.account', accountId)?.code || '' : '';
 
   const product = line?.product_id ? read(db, 'product', line.product_id) : null;
   const categories = categoryHierarchy(db, product?.categ_id);
@@ -224,6 +258,20 @@ export function planApplicability(db, plan, line, move = null) {
     return matched[0].rule.applicability || 'optional';
   }
   return plan?.default_applicability || 'optional';
+}
+
+/** The shares of `distribution` on plans still available to the line being edited; an account on an unavailable plan leaves its combined key. */
+export function availableDistribution(db, distribution, line, move) {
+  const plans = new Map(search(db, 'account.analytic.plan').map((plan) => [plan.id, plan]));
+  return Object.entries(distribution ?? {}).reduce((kept, [key, percent]) => {
+    const accounts = distributionKeyAccounts(key).filter((accountId) => {
+      const plan = plans.get(read(db, 'account.analytic.account', accountId)?.plan_id);
+      return !plan || draftPlanApplicability(db, plan, line, move) !== 'unavailable';
+    });
+    if (!accounts.length) return kept;
+    const nextKey = accounts.join(',');
+    return { ...kept, [nextKey]: (kept[nextKey] ?? 0) + percent };
+  }, {});
 }
 
 /** Require a positive product-line allocation for every mandatory plan. */
