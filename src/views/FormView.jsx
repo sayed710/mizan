@@ -1008,6 +1008,8 @@ export function FormView({ leaf, id, base, params }) {
                           />
                         );
                       }
+                      // A tab field the model unlocks stays editable on a locked record, as header fields do.
+                      const tabReadonly = lockFor(def, locked, f, current, db) || activeTab.readonly;
                       const resolvedPlaceholder = placeholder ?? (def.fields[f].placeholder ? t(def.fields[f].placeholder) : undefined);
                       return (['one2many', 'text', 'html'].includes(def.fields[f].type) && !def.fields[f].showLabel
                         ? (

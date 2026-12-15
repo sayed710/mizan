@@ -889,7 +889,7 @@ export function paymentGuard(db, before, after, ctx) {
   return null;
 }
 
-const validInvoiceTotal = (r, db) => total(r, db) > 0 || (total(r, db) === 0 && r.move_type === 'out_invoice' && r.sale_id && (r.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) < 0));
+const validInvoiceTotal = (r, db) => total(r, db) > 0 || (total(r, db) === 0 && r.move_type === 'in_invoice' && (r.invoice_line_ids ?? []).some((l) => l.is_downpayment && Number(l.qty) < 0)) || (total(r, db) === 0 && r.move_type === 'out_invoice' && r.sale_id && (r.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) < 0));
 const invoiceTotalError = (r, db) => total(r, db) < 0 ? 'You cannot validate an invoice with a negative total amount. You should create a credit note instead. Use the action menu to transform it into a credit note or refund.' : 'The total must be positive; use a credit note or refund instead';
 const RECURRENCE_MONTHS = { monthly: 1, quarterly: 3, yearly: 12 };
 const RECURRING_EXCLUDED_FIELDS = new Set([
@@ -1104,6 +1104,7 @@ function copyInvoiceLines(lines, {
       delete copy.purchase_line_key;
       delete copy.purchase_line_id;
       delete copy.down_payment_key;
+      delete copy.is_downpayment;
       delete copy.rental_id;
       delete copy.rental_charge;
       delete copy.sale_line_id;
@@ -2911,6 +2912,7 @@ const invoiceLineField = {
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = !line.display_type && db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
 
+    is_downpayment: { type: 'boolean', label: 'Down Payment', readonly: true, hidden: true },
     down_payment_key: { type: 'char', label: 'Down Payment', readonly: true, hidden: true },
     down_payment_product_id: { type: 'many2one', relation: 'product', label: 'Down Payment Product', readonly: true, hidden: true },
     down_payment_uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Down Payment Unit', readonly: true, hidden: true },
@@ -6761,7 +6763,7 @@ export const accountingModels = {
           const orders = (db.records['purchase.order'] ?? []).filter((po) => (po.order_line ?? []).some((pol) => pol.id === line.purchase_line_id));
           const po = orders[0];
           const source = po?.order_line.find((pol) => pol.id === line.purchase_line_id);
-          if (orders.length !== 1 || (po.company_id ?? 1) !== (after.company_id ?? 1) || (after.partner_id && !sameCommercialPartner(db, po.partner_id, after.partner_id)) || (line.product_id && source.product_id !== line.product_id)) return 'Purchase order line must match the vendor, company, and product';
+          if (orders.length !== 1 || (po.company_id ?? 1) !== (after.company_id ?? 1) || (after.partner_id && !sameCommercialPartner(db, po.partner_id, after.partner_id)) || (line.product_id && !source.is_downpayment && source.product_id !== line.product_id)) return 'Purchase order line must match the vendor, company, and product';
         }
       }
       const roundingTarget = (m) => ({ id: m.invoice_cash_rounding_id, companyId: m.company_id ?? 1, currencyId: m.currency_id ?? findCompanyCurrencyRecord(db, m.company_id ?? 1)?.id });
@@ -7109,7 +7111,7 @@ export const accountingModels = {
         const journal = resolveDocumentJournal(db, { ...r, ...(companyChanged ? { id: null, journal_id: null } : {}), partner_id: po.partner_id, company_id: po.company_id ?? 1, move_type: r.move_type ?? 'in_invoice' });
         const unbilledLines = (po.order_line ?? []).map((l, i) => {
           const toBill = eligible[i]?.toBill ?? Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_invoiced) || 0));
-          const lineData = billLineOf(l);
+          const lineData = { ...billLineOf(l), ...(eligible[i]?.account_id ? { account_id: eligible[i].account_id } : {}) };
           let accId = lineData.account_id ?? null;
           if (!accId && journal && lineData.product_id) {
             const resolved = invoiceLineOriginalAccount(db, { ...r, partner_id: po.partner_id, fiscal_position_id: po.fiscal_position_id ?? r.fiscal_position_id, company_id: po.company_id ?? r.company_id ?? 1, move_type: r.move_type ?? 'in_invoice' }, lineData, journal);
@@ -7120,7 +7122,7 @@ export const accountingModels = {
             account_id: accId,
             qty: toBill,
           };
-        }).filter((l) => !l.display_type && Number(l.qty) > 0);
+        }).filter((l) => !l.display_type && Number(l.qty));
         // The order's sections and notes come with the billed lines, laid out as the order's Create Bill does; they keep
         // their order line, so clearing or changing the order drops them and reselecting it does not repeat them.
         const orderLayout = withOrderSections(po, unbilledLines);

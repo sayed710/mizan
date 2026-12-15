@@ -157,6 +157,7 @@ export const purchaseOrderLineModels = {
             ...rest,
             uom_id: { ...rest.uom_id, domain: (u, line, db) => !line?.product_id || !db || unitsCompatible(db, u.id, productUnit(db, line.product_id)) },
             display_type: { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']], help: 'Technical field for UX purpose.' },
+            is_downpayment: { type: 'boolean', label: 'Down Payment', hidden: true, readonly: true },
             technical_price_unit: { type: 'float', label: 'Technical Price Unit', hidden: true, readonly: true, help: 'Technical field for price computation' },
             price_pending: { type: 'boolean', label: 'Price To Update', hidden: true, readonly: true },
           },

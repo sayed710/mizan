@@ -3,6 +3,7 @@
 // amounts that buttons set, which the form shows read-only or not at all) still can.
 import { isVerifiedReopenBoard } from './assets.js';
 import { isCompanylessBudget } from './analyticplus.js';
+import { linesAddedByBill } from './purchase-links.js';
 
 const groupFields = (items = []) => items.flatMap((item) => {
   if (typeof item === 'string') return [item];
@@ -96,7 +97,10 @@ export function withLocks(models) {
         const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f) && !unlocked.includes(f)
           && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset))
           && !(isAgreementUnlink && f === 'requisition_id'));
-        const changed = fields.filter((f) => !same(model.fields[f], before[f], r[f]));
+        // A vendor bill added to an unlocked confirmed order appends its lines (purchase-bill-link.js): the approved ones
+        // before them still may not change.
+        const proposed = name === 'purchase.order' && linesAddedByBill(db, before, r) ? { ...r, order_line: r.order_line.slice(0, before.order_line?.length ?? 0) } : r;
+        const changed = fields.filter((f) => !same(model.fields[f], before[f], proposed[f]));
         if (name === 'sign.request' && before.state !== 'sent') {
           for (const f of ['signature', 'sign_date', 'signer_ids', 'field_values']) {
             if (JSON.stringify(before[f] ?? null) !== JSON.stringify(r[f] ?? null) && !changed.includes(f)) changed.push(f);
