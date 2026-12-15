@@ -91,7 +91,7 @@ test('purchase analysis follows an order from RFQ through partial and full recei
   assert.deepEqual([goods.qty_billed, goods.qty_to_be_billed], [10, 0]);
 
   // A vendor refund of the second bill takes its quantity off the billed quantity, as Odoo's qty_invoiced does.
-  db = run(db, 'account.move', second.id, 'Refund', { refund_method: 'refund', reason: 'Damaged', date: '2026-12-14', journal_id: second.journal_id });
+  db = run(db, 'account.move', second.id, 'Refund', { refund_method: 'refund', reason: 'Damaged', date: today(), journal_id: second.journal_id });
   const refund = search(db, 'account.move').find((m) => m.move_type === 'in_refund' && m.reversed_entry_id === second.id);
   assert.ok(refund, 'the refund is created');
   [goods] = rows(db, po.id);
@@ -109,7 +109,8 @@ test('purchase analysis follows an order from RFQ through partial and full recei
 test('purchase analysis converts foreign-currency orders and order units to company currency and reference units', () => {
   const p = product(seed());
   const eur = search(p.db, 'res.currency').find((c) => c.name === 'EUR');
-  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: '2026-12-13', order_line: [{ product_id: p.id, uom_id: 2, qty: 2, price_unit: 90, tax: 0 }] });
+  // Dated today so the seed's latest EUR rate (0.9, from yesterday) applies whatever day the suite runs.
+  const po = create(p.db, 'purchase.order', { partner_id: 7, date_order: today(), order_line: [{ product_id: p.id, uom_id: 2, qty: 2, price_unit: 90, tax: 0 }] });
   // The order currency field comes from another module; store it the way that module will.
   const db = { ...po.db, records: { ...po.db.records, 'purchase.order': po.db.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, currency_id: eur.id } : o)) } };
   const [row] = rows(db, po.id);
