@@ -1,5 +1,5 @@
 import { purchaseLineId } from './purchase-links.js';
-import { accruedQtyInPeriod } from './purchase-accrual.js';
+import { accruedQtyInPeriod } from './purchase-accrual-qty.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
