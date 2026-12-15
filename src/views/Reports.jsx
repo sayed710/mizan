@@ -1059,6 +1059,7 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
     budget_theoretical: 0,
     analytic_lines: [],
     commitment_lines: [],
+    incomplete_lines: [],
   });
   const colSpan = 1 + targetPeriods.length * 5;
   const budgets = filterReportBudgets(db, { companyId, from: minFrom, to: maxTo, budgetId, includeDraft }).map((b) => {
@@ -1110,6 +1111,8 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
 
   const renderLineRows = (key, label, periodLines, currency) => {
     const detailLine = periodLines[0]?.line;
+    // Migrated analytic items whose financial account is unresolved cannot be classified: say so, with a link to each.
+    const incomplete = [...new Map(periodLines.flatMap((pl) => pl.line?.incomplete_lines ?? []).map((item) => [item.id, item])).values()];
     return (
       <Fragment key={key}>
         <tr className="rep-detail">
@@ -1142,6 +1145,12 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
           <td><a href={`#/open/purchase.order/${item.purchase_id}`}>{read(db, 'purchase.order', item.purchase_id)?.name}</a></td>
           <td /><td /><BudgetMoneyCell value={item.amount * (detailLine.budgetSign ?? 1)} currency={currency} money={fmtMoney} /><td /><td />
         </tr>)}
+        {incomplete.length > 0 && <tr className="rep-detail" key={`${key}-incomplete`}>
+          <td colSpan={colSpan} className="muted" role="alert">
+            {t('Achieved leaves out analytic items whose financial account could not be resolved after an upgrade. Select the General Account of each:')}{' '}
+            {incomplete.map((item, index) => <Fragment key={item.id}>{index > 0 && ', '}<a href={`#/open/account.analytic.line/${item.id}`}>{item.name || item.date}</a> ({item.legacy_general_account})</Fragment>)}
+          </td>
+        </tr>}
       </Fragment>
     );
   };

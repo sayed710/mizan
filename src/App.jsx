@@ -113,7 +113,8 @@ export function App() {
   let content;
   if (Page) content = <Page key={`${leaf.key}:${route.id ?? ""}`} leaf={leaf} id={route.id} params={route.params} />;
   else if (route.id) content = <FormView key={`${leaf.model}:${route.id}`} leaf={leaf} id={route.id} base={base} params={route.params} />;
-  else content = <ActionView key={`${base}?${route.params.get('rel') ?? ''}&${route.params.getAll('filter').join(',')}`} leaf={leaf} base={base} params={route.params} />;
+  // JSON keeps an explicitly cleared selection (`?filter=`) apart from a fresh visit, so the menu reopens on the defaults.
+  else content = <ActionView key={`${base}?${route.params.get('rel') ?? ''}&${JSON.stringify(route.params.getAll('filter'))}`} leaf={leaf} base={base} params={route.params} />;
 
   return (
     <div className="shell">

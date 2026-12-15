@@ -1180,7 +1180,7 @@ export function suggestBillAutopost(db, bill) {
 }
 
 /** Post a draft move: invoices get their journal items generated; manual entries must balance. */
-export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true } = {}) {
+export function postMove(db, id, { autoPost = false, anonymous = false, login = currentActor()?.login ?? null, isAdmin = currentActor() ? currentActor().isAdmin : true, reversalRef = null } = {}) {
   const postingContext = anonymous ? { login: null, isAdmin: false } : { login, isAdmin };
   let r = read(db, 'account.move', id);
   const scheduledDate = r?.move_type === 'entry' && r.date ? r.date : (r?.invoice_date ?? r?.date ?? today());
@@ -1283,6 +1283,7 @@ export function postMove(db, id, { autoPost = false, anonymous = false, login = 
       const revResult = reverseEntry(posted, read(posted, 'account.move', id), r.reverse_date, {
         journal_id: r.reverse_journal_id ?? r.journal_id,
         scheduled: r.reverse_date > today(),
+        ...(reversalRef ? { reversalRef } : {}),
       });
       reversed = revResult.db;
       revMove = read(reversed, 'account.move', revResult.id);
@@ -7394,6 +7395,8 @@ export const accountingModels = {
       adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       deferred_source_move_id: { type: 'many2one', relation: 'account.move', label: 'Deferred Source Document', readonly: true, hidden: true, copy: false },
+      accrued_purchase_line_ids: { type: 'many2many', relation: 'purchase.order.line', label: 'Accrued Purchase Order Lines', readonly: true, hidden: true, copy: false,
+        help: 'Purchase order lines this accrual entry covers, not accrued again while it stands.' },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
       inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
+import { migrate } from './migrations.js';
 import { models } from './models/index.js';
 import { billableLines, billControlModels, matchBill, checkBillMatch, priceDifferenceLines } from './models/billcontrol.js';
 import { accountId, invoiceLines, isBalanced } from './models/ledger.js';
@@ -19,12 +20,27 @@ const receipt = (db, po, qty) => {
   return run(next, 'stock.picking', picking.id, 'Validate').db;
 };
 
-test('confirmed service orders with a stale receipt policy still offer Create Bill', () => {
-  const service = create(seed(), 'product', { name: 'Consulting', type: 'service', purchase_method: 'receive' });
-  const po = create(service.db, 'purchase.order', { partner_id: 2, state: 'purchase', order_line: [{ product_id: service.id, qty: 1, price_unit: 100, purchase_method: 'receive', qty_delivered: 0 }] });
-  const stored = read(po.db, 'purchase.order', po.id);
-  assert.equal(stored.invoice_status, 'to_invoice');
-  assert.equal(billControlModels['purchase.order'].form.buttons.find((b) => b.label === 'Create Bill').when(stored, po.db), true);
+test('a service is billed on ordered quantities by default and on received ones when its bill control says so', () => {
+  const order = (vals, received) => {
+    const service = create(seed(), 'product', { name: 'Consulting', type: 'service', ...vals });
+    const po = create(service.db, 'purchase.order', { partner_id: 2, state: 'purchase', order_line: [{ product_id: service.id, qty: 10, price_unit: 100, qty_delivered: received }] });
+    return { db: po.db, id: po.id, status: read(po.db, 'purchase.order', po.id).invoice_status, toBill: billableLines(po.db, po.id)[0].toBill };
+  };
+  const byDefault = order({}, 0);
+  assert.deepEqual([byDefault.status, byDefault.toBill], ['to_invoice', 10]);
+  const nothingReceived = order({ purchase_method: 'receive' }, 0);
+  assert.deepEqual([nothingReceived.status, nothingReceived.toBill], ['no', 0]);
+  const partly = order({ purchase_method: 'receive' }, 6);
+  assert.deepEqual([partly.status, partly.toBill], ['to_invoice', 6]);
+  const billed = run(partly.db, 'purchase.order', partly.id, 'Create Bill').db;
+  assert.equal(search(billed, 'account.move').find((m) => m.purchase_id === partly.id).invoice_line_ids[0].qty, 6);
+});
+
+test('the upgrade keeps stored services billed on ordered quantities', () => {
+  const db = seed();
+  const [service, goods] = ['service', 'goods'].map((type) => search(db, 'product').find((p) => p.type === type));
+  const old = { ...db, schema_version: 110, records: { ...db.records, product: [{ ...service, purchase_method: 'receive' }, { ...goods, purchase_method: 'receive' }] } };
+  assert.deepEqual(migrate(old).records.product.map((p) => p.purchase_method), ['purchase', 'receive']);
 });
 
 test('bill control: seed loads and overrides retain valuation and purchase agreement definitions', () => {

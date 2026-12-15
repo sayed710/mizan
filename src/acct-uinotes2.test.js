@@ -153,7 +153,7 @@ test('UINOTES2 migration 108: older purchase lines get their unit and done moves
     },
   };
   const upgraded = migrate(legacy);
-  assert.equal(upgraded.schema_version, 110);
+  assert.equal(upgraded.schema_version, 111);
   assert.ok(upgraded.records['purchase.order'].every((po) => po.order_line.every((l) => l.uom_id)));
   const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
   assert.ok(done.length > 0);

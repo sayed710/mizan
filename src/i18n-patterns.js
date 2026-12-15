@@ -37,6 +37,12 @@ const patterns = {
   'Please answer: {1}': 'يرجى الإجابة عن: {1}',
   '{1} record(s) match': 'عدد السجلات المطابقة: {1}',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
+  // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
+  '{1} entry as of {2}': 'قيد {1*} في {2}',
+  '{1} - {2}; {3} {4} Billed, {5} {6} Received at {7} each': '{1} - {2}؛ المفوتر {3} {4*}، المستلم {5} {6*} بسعر {7} للوحدة',
+  'Reversal of: {1}': 'عكس: {1*}',
+  'Accrual entry created on {1}: {2}. And its reverse entry: {3}.': 'أُنشئ قيد الاستحقاق في {1}: {2}. وقيده العكسي: {3}.',
+  'Select an active {1} belonging to this company': 'اختر {1*} نشطاً تابعاً لهذه الشركة',
   'Configure the {1} account on asset {2}': 'حدّد حساب {1*} على الأصل {2}',
   '{1} account {2} belongs to another company': 'حساب {1*} ({2}) يتبع شركة أخرى',
   'Configure the disposal {1} account on company {2}': 'حدّد حساب {1*} الاستبعاد على الشركة {2}',

@@ -21,9 +21,11 @@ const allFind = (root, pred, out = []) => {
   for (const child of root.childNodes ?? []) allFind(child, pred, out);
   return out;
 };
-const analyticItemsLeaf = () => findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items');
+// The lines here are manual analytic items without a financial account, which the list's default "P&L Accounts"
+// filter hides (as Odoo 20): open it without that default to test plans and their filters.
+const analyticItemsLeaf = () => ({ ...findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items'), defaultFilters: [] });
 
-async function mountAnalyticList(initialDb, params = new URLSearchParams('view=list')) {
+async function mountAnalyticList(initialDb, params = new URLSearchParams('view=list'), leaf = analyticItemsLeaf()) {
   const prevStorage = globalThis.localStorage;
   const prevPrompt = globalThis.prompt;
   const mem = new Map();
@@ -57,7 +59,6 @@ async function mountAnalyticList(initialDb, params = new URLSearchParams('view=l
   const host = globalThis.document.createElement('div');
   host.ownerDocument = globalThis.document;
   const root = createRoot(host);
-  const leaf = analyticItemsLeaf();
   const render = async (nextParams = params) => {
     await React.act(async () => {
       root.render(React.createElement(ActionView, {
@@ -412,5 +413,65 @@ test('multi-company analytic-items offers allowed and shared root plans while ex
     assert.ok(find(disallowedUrlCtx.host, (n) => hasClass(n, 'empty')));
   } finally {
     await disallowedUrlCtx.done();
+  }
+});
+
+test('a cleared P&L filter survives a visit to an item form and back; a fresh visit and Gross Margin keep their defaults', async () => {
+  let db = seed();
+  const project = create(db, 'account.analytic.account', { name: 'Fit-out', plan_id: db.records['account.analytic.plan'][0].id }); db = project.db;
+  const manual = create(db, 'account.analytic.line', { name: 'Site visit (no financial account)', date: '2026-01-05', account_id: project.id, amount: -15, category: 'other' }); db = manual.db;
+  const leaf = findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items');
+  const { FormView } = await import('./views/FormView.jsx');
+  const ctx = await mountAnalyticList(db, new URLSearchParams('view=list'), leaf);
+  const shown = () => ctx.host.textContent.includes('Site visit');
+  const expand = async () => {
+    for (const row of allFind(ctx.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row') && props(n)?.['aria-expanded'] === false)) {
+      await ctx.React.act(async () => { props(row).onClick(); });
+    }
+  };
+  try {
+    await expand();
+    assert.equal(shown(), false, 'a fresh visit opens on "P&L Accounts", as Odoo 20');
+    const clear = find(ctx.host, (n) => n.tagName === 'BUTTON' && props(n)?.['aria-label'] === 'Remove filter P&L Accounts');
+    await ctx.React.act(async () => { props(clear).onClick(); });
+    await expand();
+    assert.equal(shown(), true, 'the cleared list shows the item');
+    // Opening the item and New carry the empty selection to the form.
+    const itemRow = allFind(ctx.host, (n) => n.tagName === 'TR' && !hasClass(n, 'group-row') && n.textContent.includes('Site visit'))[0];
+    await ctx.React.act(async () => { props(itemRow).onClick(); });
+    assert.match(globalThis.location.hash, new RegExp(`/analytic-items/${manual.id}\\?view=list&filter=$`));
+    const newLink = find(ctx.host, (n) => n.tagName === 'A' && n.textContent === 'New');
+    assert.equal(props(newLink).href, '#/accounting/analytic-items/new?view=list&filter=');
+    // The form's breadcrumb (and Save, which reuses its query) brings the empty selection back.
+    const formParams = new URLSearchParams(globalThis.location.hash.split('?')[1]);
+    const formHost = globalThis.document.createElement('div');
+    formHost.ownerDocument = globalThis.document;
+    const { createRoot } = await import('react-dom/client');
+    const formRoot = createRoot(formHost);
+    await ctx.React.act(async () => { formRoot.render(ctx.React.createElement(FormView, { leaf, id: String(manual.id), base: '#/accounting/analytic-items', params: formParams })); });
+    const crumb = find(formHost, (n) => n.tagName === 'A' && n.textContent === 'Analytic Items');
+    const backHref = props(crumb).href;
+    assert.equal(backHref, '#/accounting/analytic-items?view=list&filter=');
+    await ctx.React.act(async () => formRoot.unmount());
+    await ctx.done();
+    const back = await mountAnalyticList(ctx.getDb(), new URLSearchParams(backHref.split('?')[1]), leaf);
+    try {
+      for (const row of allFind(back.host, (n) => n.tagName === 'TR' && hasClass(n, 'group-row') && props(n)?.['aria-expanded'] === false)) {
+        await back.React.act(async () => { props(row).onClick(); });
+      }
+      assert.equal(back.host.textContent.includes('Site visit'), true, 'back from the form, the item is still listed');
+    } finally {
+      await back.done();
+    }
+    // Gross Margin (?rel=) opens unfiltered and adds no filter to its links.
+    const margin = await mountAnalyticList(ctx.getDb(), new URLSearchParams(`view=list&rel=account_id:${project.id}`), leaf);
+    try {
+      assert.equal(props(find(margin.host, (n) => n.tagName === 'A' && n.textContent === 'New')).href, `#/accounting/analytic-items/new?view=list&rel=account_id:${project.id}`);
+    } finally {
+      await margin.done();
+    }
+  } catch (error) {
+    await ctx.done().catch(() => {});
+    throw error;
   }
 });

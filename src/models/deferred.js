@@ -10,11 +10,15 @@ import { allocateCents, companyCurrencyRecord, documentCurrency, roundCurrency }
 import { t } from '../i18n.js';
 
 // Decoupled from accounting.js / hash_chain.js to avoid circular module imports.
-var deferredPostMoveHook = null;
+// accounting.js registers these hooks while it evaluates, and deferred.js sits in an import cycle with it
+// (deferred.js -> analyticplus.js -> company.js -> accounting.js -> deferred.js), so accounting.js can evaluate
+// first. The bindings are hoisted `var`s with no initializer on purpose: an `= null` here would run after that
+// registration and wipe the hooks, and a `let` would throw before initialization.
+var deferredPostMoveHook;
 export function registerDeferredPostMoveHook(fn) {
   deferredPostMoveHook = fn;
 }
-var deferredSecureHook = null;
+var deferredSecureHook;
 export function registerDeferredSecureHook(fn) {
   deferredSecureHook = fn;
 }

@@ -172,6 +172,8 @@ test('form view matches Odoo 20 layout: titleLabel, placeholder, smart button, t
     assert.deepEqual(fieldLabelsOf(groups[1]), [
       'Income Account',
       'Expense Account',
+      'Bills to Receive Account',
+      'Billed Not Received Account',
       'Invoices to be Issued Account',
       'Invoiced Not Delivered Account',
     ]);
@@ -280,8 +282,8 @@ test('canonical income/expense accounts resolve invoice lines and COGS after mig
   };
 
   const migrated = migrate(legacyDb);
-  assert.equal(SCHEMA_VERSION, 110);
-  assert.equal(migrated.schema_version, 110);
+  assert.equal(SCHEMA_VERSION, 111);
+  assert.equal(migrated.schema_version, 111);
   assert.equal(migrate(migrated), migrated, 'migration 48 is idempotent');
 
   const cat = read(migrated, 'product.category', 950);
