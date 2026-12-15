@@ -11,7 +11,7 @@ import { models } from './registry.js';
 import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED_MODELS } from './orm.js';
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
-import { cleanFavorites, cleanMessage, cleanRecord } from './validate.js';
+import { cleanFavorites, cleanMessage, cleanRecord, cleanValue } from './validate.js';
 import { scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
 import { authorityDeleteRules, authorityRules } from './models/authority.js';
 import { commercialPartnerId, total } from './models/common.js';
@@ -478,7 +478,7 @@ function merge(model, stored, raw, base, visibleStored = stored) {
   const keyOf = (k) => models[model].fields?.[k]?.mergeKey;
   if (!base || typeof base !== 'object' || Array.isArray(base)) {
     // A create (or an edit without a base) may not bring two rows for one key of a `mergeKey` array.
-    for (const k of Object.keys(raw)) if (keyOf(k)) refuseDuplicateKeys(keyOf(k), raw[k], stored?.[k], `${model}.${k}`);
+    for (const k of Object.keys(raw)) if (keyOf(k)) refuseDuplicateKeys(keyOf(k), keyedRows(model, k, raw[k]), stored?.[k], `${model}.${k}`);
     // Legacy partial updates must not erase the state or content of a locked record.
     return stored && models[model].form?.lockedWhen?.(stored) ? { ...stored, ...raw } : raw;
   }
@@ -490,7 +490,7 @@ function merge(model, stored, raw, base, visibleStored = stored) {
   if (stale) throw conflict(stale);
   const out = { ...stored };
   for (const k of Object.keys(base)) {
-    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], base[k], k in raw ? raw[k] : [], () => conflict(k), `${model}.${k}`);
+    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], keyedRows(model, k, base[k]), k in raw ? keyedRows(model, k, raw[k]) : [], () => conflict(k), `${model}.${k}`);
     else if (k in raw) out[k] = raw[k];
     else delete out[k];
   }
@@ -519,13 +519,33 @@ function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict, where
   }
   return [...out.values()];
 }
+/**
+ * A client-sent `mergeKey` array, checked like the saved field (an array of plain rows within the row limit) before
+ * it is indexed: an omitted or empty value is the explicit clear `cleanValue` allows, anything else is refused, so a
+ * malformed value can never be read as "every row removed".
+ */
+function keyedRows(model, k, value) {
+  const cleaned = cleanValue(models[model].fields[k], value, `${model}.${k}`);
+  return cleaned ? value : [];
+}
+/** Rows by key, in one pass. */
+function groupByKey(keyOf, rows) {
+  const out = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = keyOf(row);
+    if (out.has(key)) out.get(key).push(row);
+    else out.set(key, [row]);
+  }
+  return out;
+}
 /** Refuses `rows` holding two rows for one key, unless those rows came unchanged from `prior` (older stored data). */
 function refuseDuplicateKeys(keyOf, rows, prior, where) {
-  if (!Array.isArray(rows)) return;
-  const group = (list, key) => (Array.isArray(list) ? list : []).filter((row) => keyOf(row) === key);
-  const keys = rows.map((row) => keyOf(row));
-  const twice = keys.find((key, i) => keys.indexOf(key) !== i && same(group(rows, key)) !== same(group(prior, key)));
-  if (twice !== undefined) throw new Error(`Invalid value for ${where}: only one row per company is allowed`);
+  let priorGroups;
+  for (const [key, group] of groupByKey(keyOf, rows)) {
+    if (group.length < 2) continue;
+    priorGroups ??= groupByKey(keyOf, prior);
+    if (same(group) !== same(priorGroups.get(key) ?? [])) throw new Error(`Invalid value for ${where}: only one row per company is allowed`);
+  }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
 const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];

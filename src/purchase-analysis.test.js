@@ -575,3 +575,40 @@ test('the confirmation date survives a sync that drops it, and a create never ta
     assert.ok(read(made.db, 'purchase.order', made.id).date_approve >= started, 'an order created confirmed is stamped now');
   }
 });
+
+test('a malformed Supplier Currency rows value is refused, not read as removing every row; null still clears', () => {
+  const { base, eur, other, home } = vendorCompanies();
+  const start = applyDiff(base, diffDb(base, write(base, 'res.partner', 7, { property_purchase_currency_id: eur.id })));
+  assert.equal(read(start, 'product.supplierinfo', home).currency_id, eur.id);
+  // An edit whose baseline carries the rows (it changes the currency and the location), with the rows replaced.
+  const sent = (value) => {
+    const diff = diffDb(start, write(start, 'res.partner', 7, { property_purchase_currency_id: other.id, purchase_incoterm_location: 'Alexandria' }));
+    assert.ok('purchase_currency_lines' in diff.bases['res.partner'][7]);
+    const partner = diff.upserts['res.partner'].find((p) => p.id === 7);
+    return { ...diff, upserts: { ...diff.upserts, 'res.partner': [{ ...partner, purchase_currency_lines: value }] } };
+  };
+  for (const value of [{ company_id: 1, currency_id: eur.id }, 'EUR', 3, [5]]) {
+    assert.throws(() => applyDiff(start, sent(value)), { message: 'Invalid value for res.partner.purchase_currency_lines' });
+  }
+  assert.equal(vendorCurrency(start, 1), eur.id, 'nothing was saved');
+  // A valid explicit clear removes the row and, as in Odoo, the vendor prices lose that currency.
+  const cleared = applyDiff(start, sent(null));
+  assert.equal(vendorCurrency(cleared, 1), null);
+  assert.equal(read(cleared, 'product.supplierinfo', home).currency_id ?? null, null);
+  assert.equal(read(cleared, 'res.partner', 7).purchase_incoterm_location, 'Alexandria');
+});
+
+test('oversized Supplier Currency rows are refused by the row limit before any duplicate check, on create and on edits', () => {
+  const { base, eur } = vendorCompanies();
+  const rows = Array.from({ length: 501 }, () => ({ company_id: 1, currency_id: eur.id }));
+  const refused = { message: 'Invalid value for res.partner.purchase_currency_lines' };
+  const made = create(base, 'res.partner', { name: 'Bulk vendor' });
+  const forged = { ...made.db, records: { ...made.db.records, 'res.partner': made.db.records['res.partner'].map((p) => (p.id === made.id ? { ...p, purchase_currency_lines: rows } : p)) } };
+  assert.throws(() => applyDiff(base, diffDb(base, forged)), refused);
+  // A based edit: the submitted rows and the client's baseline are both capped.
+  const diff = diffDb(base, write(base, 'res.partner', 7, { property_purchase_currency_id: eur.id }));
+  const partner = diff.upserts['res.partner'].find((p) => p.id === 7);
+  assert.throws(() => applyDiff(base, { ...diff, upserts: { ...diff.upserts, 'res.partner': [{ ...partner, purchase_currency_lines: rows }] } }), refused);
+  const bases = { ...diff.bases, 'res.partner': { ...diff.bases['res.partner'], 7: { ...diff.bases['res.partner'][7], purchase_currency_lines: rows } } };
+  assert.throws(() => applyDiff(base, { ...diff, bases }), refused);
+});
