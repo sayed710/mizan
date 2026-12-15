@@ -20,7 +20,8 @@ const agreement = (db, id) => {
 /** Return a new order with matching vendor prices, preserving unmatched lines. */
 export function applyVendorPrices(db, order) {
   return { ...order, order_line: (order.order_line ?? []).map((l) => {
-    const price = vendorPrice(db, l.product_id, { partnerId: order.partner_id, qty: l.qty, date: order.date_order || today(), currencyId: order.currency_id, companyId: order.company_id, uomId: l.uom_id });
+    // A line without a unit counts in the product's stock unit, so it is priced in it, never in the purchase unit.
+    const price = l.product_id ? vendorPrice(db, l.product_id, { partnerId: order.partner_id, qty: l.qty, date: order.date_order || today(), currencyId: order.currency_id, companyId: order.company_id, uomId: l.uom_id ?? productUnit(db, l.product_id) }) : null;
     // The applied price is automatic (technical_price_unit, purchase-order-lines.js): later quantity or unit changes keep
     // following the tiers, and a price that was pending (price_pending) is settled.
     if (!price) return { ...l };
@@ -51,6 +52,13 @@ export function agreementUnit(db, productId, agreed = null) {
 const cleanQty = (qty) => Number(Number(qty).toPrecision(12));
 
 /**
+ * The margin two agreement quantities may differ by and still be equal: each converted quantity is cut to 12 significant
+ * digits, so 11 units and then 1 unit of a one-dozen agreement round to 0.083333333333 dozen left and 0.0833333333333
+ * dozen asked. A relative 1e-9 absorbs that noise and is far below any quantity a unit's rounding can express.
+ */
+const qtyTolerance = (qty) => 1e-9 * Math.max(1, Math.abs(Number(qty) || 0));
+
+/**
  * An order line's quantity in the agreement unit `basis` (default: agreementUnit without a stored unit), as Odoo's
  * _compute_ordered_qty converts each line before summing. A line without a unit is in the product's stock unit.
  */
@@ -68,8 +76,23 @@ export function remainingQty(db, requisitionId) {
     const basis = agreementUnit(db, l.product_id, l);
     const qty_ordered = cleanQty(confirmed.flatMap((p) => p.order_line ?? []).filter((p) => p.product_id === l.product_id && !p.display_type)
       .reduce((sum, p) => sum + agreementQty(db, p, basis), 0));
-    return { ...l, qty_ordered, remaining: Math.max(0, cleanQty(Number(l.product_qty) - qty_ordered)) };
+    const left = cleanQty(Number(l.product_qty) - qty_ordered);
+    // A remainder within conversion noise is nothing left, so an exhausted line offers no tiny quantity.
+    return { ...l, qty_ordered, remaining: left > qtyTolerance(l.product_qty) ? left : 0 };
   });
+}
+
+/**
+ * Whether an agreement line's unit can measure its product: no unit (the product's own is used), or a unit of the
+ * category of the product's stock unit. Mizan's units convert only within a category (uom.js), so a line in kilograms
+ * for a product counted in units could never be ordered or received. Odoo 17 limited the line's unit to the product's
+ * category the same way (product_uom_id domain); Odoo 20 has no unit categories.
+ */
+export function agreementUnitFits(db, productId, uomId) {
+  if (!uomId) return true;
+  const unit = read(db, 'uom.uom', uomId);
+  const stock = read(db, 'uom.uom', productUnit(db, productId));
+  return Boolean(unit && (!stock || unit.category_id === stock.category_id));
 }
 
 /** Confirm a valid draft agreement. */
@@ -80,6 +103,7 @@ export function confirmRequisition(db, id) {
   if (r.date_start && r.date_end && r.date_start > r.date_end) throw new Error('End date must follow start date');
   if (!r.line_ids?.length || r.line_ids.some((l) => !read(db, 'product', l.product_id) || !(Number(l.product_qty) > 0))) throw new Error('Add products with positive quantities');
   if (new Set(r.line_ids.map((l) => l.product_id)).size !== r.line_ids.length) throw new Error('Use one agreement line per product');
+  if (r.line_ids.some((l) => !agreementUnitFits(db, l.product_id, l.uom_id))) throw new Error('Use a unit of the product\'s unit category on each agreement line');
   if (r.type === 'blanket' && !read(db, 'res.partner', r.vendor_id)) throw new Error('A blanket order needs a vendor');
   if (r.type === 'blanket' && r.line_ids.some((l) => !(Number(l.price_unit) > 0))) throw new Error('A blanket order needs positive prices');
   // Each line keeps the unit its quantity and price were agreed in (Odoo's stored uom_id), set here if the form did not.
@@ -96,8 +120,8 @@ export function newQuotationFromRequisition(db, requisitionId, { partnerId } = {
   const lines = remainingQty(db, r.id).map((l) => {
     const qty = r.type === 'blanket' ? l.remaining : Number(l.product_qty);
     // Odoo's _prepare_purchase_order_line copies the agreement line's unit and prices in it; a line stored without one
-    // stays unitless, as before.
-    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id, uomId: l.uom_id ?? null });
+    // stays unitless, as before, and is then priced in the product's stock unit it counts in (not the purchase unit).
+    const price = vendorPrice(db, l.product_id, { partnerId: vendor, qty, date: today(), currencyId: r.currency_id, companyId: r.company_id, uomId: l.uom_id ?? productUnit(db, l.product_id) });
     const prod = read(db, 'product', l.product_id);
     const stock = productUnit(db, l.product_id);
     const cost = Number(prod?.cost ?? 0);
@@ -115,7 +139,8 @@ export function compareAlternatives(db, requisitionId) {
   return (r.line_ids ?? []).map((l) => {
     const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => ({
       po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total,
-      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order })?.delay ?? null,
+      // The quotation company's vendor line (a stored quotation without one is company 1's), in the line's unit.
+      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order, companyId: p.company_id ?? 1, uomId: x.uom_id ?? productUnit(db, x.product_id) })?.delay ?? null,
     })));
     const best = Math.min(...alternatives.map((a) => a.price));
     return { product_id: l.product_id, alternatives: alternatives.map((a) => ({ ...a, best: a.price === best })) };
@@ -145,7 +170,7 @@ const confirmOrder = (db, r) => {
         const agreed = remaining.find((l) => l.product_id === product);
         const basis = agreementUnit(db, product, agreed);
         const qty = cleanQty(productLines.filter((l) => l.product_id === product).reduce((sum, l) => sum + agreementQty(db, l, basis), 0));
-        if (!(qty > 0) || qty > (agreed?.remaining ?? 0)) throw new Error('Quantity exceeds the blanket order remaining quantity');
+        if (!(qty > 0) || !agreed || qty - agreed.remaining > qtyTolerance(agreed.product_qty)) throw new Error('Quantity exceeds the blanket order remaining quantity');
       }
     }
   }
@@ -196,7 +221,8 @@ export const purchasePlusModels = {
       date_end: { type: 'date', label: 'End Date' },
       sequence: { type: 'integer', label: 'Sequence' },
       // Odoo's company_id (default: the current company), shown with several companies; company.js withCompany sets the
-      // default and checks the vendor and product belong to it. Orders use only their company's lines (routes.js supplierLines).
+      // default and checks the vendor and product belong to it. Orders use only their company's lines and the lines left
+      // without a company, which every company shares (routes.js supplierLines).
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
@@ -216,7 +242,8 @@ export const purchasePlusModels = {
         product_id: { type: 'many2one', relation: 'product', label: 'Product' },
         product_qty: { type: 'float', label: 'Quantity' },
         // Odoo's stored line unit (uom_id, 'Unit'): the product's unit when the product is picked, kept afterwards.
-        uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit' },
+        // Only units of the product's unit category (agreementUnitFits, checked again at Confirm).
+        uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit', domain: (u, line, db) => !db || !line?.product_id || agreementUnitFits(db, line.product_id, u.id) },
         price_unit: { type: 'monetary', label: 'Unit Price' },
         qty_ordered: { type: 'float', label: 'Ordered Quantity', readonly: true },
       }, newLine: () => ({ product_qty: 1, price_unit: 0, qty_ordered: 0 }),

@@ -85,12 +85,12 @@ export function procure(db, order) {
 }
 
 /**
- * A product's vendor pricelist lines, of one vendor when given. With `companyId`, only that company's lines, as Odoo's
- * _get_filtered_supplier for the document's company; a line stored without a company belongs to the main company, as
- * every Mizan record (orm.js), so the lookup does not depend on the active company of the UI.
+ * A product's vendor pricelist lines, of one vendor when given. With `companyId`, that company's lines and the lines
+ * without a company, which every company shares (Odoo's product_supplierinfo_comp_rule and _get_filtered_supplier for the
+ * document's company): a line without a company is never read as the main company's.
  */
 export const supplierLines = (db, productId, { partnerId = null, companyId = null } = {}) => search(db, 'product.supplierinfo')
-  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && (companyId == null || (s.company_id ?? 1) === companyId));
+  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && (companyId == null || !s.company_id || s.company_id === companyId));
 
 /** Best vendor pricelist line for a product (of `companyId` when given): valid dates, min quantity, then sequence and price. */
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {

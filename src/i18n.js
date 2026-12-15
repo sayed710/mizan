@@ -1090,6 +1090,7 @@ const ar = {
   'Only draft quotations can be confirmed': 'يمكن تأكيد عروض الأسعار المسودة فقط',
   'The agreement must be ongoing': 'يجب أن تكون الاتفاقية سارية',
   'Quantity exceeds the blanket order remaining quantity': 'الكمية تتجاوز الكمية المتبقية في الأمر الشامل',
+  'Use a unit of the product\'s unit category on each agreement line': 'استخدم في كل سطر من الاتفاقية وحدة من فئة وحدة المنتج',
   'Select a tender quotation': 'اختر عرض سعر للمناقصة',
   'An alternative has already been chosen': 'تم اختيار بديل بالفعل',
   'Only ongoing agreements can be closed': 'يمكن إغلاق الاتفاقيات السارية فقط',

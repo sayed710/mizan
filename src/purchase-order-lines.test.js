@@ -6,11 +6,12 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { selectedSeller, withOrderSections } from './models/purchase-order-lines.js';
 import { vendorWarnings } from './models/crm.js';
-import { applyVendorPrices, chooseAlternative, confirmRequisition, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
+import { applyVendorPrices, chooseAlternative, compareAlternatives, confirmRequisition, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
 import { rateAt } from './models/currency.js';
 import { createCompany, setCompanies } from './models/company.js';
 import { newDefaults } from './views/formDefaults.js';
-import { orderOrderpoints } from './models/orderpoint.js';
+import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
+import { vendorPrice } from './models/routes.js';
 import { prepareOrderPrintLines } from './models/invoicePrint.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
@@ -523,7 +524,14 @@ test('replenishment retries with its own company\'s vendor minimum, not a smalle
   const next = orderOrderpoints(op.db, [op.id]);
   const [rfq] = search(next, 'purchase.order').slice(before);
   assert.ok(rfq, 'an RFQ is created although the product has no fallback vendor');
-  assert.deepEqual([rfq.partner_id, rfq.company_id, rfq.order_line[0].price_unit], [2, 1, 4]);
+  // The vendor is picked on the raised minimum, but the RFQ orders the demand (1), which no vendor line prices: as Odoo's
+  // _prepare_purchase_order_line, 0, not the 10-piece tier's 4.
+  assert.deepEqual([rfq.partner_id, rfq.company_id, rfq.order_line[0].qty, rfq.order_line[0].price_unit], [2, 1, 1, 0]);
+  // Extending the same draft RFQ (merge path) keeps quantity and price consistent too.
+  const again = orderOrderpoints(write(next, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 3 }), [op.id]);
+  assert.equal(search(again, 'purchase.order').length, before + 1, 'the draft RFQ is extended');
+  const [merged] = read(again, 'purchase.order', rfq.id).order_line;
+  assert.deepEqual([merged.qty, merged.price_unit], [3, 0]);
 });
 
 test('an exact blanket quantity after unit conversion is accepted, a larger one refused, and exhaustion leaves nothing', () => {
@@ -593,4 +601,154 @@ test('a pending price retried on a unitless line is priced in its stock unit, no
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: made.id, price: 12, min_qty: 1, uom_id: dozen.id }).db;
   const draft = { partner_id: 2, state: 'draft', date_order: '2026-12-01', company_id: 1, order_line: [] };
   assert.equal(lineDef().onchange({ product_id: made.id, qty: 30, price_unit: 1, technical_price_unit: 1, tax: 0 }, 'qty', db, draft).price_unit, 1, '12 per dozen is 1 per unit');
+});
+
+test('a one-dozen agreement is filled exactly by 11 units and then 1 unit, on the server too', () => {
+  let { db, start } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const made = create(db, 'product', { name: 'Spacer', type: 'goods', purchase_method: 'receive', cost: 1, uom_id: units.id });
+  const agreement = create(made.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: made.id, product_qty: 1, uom_id: dozen.id, price_unit: 60 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  let base = db = sync(start, db, ADMIN);
+  const order = (qty) => {
+    const quote = newQuotationFromRequisition(db, agreement.id);
+    const [line] = read(quote.db, 'purchase.order', quote.id).order_line;
+    return { db: write(quote.db, 'purchase.order', quote.id, { order_line: [{ ...line, uom_id: units.id, qty, price_unit: 5 }] }), id: quote.id };
+  };
+  const first = order(11);
+  db = run(first.db, 'purchase.order', first.id, 'Confirm Order');
+  base = db = sync(base, db);
+  const tooMany = order(2);
+  assert.throws(() => run(tooMany.db, 'purchase.order', tooMany.id, 'Confirm Order'), /Quantity exceeds the blanket order remaining quantity/);
+  const last = order(1);
+  db = run(last.db, 'purchase.order', last.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => [l.qty_ordered, l.remaining]), [[1, 0]], 'exhausted, with no tiny remainder');
+  assert.throws(() => newQuotationFromRequisition(db, agreement.id), /No quantity remains to order/);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.requisition', agreement.id).line_ids[0].qty_ordered, 1);
+});
+
+test('a vendor price per dozen prices a unitless line counting units per unit: Apply Vendor Prices and tender quotations', () => {
+  let { db, start } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const made = create(db, 'product', { name: 'Clip', type: 'goods', purchase_method: 'receive', cost: 2, uom_id: units.id, uom_po_id: dozen.id });
+  db = create(made.db, 'product.supplierinfo', { partner_id: 2, product_id: made.id, price: 12, min_qty: 1, uom_id: dozen.id }).db;
+  const quote = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: made.id, qty: 24, price_unit: 3, technical_price_unit: 3, price_pending: true, tax: 0 }] });
+  db = quote.db;
+  const applied = applyVendorPrices(db, read(db, 'purchase.order', quote.id));
+  assert.deepEqual([applied.order_line[0].uom_id ?? null, applied.order_line[0].price_unit, applied.order_line[0].price_pending], [null, 1, undefined], '12 per dozen is 1 per unit, not 12 per unit');
+  let base = db = sync(start, db, ADMIN);
+  base = db = sync(base, run(db, 'purchase.order', quote.id, 'Apply Vendor Prices'));
+  db = run(db, 'purchase.order', quote.id, 'Confirm Order');
+  const [receipt] = search(db, 'stock.picking').filter((p) => p.purchase_id === quote.id);
+  assert.equal(receipt.move_ids[0].product_uom_qty ?? receipt.move_ids[0].qty ?? receipt.move_ids[0].quantity, 24);
+  db = run(db, 'stock.picking', receipt.id, 'Validate');
+  db = run(db, 'purchase.order', quote.id, 'Create Bill');
+  const [bill] = bills(db, quote.id);
+  assert.equal(bill.invoice_line_ids.find((l) => l.product_id === made.id).price_unit, 1);
+  db = sync(base, db);
+  assert.equal(read(db, 'purchase.order', quote.id).order_line[0].price_unit, 1);
+
+  // A tender line stored before agreement units (no uom_id) is quoted unitless and priced per unit as well.
+  const tender = create(db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: made.id, product_qty: 24, price_unit: 0 }] });
+  const ongoing = { ...tender.db, records: { ...tender.db.records, 'purchase.requisition': tender.db.records['purchase.requisition'].map((r) => (r.id === tender.id ? { ...r, state: 'ongoing' } : r)) } };
+  const tenderQuote = newQuotationFromRequisition(ongoing, tender.id, { partnerId: 2 });
+  const [line] = read(tenderQuote.db, 'purchase.order', tenderQuote.id).order_line;
+  assert.deepEqual([line.uom_id ?? null, line.qty, line.price_unit], [null, 24, 1]);
+});
+
+test('an agreement line unit must be of the product\'s unit category: the picker offers only those and Confirm refuses others', () => {
+  let { db } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const kg = search(db, 'uom.uom').find((u) => u.name === 'kg');
+  const made = create(db, 'product', { name: 'Bolt', type: 'goods', purchase_method: 'receive', cost: 1, uom_id: units.id });
+  db = made.db;
+  const field = models['purchase.requisition'].fields.line_ids.fields.uom_id;
+  const line = { product_id: made.id, product_qty: 2, price_unit: 5 };
+  assert.deepEqual([units, dozen, kg].map((u) => field.domain(u, line, db)), [true, true, false]);
+  assert.equal(field.domain(kg, { product_qty: 1 }, db), true, 'no product picked yet: any unit');
+  const wrong = create(db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ ...line, uom_id: kg.id }] });
+  assert.throws(() => confirmRequisition(wrong.db, wrong.id), /Use a unit of the product's unit category on each agreement line/);
+  assert.equal(read(wrong.db, 'purchase.requisition', wrong.id).state, 'draft');
+  const right = create(wrong.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ ...line, uom_id: dozen.id }] });
+  db = confirmRequisition(right.db, right.id);
+  const quote = newQuotationFromRequisition(db, right.id);
+  db = run(quote.db, 'purchase.order', quote.id, 'Confirm Order');
+  const [receipt] = search(db, 'stock.picking').filter((p) => p.purchase_id === quote.id);
+  assert.ok(receipt, 'a compatible alternate unit still makes a receipt');
+});
+
+test('replenishment counts a vendor minimum of one dozen as 12 units, and prices its RFQ per unit', () => {
+  let db = seed();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const product = create(db, 'product', { name: 'Fuse', type: 'goods', cost: 2, uom_id: units.id });
+  db = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 12, min_qty: 1, uom_id: dozen.id }).db;
+  const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, route_id: 'buy', company_id: 1 });
+  db = op.db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 12, 'raised to the one-dozen minimum in units');
+  const before = search(db, 'purchase.order').length;
+  const next = orderOrderpoints(db, [op.id]);
+  const [rfq] = search(next, 'purchase.order').slice(before);
+  assert.ok(rfq, 'the pack-only vendor is found');
+  assert.deepEqual([rfq.partner_id, rfq.order_line[0].uom_id ?? null, rfq.order_line[0].qty, rfq.order_line[0].price_unit], [2, null, 12, 1]);
+  // A manual quantity below the pack still finds the vendor on the minimum, ordering the demand at Odoo's price 0.
+  const manual = orderOrderpoints(write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 10 }), [op.id]);
+  const [small] = search(manual, 'purchase.order').slice(before);
+  assert.deepEqual([small.partner_id, small.order_line[0].qty, small.order_line[0].price_unit], [2, 10, 0]);
+});
+
+test('a reordering rule without a company buys with company 1\'s vendor lines and RFQs only', () => {
+  let db = seed();
+  const product = create(db, 'product', { name: 'Gasket', type: 'goods', cost: 9 });
+  db = product.db;
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = beta.db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 4, min_qty: 1, company_id: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, price: 3, min_qty: 1, company_id: beta.id }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 2, min_qty: 50, company_id: beta.id }).db;
+  const betaDraft = create(db, 'purchase.order', { partner_id: 2, origin: 'Replenishment', company_id: beta.id, order_line: [] });
+  db = betaDraft.db;
+  const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 4, route_id: 'buy', company_id: 1 });
+  // A rule stored before companies (no company_id).
+  db = { ...op.db, records: { ...op.db.records, 'stock.warehouse.orderpoint': op.db.records['stock.warehouse.orderpoint'].map((r) => (r.id === op.id ? (({ company_id, ...rest }) => rest)(r) : r)) } };
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 4, 'Beta\'s 50-piece minimum does not raise it');
+  const before = search(db, 'purchase.order').length;
+  const next = orderOrderpoints(db, [op.id]);
+  const [rfq] = search(next, 'purchase.order').slice(before);
+  assert.deepEqual([rfq.partner_id, rfq.company_id, rfq.order_line[0].qty, rfq.order_line[0].price_unit], [2, 1, 4, 4], 'company 1\'s vendor and price, not Beta\'s cheaper 3');
+  assert.deepEqual(read(next, 'purchase.order', betaDraft.id).order_line, [], 'Beta\'s draft RFQ is not extended');
+});
+
+test('a vendor line without a company is shared by every company; an owned one stays with its company', () => {
+  let { db, lamp } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = create(beta.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 31, min_qty: 1, company_id: null }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: lamp, price: 30, min_qty: 1, company_id: beta.id }).db;
+  assert.equal(search(db, 'product.supplierinfo').filter((s) => s.product_id === lamp && !s.company_id).length, 1, 'stored without a company');
+  assert.deepEqual([1, beta.id].map((companyId) => vendorPrice(db, lamp, { qty: 2, companyId })?.partner_id), [2, 3]);
+  assert.equal(vendorPrice(db, lamp, { partnerId: 2, qty: 2, companyId: beta.id })?.price, 31, 'Beta orders use the shared line too');
+  const draft = { partner_id: 2, state: 'draft', company_id: beta.id, order_line: [] };
+  assert.equal(lineDef().onchange({ ...lineDef().newLine(draft, db), product_id: lamp, qty: 2 }, 'product_id', db, draft).price_unit, 31);
+});
+
+test('a tender comparison reports the lead days of the quotation company\'s vendor line', () => {
+  let { db, lamp } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = create(beta.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 10, min_qty: 1, delay: 3, company_id: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 12, min_qty: 1, delay: 9, company_id: beta.id }).db;
+  const tender = create(db, 'purchase.requisition', { type: 'tender', company_id: beta.id, line_ids: [{ product_id: lamp, product_qty: 5, price_unit: 0 }] });
+  db = confirmRequisition(tender.db, tender.id);
+  const quote = newQuotationFromRequisition(db, tender.id, { partnerId: 2 });
+  db = quote.db;
+  assert.equal(read(db, 'purchase.order', quote.id).company_id, beta.id);
+  const [row] = compareAlternatives(db, tender.id);
+  assert.deepEqual(row.alternatives.map((a) => [a.partner_id, a.price, a.delay]), [[2, 12, 9]]);
+  db = run(db, 'purchase.requisition', tender.id, 'Compare');
+  assert.ok(db.messages.some((m) => m.model === 'purchase.requisition' && m.res_id === tender.id && String(m.body).includes('lead days 9')), 'the chatter shows Beta\'s delay');
 });
