@@ -315,7 +315,7 @@ const supplierInfoPlan = (db, r) => {
     if (!line || kept.has(s.product_id)) { stale.push(s.id); continue; }
     kept.add(s.product_id);
     // A line without a unit is priced in the product's stock unit, so its row says so and converts like any other.
-    const vals = { partner_id: r.vendor_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null };
+    const vals = { partner_id: r.vendor_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null, company_id: r.company_id ?? 1 };
     if (Object.entries(vals).some(([k, v]) => (s[k] ?? null) !== v)) updates.push([s.id, vals]);
   }
   // One row per product, priced from the line `byProduct` keeps, even when old data holds two lines for a product.
@@ -331,7 +331,7 @@ const syncSupplierInfo = (db, r) => {
     next = create(next, 'product.supplierinfo', {
       partner_id: r.vendor_id, product_id: l.product_id, price: Number(l.price_unit), min_qty: 0,
       ...(uomId ? { uom_id: uomId } : {}), ...(r.currency_id ? { currency_id: r.currency_id } : {}),
-      purchase_requisition_id: r.id, ...(r.company_id ? { company_id: r.company_id } : {}),
+      purchase_requisition_id: r.id, company_id: r.company_id ?? 1,
     }).db;
   }
   return next;
@@ -384,7 +384,7 @@ const isBlanket = (r) => r?.type === 'blanket';
  * read-only on such a row (sequence, lead days, minimum quantity and dates stay editable, as in Odoo), and the row
  * goes only when the agreement no longer wants it (line removed, agreement closed, cancelled or reset).
  */
-const AGREEMENT_ROW_FIELDS = ['partner_id', 'product_id', 'price', 'currency_id', 'uom_id', 'purchase_requisition_id'];
+const AGREEMENT_ROW_FIELDS = ['partner_id', 'product_id', 'price', 'currency_id', 'uom_id', 'company_id', 'purchase_requisition_id'];
 const AGREEMENT_ROW_ERROR = 'This vendor price comes from a blanket order; change the line on the purchase agreement instead.';
 const ownedRow = (r) => !!r?.purchase_requisition_id;
 const storedAgreement = (db, id) => (db.records['purchase.requisition'] ?? []).find((x) => x.id === id) ?? null;
@@ -396,7 +396,7 @@ const agreementRowGuard = (db, before, after) => {
   const line = r && r.type === 'blanket' && r.state === 'ongoing' && r.vendor_id
     ? productLinesOf(r).filter((l) => l.product_id === after.product_id && Number(l.price_unit) > 0).at(-1) : null;
   if (!line) return AGREEMENT_ROW_ERROR;
-  const expected = { partner_id: r.vendor_id, product_id: line.product_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null };
+  const expected = { partner_id: r.vendor_id, product_id: line.product_id, price: Number(line.price_unit), currency_id: r.currency_id ?? null, uom_id: lineUnit(db, line) ?? null, company_id: r.company_id ?? 1 };
   return Object.entries(expected).every(([k, v]) => (after[k] ?? null) === v) ? null : AGREEMENT_ROW_ERROR;
 };
 /** A row may go only when the agreement, as it stands after the delete, no longer wants a row for its product. */

@@ -23,7 +23,7 @@ import {
 import { accountBudgetItems } from './financial-budget.js';
 import { analyticAccountingEnabled } from './analytic-setting.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
-import { purchaseLineId } from './purchase-links.js';
+import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { withOrderSections } from './purchase-layout.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
@@ -7108,7 +7108,7 @@ export const accountingModels = {
         const journal = resolveDocumentJournal(db, { ...r, ...(companyChanged ? { id: null, journal_id: null } : {}), partner_id: po.partner_id, company_id: po.company_id ?? 1, move_type: r.move_type ?? 'in_invoice' });
         const unbilledLines = (po.order_line ?? []).map((l, i) => {
           const toBill = eligible[i]?.toBill ?? Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_invoiced) || 0));
-          const { qty_delivered, qty_invoiced, purchase_method, purchase_line_key, technical_price_unit, id, ...lineData } = l;
+          const lineData = billLineOf(l);
           let accId = lineData.account_id ?? null;
           if (!accId && journal && lineData.product_id) {
             const resolved = invoiceLineOriginalAccount(db, { ...r, partner_id: po.partner_id, fiscal_position_id: po.fiscal_position_id ?? r.fiscal_position_id, company_id: po.company_id ?? r.company_id ?? 1, move_type: r.move_type ?? 'in_invoice' }, lineData, journal);
@@ -7117,7 +7117,6 @@ export const accountingModels = {
           return {
             ...lineData,
             account_id: accId,
-            purchase_line_id: id,
             qty: toBill,
           };
         }).filter((l) => !l.display_type && Number(l.qty) > 0);

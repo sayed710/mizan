@@ -106,8 +106,22 @@ const demandSuppliers = (db, prod, qty, { companyId, stockUnit, ordered, serves 
   .map((s) => ({ ...s, stockMin: supplierMinQty(db, prod, s, stockUnit, { round: true }) }))
   .filter((s) => serves(s, ordered(Math.max(qty, s.stockMin))));
 
-const servesDemand = (db, productId, companyId, stockUnit) => (s, qty) => !s.purchase_requisition_id
-  || blanketCanServe(db, s.purchase_requisition_id, productId, qty, { uomId: stockUnit, companyId });
+const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+const isReplenishment = (op) => (po) => po.state === 'draft' && po.origin === 'Replenishment' && (po.company_id ?? 1) === (op.company_id ?? 1);
+/** The draft RFQ a rule would extend for a vendor and agreement, delivering to the rule's warehouse (none: a new one is made). */
+const draftFor = (db, op, partnerId, requisitionId) => search(db, 'purchase.order').find((po) => isReplenishment(op)(po) && po.partner_id === partnerId
+  && (po.requisition_id ?? null) === requisitionId && (!op.warehouse_id || (po.warehouse_id ?? op.warehouse_id) === op.warehouse_id));
+
+/**
+ * A blanket order competes only while it can serve the demand with the product's lines of other rules on its draft
+ * replenishment RFQs, whatever their warehouse, so two rules cannot together order more than the agreement has left.
+ */
+const servesDemand = (db, op, stockUnit) => (s, qty) => {
+  if (!s.purchase_requisition_id) return true;
+  const alongside = search(db, 'purchase.order').filter((po) => isReplenishment(op)(po) && po.requisition_id === s.purchase_requisition_id)
+    .flatMap((po) => po.order_line ?? []).filter((l) => !ownLineOf(op)(l) && !l.display_type && l.product_id === op.product_id);
+  return blanketCanServe(db, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId: op.company_id ?? 1, alongside });
+};
 
 /**
  * The vendor a Buy rule's demand goes to and the minimum it raises the demand to, decided once for the quantity shown
@@ -116,8 +130,10 @@ const servesDemand = (db, productId, companyId, stockUnit) => (s, qty) => !s.pur
  * never inherits another vendor's one-dozen minimum. No price is converted, so a currency without a rate never stops a
  * rule from being read.
  */
-function demandVendor(db, prod, qty, companyId, stockUnit) {
-  const serves = servesDemand(db, prod.id, companyId, stockUnit);
+function demandVendor(db, op, prod, qty) {
+  const companyId = op.company_id ?? 1;
+  const stockUnit = stockUomId(db, prod);
+  const serves = servesDemand(db, op, stockUnit);
   const ordered = packRounding(db, prod.id);
   const qualified = vendorLine(db, prod.id, { qty, companyId, uomId: stockUnit, accept: (s) => serves(s, ordered(qty)) });
   if (qualified) return { partnerId: qualified.partner_id, min: 0 };
@@ -137,7 +153,7 @@ function qtyToOrder(db, op) {
   const needed = max - forecast;
   const prod = read(db, 'product', op.product_id);
   // Only a rule that buys takes a vendor's minimum (Odoo rounds by a vendor line on the buy route only).
-  const vendor = prod && orderpointRoute(op, prod) !== 'manufacture' ? demandVendor(db, prod, needed, op.company_id ?? 1, stockUomId(db, prod)) : null;
+  const vendor = prod && orderpointRoute(op, prod) !== 'manufacture' ? demandVendor(db, op, prod, needed) : null;
   return { qty: packRounding(db, op.product_id)(Math.max(needed, vendor?.min ?? 0)), raisedFor: vendor?.min > needed ? vendor.partnerId : null };
 }
 
@@ -151,17 +167,8 @@ function buyOrderpoint(db, op, prod, qty, { manual, raisedFor }) {
   const companyId = op.company_id ?? 1;
   const stockUnit = stockUomId(next, prod);
   const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
-  const ownLine = (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
-  const isReplenishment = (po) => po.state === 'draft' && po.origin === 'Replenishment' && (po.company_id ?? 1) === companyId;
-  // The draft this rule would extend for a vendor and agreement (none: a new RFQ is made).
-  const draftFor = (partnerId, requisitionId) => search(next, 'purchase.order').find((po) => isReplenishment(po) && po.partner_id === partnerId && (po.requisition_id ?? null) === requisitionId);
-  // A blanket order competes only while it can serve the demand with the product's other lines on the RFQ it would
-  // extend, so two rules cannot together put more on one RFQ than the agreement has left.
-  const serves = (s, q) => {
-    if (!s.purchase_requisition_id) return true;
-    const alongside = (draftFor(s.partner_id, s.purchase_requisition_id)?.order_line ?? []).filter((l) => !ownLine(l) && !l.display_type && l.product_id === op.product_id);
-    return blanketCanServe(next, s.purchase_requisition_id, op.product_id, q, { uomId: stockUnit, companyId, alongside });
-  };
+  const ownLine = ownLineOf(op);
+  const serves = servesDemand(next, op, stockUnit);
   const price = (options) => vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: (s) => serves(s, qty), ...options });
   // A quantity raised to a vendor's minimum is ordered from that vendor, not from another one it now qualifies for.
   let best = (raisedFor && price({ partnerId: raisedFor })) || price();
@@ -186,13 +193,13 @@ function buyOrderpoint(db, op, prod, qty, { manual, raisedFor }) {
   const requisitionId = requisition?.id ?? null;
   const companyPrice = qualified ? best.price : best ? 0 : (Number(prod?.cost) || 0);
   const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
-  const existingRfq = draftFor(vendor, requisitionId);
+  const existingRfq = draftFor(next, op, vendor, requisitionId);
 
   // The rule's line moves when its demand now goes to another draft: it leaves the other one, and a draft left without a
   // product is cancelled (Mizan rule; Odoo never moves a line), so an empty quotation cannot be confirmed or keep its
   // blanket order from closing.
   for (const po of search(next, 'purchase.order')) {
-    if (po.id === existingRfq?.id || !isReplenishment(po) || !(po.order_line ?? []).some(ownLine)) continue;
+    if (po.id === existingRfq?.id || !isReplenishment(op)(po) || !(po.order_line ?? []).some(ownLine)) continue;
     const kept = po.order_line.filter((l) => !ownLine(l));
     next = write(next, 'purchase.order', po.id, { order_line: kept, ...(kept.some((l) => !l.display_type) ? {} : { state: 'cancel' }) });
   }
@@ -223,6 +230,7 @@ function buyOrderpoint(db, op, prod, qty, { manual, raisedFor }) {
     order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
     origin: 'Replenishment',
     company_id: companyId,
+    ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),
   });
   return requisition

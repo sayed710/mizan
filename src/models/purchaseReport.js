@@ -2,7 +2,7 @@
 // live purchase order lines, one row per line, like Mizan's Invoice Analysis (invoiceReport.js).
 import { read } from '../orm.js';
 import { addDays, commercialPartnerId, monthFilters, today } from './common.js';
-import { companyCurrencyRecord, documentCurrency, round } from '../money.js';
+import { companyCurrencyRecord, documentCurrency, round, roundCurrency } from '../money.js';
 import { conversionRate } from './currency.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
 
@@ -115,7 +115,7 @@ export function purchaseReportLines(db) {
     }
     const factor = rate > 0 ? consolidated.factor(ownCurr) : null;
     const valid = factor != null && factor > 0;
-    const toCompany = (amount) => (valid ? round(round(number(amount) / rate) * factor) : null);
+    const toCompany = (amount) => (valid ? roundCurrency((number(amount) / rate) * factor, consolidated.currency ?? ownCurr) : null);
     const partner = order.partner_id ? read(db, 'res.partner', order.partner_id) : null;
     const commercialId = order.partner_id ? commercialPartnerId(db, order.partner_id) : null;
     const effectiveDate = orderEffectiveDate(db, order, pickingsByOrder);
@@ -132,7 +132,7 @@ export function purchaseReportLines(db) {
       const policy = product ? billPolicy(product) : (line.purchase_method ?? 'receive');
       const taxes = computeLineTaxes(line, { currency: docCurr, side: 'invoice' });
       const planned = line.date_planned ?? order.date_planned ?? null;
-      const average = qtyOrdered && valid ? round(((number(line.qty) * number(line.price_unit)) / rate / qtyOrdered) * factor) : null;
+      const average = qtyOrdered && valid ? toCompany((number(line.qty) * number(line.price_unit)) / qtyOrdered) : null;
       rows.push({
         id: order.id * 10000 + index + 1,
         order_id: order.id,

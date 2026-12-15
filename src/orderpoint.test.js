@@ -183,9 +183,8 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   const vendor = search(base, 'res.partner').find((p) => p.is_company);
   const product = create(base, 'product', { name: 'Shared reorder product', type: 'goods', cost: 10, vendor_id: vendor.id });
   const location = create(product.db, 'stock.location', { name: 'Second stock', usage: 'internal', company_id: 1 });
-  const warehouse = create(location.db, 'stock.warehouse', { name: 'Second warehouse', code: 'SEC', company_id: 1, lot_stock_id: location.id });
-  const first = create(warehouse.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: 'buy' });
-  const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: 'buy' });
+  const first = create(location.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: 'buy' });
+  const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: 'buy' });
   const order = orderpointModels['stock.warehouse.orderpoint'].listActions.find((action) => action.label === 'Order').run;
   let db = order(second.db, [first.id, second.id]);
   const rfq = search(db, 'purchase.order').find((po) => po.origin === 'Replenishment' && po.partner_id === vendor.id);

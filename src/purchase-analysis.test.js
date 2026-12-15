@@ -330,7 +330,8 @@ test('the confirmation date is server-owned: stamped on confirmation, kept on ot
   const base = po.db;
   const order = (db) => read(db, 'purchase.order', po.id);
   // A client that confirms with a back-dated timestamp: the server stamps its own time instead.
-  const forged = { ...base, records: { ...base.records, 'purchase.order': base.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, state: 'purchase', date_approve: '2020-01-01T00:00:00.000Z' } : o)) } };
+  const viaButton = models['purchase.order'].form.buttons.find((b) => b.label === 'Confirm Order').run(base, order(base)).db;
+  const forged = { ...viaButton, records: { ...viaButton.records, 'purchase.order': viaButton.records['purchase.order'].map((o) => (o.id === po.id ? { ...o, date_approve: '2020-01-01T00:00:00.000Z' } : o)) } };
   const started = new Date().toISOString();
   const server = applyDiff(base, diffDb(base, forged));
   assert.equal(order(server).state, 'purchase');

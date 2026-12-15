@@ -7,7 +7,7 @@ import { read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { rateAt } from './currency.js';
 import { currentActor, employeeFor } from './actor.js';
-import { purchaseReceiptModels } from './purchase-receipts.js';
+import { orderPickings, purchaseReceiptModels } from './purchase-receipts.js';
 
 /** Odoo's purchase manager: Mizan has no purchase groups, so administrators approve and unlock (local mode is admin). */
 export const isPurchaseManager = (user = currentActor()) => !user || user.isAdmin !== false;
@@ -37,6 +37,10 @@ const APPROVAL_ERROR = 'Only a purchase manager can approve this purchase order.
 const UNLOCK_ERROR = 'Only a purchase manager can unlock this purchase order.';
 const LOCKED_ERROR = 'Locked Purchase Orders cannot be modified.';
 const VENDOR_ERROR = 'The vendor of a confirmed or cancelled purchase order cannot change.';
+const CURRENCY_ERROR = 'The currency of a confirmed or cancelled purchase order cannot change.';
+const LOCK_ERROR = 'Only a confirmed purchase order can be locked, when the company locks confirmed orders.';
+const NO_RECEIPT_ERROR = 'Confirm this order with its Confirm Order button: its goods have no receipt.';
+const OPEN_TRANSFER_ERROR = 'Cancel this order with its Cancel button: it still has open transfers.';
 const TAXES_ERROR = 'The taxes of a confirmed or cancelled purchase order cannot change.';
 const DATE_APPROVE_ERROR = 'The order date is set when the purchase order is confirmed.';
 const AUTO_LOCK_ERROR = 'This company locks purchase orders when they are confirmed.';
@@ -44,6 +48,17 @@ const confirmed = (state) => state === 'purchase';
 /** Line fields that snapshot the chosen taxes: hidden on the form, so the generic lock does not compare them. */
 const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
 const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
+
+/** A state change saved without the stock side of Confirm Order or Cancel, such as a bare state write through the API. */
+function transitionError(db, before, r) {
+  if (!before || confirmed(before.state) === confirmed(r.state)) return null;
+  const open = orderPickings(db, r).filter((p) => p.state !== 'cancel');
+  if (confirmed(r.state)) {
+    const goods = (r.order_line ?? []).some((l) => !l.display_type && Number(l.qty) > 0 && read(db, 'product', l.product_id)?.type === 'goods');
+    return goods && !open.length ? NO_RECEIPT_ERROR : null;
+  }
+  return r.state === 'cancel' && open.some((p) => p.state !== 'done') ? OPEN_TRANSFER_ERROR : null;
+}
 
 // Extends purchase-receipts.js, which extends billcontrol.js.
 const base = () => purchaseReceiptModels['purchase.order'];
@@ -143,7 +158,8 @@ export const purchaseOrderControlModels = {
           if (!r.date_approve || (before && r.date_approve === (before.date_approve ?? null))) return DATE_APPROVE_ERROR;
           if (lockConfirmedPo(db, r) && !r.locked) return AUTO_LOCK_ERROR;
         }
-        if (ctx.isAdmin !== false) return null;
+        if (r.locked && !before?.locked && !(confirmed(r.state) && lockConfirmedPo(db, r))) return LOCK_ERROR;
+        if (ctx.isAdmin !== false) return transitionError(db, before, r);
         if (confirmed(r.state) && !confirmed(before?.state) && !approvalAllowed(db, r, ctx)) return APPROVAL_ERROR;
         if (!before) return null;
         if (before.locked && !r.locked) return UNLOCK_ERROR;
@@ -152,9 +168,11 @@ export const purchaseOrderControlModels = {
         if (!(confirmed(r.state) && !confirmed(before.state)) && (r.date_approve ?? null) !== (before.date_approve ?? null)) return DATE_APPROVE_ERROR;
         // The vendor is read-only on confirmed and cancelled orders (Odoo's view rule), so the generic lock skips it.
         if (['purchase', 'cancel'].includes(before.state) && r.partner_id !== before.partner_id) return VENDOR_ERROR;
+        // Its prices were approved in its currency, and Create Bill bills in it.
+        if (['purchase', 'cancel'].includes(before.state) && (r.currency_id ?? null) !== (before.currency_id ?? null)) return CURRENCY_ERROR;
         // Mizan keeps a confirmed order's lines as approved and received; their hidden tax snapshot is part of them.
         if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot(r.order_line))) return TAXES_ERROR;
-        return null;
+        return transitionError(db, before, r);
       },
       // A confirmation also sends the vendor, lines and agreement it was checked against (and whose ordered quantities
       // it updates), so it is refused if someone changed them since.

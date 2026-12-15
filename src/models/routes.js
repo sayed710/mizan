@@ -91,7 +91,7 @@ export const supplierUomId = (db, product, info) => info?.uom_id ?? product?.uom
 export const supplierMinQty = (db, product, info, uomId, { round = false } = {}) => {
   const min = Number(info?.min_qty) || 0;
   const unit = supplierUomId(db, product, info);
-  return min && unit && uomId && unit !== uomId ? convert(db, min, unit, uomId, { round }) : min;
+  return min && unit && uomId && (round || unit !== uomId) ? convert(db, min, unit, uomId, { round }) : min;
 };
 
 /** Whether a vendor pricelist line can be read in `uomId`: its unit exists and is in the same category. */

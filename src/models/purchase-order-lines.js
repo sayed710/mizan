@@ -13,7 +13,7 @@ import { unitsCompatible } from './uom.js';
 
 export { isDisplayLine, withOrderSections };
 
-const editable = (r) => !r?.state || ['draft', 'sent'].includes(r.state);
+const editable = (r) => !r?.state || ['draft', 'sent', 'to approve'].includes(r.state);
 
 /**
  * Odoo's selected_seller_id, computed when needed: the vendor pricelist line (its price, lead days and vendor) that
@@ -91,8 +91,9 @@ function pricingWarnings(db, order) {
   if (!db || !editable(order)) return [];
   const messages = new Set();
   for (const line of order.order_line ?? []) {
-    if (isDisplayLine(line) || !line.product_id || typedPrice(line) || agreementPrice(db, order, line) != null) continue;
+    if (isDisplayLine(line) || !line.product_id || typedPrice(line)) continue;
     try {
+      if (agreementPrice(db, order, line) != null) continue;
       automaticPrice(db, order, line, () => line);
       if (pendingPrice(line)) messages.add('Some unit prices are out of date: they are updated when the RFQ is sent or the order is confirmed');
     } catch (e) { messages.add(e instanceof Error ? e.message : String(e)); }
@@ -173,11 +174,11 @@ export const purchaseOrderLineModels = {
             }
             if (isDisplayLine(next) || !next.product_id || !['product_id', 'qty', 'uom_id'].includes(key)) return next;
             const described = key === 'product_id' ? { ...next, name: purchaseDescription(db, next.product_id, record?.company_id ?? 1) } : next;
-            const agreed = agreementPrice(db, record, described);
-            if (agreed != null) return automatic({ ...described, price_unit: agreed });
-            if (key !== 'product_id' && typedPrice(line)) return { ...next, price_unit: line.price_unit, technical_price_unit: line.technical_price_unit };
             let price;
             try {
+              const agreed = agreementPrice(db, record, described);
+              if (agreed != null) return automatic({ ...described, price_unit: agreed });
+              if (key !== 'product_id' && typedPrice(line)) return { ...next, price_unit: line.price_unit, technical_price_unit: line.technical_price_unit };
               price = automaticPrice(db, record, described, key === 'qty' ? costIn(orderLine, db, record, described, opts) : () => next, { keepUnlisted: key === 'qty' });
             } catch {
               // The price stays as it was, pending: a typed price or a later successful repricing settles it, and
@@ -200,9 +201,9 @@ export const purchaseOrderLineModels = {
         const order = { ...r, ...base };
         return { ...base, order_line: (order.order_line ?? []).map((l) => {
           if (isDisplayLine(l) || !l.product_id || typedPrice(l) || Number(l.qty_invoiced) > 0) return l;
-          const agreed = agreementPrice(db, order, l);
-          if (agreed != null) return automatic({ ...l, price_unit: agreed });
           try {
+            const agreed = agreementPrice(db, order, l);
+            if (agreed != null) return automatic({ ...l, price_unit: agreed });
             return automatic({ ...l, price_unit: automaticPrice(db, order, l, costIn(orderLine, db, order, l)) });
           } catch {
             return { ...l, price_pending: true };
@@ -225,7 +226,7 @@ export const purchaseOrderLineModels = {
         warnings: (r, db) => [...(purchase.form.warnings?.(r, db) ?? []), ...pricingWarnings(db, r)],
         buttons: purchase.form.buttons.map((b) => {
           // Reprice pending lines before confirming, so the receipt and the agreement see the stored prices.
-          if (['Confirm Order', 'Choose Alternative'].includes(b.label)) {
+          if (['Confirm Order', 'Approve Order', 'Choose Alternative'].includes(b.label)) {
             return { ...b, run: (db, r, ...args) => {
               if (!editable(r) || !(r.order_line ?? []).some(pendingPrice)) return b.run(db, r, ...args);
               const next = write(db, 'purchase.order', r.id, { order_line: refreshPending(db, r) });

@@ -263,8 +263,7 @@ test("two rules on one product cannot together put more on a blanket order's RFQ
   const { db: base, product, op } = replenishable();
   // A second location with its own rule for the same product.
   const location = create(base, 'stock.location', { name: 'PKG6 second stock', usage: 'internal', company_id: 1 });
-  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 second warehouse', code: 'PK6', company_id: 1, lot_stock_id: location.id });
-  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   let db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op, 6);
@@ -327,8 +326,7 @@ test("a vendor price's unit must measure the product, and a stored row in anothe
 test("a rule rerun that no longer fits a shared blanket order moves its line: only the revised quantity stays open", () => {
   const { db: base, product, op } = replenishable();
   const location = create(base, 'stock.location', { name: 'PKG6 third stock', usage: 'internal', company_id: 1 });
-  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 third warehouse', code: 'PK7', company_id: 1, lot_stock_id: location.id });
-  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   let db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op, 4);
@@ -355,8 +353,7 @@ test("a blanket order that cannot serve the shared RFQ does not lower the retry 
   const plainRow = base.records[INFO].find((s) => s.product_id === product);
   let db = write(base, INFO, plainRow.id, { min_qty: 12 });
   const location = create(db, 'stock.location', { name: 'PKG6 fourth stock', usage: 'internal', company_id: 1 });
-  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 fourth warehouse', code: 'PK8', company_id: 1, lot_stock_id: location.id });
-  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op2.id, 6);
