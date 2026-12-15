@@ -13,8 +13,7 @@ const service = (db) => search(db, 'product').find((p) => p.default_code === 'SR
 test('a purchased service is billable on the ordered quantity, with no receipt', () => {
   const db0 = seed();
   const srv = service(db0);
-  // Products created without the form onchange still carry the "received quantities" default.
-  assert.equal(srv.purchase_method ?? 'receive', 'receive');
+  assert.equal(srv.purchase_method, 'purchase');
   const { db, id } = create(db0, 'purchase.order', { partner_id: 2, order_line: [{ product_id: srv.id, qty: 3, price_unit: 20, tax: 0 }] });
   const confirmed = run(db, 'purchase.order', id, 'Confirm Order');
   const po = read(confirmed, 'purchase.order', id);

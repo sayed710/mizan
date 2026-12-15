@@ -5,6 +5,7 @@ import { addDays, commercialPartnerId, monthFilters, today } from './common.js';
 import { companyCurrencyRecord, documentCurrency, round, roundCurrency } from '../money.js';
 import { conversionRate } from './currency.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
+import { billPolicy } from './purchase-links.js';
 
 const number = (n) => Number(n) || 0;
 
@@ -31,12 +32,6 @@ function uomRatio(db, lineUomId, refUomId) {
   if (!from || !to || from.category_id !== to.category_id || !(Number(from.ratio) > 0) || !(Number(to.ratio) > 0)) return 1;
   return Number(from.ratio) / Number(to.ratio);
 }
-
-/**
- * Services are billed on ordered quantities; goods follow the product's current bill control, as billing itself
- * does (billcontrol.js) and as Odoo's report reads product_tmpl_id.purchase_method.
- */
-const billPolicy = (product) => (product?.type === 'service' ? 'purchase' : product?.purchase_method ?? 'receive');
 
 /**
  * When the goods of an order first arrived: the order's own `effective_date` when another module stores it,
@@ -130,6 +125,7 @@ export function purchaseReportLines(db) {
       const qtyOrdered = number(line.qty) * ratio;
       const qtyReceived = number(line.qty_delivered) * ratio;
       const qtyBilled = number(line.qty_invoiced) * ratio;
+      // The product's current bill control, as billing uses and as Odoo's report reads it.
       const policy = product ? billPolicy(product) : (line.purchase_method ?? 'receive');
       const taxes = computeLineTaxes(line, { currency: docCurr, side: 'invoice' });
       const planned = line.date_planned ?? order.date_planned ?? null;

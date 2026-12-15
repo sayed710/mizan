@@ -1150,7 +1150,7 @@ export function reverseEntry(db, source, dateOrOptions = today(), extraOptions =
   if (journalRec?.company_id && journalRec.company_id !== companyId) throw new Error('Journal belongs to another company');
   const code = journalRec.code;
   const reason = String(opts.reason ?? '').trim();
-  const ref = reason ? `Reversal of ${source.name}, ${reason}` : `Reversal of ${source.name}`;
+  const ref = opts.reversalRef ?? (reason ? `Reversal of ${source.name}, ${reason}` : `Reversal of ${source.name}`);
   const created = create(db, 'account.move', {
     move_type: 'entry',
     state: opts.scheduled ? 'draft' : 'posted',

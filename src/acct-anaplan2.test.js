@@ -78,7 +78,9 @@ async function mountActionView(initialDb, leaf, base, params = new URLSearchPara
 }
 
 async function mountAnalyticItems(initialDb, params = new URLSearchParams('view=list')) {
-  return mountActionView(initialDb, findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items'), '#/accounting/analytic-items', params);
+  // Manual analytic items without a financial account are hidden by the list's default "P&L Accounts" filter (as
+  // Odoo 20): open the list without that default to test plans and search.
+  return mountActionView(initialDb, { ...findLeaf(apps.find((a) => a.id === 'accounting'), 'analytic-items'), defaultFilters: [] }, '#/accounting/analytic-items', params);
 }
 
 const fixture = () => {

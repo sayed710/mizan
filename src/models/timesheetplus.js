@@ -3,7 +3,7 @@ import { accountInCompany } from './account-company.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, today } from './common.js';
 import { currentActor } from './authority.js';
-import { analyticPlusModels } from './analyticplus.js';
+import { analyticPlusModels, legacyAccountCorrection } from './analyticplus.js';
 import { round } from '../money.js';
 
 const model = 'account.analytic.line';
@@ -38,8 +38,14 @@ export function timesheetGuard(db, before, after, ctx) {
     const reset = after.validated === false && changed.every((key) => ['validated', 'validated_by', 'validated_on'].includes(key));
     if (changed.length && !reset) return 'Validated timesheets are read-only; reset to draft first';
   }
+  // A migrated item whose legacy account code was not matched may be given its missing account once
+  // (analyticplus.js legacyAccountCorrection); the analytic line guard accepts only its journal items' accounts.
+  // The journal item an item comes from is a posting fact: fixed like its amount.
+  const accountCorrection = legacyAccountCorrection(before, after);
+  const changed = (key) => (before[key] ?? null) !== (after[key] ?? null);
   if (before?.move_id && ['invoice', 'vendor_bill', 'journal_entry'].includes(before.category)
-    && (before.amount !== after.amount || before.general_account !== after.general_account || before.move_id !== after.move_id || before.category !== after.category)) return 'Generated analytic amounts and accounts are read-only';
+    && (changed('amount') || (changed('general_account') && !accountCorrection) || changed('move_id') || changed('category')
+      || changed('move_line_index'))) return 'Generated analytic amounts and accounts are read-only';
   if (after.general_account) {
     const account = read(db, 'account.account', after.general_account);
     if (!account || !accountInCompany(account, after.company_id ?? 1)) return 'Select a general account belonging to the line company';
@@ -169,6 +175,8 @@ export const timesheetPlusModels = {
       invoiced: { type: 'boolean', label: 'Invoiced' },
       timer_start: { type: 'char', label: 'Timer Started', readonly: true },
       amount: { ...base.fields.amount, readonly: (r) => !!r.move_id || isTimesheet(r) },
+      // An item of a journal entry keeps the entry's accounting date (analyticplus.js analyticLinePostingLinkError).
+      date: { ...base.fields.date, readonly: (r) => !!r.move_id && ['invoice', 'vendor_bill', 'journal_entry'].includes(r.category) },
     },
     defaults: (id) => ({ ...base.defaults(id), validated: false, validated_by: '', validated_on: null, billable: 'non_billable', so_id: null, so_line_index: 0, invoiced: false, timer_start: null }),
     guard: timesheetGuard,

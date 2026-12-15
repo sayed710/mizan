@@ -1,4 +1,4 @@
-import { billLineOf, purchaseLineId } from './purchase-links.js';
+import { billLineOf, billPolicy, purchaseLineId } from './purchase-links.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, subtotal, today } from './common.js';
 import { dueDate } from './terms.js';
@@ -11,8 +11,6 @@ import { sameCommercialPartner } from './reconcile.js';
 import { implicitStockUnit } from './uom.js';
 
 const number = (n) => Number(n) || 0;
-// Services never get a receipt, so they are always billed on ordered quantities.
-const method = (p) => (p?.type === 'service' ? 'purchase' : p?.purchase_method ?? 'receive');
 const quantities = (l, policy) => {
   const ordered = number(l.qty), received = number(l.qty_delivered), billed = number(l.qty_invoiced);
   return { product_id: l.product_id, ordered, received, billed, toBill: Math.max(0, (policy === 'receive' ? received : ordered) - billed) };
@@ -32,12 +30,12 @@ const totalQty = (lines, id) => lines.filter((l) => l.product_id === id).reduce(
 export function billableLines(db, poId) {
   const po = read(db, 'purchase.order', poId);
   if (!po) throw new Error('Purchase order not found');
-  return (po.order_line ?? []).map((l) => quantities(l, method(read(db, 'product', l.product_id))));
+  return (po.order_line ?? []).map((l) => quantities(l, billPolicy(read(db, 'product', l.product_id))));
 }
 
 const status = (r, db) => {
   if (r.state !== 'purchase' || !r.order_line?.length) return 'no';
-  const lines = r.order_line.map((l) => quantities(l, db ? method(read(db, 'product', l.product_id)) : l.purchase_method ?? 'receive'));
+  const lines = r.order_line.map((l) => quantities(l, db ? billPolicy(read(db, 'product', l.product_id)) : l.purchase_method ?? 'receive'));
   if (lines.some((l) => l.toBill > 0)) return 'to_invoice';
   return lines.every((l) => l.billed >= l.ordered) ? 'invoiced' : 'no';
 };
@@ -49,7 +47,7 @@ const policyLines = (db, r) => {
   ...l,
   id: l.id ?? ++nextId,
   purchase_line_key: l.purchase_line_key || crypto.randomUUID(),
-  purchase_method: method(read(db, 'product', l.product_id)),
+  purchase_method: billPolicy(read(db, 'product', l.product_id)),
   ...(l.uom_id ? {} : unitOf(db, l)),
 }));
 };
@@ -129,11 +127,11 @@ export function shouldBePaid(db, bill) {
   const company = read(db, 'res.company', bill.company_id ?? 1);
   if (bill.move_type !== 'in_invoice' || !company?.three_way_matching || bill.force_post || !orderFor(db, bill)) return 'yes';
   const rows = matches(db, bill);
-  if (rows.some((l) => l.status !== 'unmatched_product' && method(read(db, 'product', l.product_id)) === 'receive' && (Number(l.receivedQty) || 0) === 0)) {
+  if (rows.some((l) => l.status !== 'unmatched_product' && billPolicy(read(db, 'product', l.product_id)) === 'receive' && (Number(l.receivedQty) || 0) === 0)) {
     return 'no';
   }
   const curr = documentCurrency(db, bill);
-  if (rows.some((l) => l.status === 'unmatched_product' || (l.status === 'qty_exceeds_received' && method(read(db, 'product', l.product_id)) === 'receive') || roundCurrency(Math.abs(l.priceDifference), curr) > 0)) {
+  if (rows.some((l) => l.status === 'unmatched_product' || (l.status === 'qty_exceeds_received' && billPolicy(read(db, 'product', l.product_id)) === 'receive') || roundCurrency(Math.abs(l.priceDifference), curr) > 0)) {
     return 'exception';
   }
   return 'yes';
@@ -191,7 +189,8 @@ export const billControlModels = {
     return { ...product, fields: { ...product.fields,
       purchase_method: BILL_POLICY,
     }, defaults: (id) => ({ ...product.defaults?.(id), purchase_method: 'receive' }),
-    onchange: (r, key, db) => ({ ...product.onchange?.(r, key, db), ...(key === 'type' ? { purchase_method: r.type === 'service' ? 'purchase' : 'receive' } : {}) }),
+    createDefaults: (db, vals) => ({ ...product.createDefaults?.(db, vals), purchase_method: billPolicy({ type: vals.type }) }),
+    onchange: (r, key, db) => ({ ...product.onchange?.(r, key, db), ...(key === 'type' ? { purchase_method: billPolicy({ type: r.type }) } : {}) }),
     form: { ...product.form, groups: [...product.form.groups, ['purchase_method']] } };
   },
   get 'purchase.order'() {

@@ -3089,6 +3089,17 @@ function migratePurchaseAgreementVendorPrices(db) {
   return next;
 }
 MIGRATIONS.push({ version: 110, name: 'purchase-agreement-vendor-prices', up: migratePurchaseAgreementVendorPrices });
+
+/**
+ * Services used to be billed on ordered quantities whatever their bill control said, and most were stored with the goods
+ * default 'receive'. Bill control now applies to them too, so stored services keep how they were billed until today.
+ */
+function migrateServiceBillControl(db) {
+  const products = db.records?.product;
+  if (!Array.isArray(products) || !products.some((p) => p?.type === 'service' && p.purchase_method !== 'purchase')) return db;
+  return { ...db, records: { ...db.records, product: products.map((p) => (p?.type === 'service' && p.purchase_method !== 'purchase' ? { ...p, purchase_method: 'purchase' } : p)) } };
+}
+MIGRATIONS.push({ version: 111, name: 'service-bill-control', up: migrateServiceBillControl });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

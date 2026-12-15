@@ -542,7 +542,9 @@ export function FormView({ leaf, id, base, params }) {
 
   const view = params.get('view') ?? '';
   const relRaw = params.get('rel');
-  const query = `?view=${view}${relRaw ? `&rel=${relRaw}` : ''}`;
+  // The list's filter selection (ActionView `filterQ`) comes back with the breadcrumb, Save, New and the pager.
+  const filterQuery = params.getAll('filter').map((id) => `&filter=${encodeURIComponent(id)}`).join('');
+  const query = `?view=${view}${relRaw ? `&rel=${relRaw}` : ''}${filterQuery}`;
   const backHash = `${base}${query}`;
 
   // A record outside this menu's domain (e.g. a journal entry id under Invoices) is not shown under the wrong breadcrumb.
