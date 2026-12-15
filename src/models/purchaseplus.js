@@ -2,12 +2,14 @@ import { create, read, search, write, postNote } from '../orm.js';
 import { today, pad, amounts } from './common.js';
 import { salesModels } from './sales.js';
 import { productTax } from './taxes.js';
-import { supplierUnitFits, vendorPrice } from './routes.js';
+import { selectSupplierLine, supplierUnitFits, vendorPrice } from './routes.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 
 export { vendorPrice };
 
 const draft = (r) => ['draft', 'sent'].includes(r.state);
+/** A vendor line's lead days, as vendorPrice reports them; null without a line. */
+const lineDelay = (line) => (line ? Number(line.delay ?? 0) : null);
 const orders = (db, id) => search(db, 'purchase.order').filter((p) => p.requisition_id === id);
 const agreement = (db, id) => {
   const r = read(db, 'purchase.requisition', id);
@@ -155,7 +157,8 @@ export function compareAlternatives(db, requisitionId) {
     const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => ({
       po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total,
       // The quotation company's vendor line (a stored quotation without one is company 1's), in the line's unit.
-      delay: vendorPrice(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order, companyId: p.company_id ?? 1, uomId: x.uom_id ?? productUnit(db, x.product_id) })?.delay ?? null,
+      // Only the line is needed, not its price, so a vendor price in a currency without a rate does not stop the comparison.
+      delay: lineDelay(selectSupplierLine(db, x.product_id, { partnerId: p.partner_id, qty: x.qty, date: p.date_order, companyId: p.company_id ?? 1, uomId: x.uom_id ?? productUnit(db, x.product_id) })),
     })));
     const best = Math.min(...alternatives.map((a) => a.price));
     return { product_id: l.product_id, alternatives: alternatives.map((a) => ({ ...a, best: a.price === best })) };

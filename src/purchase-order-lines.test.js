@@ -971,3 +971,62 @@ test('a 10,000,000,000.01-unit blanket order keeps its last 0.01 and refuses a 0
   db = run(last.db, 'purchase.order', last.id, 'Confirm Order');
   assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0]);
 });
+
+// Qodo round on PR #412: choosing a replenishment vendor converts no price, and only vendor lines in effect set a minimum.
+
+/** A goods product in Units with a reordering rule on the main warehouse's stock (forecast 0, so 1 short). */
+function ruleFor(db, product, rule = {}) {
+  const made = create(db, 'product', { type: 'goods', cost: 7, uom_id: search(db, 'uom.uom').find((u) => u.name === 'Units').id, ...product });
+  const wh = search(made.db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const op = create(made.db, 'stock.warehouse.orderpoint', { product_id: made.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 1, route_id: 'buy', company_id: 1, ...rule });
+  return { db: op.db, product: made.id, op: op.id };
+}
+
+test('a vendor price without an exchange rate never stops reading reordering rules or the scheduled run', () => {
+  let db = seed();
+  const xts = create(db, 'res.currency', { name: 'XTS', symbol: 'X', rate_ids: [] });
+  // A manual rule below its minimum whose only vendor line is priced in a currency without a rate.
+  const manual = ruleFor(xts.db, { name: 'Imported valve', vendor_id: 2 }, { trigger: 'manual' });
+  db = create(manual.db, 'product.supplierinfo', { partner_id: 2, product_id: manual.product, price: 9, min_qty: 4, currency_id: xts.id, delay: 6 }).db;
+  // An automatic rule for another product, priced in the company currency.
+  const auto = ruleFor(db, { name: 'Local gasket', vendor_id: 3 }, { trigger: 'auto' });
+  db = create(auto.db, 'product.supplierinfo', { partner_id: 3, product_id: auto.product, price: 2.5, min_qty: 1 }).db;
+
+  const rules = search(db, 'stock.warehouse.orderpoint');
+  assert.deepEqual(rules.filter((r) => r.id === manual.op).map((r) => [r.qty_to_order_computed, r.qty_to_order]), [[4, 4]], 'the list reads the vendor minimum without converting its price');
+  assert.throws(() => vendorPrice(db, manual.product, { qty: 4, companyId: 1 }), /No XTS exchange rate is configured/, 'pricing still needs the rate');
+
+  const before = search(db, 'purchase.order').length;
+  const after = replenish(db);
+  const made = search(after, 'purchase.order').slice(before);
+  assert.deepEqual(made.map((po) => [po.partner_id, po.order_line.map((l) => [l.product_id, l.qty, l.price_unit])]), [[3, [[auto.product, 1, 2.5]]]], 'the automatic rule is ordered; the manual one waits');
+
+  // A tender comparison needs only the vendor line's lead days, not its converted price.
+  const tender = create(db, 'purchase.requisition', { type: 'tender', line_ids: [{ product_id: manual.product, product_qty: 4, price_unit: 0 }] });
+  db = confirmRequisition(tender.db, tender.id);
+  db = create(db, 'purchase.order', { partner_id: 2, requisition_id: tender.id, order_line: [{ product_id: manual.product, qty: 4, price_unit: 8, tax: 0 }] }).db;
+  assert.deepEqual(compareAlternatives(db, tender.id)[0].alternatives.map((a) => [a.partner_id, a.delay]), [[2, 6]]);
+});
+
+test('replenishment raises the demand only to vendor tiers in effect, and orders that tier', () => {
+  let db = seed();
+  // The product's vendor: the regular ten-unit tier first, then a five-unit promotion that has ended and one not yet begun.
+  const rule = ruleFor(db, { name: 'Hinge', vendor_id: 2 });
+  db = create(rule.db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 3, min_qty: 10 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 2, min_qty: 5, date_start: '2020-01-01', date_end: '2020-01-31' }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 1, min_qty: 2, date_start: '2099-01-01' }).db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', rule.op)), 10, 'the regular tier, not the expired or future one');
+  const before = search(db, 'purchase.order').length;
+  let [rfq] = search(orderOrderpoints(db, [rule.op]), 'purchase.order').slice(before);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 10, 3], 'ten units at the vendor price, not five at product cost');
+
+  // Without a product vendor, a typed quantity below every tier still picks the vendor of a tier in effect.
+  const loose = ruleFor(db, { name: 'Latch' });
+  db = create(loose.db, 'product.supplierinfo', { partner_id: 3, product_id: loose.product, price: 3, min_qty: 10 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: loose.product, price: 2, min_qty: 5, date_end: '2020-01-31' }).db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', loose.op)), 10);
+  db = write(db, 'stock.warehouse.orderpoint', loose.op, { qty_to_order_manual: 1 });
+  const count = search(db, 'purchase.order').length;
+  [rfq] = search(orderOrderpoints(db, [loose.op]), 'purchase.order').slice(count);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [3, 1, 0], 'the in-effect vendor; below its tier the line is priced 0, as Odoo');
+});

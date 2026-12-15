@@ -1,7 +1,7 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { supplierLines, vendorPrice } from './routes.js';
+import { selectSupplierLine, supplierLineEffective, supplierLines, vendorPrice } from './routes.js';
 import { convert, uomForLegacy } from './uom.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
@@ -102,15 +102,25 @@ function minQtyIn(db, row, unitId) {
 }
 
 /**
- * The vendor a Buy rule's demand goes to and the minimum it raises the demand to, decided once for the quantity shown
- * and the RFQ made: a vendor line that already accepts the demand (vendorPrice, which prices the RFQ) raises nothing;
- * otherwise the product's vendor when it has a line, else the line with the smallest minimum, at that vendor's own
- * smallest minimum. So a vendor selling singles never inherits another vendor's one-dozen minimum.
+ * A product's vendor lines of `companyId` in effect on `date`: the only lines vendorPrice prices an RFQ from, so a
+ * minimum is never raised to an expired or future tier the RFQ would then refuse.
  */
-function demandVendor(db, prod, productId, qty, companyId, stockUnit) {
-  const suppliers = supplierLines(db, productId, { companyId });
+const effectiveSupplierLines = (db, productId, companyId, date) => supplierLines(db, productId, { companyId })
+  .filter((s) => supplierLineEffective(s, date));
+
+/**
+ * The vendor a Buy rule's demand goes to and the minimum it raises the demand to, decided once for the quantity shown
+ * and the RFQ made: a vendor line that already accepts the demand (selectSupplierLine, the line vendorPrice prices the
+ * RFQ from) raises nothing; otherwise the product's vendor when it has a line, else the line with the smallest minimum,
+ * at that vendor's own smallest minimum. So a vendor selling singles never inherits another vendor's one-dozen minimum.
+ * Only lines in effect today count, as when the RFQ is priced. Choosing a line converts no price, so a vendor price in a
+ * currency without a rate never stops a reordering rule from being read (the replenishment list, the Overview, the
+ * scheduled run's search of every rule); the rate is needed only when an RFQ is priced.
+ */
+function demandVendor(db, prod, productId, qty, companyId, stockUnit, date = today()) {
+  const suppliers = effectiveSupplierLines(db, productId, companyId, date);
   if (!suppliers.length) return null;
-  const qualified = vendorPrice(db, productId, { qty, companyId, uomId: stockUnit });
+  const qualified = selectSupplierLine(db, productId, { qty, companyId, uomId: stockUnit, date });
   if (qualified) return { partnerId: qualified.partner_id, min: 0 };
   const preferred = prod?.vendor_id && suppliers.some((s) => s.partner_id === prod.vendor_id) ? prod.vendor_id : null;
   const [smallest] = suppliers.filter((s) => !preferred || s.partner_id === preferred)
@@ -188,7 +198,8 @@ export function orderOrderpoints(db, ids) {
       const companyId = op.company_id ?? 1;
       // Replenishment lines carry no unit: their quantity is in the stock unit, so every price and minimum is taken in it.
       const stockUnit = stockUnitOf(next, prod);
-      const suppliers = supplierLines(next, op.product_id, { companyId });
+      // Lines in effect today only, as vendorPrice prices them: an expired or future tier sets no minimum.
+      const suppliers = effectiveSupplierLines(next, op.product_id, companyId, today());
       // A quantity raised to a vendor's minimum is ordered from that vendor (qtyToOrder), not from another one it now
       // happens to qualify for.
       const raisedFor = computed?.vendor?.min > 0 ? computed.vendor.partnerId : null;

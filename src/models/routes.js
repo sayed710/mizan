@@ -134,13 +134,32 @@ export const supplierLines = (db, productId, { partnerId = null, companyId = nul
   .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && supplierUnitFits(db, productId, s.uom_id)
     && (companyId == null || ((!s.company_id || s.company_id === companyId) && linkedIn(db, 'res.partner', s.partner_id, companyId) && linkedIn(db, 'product', s.product_id, companyId))));
 
-/** Best vendor pricelist line for a product (of `companyId` when given): valid dates, min quantity, then sequence and price. */
-export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
+/** Whether a vendor pricelist line is in effect on `date` (Odoo's _get_filtered_sellers skips a line before its
+ * date_start or after its date_end). */
+export const supplierLineEffective = (line, date = today()) => (!line.date_start || line.date_start <= date) && (!line.date_end || line.date_end >= date);
+
+/** The unit a product's vendor quantity is counted in: the given one, else its purchase unit, else its stock unit. */
+const vendorOrderUnit = (db, productId, uomId) => {
+  if (uomId) return uomId;
   const product = read(db, 'product', productId);
-  const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => meetsMinQty(db, qty, orderUnit, s)
-    && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
-    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
+  return product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
+};
+
+/**
+ * The vendor pricelist line that prices `qty` of a product (of `companyId` when given): in effect on `date`, minimum
+ * reached, then sequence and price. Only selects: nothing is converted, so a line in a currency without a rate is still
+ * found (replenishment reads it to decide a vendor and its minimum); vendorPrice converts the price it chose.
+ */
+export function selectSupplierLine(db, productId, { partnerId, qty = 1, date = today(), companyId = null, uomId = null } = {}) {
+  const orderUnit = vendorOrderUnit(db, productId, uomId);
+  return supplierLines(db, productId, { partnerId, companyId }).filter((s) => meetsMinQty(db, qty, orderUnit, s) && supplierLineEffective(s, date))
+    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0] ?? null;
+}
+
+/** Best vendor pricelist line for a product (selectSupplierLine), its price converted to the order unit and currency. */
+export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
+  const orderUnit = vendorOrderUnit(db, productId, uomId);
+  const info = selectSupplierLine(db, productId, { partnerId, qty, date, companyId, uomId: orderUnit });
   if (!info) return null;
   const targetCurrency = companyCurrencyRecord(db, companyId);
   const legacyCurrency = info.currency && search(db, 'res.currency').find((c) => c.name === info.currency);
