@@ -1060,6 +1060,7 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
     analytic_lines: [],
     commitment_lines: [],
     incomplete_lines: [],
+    unresolved_stock_lines: [],
   });
   const colSpan = 1 + targetPeriods.length * 5;
   const budgets = filterReportBudgets(db, { companyId, from: minFrom, to: maxTo, budgetId, includeDraft }).map((b) => {
@@ -1113,6 +1114,8 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
     const detailLine = periodLines[0]?.line;
     // Migrated analytic items whose financial account is unresolved cannot be classified: say so, with a link to each.
     const incomplete = [...new Map(periodLines.flatMap((pl) => pl.line?.incomplete_lines ?? []).map((item) => [item.id, item])).values()];
+    // Order-linked bill lines on balance sheet accounts posted before billed stock was marked: listed, not counted.
+    const unresolvedStock = [...new Map(periodLines.flatMap((pl) => pl.line?.unresolved_stock_lines ?? []).map((item) => [item.id, item])).values()];
     return (
       <Fragment key={key}>
         <tr className="rep-detail">
@@ -1149,6 +1152,12 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
           <td colSpan={colSpan} className="muted" role="alert">
             {t('Achieved leaves out analytic items whose financial account could not be resolved after an upgrade. Select the General Account of each:')}{' '}
             {incomplete.map((item, index) => <Fragment key={item.id}>{index > 0 && ', '}<a href={`#/open/account.analytic.line/${item.id}`}>{item.name || item.date}</a> ({item.legacy_general_account})</Fragment>)}
+          </td>
+        </tr>}
+        {unresolvedStock.length > 0 && <tr className="rep-detail" key={`${key}-unresolved-stock`}>
+          <td colSpan={colSpan} className="muted" role="alert">
+            {t('Achieved leaves out order-linked bill lines on balance sheet accounts posted before Mizan recorded whether a bill line is stock:')}{' '}
+            {unresolvedStock.map((item, index) => <Fragment key={item.id}>{index > 0 && ', '}<a href={`#/open/account.move/${item.move_id}`}>{read(db, 'account.move', item.move_id)?.name ?? item.move_id}</a> ({currency ? fmtMoney(item.amount * (detailLine?.budgetSign ?? 1), currency.name, currency) : item.amount})</Fragment>)}
           </td>
         </tr>}
       </Fragment>

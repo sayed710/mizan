@@ -29,7 +29,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stockValuationMarkError, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
@@ -3447,6 +3447,8 @@ const lineItem = {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
       original_account_id: { type: 'many2one', relation: 'account.account', label: 'Recognition Account' },
       deferred_account_id: { type: 'many2one', relation: 'account.account', label: 'Deferred Account' },
+      // Vendor bills and refunds: whether the line posted as perpetual stock (postsAsPerpetualStock), set at posting.
+      stock_valuation: { type: 'boolean', label: 'Stock Valuation' },
     } },
     asset_tax_sources: { type: 'one2many', label: 'Invoice Sources', hidden: true, fields: {
       index: { type: 'integer', label: 'Line' }, line_id: { type: 'char', label: 'Reference' }, amount: { type: 'monetary', label: 'Amount' },
@@ -6869,6 +6871,8 @@ export const accountingModels = {
       }
       const groupTaxError = groupTaxLineError(db, after, before);
       if (groupTaxError) return groupTaxError;
+      const stockMarkError = stockValuationMarkError(db, after, before);
+      if (stockMarkError) return stockMarkError;
       if (after.state === 'draft' && after.posting_order != null) return 'Draft move cannot have a posting order';
       if (before?.state === 'posted' && after.state === 'posted' && before.posting_order != null && after.posting_order !== before.posting_order) return 'Posting order cannot be changed';
       return (after.state === 'posted' && (badLineSign(after.line_ids) || after.is_storno) && !validStornoMove(db, after) ? (stornoTaxMismatch(db, after) ? STORNO_TAX_MISMATCH : 'Debits and credits cannot be negative') : null)

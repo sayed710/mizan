@@ -433,7 +433,40 @@ export function invoiceLineOriginalAccount(db, move, line, journal) {
     if (source.configured) return { account: null, error: `Configured ${source.type} account does not exist for the invoice company` };
     return { account: null, error: 'No valid account for the invoice company' };
   }
-  return { account: resolved, error: null };
+  // `valuation`: the account comes from the perpetual valuation rule (Stock Interim), not from the line or the product.
+  return { account: resolved, error: null, ...(source.type === 'valuation' ? { valuation: true } : {}) };
+}
+
+/**
+ * Whether a vendor bill or refund line posts as perpetual stock: its account is the one the perpetual valuation rule
+ * gives the line (invoiceLineOriginalAccount without a line account: the product's Stock Interim account, mapped by
+ * the fiscal position), whether the line left it empty or the product onchange filled it in (as priceDifferenceLines
+ * treats a line on its product's input account). Read once, at posting, and stored on each invoice source of the bill
+ * (`stock_valuation`), so later product or account changes never reclassify a posted line.
+ */
+export function postsAsPerpetualStock(db, move, line, journal, account) {
+  if (!['in_invoice', 'in_refund'].includes(move.move_type) || account == null || !line?.product_id) return false;
+  const rule = invoiceLineOriginalAccount(db, move, { ...line, account_id: null, income_account_id: null, account_fiscal_position_id: null }, journal);
+  return Boolean(rule.valuation) && rule.account === account;
+}
+
+/**
+ * A vendor bill or refund carries `stock_valuation` marks only as posting sets them: when it enters the posted state
+ * with marks, every journal item source must be marked as posting the bill generates it now (invoiceLines: the same
+ * journal item account, invoice line and mark), or the entry is refused. A bill without marks (posted before they were
+ * recorded) passes, and a posted bill cannot change its journal items (POSTED_FIELDS).
+ */
+export function stockValuationMarkError(db, after, before) {
+  if (after?.state !== 'posted' || before?.state === 'posted' || !['in_invoice', 'in_refund'].includes(after.move_type)) return null;
+  const marks = (lines) => (lines ?? []).flatMap((line) => (line.invoice_sources ?? [])
+    .map((source) => `${line.account_id}|${source.index}|${source.stock_valuation === undefined ? '' : source.stock_valuation === true}`)).sort();
+  const actual = marks(after.line_ids);
+  if (!actual.some((mark) => !mark.endsWith('|'))) return null;
+  let expected = [];
+  try {
+    expected = marks(invoiceLines(db, after));
+  } catch { /* Marks on a bill that posting cannot generate are refused. */ }
+  return JSON.stringify(actual) === JSON.stringify(expected) ? null : 'The stock valuation of a bill line is set only when the bill posts';
 }
 
 /** Explicit asset creation mode configured on an account ('no', 'draft', or 'validate'). */
@@ -471,11 +504,14 @@ export function invoiceLineAccountResult(db, move, line, journal = resolveDocume
 export function invoiceBaseGroups(db, move, roundingMethod = companyRoundingMethod(db, move.company_id)) {
   const journal = resolveDocumentJournal(db, move, { required: true });
   const byAccount = new Map();
+  const purchase = ['in_invoice', 'in_refund'].includes(move.move_type);
   const sourceLineEntry = (index, l, amount, deferred, original, deferredAccount) => ({
     index,
     line_id: l.line_id,
     amount,
     ...(deferred ? { original_account_id: original, ...(deferredAccount ? { deferred_account_id: deferredAccount } : {}) } : {}),
+    // A posting fact of every bill source: whether the line posts as perpetual stock (budgets: stockBillCosts).
+    ...(purchase ? { stock_valuation: postsAsPerpetualStock(db, move, l, journal, original) } : {}),
   });
   for (const [index, l] of (move.invoice_line_ids ?? []).entries()) {
     if (isSectionOrNote(l)) continue;
@@ -565,7 +601,7 @@ export function allocateJournalSources(amount, sources, rate = 1, currency = nul
   const direction = Math.sign(gap);
   const ranked = [...shares].sort((a, b) => direction * (b.remainder - a.remainder) || a.index - b.index);
   for (let i = 0; i < Math.abs(gap); i++) ranked[i % ranked.length].whole += direction;
-  return sources.map((source, i) => ({ index: source.index, line_id: source.line_id, amount: Number((shares[i].whole * step).toPrecision(15)) || 0, ...(source.original_account_id ? { original_account_id: source.original_account_id } : {}), ...(source.deferred_account_id ? { deferred_account_id: source.deferred_account_id } : {}) }));
+  return sources.map((source, i) => ({ index: source.index, line_id: source.line_id, amount: Number((shares[i].whole * step).toPrecision(15)) || 0, ...(source.original_account_id ? { original_account_id: source.original_account_id } : {}), ...(source.deferred_account_id ? { deferred_account_id: source.deferred_account_id } : {}), ...(typeof source.stock_valuation === 'boolean' ? { stock_valuation: source.stock_valuation } : {}) }));
 }
 
 /** A plain-rate tax (no tax record) posts to the tax account of the company's configured default sales or purchase tax. */

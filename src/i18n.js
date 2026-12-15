@@ -2180,6 +2180,8 @@ const ar = {
   'The journal item of an analytic item is set only when its entry posts': 'يُحدَّد بند اليومية للبند التحليلي عند ترحيل قيده فقط',
   'The date of an analytic item of a journal entry is its accounting date': 'تاريخ البند التحليلي لقيد يومية هو التاريخ المحاسبي للقيد',
   'Cost of sales already counted when billed': 'تكلفة مبيعات محسوبة بالفعل عند الفوترة',
+  'Achieved leaves out order-linked bill lines on balance sheet accounts posted before Mizan recorded whether a bill line is stock:': 'يستبعد المحقق سطور فواتير مرتبطة بأوامر شراء على حسابات الميزانية رُحّلت قبل أن يسجّل ميزان ما إذا كان سطر الفاتورة مخزونًا:',
+  'The stock valuation of a bill line is set only when the bill posts': 'يُحدَّد تقييم المخزون لسطر الفاتورة عند ترحيل الفاتورة فقط',
   'Tax Payable': 'الضريبة المستحقة', 'Not due': 'غير مستحق', Older: 'أقدم', Actual: 'الفعلي', Achievement: 'نسبة التحقيق',
   'Send Reminder': 'إرسال تذكير', 'Open Reminder in Mail App': 'فتح التذكير في تطبيق البريد', 'Confirm Sent': 'تأكيد الإرسال', 'Oldest Due': 'أقدم استحقاق',
   Currencies: 'العملات', Symbol: 'الرمز', Rates: 'الأسعار', 'Current Rate': 'السعر الحالي', 'Unit per Company Currency': 'الوحدة لكل عملة الشركة',

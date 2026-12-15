@@ -721,7 +721,7 @@ export const isProfitLossAnalyticItem = (db, item) => {
   return accountId != null && isIncomeOrExpenseAccount(read(db, 'account.account', accountId));
 };
 
-/** Moves read once per budget report (each one whatever number of its items, lines and columns), and its stock bill costs. */
+/** Moves read once per budget report (each one whatever number of its items, lines and columns), and its billed stock. */
 function postingFacts(db) {
   const moves = new Map();
   const stock = new Map();
@@ -730,8 +730,8 @@ function postingFacts(db) {
       if (!moves.has(id)) moves.set(id, read(db, 'account.move', id) ?? null);
       return moves.get(id);
     },
-    stockCosts(companyId) {
-      if (!stock.has(companyId)) stock.set(companyId, stockBillCosts(db, companyId));
+    billedStock(companyId) {
+      if (!stock.has(companyId)) stock.set(companyId, billedStock(db, companyId));
       return stock.get(companyId);
     },
   };
@@ -743,47 +743,69 @@ const orderLinkedLine = (db, move, line) => (line && !isSectionOrNote(line)
 
 const STOCK_ACCOUNT_TYPES = ['asset_current', 'liability_current'];
 
+/** A tax journal item of a bill (a zero-tax base line also names its tax, with `tax_zero`). */
+const isTaxJournalItem = (line) => line.tax_repartition_line_id != null || Boolean(line.tax_name && !line.tax_zero);
+
 /**
- * Mizan-only budget rule: the stock costs of posted vendor bills and refunds, read from the posted entry itself and
- * never from its analytic items. With perpetual valuation a goods line posts to Stock Interim (stock-accounts.js:
- * 110200, a current asset; a company may use a goods-received liability instead; Odoo 20 posts it to Stock Valuation,
- * account/models/account_move_line.py `_compute_account_id`), a balance sheet account that Odoo's P&L rule leaves out
- * of Achieved, while posting the line consumes its order line's commitment (postedPurchaseQuantities). So each part of
- * a posted journal item on a current balance sheet account that comes from an invoice line linked to a purchase order
- * line (`invoice_sources`: invoice line position and amount in company currency) is one cost row, with:
- * - the journal item's account (an account's type cannot change once posted to: accountTypeGuard);
- * - the invoice line's analytic distribution as stored when the bill posted (postMove stores the resolved
- *   distribution on each line, postedInvoiceLines, and a posted bill cannot be edited);
- * - the entry's accounting date; a bill's cost is negative, a refund's positive.
- * Every input is fixed when the bill posts: editing, copying, renaming, redating or removing analytic items, product
- * changes, analytic plan changes and the active company play no part. Fixed and prepaid assets (other account types)
- * stay out, since depreciation or deferral brings them to P&L later; so do unlinked bill lines, accrual entries and
- * other balance sheet items. A line without a stored distribution had none when it posted and reaches no project.
+ * Mizan-only budget rule (the one place of the billed stock exception; budgetReport and goodsCostHandOff only read its
+ * rows): the stock costs of posted vendor bills and refunds, read from the posted entry itself and never from its
+ * analytic items. With perpetual valuation a goods line posts to Stock Interim (stock-accounts.js: 110200, a current
+ * asset; Odoo 20 posts it to Stock Valuation, account/models/account_move_line.py `_compute_account_id`), a balance
+ * sheet account that Odoo's P&L rule leaves out of Achieved, while posting the line consumes its order line's
+ * commitment (postedPurchaseQuantities). Posting records on each invoice source of a bill whether its line posted as
+ * perpetual stock (`stock_valuation`, ledger.js postsAsPerpetualStock, validated by stockValuationMarkError). So each
+ * part of a posted journal item on a current balance sheet account that comes from an invoice line linked to a
+ * purchase order line (`invoice_sources`: invoice line position and amount in company currency) is:
+ * - a cost row (`costs`) when posting marked it as stock, with the journal item's account (its type cannot change once
+ *   posted to: accountTypeGuard), the invoice line's analytic distribution as stored when the bill posted (postMove
+ *   stores the resolved distribution on each line, and a posted bill cannot be edited) and the entry's accounting date;
+ *   a bill's cost is negative, a refund's positive;
+ * - nothing when posting marked it as not stock (a service deposit or prepayment on a current asset account);
+ * - an unresolved row (`unresolved`) when it was posted before the mark existed: its classification is not a posting
+ *   fact and is never guessed from today's products or accounts. So is a journal item of such a bill posted with no
+ *   invoice sources at all (an older database), with the journal item's own stored distribution and amount, when the
+ *   bill has an order-linked line. Budgets list unresolved rows (unresolved_stock_lines) and leave them out of Achieved.
+ * Every input is fixed when the bill posts: analytic items, product changes, analytic plan changes and the active
+ * company play no part. Fixed and prepaid assets (other account types) stay out, since depreciation or deferral brings
+ * them to P&L later; so do unlinked bill lines, accrual entries and other balance sheet items. A line without a stored
+ * distribution had none when it posted and reaches no project.
  */
-export function stockBillCosts(db, companyId) {
-  const rows = [];
+function billedStock(db, companyId) {
+  const costs = [];
+  const unresolved = [];
   // The stored records, as posted: read() would compute fields this rule must not depend on.
   for (const move of db.records['account.move'] ?? []) {
     if (move.state !== 'posted' || !['in_invoice', 'in_refund'].includes(move.move_type) || (move.company_id ?? 1) !== companyId) continue;
     const sign = move.move_type === 'in_refund' ? 1 : -1;
+    const row = (id, line, journalLine, amount, distribution) => ({
+      id, name: line?.name || move.name || '/', date: accountingDate(move), move_id: move.id, product_id: line?.product_id ?? null,
+      general_account: journalLine.account_id, amount, distribution, company_id: companyId,
+    });
     for (const [journalIndex, journalLine] of (move.line_ids ?? []).entries()) {
-      if (!(journalLine.invoice_sources ?? []).length) continue;
       if (!STOCK_ACCOUNT_TYPES.includes(readStoredField(db, 'account.account', journalLine.account_id, 'account_type'))) continue;
+      if (!Array.isArray(journalLine.invoice_sources) || !journalLine.invoice_sources.length) {
+        if (!isTaxJournalItem(journalLine) && (move.invoice_line_ids ?? []).some((line) => orderLinkedLine(db, move, line))) {
+          const amount = round((Number(journalLine.credit) || 0) - (Number(journalLine.debit) || 0));
+          if (amount) unresolved.push(row(`stock-${move.id}-${journalIndex}`, null, journalLine, amount, storedLineDistribution(journalLine)));
+        }
+        continue;
+      }
       for (const source of journalLine.invoice_sources) {
+        if (source.stock_valuation === false) continue;
         // A deferred line booked to its deferral account is not a stock cost (as analyticLinesForMove skips it).
         if (source.original_account_id && journalLine.account_id !== source.original_account_id) continue;
         const line = orderLinkedLine(db, move, move.invoice_line_ids?.[source.index]);
         if (!line) continue;
-        rows.push({
-          id: `stock-${move.id}-${journalIndex}-${source.index}`, name: line.name || move.name || '/', date: accountingDate(move),
-          move_id: move.id, product_id: line.product_id ?? null, general_account: journalLine.account_id,
-          amount: sign * (Number(source.amount) || 0), distribution: storedLineDistribution(line), company_id: companyId,
-        });
+        const cost = row(`stock-${move.id}-${journalIndex}-${source.index}`, line, journalLine, sign * (Number(source.amount) || 0), storedLineDistribution(line));
+        (source.stock_valuation === true ? costs : unresolved).push(cost);
       }
     }
   }
-  return rows;
+  return { costs, unresolved };
 }
+
+/** The billed stock cost rows of a company (billedStock). */
+export const stockBillCosts = (db, companyId) => billedStock(db, companyId).costs;
 
 /**
  * The percentage of a stored distribution that goes to `analyticAccountId`: the sum of the keys that contain it, each
@@ -813,10 +835,30 @@ function budgetStockRows(rows, analyticAccountId, accepts, to, currency) {
 }
 
 /**
+ * Whether an older cost of sales item (no journal item index) can be the share of the COGS journal item `line` for one
+ * key of its stored distribution: the key has exactly the item's analytic accounts, and the item's amount is that key's
+ * share of the journal item, as posting allocates it (Odoo 20 `_prepare_analytic_distribution_line`: amount = -balance
+ * x percentage / 100; Mizan allocatedShares). Each share is rounded to the cent and a plan's rounding difference goes to
+ * one of its shares, so a share may differ from the exact product by at most a cent per key of the distribution. Both
+ * amounts are posted (the journal item is protected, the item's amount is fixed: timesheetGuard).
+ */
+function costOfSalesShare(line, item) {
+  const distribution = storedLineDistribution(line);
+  if (!distribution || typeof distribution !== 'object' || Array.isArray(distribution)) return false;
+  const key = accountsKey(item);
+  const base = (Number(line.credit) || 0) - (Number(line.debit) || 0);
+  const keys = Object.keys(distribution).length;
+  return Object.entries(distribution).some(([id, percent]) => typeof percent === 'number' && Number.isFinite(percent)
+    && distributionKeyAccounts(id).slice().sort((a, b) => a - b).join(',') === key
+    && Math.abs(base * percent / 100 - (Number(item.amount) || 0)) <= 0.01 * keys + 1e-9);
+}
+
+/**
  * The product and accounting date of an Anglo-Saxon cost of sales item (the expense side of a posted customer invoice's
  * COGS lines), or null. The journal item is the item's stored one, or, for an older item without it, any COGS expense
- * journal item on its account whose stored distribution has a key with exactly its analytic accounts, when all such
- * journal items are of one product (posting facts only, no plan rules).
+ * journal item on its account whose stored distribution has a key with exactly its analytic accounts and whose share
+ * for that key is the item's amount (costOfSalesShare), when all such journal items are of one product (posting facts
+ * only, no plan rules).
  */
 function costOfSalesSource(db, item, facts) {
   if (!item?.move_id || !['out_invoice', 'out_refund'].includes(readStoredField(db, 'account.move', item.move_id, 'move_type'))) return null;
@@ -829,10 +871,7 @@ function costOfSalesSource(db, item, facts) {
     const line = move.line_ids?.[item.move_line_index];
     products = isCost(line) ? [line.product_id ?? null] : [];
   } else {
-    const key = accountsKey(item);
-    const sameKey = (line) => Object.keys(storedLineDistribution(line) ?? {})
-      .some((id) => distributionKeyAccounts(id).slice().sort((a, b) => a - b).join(',') === key);
-    products = [...new Set((move.line_ids ?? []).filter((line) => isCost(line) && sameKey(line)).map((line) => line.product_id ?? null))];
+    products = [...new Set((move.line_ids ?? []).filter((line) => isCost(line) && costOfSalesShare(line, item)).map((line) => line.product_id ?? null))];
   }
   return products.length === 1 && products[0] != null ? { product_id: products[0], date: accountingDate(move) } : null;
 }
@@ -921,8 +960,12 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
         .map((item) => budgetDated(db, item)).filter((item) => item.date <= to) : [];
     const periodItems = projectItems.filter((item) => item.date >= from);
     const counted = projectItems.filter((item) => accepts(analyticItemGeneralAccount(db, item)) && isProfitLossAnalyticItem(db, item));
-    // Billed stock (Mizan rule) comes from the posted bills themselves, never from their analytic items.
-    const stockRows = line.analytic_account_id ? budgetStockRows(facts.stockCosts(companyId), line.analytic_account_id, accepts, to, companyCurrency) : [];
+    // Billed stock (Mizan rule) comes from the posted bills themselves, never from their analytic items; bill lines
+    // posted before billed stock was marked are listed, not counted (unresolved_stock_lines).
+    const billed = line.analytic_account_id ? facts.billedStock(companyId) : { costs: [], unresolved: [] };
+    const stockRows = line.analytic_account_id ? budgetStockRows(billed.costs, line.analytic_account_id, accepts, to, companyCurrency) : [];
+    const unresolved_stock_lines = line.analytic_account_id
+      ? budgetStockRows(billed.unresolved, line.analytic_account_id, accepts, to, companyCurrency).filter((row) => row.date >= from) : [];
     // A migrated item with an unresolved financial account cannot be classified: it is reported under each line whose
     // account or prefix one of its possible accounts, or its upgrade code, could meet (incomplete_lines).
     const targetCode = targetAccount ? accountCodeIn(db, targetAccount.id, companyId) : null;
@@ -956,7 +999,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     const committed = roundCurrency(commitment_lines.reduce((sum, item) => sum + item.amount, 0), companyCurrency);
     const budgetSign = budget.budget_type === 'expense' ? -1 : 1;
     const metrics = budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodFraction, elapsedFraction, companyCurrency);
-    return { ...line, ...metrics, analytic_lines, commitment_lines, incomplete_lines };
+    return { ...line, ...metrics, analytic_lines, commitment_lines, incomplete_lines, unresolved_stock_lines };
   });
 }
 

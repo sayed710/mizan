@@ -885,6 +885,100 @@ test('billed stock stays in Achieved when the product type changes after posting
   assert.deepEqual(figures(relabelled, made.id), [100, 100], 'the posted journal item, not the product, decides');
 });
 
+test('a purchase-linked service deposit on a current asset account is not billed stock: only its later expense counts', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const made = projectBudget(p.db, p.a);
+  let db = made.db;
+  const deposits = create(db, 'account.account', { code: '131900', name: 'Vendor Deposits', account_type: 'asset_current' });
+  db = deposits.db;
+  // An ordered-quantity service billed in full to a deposit (current asset) account with Project A.
+  const po = confirmedOrder(db, { order_line: [{ product_id: ctx.service, qty: 1, price_unit: 60, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  db = sync(db, po.db);
+  const billed = postedBill(db, po.id, today(), [{ product_id: ctx.service, purchase_line_id: lineOf(db, po.id, ctx.service).id, account_id: deposits.id, qty: 1, price_unit: 60, tax: 0, analytic_distribution: { [p.a]: 100 } }]);
+  db = sync(db, billed.db);
+  const depositItem = read(db, 'account.move', billed.id).line_ids.find((l) => l.account_id === deposits.id);
+  assert.deepEqual(depositItem.invoice_sources.map((s) => s.stock_valuation), [false], 'posting records that the line is not stock');
+  assert.deepEqual(figures(db, made.id), [0, 0], 'billed in full: nothing committed, and a deposit is not achieved');
+  // The project later recognises the deposit as an expense: it counts once.
+  const journal = search(db, 'account.journal').find((j) => j.type === 'general').id;
+  const entry = create(db, 'account.move', { move_type: 'entry', date: today(), journal_id: journal, line_ids: [
+    { account_id: 25, debit: 60, credit: 0, name: 'Deposit used', analytic_distribution: { [p.a]: 100 } },
+    { account_id: deposits.id, debit: 0, credit: 60, name: 'Deposit used' }] });
+  db = sync(db, run(entry.db, 'account.move', entry.id, 'Confirm'));
+  assert.deepEqual(figures(db, made.id), [60, 60]);
+  const [line] = budgetReport(db, made.id, today(), { period: { to: today() } });
+  assert.deepEqual([line.analytic_lines.map((l) => l.move_id), line.unresolved_stock_lines], [[entry.id], []]);
+  // The perpetual goods line of a bill is marked as stock; the mark is posting's alone. Posting with a forged mark is
+  // refused, and the same bill with the marks posting gives is accepted.
+  const stock = billedStock();
+  const goods = bill(stock.db, stock.po.id, today());
+  const posted = read(goods.db, 'account.move', goods.id);
+  assert.deepEqual(posted.line_ids.flatMap((l) => (l.invoice_sources ?? []).map((s) => s.stock_valuation)), [true]);
+  const draft = sync(stock.db, run(goods.db, 'account.move', goods.id, 'Reset to Draft'));
+  const withMove = (base, move) => ({ ...base, records: { ...base.records, 'account.move': base.records['account.move'].map((m) => (m.id === move.id ? move : m)) } });
+  const flip = (move, value) => ({ ...move, line_ids: move.line_ids.map((l) => (l.invoice_sources ? { ...l, invoice_sources: l.invoice_sources.map((s) => ({ ...s, stock_valuation: value })) } : l)) });
+  assert.throws(() => sync(draft, withMove(draft, flip(posted, false))), /set only when the bill posts/);
+  const forgedDeposit = read(db, 'account.move', billed.id);
+  const depositDraft = sync(db, run(db, 'account.move', billed.id, 'Reset to Draft'));
+  assert.throws(() => sync(depositDraft, withMove(depositDraft, flip(forgedDeposit, true))), /set only when the bill posts/);
+  assert.equal(read(sync(draft, withMove(draft, posted)), 'account.move', goods.id).state, 'posted');
+});
+
+test('billed stock posted before the stock mark, or without invoice sources, is listed as unresolved, never counted or guessed', () => {
+  const { ctx, made, po, db: received } = billedStock();
+  const billed = bill(received, po.id, today());
+  const db = sync(received, billed.db);
+  assert.deepEqual(figures(db, made.id), [100, 100]);
+  const reshape = (fn) => ({ ...db, records: { ...db.records, 'account.move': db.records['account.move'].map((m) => (m.id === billed.id ? { ...m, line_ids: m.line_ids.map(fn) } : m)) } });
+  const report = (d) => { const [l] = budgetReport(d, made.id, today(), { period: { to: today() } }); return [l.achieved_amount, l.committed_amount, l.unresolved_stock_lines.map((r) => [r.move_id, r.amount])]; };
+  const omit = (record, ...keys) => Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)));
+  // Sources without the mark (posted before it existed): the fully billed order commits nothing, and the bill is listed,
+  // whatever today's product is (still perpetual goods here).
+  const unmarked = reshape((l) => (l.invoice_sources ? { ...l, invoice_sources: l.invoice_sources.map((source) => omit(source, 'stock_valuation')) } : l));
+  assert.equal(read(unmarked, 'product', ctx.perpetual).type, 'goods');
+  assert.deepEqual(report(unmarked), [0, 0, [[billed.id, -100]]]);
+  // An older bill whose Stock Interim journal item has no invoice sources: its amount and its own stored distribution.
+  const stockItem = read(db, 'account.move', billed.id).line_ids.find((l) => l.invoice_sources?.length);
+  assert.deepEqual(stockItem.analytic_distribution, read(db, 'account.move', billed.id).invoice_line_ids[0].analytic_distribution);
+  assert.deepEqual(report(reshape((l) => omit(l, 'invoice_sources'))), [0, 0, [[billed.id, -100]]]);
+  assert.deepEqual(report(reshape((l) => omit(l, 'invoice_sources', 'analytic_distribution'))), [0, 0, []], 'without a stored distribution it reaches no project');
+});
+
+test('older cost of sales items of one invoice resolve by their posted amounts: two products at distinct costs on one account', () => {
+  const { ctx, p, made, po, db: received } = billedStock();
+  let db = sync(received, bill(received, po.id, today()).db);
+  // A second perpetual product, received and billed for Project A at another cost.
+  const tables = create(db, 'product', { name: 'Tables (perpetual)', type: 'goods', cost: 7, cost_method: 'average', purchase_method: 'receive' });
+  db = tables.db;
+  const po2 = confirmedOrder(db, { order_line: [{ product_id: tables.id, qty: 2, price_unit: 80, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  db = sync(db, po2.db);
+  db = sync(db, receive(db, po2.id, today(), { [tables.id]: 2 }));
+  db = sync(db, bill(db, po2.id, today()).db);
+  db = { ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((c) => (c.id === 1 ? { ...c, anglo_saxon_accounting: true } : c)) } };
+  const sale = create(db, 'account.move', { move_type: 'out_invoice', partner_id: 2, invoice_date: today(), date: today(), invoice_line_ids: [
+    { product_id: ctx.perpetual, qty: 1, price_unit: 1, tax: 0, analytic_distribution: { [p.a]: 100 } },
+    { product_id: tables.id, qty: 1, price_unit: 1, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  db = sync(db, run(sale.db, 'account.move', sale.id, 'Confirm'));
+  const cogs = read(db, 'account.move', sale.id).line_ids.filter((l) => l.cogs_role === 'expense');
+  assert.equal(cogs.length, 2);
+  assert.equal(cogs[0].account_id, cogs[1].account_id, 'both costs of sales post to one expense account');
+  assert.notEqual(cogs[0].debit, cogs[1].debit);
+  const rows = (d) => budgetReport(d, made.id, today(), { period: { to: today() } })[0].analytic_lines.filter((l) => l.handoff).map((l) => [l.product_id, l.amount]).sort((a, b) => a[0] - b[0]);
+  const before = rows(db);
+  assert.equal(before.length, 2, 'each sold product is offset against its bill');
+  assert.deepEqual(figures(db, made.id), [100 + 160 - 2, 100 + 160 - 2], 'the bills count once; the sale adds its revenue only');
+  // The same items as an older database keeps them: no journal item index. Their posted amounts tell the two apart.
+  const older = { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => {
+    if (l.move_id !== sale.id) return l;
+    const { move_line_index: _index, ...rest } = l;
+    void _index;
+    return rest;
+  }) } };
+  assert.deepEqual(rows(older), before);
+  assert.deepEqual(figures(older, made.id), figures(db, made.id));
+});
+
 test('goods billed to a project and then sold with it are counted once: the larger of the bills and the cost of sales', () => {
   const { ctx, p, made, po, db: received } = billedStock();
   let db = sync(received, bill(received, po.id, today()).db);
