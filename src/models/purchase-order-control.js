@@ -50,6 +50,16 @@ const confirmed = (state) => state === 'purchase';
 const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
 const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
 
+/** Whether received goods were not all returned: by the done transfers, as the line quantities a client sends could be lowered. */
+function holdsReceivedGoods(db, r, pickings) {
+  if ((r.order_line ?? []).some((l) => !l.display_type && Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type === 'goods')) return true;
+  const net = new Map();
+  for (const p of pickings.filter((x) => x.state === 'done')) {
+    for (const m of p.move_ids ?? []) net.set(m.product_id, (net.get(m.product_id) ?? 0) + (p.return_of ? -1 : 1) * (Number(m.quantity ?? m.qty) || 0));
+  }
+  return [...net.values()].some((qty) => qty > 1e-6);
+}
+
 /** A state change saved without the stock side of Confirm Order or Cancel, such as a bare state write through the API. */
 function transitionError(db, before, r) {
   if (!before || confirmed(before.state) === confirmed(r.state)) return null;
@@ -59,7 +69,7 @@ function transitionError(db, before, r) {
     return goods && !open.length ? NO_RECEIPT_ERROR : null;
   }
   // Cancelled or reopened as a quotation, the goods must be off the order as Cancel asks: the next confirmation makes a new receipt.
-  if ((r.order_line ?? []).some((l) => !l.display_type && Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type === 'goods')) return RECEIVED_ERROR;
+  if (holdsReceivedGoods(db, r, open)) return RECEIVED_ERROR;
   return open.some((p) => p.state !== 'done') ? OPEN_TRANSFER_ERROR : null;
 }
 

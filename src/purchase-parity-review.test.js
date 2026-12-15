@@ -52,10 +52,20 @@ test('a bare state change is refused when the stock side is missing, for adminis
 
 test('an order whose goods arrived cannot be reopened before they are returned', () => {
   const { db: start, po } = setup();
-  const db = sync(start, run(start, po, 'Confirm Order'), ADMIN);
-  const [line] = order(db, po).order_line;
-  const received = patch(db, 'purchase.order', po, { order_line: [{ ...line, qty_delivered: 10 }] });
-  for (const state of ['draft', 'cancel']) assert.throws(() => sync(received, patch(received, 'purchase.order', po, { state }), ADMIN), /Return the received goods/);
+  const transfer = (db, id, label) => models['stock.picking'].form.buttons.find((b) => b.label === label).run(db, read(db, 'stock.picking', id)).db;
+  const pickings = (db) => search(db, 'stock.picking').filter((p) => p.purchase_id === po);
+  const confirmed = sync(start, run(start, po, 'Confirm Order'), ADMIN);
+  const received = sync(confirmed, transfer(confirmed, pickings(confirmed)[0].id, 'Validate'), ADMIN);
+  const [line] = order(received, po).order_line;
+  assert.equal(line.qty_delivered, 10);
+  for (const state of ['draft', 'cancel']) {
+    assert.throws(() => sync(received, patch(received, 'purchase.order', po, { state }), ADMIN), /Return the received goods/);
+    const forged = patch(received, 'purchase.order', po, { state, order_line: [{ ...line, qty_delivered: 0 }] });
+    assert.throws(() => sync(received, forged, ADMIN), /Return the received goods/);
+  }
+  const returning = transfer(received, pickings(received)[0].id, 'Return');
+  const returned = transfer(returning, pickings(returning).find((p) => p.return_of).id, 'Validate');
+  assert.equal(order(sync(received, run(returned, po, 'Cancel'), ADMIN), po).state, 'cancel');
 });
 
 test('only a confirmed order can be locked, and only when the company locks orders', () => {
