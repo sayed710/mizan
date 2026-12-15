@@ -2,8 +2,7 @@
 // removal strategy) and the product category's forced removal strategy (the company scrap location is in company.js).
 // Extends routes.js stock.location and productconfig.js product.category.
 import { write } from '../orm.js';
-import { routeModels } from './routes.js';
-import { productConfigModels } from './productconfig.js';
+import { valuationChangeModels } from './valuation-changes.js';
 import { removalStrategyField, removalStrategyModels } from './location-strategy.js';
 
 const USAGE_HELP = '* Vendor: Virtual location representing the source location for products coming from your vendors'
@@ -100,7 +99,7 @@ function cascadeActive(db, after, before) {
 export const locationFieldModels = {
   ...removalStrategyModels,
   get 'stock.location'() {
-    const base = routeModels['stock.location'];
+    const base = valuationChangeModels['stock.location'];
     return {
       ...base,
       fields: {
@@ -132,11 +131,11 @@ export const locationFieldModels = {
       searchFields: ['name', 'barcode'],
       kanban: { ...base.kanban, lines: ['complete_name', 'usage'] },
       list: ['complete_name', 'usage', 'warehouse_id', 'company_id', 'barcode'],
-      form: { ...base.form, groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'removal_strategy_id', 'active']] },
+      form: { ...base.form, groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'removal_strategy_id', 'valuation_account_id', 'active']] },
     };
   },
   get 'product.category'() {
-    const base = productConfigModels['product.category'];
+    const base = valuationChangeModels['product.category'];
     return {
       ...base,
       fields: {

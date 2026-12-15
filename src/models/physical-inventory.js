@@ -1,6 +1,6 @@
 // Product Update Quantity goes through the quants (Physical Inventory), like every other count.
 import { parseAmount } from './common.js';
-import { productConfigModels } from './productconfig.js';
+import { valuationChangeModels } from './valuation-changes.js';
 import { quantityUpdateQuant, updateProductQuantity } from './quant.js';
 
 /**
@@ -17,9 +17,9 @@ function updateQuantity(db, r) {
 }
 
 export const physicalInventoryModels = {
-  // Built on the product-configuration product, the last one in the module order.
+  // Built on valuation-changes.js, the product module before this one.
   get product() {
-    const base = productConfigModels.product;
+    const base = valuationChangeModels.product;
     return { ...base, form: { ...base.form, buttons: base.form.buttons.map((b) => (b.label === 'Update Quantity' ? { ...b, run: updateQuantity } : b)) } };
   },
 };

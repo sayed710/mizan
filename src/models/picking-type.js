@@ -4,6 +4,7 @@
 // Extends warehouse.js stock.warehouse and stock.picking (which spreads sales.js stock.picking).
 import { create, getActiveCompany, read, write } from '../orm.js';
 import { today } from './common.js';
+import { pickingActionModels } from './picking-actions.js';
 import { mainWarehouse, warehouseModels } from './warehouse.js';
 import { externalLocationId } from './stock-location.js';
 import { locationWarehouseId } from './location-fields.js';
@@ -264,7 +265,7 @@ export const pickingTypeModels = {
   },
 
   get 'stock.picking'() {
-    const base = warehouseModels['stock.picking'];
+    const base = pickingActionModels['stock.picking'];
     return {
       ...base,
       fields: {
