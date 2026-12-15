@@ -10,7 +10,8 @@ import { accrualEntryLines, accrualRows, accrualWizardSpec, createAccrualEntry, 
 import { orderBills } from './models/purchaseaccounting.js';
 import { postAutoPostMoves } from './models/accounting.js';
 import { reverseEntry } from './models/pay.js';
-import { budgetReport } from './models/analyticplus.js';
+import { budgetReport, purchasedStockBillLine } from './models/analyticplus.js';
+import { analyticActualLines } from './models/finance.js';
 import { register } from 'node:module';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -745,22 +746,124 @@ test('only the order-linked invoice line of a grouped Stock Interim journal item
   const sourceIds = read(db, 'account.move', billed.id).invoice_line_ids.map((l) => l.line_id);
   assert.deepEqual(items.map((l) => l.invoice_line_id), sourceIds, 'each item keeps the invoice line it comes from');
   assert.deepEqual(figures(db, made.id), [25, 25], 'the linked line replaces its commitment; the loose one stays out');
-  // An item made before invoice lines were stored on items is matched to its line (here by its name).
+  // Items made before invoice lines were stored on items: the two lines post the same figures to one journal item, so
+  // posting facts cannot tell which item is the linked one, and both stay out (their names, products or partners,
+  // which can be edited, never decide).
   const older = { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => {
     if (l.move_id !== billed.id) return l;
     const { invoice_line_id: stored, ...rest } = l;
     void stored;
     return rest;
   }) } };
-  assert.deepEqual(figures(older, made.id), [25, 25]);
+  assert.deepEqual(figures(older, made.id), [0, 0]);
+  // Renaming the loose item after the linked one (or the other way round) changes nothing.
+  const looseItem = items.find((l) => l.name === 'Bill loose');
+  const linkedItem = items.find((l) => l.name === 'Bill linked');
+  const rename = (base, id, name) => sync(base, { ...base, records: { ...base.records, 'account.analytic.line': base.records['account.analytic.line'].map((l) => (l.id === id ? { ...l, name } : l)) } });
+  assert.deepEqual(figures(rename(older, looseItem.id, 'Bill linked'), made.id), [0, 0], 'a renamed older item cannot enter Achieved');
+  assert.deepEqual(figures(rename(older, linkedItem.id, 'Bill loose'), made.id), [0, 0]);
+  assert.deepEqual(figures(rename(db, looseItem.id, 'Bill linked'), made.id), [25, 25], 'a stored invoice line decides, not the name');
   // The item's invoice line is fixed at posting: it cannot be moved to the linked line.
   const loose = items.find((l) => l.name === 'Bill loose');
   const moved = { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => (l.id === loose.id ? { ...l, invoice_line_id: sourceIds[0] } : l)) } };
-  assert.throws(() => sync(db, moved), /read-only/);
-  assert.throws(() => write(db, 'account.analytic.line', loose.id, { invoice_line_id: 'made-up' }), /read-only|Invalid invoice line link/);
+  assert.throws(() => sync(db, moved), /read-only|set only when its entry posts/);
+  assert.throws(() => write(db, 'account.analytic.line', loose.id, { invoice_line_id: 'made-up' }), /read-only|set only when its entry posts/);
   const refund = postedBill(db, null, today(), lines('Refund'), { move_type: 'in_refund' });
   db = sync(db, refund.db);
   assert.deepEqual(figures(db, made.id), [0, 25], 'the linked refund gives the unit back to the order; the loose one stays out');
+});
+
+test('only posting creates a stock bill allocation: a separate allocation, a duplicate or a converted timesheet never reach Achieved', () => {
+  const { ctx, p, made, po, db: received } = billedStock();
+  const billed = bill(received, po.id, today());
+  let db = sync(received, billed.db);
+  assert.deepEqual(figures(db, made.id), [100, 100]);
+  const generated = search(db, 'account.analytic.line').find((l) => l.move_id === billed.id);
+  assert.ok(generated.invoice_line_id != null && Number.isInteger(generated.move_line_index));
+  const { id: _id, ...copy } = generated;
+  void _id;
+  const withItem = (base, vals) => create(base, 'account.analytic.line', vals).db;
+  // Through sync: an item that claims the bill's invoice line with another amount, or a second copy of the allocation.
+  assert.throws(() => sync(db, withItem(db, { ...copy, amount: -900 })), /Invalid invoice line link/);
+  assert.throws(() => sync(db, withItem(db, copy)), /Invalid invoice line link/, 'the bill generated this allocation once');
+  assert.throws(() => withItem(db, copy), /Invalid invoice line link/);
+  // Records that bypass the guard (an older database, an import) still count only as the bill's own allocation, once.
+  const forced = (vals) => ({ ...db, records: { ...db.records, 'account.analytic.line': [...db.records['account.analytic.line'], { ...vals, id: 9000 }] } });
+  assert.deepEqual(figures(forced({ ...copy, amount: -900 }), made.id), [100, 100], 'an amount the bill never generated stays out');
+  assert.deepEqual(figures(forced(copy), made.id), [100, 100], 'a duplicate stays out');
+  const { invoice_line_id: _line, ...unlinkedCopy } = copy;
+  void _line;
+  assert.deepEqual(figures(forced(unlinkedCopy), made.id), [100, 100], 'an item without an invoice line cannot take an allocation already taken');
+  // An existing timesheet of the project cannot be turned into the bill's allocation.
+  const sheet = create(db, 'account.analytic.line', { name: 'Fitting', date: today(), account_id: p.a, amount: 0, unit_amount: 2, category: 'timesheet' });
+  db = sync(db, sheet.db);
+  const convert = (vals) => sync(db, { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => (l.id === sheet.id ? { ...l, ...vals } : l)) } });
+  const posting = { move_id: billed.id, move_line_index: generated.move_line_index, general_account: generated.general_account, amount: generated.amount, category: 'vendor_bill' };
+  assert.throws(() => convert({ ...posting, invoice_line_id: generated.invoice_line_id }), /set only when its entry posts/);
+  assert.throws(() => convert(posting), /set only when its entry posts/);
+  const { move_line_index: _index, ...unindexed } = posting;
+  void _index;
+  // Linking it to the bill by hand, without a journal item or invoice line, leaves it a plain item: it never adds to it.
+  assert.deepEqual(figures(convert(unindexed), made.id), [100, 100]);
+  // Reposting the bill (reset, then post again) creates its allocations again and still counts them once.
+  const reset = run(db, 'account.move', billed.id, 'Reset to Draft');
+  db = sync(db, reset);
+  assert.deepEqual(figures(db, made.id)[0], 0);
+  db = sync(db, run(db, 'account.move', billed.id, 'Confirm'));
+  assert.deepEqual(figures(db, made.id), [100, 100]);
+  void ctx;
+});
+
+test('an older stock bill item without a stored invoice line or journal item counts from posting facts, whatever its name', () => {
+  const { made, po, db: received } = billedStock();
+  const billed = bill(received, po.id, today());
+  const db = sync(received, billed.db);
+  const strip = (base, keys) => ({ ...base, records: { ...base.records, 'account.analytic.line': base.records['account.analytic.line'].map((l) => {
+    if (l.move_id !== billed.id) return l;
+    const rest = { ...l };
+    for (const key of keys) delete rest[key];
+    return rest;
+  }) } });
+  // Every invoice line with its figures is order-linked: the item counts, matched to its journal item without a name.
+  const older = strip(db, ['invoice_line_id']);
+  assert.deepEqual(figures(older, made.id), [100, 100]);
+  assert.deepEqual(figures(strip(db, ['invoice_line_id', 'move_line_index']), made.id), [100, 100]);
+  const item = search(older, 'account.analytic.line').find((l) => l.move_id === billed.id);
+  const renamed = sync(older, { ...older, records: { ...older.records, 'account.analytic.line': older.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, name: 'Anything else' } : l)) } });
+  assert.deepEqual(figures(renamed, made.id), [100, 100]);
+});
+
+test('a budget report reads each move once for its stock and cost of sales checks, and never for plain P&L items', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const made = projectBudget(p.db, p.a);
+  const dist = { [p.a]: 100 };
+  // Reads of a move's full record (a read() copies every field; a stored-field read takes only the one it needs).
+  const reads = (db, moveId, fn) => {
+    let count = 0;
+    const moves = db.records['account.move'].map((m) => (m.id === moveId ? new Proxy(m, { get(target, key, receiver) {
+      if (key === 'invoice_line_ids') count += 1;
+      return Reflect.get(target, key, receiver);
+    } }) : m));
+    const value = fn({ ...db, records: { ...db.records, 'account.move': moves } });
+    return { count, value };
+  };
+  const extraReads = (services) => {
+    const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.perpetual, qty: 4, price_unit: 25, tax: 0, analytic_distribution: dist },
+      ...Array.from({ length: services }, (_, n) => ({ product_id: ctx.service, qty: 1, price_unit: 10 * (n + 1), tax: 0, analytic_distribution: dist }))] });
+    const billed = bill(receive(po.db, po.id, today(), { [ctx.perpetual]: 4 }), po.id, today());
+    const items = search(billed.db, 'account.analytic.line').filter((l) => l.move_id === billed.id);
+    assert.equal(items.length, services + 1);
+    const plain = items.filter((l) => read(billed.db, 'account.account', l.general_account)?.account_type !== 'asset_current');
+    assert.equal(plain.length, services);
+    assert.equal(reads(billed.db, billed.id, (db) => plain.map((l) => purchasedStockBillLine(db, l))).count, 0, 'a P&L item never reads its move for the stock check');
+    const report = reads(billed.db, billed.id, (db) => budgetReport(db, made.id, today(), { period: { to: today() } })[0]);
+    assert.equal(report.value.achieved_amount, 100 + (services * (services + 1) * 10) / 2);
+    // analyticActualLines (finance.js) checks each item's posted move on its own; everything else reads the move once.
+    const listing = reads(billed.db, billed.id, (db) => analyticActualLines(db, { to: today(), company_id: 1, account_id: p.a, posted_only: true }));
+    return report.count - listing.count;
+  };
+  assert.equal(extraReads(6), extraReads(2), 'more items on the bill add no move reads');
 });
 
 test('billed stock stays in Achieved when the product type changes after posting', () => {

@@ -1,7 +1,7 @@
 import { purchaseLineId } from './purchase-links.js';
 import { accountCode, accountInCompany } from './account-company.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
-import { create, nextSequence, read, search, unlink, write } from '../orm.js';
+import { create, nextSequence, read, readStoredField, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
 import { conversionRate, toCompany } from './currency.js';
 import { convert } from './uom.js';
@@ -345,13 +345,45 @@ export function legacyGeneralAccountError(db, before, after) {
 export const legacyAccountCorrection = (before, after) => Boolean(before?.move_id && before.legacy_general_account)
   && before.general_account == null && after?.general_account != null;
 
-/** An item's source invoice line (`invoice_line_id`, stored at posting) must be a source of its stored journal item. */
-export function analyticLineInvoiceLineError(db, line) {
-  if (line.invoice_line_id == null) return null;
-  const move = line.move_id ? read(db, 'account.move', line.move_id) : null;
-  const journalLine = move && Number.isInteger(line.move_line_index) ? move.line_ids?.[line.move_line_index] : null;
-  return (journalLine?.invoice_sources ?? []).some((source) => source.line_id != null && String(source.line_id) === String(line.invoice_line_id))
-    ? null : 'Invalid invoice line link';
+/**
+ * Posting provenance (`invoice_line_id`, the invoice line an item comes from, and `move_line_index`, its journal item) is
+ * set only by posting (postAnalytic: analyticLinesForMove), never by an ordinary create or edit:
+ * - no edit sets, changes or clears either one, on any item (a timesheet cannot be turned into a bill allocation);
+ * - an item created with an invoice line must be one of the allocations its posted entry generates, the same journal
+ *   item, invoice line, financial account, analytic accounts, amount and company, and no more items of that allocation
+ *   may exist than the entry generates (a separately created copy or a duplicate is refused).
+ * Reposting removes the items (removeAnalytic) and creates them again, so it passes. Budgets do not rely on this alone:
+ * the stock exception matches items to the generated allocations again when it reports (stockBillAllocations).
+ */
+export function analyticLinePostingLinkError(db, before, after) {
+  if (before) {
+    const same = (key) => String(before[key] ?? '') === String(after[key] ?? '');
+    return same('invoice_line_id') && same('move_line_index') ? null : 'The journal item and invoice line of an analytic item are set only when its entry posts';
+  }
+  if (after.invoice_line_id == null) return null;
+  const move = after.move_id ? read(db, 'account.move', after.move_id) : null;
+  if (move?.state !== 'posted') return 'Invalid invoice line link';
+  const key = (line) => [line.move_line_index, String(line.invoice_line_id ?? ''), line.general_account ?? null, accountsKey(line),
+    round(Number(line.amount) || 0), line.company_id ?? 1].join('|');
+  const target = key(after);
+  const generated = generatedAllocations(db, move).filter((allocation) => key(allocation) === target).length;
+  const existing = (db.records['account.analytic.line'] ?? []).filter((line) => line.id !== after.id && line.move_id === after.move_id && key(line) === target).length;
+  return existing < generated ? null : 'Invalid invoice line link';
+}
+
+/** The analytic accounts of an item or allocation, as a stable key (posting fact: its distribution's accounts). */
+const accountsKey = (line) => analyticLineAccountIds(line).slice().sort((a, b) => a - b).join(',');
+
+/**
+ * The allocations a posted entry generates (analyticLinesForMove, as postAnalytic creates them), each commercial one with
+ * the position of its invoice line (`source_index`); empty when they cannot be derived.
+ */
+function generatedAllocations(db, move) {
+  try {
+    return analyticLinesForMove(db, move, { historical: true, sources: true });
+  } catch {
+    return [];
+  }
 }
 
 /** Store every account under its root; retain the primary account for legacy consumers. */
@@ -367,7 +399,7 @@ export function analyticLineAccounts(db, key) {
 }
 
 /** Build untaxed analytic allocations for a customer invoice or vendor bill. */
-export function analyticLinesForMove(db, move, { historical = false } = {}) {
+export function analyticLinesForMove(db, move, { historical = false, sources = false } = {}) {
   const category = analyticMoveCategory(move);
   if (move.move_type === 'entry') return (move.line_ids ?? []).flatMap((line, lineIndex) => {
     const base = (Number(line.credit) || 0) - (Number(line.debit) || 0);
@@ -392,7 +424,7 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
         // Legacy deferred invoices booked directly to the deferred account; skip their invoice-level analytic line.
         deferred: Boolean(source.original_account_id && journalLine.account_id !== source.original_account_id),
         lineIndex: journalIndex,
-        // Only a stored journal item's source identifies the invoice line for good (analyticLineInvoiceLineError).
+        // Only a stored journal item's source identifies the invoice line for good (analyticLinePostingLinkError).
         lineId: move.line_ids?.length && source.line_id != null ? String(source.line_id) : null,
       });
     }
@@ -414,6 +446,8 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
         ...(allocation?.lineId != null ? { invoice_line_id: allocation.lineId } : {}),
         partner_id: move.partner_id ?? null, product_id: line.product_id ?? null,
         category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
+        // Read-only checks (generatedAllocations) need the invoice line's position; never stored.
+        ...(sources ? { source_index: index } : {}),
       };
     });
   });
@@ -431,29 +465,31 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
   return [...commercial, ...costs];
 }
 
-/** The allocations a move generates (analyticLinesForMove) that an analytic line matches, most specific first. */
-function expectedSourceMatches(db, analyticLine) {
-  const move = read(db, 'account.move', analyticLine.move_id);
-  if (!move) return [];
-  let expected;
-  try {
-    expected = analyticLinesForMove(db, move, { historical: true });
-  } catch {
-    return [];
-  }
-  const lineAccounts = analyticLineAccountIds(analyticLine).slice().sort((a, b) => a - b);
-  const sameAccounts = (candidate) => {
-    const candidateAccounts = analyticLineAccountIds(candidate).slice().sort((a, b) => a - b);
-    return candidateAccounts.length === lineAccounts.length
-      && candidateAccounts.every((id, index) => id === lineAccounts[index]);
-  };
-  let matches = expected.filter((candidate) => (
+/**
+ * The generated allocations (`expected`) an analytic line can come from by posting facts alone: its analytic accounts,
+ * amount, financial account (when set) and category, all fixed on generated items (timesheetGuard).
+ */
+function postingSourceMatches(expected, analyticLine) {
+  const lineAccounts = accountsKey(analyticLine);
+  return expected.filter((candidate) => (
     candidate.move_line_index != null
-    && sameAccounts(candidate)
+    && accountsKey(candidate) === lineAccounts
     && (analyticLine.general_account == null || candidate.general_account === analyticLine.general_account)
     && (analyticLine.amount == null || round(candidate.amount) === round(analyticLine.amount))
     && (!analyticLine.category || !candidate.category || candidate.category === analyticLine.category)
   ));
+}
+
+/**
+ * The allocations a move generates (analyticLinesForMove) that an analytic line matches, most specific first. With
+ * `narrow` (the default, for display such as the journal item link), several matches are narrowed by the item's name,
+ * product and partner; these can be edited, so budget and account rules pass `narrow: false` (posting facts only).
+ */
+function expectedSourceMatches(db, analyticLine, { narrow = true } = {}) {
+  const move = read(db, 'account.move', analyticLine.move_id);
+  if (!move) return [];
+  let matches = postingSourceMatches(generatedAllocations(db, move), analyticLine);
+  if (!narrow) return matches;
   if (matches.length > 1 && analyticLine.name) {
     const byName = matches.filter((candidate) => candidate.name === analyticLine.name);
     if (byName.length) matches = byName;
@@ -481,16 +517,17 @@ export function analyticLineMoveLineIndex(db, analyticLine) {
 
 /**
  * The accounts an unresolved migrated item (upgrade code kept, no general account) can take from its journal entry: the
- * account of its stored journal item, or of each journal item its analytic accounts and amount match. Its missing
- * account is never a matching input, and accounts of journal items it cannot come from (such as the payable) never
- * appear. Archived accounts are included: the posted journal item fixes the account.
+ * account of its stored journal item, or of each journal item its analytic accounts and amount match (posting facts
+ * only: its editable name, product and partner never narrow the choice). Its missing account is never a matching input,
+ * and accounts of journal items it cannot come from (such as the payable) never appear. Archived accounts are included:
+ * the posted journal item fixes the account.
  */
 export function legacySourceAccounts(db, item) {
   if (!item?.move_id || !item.legacy_general_account || item.general_account != null) return [];
   const move = read(db, 'account.move', item.move_id);
   if (!move) return [];
   const indices = Number.isInteger(item.move_line_index) && item.move_line_index >= 0 ? [item.move_line_index]
-    : expectedSourceMatches(db, item).map((candidate) => candidate.move_line_index);
+    : expectedSourceMatches(db, item, { narrow: false }).map((candidate) => candidate.move_line_index);
   return [...new Set(indices.map((index) => move.line_ids?.[index]?.account_id).filter((id) => id != null))];
 }
 
@@ -694,15 +731,101 @@ export const isProfitLossAnalyticItem = (db, item) => {
   return accountId != null && isIncomeOrExpenseAccount(read(db, 'account.account', accountId));
 };
 
-/** The posted journal item an analytic item comes from, in the item's own company, with the item's account; or null. */
-function postedJournalSource(db, item) {
-  if (!item?.move_id) return null;
-  const move = read(db, 'account.move', item.move_id);
-  if (move?.state !== 'posted' || (move.company_id ?? 1) !== (item.company_id ?? 1)) return null;
-  const index = analyticLineMoveLineIndex(db, item);
-  const journalLine = Number.isInteger(index) ? move.line_ids?.[index] : null;
-  return journalLine && journalLine.account_id === analyticItemGeneralAccount(db, item) ? { move, index, journalLine } : null;
+/**
+ * Posting facts read once per budget report: each move (read once, whatever number of its items, lines and columns),
+ * the allocations its posting generates (generatedAllocations), the analytic items stored for it, and the stock bill
+ * allocation of each item (stockBillAllocations).
+ */
+function postingFacts(db) {
+  const moves = new Map();
+  const allocations = new Map();
+  const stock = new Map();
+  let itemsByMove = null;
+  const memo = (map, id, make) => {
+    if (!map.has(id)) map.set(id, make());
+    return map.get(id);
+  };
+  return {
+    stock,
+    move: (id) => memo(moves, id, () => read(db, 'account.move', id) ?? null),
+    allocations(id) {
+      return memo(allocations, id, () => {
+        const move = this.move(id);
+        return move ? generatedAllocations(db, move) : [];
+      });
+    },
+    items(id) {
+      if (!itemsByMove) {
+        itemsByMove = new Map();
+        for (const line of db.records['account.analytic.line'] ?? []) {
+          if (line.move_id == null) continue;
+          const list = itemsByMove.get(line.move_id);
+          if (list) list.push(line); else itemsByMove.set(line.move_id, [line]);
+        }
+      }
+      return itemsByMove.get(id) ?? [];
+    },
+  };
 }
+
+/** An item's journal item by posting facts: its stored index, or the one journal item its generated allocations name. */
+function postingJournalIndex(facts, item) {
+  if (Number.isInteger(item.move_line_index) && item.move_line_index >= 0) return item.move_line_index;
+  const indices = new Set(postingSourceMatches(facts.allocations(item.move_id), item).map((candidate) => candidate.move_line_index));
+  return indices.size === 1 ? [...indices][0] : null;
+}
+
+/** A bill line that is linked to a purchase order line (fixed at posting), or null. */
+const orderLinkedLine = (db, move, line) => (line && !isSectionOrNote(line)
+  && (purchaseLineId(db, line, move.purchase_id ?? null) ?? purchaseLineId(db, line, null)) != null ? line : null);
+
+/**
+ * Which stored analytic items of a posted vendor bill or refund are its generated allocations, and which allocation each
+ * one is: Map(item id -> allocation). Items and allocations meet on posting facts only (journal item, analytic accounts,
+ * amount), taken in item id order, and each allocation is taken once: a second item for an allocation (a duplicate, or
+ * an item created apart with the same figures) gets none, and an item whose amount or accounts the entry never
+ * generated gets none, whatever invoice line it claims. An item that stores its invoice line takes that line's
+ * allocation. An older item without it takes an allocation only when every allocation with its figures comes from an
+ * order-linked line of one product, so that its editable name, product or partner never decide; otherwise it stays out.
+ */
+function stockBillAllocations(db, facts, moveId) {
+  if (facts.stock.has(moveId)) return facts.stock.get(moveId);
+  const taken = new Map();
+  facts.stock.set(moveId, taken);
+  const move = facts.move(moveId);
+  if (move?.state !== 'posted' || !['in_invoice', 'in_refund'].includes(move.move_type) || !move.line_ids?.length) return taken;
+  const key = (index, line) => `${index}|${accountsKey(line)}|${round(Number(line.amount) || 0)}`;
+  const slots = new Map();
+  for (const allocation of facts.allocations(moveId)) {
+    if (allocation.source_index == null) continue;
+    const id = key(allocation.move_line_index, allocation);
+    slots.set(id, [...(slots.get(id) ?? []), allocation]);
+  }
+  const items = facts.items(moveId).filter((item) => (item.company_id ?? 1) === (move.company_id ?? 1))
+    .slice().sort((a, b) => a.id - b.id).flatMap((item) => {
+      const index = postingJournalIndex(facts, item);
+      return Number.isInteger(index) ? [{ item, candidates: slots.get(key(index, item)) ?? [] }] : [];
+    });
+  const used = new Set();
+  const take = (item, allocation) => {
+    if (!allocation) return;
+    used.add(allocation);
+    taken.set(item.id, allocation);
+  };
+  for (const { item, candidates } of items) {
+    if (item.invoice_line_id == null) continue;
+    take(item, candidates.find((allocation) => !used.has(allocation) && allocation.invoice_line_id === String(item.invoice_line_id)));
+  }
+  for (const { item, candidates } of items) {
+    if (item.invoice_line_id != null || !candidates.length) continue;
+    const lines = candidates.map((allocation) => orderLinkedLine(db, move, move.invoice_line_ids?.[allocation.source_index]));
+    if (lines.some((line) => !line) || new Set(lines.map((line) => line.product_id ?? null)).size !== 1) continue;
+    take(item, candidates.find((allocation) => !used.has(allocation)));
+  }
+  return taken;
+}
+
+const STOCK_ACCOUNT_TYPES = ['asset_current', 'liability_current'];
 
 /**
  * Mizan-only budget rule, decided from posting facts alone: the analytic item of a posted vendor bill or refund line
@@ -711,44 +834,41 @@ function postedJournalSource(db, item) {
  * may use a goods-received liability instead; Odoo 20 posts it to Stock Valuation, account/models/
  * account_move_line.py `_compute_account_id`), and posting it is what consumes the order line's commitment
  * (postedPurchaseQuantities), so without this the billed cost would leave Committed without reaching Achieved.
+ * The item counts only as one of the allocations the posted bill generates (stockBillAllocations: same journal item,
+ * analytic accounts and amount, each allocation once), so its amount is the posted one whoever created the record.
  * Every fact is fixed when the bill posts: the journal item's account and its type (an account's type cannot change
- * once posted to), the invoice line the item comes from (`invoice_line_id`, stored at posting; an older item without
- * it qualifies only when every invoice line it can come from does) and that line's order link; the product's
- * current type and the active company play no part. Fixed and prepaid assets (other account types) stay out, since
+ * once posted to), the invoice line and that line's order link; the product's current type, the item's name, product
+ * and partner and the active company play no part. Fixed and prepaid assets (other account types) stay out, since
  * depreciation or deferral brings them to P&L later. Accrual entries, unlinked bill lines and other balance sheet
- * items never count. Returns the source invoice line, or null.
+ * items never count. The account type is checked first, so other items never read their move. Returns the source
+ * invoice line, or null.
  */
-export function purchasedStockBillLine(db, item) {
-  const source = postedJournalSource(db, item);
-  if (!source || !['in_invoice', 'in_refund'].includes(source.move.move_type)) return null;
-  if (!['asset_current', 'liability_current'].includes(storedAccount(db, source.journalLine.account_id)?.account_type)) return null;
-  const sources = source.journalLine.invoice_sources ?? [];
-  let chosen = sources;
-  if (item.invoice_line_id != null) {
-    chosen = sources.filter((entry) => entry.line_id != null && String(entry.line_id) === String(item.invoice_line_id));
-  } else {
-    const ids = new Set(expectedSourceMatches(db, item).filter((candidate) => candidate.move_line_index === source.index)
-      .map((candidate) => candidate.invoice_line_id ?? null));
-    if (ids.size && !ids.has(null)) chosen = sources.filter((entry) => entry.line_id != null && ids.has(String(entry.line_id)));
-  }
-  const lines = chosen.map((entry) => source.move.invoice_line_ids?.[entry.index]);
-  if (!lines.length || lines.some((line) => !line || isSectionOrNote(line)
-    || (purchaseLineId(db, line, source.move.purchase_id ?? null) ?? purchaseLineId(db, line, null)) == null)) return null;
-  return new Set(lines.map((line) => line.product_id ?? null)).size === 1 ? lines[0] : null;
+export function purchasedStockBillLine(db, item, facts = postingFacts(db)) {
+  if (!item?.move_id) return null;
+  const accountId = analyticItemGeneralAccount(db, item);
+  if (accountId == null || !STOCK_ACCOUNT_TYPES.includes(readStoredField(db, 'account.account', accountId, 'account_type'))) return null;
+  if (!['in_invoice', 'in_refund'].includes(readStoredField(db, 'account.move', item.move_id, 'move_type'))) return null;
+  const allocation = stockBillAllocations(db, facts, item.move_id).get(item.id);
+  const move = facts.move(item.move_id);
+  if (!allocation || allocation.general_account !== accountId || move.line_ids?.[allocation.move_line_index]?.account_id !== accountId) return null;
+  return orderLinkedLine(db, move, move.invoice_line_ids?.[allocation.source_index]);
 }
 
 /** The product of an Anglo-Saxon cost of sales item (the expense side of a customer invoice's COGS lines), or null. */
-function costOfSalesProduct(db, item) {
-  const source = postedJournalSource(db, item);
-  if (!source || !['out_invoice', 'out_refund'].includes(source.move.move_type)) return null;
-  const { journalLine } = source;
-  return journalLine.display_type === 'cogs' && journalLine.cogs_role === 'expense' ? journalLine.product_id ?? null : null;
+function costOfSalesProduct(db, item, facts) {
+  if (!item?.move_id || !['out_invoice', 'out_refund'].includes(readStoredField(db, 'account.move', item.move_id, 'move_type'))) return null;
+  const move = facts.move(item.move_id);
+  if (move?.state !== 'posted' || (move.company_id ?? 1) !== (item.company_id ?? 1)) return null;
+  const index = postingJournalIndex(facts, item);
+  const journalLine = Number.isInteger(index) ? move.line_ids?.[index] : null;
+  return journalLine && journalLine.account_id === analyticItemGeneralAccount(db, item)
+    && journalLine.display_type === 'cogs' && journalLine.cogs_role === 'expense' ? journalLine.product_id ?? null : null;
 }
 
 /** Whether an analytic item counts in a budget's Achieved: a P&L item, or a purchased stock bill item. */
-export const isBudgetActualItem = (db, item) => {
+export const isBudgetActualItem = (db, item, facts = postingFacts(db)) => {
   const accountId = analyticItemGeneralAccount(db, item);
-  return accountId != null && (isIncomeOrExpenseAccount(read(db, 'account.account', accountId)) || purchasedStockBillLine(db, item) != null);
+  return accountId != null && (isIncomeOrExpenseAccount(read(db, 'account.account', accountId)) || purchasedStockBillLine(db, item, facts) != null);
 };
 
 /**
@@ -761,11 +881,11 @@ export const isBudgetActualItem = (db, item) => {
  * counts again. Each row carries the change of the absorbed cost within the period. Other cost of sales items count
  * as they are.
  */
-function goodsCostHandOff(db, items, from, currency) {
+function goodsCostHandOff(db, items, from, currency, facts) {
   const totals = new Map();
   for (const item of items) {
-    const bill = purchasedStockBillLine(db, item);
-    const productId = bill ? bill.product_id ?? null : costOfSalesProduct(db, item);
+    const bill = purchasedStockBillLine(db, item, facts);
+    const productId = bill ? bill.product_id ?? null : costOfSalesProduct(db, item, facts);
     if (productId == null) continue;
     const entry = totals.get(productId) ?? { bill: [0, 0], cogs: [0, 0] };
     const side = bill ? entry.bill : entry.cogs;
@@ -793,6 +913,8 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
   const end = day(budget.date_to);
   if (end < start) throw new Error('Budget end date must be on or after its start date');
   const filterAnalyticIds = analyticAccountIds;
+  // Moves and their generated allocations are read once for every line of this report.
+  const facts = postingFacts(db);
   const lines = (budget.lines ?? []).filter((line) => {
     if (!filterAnalyticIds?.length) return true;
     return line.analytic_account_id && filterAnalyticIds.includes(line.analytic_account_id);
@@ -819,7 +941,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     const projectItems = line.analytic_account_id
       ? analyticActualLines(db, { to, company_id: companyId, account_id: line.analytic_account_id, posted_only: true }) : [];
     const periodItems = projectItems.filter((item) => item.date >= from);
-    const counted = projectItems.filter((item) => accepts(analyticItemGeneralAccount(db, item)) && isBudgetActualItem(db, item));
+    const counted = projectItems.filter((item) => accepts(analyticItemGeneralAccount(db, item)) && isBudgetActualItem(db, item, facts));
     // A migrated item with an unresolved financial account cannot be classified: it is reported under each line whose
     // account or prefix one of its possible accounts, or its upgrade code, could meet (incomplete_lines).
     const targetCode = targetAccount ? accountCodeIn(db, targetAccount.id, companyId) : null;
@@ -828,7 +950,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
         && (!line.general_account || String(item.legacy_general_account).startsWith(line.general_account)));
     const incomplete_lines = periodItems.filter((item) => unresolvedLegacyAnalyticItem(db, item) && couldMatch(item));
     const analytic_lines = line.analytic_account_id
-      ? [...counted.filter((item) => item.date >= from), ...goodsCostHandOff(db, counted, from, companyCurrency)]
+      ? [...counted.filter((item) => item.date >= from), ...goodsCostHandOff(db, counted, from, companyCurrency, facts)]
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing
@@ -1479,7 +1601,7 @@ export const analyticPlusModels = {
   'account.analytic.line': {
     ...timesheetModel,
     guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after) || analyticLineMoveIndexError(db, after)
-      || analyticLineInvoiceLineError(db, after) || legacyGeneralAccountError(db, before, after),
+      || analyticLinePostingLinkError(db, before, after) || legacyGeneralAccountError(db, before, after),
     prepareCreate: (db, vals) => {
       if (!vals.account_id || Object.hasOwn(vals, 'plan_accounts')) return { db, vals };
       const account = read(db, 'account.analytic.account', vals.account_id);

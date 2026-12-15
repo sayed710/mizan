@@ -2178,6 +2178,7 @@ const ar = {
   'Select the account of the journal item this analytic item comes from': 'اختر حساب بند القيد الذي جاء منه هذا البند التحليلي',
   'The upgrade account code of an analytic item cannot be changed': 'لا يمكن تغيير رمز حساب الترقية لبند تحليلي',
   'Invalid invoice line link': 'ربط غير صالح بسطر الفاتورة',
+  'The journal item and invoice line of an analytic item are set only when its entry posts': 'يُحدَّد بند اليومية وسطر الفاتورة للبند التحليلي عند ترحيل قيده فقط',
   'Cost of sales already counted when billed': 'تكلفة مبيعات محسوبة بالفعل عند الفوترة',
   'Tax Payable': 'الضريبة المستحقة', 'Not due': 'غير مستحق', Older: 'أقدم', Actual: 'الفعلي', Achievement: 'نسبة التحقيق',
   'Send Reminder': 'إرسال تذكير', 'Open Reminder in Mail App': 'فتح التذكير في تطبيق البريد', 'Confirm Sent': 'تأكيد الإرسال', 'Oldest Due': 'أقدم استحقاق',
