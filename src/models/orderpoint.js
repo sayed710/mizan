@@ -165,7 +165,8 @@ export function orderOrderpoints(db, ids) {
 
       // Check for existing draft RFQ to extend/merge
       const existingRfq = search(next, 'purchase.order').find(
-        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id),
+        // The quote of the same company that picked the vendor (a missing company is company 1 on both sides).
+        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (po.company_id ?? 1) === companyId,
       );
 
       if (existingRfq) {

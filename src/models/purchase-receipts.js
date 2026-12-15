@@ -168,18 +168,21 @@ export function propagateCancel(db, order) {
     const same = lines(o).filter((x) => x.product_id === m.product_id);
     return same.length === 1 ? same[0] : null; // a move without its line index is only resolved when unambiguous
   };
-  const viable = (p) => {
+  const carries = (o, p, l) => (p.move_ids ?? []).some((m) => forSaleLine(purchaseLineOf(o, p, m), l));
+  // An open routed step supplies the sale line only while every earlier step is live AND still carries that line: a
+  // later step keeps its placeholder moves for goods whose receipt backorder was cancelled, and those goods never come.
+  const viable = (o, p, l) => {
     const seen = new Set();
     for (let prev = p.move_orig_picking_id; prev != null && !seen.has(prev);) {
       seen.add(prev);
       const step = read(db, 'stock.picking', prev);
-      if (!step || step.state === 'cancel') return false;
+      if (!step || step.state === 'cancel' || !carries(o, step, l)) return false;
       prev = step.move_orig_picking_id;
     }
     return true;
   };
   const supplies = (o, l) => o.state !== 'purchase' || orderPickings(db, o).some((p) => !p.return_of
-    && (p.state === 'done' || (OPEN.includes(p.state) && viable(p))) && (p.move_ids ?? []).some((m) => forSaleLine(purchaseLineOf(o, p, m), l)));
+    && (p.state === 'done' || (OPEN.includes(p.state) && viable(o, p, l))) && carries(o, p, l));
   const stillSupplied = (l) => others.some((o) => lines(o).some((x) => forSaleLine(x, l)) && supplies(o, l));
   const linked = lines(order).filter((l) => Number.isInteger(l.so_line) && !stillSupplied(l));
   if (!linked.length) return db;
