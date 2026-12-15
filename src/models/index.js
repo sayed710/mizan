@@ -220,6 +220,9 @@ const vendors = {
 };
 const products = { key: 'products', label: 'Products', model: 'product' };
 
+/** The adjustment a physical count booked: a stock move in Odoo, so it is not listed with the receipts and deliveries. */
+const isAppliedCount = (r) => r.origin === 'Physical Inventory' && r.state === 'done';
+
 /**
  * A menu leaf is { key, label, model, view?, domain?, defaults? } or { key, label, type } for custom pages.
  * Top-level menus may group leaves under `children`.
@@ -547,8 +550,8 @@ const allApps = [
         { key: 'transfers', label: 'Transfers', model: 'stock.picking' },
         { key: 'replenishment', label: 'Replenishment', model: 'stock.warehouse.orderpoint' },
         { key: 'scrap', label: 'Scrap', model: 'stock.scrap' },
-        { key: 'receipts', label: 'Receipts', model: 'stock.picking', domain: (r) => r.picking_type === 'incoming', defaults: { picking_type: 'incoming' } },
-        { key: 'deliveries', label: 'Deliveries', model: 'stock.picking', domain: (r) => r.picking_type === 'outgoing', defaults: { picking_type: 'outgoing' } },
+        { key: 'receipts', label: 'Receipts', model: 'stock.picking', domain: (r) => r.picking_type === 'incoming' && !isAppliedCount(r), defaults: { picking_type: 'incoming' } },
+        { key: 'deliveries', label: 'Deliveries', model: 'stock.picking', domain: (r) => r.picking_type === 'outgoing' && !isAppliedCount(r), defaults: { picking_type: 'outgoing' } },
         { key: 'internal', label: 'Internal', model: 'stock.picking', domain: (r) => r.picking_type === 'internal', defaults: { picking_type: 'internal' } },
         { key: 'physical-inventory', label: 'Physical Inventory', model: 'stock.quant' },
         { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count', domain: (r) => !r.sheet_id },
