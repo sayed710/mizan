@@ -7395,6 +7395,8 @@ export const accountingModels = {
       adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },
       deferred_source_move_id: { type: 'many2one', relation: 'account.move', label: 'Deferred Source Document', readonly: true, hidden: true, copy: false },
+      accrued_purchase_line_ids: { type: 'many2many', relation: 'purchase.order.line', label: 'Accrued Purchase Order Lines', readonly: true, hidden: true, copy: false,
+        help: 'Purchase order lines this accrual entry covers, not accrued again while it stands.' },
       // Set by fiscal closing and exchange revaluation only.
       is_closing: { type: 'boolean', label: 'Closing Entry', readonly: true, hidden: true },
       inventory_closing: { type: 'boolean', label: 'Inventory Closing', readonly: true, copy: false },

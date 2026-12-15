@@ -11,6 +11,6 @@ export function purchaseLineId(db, line, orderId = null) {
 export const billPolicy = (product) => product?.purchase_method ?? (product?.type === 'service' ? 'purchase' : 'receive');
 
 /** An order line as its bill line: receipt, pricing and billing bookkeeping stays on the order, the bill keeps the link. */
-export function billLineOf({ qty_delivered, qty_invoiced, purchase_method, purchase_line_key, technical_price_unit, price_pending, id, date_planned, date_promised, qty_received_method, qty_received_manual, propagate_cancel, orderpoint_id, accrual_move_ids, ...line }) {
+export function billLineOf({ qty_delivered, qty_invoiced, purchase_method, purchase_line_key, technical_price_unit, price_pending, id, date_planned, date_promised, qty_received_method, qty_received_manual, propagate_cancel, orderpoint_id, ...line }) {
   return { ...line, purchase_line_id: id };
 }

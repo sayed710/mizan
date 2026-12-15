@@ -1,6 +1,7 @@
 import { read, write } from '../orm.js';
 import { accountInCompany } from './account-company.js';
 import { configuredAccount } from './configured-account.js';
+import { isValidAccrualAccount } from './ledger.js';
 import { categoryPath, categoryProperty, valuationTransitionError } from './productconfig-helpers.js';
 export { categoryPath, categoryProperty, productProperty, migrateProductCategories } from './productconfig-helpers.js';
 import { ecommerceModels } from './ecommerce.js';
@@ -37,9 +38,11 @@ const categoryFields = {
   // Purchase accruals (Odoo 20 purchase/models/product_category.py): the accrual entry's counterpart for
   // received-not-billed and billed-not-received lines; empty falls back to the company's account.
   property_account_bills_to_receive_id: account('Bills to Receive Account', {
+    domain: (a) => isValidAccrualAccount(a),
     help: 'Account holding the accrued value of the goods received but not billed yet. With perpetual valuation, it counterbalances the stock valuation account at closing.',
   }),
   property_account_billed_not_received_id: account('Billed Not Received Account', {
+    domain: (a) => isValidAccrualAccount(a),
     help: 'Account holding the accrued value of the goods billed but not received yet. With perpetual valuation, it counterbalances the stock valuation account at closing.',
   }),
   property_account_income_id: account('Legacy Income Account', { readonly: true, hideWhen: (r) => !r?.property_account_income_id, help: 'Kept by the upgrade and used for posting instead of the Income Account above until cleared.' }),
@@ -76,6 +79,10 @@ function guardProductCategory(db, before, r) {
     if (seen.has(id)) return 'Category hierarchy cannot contain a cycle';
     seen.add(id);
     id = read(db, 'product.category', id)?.parent_id;
+  }
+  // An income or expense account would put both sides of the accrual in profit and loss.
+  for (const key of ['property_account_bills_to_receive_id', 'property_account_billed_not_received_id']) {
+    if (r[key] && r[key] !== before?.[key] && !isValidAccrualAccount(read(db, 'account.account', r[key]))) return `The ${categoryFields[key].label} must be an active balance sheet account`;
   }
   if (r.company_id) {
     const owner = r.name || 'this category';

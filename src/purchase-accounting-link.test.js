@@ -224,8 +224,7 @@ test('accrued expense entry as of a past date: periodic goods accrued, unreceive
   assert.equal(reversal.date, '2026-02-01');
   assert.equal(reversal.state, 'posted');
   assert.equal(reversal.ref, 'Reversal of: Bills to receive entry as of 2026-01-31');
-  const lines = order(out.db, ctx.po).order_line;
-  assert.deepEqual(lines.map((l) => l.accrual_move_ids ?? []), [[], [entry.id], []]);
+  assert.deepEqual(entry.accrued_purchase_line_ids, [order(out.db, ctx.po).order_line[1].id]);
   assert.ok(out.db.messages.some((m) => m.model === 'purchase.order' && m.res_id === ctx.po && String(m.body).startsWith(`Accrual entry created on 2026-01-31: ${entry.name}. And its reverse entry: ${reversal.name}.`)));
 
   db = sync(db, out.db);
@@ -319,7 +318,6 @@ test('services accrue their received quantity, not the ordered one: billed not r
   // The bill takes the service's ordered 2 hours and the 4 goods received: the service is billed not received.
   const billed = bill(db, po.id, today());
   db = sync(db, billed.db);
-  assert.ok(read(db, 'account.move', billed.id).invoice_line_ids.every((l) => !('accrual_move_ids' in l)), 'bill lines do not inherit the accrual links');
   const rows = () => accrualRows(db, order(db, po.id), today()).map((r) => [r.product.id, r.received, r.invoiced, r.qtyToBill]);
   assert.deepEqual(rows(), [[ctx.service, 0, 2, -2]], 'the goods still carry the standing accrual');
   assert.equal(filter('prepaid_expense').fn(order(db, po.id), db), true);
@@ -405,8 +403,10 @@ test('accrual defaults must be balance sheet accounts: a saved income or expense
   const ctx = setup();
   let db = ctx.db;
   const expense = search(db, 'account.account').find((a) => a.account_type === 'expense' && a.active !== false);
-  const categ = create(db, 'product.category', { name: 'Misconfigured', property_valuation: 'periodic', property_account_bills_to_receive_id: expense.id });
-  const product = create(categ.db, 'product', { name: 'Toner', type: 'service', categ_id: categ.id, purchase_method: 'purchase', property_account_expense_id: 24 });
+  const categ = create(db, 'product.category', { name: 'Misconfigured', property_valuation: 'periodic' });
+  // Stored before the category refused such an account, or its type changed since.
+  const stored = { ...categ.db, records: { ...categ.db.records, 'product.category': categ.db.records['product.category'].map((c) => (c.id === categ.id ? { ...c, property_account_bills_to_receive_id: expense.id } : c)) } };
+  const product = create(stored, 'product', { name: 'Toner', type: 'service', categ_id: categ.id, purchase_method: 'purchase', property_account_expense_id: 24 });
   db = product.db;
   const po = confirmedOrder(db, { order_line: [{ product_id: product.id, qty: 4, price_unit: 5, tax: 0 }] });
   const current = order(po.db, po.id);

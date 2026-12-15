@@ -52,20 +52,8 @@ export function receivedQtyError(db, before, after) {
 export const purchaseAccountingModels = {
   get 'purchase.order'() {
     const purchase = purchaseOrderLineModels['purchase.order'];
-    const lines = purchase.fields.order_line;
     return {
       ...purchase,
-      fields: {
-        ...purchase.fields,
-        order_line: {
-          ...lines,
-          fields: {
-            ...lines.fields,
-            accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true, copy: false,
-              help: "Accrual entries generated for this line, so it isn't accrued again while one is still standing (posted, not yet reversed or cancelled)." },
-          },
-        },
-      },
       guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals) ?? receivedQtyError(db, before, after),
       filters: [
         ...(purchase.filters ?? []),

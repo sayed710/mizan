@@ -554,7 +554,7 @@ export function analyticLineMoveLineIndex(db, analyticLine) {
 
 /**
  * The accounts an unresolved migrated item (upgrade code kept, no general account) can take from its journal entry: the
- * account of its stored journal item, or of each journal item its analytic accounts and amount match (posting facts
+ * account of each journal item its analytic accounts and amount match, narrowed to its stored journal item when that is one of them (posting facts
  * only: its editable name, product and partner never narrow the choice). Its missing account is never a matching input,
  * and accounts of journal items it cannot come from (such as the payable) never appear. Archived accounts are included:
  * the posted journal item fixes the account.
@@ -563,8 +563,8 @@ export function legacySourceAccounts(db, item) {
   if (!item?.move_id || !item.legacy_general_account || item.general_account != null) return [];
   const move = read(db, 'account.move', item.move_id);
   if (!move) return [];
-  const indices = Number.isInteger(item.move_line_index) && item.move_line_index >= 0 ? [item.move_line_index]
-    : expectedSourceMatches(db, item, { narrow: false }).map((candidate) => candidate.move_line_index);
+  const matches = expectedSourceMatches(db, item, { narrow: false }).map((candidate) => candidate.move_line_index);
+  const indices = matches.includes(item.move_line_index) ? [item.move_line_index] : matches;
   return [...new Set(indices.map((index) => move.line_ids?.[index]?.account_id).filter((id) => id != null))];
 }
 

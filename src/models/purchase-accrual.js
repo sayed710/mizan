@@ -6,7 +6,7 @@
 // Dr Stock / Cr Stock Interim (Received) at receipt and clears the interim account when the bill posts, so the
 // interim account already carries what was received and not billed (and billed and not received) for them.
 // Odoo 20 dropped interim accounts and books those goods through `_get_accrual_pending_cogs_vals` instead.
-import { create, postNote, read, write } from '../orm.js';
+import { create, postNote, read } from '../orm.js';
 import { addDays, amounts, today } from './common.js';
 import { rateAt } from './currency.js';
 import { invoiceCurrencyRate, invoiceLineOriginalAccount, isValidAccrualAccount, resolveDocumentJournal } from './ledger.js';
@@ -16,6 +16,7 @@ import { categoryProperty, isPeriodicValuation, productProperty } from './produc
 import { invoicedQtyParts, linesWithAddedQty, toStock } from './sales.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
+import { availableDistribution } from './analyticplus.js';
 import { companyCurrencyRecord, currencyDecimalPlaces, documentCurrency, formatCurrency, round, roundCurrency } from '../money.js';
 import { t } from '../i18n.js';
 
@@ -43,27 +44,44 @@ export const perpetualGoods = (db, order, product) => product?.type === 'goods' 
  * scheduled to auto-post on that date (`postAutoPostMoves` posts it then, as Odoo's auto-post cron does), so from that
  * date the line is free to accrue again. A draft reversal no longer scheduled to post (its auto-post switched off)
  * has no planned posting date: it does not count, so the entry stays active and the line is not accrued twice.
+ * With `until` (the reversal date of an entry being made at `date`), an entry starting before it also counts, so a
+ * backdated accrual never overlaps a later one.
  */
 const reversalCounts = (m) => m.state === 'posted' || (m.state === 'draft' && Boolean(m.auto_post) && m.auto_post !== 'no');
-export function activeAccrual(db, move, date) {
-  if (!move || move.state !== 'posted' || !(moveDate(move) <= date)) return false;
+export function activeAccrual(db, move, date, until = null) {
+  if (!move || move.state !== 'posted' || !(until ? moveDate(move) < until : moveDate(move) <= date)) return false;
   return !records(db, 'account.move').some((m) => m.reversed_entry_id === move.id && reversalCounts(m) && moveDate(m) <= date);
+}
+
+// Accrual entries by order line, built once per array of entries (writes copy the array, so it never goes stale). The
+// link is kept on the entry, not on the order: only who may book entries can settle a line.
+const accrualIndex = new WeakMap();
+function lineAccruals(db, lineId) {
+  const all = records(db, 'account.move');
+  let index = accrualIndex.get(all);
+  if (!index) {
+    index = new Map();
+    for (const m of all) for (const id of m.accrued_purchase_line_ids ?? []) index.set(id, [...(index.get(id) ?? []), m]);
+    accrualIndex.set(all, index);
+  }
+  return index.get(lineId) ?? [];
 }
 
 /**
  * Lines of a confirmed order whose received and billed quantities differ at `date` (Odoo `_get_accrual_lines`):
  * product lines only, without an accrual entry still standing at `date`, with a non-zero amount to bill.
  * `qtyToBill` is positive for received-not-billed ("Bill to Receive") and negative for billed-not-received.
+ * A line ordered for free but billed for an amount is billed-not-received by the value its bills posted.
  */
-export function accrualRows(db, order, date = today()) {
+export function accrualRows(db, order, date = today(), until = null) {
   if (order?.state !== 'purchase') return [];
   const received = receivedQtyAt(db, order, date);
   const invoiced = invoicedQtyAt(db, order, date);
   return (order.order_line ?? []).flatMap((line, index) => {
     if (!productLine(line)) return [];
-    if ((line.accrual_move_ids ?? []).some((id) => activeAccrual(db, read(db, 'account.move', id), date))) return [];
+    if (lineAccruals(db, line.id).some((m) => activeAccrual(db, m, date, until))) return [];
     const qtyToBill = received[index] - invoiced[index];
-    const amountToBill = qtyToBill * discountedPrice(line);
+    const amountToBill = qtyToBill * discountedPrice(line) || (qtyToBill < 0 ? -postedBilledValue(db, order, index, date) : 0);
     if (Math.abs(qtyToBill) < EPS || Math.abs(amountToBill) < EPS) return [];
     return [{ index, line, product: read(db, 'product', line.product_id), received: received[index], invoiced: invoiced[index], qtyToBill, amountToBill }];
   });
@@ -234,12 +252,13 @@ const entryLine = (db, order, balance, amountCurrency, accountId, name, distribu
 
 /**
  * Merge counterpart lines sharing an account and currency, blending their analytic distributions by weight
- * (Odoo `_merge_aml_vals`). Lines of one order share its currency, so their foreign amounts are summed.
+ * (Odoo `_merge_aml_vals`). Lines of one order share its currency, so their foreign amounts are summed. Debits and
+ * credits stay apart: blended shares of a netted balance would charge the wrong amount to each project.
  */
 function mergeLines(lines, company) {
   const groups = new Map();
   for (const l of lines) {
-    const key = `${l.account_id}|${l.currency_id ?? ''}`;
+    const key = `${l.account_id}|${l.currency_id ?? ''}|${l.debit > 0}`;
     groups.set(key, [...(groups.get(key) ?? []), l]);
   }
   return [...groups.values()].map((group) => {
@@ -278,12 +297,13 @@ const NOTHING_TO_ACCRUE = "There doesn't appear to be anything to invoice for th
  * Lines of the accrual entry for `orders` at `date` (Odoo `_compute_move_vals`), with the order lines it covers.
  * `amount` forces a manual accrual for a single order.
  */
-export function accrualEntryLines(db, orders, { date, account_id: accountId = null, amount = null } = {}) {
+export function accrualEntryLines(db, orders, { date, reversal_date: until = null, account_id: accountId = null, amount = null } = {}) {
   const companyId = companyOf(orders[0]);
   const company = companyCurrencyRecord(db, companyId);
   const manual = orders.length === 1 && Number(amount) && (orders[0].order_line ?? []).some(productLine);
   if (manual) {
     const order = orders[0];
+    if (order.state !== 'purchase') throw new Error('Only a confirmed purchase order can be accrued');
     const lines = (order.order_line ?? []).filter(productLine);
     const first = lines[0];
     const product = read(db, 'product', first.product_id);
@@ -312,7 +332,7 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
     // the expense takes the order-wide distribution weighted by line totals instead, the one Odoo already gives the
     // 'Accrued total' counterpart: each project carries its share and nothing is charged twice.
     const shared = lines.every((l) => sameDistribution(l.analytic_distribution, first.analytic_distribution));
-    // A manual amount is not tied to order lines (Odoo links none, no accrual_move_ids). As for line accruals, budgets
+    // A manual amount is not tied to order lines (Odoo links none). As for line accruals, budgets
     // count its expense side only (a P&L item), next to the order's open commitment, as Odoo 20 (evidence E185).
     const plain = { ...order, currency_id: null };
     return {
@@ -325,16 +345,18 @@ export function accrualEntryLines(db, orders, { date, account_id: accountId = nu
   let balance = 0;
   for (const order of orders) {
     const counterparts = [];
-    for (const row of accrualRows(db, order, date)) {
+    for (const row of accrualRows(db, order, date, until)) {
       if (perpetualGoods(db, order, row.product)) continue;
       // As Odoo 20 (account/wizard/accrued_orders.py `_compute_move_vals`: `order_lines_with_entries |= order_lines`
     // before the company-currency `is_zero` check in `_get_accrual_main_line_vals`): every line accrued at this date is linked to the
       // entry, one whose amount rounds to zero in the company currency included, so while the entry stands it is
       // settled at this date's quantities and only accrued again once the entry is reversed.
-      covered.push({ orderId: order.id, index: row.index });
+      covered.push({ orderId: order.id, lineId: row.line.id });
       const { amount: value, amountCurrency, label } = rowAmounts(db, order, row, date);
       if (Math.abs(value) < EPS) continue;
-      const kind = row.qtyToBill > 0 ? 'bills_to_receive' : 'billed_not_received';
+      // By the sign of the value: units billed only in draft booked no expense to defer, so what arrived of them is still
+      // a bill to receive.
+      const kind = value > 0 ? 'bills_to_receive' : 'billed_not_received';
       const accrual = usableAccount(db, accountId, companyId) ?? purchaseAccrualAccount(db, row.product, kind, companyId);
       if (!accrual) throw new Error(kind === 'bills_to_receive'
         ? 'Set a Bills to Receive Account on the product category or the company, or choose an Accrual Account'
@@ -385,7 +407,7 @@ export function accrualWizardSpec(db, ids) {
 /**
  * Book the accrual entry of `ids` (purchase orders) at `values.date`, reversed on `values.reversal_date`
  * (Odoo `create_entries`). The entry is posted; its reversal is posted now when its date has come, else scheduled.
- * The covered order lines record the entry so they are not accrued again while it stands.
+ * The entry records the order lines it covers so they are not accrued again while it stands.
  */
 export function createAccrualEntry(db, ids, values = {}) {
   const orders = [...new Set(ids)].map((id) => read(db, 'purchase.order', id)).filter(Boolean);
@@ -400,25 +422,25 @@ export function createAccrualEntry(db, ids, values = {}) {
   const journalId = Number(values.journal_id) || defaultAccrualJournal(db, companyId);
   const journal = journalId ? read(db, 'account.journal', journalId) : null;
   if (!journal || journal.type !== 'general' || (journal.company_id && journal.company_id !== companyId)) throw new Error('Select a miscellaneous journal of the company');
-  const { lines, covered, balance } = accrualEntryLines(db, orders, { date, account_id: values.account_id ? Number(values.account_id) : null, amount: values.amount });
+  const { lines, covered, balance } = accrualEntryLines(db, orders, { date, reversal_date: reversalDate, account_id: values.account_id ? Number(values.account_id) : null, amount: values.amount });
   const accrualType = balance >= 0 ? 'Bills to receive' : 'Billed not received';
   const made = create(db, 'account.move', {
     move_type: 'entry', state: 'draft', name: '/', company_id: companyId, journal_id: journal.id,
     date, invoice_date: date, ref: t(`${accrualType} entry as of ${date}`),
     auto_reverse: true, reverse_date: reversalDate, reverse_journal_id: journal.id,
-    line_ids: lines,
+    // An order's plan may not be open to journal entries or to the counterpart account: that share is left out.
+    line_ids: lines.map(({ analytic_distribution: shares, ...l }) => {
+      const kept = shares ? availableDistribution(db, shares, l, { move_type: 'entry', company_id: companyId }) : {};
+      return Object.keys(kept).length ? { ...l, analytic_distribution: kept } : l;
+    }),
+    accrued_purchase_line_ids: covered.map((c) => c.lineId),
   });
   let next = postMove(made.db, made.id, { reversalRef: t(`Reversal of: ${read(made.db, 'account.move', made.id).ref}`) });
   const entry = read(next, 'account.move', made.id);
   const reversal = records(next, 'account.move').find((m) => m.reversed_entry_id === entry.id);
   const reversalName = reversal?.name && reversal.name !== '/' ? reversal.name : (reversal?.ref ?? '');
   for (const order of orders) {
-    const indexes = new Set(covered.filter((c) => c.orderId === order.id).map((c) => c.index));
-    if (!indexes.size) continue;
-    const current = read(next, 'purchase.order', order.id);
-    next = write(next, 'purchase.order', order.id, {
-      order_line: current.order_line.map((l, i) => (indexes.has(i) ? { ...l, accrual_move_ids: [...new Set([...(l.accrual_move_ids ?? []), entry.id])] } : l)),
-    });
+    if (!covered.some((c) => c.orderId === order.id)) continue;
     next = postNote(next, 'purchase.order', order.id, t(`Accrual entry created on ${date}: ${entry.name}. And its reverse entry: ${reversalName}.`));
   }
   return { db: next, id: entry.id, reversal_id: reversal?.id ?? null, go: `#/accounting/entries/${entry.id}` };
