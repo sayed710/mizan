@@ -238,9 +238,16 @@ test('replenishment finds a vendor whose minimum is in its own pack unit, and or
   const manual = replenishFor(db, op, 5);
   const [rfq] = draftsOf(manual, product);
   assert.ok(rfq, 'a quote is made for the only vendor');
-  // Odoo's `_pick_supplier` drops the minimum to find a vendor; the line orders the procurement quantity.
-  assert.deepEqual([rfq.partner_id, rfq.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit])], [3, [[null, 5, 5]]]);
-  // The computed quantity is raised to that minimum in the stock unit: 24 units, not 2.
+  // Odoo's `_pick_supplier` drops the minimum to find a vendor; the line orders the procurement quantity, priced for
+  // that quantity: no vendor row covers 5 units, so the price is 0 (Odoo 20 _prepare_purchase_order_line, E129).
+  assert.deepEqual([rfq.partner_id, rfq.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit])], [3, [[null, 5, 0]]]);
+  // Merging into that line reprices it at the new quantity when a row covers it (24 units: 60 a dozen, 5 a unit)...
+  const covered = replenishFor(manual, op, 24);
+  assert.deepEqual(draftsOf(covered, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[24, 5]]]]);
+  // ...and keeps the line's price when none does (Odoo stock_rule.py _update_purchase_order_line).
+  const kept = replenishFor(covered, op, 6);
+  assert.deepEqual(draftsOf(kept, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[6, 5]]]]);
+  // The computed quantity is raised to that minimum in the stock unit: 24 units, not 2, and priced at the minimum's row.
   const computed = orderOrderpoints(db, [op]);
   assert.deepEqual(draftsOf(computed, product)[0].order_line.map((l) => [l.qty, l.price_unit]), [[24, 5]]);
   // Through sync too.
@@ -349,11 +356,12 @@ test("a blanket order that cannot serve the shared RFQ does not lower the retry 
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op2.id, 6);
-  // 4 left on the agreement's RFQ and 6 needed: vendor 3 (minimum 12) is picked, the line orders the 6.
+  // 4 left on the agreement's RFQ and 6 needed: vendor 3 (minimum 12) is picked, the line orders the 6 at price 0, as
+  // no row of vendor 3 covers 6 (Odoo 20 _prepare_purchase_order_line, E129).
   db = replenishFor(db, op, 6);
   const plain = draftsOf(db, product).find((o) => !o.requisition_id);
   assert.ok(plain, 'a quote is made for the regular vendor');
-  assert.deepEqual([plain.partner_id, plain.order_line.map((l) => [l.orderpoint_id, l.qty, l.price_unit])], [3, [[op, 6, 40]]]);
+  assert.deepEqual([plain.partner_id, plain.order_line.map((l) => [l.orderpoint_id, l.qty, l.price_unit])], [3, [[op, 6, 0]]]);
   assert.deepEqual(draftsOf(db, product).find((o) => o.requisition_id === req.id).order_line.map((l) => [l.orderpoint_id, l.qty]), [[op2.id, 6]]);
 });
 

@@ -191,7 +191,8 @@ export function orderOrderpoints(db, ids) {
         && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day) && serves(s)), stockUnit);
       let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
-      if (!best && !prod?.vendor_id && suppliers.length > 0) {
+      const retried = !best && !prod?.vendor_id && suppliers.length > 0;
+      if (retried) {
         // No row's minimum is met: pick a vendor as if the smallest minimum (in the stock unit) were ordered, as Odoo's
         // `_pick_supplier` drops the minimum quantity to find one. The RFQ line still orders the demand itself, as
         // Odoo's `_prepare_purchase_order_line_from_procurement` orders the procurement quantity, not the minimum.
@@ -206,9 +207,15 @@ export function orderOrderpoints(db, ids) {
       // in its currency, and only an RFQ of the same agreement is extended; confirming it then checks the remaining quantity.
       const requisition = best?.requisition_id ? read(next, 'purchase.requisition', best.requisition_id) : null;
       const requisitionId = requisition?.id ?? null;
-      const priceUnit = requisition
-        ? vendorPrice(next, op.product_id, { partnerId: vendor, qty: bestQty, companyId, uomId: stockUnit, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? best.price
-        : best?.price ?? (Number(prod?.cost) || 0);
+      // A vendor picked by the retry is priced for the demand the line orders, not for the minimum it was picked on: as
+      // Odoo 20 purchase/models/purchase_order_line.py:827-853 (_prepare_purchase_order_line) prices the line with
+      // _select_seller for the ordered quantity and sets price_unit = 0 when no vendor row covers it (evidence E129, the
+      // same rule as PR #412). The merge path below is unchanged: it reprices at the new quantity or keeps the line price.
+      const priceUnit = retried
+        ? vendorPrice(next, op.product_id, { partnerId: vendor, qty, companyId, uomId: stockUnit, currencyId: requisition?.currency_id ?? null, requisitionId })?.price ?? 0
+        : requisition
+          ? vendorPrice(next, op.product_id, { partnerId: vendor, qty: bestQty, companyId, uomId: stockUnit, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? best.price
+          : best?.price ?? (Number(prod?.cost) || 0);
       const tax = productTax(next, prod, 'purchase', null, op.company_id ?? 1) ?? { tax: 0 };
 
       // Check for existing draft RFQ to extend/merge
