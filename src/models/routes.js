@@ -7,7 +7,7 @@ import { isPeriodicValuation, productProperty } from './productconfig-helpers.js
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { getForecast, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
-import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, unitsCompatible, uomForLegacy } from './uom.js';
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
@@ -95,6 +95,7 @@ export function procure(db, order) {
 // A linked blanket RFQ takes the agreement line's own price instead (see applyVendorPrices).
 // `companyId` keeps only rows of that company or of none (Odoo's `_get_filtered_supplier`); `accept` lets a caller
 // drop further rows (replenishment drops blanket orders that cannot serve the demand, see blanketCanServe).
+// A row in a unit that cannot measure the order unit (another category) never competes.
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId, accept = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
@@ -102,6 +103,9 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
     && (!companyId || !s.company_id || s.company_id === companyId)
     && (requisitionId === undefined || !s.purchase_requisition_id || s.purchase_requisition_id === requisitionId)
     && (!accept || accept(s))
+    // A stored row whose unit is of another category than the order unit cannot price it (its save is refused now,
+    // purchaseplus.js supplierUnitError); it is skipped instead of failing the conversion below.
+    && unitsCompatible(db, s.uom_id, orderUnit)
     && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];

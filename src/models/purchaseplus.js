@@ -327,6 +327,17 @@ const agreementRowDelete = (db, row, finalDb) => {
   return r && supplierInfoPlan(state, r).missing.some((l) => l.product_id === row.product_id) ? AGREEMENT_ROW_ERROR : null;
 };
 const ownedReadonly = (r) => ownedRow(r);
+/*
+ * Mizan rule, not Odoo's: Odoo 20 has no unit categories (uom.uom `_compute_quantity` converts any two units by factor),
+ * but Mizan converts only within a category, and replenishment and pricing convert a row's minimum and price into the
+ * product's stock unit. So a vendor price's unit must be of that unit's category, as an agreement line's must be; it is
+ * checked when the row is created or its unit or product changes, so older rows stay editable (pricing skips them).
+ */
+const SUPPLIER_UNIT_ERROR = "The unit of a vendor price must be in the same category as the product's unit.";
+const supplierUnitError = (db, before, after) => {
+  if (!after?.uom_id || (before && (before.uom_id ?? null) === after.uom_id && before.product_id === after.product_id)) return null;
+  return unitFitsProduct(db, after.uom_id, after.product_id) ? null : SUPPLIER_UNIT_ERROR;
+};
 
 export const purchasePlusModels = {
   'product.supplierinfo': {
@@ -347,7 +358,7 @@ export const purchasePlusModels = {
       purchase_requisition_id: { type: 'many2one', relation: 'purchase.requisition', label: 'Agreement', readonly: true },
     },
     defaults: () => ({ min_qty: 0, price: 0, delay: 0, sequence: 10 }),
-    guard: (db, before, after) => agreementRowGuard(db, before, after),
+    guard: (db, before, after) => agreementRowGuard(db, before, after) ?? supplierUnitError(db, before, after),
     protectDelete: (db, row, finalDb) => agreementRowDelete(db, row, finalDb),
     list: ['partner_id', 'product_id', 'min_qty', 'price', 'currency_id', 'delay', 'date_start', 'date_end', 'sequence', 'purchase_requisition_id'],
     form: { title: 'product_id', groups: [['partner_id', 'product_id'], ['min_qty', 'uom_id', 'price', 'currency_id', 'delay'], ['date_start', 'date_end', 'sequence', 'purchase_requisition_id']] },

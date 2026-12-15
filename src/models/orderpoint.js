@@ -2,7 +2,7 @@
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
 import { blanketCanServe, vendorPrice } from './routes.js';
-import { convert, uomForLegacy } from './uom.js';
+import { convert, unitsCompatible, uomForLegacy } from './uom.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -88,12 +88,16 @@ export function getForecast(db, op) {
 
 /**
  * A vendor price row's minimum quantity in `unitId` (the stock unit): the minimum is in the row's own unit when it has
- * one, as vendorPrice compares it; a row without a unit states it in the order unit already.
+ * one, as vendorPrice compares it; a row without a unit states it in the order unit already. Callers pass only rows
+ * whose unit can measure the stock unit (minimumRows), so the conversion cannot fail.
  */
 function minQtyIn(db, row, unitId) {
   const min = Number(row.min_qty) || 0;
   return min > 0 && row.uom_id && unitId && row.uom_id !== unitId ? convert(db, min, row.uom_id, unitId) : min;
 }
+
+/** The rows whose minimum can count: a stored row in a unit of another category is skipped, as vendorPrice skips it. */
+const minimumRows = (db, rows, unitId) => rows.filter((s) => unitsCompatible(db, s.uom_id, unitId));
 
 /** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
 export function computeQtyToOrder(db, op) {
@@ -105,11 +109,11 @@ export function computeQtyToOrder(db, op) {
   let needed = max - forecast;
 
   // Vendor minimum quantity check
-  const suppliers = (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id);
   const prod = read(db, 'product', op.product_id);
+  // The quantity is in the stock unit, so each minimum is converted from its row's unit (2 dozens: 24 units).
+  const stockUnit = prod?.uom_id ?? uomForLegacy(db, prod?.uom ?? 'unit')?.id ?? null;
+  const suppliers = minimumRows(db, (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id), stockUnit);
   if (suppliers.length > 0) {
-    // The quantity is in the stock unit, so each minimum is converted from its row's unit (2 dozens: 24 units).
-    const stockUnit = prod?.uom_id ?? uomForLegacy(db, prod?.uom ?? 'unit')?.id ?? null;
     let vendorMin = 0;
     if (prod?.vendor_id) {
       const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
@@ -179,7 +183,12 @@ export function orderOrderpoints(db, ids) {
         const alongside = lines.filter((l, i) => i !== own && !l.display_type && l.product_id === op.product_id);
         return blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId, alongside });
       };
-      const suppliers = search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && (!s.company_id || s.company_id === companyId));
+      // The rows that could win but for their minimum: this company's, in date, in a unit that measures the stock unit,
+      // and (for a blanket order) able to serve the demand. A row vendorPrice would reject anyway must not lower the
+      // retry minimum below every eligible vendor's.
+      const day = today();
+      const suppliers = minimumRows(next, search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && (!s.company_id || s.company_id === companyId)
+        && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day) && serves(s)), stockUnit);
       let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
@@ -204,6 +213,14 @@ export function orderOrderpoints(db, ids) {
 
       // Check for existing draft RFQ to extend/merge
       const existingRfq = draftFor(vendor, requisitionId);
+      // This rule's line moves when its demand now goes to another draft (e.g. it no longer fits a shared blanket order):
+      // its old line on any other draft replenishment RFQ is removed, so only the revised quantity stays open to order.
+      // Other lines on those RFQs and every confirmed order are left as they are.
+      const ownLine = (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+      for (const po of search(next, 'purchase.order')) {
+        if (po.id === existingRfq?.id || po.state !== 'draft' || po.origin !== 'Replenishment' || (op.company_id && po.company_id !== op.company_id)) continue;
+        if ((po.order_line ?? []).some(ownLine)) next = write(next, 'purchase.order', po.id, { order_line: po.order_line.filter((l) => !ownLine(l)) });
+      }
 
       if (existingRfq) {
         const lines = [...(existingRfq.order_line ?? [])];

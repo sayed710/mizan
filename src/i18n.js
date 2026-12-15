@@ -2630,6 +2630,7 @@ const ar = {
   'You cannot have a negative or unit price of 0 for an already confirmed blanket order.': 'لا يمكن أن يكون سعر الوحدة سالباً أو صفراً في أمر شامل مؤكد.', 'You can only delete draft or cancelled requisitions.': 'لا يمكنك حذف إلا الاتفاقيات المسودة أو الملغاة.',
   'Cancelled by the agreement associated to this quotation.': 'أُلغي بواسطة الاتفاقية المرتبطة بعرض السعر هذا.',
   "The unit of a purchase agreement line must be in the same category as the product's unit.": 'يجب أن تكون وحدة بند اتفاقية الشراء من نفس فئة وحدة المنتج.',
+  "The unit of a vendor price must be in the same category as the product's unit.": 'يجب أن تكون وحدة سعر المورد من نفس فئة وحدة المنتج.',
   'The vendor prices of this agreement no longer match its lines; reload the agreement and try again.': 'أسعار المورد لهذه الاتفاقية لم تعد مطابقة لبنودها؛ أعد تحميل الاتفاقية وحاول مرة أخرى.',
   'This vendor price comes from a blanket order; change the line on the purchase agreement instead.': 'سعر المورد هذا مصدره أمر شامل؛ عدّل البند في اتفاقية الشراء بدلاً من ذلك.',
   'Price Difference': 'فرق السعر', Revaluation: 'إعادة التقييم', 'Landed Cost': 'تكلفة الوصول',

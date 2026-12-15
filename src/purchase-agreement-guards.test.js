@@ -293,3 +293,83 @@ test('a buyer deleting a cancelled agreement unlinks its locked quotations throu
   const alsoEdited = { ...deleted, records: { ...deleted.records, [PO]: deleted.records[PO].map((p) => (p.id === quote.id ? { ...p, incoterm_location: 'Port X' } : p)) } };
   assert.throws(() => applyDiff(db, diffDb(db, alsoEdited), buyer), /locked/);
 });
+
+test("a vendor price's unit must measure the product, and a stored row in another category cannot stop replenishment", () => {
+  const { db: base, product, op } = replenishable();
+  const kg = unitId(base, 'kg');
+  assert.throws(() => create(base, INFO, { partner_id: 2, product_id: product, price: 7, uom_id: kg }), /same category as the product's unit/);
+  // A row stored before the check: it is skipped for the minimum and for pricing, never fails the run.
+  const row = { id: 9000, partner_id: 2, product_id: product, price: 1, min_qty: 3, uom_id: kg, delay: 0, sequence: 1 };
+  const db = { ...base, records: { ...base.records, [INFO]: [...base.records[INFO], row] } };
+  const bought = orderOrderpoints(db, [op]);
+  assert.deepEqual(draftsOf(bought, product).map((o) => [o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[3, [[2, 40]]]]);
+  // An automatic manufacture rule for that product still makes its manufacturing order.
+  const bom = create(db, 'mrp.bom', { name: 'Guarded BoM', product_id: product, product_qty: 1, components: [] });
+  const make = write(bom.db, OP, op, { route_id: 'manufacture', trigger: 'auto' });
+  const made = orderOrderpoints(make, [op]);
+  assert.deepEqual(search(made, 'mrp.production').filter((m) => m.product_id === product).map((m) => [m.product_qty, m.state]), [[2, 'draft']]);
+  // Editing such a row's other fields stays possible; changing its unit to one that fits is accepted.
+  assert.equal(write(db, INFO, row.id, { delay: 2 }).records[INFO].find((s) => s.id === row.id).delay, 2);
+  assert.equal(write(db, INFO, row.id, { uom_id: unitId(db, 'Units') }).records[INFO].find((s) => s.id === row.id).uom_id, unitId(db, 'Units'));
+});
+
+test("a rule rerun that no longer fits a shared blanket order moves its line: only the revised quantity stays open", () => {
+  const { db: base, product, op } = replenishable();
+  const location = create(base, 'stock.location', { name: 'PKG6 third stock', usage: 'internal', company_id: 1 });
+  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 third warehouse', code: 'PK7', company_id: 1, lot_stock_id: location.id });
+  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  let db = confirmRequisition(req.db, req.id);
+  db = replenishFor(db, op, 4);
+  db = replenishFor(db, op2.id, 4);
+  const linked = draftsOf(db, product).find((o) => o.requisition_id === req.id);
+  assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 4], [op2.id, 4]]);
+  // 7 + 4 exceed the 10: the first rule's demand goes to the next vendor and leaves the agreement's RFQ.
+  db = replenishFor(db, op, 7);
+  const open = (id) => draftsOf(db, product).flatMap((o) => o.order_line.filter((l) => l.orderpoint_id === id).map((l) => [o.requisition_id ?? null, o.partner_id, l.qty]));
+  assert.deepEqual(open(op), [[null, 3, 7]]);
+  assert.deepEqual(open(op2.id), [[req.id, 2, 4]]);
+  // The agreement's RFQ still confirms with the other rule's line alone.
+  assert.equal(read(run(db, PO, linked.id, 'Confirm Order').db, PO, linked.id).state, 'purchase');
+  // Through sync too.
+  const before = replenishFor(confirmRequisition(req.db, req.id), op, 4);
+  const shared = replenishFor(before, op2.id, 4);
+  const moved = replenishFor(shared, op, 7);
+  const server = applyDiff(shared, diffDb(shared, moved), { isAdmin: false, author: 'test' });
+  assert.deepEqual(draftsOf(server, product).flatMap((o) => o.order_line.map((l) => [o.requisition_id ?? null, l.orderpoint_id, l.qty])).sort(), [[null, op, 7], [req.id, op2.id, 4]].sort());
+});
+
+test("a blanket order that cannot serve the shared RFQ does not lower the retry minimum below the other vendor's", () => {
+  const { db: base, product, op } = replenishable();
+  const plainRow = base.records[INFO].find((s) => s.product_id === product);
+  let db = write(base, INFO, plainRow.id, { min_qty: 12 });
+  const location = create(db, 'stock.location', { name: 'PKG6 fourth stock', usage: 'internal', company_id: 1 });
+  const warehouse = create(location.db, 'stock.warehouse', { name: 'PKG6 fourth warehouse', code: 'PK8', company_id: 1, lot_stock_id: location.id });
+  const op2 = create(warehouse.db, OP, { product_id: product, warehouse_id: warehouse.id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  db = confirmRequisition(req.db, req.id);
+  db = replenishFor(db, op2.id, 6);
+  // 4 left on the agreement's RFQ and 6 needed: vendor 3 (minimum 12) is picked, the line orders the 6.
+  db = replenishFor(db, op, 6);
+  const plain = draftsOf(db, product).find((o) => !o.requisition_id);
+  assert.ok(plain, 'a quote is made for the regular vendor');
+  assert.deepEqual([plain.partner_id, plain.order_line.map((l) => [l.orderpoint_id, l.qty, l.price_unit])], [3, [[op, 6, 40]]]);
+  assert.deepEqual(draftsOf(db, product).find((o) => o.requisition_id === req.id).order_line.map((l) => [l.orderpoint_id, l.qty]), [[op2.id, 6]]);
+});
+
+test("asking to delete an agreement that is already gone does not unlock a quotation's stale link", () => {
+  let db = seed();
+  const req = blanket(db);
+  db = confirmRequisition(req.db, req.id);
+  const quote = newQuotationFromRequisition(db, req.id);
+  db = cancelRequisition(quote.db, req.id);
+  // The agreement is missing from storage while the cancelled (locked) quotation still points at it.
+  const dangling = { ...db, records: { ...db.records, [REQ]: db.records[REQ].filter((r) => r.id !== req.id) } };
+  assert.equal(stored(dangling, PO, quote.id).requisition_id, req.id);
+  const buyer = { isAdmin: false, author: 'Buyer', login: 'buyer' };
+  const cleared = { ...dangling, records: { ...dangling.records, [PO]: dangling.records[PO].map((p) => (p.id === quote.id ? { ...p, requisition_id: null } : p)) } };
+  const diff = { ...diffDb(dangling, cleared), deletes: { [REQ]: [req.id] } };
+  assert.throws(() => applyDiff(dangling, diff, buyer), /locked: Purchase Agreement/);
+  // An administrator may still correct it.
+  assert.equal(stored(applyDiff(dangling, diff, { isAdmin: true, author: 'Admin' }), PO, quote.id).requisition_id ?? null, null);
+});
