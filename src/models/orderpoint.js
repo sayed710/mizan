@@ -170,15 +170,16 @@ export function orderOrderpoints(db, ids) {
       );
 
       if (existingRfq) {
+        // Repriced on the matched company (a legacy quote without a company is company 1), never on every company's lines.
         const lines = [...(existingRfq.order_line ?? [])];
         const lineIdx = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
         if (lineIdx >= 0) {
           const line = lines[lineIdx];
           const newQty = qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
+          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId, uomId: line.uom_id, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
           lines[lineIdx] = { ...line, qty: newQty, price_unit: newPrice };
         } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today() })?.price ?? priceUnit;
+          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId, date: existingRfq.date_order || today() })?.price ?? priceUnit;
           lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...tax });
         }
         const vals = {

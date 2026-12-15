@@ -186,9 +186,19 @@ export function validateWarehousePicking(db, picking, options = {}) {
   const done = read(next, 'stock.picking', r.id).move_ids;
   // A later step keeps its own move dates (a reschedule of that step included): Odoo splits only the validated move, whose
   // remaining part still feeds the same later moves (stock.move _prepare_move_split_vals keeps move_dest_ids).
+  // Moves carry no id across steps, so a move is matched on its product and order line, and on its lot when several
+  // moves share that line. A matched move takes its step's date for it: its own date, or none (then the step's Scheduled
+  // Date) when it has no date or the matched moves cannot be told apart and differ; an unmatched move keeps its date.
+  const ownMoves = (step, l) => {
+    const same = (step.move_ids ?? []).filter((m) => m.product_id === l.product_id && m.so_line === l.so_line && m.po_line === l.po_line);
+    const lot = same.length > 1 && l.lot_name ? same.filter((m) => m.lot_name === l.lot_name) : [];
+    return lot.length ? lot : same;
+  };
   const ownDate = (step, l) => {
-    const date = (step.move_ids ?? []).find((m) => m.product_id === l.product_id && m.so_line === l.so_line && m.po_line === l.po_line)?.date;
-    return date ? { ...l, date } : { ...l };
+    const own = ownMoves(step, l);
+    if (!own.length) return { ...l };
+    const { date: _previous, ...move } = l;
+    return own[0].date && own.every((m) => m.date === own[0].date) ? { ...move, date: own[0].date } : move;
   };
   if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map((l) => ownDate(suffix[0], l)) });
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
@@ -196,10 +206,12 @@ export function validateWarehousePicking(db, picking, options = {}) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,
       move_orig_picking_id: r.move_orig_picking_id ?? null });
     // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
-    // scheduled on its earliest move left (Odoo's _compute_scheduled_date), else on the backorder's date.
+    // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
+    // date it had: its step's Scheduled Date when that step holds it, else the backorder's date.
+    const fallback = bo.scheduled_date ?? r.scheduled_date;
     const specs = suffix.map((p) => {
       const move_ids = bo.move_ids.map((l) => ownDate(p, l));
-      const scheduled = move_ids.map((l) => l.date).filter(Boolean).sort()[0];
+      const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
       return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
         picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}) };
     });

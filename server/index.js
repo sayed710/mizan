@@ -16,6 +16,7 @@ import { backupSummary, checkBackup } from '../src/backup.js';
 import { auditEntries } from '../src/audit.js';
 import { backfillAuditOwnership } from './audit-ownership.js';
 import { scopeAuditRows } from '../src/companyView.js';
+import { OPTIONAL_COMPANY_MODELS, sharedCompanyValue } from '../src/company-visibility.js';
 import { partnerAuditMeta } from '../src/models/auditRules.js';
 import { installCustomFields } from '../src/models/studio.js';
 import { claimWriter, loadRepaired, openStorage } from './storage.js';
@@ -289,7 +290,10 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
       const record = source.records?.[model]?.find((r) => r.id === e.res_id);
       const recCompany = record ? (model === 'res.company' ? record.id : record.company_id) : null;
       const partnerAudit = e.model === 'res.partner' ? partnerAuditMeta(db, e.res_id, next) : null;
-      const companyId = e.company_id ?? partnerAudit?.company_id ?? (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null));
+      // A vendor price line without a company is shared by every company (Odoo's product_supplierinfo_comp_rule): its
+      // history stays unstamped and follows the line's visibility, unless the change moves it from an owning company.
+      const sharedLine = record && OPTIONAL_COMPANY_MODELS.has(model) && sharedCompanyValue(record.company_id);
+      const companyId = e.company_id ?? partnerAudit?.company_id ?? (sharedLine ? (Number(e.changes?.company_id?.[0]) || null) : (recCompany || (record && !SHARED_MODELS.has(model) ? 1 : null)));
       const audited = partnerAudit?.audited ? 1 : null;
       const companyIds = partnerAudit?.company_ids?.length ? JSON.stringify(partnerAudit.company_ids) : null;
       logChange.run(at, actor, e.model, e.res_id, e.action, JSON.stringify(e.changes), companyId, audited, companyIds);

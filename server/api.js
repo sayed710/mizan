@@ -13,6 +13,7 @@ import { availableSlots, bookAppointment } from '../src/models/appointments.js';
 import { partnerTagIds } from '../src/models/crm.js';
 import { menuTree, resolveUrl } from '../src/models/websiteplus.js';
 import { lazyRestrictedRecords, visibleTo } from '../src/models/company.js';
+import { OPTIONAL_COMPANY_MODELS } from '../src/company-visibility.js';
 import { referFromLink } from '../src/models/skillsplus.js';
 import { companyCurrencyRecord } from '../src/money.js';
 
@@ -372,8 +373,10 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
     }
     if (id === null && method === 'POST') {
       if (!vals) return { status: 400, body: { error: 'JSON object expected' } };
-      // A limited user's new record belongs to the company they are working in, not to company 1.
-      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && vals.company_id == null ? { ...vals, company_id: company } : vals);
+      // A limited user's new record belongs to the company they are working in, not to company 1. An explicit empty
+      // company on an optional-company model (product.supplierinfo) is kept: that record is shared by every company (Odoo).
+      const keepShared = OPTIONAL_COMPANY_MODELS.has(model) && Object.hasOwn(vals, 'company_id');
+      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && vals.company_id == null && !keepShared ? { ...vals, company_id: company } : vals);
       const { db: saved } = commit(res.db);
       return { status: 201, body: read(scopedDb(saved), model, res.id), db: saved };
     }

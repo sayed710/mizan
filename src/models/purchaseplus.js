@@ -70,12 +70,13 @@ export function newQuotationFromRequisition(db, requisitionId, { partnerId } = {
 export function compareAlternatives(db, requisitionId) {
   const r = agreement(db, requisitionId);
   return (r.line_ids ?? []).map((l) => {
-    const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => ({
-      po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total,
+    const alternatives = orders(db, r.id).filter((p) => p.state !== 'cancel').flatMap((p) => (p.order_line ?? []).filter((x) => x.product_id === l.product_id).map((x) => {
       // The lead days of the vendor line that planned the quote (purchase-receipts.js sellerDatePlanned): same company,
-      // vendor, quantity, date and unit. Only the delay is read, so the line is not priced.
-      delay: vendorLine(db, x.product_id, { partnerId: p.partner_id, qty: Number(x.qty) || 0, date: p.date_order || today(), uomId: x.uom_id ?? null, companyId: p.company_id ?? getActiveCompany() ?? 1 })?.delay ?? null,
-    })));
+      // vendor, quantity, date and unit. Only the delay is read, so the line is not priced. A matching line with blank
+      // lead days plans on 0 days, as the quote does; null (unknown) only when no vendor line matches.
+      const seller = vendorLine(db, x.product_id, { partnerId: p.partner_id, qty: Number(x.qty) || 0, date: p.date_order || today(), uomId: x.uom_id ?? null, companyId: p.company_id ?? getActiveCompany() ?? 1 });
+      return { po_id: p.id, partner_id: p.partner_id, price: Number(x.price_unit), total: amounts([x]).total, delay: seller ? Number(seller.delay) || 0 : null };
+    }));
     const best = Math.min(...alternatives.map((a) => a.price));
     return { product_id: l.product_id, alternatives: alternatives.map((a) => ({ ...a, best: a.price === best })) };
   });
