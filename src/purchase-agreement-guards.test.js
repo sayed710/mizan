@@ -3,7 +3,8 @@
 // deleting an agreement whose quotation storage hides from the default search. Later round: vendor minimums in a pack
 // unit, two rules sharing one blanket order's remaining quantity, and a buyer's agreement delete unlinking locked quotations.
 // Later round: an emptied replenishment quotation, a blanket order whose unit changed category, and which vendor rows'
-// minimums raise a rule's quantity.
+// minimums raise a rule's quantity. Later round: the minimum retry checks a blanket minimum at the pack-rounded quantity, and
+// builds its rows only when it can run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write, unlink } from './orm.js';
@@ -499,4 +500,55 @@ test('a blanket order that cannot serve its own minimum is not picked by the ret
   // A manual 6 below a minimum the agreement can serve still retries onto it and orders 6 at 0 (Odoo 20, E129).
   const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 20 })) });
   assert.deepEqual(draftsOf(replenishFor(roomy, op, 6), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[6, 0]]]]);
+});
+
+test('the retry checks a blanket minimum at the pack-rounded quantity, so a minimum that packs past the capacity makes no quotation at 0', () => {
+  const { db: base, product, op } = replenishable({ qty_available: 0 });
+  // No default vendor and no plain vendor row: 6 are needed, the product is sold in packs of 6, and the blanket order
+  // (minimum 8) has 10 left. Its minimum would order 12 once packed, more than the 10.
+  let db = unlink(base, INFO, [base.records[INFO].find((s) => s.product_id === product).id]);
+  db = write(db, OP, op, { product_min_qty: 1, product_max_qty: 6, qty_to_order_manual: null });
+  db = create(db, 'product.packaging', { name: 'Six', product_id: product, qty: 6 }).db;
+  const req = blanket(db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  db = confirmRequisition(req.db, req.id);
+  db = write(db, INFO, agreementSupplierInfos(db, req.id)[0].id, { min_qty: 8 });
+  assert.equal(computeQtyToOrder(db, read(db, OP, op)), 6);
+  const before = db;
+  const bought = orderOrderpoints(db, [op]);
+  assert.deepEqual(draftsOf(bought, product), [], 'no blanket quotation, at 0 or otherwise');
+  assert.deepEqual(draftsOf(applyDiff(before, diffDb(before, bought), { isAdmin: false, author: 'Buyer', login: 'buyer' }), product), []);
+  // With room for the packed 12, the minimum raises the demand and the agreement serves it at its price.
+  const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 12 })) });
+  assert.equal(computeQtyToOrder(roomy, read(roomy, OP, op)), 12);
+  assert.deepEqual(draftsOf(orderOrderpoints(roomy, [op]), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[12, 2]]]]);
+  // A manual quantity is never pack-rounded: a manual 6 retries onto the agreement at its minimum 8, which fit the 10,
+  // and orders 6 at 0 (Odoo 20, E129), as before.
+  assert.deepEqual(draftsOf(replenishFor(db, op, 6), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[6, 0]]]]);
+});
+
+test('the minimum retry checks no blanket capacity when a vendor was found or the product has a default vendor', () => {
+  const { db: base, product, op } = replenishable();
+  // Vendor 3's plain row (40) wins over the blanket order's (50, 100 left) for a manual 6.
+  const req = blanket(base, { line_ids: [{ product_id: product, product_qty: 100, price_unit: 50 }] });
+  const db = confirmRequisition(req.db, req.id);
+  // Counts the agreement's capacity checks: each blanketCanServe call reads the agreement's lines once.
+  const counted = (d) => {
+    const box = { n: 0 };
+    const records = { ...d.records, [REQ]: d.records[REQ].map((r) => {
+      if (r.id !== req.id) return r;
+      const lines = r.line_ids;
+      const copy = { ...r };
+      Object.defineProperty(copy, 'line_ids', { get() { box.n += 1; return lines; }, enumerable: true });
+      return copy;
+    }) };
+    return { db: { ...d, records }, box };
+  };
+  for (const [label, start] of [['a vendor found', db], ['a default vendor', write(db, 'product', product, { vendor_id: 3 })]]) {
+    const { db: watched, box } = counted(write(start, OP, op, { qty_to_order_manual: 6 }));
+    const bought = orderOrderpoints(watched, [op]);
+    assert.deepEqual(draftsOf(bought, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[null, 3, [[6, 40]]]], label);
+    // One check for the rule's computed quantity field (read with the rule) and one for the vendor selection: the retry
+    // rows, which would check the agreement twice more, are never built.
+    assert.equal(box.n, 2, `${label}: no retry capacity checks`);
+  }
 });
