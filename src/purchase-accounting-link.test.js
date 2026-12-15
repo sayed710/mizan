@@ -683,3 +683,64 @@ test('a sub-cent unit price keeps its decimals with either sign', () => {
   assert.equal(unitPriceText(-0.0000005, usd), '-$0.000001');
   assert.equal(unitPriceText(-0.004, usd), '-$0.004');
 });
+
+test('a billed perpetual goods line replaces its commitment in the project budget instead of dropping out of both (Mizan rule)', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const made = projectBudget(p.db, p.a);
+  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.perpetual, qty: 4, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(made.db, po.db);
+  db = sync(db, receive(db, po.id, today(), { [ctx.perpetual]: 4 }));
+  assert.deepEqual(figures(db, made.id), [0, 100], 'received, not billed: the open order is committed');
+  const billed = bill(db, po.id, today());
+  db = sync(db, billed.db);
+  const stockLine = read(db, 'account.move', billed.id).line_ids.find((l) => (l.invoice_sources ?? []).length);
+  const account = read(db, 'account.account', stockLine.account_id);
+  assert.equal(account.account_type, 'asset_current', 'the perpetual goods bill line posts to Stock Interim');
+  assert.deepEqual(figures(db, made.id), [100, 100], 'the billed amount is achieved, nothing stays committed');
+  const [line] = budgetReport(db, made.id, today(), { period: { to: today() } });
+  assert.deepEqual(line.analytic_lines.map((l) => [l.move_id, l.amount]), [[billed.id, -100]]);
+  // A refund of one unit linked to the line gives it back to the order: committed again, no longer achieved.
+  const refund = postedBill(db, po.id, today(), [{ product_id: ctx.perpetual, purchase_line_id: lineOf(db, po.id, ctx.perpetual).id, qty: 1, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } }], { move_type: 'in_refund' });
+  db = sync(db, refund.db);
+  assert.deepEqual(figures(db, made.id), [75, 100]);
+  // The same goods billed without an order line link, and a hand entry on Stock Interim, stay out as Odoo's P&L rule.
+  const loose = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, invoice_date: today(), date: today(), invoice_line_ids: [{ product_id: ctx.perpetual, qty: 1, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  db = sync(db, run(loose.db, 'account.move', loose.id, 'Confirm'));
+  const entry = create(db, 'account.move', { move_type: 'entry', date: today(), line_ids: [{ account_id: account.id, debit: 10, credit: 0, name: 'Stock', analytic_distribution: { [p.a]: 100 } }, { account_id: ctx.btr, debit: 0, credit: 10, name: 'Other' }] });
+  db = sync(db, run(entry.db, 'account.move', entry.id, 'Confirm'));
+  assert.deepEqual(figures(db, made.id), [75, 100]);
+});
+
+test('a migrated analytic item with an unresolved legacy account: verified from its journal item, otherwise reported and correctable', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const made = projectBudget(p.db, p.a);
+  const posted = postedBill(made.db, null, today(), [{ product_id: ctx.service, qty: 1, price_unit: 40, tax: 0, analytic_distribution: { [p.a]: 100 } }]);
+  let db = posted.db;
+  const item = search(db, 'account.analytic.line').find((l) => l.move_id === posted.id);
+  const expense = read(db, 'account.account', item.general_account);
+  assert.deepEqual(figures(db, made.id), [40, 40]);
+  // As migration 73 leaves an item whose code it could not match: no general account, the code kept aside.
+  const legacy = (vals) => ({ ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: null, ...vals } : l)) } });
+  const verified = legacy({ legacy_general_account: expense.code });
+  assert.deepEqual(figures(verified, made.id), [40, 40], 'the posted journal item carries that code: the item counts');
+  assert.deepEqual(budgetReport(verified, made.id, today(), { period: { to: today() } })[0].incomplete_lines, []);
+  const unknown = legacy({ legacy_general_account: 'X-OLD' });
+  const [line] = budgetReport(unknown, made.id, today(), { period: { to: today() } });
+  assert.deepEqual([line.achieved_amount, line.incomplete_lines.map((l) => l.id)], [0, [item.id]], 'left out of Achieved, but reported');
+  // The correction path: the form leaves the field editable, and only an account of the entry is accepted.
+  const field = models['account.analytic.line'].fields.general_account;
+  assert.equal(field.readonly(read(unknown, 'account.analytic.line', item.id)), false);
+  assert.equal(field.readonly(item), true, 'a generated item keeps its journal item account');
+  const fix = (accountId) => ({ ...unknown, records: { ...unknown.records, 'account.analytic.line': unknown.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: accountId } : l)) } });
+  assert.throws(() => applyDiff(unknown, diffDb(unknown, fix(ctx.btr)), { isAdmin: true }), /Invalid journal item index/, 'the stored journal item index checks it');
+  const unindexed = legacy({ legacy_general_account: 'X-OLD', move_line_index: null });
+  const fixUnindexed = (accountId) => ({ ...unindexed, records: { ...unindexed.records, 'account.analytic.line': unindexed.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: accountId } : l)) } });
+  assert.throws(() => applyDiff(unindexed, diffDb(unindexed, fixUnindexed(ctx.btr)), { isAdmin: true }), /journal entry this analytic item comes from/, 'without an index, an account of the entry');
+  assert.deepEqual(figures(applyDiff(unindexed, diffDb(unindexed, fixUnindexed(expense.id)), { isAdmin: true }), made.id), [40, 40]);
+  assert.deepEqual(figures(legacy({ legacy_general_account: expense.code, move_line_index: null }), made.id), [40, 40], 'the journal item is matched when no index is stored');
+  const corrected = applyDiff(unknown, diffDb(unknown, fix(expense.id)), { isAdmin: true });
+  assert.deepEqual(figures(corrected, made.id), [40, 40]);
+  assert.deepEqual(budgetReport(corrected, made.id, today(), { period: { to: today() } })[0].incomplete_lines, []);
+});

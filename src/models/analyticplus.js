@@ -1,4 +1,5 @@
 import { purchaseLineId } from './purchase-links.js';
+import { accountInCompany } from './account-company.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
@@ -326,6 +327,17 @@ export function analyticLineMoveIndexError(db, line) {
   return null;
 }
 
+/**
+ * A migrated item linked to a journal entry (legacy_general_account) can have its financial account corrected only to
+ * an account of one of that entry's journal items, so the correction keeps the posted-move link consistent.
+ */
+export function legacyGeneralAccountError(db, before, after) {
+  if (!after?.move_id || !after.legacy_general_account || after.general_account == null || before?.general_account === after.general_account) return null;
+  const move = read(db, 'account.move', after.move_id);
+  if (!move || !Array.isArray(move.line_ids) || !move.line_ids.length) return null;
+  return move.line_ids.some((line) => line.account_id === after.general_account) ? null : 'Select an account of the journal entry this analytic item comes from';
+}
+
 /** Store every account under its root; retain the primary account for legacy consumers. */
 export function analyticLineAccounts(db, key) {
   const ids = distributionKeyAccounts(key);
@@ -601,16 +613,67 @@ function budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodF
 }
 
 /**
+ * The financial account of an analytic item. An item migrated with a legacy account code that version 73 could not
+ * match (`legacy_general_account`, no `general_account`) takes the account of its source journal item, when its move
+ * and journal item index (stored, or matched as analyticLineMoveLineIndex does) identify one whose account has that
+ * very code in the item's company: the posted journal item verifies the code. Otherwise it stays unresolved (null).
+ */
+export function analyticItemGeneralAccount(db, item) {
+  if (item?.general_account != null) return item.general_account;
+  if (!item?.legacy_general_account || !item.move_id) return null;
+  const move = read(db, 'account.move', item.move_id);
+  const index = move ? analyticLineMoveLineIndex(db, item) : null;
+  const account = Number.isInteger(index) ? read(db, 'account.account', move.line_ids?.[index]?.account_id) : null;
+  return account && account.code === item.legacy_general_account && accountInCompany(account, item.company_id ?? 1) ? account.id : null;
+}
+
+/** A migrated analytic item whose legacy financial account is still unresolved: budgets cannot classify it. */
+export const unresolvedLegacyAnalyticItem = (db, item) => Boolean(item?.legacy_general_account)
+  && analyticItemGeneralAccount(db, item) == null;
+
+/**
  * Whether an analytic item comes from a profit and loss account (Odoo `general_account_id.internal_group in
  * ('income', 'expense')`, the domain of the Analytic Items "P&L Accounts" filter, account/views/
  * account_analytic_line_views.xml:59). As Odoo 20 (live evidence E185-E187), a budget's Achieved, and so its
- * Committed (achieved plus open purchases), counts only these items, in every budget type: a balance sheet analytic
+ * Committed (achieved plus open purchases), counts these items, in every budget type: a balance sheet analytic
  * item, such as the 'Accrued total' counterpart of a purchase accrual (which carries the order line's distribution,
  * purchase/wizard/accrued_orders.py:80-88), never counts, by its account type and not by any accrual mark. An item
  * without a general account (a timesheet) is not a P&L item either.
  */
-export const isProfitLossAnalyticItem = (db, item) => Boolean(item?.general_account)
-  && isIncomeOrExpenseAccount(read(db, 'account.account', item.general_account));
+export const isProfitLossAnalyticItem = (db, item) => {
+  const accountId = analyticItemGeneralAccount(db, item);
+  return accountId != null && isIncomeOrExpenseAccount(read(db, 'account.account', accountId));
+};
+
+/**
+ * Mizan-only budget rule: the analytic item of a posted vendor bill or refund line for goods that is linked to a
+ * purchase order line counts in a budget's Achieved even on a balance sheet account. With perpetual valuation such a
+ * line posts to Stock Interim (Odoo 20 posts it to Stock Valuation, account/models/account_move_line.py
+ * `_compute_account_id`), and posting it is what consumes the line's commitment (postedPurchaseQuantities), so
+ * without this the billed cost would leave Committed without reaching Achieved; Mizan's stock valuation and
+ * consumption entries carry no purchase allocation that could take it over later. Accrual entries, other balance
+ * sheet items and bill lines without a purchase order line link still never count.
+ */
+export function isPurchasedGoodsBillItem(db, item, accountId = analyticItemGeneralAccount(db, item)) {
+  if (!item?.move_id || accountId == null) return false;
+  const move = read(db, 'account.move', item.move_id);
+  if (move?.state !== 'posted' || !['in_invoice', 'in_refund'].includes(move.move_type)) return false;
+  const index = analyticLineMoveLineIndex(db, item);
+  const journalLine = Number.isInteger(index) ? move.line_ids?.[index] : null;
+  if (!journalLine || journalLine.account_id !== accountId) return false;
+  return (journalLine.invoice_sources ?? []).some((source) => {
+    const line = move.invoice_line_ids?.[source.index];
+    if (!line || isSectionOrNote(line) || (item.product_id != null && line.product_id !== item.product_id)) return false;
+    if ((purchaseLineId(db, line, move.purchase_id ?? null) ?? purchaseLineId(db, line, null)) == null) return false;
+    return read(db, 'product', line.product_id)?.type === 'goods';
+  });
+}
+
+/** Whether an analytic item counts in a budget's Achieved: a P&L item, or a purchased goods bill item. */
+export const isBudgetActualItem = (db, item) => {
+  const accountId = analyticItemGeneralAccount(db, item);
+  return accountId != null && (isIncomeOrExpenseAccount(read(db, 'account.account', accountId)) || isPurchasedGoodsBillItem(db, item, accountId));
+};
 
 /** Report budget line planned, actual, committed, variance and achievement on one [from, to] period basis. */
 export function budgetReport(db, budgetId, atDate = today(), { period = {}, company_id: selectedCompanyId = null, analyticAccountIds = null } = {}) {
@@ -643,9 +706,18 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     const elapsedFraction = periodDays ? Math.min(1, Math.max(0, (day(atDate) - fromDay + 1) / periodDays)) : 0;
     const targetAccount = line.account_id ? read(db, 'account.account', line.account_id) : null;
     if (line.account_id && !targetAccount) throw new Error('Budget account not found');
+    // Items of the project in the period; a migrated item with an unresolved financial account cannot be matched to the
+    // line's account or classified, so it is reported apart (incomplete_lines) instead of silently left out.
+    const projectItems = line.analytic_account_id
+      ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, posted_only: true }) : [];
+    const incomplete_lines = projectItems.filter((item) => unresolvedLegacyAnalyticItem(db, item));
     const analytic_lines = line.analytic_account_id
-      ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, general_account: line.general_account, posted_only: true })
-          .filter((item) => (!targetAccount || item.general_account === targetAccount.id) && isProfitLossAnalyticItem(db, item))
+      ? projectItems.filter((item) => {
+        const accountId = analyticItemGeneralAccount(db, item);
+        if (accountId == null || (targetAccount && accountId !== targetAccount.id)) return false;
+        if (line.general_account && !(read(db, 'account.account', accountId)?.code ?? '').startsWith(line.general_account)) return false;
+        return isBudgetActualItem(db, item);
+      })
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing
@@ -669,7 +741,7 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     const committed = roundCurrency(commitment_lines.reduce((sum, item) => sum + item.amount, 0), companyCurrency);
     const budgetSign = budget.budget_type === 'expense' ? -1 : 1;
     const metrics = budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodFraction, elapsedFraction, companyCurrency);
-    return { ...line, ...metrics, analytic_lines, commitment_lines };
+    return { ...line, ...metrics, analytic_lines, commitment_lines, incomplete_lines };
   });
 }
 
@@ -1288,7 +1360,8 @@ export const analyticPlusModels = {
   },
   'account.analytic.line': {
     ...timesheetModel,
-    guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after) || analyticLineMoveIndexError(db, after),
+    guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after) || analyticLineMoveIndexError(db, after)
+      || legacyGeneralAccountError(db, before, after),
     prepareCreate: (db, vals) => {
       if (!vals.account_id || Object.hasOwn(vals, 'plan_accounts')) return { db, vals };
       const account = read(db, 'account.analytic.account', vals.account_id);
@@ -1311,7 +1384,9 @@ export const analyticPlusModels = {
       plan_accounts: { type: 'json', label: 'Analytic Accounts', hidden: true },
       account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account' },
       plan_id: { type: 'many2one', relation: 'account.analytic.plan', label: 'Analytic Plan', readonly: true, compute: (r, db) => analyticLineRootPlanId(r, db) },
-      general_account: { type: 'many2one', relation: 'account.account', label: 'General Account', readonly: (r) => !!r.move_id },
+      // Generated items keep their journal item's account; a migrated item whose legacy code was not matched stays
+      // editable so it can be corrected to one of its journal entry's accounts (legacyGeneralAccountError).
+      general_account: { type: 'many2one', relation: 'account.account', label: 'General Account', readonly: (r) => !!r.move_id && !r.legacy_general_account },
       legacy_general_account: { type: 'char', label: 'General Account Code', readonly: true, hideWhen: (r) => !r.legacy_general_account },
       move_id: { type: 'many2one', relation: 'account.move', label: 'Invoice / Bill' },
       move_line_index: { type: 'integer', label: 'Journal Item Index', hidden: true },

@@ -82,11 +82,14 @@ export function ActionView({ leaf, base, params }) {
       || propFilterGroups.flat().some((f) => f.id === id)
       || (leaf.key === 'analytic-items' && /^analytic-plan-(?:\d+|account-\d+-\d+)$/.test(id)),
   );
+  // `relDefaultFilters`: the filters a leaf opens on from a related record's smart button (?rel=), when they differ.
+  const defaultFilters = (relRaw ? leaf.relDefaultFilters : null) ?? leaf.defaultFilters ?? models[model].defaultFilters ?? [];
+  // An empty `?filter=` is an explicit "no filter": the list a user cleared stays cleared when they come back from a
+  // record through its breadcrumb, while a fresh visit (no `filter` parameter) opens on the defaults.
+  const clearedFilters = params.getAll('filter').includes('');
   const [search, setSearch] = useState(() => {
     const initial = emptySearch(model, parseRel(db, model, relRaw));
-    // `relDefaultFilters`: the filters a leaf opens on from a related record's smart button (?rel=), when they differ.
-    const defaultFilters = (relRaw ? leaf.relDefaultFilters : null) ?? leaf.defaultFilters ?? models[model].defaultFilters ?? [];
-    return { ...initial, filters: urlFilters.length ? urlFilters : defaultFilters, groupBy: leaf.key === 'analytic-items' ? ['analytic_line_account'] : (leaf.groupBy ?? []) };
+    return { ...initial, filters: urlFilters.length ? urlFilters : clearedFilters ? [] : defaultFilters, groupBy: leaf.key === 'analytic-items' ? ['analytic_line_account'] : (leaf.groupBy ?? []) };
   });
   const activePlanFilters = leaf.key === 'analytic-items' ? analyticPlanFilters(db, search.filters) : [];
   const extraFilterGroups = [...(activePlanFilters.length ? [activePlanFilters] : []), ...propFilterGroups];
@@ -136,6 +139,9 @@ export function ActionView({ leaf, base, params }) {
   useEffect(() => { setDrillState(null); }, [companyScope, pageKey]);
 
   const relQ = search.rel ? `&rel=${search.rel.field}:${search.rel.ids ? search.rel.ids.join(',') : search.rel.id}` : '';
+  // The filter selection travels to a record and back when it differs from the defaults of this visit.
+  const sameFilters = search.filters.length === defaultFilters.length && search.filters.every((id) => defaultFilters.includes(id));
+  const filterQ = sameFilters ? '' : search.filters.length ? search.filters.map((id) => `&filter=${encodeURIComponent(id)}`).join('') : '&filter=';
   const needsArchived = Boolean(leaf.includeArchived ?? def.includeArchived)
     || search.filters.some((id) => (filters ?? []).flat().find((f) => f.id === id)?.includeArchived);
   const archiveMode = search.archived ? true : (needsArchived ? 'all' : false);
@@ -159,14 +165,14 @@ export function ActionView({ leaf, base, params }) {
     : undefined;
   const open = (id) => {
     const target = def.openHash?.(records.find((r) => r.id === id));
-    location.hash = target ?? `${base}/${id}?view=${view}${relQ}`;
+    location.hash = target ?? `${base}/${id}?view=${view}${relQ}${filterQ}`;
   };
   const user = getUser();
   // A model only administrators may write (its guard refuses every other user) offers them no write control.
   const canWrite = canWriteModel(user, model, { server: isServer() }) && !def.readonly;
   const canCreate = canWrite && (!isServer() || !user || user.isAdmin || !user.apps?.length
     || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
-  const newHref = canCreate ? `${base}/new?view=${view}${relQ}` : null;
+  const newHref = canCreate ? `${base}/new?view=${view}${relQ}${filterQ}` : null;
   const canUpload = Boolean(uploadType && view === 'list' && newHref && !ambiguousJournalRel);
   const defaults = { ...leaf.defaults, ...(search.rel && models[model].fields[search.rel.field] ? { [search.rel.field]: search.rel.id } : {}) };
   const statementImport = model === 'account.bank.statement.line' && !!def.importFile;

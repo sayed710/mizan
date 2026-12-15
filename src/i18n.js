@@ -2174,6 +2174,8 @@ const ar = {
   'Enable Snapshots': 'تفعيل اللقطات',
   'Analytic Accounts': 'الحسابات التحليلية', Budgets: 'الموازنات', Analytic: 'تحليلي', 'Output Tax': 'ضريبة المخرجات', 'Input Tax': 'ضريبة المدخلات',
   'Select a company': 'اختر شركة', 'Select a company to show this budget report.': 'اختر شركة لعرض تقرير هذه الموازنة.',
+  'Achieved leaves out analytic items whose financial account could not be resolved after an upgrade. Select the General Account of each:': 'يستبعد المحقق بنودًا تحليلية تعذّر تحديد حسابها المالي بعد الترقية. اختر الحساب العام لكل منها:',
+  'Select an account of the journal entry this analytic item comes from': 'اختر حسابًا من حسابات القيد الذي جاء منه هذا البند التحليلي',
   'Tax Payable': 'الضريبة المستحقة', 'Not due': 'غير مستحق', Older: 'أقدم', Actual: 'الفعلي', Achievement: 'نسبة التحقيق',
   'Send Reminder': 'إرسال تذكير', 'Open Reminder in Mail App': 'فتح التذكير في تطبيق البريد', 'Confirm Sent': 'تأكيد الإرسال', 'Oldest Due': 'أقدم استحقاق',
   Currencies: 'العملات', Symbol: 'الرمز', Rates: 'الأسعار', 'Current Rate': 'السعر الحالي', 'Unit per Company Currency': 'الوحدة لكل عملة الشركة',

@@ -38,8 +38,11 @@ export function timesheetGuard(db, before, after, ctx) {
     const reset = after.validated === false && changed.every((key) => ['validated', 'validated_by', 'validated_on'].includes(key));
     if (changed.length && !reset) return 'Validated timesheets are read-only; reset to draft first';
   }
+  // A migrated item whose legacy account code was not matched (legacy_general_account) may have its account corrected;
+  // the analytic line guard accepts only an account of its journal entry (analyticplus.js legacyGeneralAccountError).
+  const accountCorrection = Boolean(before?.legacy_general_account) && after.legacy_general_account === before.legacy_general_account;
   if (before?.move_id && ['invoice', 'vendor_bill', 'journal_entry'].includes(before.category)
-    && (before.amount !== after.amount || before.general_account !== after.general_account || before.move_id !== after.move_id || before.category !== after.category)) return 'Generated analytic amounts and accounts are read-only';
+    && (before.amount !== after.amount || (before.general_account !== after.general_account && !accountCorrection) || before.move_id !== after.move_id || before.category !== after.category)) return 'Generated analytic amounts and accounts are read-only';
   if (after.general_account) {
     const account = read(db, 'account.account', after.general_account);
     if (!account || !accountInCompany(account, after.company_id ?? 1)) return 'Select a general account belonging to the line company';
