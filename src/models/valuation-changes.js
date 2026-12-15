@@ -3,6 +3,7 @@
 import { read } from '../orm.js';
 import { accountInCompany } from './account-company.js';
 import { productConfigModels } from './productconfig.js';
+import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { productProperty } from './productconfig-helpers.js';
 import { routeModels } from './routes.js';
 import { correctCostMethodChange, revalueCostChange } from './valuation.js';
@@ -53,7 +54,7 @@ function locationAccountError(db, location) {
 
 export const valuationChangeModels = {
   get product() {
-    const base = productConfigModels.product;
+    const base = purchaseOrderLineModels.product;
     return { ...base, onWrite: productOnWrite(base) };
   },
   get 'product.category'() {
