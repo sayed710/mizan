@@ -80,8 +80,6 @@ export const purchaseAccountingModels = {
             qty_delivered: { ...lines.fields.qty_delivered, editableWhenLocked: (line, db, order) => order?.state === 'purchase' && receivedManually(db, line) },
             accrual_move_ids: { type: 'many2many', relation: 'account.move', label: 'Accrual Entries', readonly: true, hidden: true, copy: false,
               help: "Accrual entries generated for this line, so it isn't accrued again while one is still standing (posted, not yet reversed or cancelled)." },
-            accrual_qty: { type: 'json', label: 'Accrued Quantities', readonly: true, hidden: true, copy: false,
-              help: 'Quantity each accrual entry of this line accrued, so a budget does not count it both as achieved and as committed while the entry stands.' },
           },
         },
       },

@@ -74,27 +74,30 @@ export function invoicedQtyAt(db, order, date = today()) {
 }
 
 /**
- * Quantity of each order line (by index) that its automatic accrual entries put into the actuals of the period
- * `[from, to]`: entries posted on a date in the period whose reversal has not posted by `to`. It is the quantity the
- * entry accrued (received minus billed then, negative for billed not received), stored on the line when the entry is
- * created; an entry made before that was stored falls back to the quantities at its date. Budgets take it out of the
- * order's open commitment so an accrued cost is not counted both as achieved and as committed.
+ * What the automatic purchase accrual entries standing in the period `[from, to]` put into its actuals, by purchase
+ * order line id: for each entry posted on a date in the period whose reversal has not posted by `to`, each expense
+ * line's accrued quantity (received minus billed then, negative for billed not received), account and analytic
+ * distribution. Read only from the posted entries' own journal items (accrual_purchase_line_id / accrual_qty, written
+ * by createAccrualEntry and locked once posted), never from the purchase order, which purchase users may edit.
+ * A line that rounded to zero in the company currency produced no journal item and contributes nothing, so its
+ * open quantity stays committed. Budgets take the quantities that count for a budget line out of the order's open
+ * commitment, so an accrued cost is not counted both as achieved and as committed.
  */
-export function accruedQtyInPeriod(db, order, { from = null, to = null } = {}) {
-  const atDate = new Map();
-  const quantitiesAt = (date) => {
-    if (!atDate.has(date)) atDate.set(date, [receivedQtyAt(db, order, date), invoicedQtyAt(db, order, date)]);
-    return atDate.get(date);
-  };
+export function accrualContributions(db, { from = null, to = null, company_id = null } = {}) {
   const moves = records(db, 'account.move');
-  return (order.order_line ?? []).map((line, index) => (line.accrual_move_ids ?? []).reduce((sum, id) => {
-    const move = read(db, 'account.move', id);
+  const reversed = new Set(moves.filter((m) => m.reversed_entry_id && m.state === 'posted' && (!to || moveDate(m) <= to)).map((m) => m.reversed_entry_id));
+  const byLine = new Map();
+  for (const move of moves) {
     const date = moveDate(move);
-    if (move?.state !== 'posted' || !date || (from && date < from) || (to && date > to)) return sum;
-    if (moves.some((m) => m.reversed_entry_id === move.id && m.state === 'posted' && (!to || moveDate(m) <= to))) return sum;
-    const stored = Number(line.accrual_qty?.[id]);
-    if (Number.isFinite(stored)) return sum + stored;
-    const [received, invoiced] = quantitiesAt(date);
-    return sum + (received[index] - invoiced[index]);
-  }, 0));
+    if (move.move_type !== 'entry' || move.state !== 'posted' || move.reversed_entry_id || !date || reversed.has(move.id)) continue;
+    if ((from && date < from) || (to && date > to) || (company_id != null && (move.company_id ?? 1) !== company_id)) continue;
+    for (const line of move.line_ids ?? []) {
+      const qty = Number(line.accrual_qty);
+      if (line.accrual_purchase_line_id == null || line.accrual_counterpart || !Number.isFinite(qty)) continue;
+      const list = byLine.get(line.accrual_purchase_line_id) ?? [];
+      list.push({ qty, account_id: line.account_id ?? null, analytic_distribution: line.analytic_distribution ?? null, move_id: move.id });
+      byLine.set(line.accrual_purchase_line_id, list);
+    }
+  }
+  return byLine;
 }

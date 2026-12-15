@@ -3472,6 +3472,11 @@ const lineItem = {
     analytic_distribution: { type: 'distribution', label: 'Analytic Distribution', hidden: true },
     tax_repartition_line_id: { type: 'integer', label: 'Tax Repartition Line', hidden: true },
     tax_base_line_key: { type: 'char', label: 'Base Line Key', hidden: true },
+    // Purchase accrual provenance (purchase-accrual.js), written when the accrual entry is built and locked with the
+    // posted lines: budgets read the accrued quantity from here, never from the purchase order's own lines.
+    accrual_purchase_line_id: { type: 'integer', label: 'Accrued Purchase Order Line', readonly: true, hidden: true, copy: false },
+    accrual_qty: { type: 'float', label: 'Accrued Quantity', readonly: true, hidden: true, copy: false },
+    accrual_counterpart: { type: 'boolean', label: 'Accrual Counterpart', readonly: true, hidden: true, copy: false },
   },
   onchange: (line, key, db, move, _context = {}) => {
     let updated = { ...line };
