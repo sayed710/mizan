@@ -121,10 +121,18 @@ export function computeQtyToOrder(db, op) {
   // it by a vendor row (purchase_stock/models/stock.py:336-352, _select_seller: company, date, quantity) (E156).
   const companyId = op.company_id ?? 1;
   const day = today();
+  // Packaging rounds the quantity up to whole packs. A blanket order's capacity is checked against the quantity its
+  // minimum would really order (raised, then rounded to packs), the same rounding applied to the final quantity below,
+  // so a minimum the agreement cannot serve once packed never inflates the order placed with another vendor.
+  const packagings = (db.records['product.packaging'] ?? [])
+    .filter((pk) => pk.product_id === op.product_id && Number(pk.qty) > 0)
+    .sort((a, b) => Number(a.qty) - Number(b.qty));
+  const packQty = packagings.length > 0 ? Number(packagings[0].qty) : 0;
+  const packed = (q) => (packQty > 0 ? Math.ceil(q / packQty) * packQty : q);
   const suppliers = routeOf(op, prod) === 'manufacture' ? [] : minimumRows(db, (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id
     && (!s.company_id || s.company_id === companyId) && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day)), stockUnit)
     .filter((s) => !s.purchase_requisition_id
-      || blanketCanServe(db, s.purchase_requisition_id, op.product_id, Math.max(needed, minQtyIn(db, s, stockUnit)), { uomId: stockUnit, companyId }));
+      || blanketCanServe(db, s.purchase_requisition_id, op.product_id, packed(Math.max(needed, minQtyIn(db, s, stockUnit))), { uomId: stockUnit, companyId }));
   if (suppliers.length > 0) {
     let vendorMin = 0;
     if (prod?.vendor_id) {
@@ -138,15 +146,7 @@ export function computeQtyToOrder(db, op) {
   }
 
   // Packaging rounding check
-  const packagings = (db.records['product.packaging'] ?? [])
-    .filter((pk) => pk.product_id === op.product_id && Number(pk.qty) > 0)
-    .sort((a, b) => Number(a.qty) - Number(b.qty));
-  if (packagings.length > 0) {
-    const packQty = Number(packagings[0].qty);
-    needed = Math.ceil(needed / packQty) * packQty;
-  }
-
-  return needed;
+  return packed(needed);
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
@@ -188,13 +188,14 @@ export function orderOrderpoints(db, ids) {
       // can serve the demand (blanketCanServe); otherwise the next eligible vendor wins. The demand is what the RFQ it
       // would extend then holds for the product: its other lines plus this rule's quantity (which replaces this rule's
       // own line), so two rules cannot together put more on one RFQ than the agreement has left.
-      const serves = (s) => {
+      const servesAt = (s, q) => {
         if (!s.purchase_requisition_id) return true;
         const lines = draftFor(s.partner_id, s.purchase_requisition_id)?.order_line ?? [];
         const own = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
         const alongside = lines.filter((l, i) => i !== own && !l.display_type && l.product_id === op.product_id);
-        return blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId, alongside });
+        return blanketCanServe(next, s.purchase_requisition_id, op.product_id, q, { uomId: stockUnit, companyId, alongside });
       };
+      const serves = (s) => servesAt(s, qty);
       // The rows that could win but for their minimum: this company's, in date, in a unit that measures the stock unit,
       // and (for a blanket order, checked only once the unit fits) able to serve the demand. A row vendorPrice would reject anyway must not lower the
       // retry minimum below every eligible vendor's.
@@ -203,14 +204,18 @@ export function orderOrderpoints(db, ids) {
         && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day)), stockUnit).filter(serves);
       let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
-      const retried = !best && !prod?.vendor_id && suppliers.length > 0;
+      // The retry picks a vendor on its minimum, so a blanket order takes part only while it can serve that minimum (the
+      // Mizan capacity rule computeQtyToOrder applies too): an agreement that cannot sell its own minimum is never picked
+      // for a smaller demand it would then price at 0. Plain vendor rows keep Odoo's retry (E129).
+      const retrySuppliers = suppliers.filter((s) => !s.purchase_requisition_id || servesAt(s, Math.max(qty, minQtyIn(next, s, stockUnit))));
+      const retried = !best && !prod?.vendor_id && retrySuppliers.length > 0;
       if (retried) {
         // No row's minimum is met: pick a vendor as if the smallest minimum (in the stock unit) were ordered, as Odoo's
         // `_pick_supplier` drops the minimum quantity to find one. The RFQ line still orders the demand itself, as
         // Odoo's `_prepare_purchase_order_line_from_procurement` orders the procurement quantity, not the minimum.
-        const minSupp = Math.min(...suppliers.map((s) => minQtyIn(next, s, stockUnit)));
+        const minSupp = Math.min(...retrySuppliers.map((s) => minQtyIn(next, s, stockUnit)));
         bestQty = Math.max(qty, minSupp);
-        best = vendorPrice(next, op.product_id, { qty: bestQty, companyId, uomId: stockUnit, accept: serves });
+        best = vendorPrice(next, op.product_id, { qty: bestQty, companyId, uomId: stockUnit, accept: (s) => servesAt(s, bestQty) });
       }
       const vendor = best?.partner_id ?? prod?.vendor_id;
       if (!vendor) continue; // no valid vendor

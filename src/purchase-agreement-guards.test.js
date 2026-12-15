@@ -461,3 +461,42 @@ test("only an eligible vendor row's pack minimum raises a buy rule's quantity, a
   assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 8 })), 8, '8 fit in the 10 left');
   assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 12 })), 6, '12 do not');
 });
+
+test("a preferred blanket order's minimum that packs beyond its capacity does not inflate the regular vendor's order", () => {
+  const { db: base, product, op } = replenishable({ qty_available: 0 });
+  // Forecast 0 below the minimum 1: 6 bring it up to the maximum; the product is sold in packs of 6.
+  let db = write(base, OP, op, { product_min_qty: 1, product_max_qty: 6, qty_to_order_manual: null });
+  db = create(db, 'product.packaging', { name: 'Six', product_id: product, qty: 6 }).db;
+  const req = blanket(db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  db = confirmRequisition(req.db, req.id);
+  db = write(db, INFO, agreementSupplierInfos(db, req.id)[0].id, { min_qty: 8 });
+  db = write(db, 'product', product, { vendor_id: 2 });
+  // The blanket minimum 8 packs to 12, more than its 10 left: it does not raise the demand, so 6 stay 6.
+  assert.equal(computeQtyToOrder(db, read(db, OP, op)), 6);
+  const before = db;
+  const bought = orderOrderpoints(db, [op]);
+  const check = (d) => assert.deepEqual(draftsOf(d, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[null, 3, [[6, 40]]]]);
+  check(bought);
+  check(applyDiff(before, diffDb(before, bought), { isAdmin: false, author: 'Buyer', login: 'buyer' }));
+  // With room for the packed 12, the blanket minimum raises the demand and the agreement serves it.
+  const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 20 })) });
+  assert.equal(computeQtyToOrder(roomy, read(roomy, OP, op)), 12);
+});
+
+test('a blanket order that cannot serve its own minimum is not picked by the retry for a smaller demand at price 0', () => {
+  const { db: base, product, op } = replenishable({ qty_available: 0 });
+  // No default vendor and no plain vendor row: the blanket order (10 left, minimum 12) is the only candidate.
+  let db = unlink(base, INFO, [base.records[INFO].find((s) => s.product_id === product).id]);
+  db = write(db, OP, op, { product_min_qty: 1, product_max_qty: 6, qty_to_order_manual: null });
+  const req = blanket(db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  db = confirmRequisition(req.db, req.id);
+  db = write(db, INFO, agreementSupplierInfos(db, req.id)[0].id, { min_qty: 12 });
+  assert.equal(computeQtyToOrder(db, read(db, OP, op)), 6);
+  const before = db;
+  const bought = orderOrderpoints(db, [op]);
+  assert.deepEqual(draftsOf(bought, product), [], 'no RFQ, linked or priced at 0');
+  assert.deepEqual(draftsOf(applyDiff(before, diffDb(before, bought), { isAdmin: false, author: 'Buyer', login: 'buyer' }), product), []);
+  // A manual 6 below a minimum the agreement can serve still retries onto it and orders 6 at 0 (Odoo 20, E129).
+  const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 20 })) });
+  assert.deepEqual(draftsOf(replenishFor(roomy, op, 6), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[6, 0]]]]);
+});
