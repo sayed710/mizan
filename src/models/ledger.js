@@ -610,7 +610,7 @@ export function moveToCompany(db, move, amount) {
 }
 
 /** Tax groups for an invoice/bill, applying mixed early-payment discount rounding per group when present. */
-export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMethod(db, move.company_id), { legacyMixedBase = false } = {}) {
+export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMethod(db, move.company_id), { legacyMixedBase = false, discountFactor: givenDiscountFactor = null } = {}) {
   const rate = invoiceCurrencyRate(db, move);
   const docCurrency = documentCurrency(db, move);
   const ownCurrency = companyCurrencyRecord(db, move.company_id);
@@ -665,8 +665,9 @@ export function invoiceTaxGroups(db, move, roundingMethod = companyRoundingMetho
     return { ...group, document_base: base, document_amount: tax, amount: companyAmounts[index], base: companyRound(base / rate) };
   }).filter((g) => g.amount || g.base || g.document_amount || g.document_base);
 
-  const term = move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
-  const discountFactor = mixedDiscountFactor(term);
+  // A posted document can pass the share it was posted with, which a later edit of its term does not change.
+  const term = givenDiscountFactor == null && move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
+  const discountFactor = givenDiscountFactor ?? mixedDiscountFactor(term);
   if (discountFactor === 1) return rawTaxes;
   const discountedAmounts = roundOriginatorTaxAmounts(rawTaxes.map((g) => ({ ...g, document_amount: g.document_amount * discountFactor })), docCurrency, 'round_globally');
   const discountedCompanyAmounts = roundOriginatorTaxAmounts(rawTaxes.map((g, index) => ({ ...g, document_amount: discountedAmounts[index] / rate })), ownCurrency, 'round_globally');
@@ -1039,6 +1040,19 @@ export function invoiceTaxTotals(db, move) {
 }
 
 /** Journal items for a customer invoice / vendor bill in document and company units. */
+/**
+ * An invoice's total in its own currency before any cash rounding, as posting computes it under `roundingMethod`.
+ * `taxes` are the document's tax groups under that method; they are computed when not given.
+ */
+export function rawInvoiceTotalDoc(db, move, roundingMethod, taxes = null, { legacyMixedBase = false, discountFactor = null } = {}) {
+  const docCurrency = documentCurrency(db, move);
+  const side = ['out_refund', 'in_refund'].includes(move.move_type) ? 'refund' : 'invoice';
+  const term = discountFactor == null && move.invoice_payment_term_id && read(db, 'account.payment.term', move.invoice_payment_term_id);
+  if ((discountFactor ?? mixedDiscountFactor(term)) === 1) return amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side }).total;
+  const groups = taxes ?? invoiceTaxGroups(db, move, roundingMethod, { legacyMixedBase, discountFactor });
+  return roundCurrency(amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side }).untaxed + groups.reduce((s, group) => s + group.document_amount, 0), docCurrency);
+}
+
 export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = null, legacyMixedBase = false } = {}) {
   // Customer side for invoices and credit notes; a credit note mirrors the invoice (debits ↔ credits).
   const sale = !['in_invoice', 'in_refund'].includes(move.move_type);
@@ -1090,9 +1104,7 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
   const netTaxDoc = docRound(taxes.reduce((s, g) => s + g.document_amount, 0));
   const rounding = appliedCashRounding(move.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', move.invoice_cash_rounding_id) : null, netTaxDoc !== 0);
 
-  const rawTotalDoc = mixedDiscountFactor(term) !== 1
-    ? docRound(amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side: refund ? 'refund' : 'invoice' }).untaxed + taxes.reduce((s, group) => s + group.document_amount, 0))
-    : amounts(move.invoice_line_ids, docCurrency, { roundingMethod, side: refund ? 'refund' : 'invoice' }).total;
+  const rawTotalDoc = rawInvoiceTotalDoc(db, move, roundingMethod, taxes);
   const totalDoc = rounding ? docRound(cashRound(rawTotalDoc, rounding.rounding, rounding.rounding_method)) : rawTotalDoc;
   const diffDoc = docRound(totalDoc - rawTotalDoc);
   const total = companyRound(totalDoc / rate);
@@ -1183,13 +1195,19 @@ export function invoiceLines(db, move, { roundingMethod: givenRoundingMethod = n
     }));
     return labels.size === 1 ? [...labels][0] : baseLineFallback;
   };
-  return [
+  const journal = [
     ...counterparts,
     ...bases.map(([account_id, amount, doc, zero, sources, tags, zeroTaxId, distribution, baseCompany, taxIds, groupTaxId, taxGroupId]) => ({ account_id, display_type: 'product', ...(Object.keys(distribution).length ? { analytic_distribution: distribution } : {}), partner_id: move.partner_id, name: baseLineName(sources), ...side(amount, !sale, doc), invoice_sources: allocateJournalSources(amount, sources, 1 / rate, ownCurrency), ...(zero ? { tax_id: zeroTaxId, ...(groupTaxId != null ? { group_tax_id: groupTaxId } : {}), ...(taxGroupId != null ? { tax_group_id: taxGroupId } : {}), tax_name: zero, tax_base: refund ? -baseCompany : baseCompany, tax_zero: true, tax_side: sale ? 'sale' : 'purchase' } : {}), ...(taxIds.length ? { tax_ids: taxIds } : {}), ...(tags.length ? { tax_tag_ids: tags, tax_grid_base: true, tax_side: sale ? 'sale' : 'purchase' } : {}) })),
     ...taxes.map((g) => ({ account_id: g.account_id, ...(!sale && (() => { const account = read(db, 'account.account', g.account_id); return ['asset_fixed', 'asset_non_current'].includes(account?.account_type) || ['draft', 'validate'].includes(account?.create_asset) || Boolean(account?.asset_model_id); })() ? { asset_tax_sources: allocateJournalSources(g.amount, g.asset_sources ?? [], 1 / rate, ownCurrency) } : {}), partner_id: move.partner_id, name: g.tax_name, ...side(g.amount, !sale, g.document_amount), tax_id: g.tax_id, tax_group_id: g.tax_group_id, ...(g.group_tax_id != null ? { group_tax_id: g.group_tax_id } : {}), tax_name: g.tax_name, tax_base: refund && !g.amount ? -g.base : g.base, use_in_tax_closing: g.cash_basis ? false : (g.use_in_tax_closing === true), ...(!g.cash_basis ? { tax_side: sale ? 'sale' : 'purchase' } : {}), ...(g.tax_tag_ids.length ? { tax_tag_ids: g.tax_tag_ids } : {}) })),
     ...roundingLines,
-  ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base)
-    .map((line) => stornoLine(line, move.is_storno));
+  ].filter((l) => l.debit || l.credit || l.amount_currency || l.invoice_sources?.length || l.tax_base);
+  // What the cash rounding added to the taxes when posted (document currency), on the first counterpart that is kept,
+  // so the decision outlives later edits of the rounding, the term or the tax settings, and a tax it wiped out.
+  // A balance the rounding took to nothing keeps no counterpart; the record then goes on the first row that is kept.
+  const counterpartAt = journal.findIndex((line) => counterparts.includes(line));
+  const recordAt = move.invoice_cash_rounding_id ? (counterpartAt >= 0 ? counterpartAt : 0) : -1;
+  if (recordAt >= 0 && journal[recordAt]) journal[recordAt] = { ...journal[recordAt], cash_rounding_tax_doc: adjustTax ? diffDoc : 0 };
+  return journal.map((line) => stornoLine(line, move.is_storno));
 }
 
 /** Recover a bill line's share from its protected posted journal item, never current configuration. */

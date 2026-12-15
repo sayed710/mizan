@@ -2909,6 +2909,8 @@ const invoiceLineField = {
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
 
     down_payment_key: { type: 'char', label: 'Down Payment', readonly: true, hidden: true },
+    down_payment_product_id: { type: 'many2one', relation: 'product', label: 'Down Payment Product', readonly: true, hidden: true },
+    down_payment_uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Down Payment Unit', readonly: true, hidden: true },
     rental_id: { type: 'many2one', relation: 'sale.rental', label: 'Rental', readonly: true, hidden: true },
     rental_charge: { type: 'char', label: 'Type', readonly: true, hidden: true },
     account_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position', readonly: true, hidden: true },
@@ -3467,6 +3469,8 @@ const lineItem = {
     tax_base: { type: 'monetary', label: 'Tax Base', currency: 'company', hidden: true },
     tax_base_signed: { type: 'boolean', label: 'Tax Base', hidden: true },
     tax_zero: { type: 'boolean', label: 'Tax', hidden: true },
+    // What the invoice's cash rounding added to its taxes when posted (document currency), kept on the first counterpart.
+    cash_rounding_tax_doc: { type: 'monetary', label: 'Cash Rounding', hidden: true, readonly: true },
     tax_side: { type: 'selection', label: 'Tax', hidden: true, options: [['sale', 'Sales'], ['purchase', 'Purchases']] },
     tax_id: { type: 'many2one', relation: 'account.tax', label: 'Tax', hidden: true },
     group_tax_id: { type: 'many2one', relation: 'account.tax', label: 'Originator Group of Taxes', readonly: true, hidden: true },
