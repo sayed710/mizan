@@ -2482,6 +2482,7 @@ const ar = {
   'Only a confirmed purchase order can be locked, when the company locks confirmed orders.': 'يمكن قفل أمر الشراء المؤكد فقط، وعندما تقفل الشركة الأوامر المؤكدة.',
   'Confirm this order with its Confirm Order button: its goods have no receipt.': 'أكّد هذا الأمر بزر تأكيد الأمر: لا يوجد إذن استلام لبضائعه.',
   'Cancel this order with its Cancel button: it still has open transfers.': 'ألغِ هذا الأمر بزر إلغاء: ما زالت له تحويلات مفتوحة.',
+  'Return the received goods before cancelling the order': 'أرجِع البضاعة المستلمة قبل إلغاء الأمر',
   'The taxes of a confirmed or cancelled purchase order cannot change.': 'لا يمكن تغيير ضرائب أمر شراء مؤكد أو ملغى.',
   'The order date is set when the purchase order is confirmed.': 'يُحدَّد تاريخ الطلب عند تأكيد أمر الشراء.',
   'This company locks purchase orders when they are confirmed.': 'تقفل هذه الشركة أوامر الشراء عند تأكيدها.', 'Chosen Alternative': 'البديل المختار',

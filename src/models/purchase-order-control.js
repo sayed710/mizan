@@ -40,6 +40,7 @@ const VENDOR_ERROR = 'The vendor of a confirmed or cancelled purchase order cann
 const CURRENCY_ERROR = 'The currency of a confirmed or cancelled purchase order cannot change.';
 const LOCK_ERROR = 'Only a confirmed purchase order can be locked, when the company locks confirmed orders.';
 const NO_RECEIPT_ERROR = 'Confirm this order with its Confirm Order button: its goods have no receipt.';
+const RECEIVED_ERROR = 'Return the received goods before cancelling the order';
 const OPEN_TRANSFER_ERROR = 'Cancel this order with its Cancel button: it still has open transfers.';
 const TAXES_ERROR = 'The taxes of a confirmed or cancelled purchase order cannot change.';
 const DATE_APPROVE_ERROR = 'The order date is set when the purchase order is confirmed.';
@@ -57,7 +58,9 @@ function transitionError(db, before, r) {
     const goods = (r.order_line ?? []).some((l) => !l.display_type && Number(l.qty) > 0 && read(db, 'product', l.product_id)?.type === 'goods');
     return goods && !open.length ? NO_RECEIPT_ERROR : null;
   }
-  return r.state === 'cancel' && open.some((p) => p.state !== 'done') ? OPEN_TRANSFER_ERROR : null;
+  // Cancelled or reopened as a quotation, the goods must be off the order as Cancel asks: the next confirmation makes a new receipt.
+  if ((r.order_line ?? []).some((l) => !l.display_type && Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type === 'goods')) return RECEIVED_ERROR;
+  return open.some((p) => p.state !== 'done') ? OPEN_TRANSFER_ERROR : null;
 }
 
 // Extends purchase-receipts.js, which extends billcontrol.js.

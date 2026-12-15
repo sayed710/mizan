@@ -110,7 +110,7 @@ const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === o
 const isReplenishment = (op) => (po) => po.state === 'draft' && po.origin === 'Replenishment' && (po.company_id ?? 1) === (op.company_id ?? 1);
 /** The draft RFQ a rule would extend for a vendor and agreement, delivering to the rule's warehouse (none: a new one is made). */
 const draftFor = (db, op, partnerId, requisitionId) => search(db, 'purchase.order').find((po) => isReplenishment(op)(po) && po.partner_id === partnerId
-  && (po.requisition_id ?? null) === requisitionId && (!op.warehouse_id || (po.warehouse_id ?? op.warehouse_id) === op.warehouse_id));
+  && (po.requisition_id ?? null) === requisitionId && (!op.warehouse_id || po.warehouse_id === op.warehouse_id));
 
 /**
  * A blanket order competes only while it can serve the demand with the product's lines of other rules on its draft

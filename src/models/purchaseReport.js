@@ -115,7 +115,8 @@ export function purchaseReportLines(db) {
     }
     const factor = rate > 0 ? consolidated.factor(ownCurr) : null;
     const valid = factor != null && factor > 0;
-    const toCompany = (amount) => (valid ? roundCurrency((number(amount) / rate) * factor, consolidated.currency ?? ownCurr) : null);
+    const converted = (amount) => (valid ? (number(amount) / rate) * factor : null);
+    const toCompany = (amount) => (valid ? roundCurrency(converted(amount), consolidated.currency ?? ownCurr) : null);
     const partner = order.partner_id ? read(db, 'res.partner', order.partner_id) : null;
     const commercialId = order.partner_id ? commercialPartnerId(db, order.partner_id) : null;
     const effectiveDate = orderEffectiveDate(db, order, pickingsByOrder);
@@ -132,7 +133,8 @@ export function purchaseReportLines(db) {
       const policy = product ? billPolicy(product) : (line.purchase_method ?? 'receive');
       const taxes = computeLineTaxes(line, { currency: docCurr, side: 'invoice' });
       const planned = line.date_planned ?? order.date_planned ?? null;
-      const average = qtyOrdered && valid ? toCompany((number(line.qty) * number(line.price_unit)) / qtyOrdered) : null;
+      // Two decimals as in Odoo, or the currency's when finer: a whole-unit currency would distort a group's weighted average.
+      const average = qtyOrdered && valid ? roundCurrency(converted((number(line.qty) * number(line.price_unit)) / qtyOrdered), { rounding: Math.min(0.01, Number((consolidated.currency ?? ownCurr).rounding) || 0.01) }) : null;
       rows.push({
         id: order.id * 10000 + index + 1,
         order_id: order.id,

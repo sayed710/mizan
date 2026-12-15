@@ -43,7 +43,19 @@ test('a bare state change is refused when the stock side is missing, for adminis
   assert.throws(() => sync(start, write(start, 'purchase.order', po, { state: 'purchase' }), ADMIN), /Confirm Order button/);
   const db = sync(start, run(start, po, 'Confirm Order'), ADMIN);
   assert.throws(() => sync(db, write(db, 'purchase.order', po, { state: 'cancel' }), ADMIN), /Cancel button/);
-  assert.equal(order(sync(db, run(db, po, 'Cancel'), ADMIN), po).state, 'cancel');
+  assert.throws(() => sync(db, write(db, 'purchase.order', po, { state: 'draft' }), ADMIN), /Cancel button/);
+  // Cancel and Set to Draft saved together, as an offline client sends them, still reopen the order.
+  const cancelled = run(db, po, 'Cancel');
+  assert.equal(order(sync(db, cancelled, ADMIN), po).state, 'cancel');
+  assert.equal(order(sync(db, run(cancelled, po, 'Set to Draft'), ADMIN), po).state, 'draft');
+});
+
+test('an order whose goods arrived cannot be reopened before they are returned', () => {
+  const { db: start, po } = setup();
+  const db = sync(start, run(start, po, 'Confirm Order'), ADMIN);
+  const [line] = order(db, po).order_line;
+  const received = patch(db, 'purchase.order', po, { order_line: [{ ...line, qty_delivered: 10 }] });
+  for (const state of ['draft', 'cancel']) assert.throws(() => sync(received, patch(received, 'purchase.order', po, { state }), ADMIN), /Return the received goods/);
 });
 
 test('only a confirmed order can be locked, and only when the company locks orders', () => {
@@ -120,6 +132,19 @@ test('replenishment orders into the warehouse of the rule, never into a quotatio
   assert.deepEqual(rfqs.map((p) => [p.warehouse_id, p.order_line.map((l) => l.qty)]), [[main.id, [5]], [second.id, [5]]]);
 });
 
+test('a secondary warehouse never extends a replenishment quotation without a warehouse', () => {
+  const { db: start, goods } = setup();
+  const priced = create(start, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 9, company_id: 1 });
+  const location = create(priced.db, 'stock.location', { name: 'Second stock', usage: 'internal', company_id: 1 });
+  const second = create(location.db, 'stock.warehouse', { name: 'Second', code: 'SEC', company_id: 1, lot_stock_id: location.id });
+  const old = create(second.db, 'purchase.order', { partner_id: 2, origin: 'Replenishment', order_line: [{ product_id: goods, qty: 1, price_unit: 9, tax: 0 }] });
+  const op = create(patch(old.db, 'purchase.order', old.id, { warehouse_id: null }), 'stock.warehouse.orderpoint', { product_id: goods, warehouse_id: second.id, location_id: location.id, product_min_qty: 5, product_max_qty: 5, company_id: 1 });
+  const db = orderOrderpoints(op.db, [op.id]);
+  assert.deepEqual(order(db, old.id).order_line.map((l) => l.qty), [1]);
+  const made = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.id !== old.id);
+  assert.equal(made.warehouse_id, second.id);
+});
+
 test('a blanket order without room beside the draft lines never raises the demand another vendor takes', () => {
   const { db: start, goods } = setup();
   const req = blanket(start, goods);
@@ -142,4 +167,16 @@ test('the purchase report keeps the decimals of a three-decimal company currency
   const product = search(db, 'product')[0].id;
   const po = create(db, 'purchase.order', { partner_id: 2, company_id: company.id, currency_id: kwd.id, order_line: [{ product_id: product, qty: 1, price_unit: 0.004, tax: 0 }] });
   assert.equal(purchaseReportLines(po.db).find((l) => l.order_id === po.id).untaxed_total, 0.004);
+});
+
+test('the purchase report keeps the cents of an average cost in a whole-unit currency', () => {
+  const { db: start } = setup();
+  const whole = create(start, 'res.currency', { name: 'WHL', symbol: 'W', rounding: 1, rate_ids: [{ date: '2025-01-01', rate: 1 }] });
+  const company = create(whole.db, 'res.company', { name: 'Whole', currency_id: whole.id });
+  const db = { ...company.db, settings: { ...company.db.settings, current_company_id: company.id, allowed_company_ids: [company.id] } };
+  const product = search(db, 'product')[0].id;
+  const line = (qty, price_unit) => ({ product_id: product, qty, price_unit, tax: 0 });
+  const po = create(db, 'purchase.order', { partner_id: 2, company_id: company.id, currency_id: whole.id, order_line: [line(100, 0.49), line(90, 1.49)] });
+  const rows = purchaseReportLines(po.db).filter((l) => l.order_id === po.id);
+  assert.deepEqual(rows.map((l) => l.price_average), [0.49, 1.49]);
 });
