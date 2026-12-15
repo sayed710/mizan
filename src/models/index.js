@@ -137,8 +137,8 @@ MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
 MODEL_MODULES.valuationChangeModels = valuationChangeModels;
 MODEL_MODULES.pickingActionModels = pickingActionModels;
 MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
-MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location (routes.js), product.category (productconfig.js)
-MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse and stock.picking (warehouse.js)
+MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
+MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
