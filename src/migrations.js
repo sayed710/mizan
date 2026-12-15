@@ -41,6 +41,7 @@ import { DEFAULT_SEPA_PAIN_VERSION } from './models/sepa.js';
 import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
 import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
+import { ensureWarehousePickingTypes } from './models/picking-type.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -3100,6 +3101,11 @@ function migrateServiceBillControl(db) {
   return { ...db, records: { ...db.records, product: products.map((p) => (p?.type === 'service' && p.purchase_method !== 'purchase' ? { ...p, purchase_method: 'purchase' } : p)) } };
 }
 MIGRATIONS.push({ version: 111, name: 'service-bill-control', up: migrateServiceBillControl });
+// Existing warehouses get their Receipts / Delivery Orders / Internal (and pick, pack) operation types, as Odoo creates them
+// with the warehouse. Only blanks are filled, so a warehouse that already has its types is left alone.
+MIGRATIONS.push({ version: 112, name: 'warehouse-operation-types', up: (db) => (db.records?.['stock.warehouse'] ?? [])
+  .filter((wh) => wh.lot_stock_id)
+  .reduce((acc, wh) => ensureWarehousePickingTypes(acc, wh.id, { update: false }), db) });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
