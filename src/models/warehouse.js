@@ -284,9 +284,11 @@ export const warehouseModels = {
     return { ...base, fields: { ...base.fields, warehouse_id: relation('stock.warehouse', 'Warehouse'),
       warehouse_route: { type: 'boolean', label: 'Warehouse Route', readonly: true, hidden: true },
       move_orig_picking_id: { ...relation('stock.picking', 'Preceding Transfer'), readonly: true } },
+    // A later step acts only once the step before it is done; buttons without run (state writes) stay as they are, and
+    // Cancel stays available on a waiting step as in Odoo.
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
       buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r, answers, options) => r.warehouse_route || r.picking_type === 'internal'
-        ? { db: validateWarehousePicking(db, r, options) } : b.run(db, r, answers, options) } : { ...b, run: (db, r) => {
+        ? { db: validateWarehousePicking(db, r, options) } : b.run(db, r, answers, options) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
         if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
         return b.run(db, r);
       } }),

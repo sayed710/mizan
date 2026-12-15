@@ -5492,6 +5492,10 @@ const ar = {
   'Cannot reconcile this filing automatically without attempt metadata; manual reconciliation is required': 'تعذّرت تسوية هذا الإرسال تلقائياً بدون بيانات المحاولة؛ يلزم إجراء تسوية يدوية',
   'ETA submission claim was superseded': 'تم تجاوز حجز إرسال مصلحة الضرائب بمحاولة أخرى',
   'The ETA status changed while refreshing; reload and try again': 'تغيّرت حالة مصلحة الضرائب أثناء التحديث؛ أعد التحميل وحاول مرة أخرى',
+  // Transfer lifecycle (picking-actions.js): Odoo's action_cancel and do_unreserve.
+  Unreserve: 'إلغاء الحجز',
+  "You cannot cancel a stock move that has been set to 'Done'. Create a return in order to reverse the moves which took place.": 'لا يمكنك إلغاء حركة مخزون في حالة "منتهية". أنشئ مرتجعاً لعكس الحركات التي تمت.',
+  "You cannot unreserve a stock move that has been set to 'Done'.": 'لا يمكنك إلغاء حجز حركة مخزون في حالة "منتهية".',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
