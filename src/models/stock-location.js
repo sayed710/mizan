@@ -20,3 +20,12 @@ export function externalLocationId(db, usage, company) {
   const all = (db.records['stock.location'] ?? []).filter((l) => (l.company_id ?? 1) === company);
   return (all.find((l) => l.usage === usage && l.active !== false) ?? all.find((l) => l.usage === 'view' && l.name === LEGACY_EXTERNAL[usage]))?.id;
 }
+
+/**
+ * The company's active inventory-loss location for physical counts, or null before its first count. The Scrap
+ * location is an inventory-loss location too, but counts never use it.
+ */
+export function inventoryAdjustmentLocation(db, company) {
+  const rows = (db.records['stock.location'] ?? []).filter((l) => l.usage === 'inventory' && l.active !== false && l.name !== 'Scrap' && (l.company_id ?? 1) === company);
+  return rows.find((l) => l.name === 'Inventory Adjustment') ?? rows[0] ?? null;
+}

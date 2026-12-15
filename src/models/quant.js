@@ -6,7 +6,7 @@ import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { quantReservationMap } from './picking.js';
-import { defaultStockLocationId } from './stock-location.js';
+import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
@@ -183,7 +183,7 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
       const accounted = accountedOn(q);
       if (difference) {
         const reference = String(name ?? '').trim() || (accounted ? `${QUANTITY_UPDATED} [Accounted on ${accounted}]` : QUANTITY_UPDATED);
-        let adjustment = companyRows(next, 'stock.location', q.company_id).find((l) => l.usage === 'inventory');
+        let adjustment = inventoryAdjustmentLocation(next, q.company_id);
         if (!adjustment) {
           const loc = create(next, 'stock.location', { name: 'Inventory Adjustment', usage: 'inventory', company_id: q.company_id });
           next = loc.db;
