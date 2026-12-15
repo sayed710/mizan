@@ -134,7 +134,9 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
     .map((l) => {
       const product = read(db, 'product', l.product_id);
       const route = type === 'outgoing' && order ? routeAction(db, product, l) : 'stock';
-      return { product_id: l.product_id, qty: lineToStockQty(db, l, product), ...(route !== 'stock' || (product.route && product.route !== 'stock') ? { procurement_route: route } : {}), ...lineOf(l) };
+      return { product_id: l.product_id, qty: lineToStockQty(db, l, product), ...(route !== 'stock' || (product.route && product.route !== 'stock') ? { procurement_route: route } : {}), ...lineOf(l),
+        // A purchase move keeps its line's expected arrival (Odoo's move date), so a backorder is scheduled on its own lines.
+        ...(link?.purchase_id && l.date_planned ? { date: l.date_planned } : {}) };
     });
   if (!moves.length) return db;
   const company = order?.company_id ?? (warehouse_id ? warehouse(db, warehouse_id).company_id : null) ?? getActiveCompany() ?? 1;
@@ -182,16 +184,56 @@ export function validateWarehousePicking(db, picking, options = {}) {
     ? validatePicking(db, r, { ...(options.date ? { date: options.date } : {}), apply: (d, p) => transferQuants(d, p) }).db
     : baseValidate.run(db, r, undefined, options).db;
   const done = read(next, 'stock.picking', r.id).move_ids;
-  // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
-  if (suffix.length) next = write(next, 'stock.picking', suffix[0].id, { state: 'ready', move_ids: done.map(({ quantity: _done, ...l }) => ({ ...l })) });
+  // A later step keeps its own move dates (a reschedule of that step included): Odoo splits only the validated move, whose
+  // remaining part still feeds the same later moves (stock.move _prepare_move_split_vals keeps move_dest_ids).
+  // Moves carry no id across steps, so a move is matched on its product and order line, and a move with a lot only on
+  // the same lot or, failing that, on moves without a lot: never on another named lot. A matched move takes its step's
+  // date for it: its own date, or none (then the step's Scheduled Date) when it has no date or the matched moves cannot
+  // be told apart and differ; an unmatched move keeps its date.
+  const ownMoves = (step, l) => {
+    const same = (step.move_ids ?? []).filter((m) => m.product_id === l.product_id && m.so_line === l.so_line && m.po_line === l.po_line);
+    if (!l.lot_name) return same;
+    const lot = same.filter((m) => m.lot_name === l.lot_name);
+    return lot.length ? lot : same.filter((m) => !m.lot_name);
+  };
+  // A step staff rescheduled as a whole (manual_scheduled_date, set by the Scheduled Date inverse in purchase-receipts.js,
+  // Odoo's _set_scheduled_date) has every move due on that date, so a move with no own match there takes it too: a lot
+  // mismatch only stops another lot's move date from moving onto it, never the transfer-wide date.
+  const ownDate = (step, l) => {
+    const own = ownMoves(step, l);
+    if (!own.length) return step.manual_scheduled_date ? { ...l, date: step.manual_scheduled_date } : { ...l };
+    const { date: _previous, ...move } = l;
+    return own[0].date && own.every((m) => m.date === own[0].date) ? { ...move, date: own[0].date } : move;
+  };
+  if (suffix.length) {
+    // The released step is then due on its earliest move (Odoo's _compute_scheduled_date), an undated move on the step's
+    // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
+    const step = suffix[0];
+    // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
+    const move_ids = done.map(({ quantity: _done, ...l }) => ownDate(step, l));
+    const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
+    next = write(next, 'stock.picking', step.id, { state: 'ready', move_ids,
+      ...(due && due !== step.scheduled_date ? { scheduled_date: due, manual_scheduled_date: step.manual_scheduled_date ?? null } : {}) });
+  }
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,
       move_orig_picking_id: r.move_orig_picking_id ?? null });
-    const specs = suffix.map((p) => ({ warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
-      picking_type: p.picking_type, move_ids: bo.move_ids.map((l) => ({ ...l })) }));
+    // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
+    // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
+    // date it had: its step's Scheduled Date when that step holds it, else the backorder's date. A step staff rescheduled
+    // as a whole passes that marker on (never inferred from a computed date), so a lot changed on the remaining receipt
+    // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
+    const fallback = bo.scheduled_date ?? r.scheduled_date;
+    const specs = suffix.map((p) => {
+      const move_ids = bo.move_ids.map((l) => ownDate(p, l));
+      const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
+      return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
+        picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
+        ...(p.manual_scheduled_date ? { manual_scheduled_date: p.manual_scheduled_date } : {}) };
+    });
     next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
-      carrier_id: r.carrier_id, scheduled_date: r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
+      carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
   }
   return next;
 }

@@ -1,7 +1,8 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { supplierMinQty, usableSuppliers, vendorPrice } from './routes.js';
+import { blanketCanServe, supplierMinQty, usableSuppliers, vendorLine, vendorPrice } from './routes.js';
+import { rateAt } from './currency.js';
 import { productTax } from './taxes.js';
 import { convert, stockUomId } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
@@ -89,43 +90,144 @@ export function getForecast(db, op) {
 /** Whether a reordering rule manufactures or buys: its own route, else the product's. */
 export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
 
-/** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
-export function computeQtyToOrder(db, op) {
+/** Rounds a stock-unit quantity up to whole packs of the product's smallest packaging (unchanged without one). */
+function packRounding(db, productId) {
+  const packs = (db.records['product.packaging'] ?? []).filter((pk) => pk.product_id === productId && Number(pk.qty) > 0).map((pk) => Number(pk.qty));
+  const packQty = packs.length ? Math.min(...packs) : 0;
+  return (q) => (packQty ? Math.ceil(q / packQty) * packQty : q);
+}
+
+/**
+ * The vendor lines a Buy rule can order from today, in stock units: the rule company's and the shared ones, a blanket
+ * order's only while the agreement can serve what its minimum would really order (`ordered` of the raised quantity), so
+ * an agreement that cannot never inflates or takes a demand.
+ */
+const demandSuppliers = (db, prod, qty, { companyId, stockUnit, ordered, serves }) => usableSuppliers(db, prod, stockUnit, { companyId })
+  .map((s) => ({ ...s, stockMin: supplierMinQty(db, prod, s, stockUnit, { round: true }) }))
+  .filter((s) => serves(s, ordered(Math.max(qty, s.stockMin))));
+
+const servesDemand = (db, productId, companyId, stockUnit) => (s, qty) => !s.purchase_requisition_id
+  || blanketCanServe(db, s.purchase_requisition_id, productId, qty, { uomId: stockUnit, companyId });
+
+/**
+ * The vendor a Buy rule's demand goes to and the minimum it raises the demand to, decided once for the quantity shown
+ * and the RFQ made: a vendor line that already accepts the demand raises nothing; otherwise the product's vendor when it
+ * has a line, else the line with the smallest minimum, at that vendor's own smallest minimum. So a vendor selling singles
+ * never inherits another vendor's one-dozen minimum. No price is converted, so a currency without a rate never stops a
+ * rule from being read.
+ */
+function demandVendor(db, prod, qty, companyId, stockUnit) {
+  const serves = servesDemand(db, prod.id, companyId, stockUnit);
+  const ordered = packRounding(db, prod.id);
+  const qualified = vendorLine(db, prod.id, { qty, companyId, uomId: stockUnit, accept: (s) => serves(s, ordered(qty)) });
+  if (qualified) return { partnerId: qualified.partner_id, min: 0 };
+  const suppliers = demandSuppliers(db, prod, qty, { companyId, stockUnit, ordered, serves });
+  const preferred = suppliers.filter((s) => s.partner_id === prod.vendor_id);
+  const [smallest] = (preferred.length ? preferred : suppliers)
+    .sort((a, b) => a.stockMin - b.stockMin || Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || a.id - b.id);
+  return smallest ? { partnerId: smallest.partner_id, min: smallest.stockMin } : null;
+}
+
+/** How much brings forecast up to max, raised to the vendor minimum and whole packs, and the vendor it is raised for. */
+function qtyToOrder(db, op) {
   const forecast = getForecast(db, op);
   const min = Number(op.product_min_qty) || 0;
   const max = Math.max(Number(op.product_max_qty) || 0, min);
-  if (forecast >= min) return 0;
-
-  let needed = max - forecast;
-
-  // Vendor minimum quantity check: only a rule that buys orders from a vendor, and only from a line valid today.
+  if (forecast >= min) return { qty: 0, raisedFor: null };
+  const needed = max - forecast;
   const prod = read(db, 'product', op.product_id);
-  if (orderpointRoute(op, prod) !== 'manufacture') {
-    // Each vendor minimum is in that vendor's unit; the rule counts in stock units.
-    const stockUnit = stockUomId(db, prod);
-    const suppliers = usableSuppliers(db, prod, stockUnit, { productId: op.product_id });
-    const minOf = (s) => supplierMinQty(db, prod, s, stockUnit);
-    let vendorMin = 0;
-    if (prod?.vendor_id) {
-      const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
-      vendorMin = match ? minOf(match) : 0;
+  // Only a rule that buys takes a vendor's minimum (Odoo rounds by a vendor line on the buy route only).
+  const vendor = prod && orderpointRoute(op, prod) !== 'manufacture' ? demandVendor(db, prod, needed, op.company_id ?? 1, stockUomId(db, prod)) : null;
+  return { qty: packRounding(db, op.product_id)(Math.max(needed, vendor?.min ?? 0)), raisedFor: vendor?.min > needed ? vendor.partnerId : null };
+}
+
+/** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
+export const computeQtyToOrder = (db, op) => qtyToOrder(db, op).qty;
+
+/** Creates or extends the vendor's draft replenishment RFQ with a Buy rule's quantity (in stock units). */
+function buyOrderpoint(db, op, prod, qty, { manual, raisedFor }) {
+  let next = db;
+  // One company for the whole rule: a rule without a company is company 1's, the company its RFQ is made in.
+  const companyId = op.company_id ?? 1;
+  const stockUnit = stockUomId(next, prod);
+  const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
+  const ownLine = (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+  const isReplenishment = (po) => po.state === 'draft' && po.origin === 'Replenishment' && (po.company_id ?? 1) === companyId;
+  // The draft this rule would extend for a vendor and agreement (none: a new RFQ is made).
+  const draftFor = (partnerId, requisitionId) => search(next, 'purchase.order').find((po) => isReplenishment(po) && po.partner_id === partnerId && (po.requisition_id ?? null) === requisitionId);
+  // A blanket order competes only while it can serve the demand with the product's other lines on the RFQ it would
+  // extend, so two rules cannot together put more on one RFQ than the agreement has left.
+  const serves = (s, q) => {
+    if (!s.purchase_requisition_id) return true;
+    const alongside = (draftFor(s.partner_id, s.purchase_requisition_id)?.order_line ?? []).filter((l) => !ownLine(l) && !l.display_type && l.product_id === op.product_id);
+    return blanketCanServe(next, s.purchase_requisition_id, op.product_id, q, { uomId: stockUnit, companyId, alongside });
+  };
+  const price = (options) => vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: (s) => serves(s, qty), ...options });
+  // A quantity raised to a vendor's minimum is ordered from that vendor, not from another one it now qualifies for.
+  let best = (raisedFor && price({ partnerId: raisedFor })) || price();
+  const qualified = Boolean(best);
+  if (!best && !prod?.vendor_id && prod) {
+    // No line's minimum is met: pick a vendor as if the smallest minimum were ordered (Odoo's _pick_supplier). The RFQ
+    // still orders the demand itself, and no vendor line prices that quantity, so it is priced 0 (Odoo's
+    // _prepare_purchase_order_line). A quantity set by hand is never rounded to packs.
+    const ordered = manual ? (q) => q : packRounding(next, op.product_id);
+    const suppliers = demandSuppliers(next, prod, qty, { companyId, stockUnit, ordered, serves });
+    if (suppliers.length) {
+      const raised = Math.max(qty, Math.min(...suppliers.map((s) => s.stockMin)));
+      best = vendorLine(next, op.product_id, { qty: raised, companyId, uomId: stockUnit, accept: (s) => serves(s, ordered(raised)) });
     }
-    if (!vendorMin && suppliers.length > 0) {
-      vendorMin = Math.min(...suppliers.map(minOf));
-    }
-    if (vendorMin > 0) needed = Math.max(needed, vendorMin);
+  }
+  const vendor = best?.partner_id ?? prod?.vendor_id;
+  if (!vendor) return next; // no valid vendor
+
+  // Odoo's purchase_requisition_stock rule: when a blanket order's line wins, the RFQ is made against that agreement, in
+  // its currency, and only an RFQ of the same agreement is extended; confirming it then checks the remaining quantity.
+  const requisition = read(next, 'purchase.requisition', best?.requisition_id ?? best?.purchase_requisition_id ?? null) ?? null;
+  const requisitionId = requisition?.id ?? null;
+  const companyPrice = qualified ? best.price : best ? 0 : (Number(prod?.cost) || 0);
+  const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
+  const existingRfq = draftFor(vendor, requisitionId);
+
+  // The rule's line moves when its demand now goes to another draft: it leaves the other one, and a draft left without a
+  // product is cancelled (Mizan rule; Odoo never moves a line), so an empty quotation cannot be confirmed or keep its
+  // blanket order from closing.
+  for (const po of search(next, 'purchase.order')) {
+    if (po.id === existingRfq?.id || !isReplenishment(po) || !(po.order_line ?? []).some(ownLine)) continue;
+    const kept = po.order_line.filter((l) => !ownLine(l));
+    next = write(next, 'purchase.order', po.id, { order_line: kept, ...(kept.some((l) => !l.display_type) ? {} : { state: 'cancel' }) });
   }
 
-  // Packaging rounding check
-  const packagings = (db.records['product.packaging'] ?? [])
-    .filter((pk) => pk.product_id === op.product_id && Number(pk.qty) > 0)
-    .sort((a, b) => Number(a.qty) - Number(b.qty));
-  if (packagings.length > 0) {
-    const packQty = Number(packagings[0].qty);
-    needed = Math.ceil(needed / packQty) * packQty;
+  if (existingRfq) {
+    const lines = [...(existingRfq.order_line ?? [])];
+    const onOrder = { partnerId: vendor, companyId, currencyId: existingRfq.currency_id, date: existingRfq.date_order || today(), requisitionId };
+    const lineIdx = lines.findIndex(ownLine);
+    if (lineIdx >= 0) {
+      const line = lines[lineIdx];
+      // An existing line in another unit takes the new quantity in its own unit.
+      const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id, { round: false }) : qty;
+      const newPrice = vendorPrice(next, op.product_id, { ...onOrder, qty: newQty, uomId: line.uom_id ?? stockUnit })?.price ?? line.price_unit;
+      lines[lineIdx] = { ...line, ...(line.uom_id ? {} : lineUnit), qty: newQty, price_unit: newPrice, ...(line.technical_price_unit == null ? {} : { technical_price_unit: newPrice }) };
+    } else {
+      const inOrderCurrency = () => (companyPrice ? companyPrice * rateAt(next, existingRfq.currency_id ?? null, onOrder.date, companyId) : 0);
+      const linePrice = vendorPrice(next, op.product_id, { ...onOrder, qty, uomId: stockUnit })?.price ?? inOrderCurrency();
+      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax });
+    }
+    return write(next, 'purchase.order', existingRfq.id, { order_line: lines });
   }
-
-  return needed;
+  const priceUnit = requisition && qualified
+    ? price({ partnerId: vendor, currencyId: requisition.currency_id ?? null, requisitionId })?.price ?? companyPrice
+    : companyPrice;
+  // Without an agreement the order takes the vendor's currency and converts the price itself (purchaseVendor.js).
+  const out = create(next, 'purchase.order', {
+    partner_id: vendor,
+    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
+    origin: 'Replenishment',
+    company_id: companyId,
+    ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),
+  });
+  return requisition
+    ? write(out.db, 'purchase.requisition', requisitionId, { purchase_ids: [...(requisition.purchase_ids ?? []), { purchase_id: out.id }] })
+    : out.db;
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
@@ -134,15 +236,12 @@ export function orderOrderpoints(db, ids) {
   for (const id of ids) {
     const op = read(next, 'stock.warehouse.orderpoint', id);
     if (!op || op.active === false) continue;
-    const qty = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
-      ? Number(op.qty_to_order_manual)
-      : computeQtyToOrder(next, op);
+    const manual = op.qty_to_order_manual != null && op.qty_to_order_manual !== '';
+    const { qty, raisedFor } = manual ? { qty: Number(op.qty_to_order_manual), raisedFor: null } : qtyToOrder(next, op);
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    const route = orderpointRoute(op, prod);
-
-    if (route === 'manufacture') {
+    if (orderpointRoute(op, prod) === 'manufacture') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
       if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
       next = create(next, 'mrp.production', {
@@ -154,51 +253,9 @@ export function orderOrderpoints(db, ids) {
         company_id: op.company_id ?? 1,
       }).db;
     } else {
-      // Buy route: creates or extends draft RFQ for the vendor
-      // The rule's quantity is in stock units: its price lookup and its order line use that unit too.
-      const stockUnit = stockUomId(next, prod);
-      const inStock = stockUnit ? { uomId: stockUnit } : {};
-      const lineUnit = stockUnit ? { uom_id: stockUnit } : {};
-      // Only a vendor line that this very quantity reaches prices it: a computed quantity already rose to the usable
-      // vendor minimums, and a quantity set by hand is ordered as set, never priced at a larger one.
-      const best = vendorPrice(next, op.product_id, { qty, companyId: op.company_id, ...inStock });
-      const vendor = best?.partner_id ?? prod?.vendor_id;
-      if (!vendor) continue; // no valid vendor
-
-      const priceUnit = best?.price ?? (Number(prod?.cost) || 0);
-      const tax = productTax(next, prod, 'purchase', null, op.company_id ?? 1) ?? { tax: 0 };
-
-      // Check for existing draft RFQ to extend/merge
-      const existingRfq = search(next, 'purchase.order').find(
-        (po) => po.partner_id === vendor && po.state === 'draft' && po.origin === 'Replenishment' && (!op.company_id || po.company_id === op.company_id),
-      );
-
-      if (existingRfq) {
-        const lines = [...(existingRfq.order_line ?? [])];
-        const lineIdx = lines.findIndex((l) => l.orderpoint_id === op.id && l.product_id === op.product_id);
-        if (lineIdx >= 0) {
-          const line = lines[lineIdx];
-          // An existing line in another unit takes the new quantity in its own unit.
-          const newQty = line.uom_id && stockUnit && line.uom_id !== stockUnit ? convert(next, qty, stockUnit, line.uom_id, { round: false }) : qty;
-          const newPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty: newQty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, uomId: line.uom_id ?? stockUnit, date: existingRfq.date_order || today() })?.price ?? line.price_unit;
-          lines[lineIdx] = { ...line, ...(line.uom_id ? {} : lineUnit), qty: newQty, price_unit: newPrice };
-        } else {
-          const existingPrice = vendorPrice(next, op.product_id, { partnerId: vendor, qty, currencyId: existingRfq.currency_id, companyId: existingRfq.company_id, date: existingRfq.date_order || today(), ...inStock })?.price ?? priceUnit;
-          lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: existingPrice, ...lineUnit, ...tax });
-        }
-        const vals = {
-          order_line: lines,
-          ...(existingRfq.origin ? {} : { origin: 'Replenishment' }),
-        };
-        next = write(next, 'purchase.order', existingRfq.id, vals);
-      } else {
-        next = create(next, 'purchase.order', {
-          partner_id: vendor,
-          order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
-          origin: 'Replenishment',
-          company_id: op.company_id ?? 1,
-        }).db;
-      }
+      const bought = buyOrderpoint(next, op, prod, qty, { manual, raisedFor });
+      if (bought === next) continue; // no valid vendor: a manual quantity stays to order
+      next = bought;
     }
 
     // Clear manual quantity after ordering

@@ -61,7 +61,8 @@ function createBill(db, r) {
   const journal = resolveDocumentJournal(db, { move_type: 'in_invoice', company_id: companyId }, { required: true }).id;
   const eligible = billableLines(db, po.id);
   if (!eligible.some((l) => l.toBill > 0)) throw new Error('Nothing is eligible for billing');
-  const lines = po.order_line.map(({ qty_delivered, qty_invoiced, purchase_method, purchase_line_key, id, ...l }, i) => ({
+  // Receipt bookkeeping of the order line (purchase-receipts.js) stays on the order.
+  const lines = po.order_line.map(({ qty_delivered, qty_invoiced, purchase_method, purchase_line_key, technical_price_unit, price_pending, id, date_planned, date_promised, qty_received_method, qty_received_manual, propagate_cancel, ...l }, i) => ({
     ...l, purchase_line_id: id, qty: eligible[i].toBill,
   })).filter((l) => l.qty > 0);
   if (!lines.length) throw new Error('Nothing is eligible for billing');

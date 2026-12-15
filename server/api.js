@@ -3,7 +3,7 @@ import { RASTER } from './blobs.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { models, modelsForApps, uninstalledModels } from '../src/models/index.js';
 import { fieldReadonly } from '../src/field-metadata.js';
-import { SHARED_MODELS, create, matches, postNote, read, search, unlink, write } from '../src/orm.js';
+import { SHARED_MODELS, create, matches, postNote, read, search, unlink, withPropertyCompany, write } from '../src/orm.js';
 import { subtotal, today } from '../src/models/common.js';
 import { categoryPath } from '../src/models/ecommerce.js';
 import { payQuote } from '../src/models/quoteplus.js';
@@ -12,7 +12,8 @@ import { applyDiff, diffDb } from '../src/sync.js';
 import { availableSlots, bookAppointment } from '../src/models/appointments.js';
 import { partnerTagIds } from '../src/models/crm.js';
 import { menuTree, resolveUrl } from '../src/models/websiteplus.js';
-import { lazyRestrictedRecords, visibleTo } from '../src/models/company.js';
+import { NESTED_COMPANY_FIELDS, lazyRestrictedRecords, scopeNestedCompanyArrays, visibleTo } from '../src/models/company.js';
+import { OPTIONAL_COMPANY_MODELS } from '../src/company-visibility.js';
 import { referFromLink } from '../src/models/skillsplus.js';
 import { companyCurrencyRecord } from '../src/money.js';
 
@@ -323,7 +324,13 @@ const describe = (name) => {
  * @param {{ method: string, path: string, query: URLSearchParams, body: unknown, db: object, user: {name: string, isAdmin: boolean} }} req
  * @returns {{ status: number, body: unknown, db?: object }} db is set when the request changed data.
  */
-export function handleApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null, readable = null }) {
+// Company-dependent fields (a vendor's Supplier Currency) are read and written for the caller's selected company,
+// not the database's shared current company.
+export function handleApi(args) {
+  return withPropertyCompany(args.company, () => handleModelApi(args));
+}
+
+function handleModelApi({ method, path, query, body, db, user, allowed = null, companies = null, company = null, readOnly = null, readable = null }) {
   const [, , , model, rawId] = path.split('/'); // "", "api", "v1", model, id
   const unavailable = uninstalledModels(db.settings?.uninstalled);
   if (model === 'models' && method === 'GET') return { status: 200, body: Object.keys(models).filter((m) => !unavailable.has(m) && (!allowed || allowed.has(m))).map(describe) };
@@ -343,8 +350,9 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
     return { ...diff, upserts, bases, created, messages };
   };
   // Writes go through the same validation as the web client (applyDiff strips undeclared fields).
-  const commit = (next) => {
-    const rawDiff = diffDb(db, next);
+  // `baseline` is the snapshot the edit started from (the caller's view of the record), applied to the full database.
+  const commit = (next, baseline = db) => {
+    const rawDiff = diffDb(baseline, next);
     const diff = model === 'res.bank' ? bankDiffOnly(rawDiff) : rawDiff;
     return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null, uninstalled: unavailable }) };
   };
@@ -372,8 +380,10 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
     }
     if (id === null && method === 'POST') {
       if (!vals) return { status: 400, body: { error: 'JSON object expected' } };
-      // A limited user's new record belongs to the company they are working in, not to company 1.
-      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && vals.company_id == null ? { ...vals, company_id: company } : vals);
+      // A limited user's new record belongs to the company they are working in, not to company 1. An explicit empty
+      // company on an optional-company model (product.supplierinfo) is kept: that record is shared by every company (Odoo).
+      const keepShared = OPTIONAL_COMPANY_MODELS.has(model) && Object.hasOwn(vals, 'company_id');
+      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && vals.company_id == null && !keepShared ? { ...vals, company_id: company } : vals);
       const { db: saved } = commit(res.db);
       return { status: 201, body: read(scopedDb(saved), model, res.id), db: saved };
     }
@@ -383,7 +393,13 @@ export function handleApi({ method, path, query, body, db, user, allowed = null,
     if (method === 'PATCH') {
       if (!vals) return { status: 400, body: { error: 'JSON object expected' } };
       const { id: _ignored, ...changes } = vals;
-      const { db: saved } = commit(write(db, model, id, changes));
+      // A restricted caller edits the record as they see it: per-company rows of companies they cannot access are
+      // left out of the edit and its baseline, so sync keeps them as stored instead of refusing them as submitted.
+      // Rows the caller sends for such a company are still refused.
+      const own = companies && NESTED_COMPANY_FIELDS[model]
+        ? { ...db, records: { ...db.records, [model]: db.records[model].map((r) => (r.id === id ? scopeNestedCompanyArrays(model, r, companies) : r)) } }
+        : db;
+      const { db: saved } = commit(write(own, model, id, changes), own);
       return { status: 200, body: read(scopedDb(saved), model, id), db: saved };
     }
     if (method === 'DELETE') {

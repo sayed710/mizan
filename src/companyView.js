@@ -1,5 +1,6 @@
 import { analyticLineAccountIds } from './analytic_distribution.js';
 import { SHARED_MODELS, read, search } from './orm.js';
+import { OPTIONAL_COMPANY_MODELS } from './company-visibility.js';
 import { companyFilter, currentCompany, restrictRecords, scopeAuditChanges, visibleTo } from './models/company.js';
 import { resolveDocumentJournal } from './models/ledger.js';
 import { isMoveSettledByPayment } from './models/pay.js';
@@ -54,13 +55,17 @@ export function companyViewDb(db) {
   return { ...view, messages: scopeAuditRows(db, db.messages ?? []) };
 }
 
-// Legacy rows resolve through the current record; unresolved ownership is not visible to restricted views.
+// Legacy rows resolve through the current record; unresolved ownership is not visible to restricted views. A row marked
+// shared (a vendor price line with no company, shared by every company as in Odoo) follows the line while it exists and
+// stays visible to every company once the line is deleted.
 export const scopeAuditRows = (db, rows) => {
   const allowed = new Set(db.settings?.allowed_company_ids ?? [currentCompany(db)]);
   return rows.filter((row) => {
     if (Number.isInteger(row.company_id) && row.company_id > 0) return allowed.has(row.company_id);
     if (Array.isArray(row.company_ids) && row.company_ids.length) return row.company_ids.some((id) => allowed.has(id));
     const record = (db.records[row.model] ?? []).find((r) => r.id === row.res_id);
-    return record ? visibleTo(allowed, row.model, record, db) : (SHARED_MODELS.has(row.model) && !(row.model === 'res.partner' && (db.records['res.company'] ?? []).some((c) => c.partner_id === row.res_id && !allowed.has(c.id))));
+    if (record) return visibleTo(allowed, row.model, record, db);
+    if (row.shared === true && OPTIONAL_COMPANY_MODELS.has(row.model)) return true;
+    return SHARED_MODELS.has(row.model) && !(row.model === 'res.partner' && (db.records['res.company'] ?? []).some((c) => c.partner_id === row.res_id && !allowed.has(c.id)));
   }).map((row) => (row.changes && typeof row.changes === 'object' ? { ...row, changes: scopeAuditChanges(row.model, row.changes, allowed) } : row));
 };

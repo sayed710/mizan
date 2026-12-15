@@ -44,6 +44,8 @@ import { closingModels } from './closing.js';
 import { websitePlusModels } from './websiteplus.js';
 import { repairPlusModels } from './repairplus.js';
 import { billControlModels } from './billcontrol.js';
+import { purchaseReceiptModels } from './purchase-receipts.js';
+import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { frontdeskPlusModels } from './frontdeskplus.js';
 import { quotePlusModels } from './quoteplus.js';
 import { uomModels } from './uom.js';
@@ -107,6 +109,9 @@ import { lockExceptionModels } from './lockexception.js';
 import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
 import { exportModels } from './exports.js';
+import { purchaseOrderControlModels } from './purchase-order-control.js';
+import { purchaseReportModels } from './purchaseReport.js';
+import { purchaseVendorModels } from './purchaseVendor.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -116,6 +121,11 @@ export { today } from './common.js';
 /** Model modules in composition order: a later module's definition of a model replaces (and should extend) an earlier one. */
 export const MODEL_MODULES = { exportModels, configurableReportModels, crmModels, salesModels, accountingModels, invoiceReportModels, glReconcileModels, workModels, moreModels, mailModels, payrollModels, extraModels, mailingModels, apps2Models, apps3Models, bankModels, bankStatementModels, onlineSyncModels, pricelistModels, apps4Models, logisticsModels, routeModels, financeModels, currencyModels, batchModels, termModels, deferredModels, paymentModels, helpdeskModels, timeoffModels, posModels, assetModels, reconcileModels, taxModels, payModels, elearningModels, surveyModels, smsModels, automationModels, socialModels, spreadsheetModels, loanModels, mrpModels, crmTeamModels, projectPlusModels, fsmModels, fleetPlusModels, qualityPlusModels, maintPlusModels, eventsPlusModels, recruitPlusModels, rentalPlusModels, loyaltyModels, approvalsPlusModels, posPlusModels, planningPlusModels, signPlusModels, documentsPlusModels, analyticPlusModels, timesheetPlusModels, appraisalPlusModels, workorderModels, expensePlusModels, purchasePlusModels, subscriptionPlusModels, valuationModels, attendancePlusModels, skillsPlusModels, closingModels, websitePlusModels, repairPlusModels, billControlModels, frontdeskPlusModels, uomModels, knowledgeModels, lunchModels, livechatModels, ecommerceModels, quotePlusModels, blogModels, appointmentModels, whatsappModels, companyModels, warehouseModels, consolidationModels, quantModels, calendarModels, orderpointModels, productConfigModels, taxReturnModels, auditReportModels, resBankModels, partnerBankModels, financialBudgetModels, lockExceptionModels, paymentMethodModels, countryGroupModels };
 MODEL_MODULES.countryModels = countryModels;
+MODEL_MODULES.purchaseReceiptModels = purchaseReceiptModels;
+MODEL_MODULES.purchaseOrderControlModels = purchaseOrderControlModels;
+MODEL_MODULES.purchaseReportModels = purchaseReportModels;
+MODEL_MODULES.purchaseVendorModels = purchaseVendorModels;
+MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
@@ -493,8 +503,18 @@ const allApps = [
         { key: 'agreements', label: 'Purchase Agreements', model: 'purchase.requisition' },
         vendors,
       ] },
-      { label: 'Products', children: [products, { key: 'vendor-pricelists', label: 'Vendor Pricelists', model: 'product.supplierinfo' }] },
-      { key: 'report', label: 'Reporting', model: 'purchase.order', view: 'graph' },
+      { label: 'Products', children: [products] },
+      { label: 'Reporting', children: [{ key: 'report', label: 'Purchase', model: 'purchase.report', view: 'graph' }] },
+      { label: 'Configuration', children: [
+        { key: 'settings', label: 'Settings', type: 'settings', block: 'vendor_bills' },
+        { key: 'vendor-pricelists', label: 'Vendor Pricelists', model: 'product.supplierinfo' },
+        { label: 'Products', children: [
+          { key: 'attributes', label: 'Attributes', model: 'product.attribute' },
+          { key: 'product-categories', label: 'Product Categories', model: 'product.category' },
+          { key: 'uoms', label: 'Units & Packagings', model: 'uom.uom' },
+          { key: 'packagings', label: 'Packagings', model: 'product.packaging' },
+        ] },
+      ] },
     ],
   },
   {

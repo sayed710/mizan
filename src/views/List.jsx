@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { models } from '../models/index.js';
-import { groupRecords, read, write, writeMany } from '../orm.js';
+import { aggregate, groupRecords, read, write, writeMany } from '../orm.js';
 import { t } from '../i18n.js';
 import { display, FieldInput, isNumeric, money, OptionalColsMenu, Tag, useOptionalColumns, Avatar } from '../ui.jsx';
 import { commit, companiesOf, getDb } from '../store.js';
@@ -95,9 +95,16 @@ export function visibleListColumns(def, db, optionalState = {}, { list = null, o
 const badgeClass = (map, value) => (map ? (map[value] ? `badge badge-${map[value]}` : 'badge') : null);
 
 // Footer sums use the active company's reporting currency for monetary fields; `sum: false` opts a field out (running balances).
-const Totals = ({ db, cols, fields, records }) =>
+// `consolidated` fields already hold every row in one reporting currency (their `currencyField`): they are added
+// as they are, with the model's own aggregation (an unavailable group shows a dash), never converted again.
+const Totals = ({ db, model, cols, fields, records }) =>
   cols.map((f) => {
     const monetary = fields[f].type === 'monetary' && fields[f].sum !== false;
+    if (monetary && fields[f].consolidated) {
+      const value = aggregate(records, f, model);
+      const currency = fields[f].currencyField ? read(db, 'res.currency', records.find((r) => r[fields[f].currencyField] != null)?.[fields[f].currencyField]) : null;
+      return <td key={f} className="num">{value == null ? '—' : money(value, currency?.name ?? null, currency ?? null)}</td>;
+    }
     const companyBooked = fields[f].currency === 'company';
     const unrated = monetary ? unratedCount(db, records, undefined, { field: f, companyBooked }) : 0;
     return (
@@ -249,7 +256,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
             <td colSpan={2} style={{ paddingInlineStart: 10 + depth * 18 }}>
               <span className="caret">{isOpen ? '▾' : '▸'}</span> {t(g.label)} <span className="count">({g.records.length})</span>
             </td>
-            <Totals db={db} cols={cols.slice(1)} fields={fields} records={g.records} />
+            <Totals db={db} model={model} cols={cols.slice(1)} fields={fields} records={g.records} />
             {optionalCols.length > 0 && <td />}
           </tr>,
           ...(isOpen ? groupRows(g.records, levels.slice(1), id, depth + 1) : []),
@@ -311,7 +318,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
           <tfoot>
             <tr>
               {selectable && <td />}
-              <Totals db={db} cols={cols} fields={fields} records={records} />
+              <Totals db={db} model={model} cols={cols} fields={fields} records={records} />
               {optionalCols.length > 0 && <td />}
             </tr>
           </tfoot>

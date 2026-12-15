@@ -2,6 +2,7 @@ import { accountCompanyIds } from './models/account-company.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { analyticRootPlanId, isRootAnalyticPlan, projectPlanId } from './analytic_distribution.js';
 import { purchaseLineId } from './models/purchase-links.js';
+import { refreshAgreementVendorPrices } from './models/purchaseplus.js';
 import { bookBankMovement, statementCompanyAmount } from './models/bank.js';
 import { ensureOnlinePaymentMethods, ensurePaymentMethods, migratePaymentMethods } from './models/paymentmethod.js';
 import { ensureCountries, countryIdFor, stateIdFor } from './models/country.js';
@@ -20,6 +21,7 @@ import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
+import { migrateSupplierinfoCompany } from './models/purchaseplus.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
 import { productProperty } from './models/productconfig-helpers.js';
@@ -3050,6 +3052,43 @@ MIGRATIONS.push({ version: 105, name: 'anglo-saxon-cogs', up: (db) => {
 MIGRATIONS.push({ version: 106, name: 'uae-emirates', up: ensureCountries });
 MIGRATIONS.push({ version: 107, name: 'followup-levels-and-mail-templates', up: migrateDefaultFollowUpLevels });
 MIGRATIONS.push({ version: 108, name: 'purchase-line-units-and-done-quantities', up: backfillLineUnitsAndDoneQuantities });
+// Vendor price lines saved before they had a company belonged to the main company; give them company 1 so the
+// "no company = shared by every company" rule (#411/#412) does not expose them to branches.
+MIGRATIONS.push({ version: 109, name: 'supplierinfo-company', up: migrateSupplierinfoCompany });
+const AGREEMENT_UPGRADE_NOTE = 'Upgrade: could not publish the vendor prices of this blanket order:';
+/**
+ * Agreements are archivable (`active`, true unless set), and an ongoing blanket order publishes one vendor price row per
+ * priced line, which sync now checks on every save. Blanket orders confirmed before those rows existed get them here,
+ * built by the same code as a save (Odoo's purchase_requisition line create), archived ones included, with their
+ * ordered quantities refreshed. Draft, closed, cancelled and tender agreements are left alone. An agreement whose
+ * stored lines fail the save rules keeps its data and gets a note instead.
+ */
+function migratePurchaseAgreementVendorPrices(db) {
+  const agreements = db.records?.['purchase.requisition'];
+  if (!Array.isArray(agreements) || !agreements.length) return db;
+  let next = agreements.some((r) => r.active === undefined)
+    ? { ...db, records: { ...db.records, 'purchase.requisition': agreements.map((r) => (r.active === undefined ? { ...r, active: true } : r)) } }
+    : db;
+  const ongoing = agreements.filter((r) => r.type === 'blanket' && r.state === 'ongoing');
+  // New rows take ids from the counter, which startup repairs only after migrating: lift a missing or lagging one to
+  // the highest stored row first, so no new row can reuse (and overwrite) an existing vendor price's id.
+  const rows = next.records['product.supplierinfo'] ?? [];
+  const top = rows.reduce((max, s) => (s.id > max ? s.id : max), 0);
+  const counter = next.seq?.['product.supplierinfo'];
+  if (ongoing.length && (!Number.isSafeInteger(counter) || counter < top)) next = { ...next, seq: { ...next.seq, 'product.supplierinfo': top } };
+  for (const { id } of ongoing) {
+    const before = next;
+    try {
+      next = refreshAgreementVendorPrices(before, id);
+    } catch (error) {
+      const body = `${AGREEMENT_UPGRADE_NOTE} ${error.message}`;
+      const noted = (before.messages ?? []).some((m) => m.model === 'purchase.requisition' && m.res_id === id && m.body === body);
+      next = noted ? before : postNote(before, 'purchase.requisition', id, body);
+    }
+  }
+  return next;
+}
+MIGRATIONS.push({ version: 110, name: 'purchase-agreement-vendor-prices', up: migratePurchaseAgreementVendorPrices });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

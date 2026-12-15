@@ -478,7 +478,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
 
   const cols = allCols.filter(([k, f]) => !f.optional || isVisible(k, f.optional !== 'hide'));
   const totalCols = field.totalColumns?.(record, db) ?? [];
-  const priced = 'price_unit' in field.fields;
+  // The row a cell (and a footer total) evaluates against: the line plus the parent values its fields read.
+  const lineCellRec = (l) => ({ ...l, parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id });
+  const priced = 'price_unit' in field.fields && field.subtotal !== false;
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');
   const hasSubsection = displayOpts.some(([v]) => v === 'line_subsection');
@@ -498,7 +500,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   };
   const addSpecialLine = (displayType) => {
     const base = field.newLine?.(record, db) ?? {};
-    onChange([...value, { ...base, ...replaceTaxSnapshot(taxSnapshot(null)), tax_source_id: null, tax_ids: [], display_type: displayType, name: '', qty: 0, price_unit: 0 }]);
+    const line = { ...base, ...replaceTaxSnapshot(taxSnapshot(null)), tax_source_id: null, tax_ids: [], display_type: displayType, name: '', qty: 0, product_qty: 0, price_unit: 0 };
+    // Keep only the fields this line declares, as the server would (agreement lines carry no taxes).
+    onChange([...value, Object.fromEntries(Object.entries(line).filter(([k]) => k in field.fields))]);
   };
 
   return (
@@ -560,7 +564,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                 </tr>
               );
             }
-            const cellRec = { ...l, parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id };
+            const cellRec = lineCellRec(l);
             return (
               <tr key={i}>
                 {cols.map(([k, f]) => {
@@ -614,8 +618,9 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
             <tr>
               {cols.map(([k, f], idx) => {
                 if (totalCols.includes(k)) {
-                  const ownCurrency = companyCurrencyRecord(db, record?.company_id ?? db?.settings?.current_company_id ?? 1);
-                  const sum = roundCurrency(value.reduce((acc, l) => acc + (Number(l?.[k]) || 0), 0), ownCurrency);
+                  // A computed column totals what its cells show, rounded in the currency the column displays.
+                  const totalCurrency = f.currency === 'document' ? documentCurrency(db, record) : companyCurrencyRecord(db, record?.company_id ?? db?.settings?.current_company_id ?? 1);
+                  const sum = roundCurrency(value.reduce((acc, l) => acc + (Number(f.compute && l ? f.compute(lineCellRec(l), db, record) : l?.[k]) || 0), 0), totalCurrency);
                   return <td key={k} className="num"><strong>{display(db, { ...f, currency: f.currency ?? 'company' }, sum, record)}</strong></td>;
                 }
                 return <td key={k}>{idx === 0 ? <strong>{t('Total')}</strong> : null}</td>;

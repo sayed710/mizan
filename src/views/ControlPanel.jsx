@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { models, viewsOf } from '../models/index.js';
-import { updateSettings } from '../orm.js';
+import { activeFilterGroups, updateSettings } from '../orm.js';
 import { commit, companiesOf, getDb } from '../store.js';
 import { t } from '../i18n.js';
 import { Icon, useDismiss } from '../ui.jsx';
@@ -19,12 +19,16 @@ function Facets({ model, search, setSearch, filters = null, listLabels = null, g
   const hasArchivedFilter = modelFilters.some((f) => f.id === 'archived' || f.label === 'Archived');
   const facets = [
     ...(search.rel ? [{ key: 'rel', icon: '⇢', label: `${t(search.rel.fieldLabel ?? fields[search.rel.field]?.label)}: ${search.rel.label}`, clear: { rel: null } }] : []),
-    ...(search.filters.length ? [{
-      key: 'f',
+    // One facet per group, as the filters combine (applyFilters): OR inside a group, AND between groups.
+    ...activeFilterGroups(filters ?? def?.filters ?? [], search.filters).map((ids) => ({
+      key: `f-${ids[0]}`,
       icon: <Icon name="filter" size={11} />,
-      label: search.filters.map((id) => filterLabel(model, id, filters)).join(` ${t('or')} `),
-      clear: { filters: [], ...(hasArchivedFilter ? { archived: false } : {}) },
-    }] : []),
+      label: ids.map((id) => filterLabel(model, id, filters)).join(` ${t('or')} `),
+      clear: {
+        filters: search.filters.filter((id) => !ids.includes(id)),
+        ...(modelFilters.some((f) => ids.includes(f.id) && (f.id === 'archived' || f.label === 'Archived')) ? { archived: false } : {}),
+      },
+    })),
     ...(search.archived && !search.filters.some((id) => modelFilters.find((f) => f.id === id && (f.id === 'archived' || f.label === 'Archived'))) ? [{
       key: 'a',
       icon: <Icon name="filter" size={11} />,

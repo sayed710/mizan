@@ -7,7 +7,7 @@ import { isPeriodicValuation, productProperty } from './productconfig-helpers.js
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { getForecast, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
-import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy } from './uom.js';
+import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
@@ -87,11 +87,11 @@ export function procure(db, order) {
 /** The unit a vendor pricelist line's minimum quantity and price are in: its own unit, else the product's purchase unit. */
 export const supplierUomId = (db, product, info) => info?.uom_id ?? product?.uom_po_id ?? stockUomId(db, product);
 
-/** A vendor pricelist line's minimum quantity, counted in `uomId`. */
-export const supplierMinQty = (db, product, info, uomId) => {
+/** A vendor pricelist line's minimum quantity, counted in `uomId` (`round`: up to that unit's step, as an order takes it). */
+export const supplierMinQty = (db, product, info, uomId, { round = false } = {}) => {
   const min = Number(info?.min_qty) || 0;
   const unit = supplierUomId(db, product, info);
-  return min && unit && uomId && unit !== uomId ? convert(db, min, unit, uomId, { round: false }) : min;
+  return min && unit && uomId && unit !== uomId ? convert(db, min, unit, uomId, { round }) : min;
 };
 
 /** Whether a vendor pricelist line can be read in `uomId`: its unit exists and is in the same category. */
@@ -106,24 +106,67 @@ export const supplierUnitFits = (db, product, info, uomId) => {
 /** Whether a vendor pricelist line is valid on `date`. */
 export const supplierValidOn = (info, date = today()) => (!info.date_start || info.date_start <= date) && (!info.date_end || info.date_end >= date);
 
+/** Odoo's _get_filtered_supplier company rule: a vendor line of the company, or one without a company (shared). */
+export const supplierInCompany = (s, companyId) => companyId == null || !s.company_id || s.company_id === companyId;
+
+/** Whether a record a vendor line links (vendor, product) still exists and is shared or of `companyId`. */
+const linkedIn = (db, model, id, companyId) => {
+  if (!id) return true;
+  const linked = read(db, model, id);
+  return Boolean(linked) && (!linked.company_id || linked.company_id === companyId);
+};
+
 /**
- * The vendor pricelist lines of a product that can serve an order on `date` counted in `uomId`: valid that day, in a
- * unit that converts. A line with a unit from another category, or a unit since deleted, cannot price the order and
- * sets no minimum for it.
+ * A product's vendor pricelist lines in `uomId` (default: its stock unit), whatever their dates. With `companyId`, that
+ * company's lines and the shared ones (Odoo's product_supplierinfo_comp_rule), except a shared line whose vendor or
+ * product belongs to another company or no longer exists. A line in a unit of another category, or in a unit since
+ * deleted, is left out: it can neither price an order nor set a minimum.
  */
-export const usableSuppliers = (db, product, uomId, { date = today(), partnerId = null, productId = product?.id } = {}) => search(db, 'product.supplierinfo')
-  .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && supplierValidOn(s, date) && supplierUnitFits(db, product, s, uomId));
+export const supplierLines = (db, productId, { partnerId = null, companyId = null, uomId = null } = {}) => {
+  const product = read(db, 'product', productId);
+  const unit = uomId ?? stockUomId(db, product);
+  return search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
+    && supplierUnitFits(db, product, s, unit) && supplierInCompany(s, companyId)
+    && (companyId == null || (linkedIn(db, 'res.partner', s.partner_id, companyId) && linkedIn(db, 'product', s.product_id, companyId))));
+};
+
+/** The vendor pricelist lines (supplierLines) that can serve an order on `date` counted in `uomId`. */
+export const usableSuppliers = (db, product, uomId, { date = today(), partnerId = null, productId = product?.id, companyId = null } = {}) => supplierLines(db, productId, { partnerId, companyId, uomId })
+  .filter((s) => supplierValidOn(s, date));
 
 /** `min` is reached by `qty`, allowing for the float noise a unit conversion leaves (35 cm is 0.35000000000000003 m). */
 export const reaches = (qty, min) => min <= qty || min - qty <= Number.EPSILON * Math.max(1, Math.abs(min), Math.abs(qty)) * 8;
 
-/** Best vendor pricelist line for a product: valid dates, min quantity, then sequence and price. */
-export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
+const orderUnitOf = (db, productId, uomId) => {
   const product = read(db, 'product', productId);
-  const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  const info = usableSuppliers(db, product, orderUnit, { date, partnerId, productId })
-    .filter((s) => reaches(qty, supplierMinQty(db, product, s, orderUnit)))
-    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
+  return uomId ?? product?.uom_po_id ?? stockUomId(db, product);
+};
+
+/**
+ * The vendor pricelist line that applies (usable on `date`, minimum reached, then sequence and price), without pricing
+ * it: a line in a currency without a rate is still found, so reading a vendor, its minimum or its lead days never fails.
+ * Agreement lines follow Odoo's purchase_requisition `_prepare_sellers`: with `requisitionId` (an order; null without an
+ * agreement) a line a blanket order created prices only that agreement's orders; without it (no order yet, e.g.
+ * replenishment) every line competes, and the caller links the new RFQ to the winning line's agreement. `accept` drops
+ * further lines (blanket orders that cannot serve the demand, see blanketCanServe).
+ */
+export function vendorLine(db, productId, { partnerId, qty = 1, date = today(), uomId = null, companyId = null, requisitionId, accept = null } = {}) {
+  const product = read(db, 'product', productId);
+  const orderUnit = orderUnitOf(db, productId, uomId);
+  return usableSuppliers(db, product, orderUnit, { date, partnerId, productId, companyId })
+    .filter((s) => (requisitionId === undefined || !s.purchase_requisition_id || s.purchase_requisition_id === requisitionId)
+      && reaches(qty, supplierMinQty(db, product, s, orderUnit)) && (!accept || accept(s)))
+    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0] ?? null;
+}
+
+/**
+ * Best vendor pricelist line for a product (vendorLine), priced in the order's unit and currency. The order company
+ * picks the vendor line too, so a quote's price and its lead time (sellerDatePlanned) come from the same line.
+ */
+export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null, requisitionId, accept = null } = {}) {
+  const product = read(db, 'product', productId);
+  const orderUnit = orderUnitOf(db, productId, uomId);
+  const info = vendorLine(db, productId, { partnerId, qty, date, uomId, companyId, requisitionId, accept });
   if (!info) return null;
   const targetCurrency = companyCurrencyRecord(db, companyId);
   const legacyCurrency = info.currency && search(db, 'res.currency').find((c) => c.name === info.currency);
@@ -132,7 +175,42 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
   const infoUnit = supplierUomId(db, product, info);
   const unitPrice = infoUnit && orderUnit ? convertPrice(db, info.price, infoUnit, orderUnit) : Number(info.price);
   const price = unitPrice / rateAt(db, sourceCurrency, date, companyId) * rateAt(db, currencyId, date, companyId);
-  return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id };
+  return { price, delay: Number(info.delay ?? 0), partner_id: info.partner_id, ...(info.purchase_requisition_id ? { requisition_id: info.purchase_requisition_id } : {}) };
+}
+
+/**
+ * Whether a blanket order's vendor price can serve a replenishment of `qty` of a product (in `uomId`; none: the stock
+ * unit) on `date`, together with `alongside`, the lines ({ qty, uom_id }) of that product already on the draft RFQ it
+ * would extend, which its confirmation counts too. Mizan rules, not Odoo's (Odoo 20 has neither the expiry job nor the remaining-quantity check on
+ * confirmation): the agreement must belong to `companyId`, must not be past its end date (blanketExpiryCheck closes it
+ * then), and must still have that much left, or confirming the RFQ would be refused. An agreement that has not started
+ * yet still serves, as in Odoo, whose agreement rows carry no dates (`_create_supplier_info`). The remaining quantity
+ * is counted as purchaseplus.js `remainingQty` does (which imports this module, so it cannot be reused here). A
+ * quantity in a unit the agreement line's unit cannot measure makes it decline instead of failing.
+ */
+export function blanketCanServe(db, requisitionId, productId, qty, { uomId = null, date = today(), companyId = null, alongside = [] } = {}) {
+  const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === requisitionId);
+  if (!r || r.type !== 'blanket' || r.state !== 'ongoing') return false;
+  if (companyId && (r.company_id ?? 1) !== companyId) return false;
+  if (r.date_end && r.date_end < date) return false;
+  const line = (r.line_ids ?? []).find((l) => !l.display_type && l.product_id === productId);
+  if (!line) return false;
+  const product = read(db, 'product', productId);
+  const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id ?? null;
+  const lineUnit = line.uom_id ?? stock;
+  const inLineUnit = (q, unit) => {
+    const from = unit ?? stock;
+    return from && lineUnit && from !== lineUnit ? convert(db, Number(q || 0), from, lineUnit, { round: false }) : Number(q || 0);
+  };
+  const orderedLines = search(db, 'purchase.order').filter((p) => p.requisition_id === r.id && p.state === 'purchase')
+    .flatMap((p) => p.order_line ?? []).filter((l) => l.product_id === productId);
+  // A quantity that cannot be put in the agreement line's unit (a unit edit moved it to another category) cannot be
+  // counted against the agreement: the blanket order declines the demand, so the caller tries the next vendor.
+  const counted = [{ uom_id: uomId }, ...orderedLines, ...alongside];
+  if (!counted.every((l) => unitsCompatible(db, l.uom_id ?? stock, lineUnit))) return false;
+  const ordered = orderedLines.reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
+  const pending = alongside.reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
+  return inLineUnit(qty, uomId) + pending <= Number(line.product_qty || 0) - ordered + 1e-9;
 }
 
 /**
