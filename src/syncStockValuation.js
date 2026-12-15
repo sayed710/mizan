@@ -1,6 +1,7 @@
 import { models } from './registry.js';
 import { read } from './orm.js';
 import { addDays, today } from './models/common.js';
+import { productProperty } from './models/productconfig-helpers.js';
 
 const MISMATCH = 'Stock valuation of transfer {1} does not match the server computation';
 const OPEN = ['draft', 'waiting', 'ready'];
@@ -67,9 +68,65 @@ function withStagedChecks(original, staged, ids) {
   return { ...original, records: { ...original.records, 'quality.check': merged } };
 }
 
+const PO_OUTPUTS = ['qty_delivered'];
+const PRODUCT_OUTPUTS = ['qty_available', 'qty_rented'];
+const BILLS = ['in_invoice', 'in_refund'];
+
+/** A purchase order as the client edited it, with the received quantities its validations added put back. */
+function poBeforeValidation(rec, before) {
+  const order_line = (rec.order_line ?? []).map((line, index) => {
+    const prior = before?.order_line?.[index];
+    const same = prior && prior.product_id === line.product_id;
+    return { ...line, ...Object.fromEntries(PO_OUTPUTS.map((key) => [key, same ? (prior[key] ?? 0) : 0])) };
+  });
+  return { ...rec, order_line, receipt_done: before?.receipt_done ?? false };
+}
+
 /**
- * Transfers completed in a synced diff are validated again on the server's own data, in the client's order and on
- * the client's date, and every valuation record the client sent must equal what the server computes.
+ * A product as the client edited it, with the stock its validations moved put back. A standard cost is an input
+ * the client may have changed; an average or FIFO cost is what receipts compute, so it stays as stored.
+ */
+function productBeforeValidation(staged, rec, before) {
+  const standard = (productProperty(staged, rec, 'property_cost_method') ?? 'standard') === 'standard';
+  const kept = Object.fromEntries(PRODUCT_OUTPUTS.filter((key) => key in before || key in rec).map((key) => [key, before[key]]));
+  return { ...rec, ...kept, cost: standard ? rec.cost : before.cost };
+}
+
+/**
+ * The server's data with the diff's non-valuation records the validations price from: purchase orders (price,
+ * currency, confirmation), product costing settings and standard cost, categories, currency rates and vendor bills.
+ * Records the validations themselves produce (layers, their entries, quants, lots, received quantities) are left
+ * out, so the replay computes them again and only those outputs are compared.
+ */
+function withStagedInputs(original, staged, changed) {
+  const layerIds = new Set((original.records['stock.valuation.layer'] ?? []).map((layer) => layer.id));
+  const valuationEntries = new Set((staged.records['stock.valuation.layer'] ?? []).filter((layer) => !layerIds.has(layer.id) && layer.move_id).map((layer) => layer.move_id));
+  const seeded = new Map();
+  const put = (model, rec) => seeded.set(model, [...(seeded.get(model) ?? []), rec]);
+  for (const [model, rec] of changed) {
+    const before = read(original, model, rec.id);
+    if (model === 'purchase.order') put(model, poBeforeValidation(rec, before));
+    else if (model === 'product' && before) put(model, productBeforeValidation(staged, rec, before));
+    else if (model === 'account.move' && BILLS.includes(rec.move_type) && !valuationEntries.has(rec.id)) put(model, rec);
+    else if (model === 'product.category' || model === 'res.currency.rate') put(model, rec);
+  }
+  if (!seeded.size) return original;
+  const records = { ...original.records };
+  const seq = { ...original.seq };
+  for (const [model, list] of seeded) {
+    const byId = new Map(list.map((rec) => [rec.id, rec]));
+    const current = records[model] ?? [];
+    const known = new Set(current.map((rec) => rec.id));
+    records[model] = [...current.map((rec) => byId.get(rec.id) ?? rec), ...list.filter((rec) => !known.has(rec.id))].sort((a, b) => a.id - b.id);
+    // Records the replay creates must not take the ids of the client's new records.
+    seq[model] = Math.max(seq[model] ?? 0, ...records[model].map((rec) => Number(rec.id) || 0));
+  }
+  return { ...original, records, seq };
+}
+
+/**
+ * Transfers completed in a synced diff are validated again on the server's own data, seeded with the diff's pricing inputs,
+ * in the client's order and on the client's date, and every valuation record the client sent must equal what the server computes.
  * Returns an error message, or null.
  */
 export function syncedStockValuationError(original, staged, changed) {
@@ -88,7 +145,7 @@ export function syncedStockValuationError(original, staged, changed) {
   const mismatch = (rec) => MISMATCH.replace('{1}', rec.name || String(rec.id));
   const ids = new Set(pickings.map((rec) => rec.id));
   const server = today();
-  let replay = withStagedChecks(original, staged, ids);
+  let replay = withStagedChecks(withStagedInputs(original, staged, changed), staged, ids);
   for (const rec of pickings) {
     const date = rec.date_done || server;
     // The client's date counts only within a day of the server's, which covers time zones and nothing more.
