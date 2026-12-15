@@ -4930,6 +4930,12 @@ const ar = {
   'stock variation': 'تغير المخزون',
   'stock expense': 'مصروف المخزون',
   'the valuation account': 'حساب التقييم',
+  // Inventory valuation package 1: location loss accounts.
+  'stock valuation': 'تقييم المخزون',
+  'the location': 'الموقع',
+  'Expense account used to re-qualify products removed from stock and sent to this location': 'حساب المصروف المستخدم لإعادة تصنيف المنتجات المسحوبة من المخزون والمرسلة إلى هذا الموقع',
+  'Select an account that is not receivable, payable, cash or credit card': 'اختر حساباً ليس من المدينين أو الدائنين أو النقدية أو بطاقات الائتمان',
+  'The stock valuation account belongs to another company': 'حساب تقييم المخزون يتبع شركة أخرى',
   'Partner Name': 'اسم الشريك',
   'Transaction Details': 'تفاصيل المعاملة',
   'Foreign Currency': 'العملة الأجنبية',

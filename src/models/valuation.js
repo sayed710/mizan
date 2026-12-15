@@ -14,6 +14,18 @@ export { stockAccount } from './stock-accounts.js';
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 export { isPeriodicValuation } from './productconfig-helpers.js';
 
+// Cost writes made by valuation itself (receipts, return cancellations, landed costs, revaluations) follow the
+// stock value already; only an edit of the cost from outside revalues the stock (Odoo's disable_auto_revaluation).
+let systemCostWrites = 0;
+function writeCost(db, productId, cost) {
+  systemCostWrites += 1;
+  try {
+    return write(db, 'product', productId, { cost });
+  } finally {
+    systemCostWrites -= 1;
+  }
+}
+
 const layers = (db, id, company = companyOf(db)) => (db.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === id && (company === 'all' || (l.company_id ?? 1) === company));
 const quantity = (ls) => ls.reduce((s, l) => s + l.quantity, 0);
 const valueOf = (ls) => round(ls.reduce((s, l) => s + l.value, 0));
@@ -119,6 +131,21 @@ export function returnSourceLayers(db, layer, sourceDb = db) {
     && !(layer.so_line != null && source.so_line != null && layer.so_line !== source.so_line));
 }
 
+/**
+ * Odoo's location accounts (`stock.location.valuation_account_id`, stock_account stock_move.py
+ * `_get_account_move_line_vals`): goods leaving a location with an account are credited to it, else goods
+ * arriving at one are debited to it, as the counterpart of the stock valuation account. Scrap and inventory-loss
+ * locations use it as their loss account. Without one, the usual counterpart applies.
+ */
+function locationCounterpart(db, picking, company) {
+  if (!picking) return null;
+  for (const id of [picking.location_id, picking.location_dest_id]) {
+    const location = id && read(db, 'stock.location', id);
+    if (location?.valuation_account_id) return configuredAccount(db, location.valuation_account_id, company, 'stock valuation', location.name || 'the location');
+  }
+  return null;
+}
+
 export function postValuation(db, layerId, counterpartRole) {
   const l = read(db, 'stock.valuation.layer', layerId);
   if (!l) throw new Error('Valuation layer not found');
@@ -148,6 +175,7 @@ export function postValuation(db, layerId, counterpartRole) {
   let counterpart = l.counterpart;
   if (angloSaxon && !returnAccounts.size) counterpart = stockAccount(db, p, 'output', compId);
   if (returnAccounts.size) counterpart = returnAccounts.keys().next().value;
+  if (!counterpart && !angloSaxon) counterpart = locationCounterpart(db, picking, compId);
   if (!counterpart && !counterpartRole) {
     if (l.kind === 'adjustment' && valuationAcc?.account_stock_expense_id) {
       counterpart = configuredAccount(db, valuationAcc.account_stock_expense_id, compId, 'stock expense', valuationAcc.name || valuationAcc.code || 'the valuation account');
@@ -240,9 +268,7 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   const cost = standard ? Number(p.cost) || 0 : effectiveUnitCost;
   const value = round(qty * cost);
   const onHand = stockQuantity(next, p, compId);
-  if (!standard) next = write(next, 'product', productId, {
-    cost: method === 'average' ? (valueOf(layers(next, productId, compId)) + value) / (onHand + qty) : effectiveUnitCost,
-  });
+  if (!standard) next = writeCost(next, productId, method === 'average' ? (valueOf(layers(next, productId, compId)) + value) / (onHand + qty) : effectiveUnitCost);
   next = moveStock(next, [{ ...stockLine, product_id: productId, qty, company_id: compId }], 1);
   return addLayer(next, { product_id: productId, date, reference, description: reference || 'Receipt',
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
@@ -304,7 +330,7 @@ export function reverseReceipt(db, layerId, { reference = '', company_id } = {})
   next = moveStock(next, [{ product_id: p.id, qty: l.quantity, company_id: company }], -1);
   if (costMethod(next, p.id) === 'average') {
     const qty = stockQuantity(next, product(next, p.id), company);
-    if (qty > 1e-8) next = write(next, 'product', p.id, { cost: round(valueOf(layers(next, p.id, company)) - l.value) / qty });
+    if (qty > 1e-8) next = writeCost(next, p.id, round(valueOf(layers(next, p.id, company)) - l.value) / qty);
   }
   let move_id;
   if (l.move_id) {
@@ -344,18 +370,19 @@ export function capitalizeStock(db, productId, amount, { date = today(), referen
   for (const [i, l] of remaining.entries()) {
     next = write(next, 'stock.valuation.layer', l.id, { remaining_value: round(l.remaining_value + shares[i]) });
   }
-  next = write(next, 'product', p.id, { cost: round((Number(p.cost) || 0) + amount / onHand) });
+  next = writeCost(next, p.id, round((Number(p.cost) || 0) + amount / onHand));
   return create(next, 'stock.valuation.layer', { product_id: p.id, company_id: compId, date, reference, description: reference,
     quantity: 0, value: amount, unit_cost: 0, kind: 'landed', move_id: moveId }).db;
 }
 
 /** Set on-hand value to quantity times the new cost without rewriting historical layer values. */
-export function revalue(db, productId, newUnitCost, { date = today() } = {}) {
+export function revalue(db, productId, newUnitCost, { date = today(), company_id, description = 'Stock revaluation' } = {}) {
   nonnegative(newUnitCost, 'Unit cost');
-  let next = prepare(db, productId, date);
-  const qty = stockQuantity(next, product(next, productId));
+  const company = company_id ?? companyOf(db);
+  let next = prepare(db, productId, date, company);
+  const qty = stockQuantity(next, product(next, productId), company);
   const target = round(qty * newUnitCost);
-  const ls = layers(next, productId);
+  const ls = layers(next, productId, company);
   const remaining = ls.filter((l) => l.remaining_qty > 0);
   const oldValue = remaining.reduce((s, l) => s + l.remaining_value, 0);
   let allocated = 0;
@@ -367,10 +394,142 @@ export function revalue(db, productId, newUnitCost, { date = today() } = {}) {
     allocated += value;
     next = write(next, 'stock.valuation.layer', l.id, { remaining_value: value });
   }
-  next = write(next, 'product', productId, { cost: newUnitCost });
+  next = writeCost(next, productId, newUnitCost);
   return addLayer(next, { product_id: productId, date, quantity: 0, unit_cost: newUnitCost,
-    value: round(target - valueOf(ls)), description: 'Stock revaluation', kind: 'revaluation' });
+    value: round(target - valueOf(ls)), description, kind: 'revaluation', company_id: company });
 }
+
+/** Companies whose stock of a product is valued: its own company, or every company for a shared product. */
+function valuedCompanyIds(db, p) {
+  const ids = (db.records['res.company'] ?? []).map((company) => company.id);
+  if (p.company_id) return [p.company_id];
+  return ids.length ? ids : [1];
+}
+
+/** The same database with a product's cost replaced in place, without the write hooks. */
+const withStoredCost = (db, productId, cost) => ({ ...db, records: { ...db.records, product: db.records.product.map((p) => (p.id === productId ? { ...p, cost } : p)) } });
+
+/**
+ * Odoo's `_change_standard_price`: editing the cost of a standard or average-cost product revalues the stock on
+ * hand to quantity times the new cost, posted as a revaluation. FIFO stock keeps its layer values. Stock without
+ * layers is first opened at the cost it had before the edit, so only the change is revalued. Mizan keeps one
+ * cost for a product shared by several companies, so the stock of each company that holds it is revalued.
+ */
+export function revalueCostChange(db, before, after, { date = today() } = {}) {
+  if (systemCostWrites || !before || after?.type !== 'goods') return db;
+  const oldCost = Number(before.cost) || 0;
+  const cost = Number(after.cost) || 0;
+  if (oldCost === cost || costMethod(db, after.id) === 'fifo') return db;
+  let next = db;
+  for (const company of valuedCompanyIds(db, after)) {
+    const qty = stockQuantity(next, product(next, after.id), company);
+    if (!(qty > 1e-8)) continue;
+    const ls = layers(next, after.id, company);
+    if (ls.length) {
+      // A cost that already matches the stock value (a landed cost spread on average cost) is not an edit to revalue.
+      const remaining = ls.reduce((sum, l) => sum + (Number(l.remaining_value) || 0), 0);
+      if (Math.abs(round(qty * cost) - remaining) <= qty * 0.005 + 0.005) continue;
+    } else {
+      next = withStoredCost(prepare(withStoredCost(next, after.id, oldCost), after.id, date, company), after.id, cost);
+    }
+    next = revalue(next, after.id, cost, { date, company_id: company, description: `Cost update from ${oldCost} to ${cost}` });
+  }
+  return next;
+}
+
+/** Layers of one company in the order they happened. */
+const history = (db, productId, company) => layers(db, productId, company).slice().sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+
+/** Average cost replayed over the whole layer history: the stock value it leaves on hand. */
+function replayAverage(ls) {
+  let qty = 0;
+  let value = 0;
+  for (const l of ls) {
+    const q = Number(l.quantity) || 0;
+    if (q > 0) { qty += q; value += Number(l.value) || 0; } else if (q < 0) {
+      value -= qty > 1e-8 ? value * Math.min(-q, qty) / qty : 0;
+      qty += q;
+      if (qty <= 1e-8) { qty = Math.max(qty, 0); value = qty ? value : 0; }
+    } else value += Number(l.value) || 0;
+  }
+  return value;
+}
+
+/** FIFO replayed over the whole layer history: the receipts still on hand, with their quantity and value. */
+function replayFifo(ls) {
+  let queue = [];
+  const spread = (amount) => {
+    const total = queue.reduce((sum, item) => sum + item.qty, 0);
+    if (total > 1e-8) for (const item of queue) item.value += amount * item.qty / total;
+  };
+  for (const l of ls) {
+    const q = Number(l.quantity) || 0;
+    if (q > 0) queue.push({ id: l.id, qty: q, value: Number(l.value) || 0 });
+    else if (q === 0) spread(Number(l.value) || 0);
+    else {
+      // A cancelled receipt removes that receipt, not the oldest one.
+      const own = l.reversed_layer_id ? queue.findIndex((item) => item.id === l.reversed_layer_id) : -1;
+      if (own >= 0) { queue.splice(own, 1); continue; }
+      let left = -q;
+      while (left > 1e-8 && queue.length) {
+        const head = queue[0];
+        const take = Math.min(left, head.qty);
+        head.value -= take >= head.qty - 1e-8 ? head.value : head.value * take / head.qty;
+        head.qty -= take;
+        left -= take;
+        if (head.qty <= 1e-8) queue = queue.slice(1);
+      }
+    }
+  }
+  return queue;
+}
+
+/**
+ * Odoo's `_correct_inventory_valuation` and `_update_standard_price` after a costing method change: the stock on
+ * hand is valued again with the new method (average and FIFO replayed over the product's layer history, standard
+ * at the standard price) and the product cost follows. Posted history is not rewritten: the difference is posted
+ * once, on the change date, as a revaluation.
+ */
+export function correctCostMethodChange(db, productId, fromMethod, { date = today() } = {}) {
+  const to = costMethod(db, productId);
+  if (to === fromMethod) return db;
+  let next = db;
+  for (const company of valuedCompanyIds(db, product(db, productId))) {
+    const p = product(next, productId);
+    if (!(stockQuantity(next, p, company) > 1e-8)) continue;
+    next = prepare(next, productId, date, company);
+    const ls = history(next, productId, company);
+    const onHand = ls.filter((l) => l.remaining_qty > 1e-8);
+    const qty = onHand.reduce((sum, l) => sum + l.remaining_qty, 0);
+    const current = round(onHand.reduce((sum, l) => sum + (Number(l.remaining_value) || 0), 0));
+    if (!(qty > 1e-8)) continue;
+    let plan;
+    if (to === 'fifo') {
+      const queue = replayFifo(ls);
+      const weights = queue.some((item) => item.value > 0) ? queue.map((item) => Math.max(item.value, 0)) : queue.map((item) => item.qty);
+      const shares = allocateCents(round(queue.reduce((sum, item) => sum + item.value, 0)), weights);
+      plan = new Map(queue.map((item, i) => [item.id, { remaining_qty: item.qty, remaining_value: shares[i] }]));
+    } else {
+      const total = round(to === 'standard' ? qty * (fromMethod === 'fifo' ? current / qty : Number(p.cost) || 0) : replayAverage(ls));
+      const shares = allocateCents(total, onHand.map((l) => l.remaining_qty));
+      plan = new Map(onHand.map((l, i) => [l.id, { remaining_qty: l.remaining_qty, remaining_value: shares[i] }]));
+    }
+    const target = round([...plan.values()].reduce((sum, item) => sum + item.remaining_value, 0));
+    for (const l of ls) {
+      const want = plan.get(l.id) ?? { remaining_qty: 0, remaining_value: 0 };
+      if (Math.abs(want.remaining_qty - l.remaining_qty) > 1e-8 || round(want.remaining_value - l.remaining_value) !== 0) next = write(next, 'stock.valuation.layer', l.id, want);
+    }
+    const cost = to === 'standard' ? (fromMethod === 'fifo' ? current / qty : Number(p.cost) || 0) : target / qty;
+    next = writeCost(next, productId, cost);
+    const change = round(target - valueOf(ls));
+    if (change) {
+      next = addLayer(next, { product_id: productId, date, quantity: 0, unit_cost: cost, value: change,
+        description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company });
+    }
+  }
+  return next;
+}
+
 
 function descendantIds(db, model, rootIds) {
   const ids = new Set((Array.isArray(rootIds) ? rootIds : [rootIds]).map(Number).filter(Boolean));
