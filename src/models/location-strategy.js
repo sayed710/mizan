@@ -18,7 +18,10 @@ export const REMOVAL_STRATEGIES = [
 ];
 
 /** `removal_strategy_id` as Odoo declares it on locations and (as "Force Removal Strategy") on product categories. */
-export const removalStrategyField = (label = 'Removal Strategy') => ({ type: 'many2one', relation: 'product.removal', label, help: HELP });
+export const removalStrategyField = (label = 'Removal Strategy') => ({
+  type: 'many2one', relation: 'product.removal', label, help: HELP,
+  domain: (r) => ['fifo', 'lifo', 'fefo'].includes(r.method),
+});
 
 export const removalStrategyModels = {
   // Master data, not editable: each method needs code. Records carry the active company so every company sees them.
@@ -37,21 +40,23 @@ export const removalStrategyModels = {
 };
 
 const methodOf = (id) => REMOVAL_STRATEGIES.find((r) => r.id === Number(id))?.method ?? null;
+const SUPPORTED_METHODS = new Set(['fifo', 'lifo', 'fefo']);
+const normalizeMethod = (method) => (SUPPORTED_METHODS.has(method) ? method : 'fifo');
 
 /**
  * The removal method for a product taken from a location (Odoo stock.quant._get_removal_strategy): the category's
- * forced strategy, else the nearest strategy up the location's parents, else FIFO. A category stored before
- * `removal_strategy_id` existed may still hold the legacy `removal_strategy` selection; it counts as the forced one.
+ * forced strategy, else the nearest strategy up the location's parents, else FIFO. Unsupported strategies
+ * (closest, least_packages) on legacy records fall back to FIFO.
  */
 export function removalStrategy(db, productId, locationId) {
   const category = read(db, 'product.category', read(db, 'product', productId)?.categ_id);
-  const forced = methodOf(category?.removal_strategy_id) ?? category?.removal_strategy ?? null;
-  if (forced) return forced;
+  const forced = methodOf(category?.removal_strategy_id);
+  if (forced) return normalizeMethod(forced);
   const seen = new Set();
   for (let loc = read(db, 'stock.location', locationId); loc && !seen.has(loc.id); loc = read(db, 'stock.location', loc.parent_id)) {
     seen.add(loc.id);
     const method = methodOf(loc.removal_strategy_id);
-    if (method) return method;
+    if (method) return normalizeMethod(method);
   }
   return 'fifo';
 }
@@ -68,12 +73,10 @@ export function quantRemovalDate(db, quant) {
 
 // Odoo orders by in_date; Mizan quants have no in_date yet, so the quant id (creation order) stands in.
 const byIn = (a, b) => ((a.in_date ?? '') < (b.in_date ?? '') ? -1 : (a.in_date ?? '') > (b.in_date ?? '') ? 1 : a.id - b.id);
-const completeName = (db, id) => read(db, 'stock.location', id)?.complete_name ?? read(db, 'stock.location', id)?.name ?? '';
 
 /**
- * Quants in the order the strategy takes them (Odoo _get_removal_strategy_order and _gather): FIFO and Least
- * Packages by incoming date, LIFO the reverse, FEFO by removal date then incoming date, Closest by location name.
- * Quants with a lot come first, as in Odoo. Least Packages needs quants in packages; without them it is FIFO.
+ * Quants in the order the strategy takes them (Odoo _get_removal_strategy_order and _gather): FIFO by incoming date,
+ * LIFO the reverse, FEFO by removal date then incoming date. Quants with a lot come first, as in Odoo.
  */
 export function removalOrder(db, productId, locationId, quants) {
   const method = removalStrategy(db, productId, locationId);
@@ -87,8 +90,6 @@ export function removalOrder(db, productId, locationId, quants) {
       if (!x !== !y) return x ? -1 : 1;
       return byIn(a, b);
     });
-  } else if (method === 'closest') {
-    sorted = [...quants].sort((a, b) => completeName(db, a.location_id).localeCompare(completeName(db, b.location_id)) || b.id - a.id);
   } else sorted = [...quants].sort(byIn);
   return sorted.sort((a, b) => Number(!a.lot_id) - Number(!b.lot_id));
 }

@@ -8,6 +8,7 @@ import { ensureMainWarehouse, ensureWarehouseLocations, planTransfers } from './
 import { quantReservationMap } from './models/picking.js';
 import { removalStrategy } from './models/location-strategy.js';
 import { applyDiff, diffDb } from './sync.js';
+import { migrate } from './migrations.js';
 import { addDays, today } from './models/common.js';
 
 const wh = (db) => search(db, 'stock.warehouse').find((w) => w.code === 'WH');
@@ -115,8 +116,9 @@ test('removal strategies order reservation: FIFO by default, LIFO, FEFO, closest
   const inherited = write(db, 'stock.location', root, { removal_strategy_id: removal(db, 'fefo') });
   assert.equal(removalStrategy(inherited, product, w.lot_stock_id), 'fefo');
   assert.deepEqual(held(inherited, product), { A: 1, B: 3, C: 0 });
+  // Closest Location is disabled without bin quants and falls back to FIFO on old records.
   const closest = write(db, 'stock.location', w.lot_stock_id, { removal_strategy_id: removal(db, 'closest') });
-  assert.deepEqual(held(closest, product), { A: 0, B: 1, C: 3 });
+  assert.deepEqual(held(closest, product), { A: 3, B: 1, C: 0 });
   // The category's forced strategy wins over the location's.
   const category = create(lifo, 'product.category', { name: 'Perishables', removal_strategy_id: removal(db, 'fefo') });
   const forced = write(category.db, 'product', product, { categ_id: category.id });
@@ -145,12 +147,18 @@ test('FEFO uses the lot removal date, falls back to the expiration date, and is 
   assert.equal(read(done, 'stock.lot', lots.A).qty, 2);
 });
 
-test('a category stored with the legacy removal strategy selection still forces it', () => {
+test('a category stored with the legacy removal strategy selection is migrated and can be cleared to inherit', () => {
   const { db, w, product } = stocked();
   const category = create(db, 'product.category', { name: 'Legacy LIFO', removal_strategy: 'lifo' });
-  const next = write(category.db, 'product', product, { categ_id: category.id });
+  const withProd = write(write(category.db, 'product', product, { categ_id: category.id }), 'stock.location', w.lot_stock_id, { removal_strategy_id: removal(db, 'fefo') });
+  const next = migrate({ ...withProd, schema_version: 111 });
+  assert.equal(read(next, 'product.category', category.id).removal_strategy_id, 2);
+  assert.equal(read(next, 'product.category', category.id).removal_strategy, undefined);
   assert.equal(removalStrategy(next, product, w.lot_stock_id), 'lifo');
   assert.deepEqual(held(next, product), { A: 0, B: 1, C: 3 });
+  const cleared = write(next, 'product.category', category.id, { removal_strategy_id: null });
+  assert.equal(removalStrategy(cleared, product, w.lot_stock_id), 'fefo');
+  assert.deepEqual(held(cleared, product), { A: 1, B: 3, C: 0 });
   assert.ok(models['product.category'].form.tabs.find((t) => t.label === 'Inventory').fields.includes('removal_strategy_id'));
 });
 

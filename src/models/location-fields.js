@@ -4,6 +4,9 @@
 import { write } from '../orm.js';
 import { valuationChangeModels } from './valuation-changes.js';
 import { removalStrategyField, removalStrategyModels } from './location-strategy.js';
+import { locationWarehouseId } from './stock-location.js';
+
+export { locationWarehouseId };
 
 const USAGE_HELP = '* Vendor: Virtual location representing the source location for products coming from your vendors'
   + '\n* Virtual: Virtual location used to create a hierarchical structure for your warehouse by aggregating its child locations. Can\'t directly contain products'
@@ -36,62 +39,55 @@ export function locationCompleteName(db, loc, seen = new Set()) {
   return !prefix || String(loc.name ?? '').startsWith(`${prefix}/`) ? (loc.name ?? '') : `${prefix}/${loc.name ?? ''}`;
 }
 
-/** Descendants of a location (itself included). */
-function descendants(db, id) {
+/** Descendants of a location within `company` (itself included). */
+function companyDescendants(db, id, company) {
   const ids = new Set([id]);
   let size;
   do {
     size = ids.size;
-    for (const l of locations(db)) if (ids.has(l.parent_id)) ids.add(l.id);
+    for (const l of locations(db)) {
+      if ((l.company_id ?? 1) === company && ids.has(l.parent_id)) ids.add(l.id);
+    }
   } while (ids.size !== size);
   return ids;
-}
-
-/** Warehouse whose locations contain this one: its stock location's parent (the warehouse view) or one of its locations. */
-export function locationWarehouseId(db, loc) {
-  if (!loc) return null;
-  const chain = new Set([loc.id, ...ancestors(db, loc).map((l) => l.id)]);
-  for (const wh of db.records['stock.warehouse'] ?? []) {
-    const root = byId(db, wh.lot_stock_id)?.parent_id;
-    const own = [root, wh.lot_stock_id, wh.wh_input_stock_loc_id, wh.wh_qc_stock_loc_id, wh.wh_pack_stock_loc_id, wh.wh_output_stock_loc_id].filter(Boolean);
-    if (own.some((id) => chain.has(id))) return wh.id;
-  }
-  return null;
 }
 
 const hasStock = (db, ids) => (db.records['stock.quant'] ?? []).some((q) => ids.has(q.location_id) && Math.abs(Number(q.quantity) || 0) > 1e-8);
 
 function locationGuard(db, before, r) {
   if (before && (before.company_id ?? 1) !== (r.company_id ?? 1)) return 'Changing the company of this record is forbidden at this point, you should rather archive it and create a new one.';
+  const company = r.company_id ?? 1;
   const parent = r.parent_id ? byId(db, r.parent_id) : null;
   if (r.parent_id && (parent?.id === r.id || (parent && ancestors(db, parent).some((l) => l.id === r.id)))) return 'Location hierarchy cannot contain a cycle';
   // Mizan stamps every location with a company, so a virtual (view) parent may group the locations of several companies.
-  if (parent && parent.usage !== 'view' && (parent.company_id ?? 1) !== (r.company_id ?? 1)) return 'Select a parent location in the same company';
+  if (parent && parent.usage !== 'view' && (parent.company_id ?? 1) !== company) return 'Select a parent location in the same company';
   if (before && before.usage !== r.usage && hasStock(db, new Set([r.id]))) {
     return r.usage === 'view' ? "This location's usage cannot be changed to view as it contains products." : "Internal locations having stock can't be converted";
   }
   if (before && before.active !== false && r.active === false) {
-    const wh = (db.records['stock.warehouse'] ?? []).find((w) => w.active !== false && (w.lot_stock_id === r.id || byId(db, w.lot_stock_id)?.parent_id === r.id));
+    const wh = (db.records['stock.warehouse'] ?? []).find((w) => (w.company_id ?? 1) === company && w.active !== false && (w.lot_stock_id === r.id || byId(db, w.lot_stock_id)?.parent_id === r.id));
     if (wh) return `You cannot archive location ${r.name} because it is used by warehouse ${wh.name}`;
-    const internal = new Set([...descendants(db, r.id)].filter((id) => byId(db, id)?.usage === 'internal' || id === r.id));
+    const scoped = companyDescendants(db, r.id, company);
+    const internal = new Set([...scoped].filter((id) => byId(db, id)?.usage === 'internal' || id === r.id));
     if (hasStock(db, internal)) return `You can't disable locations ${r.name} because they still contain products.`;
   }
-  if (r.barcode && locations(db).some((l) => l.id !== r.id && l.barcode === r.barcode && (l.company_id ?? 1) === (r.company_id ?? 1))) return 'The barcode for a location must be unique per company!';
+  if (r.barcode && locations(db).some((l) => l.id !== r.id && l.barcode === r.barcode && (l.company_id ?? 1) === company)) return 'The barcode for a location must be unique per company!';
   if (r.replenish_location) {
-    const family = new Set([...descendants(db, r.id), ...ancestors(db, r).map((l) => l.id)]);
-    const other = locations(db).find((l) => l.id !== r.id && l.replenish_location && l.usage === 'internal' && family.has(l.id));
+    const family = new Set([...companyDescendants(db, r.id, company), ...ancestors(db, r).filter((l) => (l.company_id ?? 1) === company).map((l) => l.id)]);
+    const other = locations(db).find((l) => l.id !== r.id && (l.company_id ?? 1) === company && l.replenish_location && l.usage === 'internal' && family.has(l.id));
     if (other) return `Another parent/sub replenish location ${other.name} exists, if you wish to change it, uncheck it first`;
   }
   return null;
 }
 
-/** Archiving or restoring a location does the same to the locations under it (Odoo stock.location.write). */
+/** Archiving or restoring a location cascades only to its own company's descendants (shared view parents leave other companies alone). */
 function cascadeActive(db, after, before) {
   if (!before || (before.active !== false) === (after.active !== false)) return db;
+  const company = after.company_id ?? 1;
   let next = db;
-  for (const id of descendants(db, after.id)) {
+  for (const id of companyDescendants(db, after.id, company)) {
     const child = byId(next, id);
-    if (id !== after.id && child && (child.active !== false) !== (after.active !== false)) next = write(next, 'stock.location', id, { active: after.active !== false });
+    if (id !== after.id && child && (child.company_id ?? 1) === company && (child.active !== false) !== (after.active !== false)) next = write(next, 'stock.location', id, { active: after.active !== false });
   }
   return next;
 }
@@ -140,7 +136,7 @@ export const locationFieldModels = {
       ...base,
       fields: {
         ...base.fields,
-        // Stored before removal_strategy_id existed; still read as the forced strategy when the new field is empty.
+        // Legacy selection migrated to removal_strategy_id by migration 112.
         removal_strategy: { ...base.fields.removal_strategy, hidden: true },
         removal_strategy_id: { ...removalStrategyField('Force Removal Strategy'), help: 'Set a specific removal strategy that will be used regardless of the source location for this product category.' },
       },

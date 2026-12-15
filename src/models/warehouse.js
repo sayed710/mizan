@@ -5,9 +5,11 @@ import { reservePicking, validatePicking } from './picking.js';
 import { canValidatePicking } from './qualityplus.js';
 import { locationStock, routeAction } from './routes.js';
 import { lineToStockQty } from './uom.js';
-import { pad } from './common.js';
+import { checkLotPermission, checkTrackedLine } from './logistics.js';
 import { transferQuants } from './quant.js';
-import { externalLocationId } from './stock-location.js';
+import { effectivePickingType, externalLocationId, mainWarehouse, nextPickingName } from './stock-location.js';
+
+export { mainWarehouse };
 
 const locations = [
   ['lot_stock_id', 'Stock'], ['wh_input_stock_loc_id', 'Input'],
@@ -51,11 +53,6 @@ export function ensureWarehouseLocations(db, warehouseId) {
   // Partner locations first: the warehouse operation types created on this write take them as default locations.
   next = ensureExternalLocations(next, company);
   return Object.keys(vals).length ? write(next, 'stock.warehouse', wh.id, vals) : next;
-}
-
-export function mainWarehouse(db, company = 1) {
-  const eligible = warehouses(db).filter((w) => (w.company_id ?? 1) === company && w.active !== false);
-  return eligible.find((w) => w.code === 'WH') ?? eligible[0];
 }
 
 /** Ensure the main warehouse and its locations exist without changing legacy stock. */
@@ -113,12 +110,19 @@ function createChain(db, specs, vals, predecessor = null) {
   let next = db;
   let previous = predecessor;
   for (const spec of specs) {
+    const type = effectivePickingType(next, { ...vals, ...spec });
+    const fallbackPrefix = `${warehouse(next, spec.warehouse_id).code}/${spec.picking_type === 'internal' ? 'INT' : spec.picking_type === 'incoming' ? 'IN' : 'OUT'}/`;
+    const prefix = type?.sequence_code?.trim() ? type.sequence_code : fallbackPrefix;
     const res = create(next, 'stock.picking', { ...vals, ...spec, warehouse_route: true,
-      name: `${warehouse(next, spec.warehouse_id).code}/${spec.picking_type === 'internal' ? 'INT' : spec.picking_type === 'incoming' ? 'IN' : 'OUT'}/${pad((next.seq['stock.picking'] ?? 0) + 1)}`,
-      state: previous ? 'waiting' : 'ready', move_orig_picking_id: previous,
+      name: nextPickingName(next, prefix),
+      state: previous || ['outgoing', 'internal'].includes(spec.picking_type) ? 'waiting' : 'ready', move_orig_picking_id: previous,
     });
-    // A first-step delivery is ready only when its stock is free; otherwise it waits for availability.
-    next = !previous && ['outgoing', 'internal'].includes(spec.picking_type) ? reservePicking(res.db, read(res.db, 'stock.picking', res.id)) : res.db;
+    const created = read(res.db, 'stock.picking', res.id);
+    const method = effectivePickingType(res.db, created)?.reservation_method ?? 'at_confirm';
+    // A first-step delivery reserves at confirmation only when its operation type's policy is `at_confirm`.
+    next = !previous && ['outgoing', 'internal'].includes(spec.picking_type) && method === 'at_confirm'
+      ? reservePicking(res.db, created)
+      : res.db;
     previous = res.id;
   }
   return next;
@@ -150,8 +154,10 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
   if (id && (warehouse(db, id).company_id ?? 1) !== company) throw new Error('Select a warehouse in the order company');
   const vals = { partner_id, origin, carrier_id, ...(scheduled_date ? { scheduled_date } : {}), ...(order?.company_id || company !== 1 ? { company_id: company } : {}), ...link };
   if (!id) {
-    const res = create(db, 'stock.picking', { ...vals, picking_type: type, move_ids: moves, state: 'ready' });
-    return type === 'outgoing' ? reservePicking(res.db, read(res.db, 'stock.picking', res.id)) : res.db;
+    const res = create(db, 'stock.picking', { ...vals, picking_type: type, move_ids: moves, state: type === 'outgoing' ? 'waiting' : 'ready' });
+    const created = read(res.db, 'stock.picking', res.id);
+    const method = effectivePickingType(res.db, created)?.reservation_method ?? 'at_confirm';
+    return type === 'outgoing' && method === 'at_confirm' ? reservePicking(res.db, created) : res.db;
   }
   const next = ensureWarehouseLocations(db, id);
   return createChain(next, planTransfers(next, id, type, moves), vals);
@@ -185,7 +191,21 @@ export function validateWarehousePicking(db, picking, options = {}) {
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   const baseValidate = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
   let next = r.picking_type === 'internal'
-    ? validatePicking(db, r, { ...(options.date ? { date: options.date } : {}), apply: (d, p) => transferQuants(d, p) }).db
+    ? validatePicking(db, r, {
+      ...(options.date ? { date: options.date } : {}),
+      ...(options.backorder !== undefined ? { backorder: options.backorder } : {}),
+      apply: (d, p) => {
+        const company = p.company_id ?? getActiveCompany() ?? 1;
+        for (const m of p.move_ids ?? []) {
+          const product = read(d, 'product', m.product_id);
+          checkTrackedLine(product, m);
+          if (!product?.tracking || product.tracking === 'none') continue;
+          const lot = (d.records['stock.lot'] ?? []).find((l) => l.product_id === product.id && l.name === m.lot_name && (l.company_id ?? 1) === company) ?? null;
+          checkLotPermission(d, p, lot, 0);
+        }
+        return transferQuants(d, p);
+      },
+    }).db
     : baseValidate.run(db, r, undefined, options).db;
   const done = read(next, 'stock.picking', r.id).move_ids;
   // A later step keeps its own move dates (a reschedule of that step included): Odoo splits only the validated move, whose
@@ -216,7 +236,9 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
     const move_ids = done.map(({ quantity: _done, ...l }) => ownDate(step, l));
     const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
-    next = write(next, 'stock.picking', step.id, { state: 'ready', move_ids,
+    const stepMethod = effectivePickingType(next, step)?.reservation_method ?? 'at_confirm';
+    const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';
+    next = write(next, 'stock.picking', step.id, { state: stepState, move_ids,
       ...(due && due !== step.scheduled_date ? { scheduled_date: due, manual_scheduled_date: step.manual_scheduled_date ?? null } : {}) });
   }
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);

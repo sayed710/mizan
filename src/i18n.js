@@ -5688,6 +5688,17 @@ const ar = {
   'Select an operation type of the transfer company': 'اختر نوع عملية من شركة التحويل',
   'The operation type does not match the type of operation of the transfer': 'نوع العملية لا يطابق رمز نوع عملية التحويل',
   'Completed transfers cannot be changed; create a return instead': 'لا يمكن تغيير التحويلات المكتملة؛ أنشئ مرتجعاً بدلاً من ذلك',
+  'This operation type does not allow creating new lots/serial numbers': 'نوع العملية هذا لا يسمح بإنشاء دفعات أو أرقام تسلسلية جديدة',
+  'This operation type does not allow using existing lots/serial numbers': 'نوع العملية هذا لا يسمح باستخدام دفعات أو أرقام تسلسلية موجودة',
+  'Select an active operation type': 'اختر نوع عملية نشطاً',
+  'Operation type warehouse must match the warehouse that links to it': 'يجب أن يطابق مستودع نوع العملية المستودع المرتبط به',
+  'The type of operation cannot change while a warehouse links to it': 'لا يمكن تغيير نوع العملية ما دام مستودع مرتبطاً به',
+  'Operation types of an archived warehouse cannot be active': 'لا يمكن أن تكون أنواع عمليات مستودع مؤرشف نشطة',
+  'Warehouse operation type links cannot be cleared': 'لا يمكن مسح روابط أنواع عمليات المستودع',
+  'Each warehouse operation type link must be distinct': 'يجب أن يكون كل رابط نوع عملية في المستودع فريداً',
+  'Select an operation type in the warehouse company': 'اختر نوع عملية في شركة المستودع',
+  'Select an operation type belonging to this warehouse': 'اختر نوع عملية تابعاً لهذا المستودع',
+  'Select an operation type matching this warehouse step': 'اختر نوع عملية يطابق هذه الخطوة في المستودع',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
