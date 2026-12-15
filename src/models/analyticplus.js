@@ -1,5 +1,5 @@
 import { purchaseLineId } from './purchase-links.js';
-import { accountInCompany } from './account-company.js';
+import { accountCode, accountInCompany } from './account-company.js';
 // Analytic plans, invoice allocations and budgets, alongside existing timesheets.
 import { create, nextSequence, read, search, unlink, write } from '../orm.js';
 import { dayOf, subtotal, today } from './common.js';
@@ -328,14 +328,30 @@ export function analyticLineMoveIndexError(db, line) {
 }
 
 /**
- * A migrated item linked to a journal entry (legacy_general_account) can have its financial account corrected only to
- * an account of one of that entry's journal items, so the correction keeps the posted-move link consistent.
+ * The upgrade marker of migration 73 (`legacy_general_account`, the account code it could not match) is written by that
+ * migration alone: an item can neither be created with it nor have it changed or removed, so it cannot open the
+ * account correction below or hide an item from the budget warning.
+ * The correction: while such an item linked to a journal entry has no general account, it may be given one, once, and
+ * only the account of a journal item it can come from (legacySourceAccounts: its stored journal item, or the ones its
+ * analytic accounts and amount match). Once set, the account is read-only as on any generated item (timesheetGuard).
  */
 export function legacyGeneralAccountError(db, before, after) {
-  if (!after?.move_id || !after.legacy_general_account || after.general_account == null || before?.general_account === after.general_account) return null;
-  const move = read(db, 'account.move', after.move_id);
-  if (!move || !Array.isArray(move.line_ids) || !move.line_ids.length) return null;
-  return move.line_ids.some((line) => line.account_id === after.general_account) ? null : 'Select an account of the journal entry this analytic item comes from';
+  if ((before?.legacy_general_account || null) !== (after?.legacy_general_account || null)) return 'The upgrade account code of an analytic item cannot be changed';
+  if (!legacyAccountCorrection(before, after)) return null;
+  return legacySourceAccounts(db, before).includes(after.general_account) ? null : 'Select the account of the journal item this analytic item comes from';
+}
+
+/** Whether a write sets the missing general account of a migrated item linked to a journal entry (one correction). */
+export const legacyAccountCorrection = (before, after) => Boolean(before?.move_id && before.legacy_general_account)
+  && before.general_account == null && after?.general_account != null;
+
+/** An item's source invoice line (`invoice_line_id`, stored at posting) must be a source of its stored journal item. */
+export function analyticLineInvoiceLineError(db, line) {
+  if (line.invoice_line_id == null) return null;
+  const move = line.move_id ? read(db, 'account.move', line.move_id) : null;
+  const journalLine = move && Number.isInteger(line.move_line_index) ? move.line_ids?.[line.move_line_index] : null;
+  return (journalLine?.invoice_sources ?? []).some((source) => source.line_id != null && String(source.line_id) === String(line.invoice_line_id))
+    ? null : 'Invalid invoice line link';
 }
 
 /** Store every account under its root; retain the primary account for legacy consumers. */
@@ -376,6 +392,8 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
         // Legacy deferred invoices booked directly to the deferred account; skip their invoice-level analytic line.
         deferred: Boolean(source.original_account_id && journalLine.account_id !== source.original_account_id),
         lineIndex: journalIndex,
+        // Only a stored journal item's source identifies the invoice line for good (analyticLineInvoiceLineError).
+        lineId: move.line_ids?.length && source.line_id != null ? String(source.line_id) : null,
       });
     }
   }
@@ -392,6 +410,8 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
         ...analyticLineAccounts(db, id), amount: round(amount * (purchase !== refund ? -1 : 1)),
         general_account: account ?? null,
         move_id: move.id, move_line_index: allocation?.lineIndex ?? null,
+        // The invoice line this allocation comes from, fixed at posting (budgets: purchasedStockBillLine).
+        ...(allocation?.lineId != null ? { invoice_line_id: allocation.lineId } : {}),
         partner_id: move.partner_id ?? null, product_id: line.product_id ?? null,
         category, employee_id: null, unit_amount: 0, company_id: move.company_id ?? 1,
       };
@@ -411,19 +431,15 @@ export function analyticLinesForMove(db, move, { historical = false } = {}) {
   return [...commercial, ...costs];
 }
 
-/** Resolve the source journal line index for an analytic line, using persisted index or matching the move's expected allocations. */
-export function analyticLineMoveLineIndex(db, analyticLine) {
-  if (!analyticLine?.move_id) return null;
-  if (Number.isInteger(analyticLine.move_line_index) && analyticLine.move_line_index >= 0) {
-    return analyticLine.move_line_index;
-  }
+/** The allocations a move generates (analyticLinesForMove) that an analytic line matches, most specific first. */
+function expectedSourceMatches(db, analyticLine) {
   const move = read(db, 'account.move', analyticLine.move_id);
-  if (!move) return null;
+  if (!move) return [];
   let expected;
   try {
     expected = analyticLinesForMove(db, move, { historical: true });
   } catch {
-    return null;
+    return [];
   }
   const lineAccounts = analyticLineAccountIds(analyticLine).slice().sort((a, b) => a - b);
   const sameAccounts = (candidate) => {
@@ -450,8 +466,32 @@ export function analyticLineMoveLineIndex(db, analyticLine) {
     const byPartner = matches.filter((candidate) => candidate.partner_id === analyticLine.partner_id);
     if (byPartner.length) matches = byPartner;
   }
-  const indices = [...new Set(matches.map((candidate) => candidate.move_line_index))];
+  return matches;
+}
+
+/** Resolve the source journal line index for an analytic line, using persisted index or matching the move's expected allocations. */
+export function analyticLineMoveLineIndex(db, analyticLine) {
+  if (!analyticLine?.move_id) return null;
+  if (Number.isInteger(analyticLine.move_line_index) && analyticLine.move_line_index >= 0) {
+    return analyticLine.move_line_index;
+  }
+  const indices = [...new Set(expectedSourceMatches(db, analyticLine).map((candidate) => candidate.move_line_index))];
   return indices.length === 1 ? indices[0] : null;
+}
+
+/**
+ * The accounts an unresolved migrated item (upgrade code kept, no general account) can take from its journal entry: the
+ * account of its stored journal item, or of each journal item its analytic accounts and amount match. Its missing
+ * account is never a matching input, and accounts of journal items it cannot come from (such as the payable) never
+ * appear. Archived accounts are included: the posted journal item fixes the account.
+ */
+export function legacySourceAccounts(db, item) {
+  if (!item?.move_id || !item.legacy_general_account || item.general_account != null) return [];
+  const move = read(db, 'account.move', item.move_id);
+  if (!move) return [];
+  const indices = Number.isInteger(item.move_line_index) && item.move_line_index >= 0 ? [item.move_line_index]
+    : expectedSourceMatches(db, item).map((candidate) => candidate.move_line_index);
+  return [...new Set(indices.map((index) => move.line_ids?.[index]?.account_id).filter((id) => id != null))];
 }
 
 /** Create a posted move's analytic lines once. */
@@ -571,7 +611,7 @@ function budgetCommitmentLines(db, budgetLine, { from, to, company_id }) {
       if (!hasAccount) return [];
       const accountId = budgetLine.account_id || budgetLine.general_account
         ? invoiceLineAccount(db, { ...order, move_type: 'in_invoice' }, line) : null;
-      const code = accountId ? read(db, 'account.account', accountId)?.code : '';
+      const code = accountId ? accountCodeIn(db, accountId, company_id) : '';
       if ((budgetLine.account_id && accountId !== budgetLine.account_id) || (budgetLine.general_account && !code?.startsWith(budgetLine.general_account))) return [];
       const amount = -toCompany(db, documentCurrency(db, order).id, subtotal({ ...line, qty }), dayOf(order.date_order), company_id);
       const allocated = budgetLine.analytic_account_id
@@ -612,19 +652,28 @@ function budgetLineMetrics(rawPlanned, practical, committed, budgetSign, periodF
   };
 }
 
+// The stored account: read() shows the active company's code, a budget needs the code in its own company.
+const storedAccount = (db, id) => (id == null ? null : (db.records['account.account'] ?? []).find((account) => account.id === id) ?? null);
+
+/** An account's code in `companyId`, whichever company is active (account-company.js accountCode on the stored record). */
+export const accountCodeIn = (db, accountId, companyId) => {
+  const account = storedAccount(db, accountId);
+  return account ? accountCode(db, account, companyId ?? 1) : '';
+};
+
 /**
  * The financial account of an analytic item. An item migrated with a legacy account code that version 73 could not
- * match (`legacy_general_account`, no `general_account`) takes the account of its source journal item, when its move
- * and journal item index (stored, or matched as analyticLineMoveLineIndex does) identify one whose account has that
- * very code in the item's company: the posted journal item verifies the code. Otherwise it stays unresolved (null).
+ * match (`legacy_general_account`, no `general_account`) takes the account of its source journal item when it can come
+ * from one account only (legacySourceAccounts) and that account has that very code in the item's own company, whichever
+ * company is active: the posted journal item verifies the code. Otherwise it stays unresolved (null).
  */
 export function analyticItemGeneralAccount(db, item) {
   if (item?.general_account != null) return item.general_account;
-  if (!item?.legacy_general_account || !item.move_id) return null;
-  const move = read(db, 'account.move', item.move_id);
-  const index = move ? analyticLineMoveLineIndex(db, item) : null;
-  const account = Number.isInteger(index) ? read(db, 'account.account', move.line_ids?.[index]?.account_id) : null;
-  return account && account.code === item.legacy_general_account && accountInCompany(account, item.company_id ?? 1) ? account.id : null;
+  const accounts = legacySourceAccounts(db, item);
+  if (accounts.length !== 1) return null;
+  const account = storedAccount(db, accounts[0]);
+  const companyId = item.company_id ?? 1;
+  return account && accountInCompany(account, companyId) && accountCode(db, account, companyId) === item.legacy_general_account ? account.id : null;
 }
 
 /** A migrated analytic item whose legacy financial account is still unresolved: budgets cannot classify it. */
@@ -645,35 +694,92 @@ export const isProfitLossAnalyticItem = (db, item) => {
   return accountId != null && isIncomeOrExpenseAccount(read(db, 'account.account', accountId));
 };
 
-/**
- * Mizan-only budget rule: the analytic item of a posted vendor bill or refund line for goods that is linked to a
- * purchase order line counts in a budget's Achieved even on a balance sheet account. With perpetual valuation such a
- * line posts to Stock Interim (Odoo 20 posts it to Stock Valuation, account/models/account_move_line.py
- * `_compute_account_id`), and posting it is what consumes the line's commitment (postedPurchaseQuantities), so
- * without this the billed cost would leave Committed without reaching Achieved; Mizan's stock valuation and
- * consumption entries carry no purchase allocation that could take it over later. Accrual entries, other balance
- * sheet items and bill lines without a purchase order line link still never count.
- */
-export function isPurchasedGoodsBillItem(db, item, accountId = analyticItemGeneralAccount(db, item)) {
-  if (!item?.move_id || accountId == null) return false;
+/** The posted journal item an analytic item comes from, in the item's own company, with the item's account; or null. */
+function postedJournalSource(db, item) {
+  if (!item?.move_id) return null;
   const move = read(db, 'account.move', item.move_id);
-  if (move?.state !== 'posted' || !['in_invoice', 'in_refund'].includes(move.move_type)) return false;
+  if (move?.state !== 'posted' || (move.company_id ?? 1) !== (item.company_id ?? 1)) return null;
   const index = analyticLineMoveLineIndex(db, item);
   const journalLine = Number.isInteger(index) ? move.line_ids?.[index] : null;
-  if (!journalLine || journalLine.account_id !== accountId) return false;
-  return (journalLine.invoice_sources ?? []).some((source) => {
-    const line = move.invoice_line_ids?.[source.index];
-    if (!line || isSectionOrNote(line) || (item.product_id != null && line.product_id !== item.product_id)) return false;
-    if ((purchaseLineId(db, line, move.purchase_id ?? null) ?? purchaseLineId(db, line, null)) == null) return false;
-    return read(db, 'product', line.product_id)?.type === 'goods';
-  });
+  return journalLine && journalLine.account_id === analyticItemGeneralAccount(db, item) ? { move, index, journalLine } : null;
 }
 
-/** Whether an analytic item counts in a budget's Achieved: a P&L item, or a purchased goods bill item. */
+/**
+ * Mizan-only budget rule, decided from posting facts alone: the analytic item of a posted vendor bill or refund line
+ * that is linked to a purchase order line and posts to a current balance sheet account counts in a budget's Achieved.
+ * With perpetual valuation a goods line posts to Stock Interim (stock-accounts.js: 110200, a current asset; a company
+ * may use a goods-received liability instead; Odoo 20 posts it to Stock Valuation, account/models/
+ * account_move_line.py `_compute_account_id`), and posting it is what consumes the order line's commitment
+ * (postedPurchaseQuantities), so without this the billed cost would leave Committed without reaching Achieved.
+ * Every fact is fixed when the bill posts: the journal item's account and its type (an account's type cannot change
+ * once posted to), the invoice line the item comes from (`invoice_line_id`, stored at posting; an older item without
+ * it qualifies only when every invoice line it can come from does) and that line's order link; the product's
+ * current type and the active company play no part. Fixed and prepaid assets (other account types) stay out, since
+ * depreciation or deferral brings them to P&L later. Accrual entries, unlinked bill lines and other balance sheet
+ * items never count. Returns the source invoice line, or null.
+ */
+export function purchasedStockBillLine(db, item) {
+  const source = postedJournalSource(db, item);
+  if (!source || !['in_invoice', 'in_refund'].includes(source.move.move_type)) return null;
+  if (!['asset_current', 'liability_current'].includes(storedAccount(db, source.journalLine.account_id)?.account_type)) return null;
+  const sources = source.journalLine.invoice_sources ?? [];
+  let chosen = sources;
+  if (item.invoice_line_id != null) {
+    chosen = sources.filter((entry) => entry.line_id != null && String(entry.line_id) === String(item.invoice_line_id));
+  } else {
+    const ids = new Set(expectedSourceMatches(db, item).filter((candidate) => candidate.move_line_index === source.index)
+      .map((candidate) => candidate.invoice_line_id ?? null));
+    if (ids.size && !ids.has(null)) chosen = sources.filter((entry) => entry.line_id != null && ids.has(String(entry.line_id)));
+  }
+  const lines = chosen.map((entry) => source.move.invoice_line_ids?.[entry.index]);
+  if (!lines.length || lines.some((line) => !line || isSectionOrNote(line)
+    || (purchaseLineId(db, line, source.move.purchase_id ?? null) ?? purchaseLineId(db, line, null)) == null)) return null;
+  return new Set(lines.map((line) => line.product_id ?? null)).size === 1 ? lines[0] : null;
+}
+
+/** The product of an Anglo-Saxon cost of sales item (the expense side of a customer invoice's COGS lines), or null. */
+function costOfSalesProduct(db, item) {
+  const source = postedJournalSource(db, item);
+  if (!source || !['out_invoice', 'out_refund'].includes(source.move.move_type)) return null;
+  const { journalLine } = source;
+  return journalLine.display_type === 'cogs' && journalLine.cogs_role === 'expense' ? journalLine.product_id ?? null : null;
+}
+
+/** Whether an analytic item counts in a budget's Achieved: a P&L item, or a purchased stock bill item. */
 export const isBudgetActualItem = (db, item) => {
   const accountId = analyticItemGeneralAccount(db, item);
-  return accountId != null && (isIncomeOrExpenseAccount(read(db, 'account.account', accountId)) || isPurchasedGoodsBillItem(db, item, accountId));
+  return accountId != null && (isIncomeOrExpenseAccount(read(db, 'account.account', accountId)) || purchasedStockBillLine(db, item) != null);
 };
+
+/**
+ * The hand-off from the bill to the cost of sales, so a project never counts the same goods twice. A purchased stock
+ * bill item (purchasedStockBillLine) counts the goods when billed; if the project later sells that product, the
+ * Anglo-Saxon cost of sales item of the sale (angloSaxon.js cogsLinesFor, the customer line's distribution, as Odoo 20
+ * account/models/account_move.py `_get_cogs_common_vals`) also counts. Mizan's stock keeps no link from a sold unit
+ * back to the bill that bought it, so per product the line counts the larger of the two costs, from the first item up
+ * to the period end: the cost of sales is first absorbed by what the bills already counted, and only the excess
+ * counts again. Each row carries the change of the absorbed cost within the period. Other cost of sales items count
+ * as they are.
+ */
+function goodsCostHandOff(db, items, from, currency) {
+  const totals = new Map();
+  for (const item of items) {
+    const bill = purchasedStockBillLine(db, item);
+    const productId = bill ? bill.product_id ?? null : costOfSalesProduct(db, item);
+    if (productId == null) continue;
+    const entry = totals.get(productId) ?? { bill: [0, 0], cogs: [0, 0] };
+    const side = bill ? entry.bill : entry.cogs;
+    const cost = -(Number(item.amount) || 0);
+    side[1] += cost;
+    if (item.date < from) side[0] += cost;
+    totals.set(productId, entry);
+  }
+  return [...totals].flatMap(([productId, { bill, cogs }]) => {
+    const absorbed = (at) => Math.min(Math.max(0, bill[at]), Math.max(0, cogs[at]));
+    const amount = roundCurrency(absorbed(1) - absorbed(0), currency);
+    return amount ? [{ id: `cogs-handoff-${productId}`, handoff: true, name: 'Cost of sales already counted when billed', product_id: productId, amount }] : [];
+  });
+}
 
 /** Report budget line planned, actual, committed, variance and achievement on one [from, to] period basis. */
 export function budgetReport(db, budgetId, atDate = today(), { period = {}, company_id: selectedCompanyId = null, analyticAccountIds = null } = {}) {
@@ -706,30 +812,35 @@ export function budgetReport(db, budgetId, atDate = today(), { period = {}, comp
     const elapsedFraction = periodDays ? Math.min(1, Math.max(0, (day(atDate) - fromDay + 1) / periodDays)) : 0;
     const targetAccount = line.account_id ? read(db, 'account.account', line.account_id) : null;
     if (line.account_id && !targetAccount) throw new Error('Budget account not found');
-    // Items of the project in the period; a migrated item with an unresolved financial account cannot be matched to the
-    // line's account or classified, so it is reported apart (incomplete_lines) instead of silently left out.
+    // Codes are read in the budget's company, so switching the active company never changes a report.
+    const accepts = (accountId) => accountId != null && (!targetAccount || accountId === targetAccount.id)
+      && (!line.general_account || accountCodeIn(db, accountId, companyId).startsWith(line.general_account));
+    // Items of the project up to the period end (the cost of sales hand-off looks back); the period's own items count.
     const projectItems = line.analytic_account_id
-      ? analyticActualLines(db, { from, to, company_id: companyId, account_id: line.analytic_account_id, posted_only: true }) : [];
-    const incomplete_lines = projectItems.filter((item) => unresolvedLegacyAnalyticItem(db, item));
+      ? analyticActualLines(db, { to, company_id: companyId, account_id: line.analytic_account_id, posted_only: true }) : [];
+    const periodItems = projectItems.filter((item) => item.date >= from);
+    const counted = projectItems.filter((item) => accepts(analyticItemGeneralAccount(db, item)) && isBudgetActualItem(db, item));
+    // A migrated item with an unresolved financial account cannot be classified: it is reported under each line whose
+    // account or prefix one of its possible accounts, or its upgrade code, could meet (incomplete_lines).
+    const targetCode = targetAccount ? accountCodeIn(db, targetAccount.id, companyId) : null;
+    const couldMatch = (item) => legacySourceAccounts(db, item).some(accepts)
+      || ((!targetAccount || item.legacy_general_account === targetCode)
+        && (!line.general_account || String(item.legacy_general_account).startsWith(line.general_account)));
+    const incomplete_lines = periodItems.filter((item) => unresolvedLegacyAnalyticItem(db, item) && couldMatch(item));
     const analytic_lines = line.analytic_account_id
-      ? projectItems.filter((item) => {
-        const accountId = analyticItemGeneralAccount(db, item);
-        if (accountId == null || (targetAccount && accountId !== targetAccount.id)) return false;
-        if (line.general_account && !(read(db, 'account.account', accountId)?.code ?? '').startsWith(line.general_account)) return false;
-        return isBudgetActualItem(db, item);
-      })
+      ? [...counted.filter((item) => item.date >= from), ...goodsCostHandOff(db, counted, from, companyCurrency)]
       : (line.account_id || line.general_account)
         ? journalItems(db, { from, to, company_id: companyId })
             .filter((item) => !item.is_closing
               && (!line.account_id || item.account_id === line.account_id)
-              && (!line.general_account || (read(db, 'account.account', item.account_id)?.code ?? '').startsWith(line.general_account)))
+              && (!line.general_account || accountCodeIn(db, item.account_id, companyId).startsWith(line.general_account)))
             .map((item, idx) => ({
               id: `${item.move_id}-${idx}`,
               name: item.name || item.move_name,
               date: item.date,
               move_id: item.move_id,
               account_id: null,
-              general_account: read(db, 'account.account', item.account_id)?.code || '',
+              general_account: accountCodeIn(db, item.account_id, companyId),
               amount: roundCurrency((Number(item.credit) || 0) - (Number(item.debit) || 0), companyCurrency),
               company_id: companyId,
             }))
@@ -1215,6 +1326,13 @@ export function distributionModelCompanyError(db, record) {
 
 const analyticStat = (db, rec, key) => (db && rec?.id ? analyticBalance(db, rec.id)[key] : 0);
 
+// The analytic item as stored (the form's record may already hold an unsaved account choice).
+const storedAnalyticLine = (db, r) => (db && r?.id != null ? (db.records?.['account.analytic.line'] ?? []).find((line) => line.id === r.id) : null) ?? r;
+const legacyCorrectable = (db, r) => {
+  const stored = storedAnalyticLine(db, r);
+  return Boolean(stored?.move_id && stored.legacy_general_account) && stored.general_account == null;
+};
+
 export const analyticPlusModels = {
   'account.analytic.plan': {
     label: 'Analytic Plans',
@@ -1361,7 +1479,7 @@ export const analyticPlusModels = {
   'account.analytic.line': {
     ...timesheetModel,
     guard: (db, before, after) => timesheetModel.guard?.(db, before, after) || analyticLinePlanAccountsError(db, after) || analyticLineMoveIndexError(db, after)
-      || legacyGeneralAccountError(db, before, after),
+      || analyticLineInvoiceLineError(db, after) || legacyGeneralAccountError(db, before, after),
     prepareCreate: (db, vals) => {
       if (!vals.account_id || Object.hasOwn(vals, 'plan_accounts')) return { db, vals };
       const account = read(db, 'account.analytic.account', vals.account_id);
@@ -1384,12 +1502,18 @@ export const analyticPlusModels = {
       plan_accounts: { type: 'json', label: 'Analytic Accounts', hidden: true },
       account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account' },
       plan_id: { type: 'many2one', relation: 'account.analytic.plan', label: 'Analytic Plan', readonly: true, compute: (r, db) => analyticLineRootPlanId(r, db) },
-      // Generated items keep their journal item's account; a migrated item whose legacy code was not matched stays
-      // editable so it can be corrected to one of its journal entry's accounts (legacyGeneralAccountError).
-      general_account: { type: 'many2one', relation: 'account.account', label: 'General Account', readonly: (r) => !!r.move_id && !r.legacy_general_account },
+      // Generated items keep their journal item's account. A migrated item whose legacy code was not matched, while it has
+      // no account (as stored), can be given one, once, from the accounts its journal items offer, archived ones included
+      // (legacySourceAccounts, legacyGeneralAccountError); then it is read-only like the others.
+      general_account: {
+        type: 'many2one', relation: 'account.account', label: 'General Account',
+        readonly: (r, db) => !!r?.move_id && !legacyCorrectable(db, r),
+        candidates: (r, db) => (legacyCorrectable(db, r) ? legacySourceAccounts(db, storedAnalyticLine(db, r)).map((id) => read(db, 'account.account', id)).filter(Boolean) : null),
+      },
       legacy_general_account: { type: 'char', label: 'General Account Code', readonly: true, hideWhen: (r) => !r.legacy_general_account },
       move_id: { type: 'many2one', relation: 'account.move', label: 'Invoice / Bill' },
       move_line_index: { type: 'integer', label: 'Journal Item Index', hidden: true },
+      invoice_line_id: { type: 'char', label: 'Invoice Line', hidden: true, readonly: true },
       ref: { type: 'char', label: 'Reference' },
       product_uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },

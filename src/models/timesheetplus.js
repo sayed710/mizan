@@ -3,7 +3,7 @@ import { accountInCompany } from './account-company.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, today } from './common.js';
 import { currentActor } from './authority.js';
-import { analyticPlusModels } from './analyticplus.js';
+import { analyticPlusModels, legacyAccountCorrection } from './analyticplus.js';
 import { round } from '../money.js';
 
 const model = 'account.analytic.line';
@@ -38,11 +38,14 @@ export function timesheetGuard(db, before, after, ctx) {
     const reset = after.validated === false && changed.every((key) => ['validated', 'validated_by', 'validated_on'].includes(key));
     if (changed.length && !reset) return 'Validated timesheets are read-only; reset to draft first';
   }
-  // A migrated item whose legacy account code was not matched (legacy_general_account) may have its account corrected;
-  // the analytic line guard accepts only an account of its journal entry (analyticplus.js legacyGeneralAccountError).
-  const accountCorrection = Boolean(before?.legacy_general_account) && after.legacy_general_account === before.legacy_general_account;
+  // A migrated item whose legacy account code was not matched may be given its missing account once
+  // (analyticplus.js legacyAccountCorrection); the analytic line guard accepts only its journal items' accounts.
+  // The journal item and invoice line an item comes from are posting facts budgets rely on: fixed like its amount.
+  const accountCorrection = legacyAccountCorrection(before, after);
+  const changed = (key) => (before[key] ?? null) !== (after[key] ?? null);
   if (before?.move_id && ['invoice', 'vendor_bill', 'journal_entry'].includes(before.category)
-    && (before.amount !== after.amount || (before.general_account !== after.general_account && !accountCorrection) || before.move_id !== after.move_id || before.category !== after.category)) return 'Generated analytic amounts and accounts are read-only';
+    && (changed('amount') || (changed('general_account') && !accountCorrection) || changed('move_id') || changed('category')
+      || changed('move_line_index') || changed('invoice_line_id'))) return 'Generated analytic amounts and accounts are read-only';
   if (after.general_account) {
     const account = read(db, 'account.account', after.general_account);
     if (!account || !accountInCompany(account, after.company_id ?? 1)) return 'Select a general account belonging to the line company';

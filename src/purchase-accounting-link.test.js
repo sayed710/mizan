@@ -11,6 +11,12 @@ import { orderBills } from './models/purchaseaccounting.js';
 import { postAutoPostMoves } from './models/accounting.js';
 import { reverseEntry } from './models/pay.js';
 import { budgetReport } from './models/analyticplus.js';
+import { register } from 'node:module';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
+const { FieldInput } = await import('./ui.jsx');
 
 const CLERK = { isAdmin: false, author: 'Clerk' };
 const sync = (base, next) => applyDiff(base, diffDb(base, next), CLERK);
@@ -712,7 +718,92 @@ test('a billed perpetual goods line replaces its commitment in the project budge
   assert.deepEqual(figures(db, made.id), [75, 100]);
 });
 
-test('a migrated analytic item with an unresolved legacy account: verified from its journal item, otherwise reported and correctable', () => {
+/** Billed goods: a perpetual order line received and billed for Project A, as in the test above. */
+function billedStock(qty = 4) {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const made = projectBudget(p.db, p.a);
+  const po = confirmedOrder(made.db, { order_line: [{ product_id: ctx.perpetual, qty, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } }] });
+  let db = sync(made.db, po.db);
+  db = sync(db, receive(db, po.id, today(), { [ctx.perpetual]: qty }));
+  return { ctx, p, made, po, db };
+}
+
+test('only the order-linked invoice line of a grouped Stock Interim journal item counts, on a bill and on a refund', () => {
+  const { ctx, p, made, po, db: received } = billedStock(1);
+  const link = lineOf(received, po.id, ctx.perpetual).id;
+  const lines = (name) => [
+    { name: `${name} linked`, product_id: ctx.perpetual, purchase_line_id: link, qty: 1, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } },
+    { name: `${name} loose`, product_id: ctx.perpetual, qty: 1, price_unit: 25, tax: 0, analytic_distribution: { [p.a]: 100 } },
+  ];
+  // No order on the bill header: the loose line is a bill line of its own, not an unlinked line of the order.
+  const billed = postedBill(received, null, today(), lines('Bill'));
+  let db = sync(received, billed.db);
+  const grouped = read(db, 'account.move', billed.id).line_ids.find((l) => (l.invoice_sources ?? []).length === 2);
+  assert.ok(grouped, 'both invoice lines post to one Stock Interim journal item');
+  const items = search(db, 'account.analytic.line').filter((l) => l.move_id === billed.id);
+  const sourceIds = read(db, 'account.move', billed.id).invoice_line_ids.map((l) => l.line_id);
+  assert.deepEqual(items.map((l) => l.invoice_line_id), sourceIds, 'each item keeps the invoice line it comes from');
+  assert.deepEqual(figures(db, made.id), [25, 25], 'the linked line replaces its commitment; the loose one stays out');
+  // An item made before invoice lines were stored on items is matched to its line (here by its name).
+  const older = { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => {
+    if (l.move_id !== billed.id) return l;
+    const { invoice_line_id: stored, ...rest } = l;
+    void stored;
+    return rest;
+  }) } };
+  assert.deepEqual(figures(older, made.id), [25, 25]);
+  // The item's invoice line is fixed at posting: it cannot be moved to the linked line.
+  const loose = items.find((l) => l.name === 'Bill loose');
+  const moved = { ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => (l.id === loose.id ? { ...l, invoice_line_id: sourceIds[0] } : l)) } };
+  assert.throws(() => sync(db, moved), /read-only/);
+  assert.throws(() => write(db, 'account.analytic.line', loose.id, { invoice_line_id: 'made-up' }), /read-only|Invalid invoice line link/);
+  const refund = postedBill(db, null, today(), lines('Refund'), { move_type: 'in_refund' });
+  db = sync(db, refund.db);
+  assert.deepEqual(figures(db, made.id), [0, 25], 'the linked refund gives the unit back to the order; the loose one stays out');
+});
+
+test('billed stock stays in Achieved when the product type changes after posting', () => {
+  const { ctx, made, po, db: received } = billedStock();
+  const db = sync(received, bill(received, po.id, today()).db);
+  assert.deepEqual(figures(db, made.id), [100, 100]);
+  const relabelled = { ...db, records: { ...db.records, product: db.records.product.map((r) => (r.id === ctx.perpetual ? { ...r, type: 'service' } : r)) } };
+  assert.deepEqual(figures(relabelled, made.id), [100, 100], 'the posted journal item, not the product, decides');
+});
+
+test('goods billed to a project and then sold with it are counted once: the larger of the bills and the cost of sales', () => {
+  const { ctx, p, made, po, db: received } = billedStock();
+  let db = sync(received, bill(received, po.id, today()).db);
+  db = { ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((c) => (c.id === 1 ? { ...c, anglo_saxon_accounting: true } : c)) } };
+  const sell = (base, qty, project) => {
+    const made2 = create(base, 'account.move', { move_type: 'out_invoice', partner_id: 2, invoice_date: today(), date: today(),
+      invoice_line_ids: [{ product_id: ctx.perpetual, qty, price_unit: 1, tax: 0, analytic_distribution: { [project]: 100 } }] });
+    const next = sync(base, run(made2.db, 'account.move', made2.id, 'Confirm'));
+    const cogs = read(next, 'account.move', made2.id).line_ids.find((l) => l.cogs_role === 'expense');
+    return { db: next, cost: cogs.debit };
+  };
+  // Achieved and Committed of the expense budget: costs less the 1-per-unit sales revenue sold in Project A.
+  const expected = (cost, revenue) => [cost - revenue, cost - revenue];
+  // Two of the four units are sold in Project A: their cost of sales is already in the bill.
+  const first = sell(db, 2, p.a);
+  assert.ok(first.cost > 0, 'the sale books a cost of sales with the project');
+  db = first.db;
+  assert.deepEqual(figures(db, made.id), expected(100, 2), 'the billed 100 counts once');
+  const [line] = budgetReport(db, made.id, today(), { period: { to: today() } });
+  assert.deepEqual(line.analytic_lines.filter((l) => l.handoff).map((l) => l.amount), [first.cost]);
+  // A sale in Project B never touches Project A's hand-off.
+  db = sell(db, 1, p.b).db;
+  assert.deepEqual(figures(db, made.id), expected(100, 2));
+  // Selling more in Project A than its bills bought: only the excess cost of sales counts on top.
+  const second = sell(db, 6, p.a);
+  db = second.db;
+  assert.deepEqual(figures(db, made.id), expected(Math.max(100, first.cost + second.cost), 8));
+  // Before the period, the absorbed cost stays where it was absorbed: a later period sees only its own change.
+  const later = addDays(today(), 1);
+  assert.deepEqual(budgetReport(db, made.id, later, { period: { from: later, to: later } })[0].analytic_lines, []);
+});
+
+test('a migrated analytic item with an unresolved legacy account: verified from its journal item, otherwise reported and corrected once', () => {
   const ctx = setup();
   const p = projects(ctx.db);
   const made = projectBudget(p.db, p.a);
@@ -720,27 +811,80 @@ test('a migrated analytic item with an unresolved legacy account: verified from 
   let db = posted.db;
   const item = search(db, 'account.analytic.line').find((l) => l.move_id === posted.id);
   const expense = read(db, 'account.account', item.general_account);
+  const payable = read(db, 'account.move', posted.id).line_ids.find((l) => read(db, 'account.account', l.account_id)?.account_type === 'liability_payable').account_id;
   assert.deepEqual(figures(db, made.id), [40, 40]);
   // As migration 73 leaves an item whose code it could not match: no general account, the code kept aside.
-  const legacy = (vals) => ({ ...db, records: { ...db.records, 'account.analytic.line': db.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: null, ...vals } : l)) } });
+  const legacy = (vals, base = db) => ({ ...base, records: { ...base.records, 'account.analytic.line': base.records['account.analytic.line'].map((l) => {
+    if (l.id !== item.id) return l;
+    const { invoice_line_id: stored, ...rest } = l;
+    void stored;
+    return { ...rest, general_account: null, ...vals };
+  }) } });
   const verified = legacy({ legacy_general_account: expense.code });
   assert.deepEqual(figures(verified, made.id), [40, 40], 'the posted journal item carries that code: the item counts');
   assert.deepEqual(budgetReport(verified, made.id, today(), { period: { to: today() } })[0].incomplete_lines, []);
   const unknown = legacy({ legacy_general_account: 'X-OLD' });
   const [line] = budgetReport(unknown, made.id, today(), { period: { to: today() } });
   assert.deepEqual([line.achieved_amount, line.incomplete_lines.map((l) => l.id)], [0, [item.id]], 'left out of Achieved, but reported');
-  // The correction path: the form leaves the field editable, and only an account of the entry is accepted.
+  // The correction path: the form offers only the account of the item's journal item, and leaves it editable once.
   const field = models['account.analytic.line'].fields.general_account;
-  assert.equal(field.readonly(read(unknown, 'account.analytic.line', item.id)), false);
-  assert.equal(field.readonly(item), true, 'a generated item keeps its journal item account');
-  const fix = (accountId) => ({ ...unknown, records: { ...unknown.records, 'account.analytic.line': unknown.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: accountId } : l)) } });
-  assert.throws(() => applyDiff(unknown, diffDb(unknown, fix(ctx.btr)), { isAdmin: true }), /Invalid journal item index/, 'the stored journal item index checks it');
+  assert.equal(field.readonly(read(unknown, 'account.analytic.line', item.id), unknown), false);
+  assert.equal(field.readonly(item, db), true, 'a generated item keeps its journal item account');
+  assert.deepEqual(field.candidates(read(unknown, 'account.analytic.line', item.id), unknown).map((a) => a.id), [expense.id]);
+  assert.equal(field.candidates(item, db), null, 'other items use the usual account choices');
+  const edit = (base, vals) => ({ ...base, records: { ...base.records, 'account.analytic.line': base.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, ...vals } : l)) } });
+  const apply = (base, vals) => applyDiff(base, diffDb(base, edit(base, vals)), { isAdmin: true });
+  assert.throws(() => apply(unknown, { general_account: ctx.btr }), /Invalid journal item index/, 'the stored journal item index checks it');
   const unindexed = legacy({ legacy_general_account: 'X-OLD', move_line_index: null });
-  const fixUnindexed = (accountId) => ({ ...unindexed, records: { ...unindexed.records, 'account.analytic.line': unindexed.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: accountId } : l)) } });
-  assert.throws(() => applyDiff(unindexed, diffDb(unindexed, fixUnindexed(ctx.btr)), { isAdmin: true }), /journal entry this analytic item comes from/, 'without an index, an account of the entry');
-  assert.deepEqual(figures(applyDiff(unindexed, diffDb(unindexed, fixUnindexed(expense.id)), { isAdmin: true }), made.id), [40, 40]);
+  assert.throws(() => apply(unindexed, { general_account: ctx.btr }), /journal item this analytic item comes from/, 'without an index, an account it can come from');
+  assert.throws(() => apply(unindexed, { general_account: payable }), /journal item this analytic item comes from/, 'not the payable of the same entry');
+  assert.deepEqual(figures(apply(unindexed, { general_account: expense.id }), made.id), [40, 40]);
   assert.deepEqual(figures(legacy({ legacy_general_account: expense.code, move_line_index: null }), made.id), [40, 40], 'the journal item is matched when no index is stored');
-  const corrected = applyDiff(unknown, diffDb(unknown, fix(expense.id)), { isAdmin: true });
+  const corrected = apply(unknown, { general_account: expense.id });
   assert.deepEqual(figures(corrected, made.id), [40, 40]);
   assert.deepEqual(budgetReport(corrected, made.id, today(), { period: { to: today() } })[0].incomplete_lines, []);
+  // Corrected once, the item is read-only again: no second change, no clearing it.
+  assert.equal(field.readonly(read(corrected, 'account.analytic.line', item.id), corrected), true);
+  assert.equal(field.readonly({ ...read(unknown, 'account.analytic.line', item.id), general_account: expense.id }, unknown), false, 'an unsaved choice can still be changed');
+  assert.throws(() => apply(corrected, { general_account: 24 }), /Invalid journal item index/);
+  const correctedUnindexed = apply(unindexed, { general_account: expense.id });
+  assert.throws(() => apply(correctedUnindexed, { general_account: payable }), /read-only/);
+  assert.throws(() => apply(correctedUnindexed, { general_account: null }), /read-only/);
+  // The upgrade marker is the migration's alone: it cannot be removed, changed, or put on another item.
+  assert.throws(() => apply(unknown, { legacy_general_account: null }), /upgrade account code/);
+  assert.throws(() => apply(unknown, { legacy_general_account: expense.code }), /upgrade account code/);
+  assert.throws(() => apply(db, { legacy_general_account: 'X-OLD' }), /upgrade account code/, 'a generated item cannot be reopened');
+  const fresh = create(db, 'account.analytic.line', { name: 'Hand item', account_id: p.a, amount: -5, date: today(), category: 'other' });
+  assert.throws(() => applyDiff(db, diffDb(db, write(fresh.db, 'account.analytic.line', fresh.id, { legacy_general_account: 'X-OLD' })), { isAdmin: true }), /upgrade account code/);
+  // An archived account of the journal item is still offered and accepted.
+  const archived = { ...unknown, records: { ...unknown.records, 'account.account': unknown.records['account.account'].map((a) => (a.id === expense.id ? { ...a, active: false } : a)) } };
+  assert.deepEqual(field.candidates(read(archived, 'account.analytic.line', item.id), archived).map((a) => a.id), [expense.id]);
+  const picker = renderToStaticMarkup(React.createElement(FieldInput, { db: archived, model: 'account.analytic.line', fieldName: 'general_account', field,
+    value: null, record: read(archived, 'account.analytic.line', item.id), onChange: () => {}, label: 'General Account' }));
+  const offered = [...picker.matchAll(/<option value="(\d+)"/g)].map((m) => Number(m[1]));
+  assert.deepEqual(offered, [expense.id], 'the form offers the archived account of the journal item, and nothing else');
+  assert.deepEqual(figures(apply(archived, { general_account: expense.id }), made.id), [40, 40]);
+});
+
+test('a migrated item resolves in its own company whatever company is active, and is reported only under lines it can meet', () => {
+  const ctx = setup();
+  const p = projects(ctx.db);
+  const posted = postedBill(p.db, null, today(), [{ product_id: ctx.service, qty: 1, price_unit: 40, tax: 0, analytic_distribution: { [p.a]: 100 } }]);
+  const item = search(posted.db, 'account.analytic.line').find((l) => l.move_id === posted.id);
+  const expense = read(posted.db, 'account.account', item.general_account);
+  const made = projectBudget(posted.db, p.a, [
+    { analytic_account_id: p.a, planned: 1000 },
+    { analytic_account_id: p.a, general_account: expense.code.slice(0, 3), planned: 1000 },
+    { analytic_account_id: p.a, account_id: expense.id, planned: 1000 },
+    { analytic_account_id: p.a, account_id: 24, planned: 1000 },
+  ]);
+  const migrated = (code, settings = {}) => ({ ...made.db, settings: { ...made.db.settings, ...settings }, records: { ...made.db.records,
+    'account.account': made.db.records['account.account'].map((a) => (a.id === expense.id ? { ...a, code_by_company: { 1: expense.code, 2: '999999' } } : a)),
+    'account.analytic.line': made.db.records['account.analytic.line'].map((l) => (l.id === item.id ? { ...l, general_account: null, legacy_general_account: code } : l)) } });
+  const report = (d) => budgetReport(d, made.id, today(), { period: { to: today() } }).map((l) => [l.achieved_amount, l.incomplete_lines.map((i) => i.id)]);
+  const resolved = [[40, []], [40, []], [40, []], [0, []]];
+  assert.deepEqual(report(migrated(expense.code)), resolved);
+  assert.deepEqual(report(migrated(expense.code, { current_company_id: 2 })), resolved, 'the code of the item company, not of the active one');
+  // Unresolved: listed under the lines its journal item's account can meet, not under the line on another account.
+  assert.deepEqual(report(migrated('X-OLD', { current_company_id: 2 })), [[0, [item.id]], [0, [item.id]], [0, [item.id]], [0, []]]);
 });

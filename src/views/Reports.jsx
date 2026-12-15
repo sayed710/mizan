@@ -1138,7 +1138,7 @@ export function Budget({ db, period, periods = null, companyId = 'all', analytic
           })}
         </tr>
         {targetPeriods.length === 1 && !periodLines[0]?.error && (detailLine?.analytic_lines ?? []).map((item) => <tr className="rep-detail" key={`${key}-a-${item.id}`}>
-          <td>{Number.isInteger(item.id) ? <a href={`#/open/account.analytic.line/${item.id}`}>{item.name || item.date}</a> : (item.name || item.date)}{item.move_id && <>{' · '}<a href={`#/open/account.move/${item.move_id}`}>{read(db, 'account.move', item.move_id)?.name ?? item.move_id}</a></>}</td>
+          <td>{Number.isInteger(item.id) ? <a href={`#/open/account.analytic.line/${item.id}`}>{item.name || item.date}</a> : item.handoff ? `${t(item.name)}: ${read(db, 'product', item.product_id)?.name ?? ''}` : (item.name || item.date)}{item.move_id && <>{' · '}<a href={`#/open/account.move/${item.move_id}`}>{read(db, 'account.move', item.move_id)?.name ?? item.move_id}</a></>}</td>
           <td /><BudgetMoneyCell value={item.amount * (detailLine.budgetSign ?? 1)} currency={currency} money={fmtMoney} /><td /><td /><td />
         </tr>)}
         {targetPeriods.length === 1 && !periodLines[0]?.error && (detailLine?.commitment_lines ?? []).map((item, index) => <tr className="rep-detail" key={`${key}-p-${item.purchase_id}-${index}`}>

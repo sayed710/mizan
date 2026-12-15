@@ -1394,7 +1394,8 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
           }}
         >
           {!optCompanyCurrency && <option value="">{placeholder ?? ''}</option>}
-          {relationCandidates(db, field.relation, value).filter((r) => !field.domain || r.id === Number(value) || field.domain(r, record, db)).map((r) => <option key={r.id} value={r.id}>{r.display_name ?? r.name}</option>)}
+          {/* A field may offer its own choices (field.candidates, null for the usual ones), such as a correction's archived accounts. */}
+          {(field.candidates?.(record, db) ?? relationCandidates(db, field.relation, value)).filter((r) => !field.domain || r.id === Number(value) || field.domain(r, record, db)).map((r) => <option key={r.id} value={r.id}>{r.display_name ?? r.name}</option>)}
         </select>
       );
     }
