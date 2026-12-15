@@ -458,6 +458,52 @@ test('REST vendor edits set the Supplier Currency of the caller\'s selected comp
   assert.equal(call(patched.db, 'GET', '/api/v1/res.partner/7').body.property_purchase_currency_id, eur.id);
 });
 
+test('a REST caller restricted to one company sets its Supplier Currency on a vendor that has another company\'s', async () => {
+  const { handleApi } = await import('../server/api.js');
+  const { base, eur, other, co, home, away } = vendorCompanies();
+  // Company 1 already buys from the shared vendor in another currency, which the restricted caller cannot see.
+  const shared = withPropertyCompany(1, () => write(base, 'res.partner', 7, { property_purchase_currency_id: other.id }));
+  assert.equal(read(shared, 'product.supplierinfo', home).currency_id, other.id);
+  const call = (body) => handleApi({ method: 'PATCH', path: '/api/v1/res.partner/7', query: new URLSearchParams(), body, db: shared, user: { name: 'Branch', login: 'branch', isAdmin: false }, companies: new Set([co]), company: co });
+  const patched = call({ property_purchase_currency_id: eur.id });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.deepEqual(patched.body.purchase_currency_lines, [{ company_id: co, currency_id: eur.id }], 'the response shows the caller\'s row only');
+  assert.equal(vendorCurrency(patched.db, co), eur.id);
+  assert.equal(vendorCurrency(patched.db, 1), other.id, "company 1's hidden currency is kept");
+  assert.deepEqual([read(patched.db, 'product.supplierinfo', away).currency_id, read(patched.db, 'product.supplierinfo', home).currency_id], [eur.id, other.id]);
+  // Rows the caller sends for a company they cannot access are still refused, nothing saved.
+  const forged = call({ purchase_currency_lines: [{ company_id: 1, currency_id: eur.id }, { company_id: co, currency_id: eur.id }] });
+  assert.equal(forged.status, 400);
+  assert.match(forged.body.error, /No access to this company/);
+  assert.equal(forged.db, undefined);
+});
+
+test('a vendor keeps one Supplier Currency per company: duplicates are refused and an older pair cannot flip on another company\'s edit', () => {
+  const { base, eur, other, co, home } = vendorCompanies();
+  const created = (rows) => {
+    const made = create(base, 'res.partner', { name: 'Integration vendor' });
+    const forged = { ...made.db, records: { ...made.db.records, 'res.partner': made.db.records['res.partner'].map((p) => (p.id === made.id ? { ...p, purchase_currency_lines: rows } : p)) } };
+    return () => applyDiff(base, diffDb(base, forged));
+  };
+  // A missing or empty company is company 1, so each of these is two rows for company 1.
+  for (const rows of [[{ company_id: 1, currency_id: eur.id }, { company_id: 1, currency_id: other.id }], [{ currency_id: eur.id }, { company_id: 1, currency_id: other.id }], [{ company_id: null, currency_id: eur.id }, { currency_id: other.id }]]) {
+    assert.throws(created(rows), /only one row per company is allowed/);
+  }
+  assert.doesNotThrow(created([{ currency_id: eur.id }, { company_id: co, currency_id: other.id }]));
+  // An edit that adds a second row for a company is refused too.
+  const twice = withPartner(base, { purchase_currency_lines: [{ company_id: 1, currency_id: eur.id }, { company_id: 1, currency_id: other.id }] });
+  assert.throws(() => applyDiff(base, diffDb(base, twice)), /only one row per company is allowed/);
+  // Older data with two rows for company 1: the first is the effective one and stays so when company `co` is edited.
+  const legacy = withPartner(base, { purchase_currency_lines: [{ company_id: 1, currency_id: other.id }, { company_id: 1, currency_id: eur.id }] });
+  assert.equal(vendorCurrency(legacy, 1), other.id);
+  const edit = withPropertyCompany(co, () => write(legacy, 'res.partner', 7, { property_purchase_currency_id: eur.id }));
+  const saved = applyDiff(legacy, diffDb(legacy, edit));
+  assert.equal(vendorCurrency(saved, 1), other.id, "company 1's currency did not change");
+  assert.equal(vendorCurrency(saved, co), eur.id);
+  assert.equal(read(saved, 'product.supplierinfo', home).currency_id ?? null, null, "company 1's vendor prices were not relabelled");
+  assert.deepEqual(read(saved, 'res.partner', 7).purchase_currency_lines.filter((l) => (l.company_id ?? 1) === 1), [{ company_id: 1, currency_id: other.id }]);
+});
+
 test('a partner-only sync of the Supplier Currency still moves the vendor pricelist rows, once', () => {
   const { base, eur, home, away } = vendorCompanies();
   const changed = write(base, 'res.partner', 7, { property_purchase_currency_id: eur.id });

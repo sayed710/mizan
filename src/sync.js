@@ -475,7 +475,10 @@ export const ID_WINDOW = 1_000_000;
  * the edit started from. Without a base the record is taken as sent, preserving omitted fields on locked records.
  */
 function merge(model, stored, raw, base, visibleStored = stored) {
+  const keyOf = (k) => models[model].fields?.[k]?.mergeKey;
   if (!base || typeof base !== 'object' || Array.isArray(base)) {
+    // A create (or an edit without a base) may not bring two rows for one key of a `mergeKey` array.
+    for (const k of Object.keys(raw)) if (keyOf(k)) refuseDuplicateKeys(keyOf(k), raw[k], stored?.[k], `${model}.${k}`);
     // Legacy partial updates must not erase the state or content of a locked record.
     return stored && models[model].form?.lockedWhen?.(stored) ? { ...stored, ...raw } : raw;
   }
@@ -483,21 +486,29 @@ function merge(model, stored, raw, base, visibleStored = stored) {
   if (!stored) throw new ConflictError(`${label} #${raw.id} was deleted by someone else; reload and try again`);
   const conflict = (k) => new ConflictError(`${label} #${raw.id} was changed by someone else (${k}); your edit was not saved, reload and try again`);
   // `mergeKey` arrays (one row per company) are merged row by row: only the rows this edit changed must be unchanged.
-  const keyOf = (k) => models[model].fields?.[k]?.mergeKey;
   const stale = Object.keys(base).find((k) => !keyOf(k) && same(visibleStored[k]) !== same(base[k]));
   if (stale) throw conflict(stale);
   const out = { ...stored };
   for (const k of Object.keys(base)) {
-    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], base[k], k in raw ? raw[k] : [], () => conflict(k));
+    if (keyOf(k)) out[k] = mergeKeyedRows(keyOf(k), stored[k], visibleStored[k], base[k], k in raw ? raw[k] : [], () => conflict(k), `${model}.${k}`);
     else if (k in raw) out[k] = raw[k];
     else delete out[k];
   }
   return out;
 }
 
-/** Rows the edit added, changed or removed (by `keyOf`) replace the stored ones; a row someone else changed meanwhile conflicts. */
-function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict) {
-  const index = (rows) => new Map((Array.isArray(rows) ? rows : []).map((row) => [keyOf(row), row]));
+/**
+ * Rows the edit added, changed or removed (by `keyOf`) replace the stored ones; a row someone else changed meanwhile
+ * conflicts. An edit with two rows for one key is refused. When older data holds two rows for one key, the first is
+ * kept, as the model reads the first (vendorPurchaseCurrency), so an edit of another key cannot change its value.
+ */
+function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict, where) {
+  refuseDuplicateKeys(keyOf, raw, base, where);
+  const index = (rows) => {
+    const out = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) if (!out.has(keyOf(row))) out.set(keyOf(row), row);
+    return out;
+  };
   const [before, after, current] = [index(base), index(raw), index(visibleStored)];
   const changed = [...new Set([...before.keys(), ...after.keys()])].filter((key) => same(before.get(key)) !== same(after.get(key)));
   if (changed.some((key) => same(current.get(key)) !== same(before.get(key)))) throw conflict();
@@ -507,6 +518,14 @@ function mergeKeyedRows(keyOf, stored, visibleStored, base, raw, conflict) {
     else out.delete(key);
   }
   return [...out.values()];
+}
+/** Refuses `rows` holding two rows for one key, unless those rows came unchanged from `prior` (older stored data). */
+function refuseDuplicateKeys(keyOf, rows, prior, where) {
+  if (!Array.isArray(rows)) return;
+  const group = (list, key) => (Array.isArray(list) ? list : []).filter((row) => keyOf(row) === key);
+  const keys = rows.map((row) => keyOf(row));
+  const twice = keys.find((key, i) => keys.indexOf(key) !== i && same(group(rows, key)) !== same(group(prior, key)));
+  if (twice !== undefined) throw new Error(`Invalid value for ${where}: only one row per company is allowed`);
 }
 /** Models whose `name` is a legal document number from `nextName`. */
 const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];

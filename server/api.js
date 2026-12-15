@@ -12,7 +12,7 @@ import { applyDiff, diffDb } from '../src/sync.js';
 import { availableSlots, bookAppointment } from '../src/models/appointments.js';
 import { partnerTagIds } from '../src/models/crm.js';
 import { menuTree, resolveUrl } from '../src/models/websiteplus.js';
-import { lazyRestrictedRecords, visibleTo } from '../src/models/company.js';
+import { NESTED_COMPANY_FIELDS, lazyRestrictedRecords, scopeNestedCompanyArrays, visibleTo } from '../src/models/company.js';
 import { referFromLink } from '../src/models/skillsplus.js';
 import { companyCurrencyRecord } from '../src/money.js';
 
@@ -349,8 +349,9 @@ function handleModelApi({ method, path, query, body, db, user, allowed = null, c
     return { ...diff, upserts, bases, created, messages };
   };
   // Writes go through the same validation as the web client (applyDiff strips undeclared fields).
-  const commit = (next) => {
-    const rawDiff = diffDb(db, next);
+  // `baseline` is the snapshot the edit started from (the caller's view of the record), applied to the full database.
+  const commit = (next, baseline = db) => {
+    const rawDiff = diffDb(baseline, next);
     const diff = model === 'res.bank' ? bankDiffOnly(rawDiff) : rawDiff;
     return { db: applyDiff(db, diff, { author: user.name, isAdmin: user.isAdmin, allowed, readOnly, login: user.login, companies, readable: readable ?? (user?.apps?.length && !user?.isAdmin ? modelsForApps(user.apps) : allowed), apps: user?.apps ?? null, uninstalled: unavailable }) };
   };
@@ -389,7 +390,13 @@ function handleModelApi({ method, path, query, body, db, user, allowed = null, c
     if (method === 'PATCH') {
       if (!vals) return { status: 400, body: { error: 'JSON object expected' } };
       const { id: _ignored, ...changes } = vals;
-      const { db: saved } = commit(write(db, model, id, changes));
+      // A restricted caller edits the record as they see it: per-company rows of companies they cannot access are
+      // left out of the edit and its baseline, so sync keeps them as stored instead of refusing them as submitted.
+      // Rows the caller sends for such a company are still refused.
+      const own = companies && NESTED_COMPANY_FIELDS[model]
+        ? { ...db, records: { ...db.records, [model]: db.records[model].map((r) => (r.id === id ? scopeNestedCompanyArrays(model, r, companies) : r)) } }
+        : db;
+      const { db: saved } = commit(write(own, model, id, changes), own);
       return { status: 200, body: read(scopedDb(saved), model, id), db: saved };
     }
     if (method === 'DELETE') {

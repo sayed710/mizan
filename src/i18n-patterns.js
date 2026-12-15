@@ -249,6 +249,7 @@ const patterns = {
   'files must contain between 1 and {1} items': 'يجب أن يحتوي حقل الملفات على ما بين 1 و{1} عنصر',
   'Resequenced from {1} to {2}': 'تمت إعادة تسلسل القيد من {1} إلى {2}',
   'Invalid value for {1}: file exceeds 2 MiB': 'قيمة غير صالحة للحقل {1*}: يتجاوز الملف 2 ميجابايت',
+  'Invalid value for {1}: only one row per company is allowed': 'قيمة غير صالحة للحقل {1*}: يُسمح بسطر واحد فقط لكل شركة',
   "Account codes must be unique. You can't create accounts with these duplicate codes: {1}": 'يجب أن تكون رموز الحسابات فريدة. لا يمكنك إنشاء حسابات بهذه الرموز المكررة: {1}',
   '{1} has child accounts and cannot be deleted': 'الحساب {1} لديه حسابات فرعية ولا يمكن حذفه',
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
