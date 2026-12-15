@@ -47,6 +47,7 @@ import { billControlModels } from './billcontrol.js';
 import { purchaseReceiptModels } from './purchase-receipts.js';
 import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { purchaseAccountingModels } from './purchaseaccounting.js';
+import { pickingActionModels } from './picking-actions.js';
 import { frontdeskPlusModels } from './frontdeskplus.js';
 import { quotePlusModels } from './quoteplus.js';
 import { uomModels } from './uom.js';
@@ -131,6 +132,7 @@ MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 // Last of the purchase.order chain (purchase-accounting link).
 MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
 MODEL_MODULES.valuationChangeModels = valuationChangeModels;
+MODEL_MODULES.pickingActionModels = pickingActionModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
