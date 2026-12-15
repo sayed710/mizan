@@ -7,6 +7,7 @@ import { locationStock, routeAction } from './routes.js';
 import { lineToStockQty } from './uom.js';
 import { pad } from './common.js';
 import { transferQuants } from './quant.js';
+import { externalLocationId } from './stock-location.js';
 
 const locations = [
   ['lot_stock_id', 'Stock'], ['wh_input_stock_loc_id', 'Input'],
@@ -47,7 +48,9 @@ export function ensureWarehouseLocations(db, warehouseId) {
     }
     vals[field] = loc.id;
   }
-  return ensureExternalLocations(Object.keys(vals).length ? write(next, 'stock.warehouse', wh.id, vals) : next, company);
+  // Partner locations first: the warehouse operation types created on this write take them as default locations.
+  next = ensureExternalLocations(next, company);
+  return Object.keys(vals).length ? write(next, 'stock.warehouse', wh.id, vals) : next;
 }
 
 export function mainWarehouse(db, company = 1) {
@@ -66,8 +69,9 @@ export function ensureMainWarehouse(db, company = 1) {
   return ensureWarehouseLocations(res.db, res.id);
 }
 
+const EXTERNAL_USAGE = { Vendors: 'supplier', Customers: 'customer' };
 function external(db, name, company) {
-  return (db.records['stock.location'] ?? []).find((l) => l.name === name && l.usage === 'view' && (l.company_id ?? 1) === company)?.id;
+  return externalLocationId(db, EXTERNAL_USAGE[name], company);
 }
 
 function checkLines(db, lines) {
@@ -102,7 +106,7 @@ export function planTransfers(db, warehouseId, type, lines) {
 
 function ensureExternalLocations(db, company) {
   return ['Vendors', 'Customers'].reduce((next, name) => external(next, name, company) ? next
-    : create(next, 'stock.location', { name, usage: 'view', company_id: company }).db, db);
+    : create(next, 'stock.location', { name, usage: EXTERNAL_USAGE[name], company_id: company }).db, db);
 }
 
 function createChain(db, specs, vals, predecessor = null) {

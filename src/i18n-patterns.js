@@ -290,6 +290,9 @@ const patterns = {
   'ETA status check failed (HTTP {1}): {2}': 'فشل التحقق من حالة مصلحة الضرائب (HTTP {1}): {2}',
   'ETA submission outcome unknown: {1}': 'نتيجة إرسال مصلحة الضرائب غير معروفة: {1}',
   'ETA submission outcome unknown (HTTP {1}): {2}': 'نتيجة إرسال مصلحة الضرائب غير معروفة (HTTP {1}): {2}',
+  'You cannot archive location {1} because it is used by warehouse {2}': 'لا يمكنك أرشفة الموقع {1} لأن المستودع {2} يستخدمه',
+  "You can't disable locations {1} because they still contain products.": 'لا يمكنك تعطيل المواقع {1} لأنها لا تزال تحتوي على منتجات.',
+  'Another parent/sub replenish location {1} exists, if you wish to change it, uncheck it first': 'يوجد موقع إعادة تزويد أب/فرعي آخر {1}؛ إذا أردت تغييره فألغِ تحديده أولاً',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

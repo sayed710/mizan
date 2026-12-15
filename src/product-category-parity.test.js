@@ -200,9 +200,9 @@ test('form view matches Odoo 20 layout: titleLabel, placeholder, smart button, t
     assert.ok(ctx.host.textContent.includes('Account holding the accrued value of the goods invoiced but not delivered yet.'));
     assert.ok(ctx.host.textContent.includes('At closing, register the inventory variation of the period into a specific account'));
 
-    // Inventory tab shows Routes & Removal Strategy
+    // Inventory tab shows Routes & Force Removal Strategy (Odoo 20 removal_strategy_id string)
     await ctx.React.act(async () => { props(tabs[1]).onClick(); });
-    assert.deepEqual(fieldLabelsOf(find(ctx.host, (n) => hasClass(n, 'tab-panel'))), ['Routes', 'Removal Strategy']);
+    assert.deepEqual(fieldLabelsOf(find(ctx.host, (n) => hasClass(n, 'tab-panel'))), ['Routes', 'Force Removal Strategy']);
 
     // Chatter kept
     assert.ok(find(ctx.host, (n) => hasClass(n, 'chatter')), 'chatter rendered on existing category');
