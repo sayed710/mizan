@@ -4,6 +4,7 @@ import { create, read, search, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
+import { matchBill } from './models/billcontrol.js';
 import { amounts } from './models/common.js';
 
 const USER = { isAdmin: false, login: 'clerk', author: 'Clerk' };
@@ -120,4 +121,41 @@ test('refused: other vendor, other company, locked order, stored product, posted
   assert.throws(() => link(posted, advance.id, values), /not available/);
   const linked = link(advance.db, advance.id, values);
   assert.throws(() => write(linked, 'purchase.order', s.po, { order_line: order(linked, s.po).order_line.map((l) => (l.is_downpayment && !l.display_type ? { ...l, qty: 2 } : l)) }), /down payment line/);
+});
+
+test('a tax-included advance is deducted for exactly what it charged', () => {
+  const s = setup();
+  const tax = create(s.db, 'account.tax', { name: '20% incl', amount: 20, amount_type: 'percent', type_tax_use: 'purchase', price_include_override: 'tax_included', company_id: 1 });
+  const b = newBill(tax.db, [{ name: 'Advance', qty: 1, price_unit: 300 }]);
+  const line = models['account.move'].fields.invoice_line_ids.onchange({ ...bill(b.db, b.id).invoice_line_ids[0], tax_ids: [tax.id] }, 'tax_ids', b.db, bill(b.db, b.id));
+  let db = write(b.db, 'account.move', b.id, { invoice_line_ids: [line] });
+  assert.equal(amounts(bill(db, b.id).invoice_line_ids).total, 300);
+  db = press(link(db, b.id, { mode: 'downpayment', purchase_order_id: s.po }), 'purchase.order', s.po, 'Create Bill');
+  assert.equal(amounts(lastBill(db, s.po).invoice_line_ids.filter((l) => l.is_downpayment)).total, -300);
+});
+
+test('lines appended to a confirmed order without the bill behind them, or with another price, are refused', () => {
+  const s = setup();
+  const b = newBill(s.db, [{ product_id: s.product, name: 'Work', qty: 2, price_unit: 80, tax: 0 }]);
+  const linked = button('account.move', 'Add to Purchase Order').run(b.db, bill(b.db, b.id), { mode: 'add', purchase_order_id: s.po }).db;
+  const edit = (db, change) => ({ ...db, records: { ...db.records, 'purchase.order': db.records['purchase.order'].map((o) => (o.id === s.po ? { ...o, order_line: change(o.order_line) } : o)) } });
+  assert.ok(sync(b.db, linked));
+  assert.throws(() => sync(b.db, edit(linked, (lines) => lines.map((l, i) => (i ? { ...l, price_unit: 500 } : l)))), /locked/);
+  assert.throws(() => sync(b.db, edit(b.db, (lines) => [...lines, { id: 9999, is_downpayment: true, qty: 0, price_unit: 50 }])), /locked/);
+  assert.throws(() => sync(b.db, edit(linked, (lines) => [...lines, { id: 9998, display_type: 'line_note', name: 'x', qty: 0 }])), /locked/);
+});
+
+test('a bill in another currency at the order price matches without a price warning', () => {
+  const s = setup();
+  const cur = create(s.db, 'res.currency', { name: 'XTA', symbol: 'X', rounding: 0.01, rate_ids: [{ date: '2025-01-01', rate: 0.5 }] });
+  const b = newBill(cur.db, [{ product_id: s.product, name: 'Work', qty: 4, price_unit: 50, tax: 0 }], { currency_id: cur.id });
+  const db = link(b.db, b.id, { mode: 'match', purchase_order_id: s.po });
+  assert.equal(matchBill(db, b.id)[0].priceDifference, 0);
+  assert.deepEqual([bill(db, b.id).currency_id, bill(db, b.id).invoice_currency_rate], [cur.id, 0.5]);
+});
+
+test('a bill already on an order asks for that order instead of making another', () => {
+  const s = setup();
+  const b = newBill(s.db, [{ product_id: s.product, name: 'Work', qty: 4, price_unit: 100, tax: 0 }], { purchase_id: s.po });
+  assert.throws(() => link(b.db, b.id, { mode: 'add' }), /already on a purchase order/);
 });

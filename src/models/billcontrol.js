@@ -1,6 +1,7 @@
 import { billLineOf, billPolicy, purchaseLineId } from './purchase-links.js';
 import { create, read, search, write } from '../orm.js';
 import { addDays, amounts, subtotal, today } from './common.js';
+import { conversionRate } from './currency.js';
 import { dueDate } from './terms.js';
 import { invoiceCurrencyRate, invoiceLineOriginalAccount, resolveDocumentJournal } from './ledger.js';
 import { purchasePlusModels } from './purchaseplus.js';
@@ -107,6 +108,10 @@ function matches(db, bill) {
   const used = new Map();
   const prior = previousBills(db, bill, po).flatMap((m) => (m.invoice_line_ids ?? []).map((line) => ({ ...line, purchase_line_id: purchaseLineId(db, line, po.id) })));
   const curr = documentCurrency(db, bill);
+  // The order's prices, in the bill's currency at its date.
+  const orderCurr = documentCurrency(db, po);
+  const rate = orderCurr.id === curr.id ? 1 : conversionRate(db, orderCurr.id, curr.id, bill.invoice_date ?? bill.date ?? today(), bill.company_id ?? 1);
+  if (!rate) throw new Error('Set an exchange rate between the bill and purchase order currencies first');
   return (bill.invoice_line_ids ?? []).map((line) => ({ ...line, purchase_line_id: purchaseLineId(db, line, po.id) })).filter((l) => l.product_id && !l.is_downpayment && !['line_section', 'line_note', 'line_subsection'].includes(l.display_type)).map((l) => {
     const source = (po.order_line ?? []).filter((p) => p.product_id === l.product_id
       && (!l.purchase_line_id || p.id === l.purchase_line_id));
@@ -123,7 +128,7 @@ function matches(db, bill) {
       expected += take * number(p.price_unit) * (1 - number(p.discount) / 100);
       left -= take;
     }
-    const priceDifference = roundCurrency(subtotal(l, db) - expected, curr);
+    const priceDifference = roundCurrency(subtotal(l, db) - expected * rate, curr);
     used.set(key, (used.get(key) ?? 0) + billedQty);
     const hasPriceDiff = roundCurrency(Math.abs(priceDifference), curr) > 0;
     return { product_id: l.product_id, billedQty, receivedQty, orderedQty, priceDifference,

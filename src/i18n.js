@@ -2506,6 +2506,7 @@ const ar = {
   'Select a draft vendor bill with lines that are not on a purchase order yet': 'اختر فاتورة مورد مسودة فيها بنود غير مرتبطة بأمر شراء',
   'Choose how to add the bill to the purchase order': 'اختر طريقة إضافة الفاتورة إلى أمر الشراء',
   'Select the purchase order to match': 'اختر أمر الشراء المراد مطابقته',
+  'This bill is already on a purchase order. Select that order.': 'هذه الفاتورة مرتبطة بالفعل بأمر شراء. اختر ذلك الأمر.',
   'Unlock the purchase order before adding lines to it': 'افتح قفل أمر الشراء قبل إضافة بنود إليه',
   'The taxes of a confirmed or cancelled purchase order cannot change.': 'لا يمكن تغيير ضرائب أمر شراء مؤكد أو ملغى.',
   'The order date is set when the purchase order is confirmed.': 'يُحدَّد تاريخ الطلب عند تأكيد أمر الشراء.',

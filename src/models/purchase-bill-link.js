@@ -1,17 +1,13 @@
 // Vendor bill → purchase order (Odoo purchase: Bill Matching and its "Add to Purchase Order" dialog). An existing
 // draft bill is matched with an order's lines, adds its own lines to an order, or becomes the order's down payment.
-import { create, read, search, write } from '../orm.js';
-import { documentCurrency, roundCurrency } from '../money.js';
-import { conversionRate } from './currency.js';
+import { create, read, write } from '../orm.js';
 import { purchaseAccountingModels } from './purchaseaccounting.js';
-import { purchaseLineId } from './purchase-links.js';
+import { billedPrice, purchaseLineId } from './purchase-links.js';
 import { sameCommercialPartner } from './reconcile.js';
 import { createPicking } from './sales.js';
-import { today } from './common.js';
 import { t } from '../i18n.js';
 
 const companyOf = (r) => r.company_id ?? 1;
-const currencyOf = (db, r) => documentCurrency(db, r);
 
 /** The bill's own lines: not a section or note, and not on an order yet. */
 const openLines = (db, bill) => (bill.invoice_line_ids ?? []).map((line, index) => ({ line, index }))
@@ -32,23 +28,16 @@ export function linkBillWizard(db, bill) {
       { name: 'mode', type: 'selection', label: 'Action', required: true, default: !hasProducts ? 'downpayment' : bill.purchase_id ? 'match' : 'add',
         options: [['match', 'Match with the order lines'], ['add', 'Add the bill lines to the order'], ['downpayment', 'Add as Down Payment']] },
       { name: 'purchase_order_id', type: 'many2one', relation: 'purchase.order', label: 'Purchase Order', default: bill.purchase_id ?? null,
-        help: 'Leave empty to create a new purchase order.', domain: (order) => orderFits(db, bill, order) },
+        ...(bill.purchase_id ? { required: true } : { help: 'Leave empty to create a new purchase order.' }), domain: (order) => orderFits(db, bill, order) },
     ],
   };
 }
 
-const priceIn = (db, bill, order, price) => {
-  const from = currencyOf(db, bill);
-  const to = currencyOf(db, order);
-  if (from.id === to.id) return Number(price) || 0;
-  const rate = conversionRate(db, from.id, to.id, order.date_order ?? today(), companyOf(order));
-  if (!rate) throw new Error('Set an exchange rate between the bill and purchase order currencies first');
-  return roundCurrency((Number(price) || 0) * rate, to);
-};
+/** The bill line's whole tax snapshot, so an included price or a group of taxes computes the same on the order. */
+const taxesOf = (line) => Object.fromEntries(Object.entries(line).filter(([k]) => k.startsWith('tax') || k.endsWith('_repartition_line_ids')));
 
 const orderLineOf = (db, bill, order, line) => ({
-  name: line.name ?? '', uom_id: line.uom_id ?? null, price_unit: priceIn(db, bill, order, line.price_unit), discount: Number(line.discount) || 0,
-  tax_ids: line.tax_ids ?? [], tax_id: line.tax_id ?? null, tax: line.tax ?? 0,
+  ...taxesOf(line), name: line.name ?? '', uom_id: line.uom_id ?? null, price_unit: billedPrice(db, bill, order, line.price_unit), discount: Number(line.discount) || 0,
   ...(line.analytic_distribution ? { analytic_distribution: line.analytic_distribution } : {}),
 });
 
@@ -114,6 +103,7 @@ export function linkBillToOrder(db, billId, { mode, purchase_order_id: orderId }
   const run = { match: matchLines, add: addLines, downpayment: addDownPayments }[mode];
   if (!run) throw new Error('Choose how to add the bill to the purchase order');
   if (!orderId && mode === 'match') throw new Error('Select the purchase order to match');
+  if (!orderId && bill.purchase_id) throw new Error('This bill is already on a purchase order. Select that order.');
   let next = db;
   let id = orderId;
   if (!id) {
@@ -128,7 +118,9 @@ export function linkBillToOrder(db, billId, { mode, purchase_order_id: orderId }
   const out = run(next, bill, order, openLines(db, bill));
   const lines = bill.invoice_line_ids.map((line, index) => (out.links.has(index)
     ? { ...line, purchase_line_id: out.links.get(index), ...(out.downpayment ? { is_downpayment: true } : {}) } : line));
-  return { db: write(out.db, 'account.move', bill.id, { purchase_id: id, invoice_origin: bill.invoice_origin || order.name, invoice_line_ids: lines }), go: `#/purchase/${order.state === 'purchase' || mode === 'add' ? 'po' : 'rfq'}/${id}` };
+  // Choosing an order on a bill takes over its terms; a bill that was already entered keeps its own.
+  const own = Object.fromEntries(['partner_id', 'company_id', 'journal_id', 'currency_id', 'invoice_currency_rate', 'invoice_payment_term_id', 'invoice_date_due'].map((key) => [key, bill[key] ?? null]));
+  return { db: write(out.db, 'account.move', bill.id, { ...own, purchase_id: id, invoice_origin: bill.invoice_origin || order.name, invoice_line_ids: lines }), go: `#/purchase/${order.state === 'purchase' || mode === 'add' ? 'po' : 'rfq'}/${id}` };
 }
 
 export const linkBillButton = {
