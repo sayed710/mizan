@@ -7,6 +7,7 @@ import { models, readOnlyForApps, writableModelsForApps } from './models/index.j
 import { createCompany } from './models/company.js';
 import { journalItems } from './models/ledger.js';
 import { applyCount, deliver, receive, reverseReceipt, startCount, stockAccount } from './models/valuation.js';
+import { applyInventory, updateProductQuantity } from './models/quant.js';
 import { applyLandedCost } from './models/routes.js';
 import { applyDiff, diffDb } from './sync.js';
 
@@ -270,4 +271,43 @@ test('16: a location that is not an inventory loss never changes the counterpart
   const pick = create(p.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_dest_id: loc.id, move_ids: [{ product_id: p.id, qty: 2 }] });
   const db = run(pick.db, 'stock.picking', pick.id, 'Validate');
   assert.equal(balance(db, account.id), 0);
+});
+
+const quantOf = (db, productId, location) => search(db, 'stock.quant').find((q) => q.product_id === productId && (location == null ? q.quantity : q.location_id === location));
+const countAt = (db, quant, qty, options) => applyInventory(write(db, 'stock.quant', quant.id, { inventory_quantity: qty }), [quant.id], options);
+
+test('an Inventory user applies counts up and down without access to entries, and a forged one is refused', () => {
+  const p = goods(seed());
+  const shelf = create(p.db, 'stock.location', { name: 'Count Shelf', usage: 'internal', company_id: 1 });
+  let db = receive(receive(shelf.db, p.id, 4, 10), p.id, 4, 20);
+  db = sync(db, updateProductQuantity(db, p.id, 10), STOCK);
+  assert.equal(remaining(db, p.id), 150);
+  db = sync(db, countAt(db, quantOf(db, p.id), 7), STOCK);
+  assert.equal(remaining(db, p.id), 105);
+  const at = quantOf(db, p.id).location_id;
+  const move = create(db, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: at, location_dest_id: shelf.id, move_ids: [{ product_id: p.id, qty: 2 }] });
+  db = sync(db, run(move.db, 'stock.picking', move.id, 'Validate'), STOCK);
+  const tomorrow = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+  const next = countAt(db, quantOf(db, p.id, shelf.id), 5, { accounting_date: tomorrow, name: 'Shelf recount' });
+  const entry = layersOf(next, p.id).at(-1).move_id;
+  const synced = sync(db, next, STOCK);
+  assert.equal(read(synced, 'account.move', entry).date, tomorrow);
+  const forge = (lines) => ({ ...next, records: { ...next.records, 'account.move': next.records['account.move'].map((m) => (m.id === entry ? { ...m, line_ids: m.line_ids.map(lines) } : m)) } });
+  assert.throws(() => sync(db, forge((l) => ({ ...l, debit: l.debit * 3, credit: l.credit * 3 })), STOCK), /does not match/);
+  assert.throws(() => sync(db, forge((l) => (l.debit ? { ...l, account_id: 11 } : l)), STOCK), /does not match/);
+});
+
+test('a count, a cost edit and a receipt of one product in one save are repeated in the order they were made', () => {
+  const p = goods(seed());
+  const pick = transfer(receive(p.db, p.id, 4, 10), p.id, 2);
+  const base = pick.db;
+  const steps = {
+    count: (db) => updateProductQuantity(db, p.id, read(db, 'product', p.id).qty_available - 1),
+    cost: (db) => write(db, 'product', p.id, { cost: 14 }),
+    receipt: (db) => run(db, 'stock.picking', pick.id, 'Validate'),
+  };
+  for (const order of [['count', 'cost', 'receipt'], ['receipt', 'count', 'cost'], ['cost', 'receipt', 'count']]) {
+    const next = order.reduce((db, step) => steps[step](db), base);
+    for (const who of [CLERK, STOCK]) assert.equal(remaining(sync(base, next, who), p.id), remaining(next, p.id), order.join());
+  }
 });

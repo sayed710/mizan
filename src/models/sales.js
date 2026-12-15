@@ -956,7 +956,7 @@ export const salesModels = {
         { label: 'Generate Variants', when: (r) => !r.variant_of && (r.attribute_line_ids?.length || parseAttributes(r.attributes).length), run: (db, r) => ({ db: generateVariants(db, r) }) },
       ],
       smart: [{ label: 'Variants', model: 'product', field: 'variant_of', target: 'inventory/products' },
-        { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory' },
+        { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
       groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],

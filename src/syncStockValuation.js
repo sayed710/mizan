@@ -3,6 +3,7 @@ import { read } from './orm.js';
 import { addDays, today } from './models/common.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { COSTING_KEYS } from './models/valuation-changes.js';
+import { appliedCounts, isCountAdjustment, replayCount } from './syncStockCounts.js';
 import { costingEdits, editPosition, newLayersByProduct, replayCostingEdit } from './syncCostingEdits.js';
 
 const MISMATCH = 'Stock valuation of transfer {1} does not match the server computation';
@@ -24,8 +25,8 @@ function entryOf(db, moveId) {
   return [move.state, move.journal_id ?? null, move.date, move.move_type ?? 'entry', move.company_id ?? 1, sortJson(lines)];
 }
 
-/** One valuation layer without record ids, with the entry it posted. */
-const layerOutcome = (db, layer) => [layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
+/** One valuation layer without record ids (a count creates its own transfer), with the entry it posted. */
+const layerOutcome = (db, layer) => [layer.kind === 'adjustment' ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
   round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id)];
 
 /**
@@ -47,8 +48,9 @@ function valuationOutcome(db, base, scope) {
 }
 
 /** Whether a new layer belongs to the operations the server repeats. */
-const inScope = (layer, { pickings, products, costed }) => pickings.has(layer.picking_id) || (layer.opening && products.has(layer.product_id))
-  || (layer.kind === 'revaluation' && costed.has(layer.product_id));
+const inScope = (layer, { pickings, products, costed, counted }) => pickings.has(layer.picking_id) || (layer.opening && products.has(layer.product_id))
+  || (layer.kind === 'revaluation' && costed.has(layer.product_id))
+  || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id));
 
 /** Transfers in the order the client validated them: a batch in its line order, the rest by id. */
 function validationOrder(original, changed, pickings) {
@@ -59,12 +61,6 @@ function validationOrder(original, changed, pickings) {
   }
   const rank = (rec) => position.get(rec.id) ?? Number.MAX_SAFE_INTEGER;
   return [...pickings].sort((a, b) => rank(a) - rank(b) || a.id - b.id);
-}
-
-/** A physical count posts its own adjustment transfer, already done, against an inventory location. */
-function isCountAdjustment(db, rec) {
-  if (rec.origin !== 'Physical Inventory') return false;
-  return [rec.location_id, rec.location_dest_id].some((id) => read(db, 'stock.location', id)?.usage === 'inventory');
 }
 
 /** The server's data with the quality checks the diff resolved for these transfers, as the client saw them. */
@@ -178,7 +174,7 @@ const completedTransfers = (original, staged, changed) => changed
     return rec.picking_type !== 'internal' && !isCountAdjustment(staged, rec);
   });
 
-/** Repeat the transfers and costing edits of a diff in the client's order; null when one of them cannot run. */
+/** Repeat the transfers, costing edits and counts of a diff in the client's order; null when one of them cannot run. */
 function replayAll(start, original, staged, { pickings, edits, bills, layers }, late) {
   let db = start;
   let hidden = bills;
@@ -186,7 +182,7 @@ function replayAll(start, original, staged, { pickings, edits, bills, layers }, 
   const runEdits = (until) => {
     const due = queue.filter((item) => item.at < until);
     queue = queue.slice(due.length);
-    for (const { edit } of due) db = replayCostingEdit(db, edit, edit.layer?.date ?? today());
+    for (const { edit } of due) db = edit.count ? replayCount(db, edit) : replayCostingEdit(db, edit, edit.layer?.date ?? today());
   };
   try {
     for (const rec of pickings) {
@@ -209,30 +205,34 @@ function missesCompany(replay, original, costed, companies) {
 }
 
 /**
- * Transfers completed and costs edited in a synced diff are repeated on the server's own data, seeded with the diff's
+ * Transfers completed, costs edited and counts applied in a synced diff are repeated on the server's own data, seeded with the diff's
  * pricing inputs, in the client's order and on the client's date, and every valuation record the client sent must equal
- * what the server computes. `companies` are the ones the user may open (null: all). Returns the error message, or null, and the journal entries this verified.
+ * what the server computes. `companies` are the ones the user may open (null: all). Counts are repeated when another of
+ * these operations touches their products, or when the user posts no entries themself. Returns the error message, or null, and the journal entries this verified.
  */
-export function verifySyncedValuation(original, staged, changed, companies = null) {
+export function verifySyncedValuation(original, staged, changed, { companies = null, postsEntries = true } = {}) {
   const done = completedTransfers(original, staged, changed);
   const layersOf = newLayersByProduct(original, staged);
   const { edits, products: costed } = costingEdits(original, staged, changed, layersOf);
   const verified = new Set();
-  if (!done.length && !costed.size) return { error: null, verified };
+  const layers = [...layersOf.values()].flat();
+  const moved = new Set([...costed, ...done.flatMap((rec) => (rec.move_ids ?? []).map((line) => line.product_id))]);
+  const counts = appliedCounts(original, staged, changed, layers).filter(({ layer }) => moved.has(layer.product_id) || (!postsEntries && layer.move_id));
+  if (!done.length && !costed.size && !counts.length) return { error: null, verified };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
-  const mismatch = pickings.length ? MISMATCH.replace('{1}', name(pickings[0])) : COST_MISMATCH.replace('{1}', name(read(staged, 'product', [...costed][0])));
+  const mismatch = pickings.length ? MISMATCH.replace('{1}', name(pickings[0])) : COST_MISMATCH.replace('{1}', name(read(staged, 'product', [...costed][0] ?? counts[0].layer.product_id)));
   const late = pickings.find((rec) => rec.date_done && !nearToday(rec.date_done));
   if (late) return { error: MISMATCH.replace('{1}', name(late)), verified };
   if (edits.some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
   const ids = new Set(pickings.map((rec) => rec.id));
-  const scope = { pickings: ids, costed, products: new Set([...costed, ...pickings.flatMap((rec) => (rec.move_ids ?? []).map((line) => line.product_id))]) };
+  const counted = new Set(counts.map(({ layer }) => layer.product_id));
+  const scope = { pickings: ids, costed, counted, products: new Set([...moved, ...counted]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
-  const layers = [...layersOf.values()].flat();
   const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);
   const replays = (edits.some((edit) => !edit.layer) && pickings.length ? [false, true] : [false])
-    .map((placedLate) => replayAll(start, original, staged, { pickings, edits, bills, layers }, placedLate));
+    .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts], bills, layers }, placedLate));
   if (!replays.some((replay) => replay && valuationOutcome(replay, original, scope) === expected)) {
     const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };

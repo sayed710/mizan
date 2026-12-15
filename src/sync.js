@@ -1370,7 +1370,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
   const staged = { ...db, records, seq: stagedSeq };
-  const valuation = verifySyncedValuation(db, staged, changed, companies);
+  const valuation = verifySyncedValuation(db, staged, changed, { companies, postsEntries: !allowed || allowed.has('account.move') });
   if (valuation.error) throw new Error(valuation.error);
   // Stock users post no entries of their own: only those of the valuation the server has just computed itself.
   if (allowed && !allowed.has('account.move') && changed.some(([model, rec]) => model === 'account.move' && !valuation.verified.has(rec.id))) throw new Error('No access to account.move');
