@@ -33,7 +33,7 @@ test('migration 104 initializes report snapshots without overwriting existing va
 
 test('the shipped seed is current and every seeded record can be saved again unchanged', () => {
   const db = seed();
-  assert.equal(db.schema_version, 107);
+  assert.equal(db.schema_version, 108);
   assert.equal(migrate(db), db);
   for (const [model, recs] of Object.entries(db.records)) {
     for (const r of recs) {
@@ -63,7 +63,7 @@ function legacyDb() {
 test('older data is migrated once, then saves cleanly', () => {
   const old = legacyDb();
   const db = migrate(old);
-  assert.equal(db.schema_version, 107);
+  assert.equal(db.schema_version, 108);
   assert.equal(migrate(db), db, 'a migrated database is left alone');
 
   const doc = db.records['documents.document'][0];
@@ -126,7 +126,7 @@ test('the migrated data and its version are persisted', () => {
   const db = migrate(loaded);
   storage.save(loaded, db);
   const again = storage.load();
-  assert.equal(again.schema_version, 107);
+  assert.equal(again.schema_version, 108);
   assert.equal(migrate(again), again, 'nothing left to run after a restart');
   assert.deepEqual(again.records['documents.document'][0].tag_ids, db.records['documents.document'][0].tag_ids);
 });
@@ -282,4 +282,21 @@ test('migration 39 leaves a removal note for follow-up when its tax name matches
   });
   assert.deepEqual(db.records['account.fiscal.position'].find((f) => f.id === exportFp.id).excluded_tax_ids, []);
   assert.deepEqual(mapTax(db, exportFp.id, stamp.id), [stamp.id]);
+});
+
+test('migration 108 gives an existing warehouse its operation types, and leaves one that has them alone', () => {
+  const base = seed();
+  const whs = base.records['stock.warehouse'] ?? [];
+  const wh = whs.find((w) => w.lot_stock_id);
+  assert.ok(wh, 'the seed has a warehouse with a stock location');
+  const stripped = { ...base, schema_version: 107, records: { ...base.records,
+    'stock.picking.type': [],
+    'stock.warehouse': whs.map((w) => ({ ...w, in_type_id: null, out_type_id: null, int_type_id: null, pick_type_id: null, pack_type_id: null })) } };
+  const db = migrate(stripped);
+  const after = db.records['stock.warehouse'].find((w) => w.id === wh.id);
+  for (const f of ['in_type_id', 'out_type_id', 'int_type_id']) assert.ok(after[f], f);
+  const codes = db.records['stock.picking.type'].filter((t) => t.warehouse_id === wh.id).map((t) => t.code);
+  assert.ok(codes.includes('incoming') && codes.includes('outgoing') && codes.includes('internal'));
+  const again = MIGRATIONS.find((m) => m.version === 108).up(db);
+  assert.equal(again.records['stock.picking.type'].length, db.records['stock.picking.type'].length);
 });
