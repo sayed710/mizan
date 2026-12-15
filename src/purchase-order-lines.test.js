@@ -6,7 +6,7 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { selectedSeller, withOrderSections } from './models/purchase-order-lines.js';
 import { vendorWarnings } from './models/crm.js';
-import { applyVendorPrices, chooseAlternative, compareAlternatives, confirmRequisition, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
+import { applyVendorPrices, chooseAlternative, compareAlternatives, confirmRequisition, migrateSupplierinfoCompany, newQuotationFromRequisition, remainingQty } from './models/purchaseplus.js';
 import { rateAt } from './models/currency.js';
 import { createCompany, restrictRecords, setCompanies } from './models/company.js';
 import { newDefaults } from './views/formDefaults.js';
@@ -882,4 +882,92 @@ test('a 20,000,000-unit blanket order keeps a 0.01 balance and refuses a 0.01 ov
   assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0]);
   db = sync(base, db);
   assert.equal(read(db, 'purchase.requisition', agreement.id).line_ids[0].qty_ordered, 20000000);
+});
+
+test('upgrade: vendor lines stored before they had a company stay the main company\'s; lines saved shared reach every company', () => {
+  let { db, lamp } = setup();
+  const beta = createCompany(db, { name: 'Beta Co' });
+  db = beta.db;
+  const betaVendor = create(db, 'res.partner', { name: 'Beta-only vendor', company_id: beta.id });
+  db = betaVendor.db;
+  // Lines saved before product.supplierinfo had a company field: no company_id key at all.
+  const legacy = stored(db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 17, min_qty: 1, sequence: 10, delay: 0 });
+  const legacyBeta = stored(legacy.db, 'product.supplierinfo', { partner_id: betaVendor.id, product_id: lamp, price: 11, min_qty: 1, sequence: 10, delay: 0 });
+  db = migrateSupplierinfoCompany(legacyBeta.db);
+  assert.deepEqual([legacy.id, legacyBeta.id].map((id) => read(db, 'product.supplierinfo', id).company_id), [1, 1], 'pre-feature lines are company 1\'s');
+  assert.equal(migrateSupplierinfoCompany(db), db, 'nothing left to change on a second run');
+  // A line saved shared after the upgrade keeps no company.
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: lamp, price: 25, min_qty: 1, company_id: null }).db;
+  const branchDb = { ...db, records: restrictRecords(db, new Set([beta.id])).records };
+  assert.deepEqual(search(branchDb, 'product.supplierinfo').filter((s) => s.product_id === lamp).map((s) => s.price), [25], 'the branch snapshot holds only the shared line');
+  assert.equal(vendorPrice(branchDb, lamp, { qty: 2, companyId: beta.id })?.price, 25);
+  assert.equal(vendorPrice(db, lamp, { qty: 2, companyId: beta.id })?.price, 25, 'the legacy lines never price a branch quotation');
+  assert.equal(vendorPrice(db, lamp, { qty: 2, companyId: 1 })?.price, 17, 'the main company keeps its legacy price');
+});
+
+test('a shared vendor line whose vendor no longer exists is not read as shared', () => {
+  let { db, lamp } = setup();
+  const gone = stored(db, 'product.supplierinfo', { partner_id: 9999, product_id: lamp, price: 1, min_qty: 1, company_id: null, sequence: 1, delay: 0 });
+  db = create(gone.db, 'product.supplierinfo', { partner_id: 2, product_id: lamp, price: 30, min_qty: 1, company_id: null }).db;
+  assert.equal(vendorPrice(db, lamp, { qty: 2, companyId: 1 })?.price, 30);
+});
+
+test('replenishment orders a vendor minimum only from the vendor it belongs to', () => {
+  let db = seed();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  // The product's vendor (2) sells by the dozen; vendor 3 comes first and sells singles.
+  const product = create(db, 'product', { name: 'Grommet', type: 'goods', cost: 2, uom_id: units.id, vendor_id: 2 });
+  db = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 12, min_qty: 1, uom_id: dozen.id, sequence: 10 }).db;
+  const singles = create(db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, price: 1.5, min_qty: 1, uom_id: units.id, sequence: 1 });
+  db = singles.db;
+  const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 1, route_id: 'buy', company_id: 1 });
+  db = op.db;
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 1, 'the singles vendor already accepts one unit');
+  const before = search(db, 'purchase.order').length;
+  let [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [3, 1, 1.5]);
+  // Vendor 3 now needs five: nobody accepts one, so the product's vendor's dozen is ordered from that vendor.
+  db = write(db, 'product.supplierinfo', singles.id, { min_qty: 5 });
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 12);
+  [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 12, 1], 'not vendor 3 at a dozen it never asked for');
+});
+
+test('a vendor tier is reached only by its own quantity, at any size and across units', () => {
+  let db = seed();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const dozen = search(db, 'uom.uom').find((u) => u.name === 'Dozens');
+  const product = create(db, 'product', { name: 'Pellet', type: 'goods', cost: 2, uom_id: units.id });
+  db = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, price: 1, min_qty: 10000000000.07, uom_id: units.id }).db;
+  assert.equal(vendorPrice(db, product.id, { qty: 10000000000.06, uomId: units.id }), null, 'one 0.01 step below the tier, same unit');
+  assert.equal(vendorPrice(db, product.id, { qty: 10000000000.07, uomId: units.id })?.price, 1);
+  // A tier in dozens: 833,333,333.34 dozen is 10,000,000,000.08 units.
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: product.id, price: 6, min_qty: 833333333.34, uom_id: dozen.id }).db;
+  assert.equal(vendorPrice(db, product.id, { partnerId: 3, qty: 10000000000.08, uomId: units.id })?.price, 0.5);
+  assert.equal(vendorPrice(db, product.id, { partnerId: 3, qty: 10000000000.07, uomId: units.id }), null, 'one 0.01-unit step below the dozen tier');
+});
+
+test('a 10,000,000,000.01-unit blanket order keeps its last 0.01 and refuses a 0.01 overage', () => {
+  let { db } = setup();
+  const units = search(db, 'uom.uom').find((u) => u.name === 'Units');
+  const made = create(db, 'product', { name: 'Bead', type: 'goods', purchase_method: 'receive', cost: 1, uom_id: units.id });
+  const agreement = create(made.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: made.id, product_qty: 10000000000.01, uom_id: units.id, price_unit: 1 }] });
+  db = confirmRequisition(agreement.db, agreement.id);
+  const order = (qty) => {
+    const quote = newQuotationFromRequisition(db, agreement.id);
+    const [line] = read(quote.db, 'purchase.order', quote.id).order_line;
+    return { db: write(quote.db, 'purchase.order', quote.id, { order_line: [{ ...line, qty }] }), id: quote.id };
+  };
+  const over = order(10000000000.02);
+  assert.throws(() => run(over.db, 'purchase.order', over.id, 'Confirm Order'), /Quantity exceeds the blanket order remaining quantity/, 'a 0.01 overage at full size');
+  const first = order(10000000000);
+  db = run(first.db, 'purchase.order', first.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0.01], 'the last 0.01 is still left');
+  const tooMany = order(0.02);
+  assert.throws(() => run(tooMany.db, 'purchase.order', tooMany.id, 'Confirm Order'), /Quantity exceeds the blanket order remaining quantity/);
+  const last = order(0.01);
+  db = run(last.db, 'purchase.order', last.id, 'Confirm Order');
+  assert.deepEqual(remainingQty(db, agreement.id).map((l) => l.remaining), [0]);
 });

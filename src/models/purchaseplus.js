@@ -47,28 +47,31 @@ export function agreementUnit(db, productId, agreed = null) {
 
 /**
  * Quantities free of binary conversion noise (0.1 dozen is 1.2000000000000002 units), so an exact quantity is not refused
- * and an exhausted line keeps no tiny remainder; 12 significant digits leave any real difference untouched.
+ * and an exhausted line keeps no tiny remainder; 15 significant digits (what a double holds) keep every unit increment
+ * up to 10^12, so 10,000,000,000.01 stays 10,000,000,000.01.
  */
-const cleanQty = (qty) => Number(Number(qty).toPrecision(12));
+const cleanQty = (qty) => Number(Number(qty).toPrecision(15));
 
 /**
- * `a - b` cut to 12 significant digits of the larger operand, not of the result: 20,000,000 less 19,999,999.99 is 0.01,
- * not the binary 0.0100000016391 a cut of the difference alone would keep.
+ * `a - b` cut 14 digits below the larger operand, not 15 digits of the result: 20,000,000 less 19,999,999.99 is 0.01,
+ * not the binary 0.0100000016391 a cut of the difference alone would keep. The cut (0.0001 at 10^10) stays far below any
+ * unit's rounding and above the operands' own binary error, so a one-increment balance or overage is never erased.
  */
 const cleanDiff = (a, b) => {
   const scale = Math.max(Math.abs(Number(a) || 0), Math.abs(Number(b) || 0));
   if (!scale) return 0;
-  const step = 10 ** (Math.floor(Math.log10(scale)) - 11);
+  const step = 10 ** (Math.floor(Math.log10(scale)) - 14);
   return cleanQty(Math.round((Number(a) - Number(b)) / step) * step);
 };
 
 /**
- * The margin two agreement quantities may differ by and still be equal: each converted quantity is cut to 12 significant
- * digits, so 11 units and then 1 unit of a one-dozen agreement round to 0.083333333333 dozen left and 0.0833333333333
- * dozen asked. A relative 1e-9 absorbs that noise; it is capped below half the agreement unit's rounding (0.01 when
- * unknown), so on a very large agreement one rounding step (0.01 of 20,000,000) still counts as left or as an overage.
+ * The margin two agreement quantities may differ by and still be equal, for conversion noise only (subtraction is
+ * cleanDiff's): each converted quantity is cut to 15 significant digits, so 11 units and then 1 unit of a one-dozen
+ * agreement leave and ask slightly different twelfths. A relative 1e-13 absorbs that noise; it is capped below half the
+ * agreement unit's rounding (0.01 when unknown), so on a very large agreement one rounding step (0.01 of 10,000,000,000)
+ * still counts as left or as an overage.
  */
-const qtyTolerance = (db, qty, unitId) => Math.min(1e-9 * Math.max(1, Math.abs(Number(qty) || 0)), (Number(read(db, 'uom.uom', unitId)?.rounding) || 0.01) / 2);
+const qtyTolerance = (db, qty, unitId) => Math.min(1e-13 * Math.max(1, Math.abs(Number(qty) || 0)), (Number(read(db, 'uom.uom', unitId)?.rounding) || 0.01) / 2);
 
 /**
  * An order line's quantity in the agreement unit `basis` (default: agreementUnit without a stored unit), as Odoo's
@@ -213,6 +216,19 @@ export function blanketExpiryCheck(db, date = today()) {
   return search(db, 'purchase.requisition').filter((r) => r.type === 'blanket' && r.state === 'ongoing' && r.date_end && r.date_end < date)
     .reduce((next, r) => closeRequisition(orders(next, r.id).filter(draft)
       .reduce((acc, p) => write(acc, 'purchase.order', p.id, { state: 'cancel' }), next), r.id), db);
+}
+
+/**
+ * Upgrade step for vendor price lines stored before they had a company (to be registered once in migrations.js, in the
+ * release that makes a line without a company shared): such a line was the main company's (company 1, as the ORM read a
+ * missing company), and in Odoo it would carry the company it was made in (product_supplierinfo.py company_id default
+ * env.company). So it gets company 1, and no company keeps meaning "shared by every company" only for lines saved
+ * without one from then on. Returns `db` unchanged when no line needs it.
+ */
+export function migrateSupplierinfoCompany(db) {
+  const list = db?.records?.['product.supplierinfo'];
+  if (!Array.isArray(list) || !list.some((r) => r && typeof r === 'object' && !r.company_id)) return db;
+  return { ...db, records: { ...db.records, 'product.supplierinfo': list.map((r) => (r && typeof r === 'object' && !r.company_id ? { ...r, company_id: 1 } : r)) } };
 }
 
 const purchase = salesModels['purchase.order'];

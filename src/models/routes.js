@@ -85,17 +85,27 @@ export function procure(db, order) {
 }
 
 /**
- * A quantity in another unit, at full precision and cut to 12 significant digits (as purchaseplus cleanQty), so a
- * minimum converted to the stock unit and back is the minimum again (0.7 dozen is 8.4 units, not 0.6999999999999998
- * dozen); 12 digits leave any quantity a unit's rounding can express untouched.
+ * Whether `qty` in `orderUnit` reaches a vendor line's minimum, which is stated in the line's own unit. In the same unit
+ * the comparison is exact, so 10,000,000,000.06 never reaches a 10,000,000,000.07 tier. Across units the quantity is
+ * converted at full precision and only binary conversion noise is forgiven (a relative 1e-13, capped below half a
+ * rounding step of either unit), so 8.4 units reach an exact 0.7-dozen minimum while one rounding step below it never
+ * does, at any size.
  */
-export const qtyInUnit = (db, qty, fromUomId, toUomId) => Number((fromUomId && toUomId && fromUomId !== toUomId
-  ? convert(db, Number(qty) || 0, fromUomId, toUomId, { round: false }) : Number(qty) || 0).toPrecision(12));
+export function meetsMinQty(db, qty, orderUnit, line) {
+  const min = Number(line.min_qty ?? 0);
+  if (!line.uom_id || !orderUnit || line.uom_id === orderUnit) return min <= (Number(qty) || 0);
+  const converted = convert(db, Number(qty) || 0, orderUnit, line.uom_id, { round: false });
+  const step = (id) => Number(read(db, 'uom.uom', id)?.rounding) || 0.01;
+  const noise = Math.min(1e-13 * Math.max(1, Math.abs(min)), step(line.uom_id) / 2, convert(db, step(orderUnit), orderUnit, line.uom_id, { round: false }) / 2);
+  return min <= converted + noise;
+}
 
 /** Whether a record linked from a vendor line (vendor, product) is shared by every company or belongs to `companyId`. */
 const linkedIn = (db, model, id, companyId) => {
-  const company = id ? read(db, model, id)?.company_id : null;
-  return !company || company === companyId;
+  if (!id) return true;
+  // A vendor or product that no longer exists is not a shared record: the line is left out.
+  const linked = read(db, model, id);
+  return Boolean(linked) && (!linked.company_id || linked.company_id === companyId);
 };
 
 /**
@@ -117,7 +127,8 @@ export const supplierUnitFits = (db, productId, uomId) => {
  * and _get_filtered_supplier for the document's company): a line without a company is never read as the main company's.
  * A shared line whose vendor or product belongs to another company is left out for this company (Odoo's _check_company
  * lets a line without a company link only records without one, odoo/orm/models.py _check_company_domain; older lines are
- * filtered here so replenishment never picks a vendor its RFQ cannot use).
+ * filtered here so replenishment never picks a vendor its RFQ cannot use). A line whose vendor or product no longer exists
+ * is left out too, never read as shared.
  */
 export const supplierLines = (db, productId, { partnerId = null, companyId = null } = {}) => search(db, 'product.supplierinfo')
   .filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId) && supplierUnitFits(db, productId, s.uom_id)
@@ -127,8 +138,7 @@ export const supplierLines = (db, productId, { partnerId = null, companyId = nul
 export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(), currencyId = null, companyId = null, uomId = null } = {}) {
   const product = read(db, 'product', productId);
   const orderUnit = uomId ?? product?.uom_po_id ?? product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
-  // The quantity is compared in the line's own unit, cut by qtyInUnit as the minimums replenishment converts are.
-  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? qtyInUnit(db, qty, orderUnit, s.uom_id) : qty)
+  const info = supplierLines(db, productId, { partnerId, companyId }).filter((s) => meetsMinQty(db, qty, orderUnit, s)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
   if (!info) return null;

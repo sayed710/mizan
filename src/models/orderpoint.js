@@ -1,8 +1,8 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
 import { addDays, pad, today } from './common.js';
-import { qtyInUnit, supplierLines, vendorPrice } from './routes.js';
-import { uomForLegacy } from './uom.js';
+import { supplierLines, vendorPrice } from './routes.js';
+import { convert, uomForLegacy } from './uom.js';
 import { productTax } from './taxes.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 
@@ -92,23 +92,42 @@ const stockUnitOf = (db, prod) => prod?.uom_id ?? uomForLegacy(db, prod?.uom ?? 
 /**
  * A vendor pricelist line's minimum quantity in `unitId` (the stock unit): the minimum is in the line's own unit when it
  * has one, as vendorPrice compares it (one dozen is 12 units); a line without a unit states it in the order unit already.
- * Converted with qtyInUnit, the rule vendorPrice compares with, so an exact minimum qualifies after the round trip.
- * supplierLines leaves out lines whose unit cannot measure the product, so the conversion cannot fail.
+ * Converted up to the stock unit's rounding (uom.js convert), so the raised quantity always meets the minimum vendorPrice
+ * checks and an exact 0.7-dozen minimum is 8.4 units. supplierLines leaves out lines whose unit cannot measure the
+ * product, so the conversion cannot fail.
  */
 function minQtyIn(db, row, unitId) {
   const min = Number(row.min_qty) || 0;
-  return min > 0 && row.uom_id && unitId ? qtyInUnit(db, min, row.uom_id, unitId) : min;
+  return min > 0 && row.uom_id && unitId && row.uom_id !== unitId ? convert(db, min, row.uom_id, unitId) : min;
+}
+
+/**
+ * The vendor a Buy rule's demand goes to and the minimum it raises the demand to, decided once for the quantity shown
+ * and the RFQ made: a vendor line that already accepts the demand (vendorPrice, which prices the RFQ) raises nothing;
+ * otherwise the product's vendor when it has a line, else the line with the smallest minimum, at that vendor's own
+ * smallest minimum. So a vendor selling singles never inherits another vendor's one-dozen minimum.
+ */
+function demandVendor(db, prod, productId, qty, companyId, stockUnit) {
+  const suppliers = supplierLines(db, productId, { companyId });
+  if (!suppliers.length) return null;
+  const qualified = vendorPrice(db, productId, { qty, companyId, uomId: stockUnit });
+  if (qualified) return { partnerId: qualified.partner_id, min: 0 };
+  const preferred = prod?.vendor_id && suppliers.some((s) => s.partner_id === prod.vendor_id) ? prod.vendor_id : null;
+  const [smallest] = suppliers.filter((s) => !preferred || s.partner_id === preferred)
+    .map((s) => ({ partnerId: s.partner_id, min: minQtyIn(db, s, stockUnit), sequence: Number(s.sequence ?? 10), id: s.id }))
+    .sort((a, b) => a.min - b.min || a.sequence - b.sequence || a.id - b.id);
+  return { partnerId: smallest.partnerId, min: smallest.min };
 }
 
 /** The route a reordering rule orders with: its own, else Manufacture for a make-to-order product, else Buy. */
 const ruleRoute = (op, prod) => op.route_id || (prod?.route === 'mto_make' ? 'manufacture' : 'buy');
 
-/** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
-export function computeQtyToOrder(db, op) {
+/** How much brings forecast up to max, rounded up to vendor min quantity or packaging, and the vendor it is raised for. */
+function qtyToOrder(db, op) {
   const forecast = getForecast(db, op);
   const min = Number(op.product_min_qty) || 0;
   const max = Math.max(Number(op.product_max_qty) || 0, min);
-  if (forecast >= min) return 0;
+  if (forecast >= min) return { qty: 0, vendor: null };
 
   let needed = max - forecast;
 
@@ -117,19 +136,8 @@ export function computeQtyToOrder(db, op) {
   // lookup that orders them (orderOrderpoints). Minimums are compared in the stock unit the demand is counted in.
   // Only a Buy rule orders from a vendor, so a Manufacture rule's quantity ignores vendor minimums.
   const prod = read(db, 'product', op.product_id);
-  const suppliers = ruleRoute(op, prod) === 'buy' ? supplierLines(db, op.product_id, { companyId: op.company_id ?? 1 }) : [];
-  if (suppliers.length > 0) {
-    const stockUnit = stockUnitOf(db, prod);
-    let vendorMin = 0;
-    if (prod?.vendor_id) {
-      const match = suppliers.find((s) => s.partner_id === prod.vendor_id);
-      vendorMin = match ? minQtyIn(db, match, stockUnit) : 0;
-    }
-    if (!vendorMin) {
-      vendorMin = Math.min(...suppliers.map((s) => minQtyIn(db, s, stockUnit)));
-    }
-    if (vendorMin > 0) needed = Math.max(needed, vendorMin);
-  }
+  const vendor = ruleRoute(op, prod) === 'buy' ? demandVendor(db, prod, op.product_id, needed, op.company_id ?? 1, stockUnitOf(db, prod)) : null;
+  if (vendor?.min > 0) needed = Math.max(needed, vendor.min);
 
   // Packaging rounding check
   const packagings = (db.records['product.packaging'] ?? [])
@@ -140,7 +148,12 @@ export function computeQtyToOrder(db, op) {
     needed = Math.ceil(needed / packQty) * packQty;
   }
 
-  return needed;
+  return { qty: needed, vendor };
+}
+
+/** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
+export function computeQtyToOrder(db, op) {
+  return qtyToOrder(db, op).qty;
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
@@ -149,9 +162,9 @@ export function orderOrderpoints(db, ids) {
   for (const id of ids) {
     const op = read(next, 'stock.warehouse.orderpoint', id);
     if (!op || op.active === false) continue;
-    const qty = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
-      ? Number(op.qty_to_order_manual)
-      : computeQtyToOrder(next, op);
+    const manual = op.qty_to_order_manual != null && op.qty_to_order_manual !== '';
+    const computed = manual ? null : qtyToOrder(next, op);
+    const qty = manual ? Number(op.qty_to_order_manual) : computed.qty;
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
@@ -176,7 +189,11 @@ export function orderOrderpoints(db, ids) {
       // Replenishment lines carry no unit: their quantity is in the stock unit, so every price and minimum is taken in it.
       const stockUnit = stockUnitOf(next, prod);
       const suppliers = supplierLines(next, op.product_id, { companyId });
-      let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit });
+      // A quantity raised to a vendor's minimum is ordered from that vendor (qtyToOrder), not from another one it now
+      // happens to qualify for.
+      const raisedFor = computed?.vendor?.min > 0 ? computed.vendor.partnerId : null;
+      let best = (raisedFor && vendorPrice(next, op.product_id, { partnerId: raisedFor, qty, companyId, uomId: stockUnit }))
+        || vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit });
       // Whether a vendor line prices the quantity ordered itself (not only a raised one).
       const qualified = Boolean(best);
       if (!best && !prod?.vendor_id && suppliers.length > 0) {
