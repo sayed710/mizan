@@ -59,7 +59,7 @@ export const purchaseAccountingModels = {
     return {
       ...purchase,
       guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals) ?? receivedQtyError(db, before, after) ?? downPaymentError(after),
-      fields: { ...purchase.fields, note: { type: 'text', label: 'Terms and Conditions', placeholder: 'Define your terms and conditions …' } },
+      fields: { ...purchase.fields, note: { type: 'text', label: 'Terms and Conditions', showLabel: true, placeholder: 'Define your terms and conditions …' } },
       filters: [
         ...(purchase.filters ?? []),
         [

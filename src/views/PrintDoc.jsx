@@ -43,6 +43,9 @@ const isProformaMove = (r, isProforma = false) => Boolean(
   isProforma && r?.state === 'draft' && ['out_invoice', 'in_invoice'].includes(r?.move_type)
 );
 
+// What a customer or vendor sees of a line; accounts, analytics, routes and progress quantities are internal.
+const PRICED_COLUMNS = ['product_id', 'name', 'qty', 'uom_id', 'price_unit', 'discount', 'tax_ids'];
+
 // Document layouts per model: which fields form the header block and which one2many holds the lines.
 const LAYOUTS = {
   'account.move': {
@@ -52,12 +55,12 @@ const LAYOUTS = {
       }
       return t(moveDocumentTitle(r, db));
     },
-    lines: 'invoice_line_ids',
+    lines: 'invoice_line_ids', columns: PRICED_COLUMNS,
     info: ['invoice_date', 'invoice_date_due', 'delivery_date', 'ref', 'invoice_origin', 'payment_reference', 'incoterm_id', 'incoterm_location'],
     totals: (r) => (r.state === 'posted' ? ['amount_untaxed', 'amount_tax', 'amount_total', 'amount_residual'] : ['amount_untaxed', 'amount_tax', 'amount_total']),
   },
-  'sale.order': { title: (r) => t(r.state === 'sale' ? 'Sales Order' : 'Quotation'), lines: 'order_line', info: ['date_order', 'validity_date', 'user'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
-  'purchase.order': { title: (r) => t(r.state === 'purchase' ? 'Purchase Order' : 'Request for Quotation'), lines: 'order_line', info: ['date_order', 'date_planned'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
+  'sale.order': { title: (r) => t(r.state === 'sale' ? 'Sales Order' : 'Quotation'), lines: 'order_line', columns: PRICED_COLUMNS, info: ['date_order', 'validity_date', 'user'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
+  'purchase.order': { title: (r) => t(r.state === 'purchase' ? 'Purchase Order' : 'Request for Quotation'), lines: 'order_line', columns: PRICED_COLUMNS, info: ['date_order', 'date_planned'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
   'hr.payslip': { title: () => t('Payslip'), lines: 'line_ids', info: ['date_from', 'date_to'], totals: ['gross_wage', 'net_wage'], partner: 'employee_id', partnerModel: 'hr.employee' },
 };
 
@@ -279,7 +282,7 @@ function DepositSlip({ db, batch }) {
 }
 
 function printCell(db, model, k, f, l, rec) {
-  if (model === 'account.move' && (k === 'tax_id' || k === 'tax_ids')) {
+  if (model !== 'hr.payslip' && (k === 'tax_id' || k === 'tax_ids')) {
     return lineTaxDisplay(db, l);
   }
   const value = f.valueFallback && !(l[k]?.length) ? f.valueFallback(l) : l[k];
@@ -299,7 +302,10 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
   const signatureUrl = fileUrl(signer?.sign_signature);
   const totalWords = model === 'account.move' ? invoiceTotalInWords(db, rec, company, docLang) : null;
   const lineDef = def.fields[layout.lines];
-  const cols = Object.entries(lineDef.fields).filter(([, f]) => !f.hidden);
+  // A discount column is printed only when a line has one, as in Odoo.
+  const cols = layout.columns
+    ? layout.columns.filter((k) => k in lineDef.fields && (k !== 'discount' || (rec[layout.lines] ?? []).some((l) => Number(l.discount)))).map((k) => [k, lineDef.fields[k]])
+    : Object.entries(lineDef.fields).filter(([, f]) => !f.hidden);
   const priced = 'price_unit' in lineDef.fields;
   const rawLines = rec[layout.lines] ?? [];
   const preparedLines = model === 'account.move'
