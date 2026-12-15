@@ -99,6 +99,9 @@ function minQtyIn(db, row, unitId) {
 /** The rows whose minimum can count: a stored row in a unit of another category is skipped, as vendorPrice skips it. */
 const minimumRows = (db, rows, unitId) => rows.filter((s) => unitsCompatible(db, s.uom_id, unitId));
 
+/** The rule's route: its own, else manufacture for a make-to-order product, else buy (as orderOrderpoints runs it). */
+const routeOf = (op, prod) => op.route_id || (prod?.route === 'mto_make' ? 'manufacture' : 'buy');
+
 /** How much brings forecast up to max, rounded up to vendor min quantity or packaging. */
 export function computeQtyToOrder(db, op) {
   const forecast = getForecast(db, op);
@@ -112,7 +115,16 @@ export function computeQtyToOrder(db, op) {
   const prod = read(db, 'product', op.product_id);
   // The quantity is in the stock unit, so each minimum is converted from its row's unit (2 dozens: 24 units).
   const stockUnit = prod?.uom_id ?? uomForLegacy(db, prod?.uom ?? 'unit')?.id ?? null;
-  const suppliers = minimumRows(db, (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id), stockUnit);
+  // Only a buy rule takes a vendor's minimum, and only from a row that could sell it: this company's (or shared, no
+  // company), in date, in a unit that measures the stock unit, and (a blanket order) able to serve the raised quantity.
+  // Odoo 20 stock/models/stock_orderpoint.py:503-517 computes the demand from the forecast, and only a buy route rounds
+  // it by a vendor row (purchase_stock/models/stock.py:336-352, _select_seller: company, date, quantity) (E156).
+  const companyId = op.company_id ?? 1;
+  const day = today();
+  const suppliers = routeOf(op, prod) === 'manufacture' ? [] : minimumRows(db, (db.records['product.supplierinfo'] ?? []).filter((s) => s.product_id === op.product_id
+    && (!s.company_id || s.company_id === companyId) && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day)), stockUnit)
+    .filter((s) => !s.purchase_requisition_id
+      || blanketCanServe(db, s.purchase_requisition_id, op.product_id, Math.max(needed, minQtyIn(db, s, stockUnit)), { uomId: stockUnit, companyId }));
   if (suppliers.length > 0) {
     let vendorMin = 0;
     if (prod?.vendor_id) {
@@ -149,7 +161,7 @@ export function orderOrderpoints(db, ids) {
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    const route = op.route_id || (prod?.route === 'mto_make' ? 'manufacture' : 'buy');
+    const route = routeOf(op, prod);
 
     if (route === 'manufacture') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
@@ -184,11 +196,11 @@ export function orderOrderpoints(db, ids) {
         return blanketCanServe(next, s.purchase_requisition_id, op.product_id, qty, { uomId: stockUnit, companyId, alongside });
       };
       // The rows that could win but for their minimum: this company's, in date, in a unit that measures the stock unit,
-      // and (for a blanket order) able to serve the demand. A row vendorPrice would reject anyway must not lower the
+      // and (for a blanket order, checked only once the unit fits) able to serve the demand. A row vendorPrice would reject anyway must not lower the
       // retry minimum below every eligible vendor's.
       const day = today();
       const suppliers = minimumRows(next, search(next, 'product.supplierinfo').filter((s) => s.product_id === op.product_id && (!s.company_id || s.company_id === companyId)
-        && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day) && serves(s)), stockUnit);
+        && (!s.date_start || s.date_start <= day) && (!s.date_end || s.date_end >= day)), stockUnit).filter(serves);
       let bestQty = qty;
       let best = vendorPrice(next, op.product_id, { qty, companyId, uomId: stockUnit, accept: serves });
       const retried = !best && !prod?.vendor_id && suppliers.length > 0;
@@ -222,11 +234,15 @@ export function orderOrderpoints(db, ids) {
       const existingRfq = draftFor(vendor, requisitionId);
       // This rule's line moves when its demand now goes to another draft (e.g. it no longer fits a shared blanket order):
       // its old line on any other draft replenishment RFQ is removed, so only the revised quantity stays open to order.
-      // Other lines on those RFQs and every confirmed order are left as they are.
+      // Other lines on those RFQs and every confirmed order are left as they are. A draft left with no product line is
+      // cancelled (Mizan rule; Odoo 20 never moves a line, E157): an empty quotation must not stay confirmable or keep its
+      // blanket order from closing (purchaseplus.js closeRequisition).
       const ownLine = (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
       for (const po of search(next, 'purchase.order')) {
         if (po.id === existingRfq?.id || po.state !== 'draft' || po.origin !== 'Replenishment' || (op.company_id && po.company_id !== op.company_id)) continue;
-        if ((po.order_line ?? []).some(ownLine)) next = write(next, 'purchase.order', po.id, { order_line: po.order_line.filter((l) => !ownLine(l)) });
+        if (!(po.order_line ?? []).some(ownLine)) continue;
+        const kept = po.order_line.filter((l) => !ownLine(l));
+        next = write(next, 'purchase.order', po.id, { order_line: kept, ...(kept.some((l) => !l.display_type) ? {} : { state: 'cancel' }) });
       }
 
       if (existingRfq) {

@@ -102,10 +102,10 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
   const info = search(db, 'product.supplierinfo').filter((s) => s.product_id === productId && (!partnerId || s.partner_id === partnerId)
     && (!companyId || !s.company_id || s.company_id === companyId)
     && (requisitionId === undefined || !s.purchase_requisition_id || s.purchase_requisition_id === requisitionId)
-    && (!accept || accept(s))
     // A stored row whose unit is of another category than the order unit cannot price it (its save is refused now,
-    // purchaseplus.js supplierUnitError); it is skipped instead of failing the conversion below.
+    // purchaseplus.js supplierUnitError); it is skipped before `accept` or the conversion below can see it.
     && unitsCompatible(db, s.uom_id, orderUnit)
+    && (!accept || accept(s))
     && Number(s.min_qty ?? 0) <= (s.uom_id && orderUnit ? convert(db, qty, orderUnit, s.uom_id, { round: false }) : qty)
     && (!s.date_start || s.date_start <= date) && (!s.date_end || s.date_end >= date))
     .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
@@ -126,7 +126,8 @@ export function vendorPrice(db, productId, { partnerId, qty = 1, date = today(),
  * confirmation): the agreement must belong to `companyId`, must not be past its end date (blanketExpiryCheck closes it
  * then), and must still have that much left, or confirming the RFQ would be refused. An agreement that has not started
  * yet still serves, as in Odoo, whose agreement rows carry no dates (`_create_supplier_info`). The remaining quantity
- * is counted as purchaseplus.js `remainingQty` does (which imports this module, so it cannot be reused here).
+ * is counted as purchaseplus.js `remainingQty` does (which imports this module, so it cannot be reused here). A
+ * quantity in a unit the agreement line's unit cannot measure makes it decline instead of failing.
  */
 export function blanketCanServe(db, requisitionId, productId, qty, { uomId = null, date = today(), companyId = null, alongside = [] } = {}) {
   const r = (db.records['purchase.requisition'] ?? []).find((x) => x.id === requisitionId);
@@ -142,9 +143,13 @@ export function blanketCanServe(db, requisitionId, productId, qty, { uomId = nul
     const from = unit ?? stock;
     return from && lineUnit && from !== lineUnit ? convert(db, Number(q || 0), from, lineUnit, { round: false }) : Number(q || 0);
   };
-  const ordered = search(db, 'purchase.order').filter((p) => p.requisition_id === r.id && p.state === 'purchase')
-    .flatMap((p) => p.order_line ?? []).filter((l) => l.product_id === productId)
-    .reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
+  const orderedLines = search(db, 'purchase.order').filter((p) => p.requisition_id === r.id && p.state === 'purchase')
+    .flatMap((p) => p.order_line ?? []).filter((l) => l.product_id === productId);
+  // A quantity that cannot be put in the agreement line's unit (a unit edit moved it to another category) cannot be
+  // counted against the agreement: the blanket order declines the demand, so the caller tries the next vendor.
+  const counted = [{ uom_id: uomId }, ...orderedLines, ...alongside];
+  if (!counted.every((l) => unitsCompatible(db, l.uom_id ?? stock, lineUnit))) return false;
+  const ordered = orderedLines.reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
   const pending = alongside.reduce((sum, l) => sum + inLineUnit(l.qty, l.uom_id), 0);
   return inLineUnit(qty, uomId) + pending <= Number(line.product_qty || 0) - ordered + 1e-9;
 }

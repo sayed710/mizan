@@ -2,6 +2,8 @@
 // dates, remaining quantity), agreement currency on linked quotes, vendor price rows owned by an agreement, and
 // deleting an agreement whose quotation storage hides from the default search. Later round: vendor minimums in a pack
 // unit, two rules sharing one blanket order's remaining quantity, and a buyer's agreement delete unlinking locked quotations.
+// Later round: an emptied replenishment quotation, a blanket order whose unit changed category, and which vendor rows'
+// minimums raise a rule's quantity.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write, unlink } from './orm.js';
@@ -9,9 +11,10 @@ import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
-import { orderOrderpoints } from './models/orderpoint.js';
+import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
 import { agreementSupplierInfos, cancelRequisition, closeRequisition, confirmRequisition, newQuotationFromRequisition } from './models/purchaseplus.js';
 import { MIGRATIONS } from './migrations.js';
+import { addDays, today } from './models/common.js';
 
 const REQ = 'purchase.requisition';
 const PO = 'purchase.order';
@@ -380,4 +383,81 @@ test("asking to delete an agreement that is already gone does not unlock a quota
   assert.throws(() => applyDiff(dangling, diff, buyer), /locked: Purchase Agreement/);
   // An administrator may still correct it.
   assert.equal(stored(applyDiff(dangling, diff, { isAdmin: true, author: 'Admin' }), PO, quote.id).requisition_id ?? null, null);
+});
+
+test('a replenishment quotation left with no product line when its rule moves away is cancelled, through sync too', () => {
+  const { db: base, product, op } = replenishable();
+  const req = blanket(base, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  const before = replenishFor(confirmRequisition(req.db, req.id), op, 4);
+  const linked = draftsOf(before, product).find((o) => o.requisition_id === req.id);
+  assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 4]]);
+  assert.throws(() => closeRequisition(before, req.id), /Resolve draft quotations/);
+  // 12 exceed the 10: the rule's only line goes to vendor 3, and the emptied agreement quotation is cancelled.
+  const moved = replenishFor(before, op, 12);
+  const check = (db) => {
+    assert.deepEqual([read(db, PO, linked.id).state, read(db, PO, linked.id).order_line.length], ['cancel', 0]);
+    assert.throws(() => run(db, PO, linked.id, 'Confirm Order'), /not available/, 'a cancelled quotation cannot be confirmed');
+    assert.deepEqual(draftsOf(db, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => l.qty)]), [[null, 3, [12]]]);
+    assert.equal(read(closeRequisition(db, req.id), REQ, req.id).state, 'done');
+  };
+  check(moved);
+  check(applyDiff(before, diffDb(before, moved), { isAdmin: false, author: 'Buyer', login: 'buyer' }));
+});
+
+test('a blanket order whose unit moved to another category declines replenishment instead of failing it', () => {
+  const seeded = seed();
+  const units = unitId(seeded, 'Units');
+  const dozens = unitId(seeded, 'Dozens');
+  const kg = unitId(seeded, 'kg');
+  const { db: base, product, op } = replenishable({ uom_id: units });
+  const req = blanket(base, { line_ids: [{ product_id: product, product_qty: 4, uom_id: dozens, price_unit: 12 }] });
+  let db = confirmRequisition(req.db, req.id);
+  // A unit edit moves Dozens to the weight category: the agreement line and its vendor price no longer measure units.
+  const moveDozens = (d) => ({ ...d, records: { ...d.records, 'uom.uom': d.records['uom.uom'].map((u) => (u.id === dozens ? { ...u, category_id: read(d, 'uom.uom', kg).category_id } : u)) } });
+  const bought = replenishFor(moveDozens(db), op, 6);
+  assert.deepEqual(draftsOf(bought, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[null, 3, [[6, 40]]]]);
+  // The same when the agreement line is in units but a confirmed order counted against it is in dozens.
+  const plainReq = blanket(base, { line_ids: [{ product_id: product, product_qty: 100, price_unit: 2 }] });
+  db = confirmRequisition(plainReq.db, plainReq.id);
+  const quote = newQuotationFromRequisition(db, plainReq.id);
+  db = write(quote.db, PO, quote.id, { order_line: read(quote.db, PO, quote.id).order_line.map((l) => ({ ...l, qty: 1, uom_id: dozens })) });
+  db = run(db, PO, quote.id, 'Confirm Order').db;
+  assert.equal(read(db, PO, quote.id).state, 'purchase');
+  const fallback = replenishFor(moveDozens(db), op, 6);
+  assert.deepEqual(draftsOf(fallback, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[null, 3, [[6, 40]]]]);
+  // While the units still fit, that agreement serves the demand.
+  assert.deepEqual(draftsOf(replenishFor(db, op, 6), product).map((o) => [o.requisition_id ?? null, o.partner_id]), [[plainReq.id, 2]]);
+});
+
+test("only an eligible vendor row's pack minimum raises a buy rule's quantity, and never a manufacture rule's", () => {
+  const seeded = seed();
+  const units = unitId(seeded, 'Units');
+  const dozens = unitId(seeded, 'Dozens');
+  const { db: base, product, op } = replenishable({ uom_id: units, qty_available: 0 });
+  const row = base.records[INFO].find((s) => s.product_id === product);
+  // Forecast 0 below the minimum 1: 6 bring it up to the maximum. The only vendor row sells at least 2 dozens.
+  const ruled = write(base, OP, op, { product_min_qty: 1, product_max_qty: 6 });
+  const pack = (vals) => write(ruled, INFO, row.id, { min_qty: 2, uom_id: dozens, ...vals });
+  const qty = (db) => computeQtyToOrder(db, read(db, OP, op));
+  assert.equal(qty(ruled), 6);
+  assert.equal(qty(pack({})), 24, 'a valid row: 2 dozens are 24 units');
+  assert.equal(qty(pack({ date_end: addDays(today(), 30) })), 24, 'still in date');
+  assert.equal(qty(pack({ date_end: addDays(today(), -1) })), 6, 'an expired row');
+  assert.equal(qty(pack({ date_start: addDays(today(), 1) })), 6, 'a row not started yet');
+  assert.equal(qty(pack({ company_id: 2 })), 6, "another company's row");
+  assert.equal(qty(pack({ company_id: 1 })), 24, "the rule's company's row");
+  // The expired row's minimum does not inflate the order the rule then places with another vendor.
+  const expired = create(pack({ date_end: addDays(today(), -1) }), INFO, { partner_id: 2, product_id: product, price: 30 }).db;
+  assert.deepEqual(draftsOf(orderOrderpoints(expired, [op]), product).map((o) => [o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[2, [[6, 30]]]]);
+  // A manufacture rule ignores vendor minimums, even a valid row's.
+  const bom = create(pack({}), 'mrp.bom', { name: 'Pack BoM', product_id: product, product_qty: 1, components: [] });
+  const make = write(bom.db, OP, op, { route_id: 'manufacture' });
+  assert.equal(qty(make), 6);
+  assert.deepEqual(search(orderOrderpoints(make, [op]), 'mrp.production').filter((m) => m.product_id === product).map((m) => m.product_qty), [6]);
+  // A blanket order's row (the only one in date) counts only while it can serve the raised quantity.
+  const req = blanket(pack({ date_end: addDays(today(), -1) }), { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
+  const withBlanket = confirmRequisition(req.db, req.id);
+  const agreementRow = agreementSupplierInfos(withBlanket, req.id)[0];
+  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 8 })), 8, '8 fit in the 10 left');
+  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 12 })), 6, '12 do not');
 });
