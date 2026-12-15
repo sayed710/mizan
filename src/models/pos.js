@@ -12,6 +12,7 @@ import { cashRound, companyCurrencyRecord, round, roundCurrency } from '../money
 import { priceFor } from './pricelist.js';
 import { findAnalyticDistribution } from './analytic-distribution-models.js';
 import { normalizeDistribution } from '../analytic_distribution.js';
+import { isCashRoundingLine } from './finance.js';
 
 export const openSession = (db) => search(db, 'pos.session').find((s) => s.state === 'opened') ?? null;
 
@@ -443,7 +444,7 @@ function orderRoundingAccount(db, { original = null, config = null, roundingDiff
     const ids = original.accounting_entries?.map((entry) => entry.move_id) ?? [];
     for (const moveId of ids) {
       const move = read(db, 'account.move', moveId);
-      const roundingLine = (move?.line_ids ?? []).find((l) => l.name === 'Cash Rounding');
+      const roundingLine = (move?.line_ids ?? []).find((l) => isCashRoundingLine(l));
       if (roundingLine?.account_id) {
         const acc = read(db, 'account.account', roundingLine.account_id);
         if (!acc || acc.active === false || !accountInCompany(acc, companyId ?? 1)) {
@@ -698,7 +699,7 @@ function postOrderEntries(db, { stocked, lines, refund_of, session, partner_id, 
     const amt = Math.abs(roundingDiff);
     // A refund reverses the same rounding account, so the debit side flips with the document direction.
     const debit = refund_of ? isProfit : !isProfit;
-    saleLines.push(debit ? { account: acc, debit: amt, partner_id, name: 'Cash Rounding' } : { account: acc, credit: amt, partner_id, name: 'Cash Rounding' });
+    saleLines.push(debit ? { account: acc, debit: amt, partner_id, name: 'Cash Rounding', display_type: 'rounding' } : { account: acc, credit: amt, partner_id, name: 'Cash Rounding', display_type: 'rounding' });
   }
   const incomeByIndex = new Map();
   for (const posted of sale) {

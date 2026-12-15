@@ -178,6 +178,15 @@ export function invoiceTaxAmount(r, db, roundingMethod = companyRoundingMethod(d
 /** The cash rounding a document applies: like Odoo, a biggest-tax method does nothing when there is no tax to adjust. */
 export const appliedCashRounding = (rounding, hasTax) => (rounding && !(rounding.strategy === 'biggest_tax' && !hasTax) ? rounding : null);
 
+// Legacy lines without display_type predated custom base-line labels (base lines were always 'Sales'/'Purchases'), so the old name rule is exact for them.
+export function isDocumentNumberLine(line, moveName) {
+  return Boolean(line) && (line.display_type === 'payment_term' || (line.display_type == null && moveName != null && line.name === moveName));
+}
+
+export function isCashRoundingLine(line) {
+  return Boolean(line) && (line.display_type === 'rounding' || (line.display_type == null && line.name === 'Cash Rounding'));
+}
+
 /** Total of an account.move (invoice, bill, refund, or manual entry). */
 export function total(r, db) {
   if (r.move_type === 'entry') return (r.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
@@ -198,7 +207,11 @@ export function total(r, db) {
       ? roundCurrency(amounts(r.invoice_line_ids, docCurr, { roundingMethod, side }).untaxed + invoiceTaxAmount(r, db, roundingMethod), docCurr)
       : amounts(r.invoice_line_ids, docCurr, { roundingMethod, side }).total;
   if (r.invoice_cash_rounding_id && r.state === 'posted') {
-    const main = (r.line_ids ?? []).filter((l) => l.name === r.name);
+    const counterpartType = ['in_invoice', 'in_refund', 'in_receipt'].includes(r.move_type) ? 'liability_payable' : 'asset_receivable';
+    const ptLines = (r.line_ids ?? []).filter((l) => isDocumentNumberLine(l, r.name));
+    const main = ptLines.length
+      ? ptLines
+      : (db ? (r.line_ids ?? []).filter((l) => read(db, 'account.account', l.account_id)?.account_type === counterpartType) : []);
     if (main.length) return main.some((l) => l.currency_id) ? Math.abs(main.reduce((sum, l) => sum + (Number(l.amount_currency) || 0), 0)) : Math.abs(main.reduce((sum, l) => sum + (Number(l.debit) || 0) + (Number(l.credit) || 0), 0)) || base;
   }
   const selected = db && r.invoice_cash_rounding_id ? read(db, 'account.cash.rounding', r.invoice_cash_rounding_id) : null;

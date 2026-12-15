@@ -310,7 +310,7 @@ test('Qodo 9: checkout retains explicit analytic distribution and reflects it in
   // Verify journal entry lines and analytic lines use explicit allocation
   const posEntry = read(db, 'account.move', order.accounting_entries[0].move_id);
   assert.ok(posEntry, 'POS sale entry must exist');
-  const incomeLine = posEntry.line_ids.find((l) => l.name === 'Sales');
+  const incomeLine = posEntry.line_ids.find((l) => l.name === p.name);
   assert.deepEqual(incomeLine.analytic_distribution, explicitDist, 'Sales entry line must have explicit allocation');
 
   const analyticLines = search(db, 'account.analytic.line').filter((l) => l.move_id === posEntry.id);

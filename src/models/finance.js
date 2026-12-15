@@ -7,7 +7,7 @@ import { installments } from './terms.js';
 import { normalizePhone, queueSms } from './sms.js';
 import { models } from '../registry.js';
 import { create, getActiveCompany, postNote, read, search, write } from '../orm.js';
-import { addDays, commercialPartnerId, isoDate, sameCommercialPartner, today, total, validDate } from './common.js';
+import { addDays, commercialPartnerId, isCashRoundingLine, isDocumentNumberLine, isoDate, sameCommercialPartner, today, total, validDate } from './common.js';
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
@@ -442,6 +442,9 @@ function isBankStatementMove(db, moveId) {
 /** Review status (Odoo `checked`) stays writable on posted and locked entries. */
 const REVIEW_FIELDS = new Set(['to_check', 'review_state']);
 
+// Legacy lines without display_type predated custom base-line labels (base lines were always 'Sales'/'Purchases'), so the old name rule is exact for them.
+export { isCashRoundingLine, isDocumentNumberLine };
+
 function resequenceLineMatch(before, after) {
   const oldLines = before?.line_ids ?? [];
   const newLines = after?.line_ids ?? [];
@@ -449,7 +452,7 @@ function resequenceLineMatch(before, after) {
   return oldLines.every((ol, i) => {
     const nl = newLines[i];
     if (!ol || !nl) return ol === nl;
-    const renamed = ol.name === before.name && nl.name === after.name;
+    const renamed = isDocumentNumberLine(ol, before.name) && isDocumentNumberLine(nl, after.name) && ol.name === before.name && nl.name === after.name;
     return JSON.stringify(renamed ? { ...ol, name: nl.name } : ol) === JSON.stringify(nl);
   });
 }

@@ -54,7 +54,8 @@ test('posted foreign analytic lines share the ledger group rounded cent', () => 
  const m = create(b.db, 'account.move', { move_type: 'out_invoice', partner_id: 1, invoice_date: '2026-01-01', currency_id: fx.id, invoice_line_ids: [a.id, b.id].map((id) => ({ product_id: 5, qty: 1, price_unit: 0.01, tax: 0, analytic_distribution: { [id]: 100 } })) });
  const db = postMove(m.db, m.id);
  const posted = read(db, 'account.move', m.id);
- const booked = posted.line_ids.filter((line) => line.name === 'Sales').reduce((sum, line) => sum + line.credit - line.debit, 0);
+ const productName = read(db, 'product', 5).name;
+ const booked = posted.line_ids.filter((line) => line.name === productName).reduce((sum, line) => sum + line.credit - line.debit, 0);
  const analytics = db.records['account.analytic.line'].filter((line) => line.move_id === m.id);
  assert.equal(booked, 0.01);
  assert.equal(analytics.reduce((sum, line) => sum + line.amount, 0), booked);

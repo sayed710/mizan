@@ -29,9 +29,9 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
-import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
+import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
 import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
@@ -1401,6 +1401,9 @@ export function reverseDepreciation(db, move, options = {}) {
   const asset = (db.records['account.asset'] ?? []).find((a) => (a.depreciation_ids ?? []).some((line) => line.posted && line.move_id === move.id));
   if (!asset || move.state !== 'posted' || asset.disposal_date) throw new Error('Select an active posted depreciation entry');
   if ((db.records['account.move'] ?? []).some((m) => m.state === 'posted' && m.reversed_entry_id === move.id)) throw new Error('This depreciation has already been reversed');
+  // A paused asset posts nothing, so a reopened installment could neither be posted again nor disposed of, and resuming
+  // would shift it onto a later posted date. The asset is resumed first; its reopened installment then posts as usual.
+  if (asset.state === 'paused') throw new Error('Resume the asset before reversing its depreciation');
   const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
   const revDate = opts.date ?? today();
   // A reversal cannot be booked before the depreciation it reverses (Qodo 52).
@@ -2595,6 +2598,13 @@ export function payWithDiscount(db, id, amount, date = today(), options = {}) {
 
 const invoicePaymentMemo = (r) => r?.payment_reference?.trim() || r?.name || '';
 
+function isInstallmentModeActive(db, r, date, installmentsMode) {
+  if (installmentsMode === 'full') return false;
+  const d = date || today();
+  if (discountAvailable(db, r, d) > 0) return false;
+  return installmentDueSummary(db, r, d).hasInstallmentSwitch;
+}
+
 function registerPayment(db, r, values = {}) {
   if (['exception', 'no'].includes(shouldBePaid(db, r))) throw new Error('Resolve or approve the three-way matching exception before registering payment');
   const amount = promptedAmount(values.amount);
@@ -2621,7 +2631,8 @@ function registerPayment(db, r, values = {}) {
   }
   const memo = values.memo !== undefined ? values.memo : invoicePaymentMemo(r);
 
-  const isReconcile = !withholdOnly && values.payment_difference_handling === 'reconcile';
+  const installmentActive = isInstallmentModeActive(db, r, date, values.installments_mode);
+  const isReconcile = !withholdOnly && !installmentActive && values.payment_difference_handling === 'reconcile';
   if (isReconcile && !values.writeoff_account_id) throw new Error('Select a write-off account');
 
   const paid = payWithDiscount(db, r.id, amount, date, {
@@ -4028,7 +4039,7 @@ export function resequenceMoves(db, ids, values = {}, ctx = null) {
   for (const row of preview) {
     if (row.current_name === row.new_name) continue;
     const move = read(nextDb, 'account.move', row.id);
-    const renamedLines = (move.line_ids ?? []).map((line) => (line?.name === row.current_name ? { ...line, name: row.new_name } : line));
+    const renamedLines = (move.line_ids ?? []).map((line) => (isDocumentNumberLine(line, row.current_name) ? { ...line, name: row.new_name } : line));
     nextDb = write(nextDb, 'account.move', move.id, {
       name: row.new_name,
       line_ids: renamedLines,
@@ -4145,7 +4156,7 @@ function signedCompanyUntaxed(r, db) {
     const baseLines = (r.line_ids ?? []).filter((l) => {
       const accType = read(db, 'account.account', l.account_id)?.account_type;
       if (accType === 'asset_receivable' || accType === 'liability_payable') return false;
-      if (l.display_type === 'tax' || l.display_type === 'non_deductible_tax' || l.display_type === 'rounding' || l.name === 'Cash Rounding' || (l.tax_name && !l.tax_grid_base && !l.tax_zero)) return false;
+      if (l.display_type === 'tax' || l.display_type === 'non_deductible_tax' || isCashRoundingLine(l) || (l.tax_name && !l.tax_grid_base && !l.tax_zero)) return false;
       return true;
     });
     const balance = baseLines.reduce((sum, l) => sum + (Number(l.credit) || 0) - (Number(l.debit) || 0), 0);
@@ -7685,10 +7696,39 @@ export const accountingModels = {
             const initialDate = today();
             const initialCurrId = r.currency_id ?? companyCurrencyRecord(db, r.company_id)?.id;
             const docRound = (n) => roundCurrency(n, documentCurrency(db, r));
-            const openDocAmount = (date) => docRound(residual(r, db) - discountAvailable(db, r, date || today()));
+            const installmentInfo = (date) => {
+              const d = date || today();
+              const fullDoc = docRound(residual(r, db));
+              const disc = discountAvailable(db, r, d);
+              if (disc > 0) {
+                return { hasSwitch: false, docAmount: docRound(fullDoc - disc), fullDocAmount: fullDoc, modeLabel: null };
+              }
+              const summary = installmentDueSummary(db, r, d);
+              return {
+                hasSwitch: summary.hasInstallmentSwitch,
+                docAmount: summary.hasInstallmentSwitch ? summary.installmentAmount : fullDoc,
+                fullDocAmount: summary.fullResidual ?? fullDoc,
+                modeLabel: summary.modeLabel,
+              };
+            };
+            const openDocAmount = (date, installmentsMode = 'next') => {
+              const info = installmentInfo(date);
+              return installmentsMode === 'full' ? info.fullDocAmount : info.docAmount;
+            };
             const whResidualInPayCurr = (date, currId) => {
               const resWh = moveWithholdingResidual(r, db);
               return resWh > 0 ? paymentCurrencyAmount(db, r, resWh, date || today(), currId ?? initialCurrId) : 0;
+            };
+            const installmentModeActive = (vals) => isInstallmentModeActive(db, r, vals?.date, vals?.installments_mode);
+            const paymentAmountsFor = (d, c, instMode = 'next') => {
+              const info = installmentInfo(d);
+              const isInst = instMode !== 'full' && info.hasSwitch;
+              const openAmt = paymentCurrencyAmount(db, r, openDocAmount(d, instMode), d, c);
+              const fullAmt = paymentCurrencyAmount(db, r, info.fullDocAmount, d, c);
+              const whTotalAmt = whResidualInPayCurr(d, c);
+              const currRec = read(db, 'res.currency', c);
+              const whForMode = isInst && fullAmt > 0 ? roundCurrency(whTotalAmt * (openAmt / fullAmt), currRec) : whTotalAmt;
+              return { info, isInst, openAmt, fullAmt, whTotalAmt, whForMode, currRec };
             };
             const computeDiff = (vals) => {
               if (vals?.withhold === 'withhold') return 0;
@@ -7697,7 +7737,9 @@ export const accountingModels = {
               const entered = Number(vals?.amount);
               if (!Number.isFinite(entered)) return 0;
               const docAmount = invoiceCurrencyAmount(db, r, entered, d, c);
-              const target = docRound(residual(r, db) - appliedEarlyDiscount(db, r, docAmount, d));
+              // In installment mode the difference is measured against the installment, as in Odoo.
+              const installment = installmentModeActive(vals) ? installmentInfo(d).docAmount : null;
+              const target = installment ?? docRound(residual(r, db) - appliedEarlyDiscount(db, r, docAmount, d));
               const open = paymentCurrencyAmount(db, r, target, d, c);
               const currRec = read(db, 'res.currency', c);
               return roundCurrency(Math.max(0, open - entered), currRec);
@@ -7706,8 +7748,8 @@ export const accountingModels = {
               const diff = computeDiff(vals);
               if (!(diff > 0.000001)) return false;
               if (vals?.withhold === 'payment') {
-                const whRes = whResidualInPayCurr(vals?.date || today(), vals?.currency_id ?? initialCurrId);
-                if (whRes > 0 && Math.abs(diff - whRes) < 0.000001) return false;
+                const { whForMode } = paymentAmountsFor(vals?.date || today(), vals?.currency_id ?? initialCurrId, vals?.installments_mode === 'full' ? 'full' : 'next');
+                if (whForMode > 0 && Math.abs(diff - whForMode) < 0.000001) return false;
               }
               return true;
             };
@@ -7718,11 +7760,11 @@ export const accountingModels = {
             const displayWithholding = moveWithholdingResidual(r, db) !== 0 || hasWithholdingTaxes(db, companyId, taxUse);
             const payDefaults = partnerPaymentMethodDefaults(db, r.partner_id, direction, companyId);
             const generalJournalId = search(db, 'account.journal').find((j) => j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === companyId))?.id ?? null;
-            const initialOpen = paymentCurrencyAmount(db, r, openDocAmount(initialDate), initialDate, initialCurrId);
-            const initialWhRes = whResidualInPayCurr(initialDate, initialCurrId);
-            const initialNetRes = roundCurrency(Math.max(0, initialOpen - initialWhRes), read(db, 'res.currency', initialCurrId));
-            const initialWithhold = displayWithholding && initialWhRes > 0 ? (initialNetRes > 0 ? 'withhold_pay' : 'withhold') : 'payment';
-            const initialAmt = initialWithhold === 'withhold' ? initialWhRes : initialOpen;
+            const init = paymentAmountsFor(initialDate, initialCurrId, 'next');
+            const initialWhRes = init.whTotalAmt;
+            const initialNetRes = roundCurrency(Math.max(0, init.openAmt - init.whForMode), init.currRec);
+            const initialWithhold = displayWithholding && initialWhRes > 0 ? (initialNetRes > 0 || init.isInst ? 'withhold_pay' : 'withhold') : 'payment';
+            const initialAmt = initialWithhold === 'withhold' ? initialWhRes : init.openAmt;
             const initialWhLines = displayWithholding && initialWithhold !== 'payment'
               ? prepareDefaultWithholdingLines(db, [r], { paymentAmount: initialAmt, payCurrencyId: initialCurrId, date: initialDate, withhold: initialWithhold })
               : [];
@@ -7742,6 +7784,17 @@ export const accountingModels = {
                 label: 'Payment Amount',
                 required: true,
                 default: String(initialAmt),
+              },
+              {
+                name: 'installments_mode',
+                type: 'selection',
+                label: 'Installments',
+                options: (_db, vals) => [
+                  ['next', installmentInfo(vals?.date || today()).modeLabel || 'Next Installment'],
+                  ['full', 'Full Amount'],
+                ],
+                default: 'next',
+                invisible: (vals) => vals?.withhold === 'withhold' || !installmentInfo(vals?.date || today()).hasSwitch,
               },
               {
                 name: 'withholding_net_amount',
@@ -7827,7 +7880,8 @@ export const accountingModels = {
                 label: 'Payment Difference Handling',
                 options: [['open', 'Keep open'], ['reconcile', 'Mark as fully paid']],
                 default: 'open',
-                invisible: (vals) => !hasDiff(vals),
+                // A write-off would settle the later installments too, so installment payments stay open.
+                invisible: (vals) => !hasDiff(vals) || installmentModeActive(vals),
               },
               {
                 name: 'writeoff_account_id',
@@ -7835,15 +7889,15 @@ export const accountingModels = {
                 relation: 'account.account',
                 label: 'Write-off Account',
                 domain: (a) => eligibleCounterpart(a, r.company_id ?? 1),
-                invisible: (vals) => !hasDiff(vals) || vals?.payment_difference_handling !== 'reconcile',
-                required: (vals) => hasDiff(vals) && vals?.payment_difference_handling === 'reconcile',
+                invisible: (vals) => !hasDiff(vals) || installmentModeActive(vals) || vals?.payment_difference_handling !== 'reconcile',
+                required: (vals) => hasDiff(vals) && !installmentModeActive(vals) && vals?.payment_difference_handling === 'reconcile',
               },
               {
                 name: 'writeoff_label',
                 type: 'char',
                 label: 'Label',
                 default: 'Write-Off',
-                invisible: (vals) => !hasDiff(vals) || vals?.payment_difference_handling !== 'reconcile',
+                invisible: (vals) => !hasDiff(vals) || installmentModeActive(vals) || vals?.payment_difference_handling !== 'reconcile',
               },
             );
 
@@ -7859,12 +7913,28 @@ export const accountingModels = {
                 const d = vals?.date || today();
                 const c = vals?.currency_id ?? initialCurrId;
                 const mode = vals?.withhold ?? initialWithhold;
+                const instMode = vals?.installments_mode === 'full' ? 'full' : 'next';
+                const computePayAmount = (targetInstMode = instMode) => {
+                  const { openAmt, whTotalAmt, whForMode, currRec } = paymentAmountsFor(d, c, targetInstMode);
+                  return mode === 'withhold'
+                    ? whTotalAmt
+                    : (mode === 'payment' && whForMode > 0 ? Math.max(0, roundCurrency(openAmt - whForMode, currRec)) : openAmt);
+                };
+                const isEdited = Boolean(vals?._amount_edited);
+                if (key === 'installments_mode') {
+                  const nextAmt = computePayAmount(instMode);
+                  return {
+                    installments_mode: instMode,
+                    ...(instMode === 'full' ? {} : { payment_difference_handling: 'open' }),
+                    amount: String(nextAmt),
+                    _amount_edited: false,
+                    ...(displayWithholding && mode !== 'payment'
+                      ? { withholding_line_ids: rescaleWithholdingLines(db, vals?.withholding_line_ids ?? [], { paymentAmount: nextAmt, payCurrencyId: c, companyId, withhold: mode }) }
+                      : {}),
+                  };
+                }
                 if (key === 'withhold') {
-                  const openAmt = paymentCurrencyAmount(db, r, openDocAmount(d), d, c);
-                  const whAmt = whResidualInPayCurr(d, c);
-                  const nextAmt = mode === 'withhold'
-                    ? whAmt
-                    : (mode === 'payment' && whAmt > 0 ? Math.max(0, roundCurrency(openAmt - whAmt, read(db, 'res.currency', c))) : openAmt);
+                  const nextAmt = computePayAmount();
                   const nextLines = mode === 'payment'
                     ? (vals?.withholding_line_ids ?? [])
                     : ((vals?.withholding_line_ids?.length)
@@ -7876,24 +7946,34 @@ export const accountingModels = {
                     : (mode !== 'withhold' && currentJournal?.type === 'general'
                       ? { journal_id: payDefaults.journal_id, payment_method_line_id: payDefaults.payment_method_line_id }
                       : {});
-                  return { amount: String(nextAmt), withholding_line_ids: nextLines, ...journalChange };
+                  return { amount: String(nextAmt), _amount_edited: false, withholding_line_ids: nextLines, ...journalChange };
                 }
                 if (key === 'date' || key === 'currency_id') {
-                  const openAmt = paymentCurrencyAmount(db, r, openDocAmount(d), d, c);
-                  const whAmt = whResidualInPayCurr(d, c);
-                  const nextAmt = mode === 'withhold'
-                    ? whAmt
-                    : (mode === 'payment' && whAmt > 0 ? Math.max(0, roundCurrency(openAmt - whAmt, read(db, 'res.currency', c))) : openAmt);
+                  const resetHandling = isInstallmentModeActive(db, r, d, instMode) ? { payment_difference_handling: 'open' } : {};
+                  if (key === 'date' && isEdited) {
+                    return {
+                      ...resetHandling,
+                      ...(displayWithholding && mode !== 'payment'
+                        ? { withholding_line_ids: rescaleWithholdingLines(db, vals?.withholding_line_ids ?? [], { paymentAmount: Number(vals?.amount) || 0, payCurrencyId: c, companyId, withhold: mode }) }
+                        : {}),
+                    };
+                  }
+                  const nextAmt = computePayAmount();
                   return {
+                    ...resetHandling,
                     amount: String(nextAmt),
+                    _amount_edited: false,
                     ...(displayWithholding && mode !== 'payment'
                       ? { withholding_line_ids: rescaleWithholdingLines(db, vals?.withholding_line_ids ?? [], { paymentAmount: nextAmt, payCurrencyId: c, companyId, withhold: mode }) }
                       : {}),
                   };
                 }
-                if (key === 'amount' && displayWithholding && mode !== 'payment') {
+                if (key === 'amount') {
                   return {
-                    withholding_line_ids: rescaleWithholdingLines(db, vals?.withholding_line_ids ?? [], { paymentAmount: Number(vals?.amount) || 0, payCurrencyId: c, companyId, withhold: mode }),
+                    _amount_edited: true,
+                    ...(displayWithholding && mode !== 'payment'
+                      ? { withholding_line_ids: rescaleWithholdingLines(db, vals?.withholding_line_ids ?? [], { paymentAmount: Number(vals?.amount) || 0, payCurrencyId: c, companyId, withhold: mode }) }
+                      : {}),
                   };
                 }
                 return {};

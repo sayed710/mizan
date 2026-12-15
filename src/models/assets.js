@@ -2,9 +2,10 @@
 import { accountInCompany } from './account-company.js';
 import { create, postNote, read, search, write, writeManyAtomic } from '../orm.js';
 import { addDays, isFieldEdited, subtotal, today, validDate } from './common.js';
+import { recordLockDate } from './finance.js';
 import { invoiceTaxGroups, journalId, journalItemIdentity, moveToCompany, postEntry, reconciledJournalItems, reversalLine } from './ledger.js';
 import { postAnalytic } from './analyticplus.js';
-import { cents } from '../money.js';
+import { cents, findCompanyCurrencyRecord } from '../money.js';
 import { allocateAnalyticShares, planOf } from '../analytic_distribution.js';
 import { configuredAccount } from './configured-account.js';
 import { currentCompany } from './company.js';
@@ -75,6 +76,11 @@ const canResetAsset = (db, asset) => ['open', 'cancel'].includes(asset.state)
   && (!db || !search(db, 'account.asset').some((child) => child.parent_id === asset.id || child.origin_asset_id === asset.id || (child.main_variant_id === asset.id && !['draft', 'cancel'].includes(child.state))));
 
 const postedCents = (asset) => (asset.depreciation_ids ?? []).filter((l) => l.posted).reduce((s, l) => s + cents(l.amount), 0);
+/** Running balances shown on a disposal's partial board row, from the asset just before that row is posted. */
+export const partialLineBalances = (asset, partialCents) => ({
+  cumulated: (cents(asset.already_depreciated) + postedCents(asset) + partialCents) / 100,
+  remaining: (cents(asset.original_value) - cents(asset.already_depreciated) - postedCents(asset) - partialCents) / 100,
+});
 const remainingUnpostedCount = (asset, upTo = null) => {
   const unposted = (asset?.depreciation_ids ?? []).filter((l) => !l.posted);
   const atDate = upTo ? unposted.filter((l) => l.date > upTo) : unposted;
@@ -334,8 +340,29 @@ export function assetSaleInvoiceLineOptions(db, asset, date) {
   }));
 }
 
+/** Pause history feeds disposal accruals, so it only grows by resuming: one pause, from the recorded pause date, with the board the resume computes. */
+function pauseHistoryError(before, asset) {
+  const prior = before?.pause_intervals ?? [];
+  const next = asset.pause_intervals ?? [];
+  // A pause shares no days with an earlier one: it starts on or after the last resume.
+  const lastResume = Array.isArray(next) ? next.at(-1)?.to : null;
+  if (asset.state === 'paused' && asset.pause_date && asset.pause_date !== before?.pause_date && lastResume && asset.pause_date < lastResume) {
+    return 'Pause date cannot precede the last resume date';
+  }
+  const resuming = before?.state === 'paused' && Boolean(before.pause_date) && asset.state === 'open';
+  if (!resuming) return JSON.stringify(prior) === JSON.stringify(next) ? null : 'Pause history changes only by resuming the asset';
+  const added = Array.isArray(next) ? next.at(-1) : null;
+  const valid = Array.isArray(prior) && next.length === prior.length + 1 && JSON.stringify(next.slice(0, -1)) === JSON.stringify(prior)
+    && added && Object.keys(added).length === 2 && added.from === before.pause_date
+    && validDate(added.to) && added.to >= added.from && !asset.pause_date
+    && JSON.stringify(asset.depreciation_ids ?? []) === JSON.stringify(resumedValues(before, added.to).depreciation_ids);
+  return valid ? null : 'Pause history changes only by resuming the asset';
+}
+
 export function validateAssetIntegrity(db, before, asset, vals) {
   const company = asset.company_id ?? 1;
+  const pauseErr = pauseHistoryError(before, asset);
+  if (pauseErr) return pauseErr;
   if ((before?.refund_move_ids ?? []).some((id) => !(asset.refund_move_ids ?? []).includes(id))) return 'Asset refund links cannot be removed';
   const refundRoot = asset.main_variant_id ? read(db, 'account.asset', asset.main_variant_id) : asset;
   for (const id of asset.refund_move_ids ?? []) {
@@ -594,7 +621,7 @@ export function validateAssetIntegrity(db, before, asset, vals) {
         return 'Disposal fields can only be set through Sell or Dispose';
       }
       const variantAccumulated = postedCents(asset) + cents(asset.already_depreciated);
-      const mainAccumulated = mainVariant ? postedCents(mainVariant) + cents(mainVariant.already_depreciated) : 0;
+      const mainAccumulated = accruedDepreciationCentsAt(db, mainVariant, asset.disposal_date);
       const excess = Math.max(0, variantAccumulated - mainAccumulated);
       if (excess > 0) {
         if (!asset.account_recovery_id) {
@@ -797,8 +824,9 @@ export function validateAssetIntegrity(db, before, asset, vals) {
       if (ap.posted && ap.move_id === bp.move_id) {
         continue;
       }
-      // Exception: reverseDepreciation moves line from posted -> unposted when move is reversed by a posted reversal
-      if (!ap.posted && ap.move_id === null) {
+      // Exception: reverseDepreciation moves line from posted -> unposted when move is reversed by a posted reversal,
+      // on a running asset only: a paused one is resumed first.
+      if (!ap.posted && ap.move_id === null && before.state !== 'paused') {
         const hasReversal = (db.records['account.move'] ?? []).some(
           (m) => m.state === 'posted'
             && m.reversed_entry_id === bp.move_id
@@ -1652,33 +1680,151 @@ export function hasDueDepreciation(asset, upTo = today()) {
   return (asset?.depreciation_ids ?? []).some((l) => !l.posted && l.date <= upTo);
 }
 
+/** Length of inclusive `[start, end]` in constant-period months, matching `firstFraction`. */
+function constantPeriodLength(start, end) {
+  const [sy, sm, sd] = start.split('-').map(Number);
+  const [ey, em, ed] = end.split('-').map(Number);
+  const startMonthDays = Number(monthEnd(sy, sm).slice(-2));
+  if (sy === ey && sm === em) {
+    return (ed - sd + 1) / startMonthDays;
+  }
+  const endMonthDays = Number(monthEnd(ey, em).slice(-2));
+  const fullMonths = (ey - sy) * 12 + (em - sm) - 1;
+  return (startMonthDays - sd + 1) / startMonthDays + fullMonths + ed / endMonthDays;
+}
+
+/** Date a partial accrual runs to: the disposal date, or the pause date of a paused asset (null when none accrues). */
+export function partialCutoff(asset, date) {
+  if (asset.state === 'open') return date;
+  if (asset.state === 'paused' && asset.pause_date) return date < asset.pause_date ? date : asset.pause_date;
+  return null;
+}
+
+/** Pause periods clipped to `[from, to]`, each as its first and last paused day (resume shifts the board by these days). */
+function pausedSpans(asset, from, to) {
+  return (asset.pause_intervals ?? []).flatMap(({ from: paused, to: resumed }) => {
+    const first = addDays(paused, 1) > from ? addDays(paused, 1) : from;
+    const last = resumed < to ? resumed : to;
+    return first <= last ? [[first, last]] : [];
+  });
+}
+
+/** Last day a daily linear schedule earns depreciation, moved by the paused days (null for other schedules). */
+function dailyEarningEnd(asset) {
+  if (assetProrataComputation(asset) !== 'daily_computation' || (asset.method || 'linear') !== 'linear') return null;
+  const start = asset.prorata_date || asset.acquisition_date;
+  const n = asset.method_mode === 'rate' ? 1 / Number(asset.method_rate) : Number(asset.method_number);
+  if (!start || !(n > 0)) return null;
+  const months = Math.round(n * (String(asset.method_period) === '12' ? 12 : 1));
+  const paused = (asset.pause_intervals ?? []).reduce((sum, i) => sum + dayNumber(i.to) - dayNumber(i.from), 0);
+  return addDays(addMonthsClamped(start, months), paused - 1);
+}
+
+/** Active (unpaused) length of `[from, to]` in the asset's prorata unit, pauses measured in that same unit. */
+function activeLength(asset, computation, from, to) {
+  const length = computation === 'constant_periods'
+    ? constantPeriodLength
+    : (a, b) => dayNumber(b) - dayNumber(a) + 1;
+  return pausedSpans(asset, from, to).reduce((sum, [a, b]) => sum - length(a, b), length(from, to));
+}
+
+/** Company currency step in cents, so a partial accrual books exactly as the ledger rounds it. */
+export function assetStepCents(db, asset) {
+  const step = Math.round(Number(findCompanyCurrencyRecord(db, asset?.company_id ?? 1)?.rounding ?? 0.01) * 100);
+  return step > 0 ? step : 1;
+}
+
+/** Partial-period depreciation cents derived from the next pending line and its own active period `[start, line.date]`. */
+export function partialDepreciationCents(asset, date, stepCents = 1) {
+  if (asset.method === 'no_depreciation') return 0;
+  const computation = assetProrataComputation(asset);
+  if (computation === 'none') return 0;
+  const cutoff = partialCutoff(asset, date);
+  if (!cutoff) return 0;
+  if ((asset.depreciation_ids ?? []).some((l) => l.date === cutoff)) return 0;
+  const remaining = remainingDepreciableCents(asset);
+  if (!(remaining > 0)) return 0;
+  const posted = (asset.depreciation_ids ?? []).filter((l) => l.posted);
+  const start = posted.length ? addDays(posted.at(-1).date, 1) : (asset.prorata_date || asset.acquisition_date);
+  if (!start || cutoff < start) return 0;
+  const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
+  if (!nextLine || cutoff >= nextLine.date) return 0;
+  const earnEnd = dailyEarningEnd(asset);
+  // A revised schedule no longer ends where the original life did; an end before this period is not its end.
+  const end = earnEnd && earnEnd >= start && earnEnd < nextLine.date ? earnEnd : nextLine.date;
+  const totalLen = activeLength(asset, computation, start, end);
+  const elapsedLen = activeLength(asset, computation, start, cutoff < end ? cutoff : end);
+  if (!(totalLen > 0) || !(elapsedLen > 0)) return 0;
+  const raw = Math.round(cents(nextLine.amount) * Math.min(1, elapsedLen / totalLen) / stepCents) * stepCents;
+  return Math.min(remaining, Math.max(0, raw));
+}
+
+/** A paused asset's accrual is dated at its pause date, as Odoo posts it on pausing; in a locked period, at the disposal date. */
+export function partialBookingDate(db, asset, upTo) {
+  const cutoff = partialCutoff(asset, upTo);
+  if (!cutoff || cutoff === upTo) return cutoff;
+  const lock = recordLockDate(db, { company_id: asset.company_id ?? 1, date: cutoff, journal_id: asset.journal_id ?? null, state: 'posted', line_ids: [] });
+  return lock && cutoff <= lock ? upTo : cutoff;
+}
+
+/** Accumulated depreciation cents (posted + already_depreciated + partial accrual up to `date`). */
+const accruedDepreciationCentsAt = (db, asset, date) => (
+  asset ? postedCents(asset) + cents(asset.already_depreciated) + partialDepreciationCents(asset, date, assetStepCents(db, asset)) : 0
+);
+
 /** Post each unposted board line dated on or before `upTo`; the asset closes once all are posted. */
-export function postDepreciation(db, asset, upTo = today(), { anonymous = false } = {}) {
+export function postDepreciation(db, asset, upTo = today(), { anonymous = false, partial = false } = {}) {
   asset = read(db, 'account.asset', asset.id) ?? asset;
-  if (asset.state !== 'open' || asset.method === 'no_depreciation') return db;
+  const isPausedPartial = partial && asset.state === 'paused' && Boolean(asset.pause_date);
+  if ((asset.state !== 'open' && !isPausedPartial) || asset.method === 'no_depreciation') return db;
   validate(db, asset);
   const unposted = (asset.depreciation_ids ?? []).filter((l) => !l.posted);
   if (unposted.length === 0) {
-    return write(db, 'account.asset', asset.id, { state: 'close' });
+    return asset.state === 'open' ? write(db, 'account.asset', asset.id, { state: 'close' }) : db;
   }
-  if (!hasDueDepreciation(asset, upTo)) return db;
+  const due = asset.state === 'open' && hasDueDepreciation(asset, upTo);
+  if (!due && !partial) return db;
   const company = asset.company_id ?? 1;
   const journal = asset.main_variant_id ? asset.ledger_journal_id : (asset.journal_id ?? journalId(db, 'MISC', company) ?? 'MISC');
   if (!journal) throw new Error('Select a ledger journal for the variant');
   const expAcc = asset.account_depreciation_expense_id;
   const depAcc = asset.account_depreciation_id;
-  const { db: next, lines } = (asset.depreciation_ids ?? []).reduce((acc, l) => {
-    if (l.posted || l.date > upTo) return { ...acc, lines: [...acc.lines, l] };
-    const { db: booked, id } = postEntry(acc.db, {
-      journal, date: l.date, ref: `${asset.name} depreciation ${l.date}`,
-      ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
-      lines: [{ account: expAcc, debit: l.amount, analytic_distribution: asset.analytic_distribution }, { account: depAcc, credit: l.amount }],
-      company,
-      system_generated: true,
-    });
-    return { db: postAnalytic(booked, id), lines: [...acc.lines, { ...l, posted: true, move_id: id }] };
-  }, { db, lines: [] });
-  return write(next, 'account.asset', asset.id, { depreciation_ids: lines, state: lines.every((l) => l.posted) ? 'close' : 'open' });
+  let next = db;
+  if (due) {
+    const res = (asset.depreciation_ids ?? []).reduce((acc, l) => {
+      if (l.posted || l.date > upTo) return { ...acc, lines: [...acc.lines, l] };
+      const { db: booked, id } = postEntry(acc.db, {
+        journal, date: l.date, ref: `${asset.name} depreciation ${l.date}`,
+        ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
+        lines: [{ account: expAcc, debit: l.amount, analytic_distribution: asset.analytic_distribution }, { account: depAcc, credit: l.amount }],
+        company,
+        system_generated: true,
+      });
+      return { db: postAnalytic(booked, id), lines: [...acc.lines, { ...l, posted: true, move_id: id }] };
+    }, { db: next, lines: [] });
+    next = write(res.db, 'account.asset', asset.id, { depreciation_ids: res.lines, state: res.lines.every((l) => l.posted) ? 'close' : 'open' });
+  }
+  if (!partial) return next;
+  const current = read(next, 'account.asset', asset.id) ?? asset;
+  const partialCents = partialDepreciationCents(current, upTo, assetStepCents(next, current));
+  if (!(partialCents > 0)) return next;
+  const partialAmount = partialCents / 100;
+  // A paused asset earned depreciation only up to its pause date, so the entry is dated there.
+  const bookDate = partialBookingDate(next, current, upTo);
+  const { db: booked, id } = postEntry(next, {
+    journal, date: bookDate, ref: `${current.name} depreciation ${bookDate}`,
+    ...(anonymous ? { postingContext: { login: null, isAdmin: false } } : {}),
+    lines: [{ account: expAcc, debit: partialAmount, analytic_distribution: current.analytic_distribution }, { account: depAcc, credit: partialAmount }],
+    company,
+    system_generated: true,
+  });
+  const afterEntry = postAnalytic(booked, id);
+  const postedLines = (current.depreciation_ids ?? []).filter((l) => l.posted);
+  const remainingLines = (current.depreciation_ids ?? []).filter((l) => !l.posted);
+  const { cumulated, remaining: remainingAfter } = partialLineBalances(current, partialCents);
+  const lines = [...postedLines, { date: bookDate, amount: partialAmount, cumulated, remaining: remainingAfter, posted: true, move_id: id }, ...remainingLines];
+  const fullyDepreciated = remainingLines.length === 0 || partialCents === remainingDepreciableCents(current);
+  return write(afterEntry, 'account.asset', current.id, { depreciation_ids: lines, state: fullyDepreciated ? 'close' : current.state });
 }
 
 function prepareCancelReversals(db, asset, { allowVariantCascade = false } = {}) {
@@ -1755,11 +1901,29 @@ export function pauseAsset(db, asset, date = today(), note = '') {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'open') throw new Error('Only running assets can be paused');
   if ((asset.depreciation_ids ?? []).some((line) => !line.posted && line.date < date)) throw new Error('Post overdue depreciation before pausing the asset');
+  const lastResume = (asset.pause_intervals ?? []).at(-1)?.to;
+  if (lastResume && date < lastResume) throw new Error('Pause date cannot precede the last resume date');
   const next = write(db, 'account.asset', asset.id, { state: 'paused', pause_date: date });
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
-/** Shift remaining periods by the paused days and recompute their residual amounts. */
+/** The values a resume on `date` writes: the pause period is recorded and the remaining periods shift by the paused days. */
+function resumedValues(asset, date) {
+  const days = dayNumber(date) - dayNumber(asset.pause_date);
+  const posted = (asset.depreciation_ids ?? []).filter((line) => line.posted);
+  const pending = (asset.depreciation_ids ?? []).filter((line) => !line.posted);
+  const accumulated = cents(asset.already_depreciated) + postedCents(asset);
+  const dates = pending.map((line) => addDays(line.date, days));
+  // A daily linear schedule earns by active days, which a pause only moves: its installments keep their amounts.
+  const keepAmounts = assetProrataComputation(asset) === 'daily_computation' && (asset.method || 'linear') === 'linear';
+  const board = !pending.length ? [] : keepAmounts
+    ? pending.map((line, index) => ({ ...line, date: dates[index], posted: false, move_id: null }))
+    : depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null }));
+  const pause_intervals = [...(asset.pause_intervals ?? []), { from: asset.pause_date, to: date }];
+  return { state: 'open', pause_date: null, pause_intervals, depreciation_ids: [...posted, ...board] };
+}
+
+/** Shift remaining periods by the paused days; amounts are recomputed, except on daily linear schedules. */
 export function resumeAsset(db, asset, date = today(), note = '') {
   asset = read(db, 'account.asset', asset.id) ?? asset;
   if (asset.state !== 'paused') throw new Error('Only a paused asset can be resumed');
@@ -1769,13 +1933,7 @@ export function resumeAsset(db, asset, date = today(), note = '') {
     return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
   }
   if (date < asset.pause_date) throw new Error('Resume date cannot precede the pause date');
-  const days = dayNumber(date) - dayNumber(asset.pause_date);
-  const posted = (asset.depreciation_ids ?? []).filter((line) => line.posted);
-  const pending = (asset.depreciation_ids ?? []).filter((line) => !line.posted);
-  const accumulated = cents(asset.already_depreciated) + postedCents(asset);
-  const dates = pending.map((line) => addDays(line.date, days));
-  const board = pending.length ? depreciationBoard(asset, { periods: pending.length, dates, remainingBase: cents(asset.original_value) - cents(asset.salvage_value) - accumulated, initialCumulated: accumulated }).map((line) => ({ ...line, posted: false, move_id: null })) : [];
-  const next = write(db, 'account.asset', asset.id, { state: 'open', pause_date: null, depreciation_ids: [...posted, ...board] });
+  const next = write(db, 'account.asset', asset.id, resumedValues(asset, date));
   return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
 }
 
@@ -1795,7 +1953,7 @@ function requireVariantRecoveryConfig(db, variant) {
 }
 
 function prepareVariantDisposal(db, variant, { date, mainAccumulated }) {
-  let next = postDepreciation(db, variant, date);
+  let next = postDepreciation(db, variant, date, { partial: true });
   const current = read(next, 'account.asset', variant.id);
   const variantAccumulated = postedCents(current) + cents(current.already_depreciated);
   const excess = Math.max(0, variantAccumulated - mainAccumulated);
@@ -1859,7 +2017,8 @@ function validateVariantsForDisposal(db, targetIds, date) {
   for (const variant of variants) {
     if (variant.disposal_date) continue;
     if ((variant.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-    if (!['draft', 'open'].includes(variant.state) && (variant.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+    const dueLimit = variant.state === 'paused' && variant.pause_date && variant.pause_date < date ? variant.pause_date : date;
+    if (!['draft', 'open'].includes(variant.state) && (variant.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueLimit)) throw new Error('Post due depreciation before disposing of the asset');
     if (variant.state !== 'draft') validate(db, variant);
   }
   return variants;
@@ -1897,7 +2056,8 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   if (saleValue != null && !(Number(saleValue) >= 0)) throw new Error('The sale price cannot be negative');
   if (Number(saleValue) > 0 && !invoiceId && !invoiceLines.length) throw new Error('Select the customer invoice for this sale');
   if ((asset.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-  if (asset.state !== 'open' && (asset.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+  const dueCutoff = (rec) => (rec.state === 'paused' && rec.pause_date && rec.pause_date < date ? rec.pause_date : date);
+  if (asset.state !== 'open' && (asset.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueCutoff(asset))) throw new Error('Post due depreciation before disposing of the asset');
   validate(db, asset);
   if (asset.main_variant_id) {
     if (invoiceId || invoiceLines.length || Number(saleValue || 0) > 0) {
@@ -1906,7 +2066,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
     const main = read(db, 'account.asset', asset.main_variant_id);
     const caughtUp = main ? postDepreciation(db, main, date) : db;
     const currentMain = main ? read(caughtUp, 'account.asset', main.id) : null;
-    const mainAccumulated = currentMain ? postedCents(currentMain) + cents(currentMain.already_depreciated) : 0;
+    const mainAccumulated = accruedDepreciationCentsAt(caughtUp, currentMain, date);
     const prepared = prepareVariantDisposal(caughtUp, read(caughtUp, 'account.asset', asset.id), { date, mainAccumulated });
     const next = write(prepared.db, 'account.asset', asset.id, prepared.vals);
     return note?.trim() ? postNote(next, 'account.asset', asset.id, note.trim()) : next;
@@ -1914,7 +2074,7 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   const children = assetDescendants(db, asset.id);
   for (const child of children) {
     if ((child.depreciation_ids ?? []).some((line) => line.posted && line.date > date)) throw new Error('Disposal date cannot precede posted depreciation');
-    if (child.state !== 'open' && (child.depreciation_ids ?? []).some((line) => !line.posted && line.date <= date)) throw new Error('Post due depreciation before disposing of the asset');
+    if (child.state !== 'open' && (child.depreciation_ids ?? []).some((line) => !line.posted && line.date <= dueCutoff(child))) throw new Error('Post due depreciation before disposing of the asset');
   }
   const variants = validateVariantsForDisposal(db, [asset.id, ...children.map((c) => c.id)], date);
   if (invoiceId && invoiceLines.length) throw new Error('Select a sale invoice line');
@@ -1937,9 +2097,9 @@ export function disposeAsset(db, asset, { date, saleValue, invoiceId = null, inv
   const sale = selectedLines.length ? selectedLines.reduce((sum, line) => sum + line.amount, 0) : invoice ? lineInfo.amount : cents(saleValue ?? 0);
   if (selectedLines.length && saleValue != null && cents(saleValue) !== sale) throw new Error('Sale price must match the invoice line amount');
   if (sale < 0) throw new Error('The sale price cannot be negative');
-  let depreciated = postDepreciation(db, asset, date);
+  let depreciated = postDepreciation(db, asset, date, { partial: true });
   for (const child of children) {
-    depreciated = postDepreciation(depreciated, read(depreciated, 'account.asset', child.id), date);
+    depreciated = postDepreciation(depreciated, read(depreciated, 'account.asset', child.id), date, { partial: true });
   }
   const current = read(depreciated, 'account.asset', asset.id);
   const currentChildren = children.map((c) => read(depreciated, 'account.asset', c.id));
@@ -2795,6 +2955,7 @@ export const assetModels = {
         date: { type: 'date', label: 'Date' }, amount: { type: 'monetary', label: 'Value Change' }, move_id: { type: 'many2one', relation: 'account.move', label: 'Entry' },
       } },
       pause_date: { type: 'date', label: 'Pause Date', readonly: true },
+      pause_intervals: { type: 'json', label: 'Pause Periods', readonly: true, hidden: true },
       disposal_date: { type: 'date', label: 'Disposal Date', readonly: true, hideWhen: (r) => !r?.disposal_date },
       sale_value: { type: 'monetary', label: 'Sale Price', readonly: true, hideWhen: (r) => r?.sale_value == null || r?.sale_value === '' },
       sale_invoice_id: { type: 'many2one', relation: 'account.move', label: 'Sale Invoice', readonly: true },
