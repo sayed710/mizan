@@ -49,12 +49,17 @@ export function receivedQtyError(db, before, after) {
   return null;
 }
 
+/** A down payment line only tracks what its bill charged in advance: it orders nothing and names no product. */
+const downPaymentError = (after) => ((after.order_line ?? []).some((l) => l.is_downpayment && (Number(l.qty) || l.product_id))
+  ? 'A down payment line has no product and no ordered quantity' : null);
+
 export const purchaseAccountingModels = {
   get 'purchase.order'() {
     const purchase = purchaseOrderLineModels['purchase.order'];
     return {
       ...purchase,
-      guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals) ?? receivedQtyError(db, before, after),
+      guard: (db, before, after, ctx, vals) => purchase.guard?.(db, before, after, ctx, vals) ?? receivedQtyError(db, before, after) ?? downPaymentError(after),
+      fields: { ...purchase.fields, note: { type: 'text', label: 'Terms and Conditions', placeholder: 'Define your terms and conditions …' } },
       filters: [
         ...(purchase.filters ?? []),
         [
@@ -72,6 +77,7 @@ export const purchaseAccountingModels = {
       ],
       form: {
         ...purchase.form,
+        tabs: purchase.form.tabs.map((tab, i) => (i ? tab : { ...tab, fields: [...tab.fields, 'note'] })),
         smart: (purchase.form.smart ?? []).map((s) => (s.label === 'Bills'
           ? { id: 'bills', label: 'Bills', value: (db, r) => (r.id == null ? 0 : orderBills(db, r).length), target: (r, db) => billsTarget(r, db) }
           : s)),

@@ -441,6 +441,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
         if (!rows?.length) return note;
         return <>{note}<table><thead><tr><th>{t('Due Date')}</th><th>{t('Amount')}</th></tr></thead><tbody>{rows.map((row, index) => <tr key={index}><td>{formatDate(row.date)}</td><td className="num">{formatCurrency(row.amount, currency)}</td></tr>)}</tbody></table></>;
       })()}
+      {model === 'purchase.order' && rec.note && <p className="paper-note" style={{ whiteSpace: 'pre-wrap' }}>{rec.note}</p>}
       {rec.narration && <p className="paper-note">{rec.narration}</p>}
       {/* invoice_legal_notes are captured with the line's tax snapshots. */}
       {model === 'account.move' && ['out_invoice', 'out_refund'].includes(rec.move_type) && (() => {
