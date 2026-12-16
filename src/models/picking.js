@@ -20,6 +20,15 @@ const RESERVING = ['outgoing', 'internal'];
 const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
 /** Whether Check Availability may still find stock for a transfer: it waits, or it holds only part of its demand. */
 export const isShort = (picking) => picking.state === 'waiting' || (picking.state === 'ready' && (picking.move_ids ?? []).some((l) => l.auto_qty));
+/** Changing the policy of a transfer that holds part of its goods moves it between Waiting and Ready at once. */
+export function withPolicyState(db, vals, before) {
+  const next = { ...before, ...vals };
+  if (!before || (before.move_type ?? null) === (next.move_type ?? null) || before.state !== next.state || !OPEN_STEPS.includes(next.state)) return vals;
+  const lines = next.move_ids ?? [];
+  if (!lines.some((l) => l.auto_qty) || !lines.some((l) => heldQty(next, l) > EPS)) return vals;
+  const state = shippingPolicy(db, next) === 'one' ? 'waiting' : 'ready';
+  return state === next.state ? vals : { ...vals, state };
+}
 const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
 /** How many of lot, package and location a demand fixes: the tighter ones choose their stock first. */
 const constraints = (...values) => values.filter(Boolean).length;

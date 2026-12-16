@@ -139,6 +139,20 @@ test('a delivery ships as its order asks, another transfer as its operation type
   for (const label of ['Shipping Policy', 'As soon as possible, with back orders', 'When all products are ready']) assert.notEqual(translate(label, 'ar'), label);
 });
 
+test('changing the policy of a partly reserved delivery moves it between ready and waiting', () => {
+  const e = env(6);
+  const d = deliver(e, e.db, [[e.a, 4], [e.a, 4]]);
+  assert.equal(pick(d.db, d.id).state, 'ready');
+  const all = write(d.db, 'stock.picking', d.id, { move_type: 'one' });
+  assert.equal(pick(all, d.id).state, 'waiting');
+  assert.equal(freeQty(all, e.a), 0);
+  assert.equal(pick(write(all, 'stock.picking', d.id, { move_type: 'direct' }), d.id).state, 'ready');
+  const none = deliver(e, d.db, [[e.a, 1]], { move_type: 'one' });
+  assert.equal(pick(write(none.db, 'stock.picking', none.id, { move_type: 'direct' }), none.id).state, 'waiting');
+  const full = deliver(e, e.db, [[e.a, 5]]);
+  assert.equal(pick(write(full.db, 'stock.picking', full.id, { move_type: 'one' }), full.id).state, 'ready');
+});
+
 test('a later step holds nothing until the step before it is done, then its own goods before anyone else', () => {
   const e = env(10);
   let db = write(e.db, 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
