@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search } from './orm.js';
+import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { createOrderTransfers } from './models/warehouse.js';
 import { moveValued } from './models/valuation.js';
@@ -12,14 +12,14 @@ const deliveries = (db, origin) => search(db, 'stock.picking').filter((p) => p.o
 const validate = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', id)).db;
 const ship = (db, product_id, qty, origin) => createOrderTransfers(db, { type: 'outgoing', origin, lines: [{ product_id, qty }] });
 
-test('a delivery is ready only when its stock is free; a waiting one cannot take reserved stock', () => {
+test('a delivery holds only the free stock and cannot take what is reserved for another', () => {
   const p = goods(seed(), { name: 'Lamp', qty_available: 20 });
   let db = ship(ship(p.db, p.id, 15, 'D1'), p.id, 15, 'D2');
   const [d1] = deliveries(db, 'D1');
   const [d2] = deliveries(db, 'D2');
-  assert.deepEqual([d1.state, d2.state], ['ready', 'waiting']);
-  // The waiting delivery cannot ship the 15 reserved for the first one.
-  assert.throws(() => validate(db, d2.id), /reserved for other operations/);
+  assert.deepEqual([d1.state, d2.state, d2.move_ids[0].quantity], ['ready', 'ready', 5]);
+  // The second delivery cannot ship the 15 reserved for the first one.
+  assert.throws(() => validate(write(db, 'stock.picking', d2.id, { move_ids: [{ ...d2.move_ids[0], quantity: 15 }] }), d2.id), /reserved for other operations/);
   db = validate(db, d1.id);
   assert.equal(read(db, 'product', p.id).qty_available, 5);
 });
@@ -41,7 +41,7 @@ test('components reserved by one manufacturing order are not available to the ne
   const second = mo(25);
   assert.equal(read(db, 'mrp.production', first).components_availability, 'available');
   assert.equal(read(db, 'mrp.production', second).components_availability, 'waiting');
-  // A delivery of the reserved frames waits too.
+  // A delivery gets only the 5 frames the first order leaves.
   db = ship(db, frame.id, 10, 'D3');
-  assert.equal(deliveries(db, 'D3')[0].state, 'waiting');
+  assert.equal(deliveries(db, 'D3')[0].move_ids[0].quantity, 5);
 });

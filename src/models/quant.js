@@ -9,7 +9,7 @@ import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
-import { quantReservationMap } from './picking.js';
+import { quantReservationMap, reserveArrivals } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -231,6 +231,7 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
     return withInventoryCountApply(() => {
       let next = resolveConflicts(db, rows, conflict);
       const updatedLocs = new Set();
+      const found = [];
       for (const row of rows) {
         const q = read(next, 'stock.quant', row.id);
         const difference = q.inventory_quantity - q.quantity;
@@ -267,8 +268,9 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
         }
         next = clearInventory(next, [q.id]);
         next = write(next, 'stock.quant', q.id, { inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
+        if (difference > 0) found.push(q);
       }
-      return next;
+      return found.length ? reserveArrivals(next, companyOf(db), found) : next;
     });
   } finally { setActiveCompany(previousCompany); }
 }

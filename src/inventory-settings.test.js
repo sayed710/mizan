@@ -134,7 +134,7 @@ test('menus hide cleanly, deep links do not crash, values stay visible, and hidd
 
   // Deep link to a hidden menu never crashes findLeaf or app/ActionView resolution
   const deep = findLeaf(invApp, 'lots', offLots);
-  assert.ok(deep && deep.model);
+  assert.equal(deep.key, 'overview');
 
   // Records with existing values keep those fields visible even when switch is off; empty records hide them
   const lotProd = read(offLots, 'product', product);
