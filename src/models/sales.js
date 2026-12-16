@@ -13,7 +13,7 @@ import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
-import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withPolicyState } from './picking.js';
+import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -712,7 +712,7 @@ export const salesModels = {
     },
     defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
     prepareCreate: (db, vals) => ({ db, vals: completedWithDoneQuantity(vals, null) }),
-    finalizeWrite: (db, vals, before) => completedWithDoneQuantity(withPolicyState(db, vals, before), before),
+    finalizeWrite: (db, vals, before) => completedWithDoneQuantity(withPolicyState(db, withHoldsInDemand(vals), before), before),
     protectDelete: (db, r) => {
       if (r.state === 'done') return 'Completed transfers cannot be deleted; create a return instead';
       if ((db.records['stock.picking'] ?? []).some((p) => p.move_orig_picking_id === r.id)) return 'Referenced transfers cannot be deleted';
