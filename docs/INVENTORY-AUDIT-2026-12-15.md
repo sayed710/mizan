@@ -62,7 +62,7 @@ Files: `src/syncStockValuation.js`, `src/models/valuation.js`, `src/models/produ
    - The receipt is priced from the PO line (`sales.js:689`, `read(d, 'purchase.order', …)`), so the replay uses the old price, or a PO that is not yet confirmed, while the client used the new one.
    - Fix: seed the replay with the diff's non-valuation records (`purchase.order`, `product` cost, posted bills and their `stock_allocations`), and keep only the valuation outputs (`stock.valuation.layer`, the entries they post) compared against the server's computation.
 2. **Changing Cost revalues the stock.**
-   - Odoo: `product.product.write` with `standard_price` calls `_change_standard_price`, which records a `product.value` (old/new cost, quantity, old/new value, description "Cost update from … to …"). FIFO is skipped (E150).
+   - Odoo: `product.product.write` with `standard_price` calls `_change_standard_price`, which records a `product.value` (old/new cost, quantity, old/new value, description "Cost update from … to …"). Measured on Odoo 20 (2026-12-16): FIFO stock is revalued too, every unit at the new cost.
    - Mizan: the `cost` field on `product` (`sales.js` product form, `valuation.js` product getter) can be edited freely. Only the Revalue button (`valuation.js` `revalue`) moves the remaining layer values. Route a cost edit on a standard or AVCO product with stock through `revalue`, or block the edit.
 3. **Changing the costing method corrects the valuation.**
    - Odoo: `product.category.write` with `property_cost_method` calls `_correct_inventory_valuation` and `_update_standard_price` for the products of the category (E151).
