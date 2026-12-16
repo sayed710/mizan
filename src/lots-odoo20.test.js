@@ -449,3 +449,18 @@ test('A5: stock past its removal date is on hand but not in a reordering rule fo
   assert.equal(value('deadline_date') ?? null, null);
   assert.equal(freeQty(rule.db, p.id), 0);
 });
+
+test('A6: a lot saved before removal dates existed is judged by its expiration date, a cleared removal date is none', () => {
+  const p = expiringProduct(seed());
+  const lot = { product_id: p.id, expiration_date: addDays(today(), -1) };
+  assert.equal(pastRemoval(p.db, lot), true);
+  assert.equal(pastRemoval(p.db, { ...lot, removal_date: null }), false);
+});
+
+test('B3: a tiny quantity per lot is refused instead of generating endless lines', () => {
+  const p = expiringProduct(seed());
+  const r = create(p.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: p.id, qty: 10 }] });
+  for (const lot_qty of [1e-7, 0.001]) {
+    assert.throws(() => generateSerialsOrLots(r.db, read(r.db, 'stock.picking', r.id), { line_index: 0, first_lot: 'L1', lot_qty, total_qty: 10 }), /at most 1000 lots/);
+  }
+});

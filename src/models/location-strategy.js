@@ -72,13 +72,17 @@ export function quantRemovalDate(db, quant) {
   return lot?.removal_date || lot?.expiration_date || null;
 }
 
-/** Whether `lot` belongs to an expiry-tracked product and its removal_date is strictly before `date` (today when omitted). */
+/**
+ * Whether `lot` belongs to an expiry-tracked product and its removal date is strictly before `date` (today when omitted).
+ * Lots saved before removal dates existed are judged by their expiration date; a removal date the user cleared is none.
+ */
 export function pastRemoval(db, lot, date) {
   const rec = typeof lot === 'number' ? read(db, 'stock.lot', lot) : lot;
-  if (!rec?.product_id || !rec?.removal_date) return false;
+  const removal = rec?.removal_date === undefined ? rec?.expiration_date : rec.removal_date;
+  if (!rec?.product_id || !removal) return false;
   const product = read(db, 'product', rec.product_id);
   if (!product?.use_expiration_date) return false;
-  return dayOf(rec.removal_date) < dayOf(date || today());
+  return dayOf(removal) < dayOf(date || today());
 }
 
 // Odoo orders by in_date; Mizan quants have no in_date yet, so the quant id (creation order) stands in.

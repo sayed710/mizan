@@ -117,7 +117,7 @@ export function validateScrap(db, scrap, date = today()) {
       scrap_picking_id: move.id,
     });
     if (scrap.should_replenish) {
-      const whId = locationWarehouseId(next, source) ?? mainWarehouse(next, company)?.id;
+      const whId = locationWarehouseId(next, read(next, 'stock.location', source)) ?? mainWarehouse(next, company)?.id;
       const wh = whId ? read(next, 'stock.warehouse', whId) : null;
       const whStock = wh?.lot_stock_id ?? defaultStockLocationId(next, company);
       if (whStock && whStock !== source) {

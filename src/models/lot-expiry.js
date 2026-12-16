@@ -18,6 +18,7 @@ function dayDiff(fromDate, toDate) {
 const isExpiredAlert = (r) => Boolean(r?.expiration_date && dayOf(r.expiration_date) <= today());
 
 const EXPIRY_TIMES = ['expiration_time', 'use_time', 'removal_time', 'alert_time'];
+const MAX_GENERATED_LOTS = 1000;
 const isTrackedGoods = (r) => r?.type === 'goods' && ['lot', 'serial'].includes(r?.tracking);
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const roundQty = (n) => Math.round(n * 1e6) / 1e6;
@@ -121,14 +122,10 @@ export function generateSerialsOrLots(db, picking, values = {}) {
     if (!Number.isFinite(lotQty) || lotQty <= 0) throw new Error('Quantity per lot must be positive');
     if (!Number.isFinite(totalQty) || totalQty <= 0) throw new Error('Quantity received must be positive');
     if (totalQty > demand + 1e-8) throw new Error('Generated quantity cannot exceed line demand');
-    const chunks = [];
-    let left = totalQty;
-    while (left > 1e-8) {
-      const take = Math.min(lotQty, left);
-      chunks.push(roundQty(take));
-      left = roundQty(left - take);
-    }
-    const names = generateSequenceNames(firstLot, chunks.length);
+    const count = Math.ceil(totalQty / lotQty - 1e-9);
+    if (count > MAX_GENERATED_LOTS) throw new Error('Generate at most 1000 lots at a time');
+    const chunks = Array.from({ length: count }, (_, i) => roundQty(Math.min(lotQty, totalQty - i * lotQty)));
+    const names = generateSequenceNames(firstLot, count);
     replacement = chunks.map((qty, i) => ({ ...baseLine, qty, quantity: qty, lot_name: names[i] }));
     const rem = roundQty(demand - totalQty);
     if (rem > 1e-8) replacement.push({ ...baseLine, qty: rem, quantity: 0, lot_name: '' });

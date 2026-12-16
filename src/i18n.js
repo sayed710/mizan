@@ -5780,6 +5780,7 @@ const ar = {
   'Number of serials must be a positive integer': 'يجب أن يكون عدد الأرقام التسلسلية عدداً صحيحاً موجباً',
   'Generated quantity cannot exceed line demand': 'لا يمكن أن تتجاوز الكمية المنشأة الطلب في البند',
   'Quantity per lot must be positive': 'يجب أن تكون الكمية لكل دفعة موجبة',
+  'Generate at most 1000 lots at a time': 'أنشئ 1000 دفعة كحد أقصى في المرة الواحدة',
   'Quantity received must be positive': 'يجب أن تكون الكمية المستلمة موجبة',
   'Select a scrap location in the same company': 'اختر موقع هدر في الشركة نفسها',
   'Only ready or done transfers can be scrapped': 'يمكن هدر التحويلات الجاهزة أو المكتملة فقط',

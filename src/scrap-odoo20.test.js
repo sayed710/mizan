@@ -125,3 +125,17 @@ test('D4: should_replenish creates a draft internal transfer when source differs
   assert.equal(replenish.move_ids[0].product_id, prod.id);
   assert.equal(replenish.move_ids[0].qty, 2);
 });
+
+test('D5: a scrap below the second warehouse is replenished from that warehouse stock', () => {
+  const stock = create(seed(), 'stock.location', { name: 'WH2 Stock', usage: 'internal', company_id: 1 });
+  const made = create(stock.db, 'stock.warehouse', { name: 'Second', code: 'WH2', company_id: 1, lot_stock_id: stock.id });
+  const second = read(made.db, 'stock.warehouse', made.id);
+  const shelf = create(made.db, 'stock.location', { name: 'Shelf 2', usage: 'internal', company_id: 1, parent_id: second.lot_stock_id });
+  const prod = create(shelf.db, 'product', { name: 'Second Lamp', type: 'goods', cost: 2, qty_available: 0 });
+  let db = create(prod.db, 'stock.quant', { product_id: prod.id, location_id: shelf.id, quantity: 5, company_id: 1 }).db;
+  db = write(db, 'product', prod.id, { qty_available: 5 });
+  const scrap = create(db, 'stock.scrap', { product_id: prod.id, scrap_qty: 2, location_id: shelf.id, should_replenish: true });
+  const after = validateScrap(scrap.db, read(scrap.db, 'stock.scrap', scrap.id));
+  const refill = search(after, 'stock.picking').find((p) => p.state === 'draft' && p.location_dest_id === shelf.id);
+  assert.equal(refill.location_id, second.lot_stock_id);
+});
