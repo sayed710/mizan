@@ -12,7 +12,7 @@ import { RateNote } from './RateNote.jsx';
 
 const fieldValue = (db, field, f, r, cache = null) => {
   if (!field?.compute) {
-    return field?.valueFallback && !r[f]?.length ? field.valueFallback(r) : r[f];
+    return field?.valueFallback && !r[f]?.length ? field.valueFallback(r, db) : r[f];
   }
   if (!cache || !r || typeof r !== 'object') return field.compute(r, db);
   let perRecord = cache.get(r);
@@ -74,11 +74,11 @@ const resolveListFields = (fields, listFields, db = null) => {
 };
 
 /** Compute the ordered visible columns for a list view given company count and optional toggles. */
-export function visibleListColumns(def, db, optionalState = {}, { list = null, optionalList = null, listFields = null } = {}) {
+export function visibleListColumns(def, db, optionalState = {}, { list = null, optionalList = null, listFields = null, records = null } = {}) {
   const fields = resolveListFields(def.fields, listFields, db);
   const isVisible = (f, defaultVisible) => optionalState[f] ?? defaultVisible;
   const multiCompany = companiesOf(db).length > 1;
-  const baseCols = (list ?? def.list).filter((f) => !fields[f]?.multiCompanyOnly || multiCompany);
+  const baseCols = (list ?? def.list).filter((f) => (!fields[f]?.multiCompanyOnly || multiCompany) && !fields[f]?.hideColumnWhen?.(db, records));
   // A screen may add its own optional columns (hidden by default) beside the model's optional fields.
   const extra = (optionalList ?? def.optionalList ?? []).filter((f) => !baseCols.includes(f)).map((f) => [f, { ...fields[f], optional: 'hide' }]);
   const optionalCols = [
@@ -118,7 +118,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
   const def = models[model];
   const fields = resolveListFields(def.fields, listFields, db);
   const [optionalState, , toggleCol] = useOptionalColumns(optionalStorageKey ?? `mizan-list-cols:${model}`);
-  const { cols, optionalCols } = visibleListColumns(def, db, optionalState, { list, optionalList, listFields });
+  const { cols, optionalCols } = visibleListColumns(def, db, optionalState, { list, optionalList, listFields, records });
   const handleField = cols.find((f) => fields[f]?.widget === 'handle');
   const [sort, setSort] = useState(null);
   const [dragId, setDragId] = useState(null);

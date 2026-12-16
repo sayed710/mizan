@@ -1,4 +1,5 @@
 import { create, read, search, write } from '../orm.js';
+import { inventoryFeature } from './inventory-features.js';
 import { nextName, today } from './common.js';
 import { models } from '../registry.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
@@ -393,7 +394,7 @@ export function extendPickingForBatch(base) {
     ...base,
     fields: {
       ...base.fields,
-      batch_id: { type: 'many2one', relation: 'stock.picking.batch', label: 'Batch Transfer', readonly: true, compute: (r, db) => pickingBatchId(db, r) },
+      batch_id: { type: 'many2one', relation: 'stock.picking.batch', label: 'Batch Transfer', readonly: true, hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_picking_batch') && !r?.batch_id, compute: (r, db) => pickingBatchId(db, r) },
     },
     onWrite: (db, after, before, vals) => {
       let next = base.onWrite?.(db, after, before, vals) ?? db;

@@ -1,0 +1,89 @@
+import { SettingRow } from './Settings.jsx';
+import { t } from '../i18n.js';
+import { commit, getDb } from '../store.js';
+import { applyInventoryFeatureSettings, inventoryFeature } from '../models/inventory-features.js';
+import { ANNUAL_MONTH_OPTIONS } from '../models/inventory-schedule.js';
+
+/** Inventory configuration blocks rendered inside Settings after Purchase. */
+export function InventorySection({ db, company, readOnly, onWriteCompany, onError }) {
+  const toggleFeature = (key, checked) => {
+    try {
+      onError?.(null);
+      commit(applyInventoryFeatureSettings(getDb(), { [key]: checked }));
+    } catch (e) {
+      onError?.(t(e.message));
+    }
+  };
+  const lotsOn = inventoryFeature(db, 'group_stock_production_lot');
+  const monthVal = company?.annual_inventory_month === undefined ? '12' : (company.annual_inventory_month ?? '');
+  return (
+    <section className="settings-inventory" aria-label={t('Inventory')}>
+      <h2>{t('Inventory')}</h2>
+      <div className="settings-block" data-block="inventory_operations">
+        <h3>{t('Operations')}</h3>
+        <SettingRow id="group_stock_tracking_lot" label="Packages" description="Put your products in packs (e.g. parcels, boxes) and track them">
+          <input id="group_stock_tracking_lot" type="checkbox" checked={inventoryFeature(db, 'group_stock_tracking_lot')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_tracking_lot', e.target.checked)} />
+        </SettingRow>
+        <SettingRow id="group_stock_picking_batch" label="Batch & Wave Transfers" description="Organize and process transfers in batches or waves">
+          <input id="group_stock_picking_batch" type="checkbox" checked={inventoryFeature(db, 'group_stock_picking_batch')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_picking_batch', e.target.checked)} />
+        </SettingRow>
+        <SettingRow id="group_warning_stock" label="Partner-Specific Instructions" description="Display instructions tailored to the customer or vendor on inventory operations.">
+          <input id="group_warning_stock" type="checkbox" checked={inventoryFeature(db, 'group_warning_stock')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_warning_stock', e.target.checked)} />
+        </SettingRow>
+        <SettingRow id="annual_inventory_day" label="Annual Inventory Date" description="By default, next physical inventory will be scheduled at this date">
+          <div className="row">
+            <input id="annual_inventory_day" type="number" min="0" max="31" step="1" disabled={readOnly || !company}
+              value={company?.annual_inventory_day ?? 31}
+              onChange={(e) => onWriteCompany({ annual_inventory_day: e.target.value === '' ? null : Number(e.target.value) })} />
+            <select id="annual_inventory_month" aria-label={t('Annual Inventory Month')} disabled={readOnly || !company}
+              value={monthVal}
+              onChange={(e) => onWriteCompany({ annual_inventory_month: e.target.value })}>
+              <option value="">—</option>
+              {ANNUAL_MONTH_OPTIONS.map(([code, label]) => <option key={code} value={code}>{t(label)}</option>)}
+            </select>
+          </div>
+        </SettingRow>
+      </div>
+      <div className="settings-block" data-block="inventory_traceability">
+        <h3>{t('Traceability')}</h3>
+        <SettingRow id="group_stock_production_lot" label="Lots & Serial Numbers" description="Track products by lots or unique serial numbers">
+          <input id="group_stock_production_lot" type="checkbox" checked={lotsOn} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_production_lot', e.target.checked)} />
+        </SettingRow>
+        {lotsOn && (
+          <SettingRow id="group_lot_on_delivery_slip" label="Display Lots & Serial Numbers on Delivery Slips" description="Lots & Serial numbers will appear on the delivery slip">
+            <input id="group_lot_on_delivery_slip" type="checkbox" checked={inventoryFeature(db, 'group_lot_on_delivery_slip')} disabled={readOnly}
+              onChange={(e) => toggleFeature('group_lot_on_delivery_slip', e.target.checked)} />
+          </SettingRow>
+        )}
+      </div>
+      <div className="settings-block" data-block="inventory_warehouse">
+        <h3>{t('Warehouse')}</h3>
+        <SettingRow id="group_stock_multi_locations" label="Storage Locations" description="Track product location in your warehouse">
+          <input id="group_stock_multi_locations" type="checkbox" checked={inventoryFeature(db, 'group_stock_multi_locations')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_multi_locations', e.target.checked)} />
+        </SettingRow>
+        <SettingRow id="group_stock_adv_location" label="Multi-Step Routes" description="Use your own routes to manage complex warehouse flows">
+          <input id="group_stock_adv_location" type="checkbox" checked={inventoryFeature(db, 'group_stock_adv_location')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_adv_location', e.target.checked)} />
+        </SettingRow>
+      </div>
+      <div className="settings-block" data-block="inventory_scheduling">
+        <h3>{t('Advanced Scheduling')}</h3>
+        <SettingRow id="horizon_days" label="Replenishment Horizon" description="Number of days of demand covered when generating replenishment suggestions">
+          <input id="horizon_days" type="number" min="0" step="1" placeholder="365" disabled={readOnly || !company}
+            value={company?.horizon_days ?? ''}
+            onChange={(e) => onWriteCompany({ horizon_days: e.target.value === '' ? null : Number(e.target.value) })} />
+        </SettingRow>
+        <SettingRow id="days_to_purchase" label="Days to Purchase" description="Number of days for a vendor to receive a Request for Quotation before order deadline">
+          <input id="days_to_purchase" type="number" min="0" step="1" disabled={readOnly || !company}
+            value={company?.days_to_purchase ?? 0}
+            onChange={(e) => onWriteCompany({ days_to_purchase: e.target.value === '' ? null : Number(e.target.value) })} />
+        </SettingRow>
+      </div>
+    </section>
+  );
+}

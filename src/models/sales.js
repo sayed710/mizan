@@ -1,6 +1,8 @@
 import { accountInCompany } from './account-company.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
-import { incrementPartnerRank, vendorWarnings } from './crm.js';
+import { incrementPartnerRank, pickingInstructions, vendorWarnings } from './crm.js';
+import { inventoryFeature } from './inventory-features.js';
+import { models } from '../registry.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
@@ -669,7 +671,35 @@ export const salesModels = {
         type: 'one2many',
         label: 'Operations',
         // qty is the demand; quantity is what was actually done (empty = all of the demand).
-        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) }, location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
+        columnsFor: (record, db) => {
+          const moves = record?.move_ids ?? [];
+          const hasAny = (...keys) => moves.some((m) => keys.some((k) => Boolean(m?.[k])));
+          const showLots = inventoryFeature(db, 'group_stock_production_lot');
+          const showPkgs = inventoryFeature(db, 'group_stock_tracking_lot');
+          const showLocs = inventoryFeature(db, 'group_stock_multi_locations');
+          const fields = models['stock.picking']?.fields?.move_ids?.fields ?? {};
+          return Object.entries(fields).filter(([k]) => {
+            if (k === 'lot_name' || k === 'lot_id') return showLots || hasAny('lot_name', 'lot_id');
+            if (k === 'expiration_date') return showLots || hasAny('expiration_date');
+            if (k === 'package_id' || k === 'result_package_id') return showPkgs || hasAny(k);
+            if (k === 'location_id' || k === 'location_dest_id') return showLocs || hasAny(k);
+            return true;
+          });
+        },
+        fields: {
+          product_id: { type: 'many2one', relation: 'product', label: 'Product' },
+          qty: { type: 'float', label: 'Demand' },
+          quantity: { type: 'float', label: 'Quantity' },
+          location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
+          location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
+          lot_name: { type: 'char', label: 'Lot/Serial Number', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_name && !r?.lot_id },
+          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date },
+          package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id },
+          result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.result_package_id },
+          procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
+          so_line: { type: 'integer', label: 'Order Line', hidden: true },
+          po_line: { type: 'integer', label: 'Order Line', hidden: true },
+        },
         newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '', location_dest_id: null }),
       },
     },
@@ -817,6 +847,7 @@ export const salesModels = {
         { label: 'Cancel', vals: { state: 'cancel' }, when: (r) => ['draft', 'waiting', 'ready'].includes(r.state) },
       ],
       title: 'name',
+      warnings: (r, db) => pickingInstructions(db, r),
       groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'carrier_id', 'carrier_tracking_ref', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
       ribbon: (r) => (r.state === 'waiting' ? 'Waiting' : null),
@@ -871,14 +902,14 @@ export const salesModels = {
       is_storable: { type: 'boolean', label: 'Track Inventory' },
       categ: { type: 'char', label: 'Category', optional: 'hide' },
       pos_categ_ids: { type: 'many2many', relation: 'pos.category', label: 'Point of Sale Categories' },
-      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route' },
+      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_adv_location') && !r?.route_id },
       weight: { type: 'float', label: 'Weight (kg)' },
       volume: { type: 'float', label: 'Volume' },
       landed_cost_ok: { type: 'boolean', label: 'Landed Cost' },
       route: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor' },
-      tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']] },
-      lot_valuated: { type: 'boolean', label: 'Valuation by Lot/Serial Number', hideWhen: (r) => r?.type !== 'goods' || !['lot', 'serial'].includes(r?.tracking) },
+      tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']], hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !(r?.tracking && r.tracking !== 'none') },
+      lot_valuated: { type: 'boolean', label: 'Valuation by Lot/Serial Number', hideWhen: (r, db) => (!inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_valuated) || r?.type !== 'goods' || !['lot', 'serial'].includes(r?.tracking) },
       uom: { type: 'selection', label: 'Unit of Measure', options: [['unit', 'Units'], ['kg', 'kg'], ['m', 'm'], ['l', 'L'], ['hour', 'Hours'], ['box', 'Box']] },
       uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Stock / Sales Unit', optional: 'show' },
       uom_po_id: { type: 'many2one', relation: 'uom.uom', label: 'Purchase Unit' },
