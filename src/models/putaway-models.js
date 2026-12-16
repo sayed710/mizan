@@ -161,6 +161,7 @@ export const putawayModels = {
   'stock.putaway.rule': {
     label: 'Putaway Rules',
     fields: {
+      name: { type: 'char', label: 'Name', compute: (r, db) => [r.location_in_id, r.location_out_id].map((id) => read(db, 'stock.location', id)).filter(Boolean).map((l) => l.complete_name || l.name).join(' → ') },
       sequence: { type: 'integer', label: 'Sequence' },
       location_in_id: { type: 'many2one', relation: 'stock.location', label: 'When product arrives in', required: true, domain: (l, r) => l.active !== false && ALLOWED_RULE_USAGES.has(l.usage) && (l.company_id == null || l.company_id === (r?.company_id ?? 1)) },
       product_id: { type: 'many2one', relation: 'product', label: 'Product', readonlyWhen: (r) => Boolean(r?.category_id), domain: (p, r) => !p.company_id || p.company_id === (r?.company_id ?? 1) },
@@ -188,6 +189,6 @@ export const putawayModels = {
     },
     guard: putawayRuleGuard,
     list: ['sequence', 'location_in_id', 'product_id', 'category_id', 'location_out_id', 'sublocation', 'storage_category_id', 'company_id'],
-    form: { title: 'location_in_id', groups: [['sequence', 'location_in_id', 'product_id', 'category_id', 'package_type_ids'], ['location_out_id', 'sublocation', 'storage_category_id', 'company_id', 'active']] },
+    form: { title: 'name', groups: [['sequence', 'location_in_id', 'product_id', 'category_id', 'package_type_ids'], ['location_out_id', 'sublocation', 'storage_category_id', 'company_id', 'active']] },
   },
 };
