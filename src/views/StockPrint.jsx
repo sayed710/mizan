@@ -75,7 +75,7 @@ function DeliverySlip({ db, picking, company }) {
   const row = (r, i) => (
     <tr key={`${r.product_id}-${i}`}>
       <td>{r.product}</td>
-      <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>
+      {slip.showLot ? <td><bdi>{r.lot}</bdi></td> : <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>}
       <td className="num"><Qty db={db} value={r.delivered} uom={r.uom} /></td>
     </tr>
   );
@@ -83,7 +83,7 @@ function DeliverySlip({ db, picking, company }) {
     <Paper company={company} contact={slip.contact}>
       <Heading title={slip.title} name={picking.name} info={[['Order', picking.origin], ['Shipping Date', slip.date && formatDate(slip.date)]]} />
       <table className="paper-lines">
-        <thead><tr><th>{t('Product')}</th><th className="num">{t('Ordered')}</th><th className="num">{t('Delivered')}</th></tr></thead>
+        <thead><tr><th>{t('Product')}</th>{slip.showLot ? <th>{t('Lot/Serial Number')}</th> : <th className="num">{t('Ordered')}</th>}<th className="num">{t('Delivered')}</th></tr></thead>
         <tbody>
           {byPackage ? slip.packages.map((name) => (
             <Fragment key={name || 'loose'}>

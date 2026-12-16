@@ -69,14 +69,14 @@ function transferContact(db, picking) {
 }
 
 /**
- * Delivery slip: one row per product (per package when goods leave in packages). Ordered includes what moved on to
+ * Delivery slip: one row per product (per package when goods leave in packages, and per lot). Ordered includes what moved on to
  * backorders, and a delivery lists what is still to come from them.
  */
 export function deliverySlip(db, picking) {
   const later = picking.state === 'done' ? backordersOf(db, picking) : [];
   const lines = (picking.move_ids ?? []).filter((l) => l.product_id);
-  const rows = sumBy(lines.map((l) => ({ ...about(db, l.product_id), package: packageName(db, l.result_package_id), ordered: demand(l), delivered: processed(picking, l) })),
-    (r) => `${r.product_id}|${r.package}`, ['ordered', 'delivered']);
+  const rows = sumBy(lines.map((l) => ({ ...about(db, l.product_id), package: packageName(db, l.result_package_id), lot: l.lot_name ?? '', ordered: demand(l), delivered: processed(picking, l) })),
+    (r) => `${r.product_id}|${r.package}|${r.lot}`, ['ordered', 'delivered']);
   const postponed = new Map();
   for (const l of later.flatMap((p) => p.move_ids ?? [])) postponed.set(l.product_id, (postponed.get(l.product_id) ?? 0) + demand(l));
   const ordered = rows.map((row, i) => {
@@ -89,6 +89,7 @@ export function deliverySlip(db, picking) {
     contact: transferContact(db, picking),
     date: picking.state === 'done' ? picking.date_done : picking.scheduled_date,
     rows: ordered,
+    showLot: ordered.some((r) => r.lot),
     packages: [...new Set(ordered.map((r) => r.package))].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b)),
     remaining: sumBy(open.flatMap((p) => p.move_ids ?? []).filter((l) => l.product_id).map((l) => ({ ...about(db, l.product_id), qty: demand(l) })), (r) => r.product_id, ['qty']),
   };
@@ -131,10 +132,12 @@ export function returnSlip(db, picking) {
   return { address: warehouse?.partner_id ? read(db, 'res.partner', warehouse.partner_id) : null };
 }
 
-/** What a package holds, by product and lot. */
+/** What a package holds, by product and lot; an old package without stock has its typed contents. */
 export function packageContents(db, pkg) {
-  return (db.records['stock.quant'] ?? []).filter((q) => q.package_id === pkg.id && Number(q.quantity) > EPS)
+  const stock = (db.records['stock.quant'] ?? []).filter((q) => q.package_id === pkg.id && Number(q.quantity) > EPS)
     .map((q) => ({ ...about(db, q.product_id), qty: Number(q.quantity), lot: q.lot_id ? read(db, 'stock.lot', q.lot_id)?.name ?? '' : '' }));
+  if (stock.length) return stock;
+  return (pkg.content ?? []).filter((l) => l.product_id && Number(l.qty) > EPS).map((l) => ({ ...about(db, l.product_id), qty: Number(l.qty), lot: '' }));
 }
 
 /** Batch: its transfers, then every line grouped by the places it goes between. */
@@ -148,7 +151,7 @@ export function batchOperations(db, batch) {
   const lines = [...groups.values()].flatMap((g) => g.lines);
   return {
     pickings,
-    responsible: batch.user_id ? read(db, 'hr.employee', batch.user_id)?.name ?? '' : '',
+    responsible: (batch.user_id && read(db, 'hr.employee', batch.user_id)?.name) || batch.user || '',
     groups: [...groups.values()],
     showLot: lines.some((l) => l.lot), showBarcode: lines.some((l) => l.barcode), showPackage: lines.some((l) => l.fromPackage || l.toPackage),
   };
