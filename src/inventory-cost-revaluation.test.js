@@ -6,7 +6,7 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { journalItems } from './models/ledger.js';
-import { adjustQuantity, capitalizeStock, deliver, moveValued, receive, revalue, stockAccount, valuationReport } from './models/valuation.js';
+import { adjustQuantity, capitalizeStock, deliver, moveValued, receive, revalue, reverseReceipt, stockAccount, valuationReport } from './models/valuation.js';
 import { applyLandedCost } from './models/routes.js';
 import { addDays, today } from './models/common.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -190,4 +190,13 @@ test('units without a price take the cost of their own company, whatever another
     assert.equal(remaining(db, p.id, branch.id), 500, cost_method);
     assert.equal(remaining(db, p.id), 30);
   }
+});
+
+test('a cancelled FIFO receipt is not the last receipt cost once the stock is empty', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(p.db, p.id, 2, 10);
+  db = receive(db, p.id, 2, 50);
+  db = reverseReceipt(db, layersOf(db, p.id).at(-1).id);
+  db = deliver(db, p.id, 2).db;
+  assert.equal(read(db, 'product', p.id).cost, 10);
 });

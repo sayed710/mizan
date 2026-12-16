@@ -319,7 +319,9 @@ const unpricedUnitCost = (db, p, company) => (costMethod(db, p.id) === 'standard
 function settleCost(db, productId, lotId, company, method) {
   if (product(db, productId).lot_valuated) return syncLotAndProductCosts(db, productId, lotId, company, method, lotOps);
   if (method !== 'fifo') return db;
-  const lastIn = layers(db, productId, company).filter((l) => l.kind === 'in' && l.quantity > 0).at(-1);
+  const ls = layers(db, productId, company);
+  const cancelled = new Set(ls.map((l) => l.reversed_layer_id).filter(Boolean));
+  const lastIn = ls.filter((l) => l.kind === 'in' && l.quantity > 0 && !cancelled.has(l.id)).at(-1);
   const cost = stockUnitCost(db, productId, company) ?? lastIn?.unit_cost;
   return cost == null ? db : writeCost(db, productId, Number(cost) || 0);
 }
