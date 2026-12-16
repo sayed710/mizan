@@ -5916,7 +5916,7 @@ const ar = {
   'Draft Incoming': 'الوارد المسودة',
   'Draft Outgoing': 'الصادر المسودة',
   'Reserved from stock': 'محجوز من المخزون',
-  'Inventory On Hand': 'المخزون المتاح',
+  'Inventory On Hand': 'المخزون المتاح', 'Stock In Transit': 'مخزون قيد النقل',
   'Free Stock': 'مخزون حر',
   'Receipt Date': 'تاريخ الاستلام',
   'Used by': 'مستخدم بواسطة',

@@ -93,6 +93,7 @@ function buildLookups(db, company) {
 
 function matchesMoveFilters(row, opts) {
   if (opts.productId && row.productId !== Number(opts.productId)) return false;
+  if (opts.lotId && row.lotId !== Number(opts.lotId)) return false;
   if (opts.locationId) {
     const lid = Number(opts.locationId);
     if (row.fromLocationId !== lid && row.toLocationId !== lid) return false;

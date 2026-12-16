@@ -198,9 +198,10 @@ export function InventoryMovesReport({ leaf, params }) {
 
   const productId = paramNum(params, 'product_id');
   const locationId = paramNum(params, 'location_id');
+  const lotId = paramNum(params, 'lot_id');
   const rows = useMemo(
-    () => movesHistory(db, { statuses, kinds, dateFrom, dateTo, search: searchText, productId, locationId }),
-    [db, statuses, kinds, dateFrom, dateTo, searchText, productId, locationId],
+    () => movesHistory(db, { statuses, kinds, dateFrom, dateTo, search: searchText, productId, locationId, lotId }),
+    [db, statuses, kinds, dateFrom, dateTo, searchText, productId, locationId, lotId],
   );
   const grouped = useMemo(() => groupMovesHistory(rows, groupBy), [rows, groupBy]);
   const { company, companies } = printCtx(db, isPrinting);
@@ -210,7 +211,7 @@ export function InventoryMovesReport({ leaf, params }) {
     <MoveFiltersBar
       state={{ statuses, kinds, dateFrom, dateTo, searchText, groupBy, showContact }}
       setters={{ setStatuses, setKinds, setDateFrom, setDateTo, setSearchText, setGroupBy, setShowContact }}
-      scoped={Boolean(productId || locationId)}
+      scoped={Boolean(productId || locationId || lotId)}
       onPrint={() => setIsPrinting(true)}
       onCsv={whole(() => exportCsvFile(tableRef.current, 'moves_history', colTypes.length))}
       onXlsx={whole(() => exportXlsxFile(tableRef.current, 'moves_history', leaf?.label || 'Moves History', colTypes, db))}
@@ -239,7 +240,7 @@ function StockRow({ row }) {
       <td className="num qty">{fmtQty(row.reserved)}</td>
       <td className="num qty">{fmtQty(row.available)}</td>
       <td>{row.uomName}</td>
-      <td><a className="btn sm" href={`#/inventory/moves-history?product_id=${row.productId}&location_id=${row.locationId}`}>{t('History')}</a></td>
+      <td><a className="btn sm" href={`#/inventory/moves-history?product_id=${row.productId}&location_id=${row.locationId}${row.lotId ? `&lot_id=${row.lotId}` : ''}`}>{t('History')}</a></td>
     </tr>
   );
 }
