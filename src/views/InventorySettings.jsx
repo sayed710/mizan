@@ -2,6 +2,7 @@ import { SettingRow } from './Settings.jsx';
 import { t } from '../i18n.js';
 import { commit, getDb } from '../store.js';
 import { applyInventoryFeatureSettings, inventoryFeature } from '../models/inventory-features.js';
+import { SHIPPING_POLICIES } from '../models/common.js';
 import { ANNUAL_MONTH_OPTIONS } from '../models/inventory-schedule.js';
 
 /** Inventory configuration blocks rendered inside Settings after Purchase. */
@@ -33,6 +34,12 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
           <input id="group_warning_stock" type="checkbox" checked={inventoryFeature(db, 'group_warning_stock')} disabled={readOnly}
             onChange={(e) => toggleFeature('group_warning_stock', e.target.checked)} />
         </SettingRow>
+        <SettingRow id="picking_policy" label="Shipping Policy" description="When to start shipping">
+          <select id="picking_policy" disabled={readOnly || !company} value={company?.picking_policy || 'direct'}
+            onChange={(e) => onWriteCompany({ picking_policy: e.target.value })}>
+            {SHIPPING_POLICIES.map(([code, label]) => <option key={code} value={code}>{t(label)}</option>)}
+          </select>
+        </SettingRow>
         <SettingRow id="annual_inventory_day" label="Annual Inventory Date" description="By default, next physical inventory will be scheduled at this date">
           <div className="row">
             <input id="annual_inventory_day" type="number" min="0" max="31" step="1" disabled={readOnly || !company}
@@ -45,6 +52,13 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
               {ANNUAL_MONTH_OPTIONS.map(([code, label]) => <option key={code} value={code}>{t(label)}</option>)}
             </select>
           </div>
+        </SettingRow>
+      </div>
+      <div className="settings-block" data-block="inventory_shipping">
+        <h3>{t('Shipping')}</h3>
+        <SettingRow id="stock_move_email_validation" label="Confirmation Email" description="Send an automatic confirmation email when Delivery Orders are done">
+          <input id="stock_move_email_validation" type="checkbox" checked={Boolean(company?.stock_move_email_validation)} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ stock_move_email_validation: e.target.checked })} />
         </SettingRow>
       </div>
       <div className="settings-block" data-block="inventory_traceability">

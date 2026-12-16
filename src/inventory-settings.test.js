@@ -67,12 +67,19 @@ test('inventoryFeature defaults and Inventory Settings blocks order and Configur
     const section = find(ctx.host, (n) => n.tagName === 'SECTION' && props(n)?.className === 'settings-inventory');
     assert.ok(section, 'Inventory section renders');
     const blocks = collect(section, (n) => props(n)?.['data-block']).map((n) => props(n)['data-block']);
-    assert.deepEqual(blocks, ['inventory_operations', 'inventory_traceability', 'inventory_warehouse', 'inventory_scheduling']);
+    assert.deepEqual(blocks, ['inventory_operations', 'inventory_shipping', 'inventory_traceability', 'inventory_warehouse', 'inventory_scheduling']);
     assert.equal(Boolean(ctx.control('group_lot_on_delivery_slip')), true);
     await ctx.React.act(async () => props(ctx.control('group_stock_production_lot')).onChange({ target: { checked: false } }));
     assert.equal(ctx.control('group_lot_on_delivery_slip'), null, 'delivery slip toggle hides when lots off');
     assert.equal(ctx.getDb().settings.group_lot_on_delivery_slip, false);
     assert.equal(props(ctx.control('horizon_days'))?.placeholder, '365');
+    const change = (id, target) => ctx.React.act(async () => props(ctx.control(id)).onChange({ target }));
+    assert.deepEqual([props(ctx.control('picking_policy')).value, props(ctx.control('stock_move_email_validation')).checked], ['direct', false]);
+    await change('picking_policy', { value: 'one' });
+    await change('stock_move_email_validation', { checked: true });
+    const company = read(ctx.getDb(), 'res.company', 1);
+    assert.deepEqual([company.picking_policy, company.stock_move_email_validation], ['one', true]);
+    assert.ok(search(ctx.getDb(), 'stock.picking.type').filter((x) => (x.company_id ?? 1) === 1).every((x) => x.move_type === 'one'), 'every operation type follows');
   } finally { await ctx.cleanup(); }
 });
 

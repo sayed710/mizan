@@ -5920,6 +5920,8 @@ const ar = {
   'Storage Locations': 'مواقع التخزين',
   'Track product location in your warehouse': 'تتبّع موقع المنتج في مستودعك',
   'Multi-Step Routes': 'مسارات متعددة الخطوات',
+  'Shipping': 'الشحن', 'When to start shipping': 'موعد بدء الشحن',
+  'Send an automatic confirmation email when Delivery Orders are done': 'إرسال بريد تأكيد تلقائي عند إتمام أوامر التسليم',
   'Use your own routes to manage complex warehouse flows': 'استخدم مساراتك الخاصة لإدارة تدفقات المستودع المعقدة',
   'Advanced Scheduling': 'الجدولة المتقدمة',
   'Replenishment Horizon': 'أفق إعادة التزويد',

@@ -6,6 +6,7 @@ import { t } from '../i18n.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { today } from '../models/common.js';
 import { groupMovesHistory, groupStockByLocation, movesHistory, stockByLocation } from '../models/inventory-moves.js';
+import { inventoryFeature } from '../models/inventory-features.js';
 import { inventoryOverview } from '../models/inventory-overview.js';
 import { forecastReport } from '../models/stock-forecast-report.js';
 import { read } from '../orm.js';
@@ -140,14 +141,14 @@ function MoveFiltersBar({ state, setters, scoped, onPrint, onCsv, onXlsx }) {
   );
 }
 
-function MoveRow({ row, showContact }) {
+function MoveRow({ row, showContact, showLot }) {
   const href = `#/inventory/transfers/${row.pickingId}`;
   return (
     <tr className="row-click" onClick={(e) => { if (e.target.tagName !== 'A') window.location.hash = href; }}>
       <td>{day(row.date)}</td>
       <td><a href={href}>{row.reference}</a></td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
-      <td>{row.lotName}</td>
+      {showLot && <td>{row.lotName}</td>}
       <td>{t(row.fromLocationName)}</td>
       <td>{t(row.toLocationName)}</td>
       {showContact && <td>{row.partnerName}</td>}
@@ -158,11 +159,11 @@ function MoveRow({ row, showContact }) {
   );
 }
 
-function MovesTable({ tableRef, rows, grouped, showContact, limit, more }) {
-  const cols = showContact ? 10 : 9;
-  const qtyIdx = showContact ? 7 : 6;
-  const headers = ['Date', 'Reference', 'Product', 'Lot/Serial Number', 'From', 'To', ...(showContact ? ['Contact'] : []), 'Quantity', 'Unit', 'Status'];
-  const renderRows = (list) => list.map((r) => <MoveRow key={r.id} row={r} showContact={showContact} />);
+function MovesTable({ tableRef, rows, grouped, showContact, showLot, limit, more }) {
+  const qtyIdx = 5 + Number(showLot) + Number(showContact);
+  const cols = qtyIdx + 3;
+  const headers = ['Date', 'Reference', 'Product', ...(showLot ? ['Lot/Serial Number'] : []), 'From', 'To', ...(showContact ? ['Contact'] : []), 'Quantity', 'Unit', 'Status'];
+  const renderRows = (list) => list.map((r) => <MoveRow key={r.id} row={r} showContact={showContact} showLot={showLot} />);
   return (
     <div className="list-wrap"><table className="list report" ref={tableRef}>
       <thead><tr>{headers.map((h, i) => <th key={h} className={i === qtyIdx ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
@@ -204,7 +205,8 @@ export function InventoryMovesReport({ leaf, params }) {
   );
   const grouped = useMemo(() => groupMovesHistory(rows, groupBy), [rows, groupBy]);
   const { company, companies } = printCtx(db, isPrinting);
-  const colTypes = ['date', 'text', 'text', 'text', 'text', 'text', ...(showContact ? ['text'] : []), 'quantity', 'text', 'text'];
+  const showLot = inventoryFeature(db, 'group_stock_production_lot') || rows.some((r) => r.lotName);
+  const colTypes = ['date', 'text', 'text', ...(showLot ? ['text'] : []), 'text', 'text', ...(showContact ? ['text'] : []), 'quantity', 'text', 'text'];
 
   const controls = (
     <MoveFiltersBar
@@ -219,22 +221,22 @@ export function InventoryMovesReport({ leaf, params }) {
 
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Moves History')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
-      <MovesTable tableRef={tableRef} rows={rows} grouped={grouped} showContact={showContact} limit={limit} more={more} />
+      <MovesTable tableRef={tableRef} rows={rows} grouped={grouped} showContact={showContact} showLot={showLot} limit={limit} more={more} />
     </ReportPrintView>
   );
 }
 
 const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['', 'None']];
-const STOCK_HEADERS = ['Location', 'Product', 'Lot/Serial Number', 'Expiration Date', 'Removal Date', 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
+const stockHeaders = (showLot) => ['Location', 'Product', ...(showLot ? ['Lot/Serial Number', 'Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
 
-function StockRow({ row }) {
+function StockRow({ row, showLot }) {
   return (
     <tr>
       <td>{row.locationName}</td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
-      <td>{row.lotName}</td>
-      <td>{day(row.expirationDate)}</td>
-      <td>{day(row.removalDate)}</td>
+      {showLot && <td>{row.lotName}</td>}
+      {showLot && <td>{day(row.expirationDate)}</td>}
+      {showLot && <td>{day(row.removalDate)}</td>}
       <td className="num qty">{fmtQty(row.quantity)}</td>
       <td className="num qty">{fmtQty(row.reserved)}</td>
       <td className="num qty">{fmtQty(row.available)}</td>
@@ -244,16 +246,18 @@ function StockRow({ row }) {
   );
 }
 
-function StockTable({ tableRef, rows, grouped, limit, more }) {
-  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} />);
+function StockTable({ tableRef, rows, grouped, showLot, limit, more }) {
+  const qtyIdx = showLot ? 5 : 2;
+  const cols = qtyIdx + 5;
+  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} />);
   return (
     <div className="list-wrap"><table className="list report" ref={tableRef}>
-      <thead><tr>{STOCK_HEADERS.map((h, i) => <th key={h} className={i >= 5 && i <= 7 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
+      <thead><tr>{stockHeaders(showLot).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
       <tbody>
         {grouped.groups ? limitedGroups(grouped.groups, limit).map(({ group: g, rows: shown }) => (
           <Fragment key={g.key}>
             <tr className="group-row">
-              <td colSpan={5}><strong>{g.label}</strong> <span className="count">({g.rows.length})</span></td>
+              <td colSpan={qtyIdx}><strong>{g.label}</strong> <span className="count">({g.rows.length})</span></td>
               <td className="num qty"><strong>{fmtQty(g.quantity)}</strong></td>
               <td className="num qty"><strong>{fmtQty(g.reserved)}</strong></td>
               <td className="num qty"><strong>{fmtQty(g.available)}</strong></td>
@@ -262,11 +266,11 @@ function StockTable({ tableRef, rows, grouped, limit, more }) {
             {renderRows(shown)}
           </Fragment>
         )) : renderRows(rows.slice(0, limit))}
-        <MoreRow count={rows.length} limit={limit} more={more} cols={10} />
-        {!rows.length && <tr><td colSpan={10} className="muted">{t('No records found.')}</td></tr>}
+        <MoreRow count={rows.length} limit={limit} more={more} cols={cols} />
+        {!rows.length && <tr><td colSpan={cols} className="muted">{t('No records found.')}</td></tr>}
         {rows.length > 0 && (
           <tr className="rep-total">
-            <td colSpan={5}><strong>{t('Total')}</strong></td>
+            <td colSpan={qtyIdx}><strong>{t('Total')}</strong></td>
             <td className="num qty"><strong>{fmtQty(grouped.totals.quantity)}</strong></td>
             <td className="num qty"><strong>{fmtQty(grouped.totals.reserved)}</strong></td>
             <td className="num qty"><strong>{fmtQty(grouped.totals.available)}</strong></td>
@@ -290,7 +294,8 @@ export function StockByLocationReport({ leaf }) {
   const rows = useMemo(() => stockByLocation(db, { negativeOnly, expiredOnly }), [db, negativeOnly, expiredOnly]);
   const grouped = useMemo(() => groupStockByLocation(rows, groupBy), [rows, groupBy]);
   const { company, companies } = printCtx(db, isPrinting);
-  const colTypes = ['text', 'text', 'text', 'date', 'date', 'quantity', 'quantity', 'quantity', 'text', 'text'];
+  const showLot = inventoryFeature(db, 'group_stock_production_lot') || rows.some((r) => r.lotName);
+  const colTypes = ['text', 'text', ...(showLot ? ['text', 'date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
 
   const controls = (
     <div className="control-panel">
@@ -312,7 +317,7 @@ export function StockByLocationReport({ leaf }) {
 
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
-      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} limit={limit} more={more} />
+      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} limit={limit} more={more} />
     </ReportPrintView>
   );
 }
