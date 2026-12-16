@@ -89,6 +89,8 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 inventory_valuation: _iv,
                 anglo_saxon_accounting: _as,
                 inventory_period: _ip,
+                annual_inventory_month: _am,
+                annual_inventory_day: _ad,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
               : db.records[key],

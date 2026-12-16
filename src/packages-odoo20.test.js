@@ -242,7 +242,9 @@ test('C5 & C6: Unpack, Move, reserved refusal naming transfer, smart button, and
   assert.throws(() => runBtn(db, 'stock.quant.package', pkg, 'Move', { location_dest_id: locB }), new RegExp(delName));
 
   // Unreserve delivery -> Move works (creates and validates internal transfer with whole package)
+  // (and cancel it: a delivery still open would take the goods again once they arrive on the shelf).
   db = runBtn(db, 'stock.picking', del, 'Unreserve').db;
+  db = runBtn(db, 'stock.picking', del, 'Cancel').db;
   db = runBtn(db, 'stock.quant.package', pkg, 'Move', { location_dest_id: locB }).db;
   assert.equal(read(db, 'stock.quant.package', pkg).location_id, locB);
   assert.equal(quantsFor(db, prod).find((q) => q.package_id === pkg && q.location_id === locB).quantity, 5);

@@ -2,7 +2,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, write, updateSettings } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { code128 } from './code128.js';
@@ -83,11 +83,14 @@ test('a backorder delivered in parts does not add to what was ordered', () => {
   assert.deepEqual(deliverySlip(d.db, pick(d.db, first)).remaining.map((r) => r.qty), [4]);
 });
 
-test('a slip with tracked goods names the lots delivered', () => {
-  const e = env();
+test('a slip with tracked goods names the lots delivered when the setting asks for it', () => {
+  const base = env();
+  const e = { ...base, db: updateSettings(base.db, { group_lot_on_delivery_slip: true }) };
   const d = delivery(e, { move_ids: [{ product_id: e.lot, qty: 2, lot_name: 'LOT-1' }, { product_id: e.lot, qty: 1, lot_name: 'LOT-2' }, { product_id: e.b, qty: 1 }] });
   const slip = deliverySlip(d.draft, pick(d.draft, d.id));
   assert.deepEqual([slip.showLot, slip.rows.map((r) => [r.product, r.lot, r.ordered])], [true, [['Print lot', 'LOT-1', 2], ['Print lot', 'LOT-2', 1], ['Print b', '', 1]]]);
+  const off = deliverySlip(updateSettings(d.draft, { group_lot_on_delivery_slip: false }), pick(d.draft, d.id));
+  assert.deepEqual([off.showLot, off.rows.map((r) => [r.product, r.ordered])], [false, [['Print lot', 3], ['Print b', 1]]]);
   const plain = delivery(e, { move_ids: [{ product_id: e.b, qty: 1 }] });
   assert.equal(deliverySlip(plain.db, pick(plain.db, plain.id)).showLot, false);
 });

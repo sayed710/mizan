@@ -46,15 +46,15 @@ function makeEnv() {
   const shelf = create(pkgNoBc.db, 'stock.location', { name: 'Bin A', parent_id: wh.lot_stock_id, usage: 'internal', barcode: 'LOC-BIN-A' });
 
   const eur = search(shelf.db, 'res.currency').find((c) => c.name === 'EUR');
-  const eurPl = create(shelf.db, 'product.pricelist', { name: 'Euro Wholesale', currency_id: eur.id, items: [{ product_id: null, min_qty: 10, fixed_price: 0, percent: 10 }] });
+  const wholesale = create(shelf.db, 'product.pricelist', { name: 'Wholesale', items: [{ product_id: null, min_qty: 10, fixed_price: 0, percent: 10 }] });
 
   return {
-    db: eurPl.db, wh, unitId: p1.id, lotProdId: p2.id, kgId: pKg.id, archId: pArch.id,
-    pkgWithBcId: pkgWithBc.id, pkgNoBcId: pkgNoBc.id, shelfId: shelf.id, eurId: eur.id, eurPlId: eurPl.id,
+    db: wholesale.db, wh, unitId: p1.id, lotProdId: p2.id, kgId: pKg.id, archId: pArch.id,
+    pkgWithBcId: pkgWithBc.id, pkgNoBcId: pkgNoBc.id, shelfId: shelf.id, eurId: eur.id, pricelistId: wholesale.id,
   };
 }
 
-test('productLabels builds labels without reference in name, handles packaging, currency pricelist, and validation', () => {
+test('productLabels builds labels without reference in name, handles packaging, pricelist, and validation', () => {
   const e = makeEnv();
   const basic = productLabels(e.db, { ids: [e.unitId], copies: 2, withPrice: false, extra: 'Fragile' });
   assert.deepEqual(basic, [{
@@ -84,13 +84,11 @@ test('productLabels builds labels without reference in name, handles packaging, 
   assert.equal(withPkgNoBc[0].text, '');
   assert.equal(withPkgNoBc[0].packaging, 'Crate of 20');
 
-  const eurPkg = productLabels(e.db, { ids: [e.unitId], copies: 1, packagingId: e.pkgWithBcId, pricelistId: e.eurPlId, withPrice: true });
-  // 200 USD * 10 * 0.90 (10% off min_qty 10) * 0.90 EUR/USD = 1620.00 EUR
-  assert.equal(eurPkg[0].price, '1,620.00 €');
-
-  const eurUnit = productLabels(e.db, { ids: [e.unitId], copies: 1, pricelistId: e.eurPlId, withPrice: true });
-  // 200 USD * 1 * 0.90 EUR/USD = 180.00 EUR
-  assert.equal(eurUnit[0].price, '180.00 €');
+  // 10% off from 10 units, which one box reaches and one unit does not.
+  const boxed = productLabels(e.db, { ids: [e.unitId], copies: 1, packagingId: e.pkgWithBcId, pricelistId: e.pricelistId, withPrice: true });
+  assert.equal(boxed[0].price, '$1,800.00');
+  const single = productLabels(e.db, { ids: [e.unitId], copies: 1, pricelistId: e.pricelistId, withPrice: true });
+  assert.equal(single[0].price, '$200.00');
 });
 
 test('two companies: product prices follow company currency and hidden records are rejected in Labels view', async () => {

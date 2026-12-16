@@ -16,7 +16,8 @@ test('Mark as Todo reserves when the stock is there, otherwise the transfer wait
   assert.equal(read(button('Mark as Todo').run(ok.db, read(ok.db, 'stock.picking', ok.id)).db, 'stock.picking', ok.id).state, 'ready');
   const short = delivery(db, p, p.qty_available + 10);
   assert.equal(pickingAvailability(short.db, read(short.db, 'stock.picking', short.id)), 'partial');
-  assert.equal(read(reservePicking(short.db, read(short.db, 'stock.picking', short.id)), 'stock.picking', short.id).state, 'waiting');
+  const partly = read(reservePicking(short.db, read(short.db, 'stock.picking', short.id)), 'stock.picking', short.id);
+  assert.deepEqual([partly.state, partly.move_ids[0].quantity], ['ready', p.qty_available]);
 });
 
 test('stock reserved by other ready deliveries is not free for a new one', () => {

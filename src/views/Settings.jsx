@@ -13,6 +13,8 @@ import { appOpen } from '../access.js';
 import { cashBasisEnabled } from '../models/cash-basis-setting.js';
 import { invoiceCashRoundingEnabled } from '../models/configured-account.js';
 import { CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, ensureTransferAccount, isValidAccrualAccount, isValidTransferAccount } from '../models/ledger.js';
+import { InventorySection } from './InventorySettings.jsx';
+import { ANNUAL_MONTH_OPTIONS } from '../models/inventory-schedule.js';
 
 const isDb = (x) => x && typeof x === 'object' && x.records && typeof x.records === 'object' && x.seq && Array.isArray(x.messages);
 
@@ -194,7 +196,7 @@ const ACCOUNTING_LOCK_FIELDS = [
   ['tax_lock_date', 'Tax Return Lock Date', 'Lock tax-impacting entries up to the submitted tax return period.'],
 ];
 
-function SettingRow({ id, label, description, children }) {
+export function SettingRow({ id, label, description, children }) {
   return (
     <div className="field" data-setting={id}>
       <label htmlFor={id}>{t(label)}</label>
@@ -368,6 +370,18 @@ export function validateCompanySettingWrite(db, company, vals) {
     if (!Number.isFinite(n) || n < 0) {
       return 'Default Credit Limit must be non-negative';
     }
+  }
+  if (vals.horizon_days !== undefined && vals.horizon_days !== null && (!Number.isInteger(vals.horizon_days) || vals.horizon_days < 0)) {
+    return 'Replenishment horizon days must be a nonnegative integer';
+  }
+  if (vals.days_to_purchase !== undefined && vals.days_to_purchase !== null && (!Number.isInteger(vals.days_to_purchase) || vals.days_to_purchase < 0)) {
+    return 'Days to purchase must be a nonnegative integer';
+  }
+  if (vals.annual_inventory_month !== undefined && vals.annual_inventory_month !== null && vals.annual_inventory_month !== '' && !ANNUAL_MONTH_OPTIONS.some(([key]) => key === vals.annual_inventory_month)) {
+    return 'Select a valid annual inventory month';
+  }
+  if (vals.annual_inventory_day !== undefined && vals.annual_inventory_day !== null && (!Number.isInteger(vals.annual_inventory_day) || vals.annual_inventory_day < 0 || vals.annual_inventory_day > 31)) {
+    return 'Annual inventory day must be between 0 and 31';
   }
   return null;
 }
@@ -1501,6 +1515,7 @@ export function Settings({ leaf } = {}) {
         </div>
         <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} onEnsureTransferAccount={provisionTransferAccount} />
         <PurchaseSection company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
+        <InventorySection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onError={setError} />
         <h3>{t('Data')}</h3>
         <p className="muted">{t('Records stored')}: {total}</p>
         <div className="row">

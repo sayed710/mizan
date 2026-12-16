@@ -1,9 +1,7 @@
 // Product, lot, location and transfer label preparation (Odoo 20 label layout rules).
 import { read } from '../orm.js';
-import { formatCurrency, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
-import { today } from './common.js';
+import { findCompanyCurrencyRecord, formatCurrency, roundCurrency } from '../money.js';
 import { currentCompany } from './company.js';
-import { rateAt } from './currency.js';
 import { locationCompleteName } from './location-fields.js';
 import { priceFor } from './pricelist.js';
 import { stockUomId } from './uom.js';
@@ -65,13 +63,12 @@ function parseCopies(copies) {
 function formatProductPrice(db, product, { packaging = null, pricelistId = null, companyId = null } = {}) {
   const compId = companyId ?? product.company_id ?? currentCompany(db);
   const pl = pricelistId ? read(db, 'product.pricelist', Number(pricelistId)) : null;
-  const currency = (pl?.currency_id ? read(db, 'res.currency', pl.currency_id) : null) ?? findCompanyCurrencyRecord(db, compId);
+  const currency = findCompanyCurrencyRecord(db, compId);
   const base = Number(product.list_price) || 0;
   const packQty = packaging ? (Number(packaging.qty) || 1) : 1;
   const unitPrice = pl ? priceFor(db, pl.id, product.id, packQty, base) : base;
-  const rate = pl?.currency_id ? rateAt(db, pl.currency_id, today(), compId) : 1;
-  const amount = currency ? roundCurrency(unitPrice * packQty * rate, currency) : unitPrice * packQty * rate;
-  return formatCurrency(amount, currency);
+  const amount = unitPrice * packQty;
+  return formatCurrency(currency ? roundCurrency(amount, currency) : amount, currency);
 }
 
 function isCountInUnits(db, product) {

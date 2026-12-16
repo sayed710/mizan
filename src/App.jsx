@@ -111,7 +111,7 @@ export function App() {
     location.replace(`#/accounting/partner-ledger?${params}`);
     return null;
   }
-  const leaf = findLeaf(app, route.menu);
+  const leaf = findLeaf(app, route.menu, db);
   const base = `#/${app.id}/${leaf.key}`;
   const Page = PAGES[leaf.type];
 

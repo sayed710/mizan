@@ -18,6 +18,8 @@ const validate = (db, id, opts) => press(db, id, 'Validate', opts);
 const placeName = (db, id) => read(db, 'stock.location', id).name.split('/').at(-1);
 const at = (db, product_id) => Object.fromEntries(search(db, 'stock.quant').filter((q) => q.product_id === product_id && Math.abs(q.quantity) > 1e-8).map((q) => [placeName(db, q.location_id), q.quantity]));
 const pick = (db, id) => read(db, 'stock.picking', id);
+/** What each line of a partly reserved transfer holds. */
+const held = (db, id) => pick(db, id).move_ids.map((l) => [l.location_id ? placeName(db, l.location_id) : null, l.quantity]);
 const places = (db, id) => pick(db, id).move_ids.map((l) => [l.location_id ? placeName(db, l.location_id) : null, l.qty]);
 
 /** Shelves A (with A1 below it) and B under WH/Stock, and an empty product. */
@@ -106,7 +108,7 @@ test('a line holds only the stock of its own source location', () => {
   assert.throws(() => validate(over, d.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
   // The stock of another open line is not free for one without a place.
   const rest = transfer(e, d.db, 5);
-  assert.equal(pick(rest.db, rest.id).state, 'waiting');
+  assert.deepEqual(held(rest.db, rest.id), [['B', 4], [null, 0]]);
   const map = quantReservationMap(d.db, e.p, 1);
   assert.deepEqual(search(d.db, 'stock.quant').filter((q) => map.get(q.id) > 0).map((q) => q.location_id), [e.a1]);
 });
@@ -123,7 +125,7 @@ test('a return leaves from the shelf its receipt used, whatever other stock ther
   const moved = transfer(e, r.db, 3, { picking_type: 'internal', location_id: e.a1, location_dest_id: e.b });
   db = validate(moved.db, moved.id);
   const late = returnPicking(db, pick(db, r.id));
-  assert.equal(pick(late.db, late.id).state, 'waiting');
+  assert.deepEqual(held(late.db, late.id), [['A1', 0], ['A', 2]]);
 });
 
 test('a delivery from shelves comes back to Stock', () => {
@@ -208,7 +210,7 @@ test('random receipts, moves, deliveries and returns: nothing is lost and what i
       if (kind === 3 && ready.length) {
         const target = ready[rnd(ready.length)];
         db = validate(db, target.id);
-        if (target.picking_type === 'outgoing') expected -= target.move_ids.reduce((s, l) => s + l.qty, 0);
+        if (target.picking_type === 'outgoing') expected -= target.move_ids.reduce((s, l) => s + (l.quantity ?? l.qty), 0);
       }
       const quants = search(db, 'stock.quant').filter((q) => q.product_id === e.p);
       const held = quantReservationMap(db, e.p, 1);

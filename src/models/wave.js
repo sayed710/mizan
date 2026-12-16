@@ -1,4 +1,5 @@
 import { create, read, search, write } from '../orm.js';
+import { inventoryFeature } from './inventory-features.js';
 import { today } from './common.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
 import { autoBatchPicking, batchCountsFit, confirmBatch, destGroupKey, pickingTypeOf, validateCandidates } from './batch.js';
@@ -694,7 +695,7 @@ export function extendPickingForWave(base) {
       ...(base.menuActions ?? []),
       {
         label: 'Add to Wave',
-        when: (r) => Boolean(r?.id),
+        when: (r, db) => Boolean(r?.id) && inventoryFeature(db, 'group_stock_picking_batch'),
         wizard: (db, rec) => addToWaveWizard(db, [rec.id]),
         run: (db, rec, values) => runAddToWaveWizard(db, [rec.id], values),
       },

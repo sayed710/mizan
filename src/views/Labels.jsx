@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { t } from '../i18n.js';
-import { code128 } from '../code128.js';
 import { downloadBlob } from '../csv.js';
+import { inventoryFeature } from '../models/inventory-features.js';
 import { qrMatrix } from '../models/qr.js';
 import {
   LABEL_FORMATS,
@@ -19,9 +19,9 @@ import {
   sheets,
 } from '../models/labels.js';
 import { labelsToZpl } from '../models/zpl.js';
+import { BarcodeSvg } from './BarcodeSvg.jsx';
 
 const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking']);
-const QUIET_ZONE = 10;
 
 const readStorage = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const writeStorage = (key, val) => { try { localStorage.setItem(key, val); } catch { /* storage blocked */ } };
@@ -43,38 +43,25 @@ function CodeSvg({ value, type }) {
   if (type === 'qr') {
     const grid = qrMatrix(value);
     return (
-      <svg viewBox={`0 0 ${grid.length + 4} ${grid.length + 4}`} width="64" height="64" role="img" aria-label={value} shapeRendering="crispEdges">
+      <svg viewBox={`0 0 ${grid.length + 4} ${grid.length + 4}`} role="img" aria-label={value} shapeRendering="crispEdges">
         <rect width="100%" height="100%" fill="#fff" />
         {grid.flatMap((row, r) => row.map((dark, c) => (dark ? <rect key={`${r}-${c}`} x={c + 2} y={r + 2} width="1" height="1" fill="#000" /> : null)))}
       </svg>
     );
   }
-  const widths = code128(value);
-  if (!widths) return null;
-  let x = QUIET_ZONE;
-  const bars = [];
-  widths.forEach((w, i) => {
-    if (i % 2 === 0) bars.push(<rect key={x} x={x} y="0" width={w} height="36" fill="#000" />);
-    x += w;
-  });
-  return (
-    <svg viewBox={`0 0 ${x + QUIET_ZONE} 36`} height="36" role="img" aria-label={value} preserveAspectRatio="none" shapeRendering="crispEdges">
-      <rect width="100%" height="100%" fill="#fff" />
-      {bars}
-    </svg>
-  );
+  return <BarcodeSvg value={value} />;
 }
 
 function LabelCard({ label, format, type }) {
   return (
-    <div className={`label label-${format}`}>
-      <div className="label-name">{label.name}</div>
+    <div className={`label label-${format} label-${type}`}>
+      <div className="label-name" dir="auto">{label.name}</div>
       <div className="label-code"><CodeSvg value={label.barcode} type={type} /></div>
-      <div className="label-text">{label.text}</div>
-      <div className="label-reference">{label.reference}</div>
-      <div className="label-packaging">{label.packaging}</div>
-      {format === '2x7' && <div className="label-extra">{label.extra}</div>}
-      <div className="label-price">{label.price}</div>
+      <div className="label-text" dir="ltr">{label.text}</div>
+      <div className="label-reference" dir="auto">{label.reference}</div>
+      <div className="label-packaging" dir="auto">{label.packaging}</div>
+      {format === '2x7' && <div className="label-extra" dir="auto">{label.extra}</div>}
+      <div className="label-price" dir="ltr">{label.price}</div>
     </div>
   );
 }
@@ -118,16 +105,16 @@ function ProductOptions({ db, model, ids, format, state, setState }) {
   );
 }
 
-function PickingOptions({ model, state, setState }) {
+function PickingOptions({ db, model, state, setState }) {
   return (
     <>
-      <label>
+      {inventoryFeature(db, 'group_stock_production_lot') && <label>
         {t('Labels')}
         <select data-field="kind" value={state.kind} onChange={(e) => setState({ kind: e.target.value, format: resolveStoredFormat(model, e.target.value), zplSize: defaultZplSize(model, e.target.value) })}>
           <option value="products">{t('Products')}</option>
           <option value="lots">{t('Lots/Serial Numbers')}</option>
         </select>
-      </label>
+      </label>}
       {state.kind === 'products' ? (
         <label>
           {t('Quantity')}
@@ -155,7 +142,7 @@ function LabelsToolbar({ db, model, ids, state, setState, onAction, zplDisabled 
   const formats = formatsForModel(model, state.kind);
   return (
     <div className="no-print print-toolbar">
-      {model === 'stock.picking' && <PickingOptions model={model} state={state} setState={setState} />}
+      {model === 'stock.picking' && <PickingOptions db={db} model={model} state={state} setState={setState} />}
       <label>
         {t('Format')}
         <select data-field="format" value={state.format} onChange={(e) => { writeStorage(`mizan-labels-format:${model === 'stock.picking' ? state.kind : model}`, e.target.value); setState({ format: e.target.value }); }}>
@@ -221,7 +208,7 @@ export function Labels({ model, params }) {
     copies: '1',
     packagingId: '',
     pricelistId: '',
-    withPrice: false,
+    withPrice: true,
     extra: '',
   }));
   const setState = (patch) => setAll((prev) => ({ ...prev, ...patch }));

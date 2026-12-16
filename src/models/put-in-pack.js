@@ -1,4 +1,5 @@
 import { create, getActiveCompany, read, write } from '../orm.js';
+import { inventoryFeature } from './inventory-features.js';
 import { isEmptyPackage, packageWeight } from './package.js';
 
 const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
@@ -138,7 +139,7 @@ export function extendPickingForPackages(pickingDef) {
   const cancelIdx = baseButtons.findIndex((b) => b.label === 'Cancel');
   const putInPackBtn = {
     label: 'Put in Pack',
-    when: (r) => !['done', 'cancel'].includes(r?.state) && (r?.move_ids?.length ?? 0) > 0,
+    when: (r, db) => inventoryFeature(db, 'group_stock_tracking_lot') && !['done', 'cancel'].includes(r?.state) && (r?.move_ids?.length ?? 0) > 0,
     wizard: putInPackWizard,
     run: (db, r, values) => ({ db: putInPack(db, r, values ?? {}) }),
   };
@@ -153,6 +154,7 @@ export function extendPickingForPackages(pickingDef) {
         type: 'float',
         label: 'Shipping Weight (kg)',
         readonly: true,
+        hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.shipping_weight,
         compute: (r, db) => pickingShippingWeight(db, r),
       },
     },

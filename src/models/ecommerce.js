@@ -141,7 +141,7 @@ export const ecommerceModels = {
   'product.pricelist': extend(pricelistModels['product.pricelist'], {
     selectable: { type: 'boolean', label: 'Selectable on Website' },
   }, {
-    form: { ...pricelistModels['product.pricelist'].form, groups: [['currency_id', 'selectable'], []] },
+    form: { ...pricelistModels['product.pricelist'].form, groups: [['selectable'], []] },
   }),
 
   'product.public.category': {

@@ -17,8 +17,11 @@ export function zplEscape(text) {
   return out;
 }
 
+// The printer's default font has Latin letters only; its Swiss 721 Unicode font (on Link-OS printers) has Arabic too.
+const fontFor = (text, height) => (/[^\u0000-\u024F\u20A0-\u20CF]/.test(String(text)) ? `^A@N,${height},${height},E:TT0003M_.FNT` : `^A0N,${height},${height}`);
+
 const fieldLine = (x, y, width, height, text, maxLines = 1, align = 'L') => (
-  `^FO${x},${y}^A0N,${height},${height}^FB${width},${maxLines},0,${align}^FH^FD${zplEscape(text)}^FS`
+  `^FO${x},${y}${fontFor(text, height)}^FB${width},${maxLines},0,${align}^FH^FD${zplEscape(text)}^FS`
 );
 
 function distinctLabels(labels) {
@@ -33,6 +36,9 @@ function distinctLabels(labels) {
   return [...seen.values()];
 }
 
+/** Barcode data: `>` starts a Code 128 control sequence on these printers, and `>0` is the character itself. */
+const barcodeData = (code) => zplEscape(code).replaceAll('>', '>0');
+
 function barcodeCommands(label, type, width, height, yPos) {
   const code = String(label.barcode ?? '');
   if (!code) return [];
@@ -42,12 +48,20 @@ function barcodeCommands(label, type, width, height, yPos) {
     return [`^FO${x},${yPos}^BQN,2,${mag}^FH^FDMA,${zplEscape(code)}^FS`];
   }
   const barHeight = Math.max(28, Math.min(70, Math.floor(height * 0.32)));
-  const moduleWidth = width < 300 ? 1 : 2;
-  const cmds = [`^FO${x},${yPos}^BY${moduleWidth},2,${barHeight}^BCN,${barHeight},N,N,N^FH^FD${zplEscape(code)}^FS`];
+  const modules = code.length * 11 + 35;
+  const moduleWidth = modules * 2 <= width - 24 ? 2 : 1;
+  const cmds = [`^FO${x},${yPos}^BY${moduleWidth},2,${barHeight}^BCN,${barHeight},N,N,N^FH^FD${barcodeData(code)}^FS`];
   if (label.text) {
     cmds.push(fieldLine(x, yPos + barHeight + 4, width - 24, 18, label.text, 1, 'C'));
   }
   return cmds;
+}
+
+/** A jewelry tag is too low for lines above the code: the code takes one half, the texts the other. */
+function jewelryLines(label, type, width, height) {
+  const half = Math.floor(width / 2);
+  const texts = [label.name, [label.reference, label.packaging].filter(Boolean).join(' - '), label.price].filter(Boolean);
+  return [...barcodeCommands({ ...label, text: '' }, type, half, height, 14), ...texts.map((text, i) => fieldLine(half + 8, 10 + i * 28, half - 20, 20, text))];
 }
 
 function formatZplLabel(label, sizeSpec, type) {
@@ -55,8 +69,9 @@ function formatZplLabel(label, sizeSpec, type) {
   const height = Math.round(sizeSpec.heightIn * sizeSpec.dpi);
   const innerW = Math.max(80, width - 24);
   const fontH = height <= 120 ? 18 : 22;
-  const lines = ['^XA', '^CI28', `^PW${width}`, `^LL${height}`, '^LH0,0'];
+  const lines = ['^XA', '^CI28', '^PA0,1,1,0', `^PW${width}`, `^LL${height}`, '^LH0,0'];
 
+  if (sizeSpec.id === 'jewelry') return [...lines, ...jewelryLines(label, type, width, height), `^PQ${label.copies}`, '^XZ'].join('\n');
   if (label.name) lines.push(fieldLine(12, 10, innerW, fontH, label.name, 1));
   const meta = [label.reference, label.packaging].filter(Boolean).join(' - ');
   if (meta) lines.push(fieldLine(12, 12 + fontH, innerW, 18, meta, 1));

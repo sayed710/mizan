@@ -310,8 +310,8 @@ html[dir="rtl"] .fold-caret:not(.open)::before { content: '◂'; }
 .list.pivot tfoot th, .list.pivot tfoot td { font-weight: 700; }
 
 .view-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 0 16px 10px; }
-.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
-.inline-select select { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); max-width: 100%; }
+.inline-select select { min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; background: var(--surface); padding: 5px 12px; cursor: pointer; }
 .seg button[aria-pressed='true'] { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
@@ -801,19 +801,64 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
   color: var(--danger);
 }
 
-/* Inventory labels: bare sheet structure; named @page keeps other documents' page size untouched. */
-.labels-sheets { display: flex; flex-direction: column; gap: 16px; align-items: center; }
-.label-sheet { display: grid; width: 210mm; min-height: 297mm; background: #fff; box-sizing: border-box; }
-.label-sheet-2x7 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(7, minmax(0, 1fr)); }
-.label-sheet-4x7 { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-template-rows: repeat(7, minmax(0, 1fr)); }
-.label-sheet-4x12 { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-template-rows: repeat(12, minmax(0, 1fr)); }
-.label-sheet-dymo { width: 57mm; min-height: 32mm; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-.label { box-sizing: border-box; overflow: hidden; }
-.labels-zpl { max-width: 820px; margin: 0 auto; background: #fff; padding: 16px; white-space: pre-wrap; word-break: break-all; }
+/* Inventory labels: sheets in millimetres, printed as drawn. Named @page rules leave other documents' paper alone. */
+.labels-page { overflow-x: auto; }
+.labels-page .print-toolbar { flex-wrap: wrap; align-items: end; max-width: 210mm; margin-inline: auto; gap: 10px 14px; }
+.labels-page .print-toolbar label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+.labels-page .print-toolbar label:has([type='checkbox']) { display: flex; align-items: center; gap: 6px; min-height: 34px; font-size: 13px; color: var(--text); }
+.labels-page .print-toolbar input[type='number'] { width: 80px; }
+.labels-sheets { width: max-content; margin: 0 auto; }
+.label-sheet { display: grid; width: 210mm; height: 296.5mm; margin-bottom: 16px; background: #fff; box-shadow: 0 10px 40px rgb(16 24 40 / 15%); overflow: hidden; }
+.label-sheet-2x7 { grid-template: repeat(7, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr)); }
+.label-sheet-4x7 { grid-template: repeat(7, minmax(0, 1fr)) / repeat(4, minmax(0, 1fr)); }
+.label-sheet-4x12 { grid-template: repeat(12, minmax(0, 1fr)) / repeat(4, minmax(0, 1fr)); }
+.label-sheet-dymo { width: 57mm; height: 32mm; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.label {
+  --code: 10mm;
+  display: grid; box-sizing: border-box; min-width: 0; padding: 4mm; overflow: hidden; color: #000; font-size: 8pt; line-height: 1.2;
+  grid-template: 'name name' auto 'code code' auto 'text text' auto 'ref price' auto 'pack price' auto / minmax(0, 1fr) auto;
+  align-content: center; gap: 0.8mm 2mm; outline: 1px dashed #d0d5dd; outline-offset: -0.5px;
+}
+.label > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.label > :empty { display: none; }
+.label-name { grid-area: name; font-weight: 700; font-size: 1.15em; text-align: center; }
+.label-code { grid-area: code; display: flex; justify-content: center; direction: ltr; }
+.label-code svg { display: block; width: auto; max-width: 100%; height: var(--code); }
+.label-text { grid-area: text; text-align: center; font-size: 0.9em; letter-spacing: 0.06em; }
+.label-reference { grid-area: ref; }
+.label-packaging { grid-area: pack; font-weight: 600; }
+.label-price { grid-area: price; align-self: center; font-weight: 800; font-size: 1.5em; font-variant-numeric: tabular-nums; }
+.label-4x7 { --code: 11mm; }
+.label-4x7 .label-name { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.label-4x12 { --code: 7.5mm; padding: 2.2mm 3.5mm; font-size: 6.5pt; gap: 0.3mm 2mm; }
+.label-dymo { --code: 9mm; padding: 2mm 3mm; font-size: 7.5pt; gap: 0.4mm 2mm; }
+/* A price tag: the product on one side, its price on the other, the code along the bottom. */
+.label-2x7 {
+  --code: 10mm; padding: 5mm 8mm; font-size: 9pt;
+  grid-template: 'name price' auto 'ref price' auto 'pack price' auto 'extra extra' auto 'code code' auto 'text text' auto / minmax(0, 1fr) auto;
+}
+.label-2x7 .label-name { text-align: start; font-size: 1.35em; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.label-2x7 .label-price { font-size: 2.1em; align-self: start; }
+.label-2x7 .label-code, .label-2x7 .label-text { margin-top: 0.6mm; }
+.label-2x7 .label-extra { grid-area: extra; }
+/* A square code stands beside the texts. */
+.label-qr { --code: 24mm; grid-template: 'code name' auto 'code ref' auto 'code pack' auto 'code price' auto 'code text' auto / auto minmax(0, 1fr); gap: 0.8mm 3mm; }
+.label-qr.label-2x7 { --code: 30mm; grid-template: 'code name' auto 'code ref' auto 'code pack' auto 'code price' auto 'code extra' auto 'code text' auto / auto minmax(0, 1fr); }
+.label-qr.label-4x7 { --code: 20mm; padding: 3mm; gap: 0.8mm 2mm; }
+.label-qr.label-4x12 { --code: 17mm; gap: 0.3mm 2mm; padding: 2.2mm 3mm; }
+.label-qr .label-name, .label-qr .label-text { text-align: start; }
+.label-qr .label-price { justify-self: start; }
+.label-qr .label-code { align-self: center; }
+.label-qr:not(:has(svg)) { grid-template-columns: 0 minmax(0, 1fr); }
+.label-empty { display: block; }
+.labels-zpl { max-width: 820px; margin: 0 auto; background: #fff; color: #000; padding: 16px; white-space: pre-wrap; word-break: break-all; text-align: left; direction: ltr; }
 @page label-a4 { size: A4; margin: 0; }
 @page label-dymo { size: 57mm 32mm; margin: 0; }
 @media print {
-  .label-sheet { page: label-a4; }
-  .label-sheet-dymo { page: label-dymo; }
+  .labels-page { overflow: visible; }
+  .labels-sheets { margin: 0; }
+  .label { outline: none; }
+  .label-sheet { page: label-a4; margin: 0; box-shadow: none; }
+  .label-sheet-dymo { page: label-dymo; height: 31.5mm; }
   .label-sheet:not(:last-child) { break-after: page; }
 }
