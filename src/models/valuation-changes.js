@@ -6,10 +6,14 @@ import { productConfigModels } from './productconfig.js';
 import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { productProperty } from './productconfig-helpers.js';
 import { routeModels } from './routes.js';
-import { correctCostMethodChange, revalueCostChange } from './valuation.js';
+import { correctCostMethodChange, lotValuatedSwitchGuard, revalueCostChange, revalueLotCostChange, switchLotValuated } from './valuation.js';
 
 /** The fields whose edit values stock again, per model. */
-export const COSTING_KEYS = { product: ['cost', 'cost_method', 'property_cost_method', 'categ_id'], 'product.category': ['property_cost_method', 'parent_id'] };
+export const COSTING_KEYS = {
+  product: ['cost', 'cost_method', 'property_cost_method', 'categ_id', 'lot_valuated'],
+  'product.category': ['property_cost_method', 'parent_id'],
+  'stock.lot': ['cost'],
+};
 
 export const methodOf = (db, p) => productProperty(db, p, 'property_cost_method') ?? 'standard';
 const withRecord = (db, model, rec) => ({ ...db, records: { ...db.records, [model]: (db.records[model] ?? []).map((row) => (row.id === rec.id ? rec : row)) } });
@@ -31,9 +35,14 @@ function correctMethods(db, prior, products, options) {
  * product.category.write with property_cost_method.
  */
 function revalueForEdit(db, model, before, after, options) {
+  if (model === 'stock.lot') return revalueLotCostChange(db, before, after, options);
   const prior = withRecord(db, model, before);
   if (model === 'product.category') return correctMethods(db, prior, db.records.product ?? [], options);
-  return after.type === 'goods' ? revalueCostChange(correctMethods(db, prior, [after], options), before, after, options) : db;
+  if (after.type !== 'goods') return db;
+  if (Boolean(before.lot_valuated) !== Boolean(after.lot_valuated)) {
+    return switchLotValuated(db, before, after, options);
+  }
+  return revalueCostChange(correctMethods(db, prior, [after], options), before, after, options);
 }
 
 /** Make a costing edit and its valuation, on a given date: the server's replay of an edit it was sent. */
@@ -68,10 +77,19 @@ function locationAccountError(db, before, location, ctx) {
   return accountInCompany(account, location.company_id ?? 1) ? null : 'The stock valuation account belongs to another company';
 }
 
+export const extendLotForValuation = (base) => ({
+  ...base,
+  onWrite: revaluesOnWrite(base, 'stock.lot'),
+});
+
 export const valuationChangeModels = {
   get product() {
     const base = purchaseOrderLineModels.product;
-    return { ...base, onWrite: revaluesOnWrite(base, 'product') };
+    return {
+      ...base,
+      onWrite: revaluesOnWrite(base, 'product'),
+      guard: (db, before, after, ctx, vals) => base.guard?.(db, before, after, ctx, vals) ?? lotValuatedSwitchGuard(db, before, after),
+    };
   },
   get 'product.category'() {
     const base = productConfigModels['product.category'];

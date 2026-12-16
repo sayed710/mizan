@@ -3,6 +3,7 @@ import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { round } from '../money.js';
 import { effectivePickingType } from './stock-location.js';
+import { lotAvgCost, lotTotalValue, notLotValuated } from './lot-valuation.js';
 
 let lotReceiptDate = null;
 /** Run `fn` with `date` as the receipt date used when creating new lots for expiring products. */
@@ -140,14 +141,22 @@ export const logisticsModels = {
       name: { type: 'char', label: 'Lot/Serial Number', required: true },
       product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true },
       qty: { type: 'float', label: 'On Hand', readonly: true },
+      cost: { type: 'float', label: 'Cost', hideWhen: notLotValuated },
+      avg_cost: { type: 'monetary', label: 'Average Cost', readonly: true, hideWhen: notLotValuated, compute: (r, db) => lotAvgCost(db, r) },
+      total_value: { type: 'monetary', label: 'Total Value', readonly: true, hideWhen: notLotValuated, compute: (r, db) => lotTotalValue(db, r) },
       expiration_date: { type: 'date', label: 'Expiration Date' },
       expired: { type: 'boolean', label: 'Expired', compute: (r) => !!r.expiration_date && r.expiration_date < today() },
     },
-    defaults: () => ({ qty: 0 }),
+    defaults: () => ({ qty: 0, cost: 0 }),
+    createDefaults: (db, vals = {}) => {
+      const p = vals.product_id ? read(db, 'product', vals.product_id) : null;
+      return p?.lot_valuated ? { cost: Number(p.cost) || 0 } : {};
+    },
     guard: (db, before, lot) => {
       const company = lot.company_id ?? 1;
       if ((db.records['stock.lot'] ?? []).some((other) => other.id !== lot.id && (other.company_id ?? 1) === company && other.product_id === lot.product_id && other.name === lot.name)) return 'Lot name must be unique for this product and company';
       if (!Number.isFinite(Number(lot.qty)) || Number(lot.qty) < 0) return 'Lot quantity must be nonnegative';
+      if (lot.cost != null && (!Number.isFinite(Number(lot.cost)) || Number(lot.cost) < 0)) return 'Cost must be a nonnegative number';
       if (read(db, 'product', lot.product_id)?.tracking === 'serial' && Number(lot.qty) > 1) return 'A serial number cannot have more than one unit';
       if (before && ['name', 'product_id', 'company_id'].some((key) => (before[key] ?? null) !== (lot[key] ?? null)) && (db.records['stock.quant'] ?? []).some((q) => q.lot_id === lot.id)) return 'A lot in stock cannot change its identity';
       return null;

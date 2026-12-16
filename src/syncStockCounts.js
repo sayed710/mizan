@@ -20,7 +20,7 @@ export function replayCount(db, { count, inbound, layer }) {
   const line = count.move_ids[0];
   const company = count.company_id ?? 1;
   const location_id = inbound ? count.location_dest_id : count.location_id;
-  const lot_id = line.lot_name ? search(db, 'stock.lot').find((lot) => lot.product_id === line.product_id && lot.name === line.lot_name)?.id : null;
+  const lot_id = line.lot_name ? search(db, 'stock.lot').find((lot) => lot.product_id === line.product_id && lot.name === line.lot_name && (lot.company_id ?? 1) === company)?.id : null;
   if (lot_id === undefined) throw new Error('The counted lot does not exist');
   const previous = getActiveCompany();
   setActiveCompany(company);

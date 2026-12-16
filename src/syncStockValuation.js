@@ -16,6 +16,10 @@ const OPEN = ['draft', 'waiting', 'ready'];
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
 const remaining = (layer) => [round(layer.remaining_qty, 4), round(layer.remaining_value, 2)];
+const lotKey = (db, layer) => {
+  const lot = layer.lot_id ? read(db, 'stock.lot', layer.lot_id) : null;
+  return lot ? [lot.product_id, lot.company_id ?? 1, lot.name] : null;
+};
 
 const filled = (value) => value != null && value !== '' && !(Array.isArray(value) && !value.length);
 
@@ -40,8 +44,8 @@ function entryOf(db, moveId, full) {
 }
 
 /** One valuation layer without record ids (a count or a scrap creates its own transfer), with the entry it posted. */
-const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
-  round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id, full)];
+const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, lotKey(db, layer), layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
+  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...remaining(layer), entryOf(db, layer.move_id, full)];
 
 /**
  * Everything the validated transfers and costing edits changed in valuation, compared without record ids (the client
@@ -58,7 +62,15 @@ function valuationOutcome(db, base, scope) {
       if (scope.products.has(layer.product_id) && JSON.stringify(remaining(prior)) !== JSON.stringify(remaining(layer))) consumed.push([layer.id, ...remaining(layer)]);
     } else if (inScope(db, layer, scope)) created.push(layerOutcome(db, layer, scope.fullEntries));
   }
-  return JSON.stringify([sortJson(created), sortJson(consumed)]);
+  const productStates = [...scope.products].map((pid) => {
+    const p = read(db, 'product', pid);
+    return [pid, Boolean(p?.lot_valuated), round(p?.cost ?? 0, 6)];
+  });
+  // Switching off keeps the lots' costs for the next switch on, so they are compared in both directions.
+  const lotCosts = (db.records['stock.lot'] ?? [])
+    .filter((lot) => scope.products.has(lot.product_id) && [db, base].some((source) => read(source, 'product', lot.product_id)?.lot_valuated))
+    .map((lot) => [lot.product_id, lot.company_id ?? 1, lot.name, round(lot.cost ?? 0, 6)]);
+  return JSON.stringify([sortJson(created), sortJson(consumed), sortJson(productStates), sortJson(lotCosts)]);
 }
 
 /** Whether a new layer belongs to the operations the server repeats. */
@@ -149,10 +161,14 @@ function withRecord(db, model, rec) {
 const nearToday = (date) => date >= addDays(today(), -1) && date <= addDays(today(), 1);
 
 /** Validate one transfer of the diff again on `db`. */
-function validateAgain(db, original, rec, date) {
+function validateAgain(db, original, staged, rec, date) {
   const validate = models['stock.picking'].form.buttons.find((button) => button.label === 'Validate');
   const before = read(original, 'stock.picking', rec.id);
-  const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids: (rec.move_ids ?? []).map(({ quantity, ...line }) => line) };
+  const move_ids = (rec.move_ids ?? []).map(({ quantity, lot_id, ...line }) => {
+    const lotName = line.lot_name || (lot_id ? read(staged, 'stock.lot', lot_id)?.name : '') || '';
+    return { ...line, ...(lotName ? { lot_name: lotName } : {}) };
+  });
+  const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
   const list = db.records['stock.picking'] ?? [];
   const seeded = { ...db, records: { ...db.records, 'stock.picking': before ? list.map((item) => (item.id === rec.id ? pending : item)) : [...list, pending] } };
   return validate.run(seeded, pending, undefined, { date, confirmExpired: true }).db;
@@ -165,14 +181,14 @@ function validateAgain(db, original, rec, date) {
  */
 function replayTransfer(db, original, staged, rec, bills) {
   const date = rec.date_done || today();
-  const layersOf = (source) => JSON.stringify(sortJson((source.records['stock.valuation.layer'] ?? []).filter((layer) => layer.picking_id === rec.id).map((layer) => [layer.product_id, layer.kind, round(layer.quantity, 4), round(layer.value, 2), round(layer.price_difference, 2)])));
+  const layersOf = (source) => JSON.stringify(sortJson((source.records['stock.valuation.layer'] ?? []).filter((layer) => layer.picking_id === rec.id).map((layer) => [layer.product_id, lotKey(source, layer), layer.kind, round(layer.quantity, 4), round(layer.value, 2), round(layer.price_difference, 2)])));
   const expected = layersOf(staged);
-  const first = validateAgain(db, original, rec, date);
+  const first = validateAgain(db, original, staged, rec, date);
   if (layersOf(first) === expected) return { db: first, bills };
   let shown = db;
   for (const [index, bill] of bills.entries()) {
     shown = withRecord(shown, 'account.move', bill);
-    const next = validateAgain(shown, original, rec, date);
+    const next = validateAgain(shown, original, staged, rec, date);
     if (layersOf(next) === expected) return { db: next, bills: bills.slice(index + 1) };
   }
   return { db: first, bills };
@@ -199,7 +215,7 @@ function replayAll(start, original, staged, { pickings, edits, bills, layers }, 
     queue = queue.slice(due.length);
     for (const { edit } of due) {
       if (edit.count) db = replayCount(db, edit);
-      else db = edit.scrap ? replayScrap(db, edit) : replayCostingEdit(db, edit, edit.layer?.date ?? today());
+      else db = edit.scrap ? replayScrap(db, edit, staged) : replayCostingEdit(db, edit, edit.layer?.date ?? today(), staged);
     }
   };
   try {

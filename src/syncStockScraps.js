@@ -14,8 +14,13 @@ export function validatedScraps(original, changed, layers) {
 }
 
 /** Validate one scrap again, as the client filled it in. */
-export function replayScrap(db, { scrap }) {
-  const pending = { ...scrap, state: 'draft', move_id: null, scrap_value: 0, scrap_picking_id: null };
+export function replayScrap(db, { scrap }, staged = null) {
+  const company = scrap.company_id ?? 1;
+  const lotName = scrap.lot_name || (scrap.lot_id && staged ? read(staged, 'stock.lot', scrap.lot_id)?.name : '') || '';
+  const serverLot = lotName
+    ? (db.records['stock.lot'] ?? []).find((l) => l.product_id === scrap.product_id && l.name === lotName && (l.company_id ?? 1) === company)
+    : null;
+  const pending = { ...scrap, state: 'draft', move_id: null, scrap_value: 0, scrap_picking_id: null, lot_id: serverLot?.id ?? null, lot_name: lotName };
   const rest = (db.records['stock.scrap'] ?? []).filter((row) => row.id !== scrap.id);
   const seeded = { ...db, records: { ...db.records, 'stock.scrap': [...rest, pending] }, seq: { ...db.seq, 'stock.scrap': Math.max(db.seq?.['stock.scrap'] ?? 0, scrap.id) } };
   return validateScrap(seeded, pending, scrap.date_done);
