@@ -5903,6 +5903,12 @@ const ar = {
   'Source location must belong to the same company': 'يجب أن ينتمي موقع المصدر إلى نفس الشركة',
   'The location must be one the transfer uses for this product': 'يجب أن يكون الموقع من المواقع التي يستخدمها التحويل لهذا المنتج',
   'Line source must be within the transfer source': 'يجب أن يكون مصدر البند ضمن مصدر التحويل',
+  // Printed inventory documents (StockPrint.jsx).
+  'Delivery Note': 'إذن تسليم', 'Goods Receipt Note': 'إذن استلام بضاعة', 'Internal Move': 'نقل داخلي', 'Warehouse Address': 'عنوان المستودع',
+  'Shipping Date': 'تاريخ الشحن', 'Done Date': 'تاريخ التنفيذ', 'Products with no package assigned': 'منتجات بدون طرد',
+  'Remaining quantities not yet delivered:': 'الكميات المتبقية التي لم تُسلَّم بعد:', 'No quantity is reserved for this transfer yet.': 'لم تُحجز أي كمية لهذا التحويل بعد.',
+  'Please put this document inside your return parcel.': 'يرجى وضع هذا المستند داخل طرد المرتجع.', 'Your parcel must be sent to this address:': 'يجب إرسال الطرد إلى هذا العنوان:',
+  'Summary:': 'ملخص:', 'Print Operations': 'طباعة العمليات', 'Print Delivery Slip': 'طباعة إذن التسليم', 'Print Return Slip': 'طباعة إذن المرتجع',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

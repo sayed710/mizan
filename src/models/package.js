@@ -387,6 +387,7 @@ export const packageModels = {
           wizard: movePackageWizard,
           run: (db, r, values) => ({ db: movePackage(db, r, values?.location_dest_id) }),
         },
+        { label: 'Print', run: (db, r) => ({ db, go: `#/print/stock.quant.package/${r.id}` }) },
       ],
       chatter: true,
     },
