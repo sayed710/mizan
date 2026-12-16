@@ -297,7 +297,7 @@ export const scrapModels = {
       buttons: [{ label: 'Validate', primary: true, when: (r) => r.state === 'draft', run: (db, r) => ({ db: validateScrap(db, r) }) }],
       title: 'name',
       groups: [
-        ['product_id', 'scrap_qty', 'lot_id', 'lot_name', 'location_id', 'scrap_location_id', 'scrap_reason_tag_ids', 'reason', 'should_replenish'],
+        ['product_id', 'scrap_qty', 'lot_id', 'location_id', 'scrap_location_id', 'scrap_reason_tag_ids', 'reason', 'should_replenish'],
         ['origin', 'picking_id', 'scrap_picking_id', 'production_id', 'company_id', 'scrap_value', 'move_id', 'date_done'],
       ],
       chatter: true,

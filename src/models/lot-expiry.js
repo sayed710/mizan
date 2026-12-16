@@ -330,6 +330,7 @@ export const lotExpiryModels = {
         }
         return base.guard?.(db, before, lot, ctx, vals) ?? null;
       },
+      list: base.list.map((key) => (key === 'expired' ? 'product_expiry_alert' : key)),
       filters: [[
         { id: 'in_stock', label: 'In Stock', fn: (r) => r.qty > 0 },
         { id: 'expiration_alerts', label: 'Expiration Alerts', fn: (r) => Boolean(r.alert_date && dayOf(r.alert_date) <= today()) },
@@ -340,7 +341,7 @@ export const lotExpiryModels = {
         smart: [...(base.form.smart ?? []), { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' }],
         groups: [
           ['product_id', 'qty', 'ref', 'last_delivery_partner_id'],
-          ['expiration_date', 'use_date', 'removal_date', 'alert_date', 'expired', 'product_expiry_alert'],
+          ['expiration_date', 'use_date', 'removal_date', 'alert_date', 'product_expiry_alert'],
         ],
         tabs: [...(base.form.tabs ?? []), { label: 'Description', fields: ['note'] }],
       },
