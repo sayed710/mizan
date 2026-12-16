@@ -789,15 +789,19 @@ function legacyDeferredFieldPatch(after, vals = {}) {
   return patch;
 }
 
+/** The company's shipping policy is the one of its operation types (one can still be set apart afterwards: `except`). */
+export function propagateShippingPolicy(db, company, before, except = new Set()) {
+  const move_type = company.picking_policy;
+  if (!move_type || move_type === before?.picking_policy) return db;
+  return (db.records['stock.picking.type'] ?? [])
+    .filter((type) => (type.company_id ?? 1) === company.id && type.move_type !== move_type && !except.has(type.id))
+    .reduce((next, type) => write(next, 'stock.picking.type', type.id, { move_type }), db);
+}
+
 /** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
   let next = db;
-  // The company's policy is the one of its operation types (a type can still be set apart afterwards).
-  if (vals?.picking_policy && vals.picking_policy !== before?.picking_policy) {
-    for (const type of next.records['stock.picking.type'] ?? []) {
-      if ((type.company_id ?? 1) === after.id && type.move_type !== vals.picking_policy) next = write(next, 'stock.picking.type', type.id, { move_type: vals.picking_policy });
-    }
-  }
+  if (vals?.picking_policy) next = propagateShippingPolicy(next, after, before);
   if (after.anglo_saxon_accounting && (!before?.anglo_saxon_accounting || after.account_stock_output_id !== before?.account_stock_output_id)) {
     for (const id of deliveredInterimAccountIds(next.records, after)) {
       const account = record(next, 'account.account', id);

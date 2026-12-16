@@ -2,7 +2,7 @@
 // stock.picking (the last definition before it): its Cancel button replaces the plain state write, and Unreserve is new.
 import { read, search, write } from '../orm.js';
 import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchase-receipts.js';
-import { joinHeld, releasePlaces } from './picking.js';
+import { autoQuantity, joinHeld, partlyHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
@@ -66,7 +66,7 @@ function settleBatches(before, db) {
 }
 
 /** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
-const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some((l) => l.auto_qty)));
+const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
 
 /**
  * Odoo's do_unreserve: the reserved stock goes back to free stock and the transfer waits for availability again
@@ -80,8 +80,9 @@ export function unreservePicking(db, picking) {
   if (!holdsStock(r)) return db;
   const picked = (l) => l.quantity != null && l.quantity !== '';
   const move_ids = releasePlaces((r.move_ids ?? []).map((line) => {
-    const { auto_qty, quantity: _held, ...released } = line;
-    const l = auto_qty ? released : line;
+    const { auto_qty: _part, ...kept } = line;
+    const { quantity: _held, ...released } = kept;
+    const l = autoQuantity(line) ? released : kept;
     if (picked(l) || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
     const nextLine = { ...l };
     if (nextLine.lot_name) nextLine.lot_name = '';
@@ -89,7 +90,7 @@ export function unreservePicking(db, picking) {
     if ('result_package_id' in nextLine) nextLine.result_package_id = null;
     return nextLine;
   }));
-  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some((l) => l.auto_qty) ? joinHeld(move_ids) : move_ids });
+  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;
