@@ -123,9 +123,11 @@ test('sync replays a batch in its line order, not by transfer id', () => {
   let { db: received, id } = receipt(db, 2);
   db = sync(db, received);
   db = sync(db, run(db, 'stock.picking', id, 'Validate'));
-  db = sync(db, write(db, 'product', 1, { cost: Number(product.cost) * 3 }));
-  ({ db: received, id } = receipt(db, 4));
-  db = sync(db, received);
+  // A purchase at three times the cost leaves two differently priced layers.
+  const order = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: 1, qty: 4, price_unit: Number(product.cost) * 3, tax: 0 }] });
+  db = sync(db, order.db);
+  db = sync(db, run(db, 'purchase.order', order.id, 'Confirm Order'));
+  id = search(db, 'stock.picking').find((p) => p.purchase_id === order.id).id;
   db = sync(db, run(db, 'stock.picking', id, 'Validate'));
   // The second delivery in line order takes every cheaper unit, leaving the dearer receipt to the first one by id.
   const first = search(db, 'stock.valuation.layer').filter((l) => l.product_id === 1 && l.remaining_qty > 0 && l.picking_id !== id)

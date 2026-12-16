@@ -86,7 +86,8 @@ test('POS dozen sales and refunds move 24 units and reverse the original stock v
   const refunded = refundOrder(changed, read(changed, 'pos.order', paid.id));
   assert.equal(read(refunded.db, 'product', made.id).qty_available, 100);
   const layers = search(refunded.db, 'stock.valuation.layer').filter((l) => l.product_id === made.id && !l.opening);
-  assert.deepEqual(layers.map((l) => [l.quantity, l.value]), [[-24, -48], [24, 48]]);
+  // The cost edit revalues the 76 units left from 2 to 9; the refund still returns at the original cost.
+  assert.deepEqual(layers.map((l) => [l.quantity, l.value]), [[-24, -48], [0, 532], [24, 48]]);
 });
 
 test('a gram BoM component consumes kilogram stock, scaling before stock-unit rounding', () => {

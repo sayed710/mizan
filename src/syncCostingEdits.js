@@ -54,9 +54,9 @@ function costEdits(staged, rec, before, layers, { skipFallback = false } = {}) {
   }
   if (skipFallback) return [];
   if ((Number(before.cost) || 0) === (Number(rec.cost) || 0)) return [];
-  // Every movement of a lot-valued product moves its cost: a delivery changes the mix of lots it averages.
-  if (rec.lot_valuated && method !== 'standard') return layers.length ? [] : [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
-  if (method === 'fifo' || (method === 'average' && layers.some(movesCost))) return [];
+  // Every movement of a lot-valued or FIFO product moves its cost: a delivery changes the mix of units it averages.
+  if (method === 'fifo' || (rec.lot_valuated && method !== 'standard')) return layers.length ? [] : [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
+  if (method === 'average' && layers.some(movesCost)) return [];
   return [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
 }
 
@@ -110,7 +110,7 @@ export function costingEdits(original, staged, changed, layersOf) {
 /** Edits that booked nothing have no place of their own: they are tried before the diff's transfers, then after them. */
 export const editPosition = (edit, late) => edit.layer?.id ?? (late ? LAST : FIRST);
 
-/** Repeat one edit on the server's data. A FIFO product is only revalued on request, for one company. */
+/** Repeat one edit on the server's data. FIFO stock is revalued company by company, as its layers say. */
 export function replayCostingEdit(db, edit, date, staged = null) {
   if (edit.model === 'stock.lot') {
     const stagedLot = staged ? read(staged, 'stock.lot', edit.id) : null;

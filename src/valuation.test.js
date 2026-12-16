@@ -118,20 +118,20 @@ test('manual periodic receipts, deliveries, revaluation and counts post no journ
   }
 });
 
-test('FIFO revaluation scales remaining values proportionally and preserves historical report totals', () => {
+test('FIFO revaluation puts every unit on hand at the new cost and preserves historical report totals', () => {
   const { db: base, id } = setup();
   let db = receive(base, id, 10, 10, { date });
   db = receive(db, id, 10, 20, { date });
   db = revalue(db, id, 30, { date: '2026-10-02' });
   const ls = layers(db, id);
-  assert.deepEqual(ls.slice(0, 2).map((l) => [l.value, l.remaining_value]), [[100, 200], [200, 400]]);
+  assert.deepEqual(ls.slice(0, 2).map((l) => [l.value, l.remaining_value]), [[100, 300], [200, 300]]);
   assert.deepEqual([ls[2].quantity, ls[2].value, ls[2].kind], [0, 300, 'revaluation']);
   assert.ok(isBalanced(entryFor(db, ls[2]).line_ids));
   assert.deepEqual(report(db, id, date), { qty: 20, value: 300, unitCost: 15 });
   assert.deepEqual(report(db, id), { qty: 20, value: 600, unitCost: 30 });
   const out = deliver(db, id, 12, { date: '2026-10-03' });
-  assert.equal(out.value, 280);
-  assert.deepEqual(report(out.db, id), { qty: 8, value: 320, unitCost: 40 });
+  assert.equal(out.value, 360);
+  assert.deepEqual(report(out.db, id), { qty: 8, value: 240, unitCost: 30 });
 });
 
 test('average and standard revaluation update product cost and cost future deliveries at the new rate', () => {

@@ -1,12 +1,12 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, setActiveCompany, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { journalItems } from './models/ledger.js';
-import { capitalizeStock, deliver, receive, revalue, stockAccount, valuationReport } from './models/valuation.js';
+import { adjustQuantity, capitalizeStock, deliver, moveValued, receive, revalue, reverseReceipt, stockAccount, valuationReport } from './models/valuation.js';
 import { applyLandedCost } from './models/routes.js';
 import { addDays, today } from './models/common.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -47,12 +47,42 @@ test('editing the cost of a standard-cost product revalues the stock, and receip
   assert.equal(remaining(db, p.id), 150);
 });
 
-test('a FIFO product keeps its layer values when its cost is edited (Odoo skips FIFO)', () => {
+// Measured on a running Odoo 20 (2026-12-16): [cost, quantity, value] after each step.
+test('a FIFO product costs its value per unit, and editing its cost revalues what is on hand', () => {
   const p = goods(seed(), { cost_method: 'fifo' });
-  let db = receive(p.db, p.id, 3, 10);
-  db = write(db, 'product', p.id, { cost: 40 });
-  assert.equal(revaluations(db, p.id).length, 0);
-  assert.equal(remaining(db, p.id), 30);
+  let db = p.db;
+  const step = (change, cost, qty, value) => {
+    db = change(db);
+    assert.ok(Math.abs(read(db, 'product', p.id).cost - cost) < 1e-9, `cost ${read(db, 'product', p.id).cost}, expected ${cost}`);
+    assert.deepEqual([read(db, 'product', p.id).qty_available, remaining(db, p.id)], [qty, value]);
+  };
+  step((d) => receive(d, p.id, 10, 10), 10, 10, 100);
+  step((d) => receive(d, p.id, 10, 20), 15, 20, 300);
+  step((d) => write(d, 'product', p.id, { cost: 40 }), 40, 20, 800);
+  step((d) => deliver(d, p.id, 4).db, 40, 16, 640);
+  step((d) => receive(d, p.id, 5, 10), 690 / 21, 21, 690);
+  step((d) => deliver(d, p.id, 16).db, 10, 5, 50);
+  step((d) => deliver(d, p.id, 2).db, 10, 3, 30);
+});
+
+test('a FIFO product with nothing left keeps the cost of its last receipt', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(receive(p.db, p.id, 10, 10), p.id, 10, 20);
+  db = deliver(db, p.id, 4).db;
+  assert.equal(read(db, 'product', p.id).cost, 16.25);
+  db = deliver(db, p.id, 16).db;
+  assert.deepEqual([read(db, 'product', p.id).cost, remaining(db, p.id)], [20, 0]);
+  assert.equal(read(receive(db, p.id, 5, 30), 'product', p.id).cost, 30);
+});
+
+test('a FIFO cost edit between movements syncs, and is refused without its revaluation', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  const base = receive(receive(p.db, p.id, 10, 10), p.id, 10, 20);
+  const edited = write(base, 'product', p.id, { cost: 40 });
+  const synced = applyDiff(base, diffDb(base, edited), { isAdmin: true, author: 'Admin' });
+  assert.equal(remaining(synced, p.id), 800);
+  const bare = { ...base, records: { ...base.records, product: edited.records.product } };
+  assert.throws(() => applyDiff(base, diffDb(base, bare), { isAdmin: true, author: 'Admin' }), /does not match/);
 });
 
 test('a cost edit without stock, or with the same cost, changes no valuation', () => {
@@ -130,4 +160,43 @@ test('a synced cost edit carries its revaluation, and a later delivery replays a
   db = sync(db, out.db);
   db = sync(db, run(db, 'stock.picking', out.id, 'Validate'));
   assert.equal(layersOf(db, p.id).find((l) => l.picking_id === out.id).value, -13);
+});
+
+test('a free FIFO receipt leaves a zero cost, not the cost of the units sold before it', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(p.db, p.id, 2, 10);
+  db = deliver(db, p.id, 2).db;
+  db = receive(db, p.id, 5, 0);
+  assert.equal(read(db, 'product', p.id).cost, 0);
+  db = moveValued(db, [{ product_id: p.id, qty: 1 }], 1);
+  assert.equal(remaining(db, p.id), 0, 'units without a price follow the free stock');
+});
+
+test('units without a price take the cost of their own company, whatever another company moved last', () => {
+  for (const cost_method of ['fifo', 'average']) {
+    const p = goods(seed(), { cost_method });
+    const branch = createCompany(p.db, { name: 'Branch Two' });
+    let db = receive(branch.db, p.id, 3, 100, { company_id: branch.id });
+    db = receive(db, p.id, 4, 10);
+    db = deliver(db, p.id, 1).db;
+    db = moveValued(db, [{ product_id: p.id, qty: 1 }], 1, { company_id: branch.id });
+    assert.equal(remaining(db, p.id, branch.id), 400, cost_method);
+    setActiveCompany(branch.id);
+    try {
+      db = adjustQuantity(db, p.id, read(db, 'product', p.id).qty_available + 1);
+    } finally {
+      setActiveCompany(null);
+    }
+    assert.equal(remaining(db, p.id, branch.id), 500, cost_method);
+    assert.equal(remaining(db, p.id), 30);
+  }
+});
+
+test('a cancelled FIFO receipt is not the last receipt cost once the stock is empty', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(p.db, p.id, 2, 10);
+  db = receive(db, p.id, 2, 50);
+  db = reverseReceipt(db, layersOf(db, p.id).at(-1).id);
+  db = deliver(db, p.id, 2).db;
+  assert.equal(read(db, 'product', p.id).cost, 10);
 });

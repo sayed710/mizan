@@ -294,12 +294,36 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   const cost = standard ? (Number(lot ? lot.cost : p.cost) || 0) : effectiveUnitCost;
   const value = round(qty * cost);
   const owned = ownedQuantity(next, p, compId);
-  if (!standard && !p.lot_valuated) next = writeCost(next, productId, method === 'average' ? (valueOf(layers(next, productId, compId)) + value) / (owned + qty) : effectiveUnitCost);
+  if (method === 'average' && !p.lot_valuated) next = writeCost(next, productId, (valueOf(layers(next, productId, compId)) + value) / (owned + qty));
   next = moveStock(next, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], 1);
   next = addLayer(next, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Receipt',
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
     price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role);
-  return p.lot_valuated ? syncLotAndProductCosts(next, productId, lotId, compId, method, lotOps) : next;
+  return settleCost(next, productId, lotId, compId, method);
+}
+
+/** What one unit of a company's stock is worth, or null with nothing on hand. */
+function stockUnitCost(db, productId, company) {
+  const ls = layers(db, productId, company);
+  const qty = ls.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
+  return qty > 1e-8 ? round(ls.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0)) / qty : null;
+}
+
+/** The cost of units that arrive without a price. Companies share the product's stored cost, so each reads its own stock first. */
+const unpricedUnitCost = (db, p, company) => (costMethod(db, p.id) === 'standard' || p.lot_valuated ? null : stockUnitCost(db, p.id, company)) ?? (Number(p.cost) || 0);
+
+/**
+ * The unit costs a movement leaves behind. A FIFO product costs what its stock is worth per unit, and with nothing on
+ * hand what its last receipt cost (Odoo _update_standard_price); lot-valued products follow their lots.
+ */
+function settleCost(db, productId, lotId, company, method) {
+  if (product(db, productId).lot_valuated) return syncLotAndProductCosts(db, productId, lotId, company, method, lotOps);
+  if (method !== 'fifo') return db;
+  const ls = layers(db, productId, company);
+  const cancelled = new Set(ls.map((l) => l.reversed_layer_id).filter(Boolean));
+  const lastIn = ls.filter((l) => l.kind === 'in' && l.quantity > 0 && !cancelled.has(l.id)).at(-1);
+  const cost = stockUnitCost(db, productId, company) ?? lastIn?.unit_cost;
+  return cost == null ? db : writeCost(db, productId, Number(cost) || 0);
 }
 
 function consume(db, productId, qty, method, company = companyOf(db), lotId = null) {
@@ -345,7 +369,7 @@ export function deliver(db, productId, qty, { date = today(), reference = '', co
   const stocked = moveStock(used.db, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], -1);
   let out = addLayer(stocked, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Delivery',
     quantity: -qty, unit_cost: value / qty, value: -value, kind: 'out', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role);
-  if (p.lot_valuated) out = syncLotAndProductCosts(out, productId, lotId, compId, method, lotOps);
+  out = settleCost(out, productId, lotId, compId, method);
   return { db: out, value };
 }
 
@@ -377,7 +401,7 @@ export function reverseReceipt(db, layerId, { reference = '', company_id } = {})
     move_id = result.id;
   }
   const out = create(next, 'stock.valuation.layer', { product_id: p.id, ...lotValued, company_id: company, date, reference, description: reference || 'Return cancellation', quantity: -l.quantity, unit_cost: l.unit_cost, value: -l.value, kind: 'out', reversed_layer_id: l.id, ...(move_id ? { move_id } : {}) }).db;
-  return p.lot_valuated && l.lot_id != null ? syncLotAndProductCosts(out, p.id, l.lot_id, company, costMethod(out, p.id), lotOps) : out;
+  return p.lot_valuated && l.lot_id == null ? out : settleCost(out, p.id, l.lot_id ?? null, company, costMethod(out, p.id));
 }
 
 /** Move goods once, retaining quantity-only behavior for periodic products. */
@@ -388,7 +412,7 @@ export function moveValued(db, lines, sign, options = {}) {
     const qty = Number(l.qty) || 0;
     if (!p || p.type !== 'goods' || !qty || !sign) return next;
     const spec = { ...options, company_id: compId, ...l.valuation_options, stockLine: { company_id: compId, ...l, ...options.stockLine } };
-    return sign > 0 ? receive(next, p.id, qty, l.unit_cost ?? p.cost ?? 0, spec) : deliver(next, p.id, qty, spec).db;
+    return sign > 0 ? receive(next, p.id, qty, l.unit_cost ?? unpricedUnitCost(next, p, spec.company_id), spec) : deliver(next, p.id, qty, spec).db;
   }, db);
 }
 
@@ -411,7 +435,7 @@ export function capitalizeStock(db, productId, amount, { date = today(), referen
   if (!p.lot_valuated) next = writeCost(next, p.id, round((Number(p.cost) || 0) + amount / owned));
   next = create(next, 'stock.valuation.layer', { product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), company_id: compId, date, reference, description: reference,
     quantity: 0, value: amount, unit_cost: 0, kind: 'landed', move_id: moveId }).db;
-  return p.lot_valuated ? syncLotAndProductCosts(next, p.id, lotId, compId, costMethod(next, p.id), lotOps) : next;
+  return settleCost(next, p.id, lotId, compId, costMethod(next, p.id));
 }
 
 /** Set on-hand value to quantity times the new cost without rewriting historical layer values. */
@@ -428,15 +452,9 @@ export function revalue(db, productId, newUnitCost, { date = today(), company_id
   const qty = lot_id != null ? remaining.reduce((s, l) => s + l.remaining_qty, 0) : ownedQuantity(next, p, company);
   const target = round(qty * newUnitCost);
   const oldValue = remaining.reduce((s, l) => s + l.remaining_value, 0);
-  let allocated = 0;
-  let weight = 0;
-  for (const [i, l] of remaining.entries()) {
-    weight += oldValue ? l.remaining_value / oldValue : l.remaining_qty / qty;
-    const value = i === remaining.length - 1 ? round(target - allocated)
-      : round(round(target * weight) - allocated);
-    allocated += value;
-    next = write(next, 'stock.valuation.layer', l.id, { remaining_value: value });
-  }
+  // Every unit on hand takes the new cost, whatever its receipt cost: FIFO then issues each one at it.
+  const shares = remaining.length ? allocateCents(target, remaining.map((l) => l.remaining_qty)) : [];
+  for (const [i, l] of remaining.entries()) next = write(next, 'stock.valuation.layer', l.id, { remaining_value: shares[i] });
   next = lot_id != null ? setLotCost(next, lot_id, newUnitCost) : writeCost(next, productId, newUnitCost);
   return addLayer(next, { product_id: productId, ...(lot_id != null ? { lot_id } : {}), date, quantity: 0, unit_cost: newUnitCost,
     value: round(target - (lot_id != null ? oldValue : valueOf(ls))), description, kind: 'revaluation', company_id: company });
@@ -453,8 +471,8 @@ function valuedCompanyIds(db, p) {
 const withStoredCost = (db, productId, cost) => ({ ...db, records: { ...db.records, product: db.records.product.map((p) => (p.id === productId ? { ...p, cost } : p)) } });
 
 /**
- * Odoo's `_change_standard_price`: editing the cost of a standard or average-cost product revalues the stock on
- * hand to quantity times the new cost, posted as a revaluation. FIFO stock keeps its layer values. Stock without
+ * Odoo's `_change_standard_price`: editing the cost of a product, under any costing method, revalues the stock on
+ * hand to quantity times the new cost, posted as a revaluation. Stock without
  * layers is first opened at the cost it had before the edit, so only the change is revalued. Mizan keeps one
  * cost for a product shared by several companies, so the stock of each company that holds it is revalued.
  */
@@ -472,7 +490,6 @@ export function revalueCostChange(db, before, after, { date = today() } = {}) {
     }
     return revalueLotValuatedProduct(next, after.id, cost, { date, description: `Cost update from ${oldCost} to ${cost}` }, lotOps);
   }
-  if (costMethod(db, after.id) === 'fifo') return db;
   let next = db;
   for (const company of valuedCompanyIds(db, after)) {
     const qty = ownedQuantity(next, product(next, after.id), company);
@@ -1186,7 +1203,7 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
     const p = product(next, l.product_id);
     const lotId = resolveLotId(next, p, { lot_id: l.lot_id, lot_name: l.lot_name, stockLine }, compId);
     const method = costMethod(next, p.id);
-    const unitCost = p.lot_valuated ? (Number(read(next, 'stock.lot', lotId)?.cost) || 0) : (Number(p.cost) || 0);
+    const unitCost = p.lot_valuated ? (Number(read(next, 'stock.lot', lotId)?.cost) || 0) : unpricedUnitCost(next, p, compId);
     let value = round(difference * unitCost);
     if (difference < 0) {
       const used = consume(next, p.id, -difference, method, compId, lotId);
@@ -1197,7 +1214,7 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
     next = addLayer(next, { product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), company_id: compId, date: count.date, ...(movedOn && movedOn !== count.date ? { moved_on: movedOn } : {}), reference: count.name, description: 'Physical inventory',
       quantity: difference, unit_cost: value / difference, value, kind: 'adjustment', picking_id: pickingId,
       remaining_qty: Math.max(0, difference), remaining_value: difference > 0 ? value : 0 });
-    if (p.lot_valuated) next = syncLotAndProductCosts(next, p.id, lotId, compId, method, lotOps);
+    next = settleCost(next, p.id, lotId, compId, method);
   }
   return write(next, 'stock.inventory.count', countId, { state: 'done' });
 }
@@ -1245,7 +1262,10 @@ export const valuationModels = {
       kind: { type: 'selection', label: 'Kind', options: [['in', 'Receipt'], ['out', 'Delivery'], ['adjustment', 'Inventory Adjustment'], ['revaluation', 'Revaluation'], ['landed', 'Landed Cost']] },
     },
     defaults: () => ({ date: today(), remaining_qty: 0, remaining_value: 0 }),
-    onCreate: (db, rec) => splitLandedLayerOnCreate(db, rec, lotOps),
+    onCreate: (db, rec) => {
+      if (rec.kind !== 'landed' || read(db, 'product', rec.product_id)?.lot_valuated) return splitLandedLayerOnCreate(db, rec, lotOps);
+      return settleCost(db, rec.product_id, null, rec.company_id ?? 1, costMethod(db, rec.product_id));
+    },
     guard: (db, before, layer) => {
       if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
         return 'Stock valuation history cannot be changed';

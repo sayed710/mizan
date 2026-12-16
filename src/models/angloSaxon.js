@@ -266,11 +266,17 @@ export function cogsLineError(db, before, move, originalDb = null) {
   };
   // Only fulfillment can be ordered on either side of posting in a single diff.
   // Product, company and account configuration always come from the staged state.
-  const beforeFulfillment = (source) => originalDb && { ...source, records: { ...source.records,
+  const beforeFulfillment = (source) => ({ ...source, records: { ...source.records,
     'stock.picking': originalDb.records['stock.picking'] ?? [],
     'stock.valuation.layer': originalDb.records['stock.valuation.layer'] ?? [],
-  } };
+  } });
+  // Average and FIFO movements change the product's cost: posting before them used the cost it had.
+  const beforeCosts = (source) => ({ ...source, records: { ...source.records,
+    product: (source.records.product ?? []).map((p) => ({ ...p, cost: read(originalDb, 'product', p.id)?.cost ?? p.cost })),
+  } });
   const ordered = beforeLaterPostings(db, move, originalDb);
-  const sources = [db, beforeFulfillment(db), ordered, ordered && beforeFulfillment(ordered)];
-  return sources.some((source) => source && matches(source)) ? null : 'Invalid generated COGS lines';
+  const staged = [db, ordered].filter(Boolean);
+  const earlier = originalDb ? staged.map(beforeFulfillment) : [];
+  const sources = [...staged, ...earlier, ...earlier.map(beforeCosts)];
+  return sources.some(matches) ? null : 'Invalid generated COGS lines';
 }
