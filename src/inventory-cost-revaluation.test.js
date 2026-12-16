@@ -1,12 +1,12 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, setActiveCompany, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { journalItems } from './models/ledger.js';
-import { capitalizeStock, deliver, receive, revalue, stockAccount, valuationReport } from './models/valuation.js';
+import { adjustQuantity, capitalizeStock, deliver, moveValued, receive, revalue, stockAccount, valuationReport } from './models/valuation.js';
 import { applyLandedCost } from './models/routes.js';
 import { addDays, today } from './models/common.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -160,4 +160,34 @@ test('a synced cost edit carries its revaluation, and a later delivery replays a
   db = sync(db, out.db);
   db = sync(db, run(db, 'stock.picking', out.id, 'Validate'));
   assert.equal(layersOf(db, p.id).find((l) => l.picking_id === out.id).value, -13);
+});
+
+test('a free FIFO receipt leaves a zero cost, not the cost of the units sold before it', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(p.db, p.id, 2, 10);
+  db = deliver(db, p.id, 2).db;
+  db = receive(db, p.id, 5, 0);
+  assert.equal(read(db, 'product', p.id).cost, 0);
+  db = moveValued(db, [{ product_id: p.id, qty: 1 }], 1);
+  assert.equal(remaining(db, p.id), 0, 'units without a price follow the free stock');
+});
+
+test('units without a price take the cost of their own company, whatever another company moved last', () => {
+  for (const cost_method of ['fifo', 'average']) {
+    const p = goods(seed(), { cost_method });
+    const branch = createCompany(p.db, { name: 'Branch Two' });
+    let db = receive(branch.db, p.id, 3, 100, { company_id: branch.id });
+    db = receive(db, p.id, 4, 10);
+    db = deliver(db, p.id, 1).db;
+    db = moveValued(db, [{ product_id: p.id, qty: 1 }], 1, { company_id: branch.id });
+    assert.equal(remaining(db, p.id, branch.id), 400, cost_method);
+    setActiveCompany(branch.id);
+    try {
+      db = adjustQuantity(db, p.id, read(db, 'product', p.id).qty_available + 1);
+    } finally {
+      setActiveCompany(null);
+    }
+    assert.equal(remaining(db, p.id, branch.id), 500, cost_method);
+    assert.equal(remaining(db, p.id), 30);
+  }
 });

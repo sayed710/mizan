@@ -302,6 +302,16 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   return settleCost(next, productId, lotId, compId, method);
 }
 
+/** What one unit of a company's stock is worth, or null with nothing on hand. */
+function stockUnitCost(db, productId, company) {
+  const ls = layers(db, productId, company);
+  const qty = ls.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
+  return qty > 1e-8 ? round(ls.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0)) / qty : null;
+}
+
+/** The cost of units that arrive without a price. Companies share the product's stored cost, so each reads its own stock first. */
+const unpricedUnitCost = (db, p, company) => (costMethod(db, p.id) === 'standard' || p.lot_valuated ? null : stockUnitCost(db, p.id, company)) ?? (Number(p.cost) || 0);
+
 /**
  * The unit costs a movement leaves behind. A FIFO product costs what its stock is worth per unit, and with nothing on
  * hand what its last receipt cost (Odoo _update_standard_price); lot-valued products follow their lots.
@@ -309,11 +319,9 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
 function settleCost(db, productId, lotId, company, method) {
   if (product(db, productId).lot_valuated) return syncLotAndProductCosts(db, productId, lotId, company, method, lotOps);
   if (method !== 'fifo') return db;
-  const ls = layers(db, productId, company);
-  const qty = ls.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
-  const lastIn = qty > 1e-8 ? null : ls.filter((l) => l.kind === 'in' && l.quantity > 0).at(-1);
-  const cost = qty > 1e-8 ? round(ls.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0)) / qty : Number(lastIn?.unit_cost);
-  return cost ? writeCost(db, productId, cost) : db;
+  const lastIn = layers(db, productId, company).filter((l) => l.kind === 'in' && l.quantity > 0).at(-1);
+  const cost = stockUnitCost(db, productId, company) ?? lastIn?.unit_cost;
+  return cost == null ? db : writeCost(db, productId, Number(cost) || 0);
 }
 
 function consume(db, productId, qty, method, company = companyOf(db), lotId = null) {
@@ -402,7 +410,7 @@ export function moveValued(db, lines, sign, options = {}) {
     const qty = Number(l.qty) || 0;
     if (!p || p.type !== 'goods' || !qty || !sign) return next;
     const spec = { ...options, company_id: compId, ...l.valuation_options, stockLine: { company_id: compId, ...l, ...options.stockLine } };
-    return sign > 0 ? receive(next, p.id, qty, l.unit_cost ?? p.cost ?? 0, spec) : deliver(next, p.id, qty, spec).db;
+    return sign > 0 ? receive(next, p.id, qty, l.unit_cost ?? unpricedUnitCost(next, p, spec.company_id), spec) : deliver(next, p.id, qty, spec).db;
   }, db);
 }
 
@@ -1193,7 +1201,7 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
     const p = product(next, l.product_id);
     const lotId = resolveLotId(next, p, { lot_id: l.lot_id, lot_name: l.lot_name, stockLine }, compId);
     const method = costMethod(next, p.id);
-    const unitCost = p.lot_valuated ? (Number(read(next, 'stock.lot', lotId)?.cost) || 0) : (Number(p.cost) || 0);
+    const unitCost = p.lot_valuated ? (Number(read(next, 'stock.lot', lotId)?.cost) || 0) : unpricedUnitCost(next, p, compId);
     let value = round(difference * unitCost);
     if (difference < 0) {
       const used = consume(next, p.id, -difference, method, compId, lotId);
