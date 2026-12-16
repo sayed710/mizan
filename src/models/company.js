@@ -345,7 +345,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'stock_move_email_validation', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -1089,6 +1089,7 @@ export const companyModels = {
       account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
       horizon_days: { type: 'integer', label: 'Replenishment Horizon (Days)' }, // unset: 365
       days_to_purchase: { type: 'integer', label: 'Days to Purchase' },
+      stock_move_email_validation: { type: 'boolean', label: 'Confirmation Email', default: false },
       scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => scrapLocationId(db, c.id) },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
       domestic_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Domestic Fiscal Position' },

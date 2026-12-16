@@ -1,3 +1,4 @@
+import { DELIVERY_MAIL_STATES, deliveryMailGuard } from './delivery-mail.js';
 import { accountInCompany } from './account-company.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
@@ -660,6 +661,7 @@ export const salesModels = {
       location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location' },
       location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location' },
       carrier_tracking_ref: { type: 'char', label: 'Tracking Reference' },
+      delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
       priority: { type: 'priority', label: 'Priority' },
       backorder_id: { type: 'many2one', relation: 'stock.picking', label: 'Back Order of', readonly: true },
@@ -685,7 +687,7 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : null,
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => !!r.backorder_id }],
@@ -817,7 +819,7 @@ export const salesModels = {
         { label: 'Cancel', vals: { state: 'cancel' }, when: (r) => ['draft', 'waiting', 'ready'].includes(r.state) },
       ],
       title: 'name',
-      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'carrier_id', 'carrier_tracking_ref', 'backorder_id', 'return_of']],
+      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
       ribbon: (r) => (r.state === 'waiting' ? 'Waiting' : null),
       chatter: true,

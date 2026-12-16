@@ -1,4 +1,5 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
+import { queuedDeliveryMail } from './delivery-mail.js';
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
@@ -390,7 +391,7 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const applied = apply(db, { ...picking, move_ids: leaving }, sign);
   const appliedDone = applied.move_ids ?? leaving;
   let next = write(applied.db ?? applied, 'stock.picking', picking.id, {
-    state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, ...l }) => l),
+    state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, ...l }) => l), ...queuedDeliveryMail(db, picking),
   });
   let backorderId = null;
   if (rest.length && createBackorder) {
