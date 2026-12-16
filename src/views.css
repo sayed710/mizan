@@ -57,6 +57,12 @@
 .paper-note { color: var(--muted); white-space: pre-wrap; }
 .paper-qr { margin: 16px 0 0; display: inline-flex; flex-direction: column; align-items: center; gap: 4px; }
 .paper-qr svg { background: #fff; }
+.paper-detail td:first-child { padding-inline-start: 24px; }
+.paper > address { text-align: start; }
+.paper-title { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+.paper-group td { background: #f3f4f6; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.paper-barcode { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; direction: ltr; align-self: flex-start; }
+.paper-barcode svg { display: block; max-width: 100%; }
 .paper-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; text-align: center; }
 .paper.check { min-height: 1000px; display: flex; flex-direction: column; box-sizing: border-box; }
 .paper.check.check-layout-bottom { display: flex; flex-direction: column; justify-content: flex-end; }

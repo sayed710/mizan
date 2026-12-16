@@ -28,6 +28,7 @@ import { handleApi, publicApply, publicBook, publicCart, publicOrder, publicOrde
 import { migrate } from '../src/migrations.js';
 import { createVisitTracker, visitKey, publicAnswer, publicAsk, publicBlogPost, publicBlogSite, publicForumThread, publicVote } from './blog.js';
 import { smtpConfig } from './smtp.js';
+import { hasDeliveryMails, sendDeliveryMails } from './deliveryMail.js';
 import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
 import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
@@ -302,8 +303,10 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
     }
   });
   epoch = nextEpoch;
+  const transfersChanged = db?.records?.['stock.picking'] !== next.records['stock.picking'];
   db = next;
   revision++;
+  if (transfersChanged && hasDeliveryMails(db)) setImmediate(runDeliveryMails);
 };
 /** Log an account-administration step (never a password, hash or key) in the same transaction as the step itself. */
 const withAudit = (actor, model, resId, action, changes, step) => {
@@ -1605,6 +1608,21 @@ const runMailJobs = async () => {
     }
   }
 };
+// A validated delivery is confirmed to its customer right after it is saved; what a restart left over goes out at start.
+let deliveryMailsRunning = false;
+async function runDeliveryMails() {
+  if (deliveryMailsRunning) return;
+  deliveryMailsRunning = true;
+  try {
+    const onError = (error) => log('error', 'delivery confirmation email failed', { error });
+    do { await sendDeliveryMails(SMTP, storeFor({ author: 'Scheduler', isAdmin: true }), { onError }); } while (hasDeliveryMails(db));
+  } catch (e) {
+    log('error', 'delivery confirmation emails failed', { error: e });
+  } finally {
+    deliveryMailsRunning = false;
+  }
+}
+setImmediate(runDeliveryMails);
 runMailJobs();
 setInterval(runMailJobs, MAIL_JOB_INTERVAL_MS).unref();
 

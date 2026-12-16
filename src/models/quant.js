@@ -6,7 +6,7 @@ import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
-import { quantReservationMap } from './picking.js';
+import { quantReservationMap, reserveArrivals } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -121,24 +121,23 @@ export function moveQuantStock(db, lines, sign) {
   return next;
 }
 
-/** The oldest arrival among the goods a transfer line takes, which they keep where they go. */
-function lineArrival(db, picking, line) {
-  const places = childLocationIds(db, line.location_id ?? picking.location_id);
-  const orders = companyRows(db, 'stock.quant', picking.company_id ?? 1)
-    .filter((q) => q.product_id === line.product_id && places.has(q.location_id) && q.quantity > EPS && (q.package_id || null) === (line.package_id || null)
-      && (!line.lot_name || read(db, 'stock.lot', q.lot_id)?.name === line.lot_name))
-    .map(arrivalOrder);
+/** The oldest arrival among the goods that left between two states of a product's quants. */
+function takenArrival(before, after, productId) {
+  const orders = records(before, 'stock.quant')
+    .filter((q) => q.product_id === productId && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS).map(arrivalOrder);
   return orders.length ? Math.min(...orders) : null;
 }
 
 /** Internal transfers have no boundary valuation or lot-total change. */
 export function transferQuants(db, picking) {
   let next = db;
-  const moves = (picking.move_ids ?? []).map((line) => ({ ...line, arrival_order: lineArrival(db, picking, line) }));
-  for (const line of moves) {
+  const moves = [];
+  for (const line of picking.move_ids ?? []) {
     const product = read(next, 'product', line.product_id);
     checkTrackedLine(product, line);
-    next = moveQuantStock(next, [{ ...line, package_id: line.package_id || null, location_id: line.location_id ?? picking.location_id, company_id: picking.company_id }], -1);
+    const before = ensureQuants(next, [line.product_id]);
+    next = moveQuantStock(before, [{ ...line, package_id: line.package_id || null, location_id: line.location_id ?? picking.location_id, company_id: picking.company_id }], -1);
+    moves.push({ ...line, arrival_order: takenArrival(before, next, line.product_id) });
   }
   for (const line of moves) {
     next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: lineDestination(picking, line), company_id: picking.company_id }], 1);
@@ -227,6 +226,7 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
   setActiveCompany(companyOf(db));
   try {
     let next = resolveConflicts(db, rows, conflict);
+    const found = [];
     for (const row of rows) {
       const q = read(next, 'stock.quant', row.id);
       const difference = q.inventory_quantity - q.quantity;
@@ -256,8 +256,9 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
       }
       next = clearInventory(next, [q.id]);
       next = write(next, 'stock.quant', q.id, { inventory_date: null });
+      if (difference > 0) found.push(q);
     }
-    return next;
+    return found.length ? reserveArrivals(next, companyOf(db), found) : next;
   } finally { setActiveCompany(previousCompany); }
 }
 

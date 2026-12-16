@@ -7,7 +7,7 @@ import { findLotByName } from './lot-valuation.js';
 import { refundOrder } from './pos.js';
 import { invoiceCounterpartAccount, partnerAccount, paymentJournal, postEntry } from './ledger.js';
 import { lineToStockQty } from './uom.js';
-import { freeQty, reservePicking } from './picking.js';
+import { freeQty, isShort, reserveArrivals, reservePicking } from './picking.js';
 import { round as round2 } from '../money.js';
 import { expenseDebits } from './expense-accounts.js';
 import { computeLineTaxes, productTax, taxSnapshot } from './taxes.js';
@@ -145,7 +145,8 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
     move_raw: moves.map((m, i) => ({ ...m, to_consume: round2((Number(m.to_consume) || 0) * ratio), consumed: used[i].qty })),
     workorders: (mo.workorders ?? []).map((w) => ({ ...w, state: 'done', duration: Number(w.duration) || Number(w.duration_expected) || 0 })),
   });
-  if (mo.sale_id) for (const waiting of search(closed, 'stock.picking').filter((p) => p.sale_id === mo.sale_id && p.state === 'waiting' && !p.move_orig_picking_id)) closed = reservePicking(closed, waiting);
+  if (mo.sale_id) for (const waiting of search(closed, 'stock.picking').filter((p) => p.sale_id === mo.sale_id && isShort(p) && !p.move_orig_picking_id)) closed = reservePicking(closed, waiting);
+  closed = reserveArrivals(closed, mo.company_id ?? 1, finished.map((l) => ({ product_id: l.product_id, location_id: l.location_id })));
   if (producing >= planned) return { db: closed };
   const rest = create(closed, 'mrp.production', {
     product_id: mo.product_id, bom_id: mo.bom_id, product_qty: round2(planned - producing), origin: mo.name, backorder_of: mo.id, sale_id: mo.sale_id, so_line: mo.so_line, company_id: mo.company_id,

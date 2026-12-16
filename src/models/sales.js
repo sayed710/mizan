@@ -1,3 +1,4 @@
+import { DELIVERY_MAIL_STATES, deliveryMailGuard } from './delivery-mail.js';
 import { accountInCompany } from './account-company.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
@@ -10,7 +11,7 @@ import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
-import { reservePicking, returnableQty, returnPicking, validatePicking } from './picking.js';
+import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -19,7 +20,7 @@ import { dueDate } from './terms.js';
 import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
-import { addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
+import { SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
 import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
 import { documentCurrency, roundCurrency } from '../money.js';
@@ -644,6 +645,8 @@ const completedWithDoneQuantity = (vals, before) => {
   return moves?.some(missingDone) ? { ...vals, move_ids: withDoneQuantity({ move_ids: moves }).move_ids } : vals;
 };
 
+const companyPolicy = (db, id) => read(db, 'res.company', id ?? getActiveCompany() ?? 1)?.picking_policy || 'direct';
+
 export const salesModels = {
   'stock.picking': {
     label: 'Transfers',
@@ -660,16 +663,19 @@ export const salesModels = {
       location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location' },
       location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location' },
       carrier_tracking_ref: { type: 'char', label: 'Tracking Reference' },
+      delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
       priority: { type: 'priority', label: 'Priority' },
+      move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once', hideWhen: (r) => r.picking_type === 'incoming' },
       backorder_id: { type: 'many2one', relation: 'stock.picking', label: 'Back Order of', readonly: true },
       return_of: { type: 'many2one', relation: 'stock.picking', label: 'Return of', readonly: true },
       note: { type: 'text', label: 'Note' },
       move_ids: {
         type: 'one2many',
         label: 'Operations',
-        // qty is the demand; quantity is what was actually done (empty = all of the demand).
-        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) }, location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
+        // qty is the demand; quantity is what was actually done (empty = all of the demand). auto_qty marks a quantity a
+        // partial reservation wrote (picking.js heldQty): the next reservation may raise it.
+        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, auto_qty: { type: 'boolean', label: 'Reserved Quantity', hidden: true, readonly: true }, location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) }, location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
         newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '', location_dest_id: null }),
       },
     },
@@ -685,7 +691,7 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : null,
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
@@ -709,7 +715,7 @@ export const salesModels = {
             : reservePicking(db, r);
           return { db: createChecks(reserved, read(reserved, 'stock.picking', r.id)) };
         } },
-        { label: 'Check Availability', primary: true, when: (r) => r.state === 'waiting', run: (db, r) => ({ db: reservePicking(db, r) }) },
+        { label: 'Check Availability', primary: true, when: isShort, run: (db, r) => ({ db: reservePicking(db, r) }) },
         {
           // Done quantities below the demand ask whether the rest becomes a backorder (Odoo's backorder wizard).
           label: 'Validate', primary: true, when: (r) => ['ready', 'waiting'].includes(r.state),
@@ -806,9 +812,11 @@ export const salesModels = {
                 const updated = read(next, 'purchase.order', r.purchase_id);
                 next = write(next, 'purchase.order', r.purchase_id, { receipt_done: updated.order_line.every((l) => Number(l.qty_delivered || 0) >= Number(l.qty || 0)) });
                 if (updated.sale_id && r.picking_type !== 'dropship') {
-                  for (const waiting of search(next, 'stock.picking').filter((p) => p.sale_id === updated.sale_id && p.state === 'waiting' && !p.move_orig_picking_id)) next = reservePicking(next, waiting);
+                  for (const waiting of search(next, 'stock.picking').filter((p) => p.sale_id === updated.sale_id && isShort(p) && !p.move_orig_picking_id)) next = reservePicking(next, waiting);
                 }
               }
+              // A routed step does this itself, after its next step took the goods.
+              if (!r.warehouse_route && r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
               return { db: reconcileSaleInterim(next, r.sale_id) };
             } finally { setActiveCompany(previousCompany); }
           },
@@ -817,7 +825,7 @@ export const salesModels = {
         { label: 'Cancel', vals: { state: 'cancel' }, when: (r) => ['draft', 'waiting', 'ready'].includes(r.state) },
       ],
       title: 'name',
-      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'carrier_id', 'carrier_tracking_ref', 'backorder_id', 'return_of']],
+      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
       ribbon: (r) => (r.state === 'waiting' ? 'Waiting' : null),
       chatter: true,
@@ -1022,6 +1030,7 @@ export const salesModels = {
       carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method' },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Incoterm', domain: (r) => r.active !== false },
       incoterm_location: { type: 'char', label: 'Incoterm Location' },
+      picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },
       date_order: { type: 'date', label: 'Order Date' },
       commitment_date: { type: 'date', label: 'Promised Delivery' },
       note: { type: 'text', label: 'Terms and Conditions' },
@@ -1048,6 +1057,7 @@ export const salesModels = {
       });
       return { ...(key === 'partner_id' && p ? { pricelist_id: p.pricelist_id ?? null, payment_term_id: p.property_payment_term_id ?? null, partner_invoice_id: p.id, partner_shipping_id: p.id } : {}), ...(p || key === 'company_id' ? { fiscal_position_id } : {}), ...(r.order_line ? { order_line } : {}) };
     },
+    prepareCreate: (db, vals) => ({ db, vals: vals?.picking_policy ? vals : { ...vals, picking_policy: companyPolicy(db, vals?.company_id) } }),
     guard: (db, before, r) => r.state === 'sale' && (before?.state !== 'sale' || JSON.stringify(comboLines(db, before)) !== JSON.stringify(comboLines(db, r))) ? comboOrderError(db, r, before) : null,
     defaults: (id) => ({ name: 'S' + pad(id), date_order: today(), validity_date: addDays(today(), 30), user: 'Admin', state: 'draft', order_line: [] }),
     filters: [
@@ -1169,7 +1179,7 @@ export const salesModels = {
       // Evaluated for the record on screen only: it scans the partner's receivables.
       warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
       warnings: (r, db) => saleCustomerWarnings(db, r),
-      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
+      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
       chatter: true,

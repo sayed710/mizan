@@ -1,7 +1,7 @@
 // Warehouse routes reuse transfer validation and boundary valuation.
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { salesModels } from './sales.js';
-import { releasePlaces, reservePicking, validatePicking } from './picking.js';
+import { arrivedWith, releasePlaces, reserveArrivals, reservePicking, validatePicking } from './picking.js';
 import { canValidatePicking } from './qualityplus.js';
 import { locationStock, routeAction } from './routes.js';
 import { lineToStockQty } from './uom.js';
@@ -268,7 +268,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
     next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
       carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
   }
-  return next;
+  return ['incoming', 'internal'].includes(r.picking_type) ? reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, done)) : next;
 }
 
 /** Create a ready internal resupply; validation moves location stock but never company stock. */

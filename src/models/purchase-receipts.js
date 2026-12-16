@@ -9,7 +9,7 @@ import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
 import { purchasePlusModels } from './purchaseplus.js';
 import { warehouseModels } from './warehouse.js';
-import { reservePicking } from './picking.js';
+import { isShort, reservePicking } from './picking.js';
 import { vendorLine } from './routes.js';
 import { stockUomId } from './uom.js';
 
@@ -197,7 +197,7 @@ export function propagateCancel(db, order) {
     const kept = p.move_ids.filter((m) => !(waits(m) && lineOf(m).propagate_cancel === true))
       .map((m) => (waits(m) ? { ...m, procurement_route: 'stock' } : m));
     next = write(next, 'stock.picking', p.id, kept.length ? { move_ids: kept } : { state: 'cancel' });
-    if (kept.length && p.state !== 'ready' && !p.move_orig_picking_id) next = reservePicking(next, read(next, 'stock.picking', p.id));
+    if (kept.length && (p.state !== 'ready' || isShort(p)) && !p.move_orig_picking_id) next = reservePicking(next, read(next, 'stock.picking', p.id));
   }
   return next;
 }

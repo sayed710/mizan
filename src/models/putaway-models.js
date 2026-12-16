@@ -1,6 +1,7 @@
 // Model definitions, guards, and transfer extension for storage categories and putaway rules.
 import { getActiveCompany, read } from '../orm.js';
 import { isLocationDescendantOrSelf, placePickingLines } from './putaway.js';
+import { defaultStockLocationId } from './stock-location.js';
 
 const ALLOWED_RULE_USAGES = new Set(['internal', 'view', 'transit']);
 
@@ -8,18 +9,24 @@ function lineKey(m) {
   return JSON.stringify([m.product_id ?? null, m.qty ?? null, m.lot_name ?? '', m.package_id ?? null, m.result_package_id ?? null, m.location_dest_id ?? null, m.so_line ?? null, m.po_line ?? null]);
 }
 
+const sameOrderLine = (a, b) => a.product_id === b.product_id && (a.so_line ?? null) === (b.so_line ?? null) && (a.po_line ?? null) === (b.po_line ?? null);
+
+/** Lines the write adds: unchanged lines are matched first, then edited ones by product and place, then by product. */
 function newLineIndicesOnWrite(beforeMoves, afterMoves) {
-  const matched = new Set();
-  const isNew = new Set();
-  for (let i = 0; i < afterMoves.length; i += 1) {
-    const key = lineKey(afterMoves[i]);
-    const exact = beforeMoves.findIndex((b, bi) => !matched.has(bi) && lineKey(b) === key);
-    if (exact >= 0) { matched.add(exact); continue; }
-    const samePos = beforeMoves.findIndex((b, bi) => !matched.has(bi) && b.product_id === afterMoves[i].product_id && (b.so_line ?? null) === (afterMoves[i].so_line ?? null) && (b.po_line ?? null) === (afterMoves[i].po_line ?? null));
-    if (samePos >= 0) { matched.add(samePos); continue; }
-    isNew.add(i);
+  const free = new Set(beforeMoves.keys());
+  const added = new Set(afterMoves.keys());
+  const same = [
+    (a, b) => lineKey(a) === lineKey(b),
+    (a, b) => sameOrderLine(a, b) && (a.location_dest_id ?? null) === (b.location_dest_id ?? null),
+    sameOrderLine,
+  ];
+  for (const matches of same) for (const i of [...added]) {
+    const found = [...free].find((bi) => matches(beforeMoves[bi], afterMoves[i]));
+    if (found === undefined) continue;
+    free.delete(found);
+    added.delete(i);
   }
-  return isNew;
+  return added;
 }
 
 /** Validate storage category assignment on `stock.location`. */
@@ -31,21 +38,22 @@ export function locationStorageCategoryGuard(db, r) {
   return null;
 }
 
-/** Refuse forged line destinations outside the transfer's destination or in another company. */
+/** Refuse forged line places outside the transfer's own (its Stock side defaults to the company's stock) or in another company. */
 export function pickingPutawayGuard(db, _before, r) {
   const company = r.company_id ?? 1;
+  const stockSide = (...types) => (types.includes(r.picking_type) ? defaultStockLocationId(db, company) : null);
   for (const l of r.move_ids ?? []) {
     if (l?.location_id != null) {
       const src = read(db, 'stock.location', l.location_id);
       if (!src) return 'Source location does not exist';
       if (src.company_id != null && src.company_id !== company) return 'Source location must belong to the same company';
-      if (r.location_id && !isLocationDescendantOrSelf(db, src.id, r.location_id)) return 'Line source must be within the transfer source';
+      if (!isLocationDescendantOrSelf(db, src.id, r.location_id ?? stockSide('outgoing', 'internal'))) return 'Line source must be within the transfer source';
     }
     if (l?.location_dest_id == null) continue;
     const loc = read(db, 'stock.location', l.location_dest_id);
     if (!loc) return 'Destination location does not exist';
     if (loc.company_id != null && loc.company_id !== company) return 'Destination location must belong to the same company';
-    if (r.location_dest_id && !isLocationDescendantOrSelf(db, loc.id, r.location_dest_id)) return 'Line destination must be within the transfer destination';
+    if (!isLocationDescendantOrSelf(db, loc.id, r.location_dest_id ?? stockSide('incoming', 'internal'))) return 'Line destination must be within the transfer destination';
   }
   return null;
 }

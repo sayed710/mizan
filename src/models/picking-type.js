@@ -3,7 +3,7 @@
 // `picking_type` code, which the rest of Mizan still reads, so transfers stored without an operation type keep working.
 // Extends warehouse.js stock.warehouse and stock.picking (which spreads sales.js stock.picking).
 import { create, getActiveCompany, read, write } from '../orm.js';
-import { today } from './common.js';
+import { SHIPPING_POLICIES, today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
 import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, warehouseTypeField } from './stock-location.js';
@@ -239,6 +239,7 @@ export const pickingTypeModels = {
       reservation_method: { type: 'selection', label: 'Reservation Method', options: [['at_confirm', 'At Confirmation'], ['manual', 'Manually'], ['by_date', 'Before scheduled date']], help: 'How products in transfers of this operation type should be reserved.', hideWhen: (r) => r?.code === 'incoming' },
       reservation_days_before: { type: 'integer', label: 'Days', help: 'Maximum number of days before scheduled date that products should be reserved.', hideWhen: (r) => r?.reservation_method !== 'by_date' },
       reservation_days_before_priority: { type: 'integer', label: 'Days when starred', help: 'Maximum number of days before scheduled date that priority picking products should be reserved.', hideWhen: (r) => r?.reservation_method !== 'by_date' },
+      move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, hideWhen: (r) => r?.code === 'incoming', help: 'It specifies goods to be transferred partially or all at once' },
       create_backorder: { type: 'selection', label: 'Create Backorder', options: [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']], help: 'When validating a transfer:\n * Ask: users are asked to choose if they want to make a backorder for remaining products\n * Always: a backorder is automatically created for the remaining products\n * Never: remaining products are cancelled' },
       show_entire_packs: { type: 'boolean', label: 'Move Entire Packages', help: 'If ticked, packages to move will be directly displayed in Barcode instead of the products they contain' },
       auto_batch: { type: 'boolean', label: 'Automatic Batches', help: 'Automatically put pickings into batches as they are confirmed when possible.' },
@@ -263,6 +264,7 @@ export const pickingTypeModels = {
     },
     defaults: () => ({ code: 'incoming', active: true, sequence: 10, reservation_method: 'at_confirm', reservation_days_before: 0, reservation_days_before_priority: 0,
       create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0 }),
+    prepareCreate: (db, vals) => ({ db, vals: vals?.move_type ? vals : { ...vals, move_type: read(db, 'res.company', vals?.company_id ?? 1)?.picking_policy || 'direct' } }),
     onchange: (r, key, db) => (key === 'code' || key === 'warehouse_id' ? codeDefaults(db, r) : {}),
     guard: pickingTypeGuard,
     protectDelete: (db, r) => (pickings(db).some((p) => p.picking_type_id === r.id) || (db.records['stock.warehouse'] ?? []).some((w) => WAREHOUSE_TYPES.some(([f]) => w[f] === r.id))
@@ -276,7 +278,7 @@ export const pickingTypeModels = {
       title: 'name',
       groups: [['code', 'sequence_code', 'warehouse_id', 'company_id'], ['default_location_src_id', 'default_location_dest_id', 'return_picking_type_id', 'barcode', 'active']],
       tabs: [
-        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
+        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'move_type', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
         { label: 'Overview', fields: ['count_picking_draft', 'count_picking_ready', 'count_picking_waiting', 'count_picking_late', 'count_picking_backorders', 'count_picking'] },
       ],
     },
@@ -358,6 +360,11 @@ export const pickingTypeModels = {
             ...(fillLocations && v.location_dest_id == null && type.default_location_dest_id ? { location_dest_id: type.default_location_dest_id } : {}),
           };
         }
+        // A delivery ships as its order asks, any other transfer as its operation type does.
+        if (!v.move_type && v.state !== 'done') {
+          const order = v.sale_id && !v.return_of && v.picking_type === 'outgoing' ? read(next, 'sale.order', v.sale_id) : null;
+          v = { ...v, move_type: order?.picking_policy || type?.move_type || 'direct' };
+        }
         if (!v.name && type?.sequence_code?.trim()) {
           v = { ...v, name: nextPickingName(next, type.sequence_code) };
         }
@@ -370,6 +377,7 @@ export const pickingTypeModels = {
           const type = read(db, 'stock.picking.type', r.picking_type_id);
           if (type) {
             out.picking_type = type.code;
+            if (!r.state || r.state === 'draft') out.move_type = type.move_type || 'direct';
             Object.assign(out, draftTypeDefaults(db, r, prevType, type));
           }
         } else if (key === 'picking_type' && (!r.picking_type_id || read(db, 'stock.picking.type', r.picking_type_id)?.code !== r.picking_type)) {

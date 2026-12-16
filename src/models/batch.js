@@ -377,6 +377,7 @@ export const batchModels = {
           when: (r) => r.state !== 'done' && r.state !== 'cancel',
           run: (db, r) => ({ db: write(db, 'stock.picking.batch', r.id, { state: 'cancel' }) }),
         },
+        { label: 'Print', when: (r) => (r.picking_lines ?? []).length > 0, run: (db, r) => ({ db, go: `#/print/stock.picking.batch/${r.id}` }) },
       ],
       smart: [{ label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, r) => (r?.picking_lines ?? []).map((l) => l.picking_id).filter(Boolean), target: 'inventory/transfers' }],
       title: 'name',
