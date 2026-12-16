@@ -360,13 +360,14 @@ export const packageModels = {
       title: 'name',
       groups: [
         ['package_type_id', 'location_id', 'company_id', 'route_id'],
-        ['weight', 'shipping_weight', 'weight_warning', 'content_description'],
+        ['weight', 'shipping_weight', 'weight_warning'],
       ],
       tabs: [{ label: 'Contents', fields: ['quant_ids'] }],
       smart: [
         {
           label: 'Transfers',
-          target: 'stock.picking',
+          model: 'stock.picking',
+          target: 'inventory/transfers',
           field: 'id',
           ids: (db, r) => packagePickingIds(db, r),
         },

@@ -72,3 +72,10 @@ test('a package is edited from its form and on the server; its old content is no
 test('every app that handles transfers may create their packages', () => {
   assert.ok(writableModelsForApps(['manufacturing']).has('stock.quant.package'));
 });
+
+test('smart buttons that count records name an existing model', () => {
+  const broken = Object.entries(models).flatMap(([name, def]) => (Array.isArray(def.form?.smart) ? def.form.smart : [])
+    .filter((s) => !s.value && !s.valueField && !models[s.model])
+    .map((s) => `${name}: ${s.label}`));
+  assert.deepEqual(broken, []);
+});
