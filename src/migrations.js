@@ -3129,6 +3129,13 @@ MIGRATIONS.push({ version: 112, name: 'warehouse-operation-types', up: (db) => {
   return (start.records?.['stock.warehouse'] ?? []).filter((wh) => wh.lot_stock_id)
     .reduce((acc, wh) => ensureWarehousePickingTypes(acc, wh.id, { update: false }), start);
 } });
+
+// Reordering rules store the demand factor as a percentage: 1 used to mean "as is" and is now 100.
+MIGRATIONS.push({ version: 113, name: 'orderpoint-factor-percentage', up: (db) => {
+  const rules = db.records?.['stock.warehouse.orderpoint'];
+  if (!rules?.some((op) => Number(op.min_max_based_on_factor) === 1)) return db;
+  return { ...db, records: { ...db.records, 'stock.warehouse.orderpoint': rules.map((op) => (Number(op.min_max_based_on_factor) === 1 ? { ...op, min_max_based_on_factor: 100 } : op)) } };
+} });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

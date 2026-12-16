@@ -36,7 +36,7 @@ function priceFromInfo(db, product, info, orderUnit, currencyId, date, companyId
 }
 
 /** Creates or extends the vendor's draft replenishment RFQ with a Buy rule's incremental quantity (in stock units). */
-export function buyOrderpoint(db, op, prod, qty) {
+export function buyOrderpoint(db, op, prod, qty, at = today()) {
   let next = db;
   const companyId = op.company_id ?? 1;
   const stockUnit = stockUomId(next, prod);
@@ -44,22 +44,22 @@ export function buyOrderpoint(db, op, prod, qty) {
   const ownLine = ownLineOf(op);
   const serves = servesDemand(next, op, stockUnit);
   const servesTotal = servesDemand(next, op, stockUnit, { includeOwn: false });
-  const at = today();
 
-  const { seller, partnerId: vendor, qualified, explicit } = effectiveSupplierForRule(next, op, prod, qty, at);
+  const { seller, partnerId: vendor, qualified, explicit, offAgreement } = effectiveSupplierForRule(next, op, prod, qty, at);
   if (!vendor) return next;
 
-  const requisitionId = seller?.requisition_id ?? seller?.purchase_requisition_id ?? null;
+  const requisitionId = offAgreement ? null : seller?.requisition_id ?? seller?.purchase_requisition_id ?? null;
   const requisition = read(next, 'purchase.requisition', requisitionId) ?? null;
 
+  // Null when no vendor line prices the quantity.
   const priceForQty = (targetQty, orderUnit, currencyId, date, includesOwn = false) => {
     const checkServes = includesOwn ? servesTotal : serves;
-    if (explicit && seller) {
+    if (explicit && seller && !offAgreement) {
       const targetServes = checkServes(seller, targetQty);
       const min = supplierMinQty(next, prod, seller, orderUnit, { round: false });
       return reaches(targetQty, min) && targetServes
         ? priceFromInfo(next, prod, seller, orderUnit, currencyId, date, companyId)
-        : 0;
+        : null;
     }
     const priced = vendorPrice(next, op.product_id, {
       partnerId: vendor,
@@ -75,7 +75,7 @@ export function buyOrderpoint(db, op, prod, qty) {
     if (!seller && prod?.vendor_id === vendor && prod?.cost) {
       return Number(prod.cost) * rateAt(next, currencyId, date, companyId);
     }
-    return 0;
+    return null;
   };
 
   const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
@@ -92,7 +92,7 @@ export function buyOrderpoint(db, op, prod, qty) {
         ? convert(next, qty, stockUnit, line.uom_id, { round: false })
         : qty;
       const newQty = (Number(line.qty) || 0) + addQty;
-      const newPrice = priceForQty(newQty, lineUom, existingRfq.currency_id ?? null, onDate, true);
+      const newPrice = priceForQty(newQty, lineUom, existingRfq.currency_id ?? null, onDate, true) ?? line.price_unit;
       lines[lineIdx] = {
         ...line,
         ...(line.uom_id ? {} : lineUnit),
@@ -101,13 +101,13 @@ export function buyOrderpoint(db, op, prod, qty) {
         ...(line.technical_price_unit == null ? {} : { technical_price_unit: newPrice }),
       };
     } else {
-      const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate);
+      const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
       lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax });
     }
     return write(next, 'purchase.order', existingRfq.id, { order_line: lines });
   }
 
-  const companyPrice = qualified && seller
+  const companyPrice = offAgreement ? priceForQty(qty, stockUnit, null, at) ?? 0 : qualified && seller
     ? priceFromInfo(next, prod, seller, stockUnit, null, at, companyId)
     : (!seller && prod?.vendor_id === vendor ? (Number(prod?.cost) || 0) : 0);
   const priceUnit = requisition && qualified && seller

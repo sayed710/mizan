@@ -1,15 +1,14 @@
 // Reordering rule demand period calculation (daily_demand) and Compute Min/Max from Demand.
 import { read, write } from '../orm.js';
-import { addDays, dayOf, daysInMonth, pad, shiftMonth, today } from './common.js';
+import { addDays, shiftMonth, today } from './common.js';
 import { supplierUomId } from './routes.js';
 import { lineToStockQty } from './uom.js';
-import { locationWarehouseId } from './stock-location.js';
-import { mainWarehouse } from './warehouse.js';
 import {
-  childLocationIds,
+  componentMoves,
   computeLeadDays,
   effectiveSupplierForRule,
   orderpointRoute,
+  planDay,
   roundUpToMultiple,
 } from './orderpoint-forecast.js';
 
@@ -30,115 +29,67 @@ export const LEGACY_MIN_MAX_BASED_ON = ['one_month'];
 
 export const effectiveBasedOn = (key) => (!key || key === 'one_month' ? 'thirty_days' : key);
 
-// Legacy records stored factor = 1 (the unused old default); treat exact 1 as 100%.
-export function effectiveDemandFactor(raw) {
-  if (raw == null || raw === '') return 100;
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return 100;
-  return n === 1 ? 100 : n;
-}
+const demandFactor = (raw) => (raw == null || raw === '' || !Number.isFinite(Number(raw)) ? 100 : Number(raw));
 
 const dayDiff = (fromIso, toIso) => Math.round((Date.parse(`${toIso}T00:00:00Z`) - Date.parse(`${fromIso}T00:00:00Z`)) / 86400000);
 
-const monthRange = (ymDay, count = 1) => {
-  const start = `${ymDay.slice(0, 7)}-01`;
-  const endMonth = count > 1 ? shiftMonth(start, count - 1) : start;
-  const ey = Number(endMonth.slice(0, 4));
-  const em = Number(endMonth.slice(5, 7));
-  const end = `${ey}-${pad(em, 2)}-${pad(daysInMonth(ey, em), 2)}`;
-  return { start, end, days: dayDiff(start, end) + 1 };
-};
-
+/**
+ * The measured period and the days its demand is divided by. As in Odoo, the day the period starts from counts as well
+ * as its last day, so a period holds one day more than its length.
+ */
 export function demandPeriodRange(basedOn, at = today()) {
   const key = effectiveBasedOn(basedOn);
-  if (key === 'one_week') return { start: addDays(at, -7), end: at, days: 7 };
-  if (key === 'thirty_days') return { start: addDays(at, -30), end: at, days: 30 };
-  if (key === 'three_months') {
-    const start = shiftMonth(at, -3);
-    return { start, end: at, days: Math.max(1, dayDiff(start, at)) };
-  }
-  if (key === 'one_year') {
-    const start = shiftMonth(at, -12);
-    return { start, end: at, days: Math.max(1, dayDiff(start, at)) };
-  }
+  const period = (start, end) => ({ start, end, days: dayDiff(start, end) });
+  if (key === 'one_week') return period(addDays(at, -7), at);
+  if (key === 'three_months') return period(shiftMonth(at, -3), at);
+  if (key === 'one_year') return period(shiftMonth(at, -12), at);
   const sameMonthLastYear = `${Number(at.slice(0, 4)) - 1}-${at.slice(5, 7)}-01`;
-  if (key === 'last_year') return monthRange(sameMonthLastYear, 1);
-  if (key === 'last_year_m_plus_1') return monthRange(shiftMonth(sameMonthLastYear, 1), 1);
-  if (key === 'last_year_m_plus_2') return monthRange(shiftMonth(sameMonthLastYear, 2), 1);
-  if (key === 'last_year_quarter') return monthRange(sameMonthLastYear, 3);
-  return { start: addDays(at, -30), end: at, days: 30 };
+  const months = (from, count) => period(shiftMonth(sameMonthLastYear, from), shiftMonth(sameMonthLastYear, from + count));
+  if (key === 'last_year') return months(0, 1);
+  if (key === 'last_year_m_plus_1') return months(1, 1);
+  if (key === 'last_year_m_plus_2') return months(2, 1);
+  if (key === 'last_year_quarter') return months(0, 3);
+  return period(addDays(at, -30), at);
 }
 
-/** Daily demand in stock units for `op`: stored value when custom, else measured net demand / days * factor%. */
+/**
+ * Daily demand in stock units for `op`: the typed value when custom, else what the whole company shipped to customers and
+ * used in production, less customer returns, per day of the period, times the factor. Like Odoo, not limited to the rule's warehouse.
+ */
 export function computeDailyDemand(db, op, at = today()) {
   const key = effectiveBasedOn(op.min_max_based_on);
   if (key === 'custom') return Number(op.daily_demand) || 0;
 
   const { start, end, days } = demandPeriodRange(key, at);
   const companyId = op.company_id ?? 1;
-  const childIds = childLocationIds(db, op.location_id);
-  const wh = op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id) : null;
-  const mainWh = mainWarehouse(db, companyId);
-  const isWhStockLoc = Boolean(wh && wh.lot_stock_id === op.location_id);
   const prod = read(db, 'product', op.product_id);
+  const inPeriod = (date) => Boolean(date) && date >= start && date <= end;
 
-  const matchesPicking = (p, locField) => {
-    const loc = p[locField];
-    // A rule on the warehouse stock also counts deliveries shipped from (and returns received at) its other areas.
-    if (loc) return childIds.has(loc) || (isWhStockLoc && locationWarehouseId(db, read(db, 'stock.location', loc)) === wh.id);
-    if (!isWhStockLoc) return false;
-    const pWh = p.warehouse_id ?? mainWh?.id ?? null;
-    return !op.warehouse_id || !pWh || pWh === op.warehouse_id;
-  };
-
-  let outgoing = 0;
-  let customerReturns = 0;
+  let net = 0;
   for (const p of db.records['stock.picking'] ?? []) {
     if ((p.company_id ?? 1) !== companyId || !['done', 'ready', 'waiting'].includes(p.state)) continue;
-    const isDelivery = p.picking_type === 'outgoing' && !p.return_of && matchesPicking(p, 'location_id');
-    const isCustomerReturn = p.picking_type === 'incoming' && Boolean(p.return_of) && matchesPicking(p, 'location_dest_id');
+    const isDelivery = ['outgoing', 'dropship'].includes(p.picking_type) && !p.return_of;
+    const isCustomerReturn = ['incoming', 'dropship'].includes(p.picking_type) && Boolean(p.return_of);
     if (!isDelivery && !isCustomerReturn) continue;
 
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
-      const moveDate = dayOf(m.date || (p.state === 'done' ? p.date_done || p.scheduled_date : p.scheduled_date || p.date_done));
-      if (!moveDate || moveDate < start || moveDate > end) continue;
+      if (!inPeriod(planDay(m.date || (p.state === 'done' ? p.date_done || p.scheduled_date : p.scheduled_date || p.date_done)))) continue;
       const raw = p.state === 'done' ? Number(m.quantity ?? m.qty) || 0 : Number(m.qty) || 0;
-      const stockQty = lineToStockQty(db, { ...m, qty: raw }, prod);
-      if (isDelivery) outgoing += stockQty;
-      else customerReturns += stockQty;
+      net += (isDelivery ? 1 : -1) * lineToStockQty(db, { ...m, qty: raw }, prod);
     }
   }
 
-  let moConsumed = 0;
   for (const mo of db.records['mrp.production'] ?? []) {
     if ((mo.company_id ?? 1) !== companyId || !['done', 'confirmed', 'progress'].includes(mo.state)) continue;
-    const moWhOk = (!isWhStockLoc && op.warehouse_id)
-      ? false
-      : (mo.warehouse_id ? (!op.warehouse_id || mo.warehouse_id === op.warehouse_id) : (!op.warehouse_id || !mainWh || op.warehouse_id === mainWh.id));
-    if (!moWhOk) continue;
-    const moDate = dayOf(mo.state === 'done' ? (mo.date_finished || mo.date_start) : (mo.date_start || mo.date_deadline));
-    if (!moDate || moDate < start || moDate > end) continue;
-
-    let rawMoves = mo.move_raw;
-    if (!rawMoves?.length && mo.bom_id) {
-      const bom = read(db, 'mrp.bom', mo.bom_id);
-      const factor = bom ? (Number(mo.product_qty) || 1) / (Number(bom.product_qty) || 1) : 1;
-      rawMoves = (bom?.components ?? []).map((c) => ({
-        product_id: c.product_id,
-        to_consume: lineToStockQty(db, { ...c, qty: (Number(c.qty) || 0) * factor }, read(db, 'product', c.product_id)),
-      }));
-    }
-    for (const r of rawMoves ?? []) {
+    if (!inPeriod(planDay(mo.state === 'done' ? (mo.date_finished || mo.date_start) : (mo.date_start || mo.date_deadline)))) continue;
+    for (const r of componentMoves(db, mo)) {
       if (r.product_id !== op.product_id) continue;
-      const qty = mo.state === 'done' ? Number(r.consumed ?? r.to_consume) || 0 : Number(r.to_consume) || 0;
-      moConsumed += qty;
+      net += mo.state === 'done' ? Number(r.consumed ?? r.to_consume) || 0 : Number(r.to_consume) || 0;
     }
   }
 
-  const net = Math.max(0, outgoing + moConsumed - customerReturns);
-  const factor = effectiveDemandFactor(op.min_max_based_on_factor);
-  return Math.round(((net / days) * (factor / 100)) * 1e6) / 1e6;
+  return Math.round((net / days) * (demandFactor(op.min_max_based_on_factor) / 100) * 1e6) / 1e6;
 }
 
 /** Action "Compute Min/Max from Demand": writes min = demand * lead_days, max = min + demand * 30, rounded up to Multiple. */

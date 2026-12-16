@@ -227,7 +227,7 @@ export function replenish(db, at = today()) {
   );
   if (!toOrder.length) return db;
 
-  return orderOrderpoints(db, toOrder.map((op) => op.id));
+  return orderOrderpoints(db, toOrder.map((op) => op.id), at);
 }
 
 /** Cost reclassification, difference and capitalization lines shared across periodic and perpetual landed costs. */

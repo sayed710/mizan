@@ -16,6 +16,8 @@ import {
 } from './models/orderpoint.js';
 import { replenish } from './models/routes.js';
 import { applyDiff, diffDb } from './sync.js';
+import { migrate } from './migrations.js';
+import { demandPeriodRange } from './models/orderpoint-demand.js';
 
 const poBtn = (label) => models['purchase.order'].form.buttons.find((b) => b.label === label);
 const pickBtn = (label) => models['stock.picking'].form.buttons.find((b) => b.label === label);
@@ -148,7 +150,7 @@ test('A4 + B2 + C2: two warehouses of one company stay isolated on forecast, in-
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh2.id, location_id: loc2.id,
-    product_min_qty: 10, product_max_qty: 30, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 20, product_max_qty: 30, trigger: 'manual', route_id: 'buy', company_id: 1,
   });
   db = op2.db;
 
@@ -178,12 +180,12 @@ test('A4 + B2 + C2: two warehouses of one company stay isolated on forecast, in-
   assert.equal(wh1Drafts[0].order_line[0].qty, 16);
   assert.equal(wh2Drafts[0].order_line[0].qty, 13);
 
-  // Done outgoing delivery in WH2 only counts for WH2 daily_demand, not WH1
+  // Measured demand is the company's, as in Odoo: a delivery from WH2 counts for both rules
   db = create(db, 'stock.picking', {
     picking_type: 'outgoing', state: 'done', warehouse_id: wh2.id, location_id: loc2.id,
     date_done: today(), move_ids: [{ product_id: prodId, qty: 30, quantity: 30, date: today() }],
   }).db;
-  assert.equal(read(db, 'stock.warehouse.orderpoint', op1.id).daily_demand, 0);
+  assert.equal(read(db, 'stock.warehouse.orderpoint', op1.id).daily_demand, 1);
   assert.equal(read(db, 'stock.warehouse.orderpoint', op2.id).daily_demand, 1);
 });
 
@@ -209,7 +211,7 @@ test('Company isolation: same product in two companies has zero leakage on quant
 
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 15, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh2.id, location_id: loc2.id,
@@ -244,9 +246,10 @@ test('Company isolation: same product in two companies has zero leakage on quant
   assert.equal(opField(db, op2.id, 'vendor_id'), vendor2Id);
   // C1 ignores C2's receipt -> forecast=5, inProgress=9 -> To Order = 20 - 14 = 6
   assert.equal(computeQtyToOrder(db, r1), 6);
-  // C2 sees total qty_forecast = 100 >= 10 -> displayed forecast >= min so To Order = 0, EVEN THOUGH forecast at horizon = 0
+  // C2's receipt of 100 comes after its lead horizon, so the rule still has to order its whole 20
   assert.equal(getForecast(db, r2), 100);
-  assert.equal(computeQtyToOrder(db, r2), 0);
+  assert.equal(opField(db, op2.id, 'qty_forecast'), 0);
+  assert.equal(computeQtyToOrder(db, r2), 20);
 });
 
 test('A2: vendor minimum 12 with demand 5 is never raised (orders qty 5 at price 0 when no fallback vendor_id)', () => {
@@ -344,15 +347,14 @@ test('B1 + B2 + B3: delivery dated after horizon with horizon 0; res.company def
   });
   db = op.db;
 
-  // On hand = 15, outgoing delivery dated 10 days out (> lead_days 3 + horizon_days 0 = 3) for 10 units
-  // Displayed qty_forecast = 5 < min 10 (triggers rule), forecast at horizon = 15, so To Order = 20 - 15 = 5!
+  // On hand = 15, outgoing delivery dated 10 days out (> lead_days 3 + horizon_days 0 = 3) for 10 units: not seen yet
   db = create(db, 'stock.quant', { product_id: prodId, location_id: stockLocId, quantity: 15, company_id: 1 }).db;
   db = create(db, 'stock.picking', {
     picking_type: 'outgoing', state: 'ready', warehouse_id: wh.id, location_id: stockLocId,
     scheduled_date: addDays(today(), 10),
     move_ids: [{ product_id: prodId, qty: 10, date: addDays(today(), 10) }],
   }).db;
-  // Undated incoming receipt of 2 counts at horizon -> forecastAtHorizon = 17, qty_forecast = 7, To Order = 20 - 17 = 3
+  // Undated incoming receipt of 2 counts at horizon -> forecast 17, above the minimum of 10
   db = create(db, 'stock.picking', {
     picking_type: 'incoming', state: 'ready', warehouse_id: wh.id, location_dest_id: stockLocId,
     move_ids: [{ product_id: prodId, qty: 2 }],
@@ -361,8 +363,11 @@ test('B1 + B2 + B3: delivery dated after horizon with horizon 0; res.company def
   const r = read(db, 'stock.warehouse.orderpoint', op.id);
   assert.equal(r.lead_days, 3);
   assert.equal(r.lead_horizon_date, addDays(today(), 3));
-  assert.equal(r.qty_forecast, 7);
-  assert.equal(computeQtyToOrder(db, r), 3);
+  assert.equal(r.qty_forecast, 17);
+  assert.equal(computeQtyToOrder(db, r), 0);
+  // Once the minimum passes that forecast the rule orders up to the maximum
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 18 });
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 3);
 
   // Manufacture rule lead_days is 0 (mrp.bom has no lead time field)
   const prodMfg = create(db, 'product', { name: 'Mfg Lead Prod', type: 'goods', cost: 20 });
@@ -490,16 +495,17 @@ test('C1 + C2 + C3: min_max_based_on options, factor 1->100 & custom %, custom &
   let r = read(db, 'stock.warehouse.orderpoint', op.id);
   assert.ok(Math.abs(r.daily_demand - (50 / 30)) < 1e-6);
 
-  // Legacy min_max_based_on = 'one_month' and legacy factor = 1 behave as 'thirty_days' and 100%
-  db = {
+  // Legacy min_max_based_on = 'one_month' behaves as 'thirty_days'; the migration turns the old factor 1 into 100%
+  db = migrate({
     ...db,
+    schema_version: 112,
     records: {
       ...db.records,
       'stock.warehouse.orderpoint': db.records['stock.warehouse.orderpoint'].map((x) => (
         x.id === op.id ? { ...x, min_max_based_on: 'one_month', min_max_based_on_factor: 1 } : x
       )),
     },
-  };
+  });
   r = read(db, 'stock.warehouse.orderpoint', op.id);
   assert.ok(Math.abs(r.daily_demand - (50 / 30)) < 1e-6);
 
@@ -636,6 +642,7 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
 
   // replenish() twice does not order twice
   db = write(db, 'stock.quant', q.id, { quantity: 2 });
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 15 });
   db = replenish(db);
   const qtyAfterFirst = search(db, 'purchase.order').find((p) => p.id === rfq.id).order_line[0].qty;
   assert.equal(qtyAfterFirst, 18);
@@ -665,7 +672,7 @@ test('A5: blanket order with remaining quantity smaller than own line + new dema
   assert.equal(blanketRfq.order_line[0].qty, 6);
 
   // Increase demand by 8 -> To Order is 8; 6 + 8 = 14 > blanket qty 10 -> does NOT add to blanket RFQ, orders 8 from vendor2Id!
-  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_max_qty: 14 });
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 10, product_max_qty: 14 });
   db = orderOrderpoints(db, [op.id]);
   blanketRfq = read(db, 'purchase.order', blanketRfq.id);
   assert.equal(blanketRfq.order_line[0].qty, 6);
@@ -728,4 +735,138 @@ test('components of confirmed manufacturing orders lower the forecast of their r
   const db = confirm.run(mo.db, read(mo.db, 'mrp.production', mo.id)).db;
   assert.equal(getForecast(db, read(db, 'stock.warehouse.orderpoint', op.id)), -8);
   assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 8);
+});
+
+const addRule = (db, { wh, stockLocId, prodId }, values) => create(db, 'stock.warehouse.orderpoint', {
+  product_id: prodId, warehouse_id: wh.id, location_id: stockLocId, trigger: 'manual', route_id: 'buy', company_id: 1, ...values,
+});
+const replenishmentOrders = (db) => search(db, 'purchase.order').filter((p) => p.origin === 'Replenishment');
+
+test('a fixed blanket vendor without room left is ordered from outside the agreement, at its normal price', () => {
+  const base = setup();
+  const { vendorId, prodId } = base;
+  const req = create(base.db, 'purchase.requisition', {
+    name: 'BO-02', type: 'blanket', vendor_id: vendorId, company_id: 1,
+    line_ids: [{ product_id: prodId, product_qty: 10, price_unit: 6 }],
+  });
+  let db = models['purchase.requisition'].form.buttons.find((b) => b.label === 'Confirm').run(req.db, read(req.db, 'purchase.requisition', req.id)).db;
+  const blanketLine = search(db, 'product.supplierinfo').find((s) => s.product_id === prodId && (s.requisition_id ?? s.purchase_requisition_id) === req.id);
+  assert.ok(blanketLine);
+  db = create(db, 'product.supplierinfo', { product_id: prodId, partner_id: vendorId, min_qty: 0, price: 9, company_id: 1 }).db;
+  const op = addRule(db, base, { product_min_qty: 5, product_max_qty: 25, supplier_id: blanketLine.id });
+  db = orderOrderpoints(op.db, [op.id]);
+  const [po] = replenishmentOrders(db);
+  assert.equal(po.partner_id, vendorId);
+  assert.equal(po.requisition_id ?? null, null);
+  assert.deepEqual(po.order_line.map((l) => [l.qty, l.price_unit]), [[25, 9]]);
+});
+
+test('a confirmed order without its own component lines uses its bill of materials', () => {
+  const base = setup();
+  const { prodId, wh } = base;
+  const desk = create(base.db, 'product', { name: 'Assembled Desk', type: 'goods', cost: 10 });
+  const bom = create(desk.db, 'mrp.bom', { name: 'Desk', product_id: desk.id, product_qty: 2, components: [{ product_id: prodId, qty: 4 }] });
+  const op = addRule(bom.db, base, { product_min_qty: 0, product_max_qty: 0, min_max_based_on: 'thirty_days' });
+  const db = create(op.db, 'mrp.production', { product_id: desk.id, bom_id: bom.id, product_qty: 6, state: 'confirmed', warehouse_id: wh.id, company_id: 1, date_start: today() }).db;
+  assert.equal(getForecast(db, read(db, 'stock.warehouse.orderpoint', op.id)), -12);
+  assert.ok(Math.abs(read(db, 'stock.warehouse.orderpoint', op.id).daily_demand - 12 / 30) < 1e-6);
+});
+
+test('a planned order without a date counts in the forecast and gives a real deadline', () => {
+  const base = setup();
+  const { prodId, wh } = base;
+  const desk = create(base.db, 'product', { name: 'Undated Desk', type: 'goods', cost: 10 });
+  const op = addRule(desk.db, base, { product_min_qty: 0, product_max_qty: 0 });
+  const db = create(op.db, 'mrp.production', {
+    product_id: desk.id, product_qty: 1, state: 'confirmed', warehouse_id: wh.id, company_id: 1, date_start: null, date_deadline: null, move_raw: [{ product_id: prodId, to_consume: 3 }],
+  }).db;
+  const rule = read(db, 'stock.warehouse.orderpoint', op.id);
+  assert.equal(computeQtyToOrder(db, rule), 3);
+  assert.equal(rule.deadline_date, today());
+  assert.equal(rule.daily_demand, 0);
+});
+
+test('a replenishment run for a date orders with the vendor terms of that date', () => {
+  const base = setup();
+  const { vendorId, vendor2Id, prodId } = base;
+  const later = addDays(today(), 40);
+  let db = create(base.db, 'product.supplierinfo', { product_id: prodId, partner_id: vendorId, min_qty: 0, price: 10, company_id: 1, date_end: addDays(today(), 10) }).db;
+  db = create(db, 'product.supplierinfo', { product_id: prodId, partner_id: vendor2Id, min_qty: 0, price: 12, company_id: 1, date_start: addDays(today(), 11) }).db;
+  db = addRule(db, base, { product_min_qty: 5, product_max_qty: 10, trigger: 'auto' }).db;
+  const [po] = replenishmentOrders(replenish(db, later)).filter((p) => p.order_line.some((l) => l.product_id === prodId));
+  assert.equal(po.partner_id, vendor2Id);
+  assert.equal(po.order_line[0].price_unit, 12);
+});
+
+test('adding to a quotation line keeps its price when no vendor price fits the new quantity', () => {
+  const base = setup();
+  const { vendorId, prodId } = base;
+  const info = create(base.db, 'product.supplierinfo', { product_id: prodId, partner_id: vendorId, min_qty: 100, price: 7, company_id: 1 });
+  const op = addRule(info.db, base, { product_min_qty: 5, product_max_qty: 10, supplier_id: info.id });
+  let db = orderOrderpoints(op.db, [op.id]);
+  const [po] = replenishmentOrders(db);
+  db = write(db, 'purchase.order', po.id, { order_line: po.order_line.map((l) => ({ ...l, price_unit: 8.5 })) });
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 15, product_max_qty: 20 });
+  db = orderOrderpoints(db, [op.id]);
+  assert.deepEqual(read(db, 'purchase.order', po.id).order_line.map((l) => [l.qty, l.price_unit]), [[20, 8.5]]);
+});
+
+test('demand periods match the ones measured on Odoo 20', () => {
+  const at = '2026-12-16';
+  const expected = {
+    one_week: ['2026-12-09', at, 7],
+    thirty_days: ['2026-11-16', at, 30],
+    three_months: ['2026-09-16', at, 91],
+    one_year: ['2025-12-16', at, 365],
+    last_year: ['2025-12-01', '2026-01-01', 31],
+    last_year_m_plus_1: ['2026-01-01', '2026-02-01', 31],
+    last_year_m_plus_2: ['2026-02-01', '2026-03-01', 28],
+    last_year_quarter: ['2025-12-01', '2026-03-01', 90],
+  };
+  for (const [key, [start, end, days]] of Object.entries(expected)) assert.deepEqual(demandPeriodRange(key, at), { start, end, days }, key);
+});
+
+test('measured demand and deadline give the numbers Odoo 20 gave for the same moves', () => {
+  const base = setup();
+  const { vendorId, prodId, wh, stockLocId } = base;
+  const info = create(base.db, 'product.supplierinfo', { product_id: prodId, partner_id: vendorId, min_qty: 1, price: 10, delay: 4, company_id: 1 });
+  const op = addRule(info.db, base, { product_min_qty: 0, product_max_qty: 0 });
+  const late = addDays(today(), -2);
+  const db = create(op.db, 'stock.picking', {
+    picking_type: 'outgoing', state: 'ready', warehouse_id: wh.id, location_id: stockLocId, scheduled_date: late, move_ids: [{ product_id: prodId, qty: 30, date: late }],
+  }).db;
+  const demand = (key, factor = 100) => read(write(db, 'stock.warehouse.orderpoint', op.id, { min_max_based_on: key, min_max_based_on_factor: factor }), 'stock.warehouse.orderpoint', op.id).daily_demand;
+  assert.ok(Math.abs(demand('one_week') - 30 / 7) < 1e-6);
+  assert.equal(demand('thirty_days'), 1);
+  assert.equal(demand('thirty_days', 1), 0.01);
+  // A late delivery keeps its own date, less the vendor's 4 days
+  assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).deadline_date, addDays(today(), -6));
+
+  const other = create(base.db, 'product', { name: 'Only Returned', type: 'goods', cost: 10 });
+  const rule = addRule(other.db, { ...base, prodId: other.id }, { product_min_qty: 0, product_max_qty: 0 });
+  const returned = create(rule.db, 'stock.picking', {
+    picking_type: 'incoming', state: 'ready', return_of: 999, warehouse_id: wh.id, location_dest_id: stockLocId, scheduled_date: today(), move_ids: [{ product_id: other.id, qty: 30, date: today() }],
+  }).db;
+  assert.equal(read(returned, 'stock.warehouse.orderpoint', rule.id).daily_demand, -1);
+});
+
+test('a rule with nothing to order still shows the lead time of its vendor, whatever the vendor minimum', () => {
+  const base = setup();
+  const info = create(base.db, 'product.supplierinfo', { product_id: base.prodId, partner_id: base.vendorId, min_qty: 50, price: 10, delay: 6, company_id: 1 });
+  const op = addRule(write(info.db, 'product', base.prodId, { vendor_id: null }), base, { product_min_qty: 0, product_max_qty: 0 });
+  const rule = read(op.db, 'stock.warehouse.orderpoint', op.id);
+  assert.equal(rule.lead_days, 6);
+  assert.equal(rule.vendor_id, base.vendorId);
+  assert.equal(opBtn('Order').when(rule), false);
+});
+
+test('a typed factor of 1 means one percent', () => {
+  const base = setup();
+  const { prodId, wh, stockLocId } = base;
+  const op = addRule(base.db, base, { product_min_qty: 0, product_max_qty: 0, min_max_based_on: 'thirty_days', min_max_based_on_factor: 1 });
+  const db = create(op.db, 'stock.picking', {
+    picking_type: 'outgoing', state: 'done', warehouse_id: wh.id, location_id: stockLocId, date_done: today(),
+    move_ids: [{ product_id: prodId, qty: 300, quantity: 300, date: today() }],
+  }).db;
+  assert.ok(Math.abs(read(db, 'stock.warehouse.orderpoint', op.id).daily_demand - 0.1) < 1e-6);
 });

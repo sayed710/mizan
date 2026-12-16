@@ -153,7 +153,7 @@ test('UINOTES2 migration 108: older purchase lines get their unit and done moves
     },
   };
   const upgraded = migrate(legacy);
-  assert.equal(upgraded.schema_version, 112);
+  assert.equal(upgraded.schema_version, 113);
   assert.ok(upgraded.records['purchase.order'].every((po) => po.order_line.every((l) => l.uom_id)));
   const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
   assert.ok(done.length > 0);
@@ -376,7 +376,7 @@ test('updating a replenishment line kept in dozens takes the exact new quantity,
   const units = unitId(db, 'Units');
   const dozens = unitId(db, 'Dozens');
   const product = create(db, 'product', { name: 'Washers', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens, vendor_id: 2 });
-  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 22, trigger: 'manual', route_id: 'buy', replenishment_uom_id: units });
+  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 20, product_max_qty: 22, trigger: 'manual', route_id: 'buy', replenishment_uom_id: units });
   const rfq = create(rule.db, 'purchase.order', { partner_id: 2, company_id: 1, origin: 'Replenishment', order_line: [{ product_id: product.id, orderpoint_id: rule.id, qty: 1, uom_id: dozens, price_unit: 12, tax: 0 }] });
   db = orderOrderpoints(rfq.db, [rule.id]);
   const line = read(db, 'purchase.order', rfq.id).order_line.find((l) => l.product_id === product.id);

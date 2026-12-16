@@ -64,6 +64,20 @@ export function getOnHand(db, op) {
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 
+/** Calendar day of a planned date, or null when there is none. */
+export const planDay = (date) => (date ? dayOf(date) : null);
+
+/** Components of a manufacturing order: its own lines, else its bill of materials scaled to the order. */
+export function componentMoves(db, mo) {
+  if (mo.move_raw?.length) return mo.move_raw;
+  const bom = mo.bom_id ? read(db, 'mrp.bom', mo.bom_id) : null;
+  const factor = (Number(mo.product_qty) || 0) / (Number(bom?.product_qty) || 1);
+  return (bom?.components ?? []).map((c) => ({
+    product_id: c.product_id,
+    to_consume: lineToStockQty(db, { ...c, qty: (Number(c.qty) || 0) * factor }, read(db, 'product', c.product_id)),
+  }));
+}
+
 const moWarehouseMatches = (op, moWhId, mainWh, isWhStockLoc) => {
   if (!isWhStockLoc && op.warehouse_id) return false;
   if (moWhId) return !op.warehouse_id || moWhId === op.warehouse_id;
@@ -98,7 +112,7 @@ function collectPlannedMoves(db, op) {
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
       const qty = lineToStockQty(db, m, prod);
-      if (qty) moves.push({ date: dayOf(m.date || p.scheduled_date) || null, qty: sign * qty });
+      if (qty) moves.push({ date: planDay(m.date || p.scheduled_date), qty: sign * qty });
     }
   }
 
@@ -106,10 +120,10 @@ function collectPlannedMoves(db, op) {
     if (!['confirmed', 'progress'].includes(mo.state) || (mo.company_id ?? 1) !== companyId) continue;
     if (!moWarehouseMatches(op, mo.warehouse_id ?? null, mainWh, isWhStockLoc)) continue;
     const made = mo.product_id === op.product_id ? Number(mo.product_qty) || 0 : 0;
-    if (made) moves.push({ date: dayOf(mo.date_finished || mo.date_deadline || mo.date_start) || null, qty: made });
-    const used = (mo.move_raw ?? []).filter((m) => m.product_id === op.product_id)
+    if (made) moves.push({ date: planDay(mo.date_finished || mo.date_deadline || mo.date_start), qty: made });
+    const used = componentMoves(db, mo).filter((m) => m.product_id === op.product_id)
       .reduce((sum, m) => sum + (Number(m.to_consume) || 0), 0); // stock moves only when the order is done
-    if (used) moves.push({ date: dayOf(mo.date_start || mo.date_deadline) || null, qty: -used });
+    if (used) moves.push({ date: planDay(mo.date_start || mo.date_deadline), qty: -used });
   }
   return moves;
 }
@@ -179,8 +193,10 @@ export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
   const explicit = explicitSupplierLine(db, op, prod, stockUnit, at);
   if (explicit) {
     const min = supplierMinQty(db, prod, explicit, stockUnit, { round: false });
-    const qualified = min <= (qty || 0) + 1e-9 && serves(explicit, qty || 0);
-    return { seller: explicit, partnerId: explicit.partner_id ?? null, qualified, explicit: true };
+    // A fixed blanket order without room left keeps its vendor, but the order is not made against the agreement.
+    const offAgreement = !serves(explicit, qty || 0);
+    const qualified = min <= (qty || 0) + 1e-9 && !offAgreement;
+    return { seller: explicit, partnerId: explicit.partner_id ?? null, qualified, explicit: true, offAgreement };
   }
   const probeQty = Math.max(qty || 0, 0);
   const qualified = vendorLine(db, prod.id, {
@@ -264,23 +280,26 @@ const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
   const daysToPurchase = route === 'manufacture' ? 0 : companyDaysToPurchase(db, companyId);
   const min = Number(op.product_min_qty) || 0;
   const max = Math.max(Number(op.product_max_qty) || 0, min);
-  const displayedForecast = getForecast(db, op);
   const inProgress = getQtyInProgress(db, op);
 
   // Two-pass convergence: vendor choice can depend on qty, and horizon date can depend on vendor lead time.
-  let probeQty = ignoreMin || displayedForecast < min ? Math.max(0, max - (displayedForecast + inProgress)) : 0;
-  let chosen = route === 'manufacture' ? { seller: null, partnerId: null, qualified: false } : effectiveSupplierForRule(db, op, prod, probeQty, at);
+  // The minimum is checked against what the horizon will hold, open quotations included, as Odoo's qty_forecast.
+  const needed = (forecast) => (ignoreMin || forecast + inProgress < min ? Math.max(0, max - (forecast + inProgress)) : 0);
+  // With nothing to order, the vendor and its delay are those of an order up to the maximum.
+  const supplierFor = (qty) => effectiveSupplierForRule(db, op, prod, qty || max || 1, at);
+  const probeQty = needed(getForecast(db, op));
+  let chosen = route === 'manufacture' ? { seller: null, partnerId: null, qualified: false } : supplierFor(probeQty);
   let leadDays = route === 'manufacture' ? 0 : (Number(chosen.seller?.delay ?? 0) + daysToPurchase);
   let leadHorizonDate = addDays(at, leadDays + horizonDays);
   let forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
-  let rawQty = ignoreMin || displayedForecast < min ? Math.max(0, max - (forecastAtHorizon + inProgress)) : 0;
+  let rawQty = needed(forecastAtHorizon);
 
   if (route !== 'manufacture' && !chosen.explicit && Math.abs(rawQty - probeQty) > 1e-9) {
-    chosen = effectiveSupplierForRule(db, op, prod, rawQty, at);
+    chosen = supplierFor(rawQty);
     leadDays = Number(chosen.seller?.delay ?? 0) + daysToPurchase;
     leadHorizonDate = addDays(at, leadDays + horizonDays);
     forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
-    rawQty = ignoreMin || displayedForecast < min ? Math.max(0, max - (forecastAtHorizon + inProgress)) : 0;
+    rawQty = needed(forecastAtHorizon);
   }
 
   const multipleUnit = op.replenishment_uom_id
@@ -312,12 +331,18 @@ export function qtyToOrder(db, op, at = today()) {
   return { qty: plan.qty, seller: plan.chosen?.seller ?? null, partnerId: plan.chosen?.partnerId ?? null, leadDays: plan.leadDays };
 }
 
+/** Forecast shown on the rule: stock at the lead horizon plus the quantity in progress. */
+export const computeForecast = (db, op, at = today()) => {
+  const plan = resolvedRulePlan(db, op, at);
+  return plan.forecastAtHorizon + plan.inProgress;
+};
 export const computeQtyToOrder = (db, op, at = today()) => resolvedRulePlan(db, op, at).qty;
 export const qtyToOrderMax = (db, op, at = today()) => resolvedRulePlan(db, op, at, { ignoreMin: true }).qty;
 
 /**
  * Computed deadline: today when on hand < min; else first date in [today, today + horizon] where running stock
- * falls below min minus lead_days (late/undated moves count as today), blank if never or not before today + horizon.
+ * falls below min, minus lead_days (a late move keeps its own date, an undated one counts as today), blank if never or not
+ * before today + horizon.
  */
 export function computeDeadlineDate(db, op, at = today()) {
   const min = Number(op.product_min_qty) || 0;
@@ -328,7 +353,7 @@ export function computeDeadlineDate(db, op, at = today()) {
 
   const byDate = new Map();
   for (const m of collectPlannedMoves(db, op)) {
-    const eff = !m.date || m.date < at ? at : m.date;
+    const eff = m.date || at;
     if (eff > horizonEnd) continue;
     byDate.set(eff, (byDate.get(eff) ?? 0) + m.qty);
   }

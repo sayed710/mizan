@@ -195,7 +195,7 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
   db = order(db, [first.id, second.id]);
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
-  db = write(db, 'stock.warehouse.orderpoint', first.id, { product_max_qty: 15 });
+  db = write(db, 'stock.warehouse.orderpoint', first.id, { product_min_qty: 12, product_max_qty: 15 });
   db = order(db, [first.id]);
   assert.deepEqual(lines(db).map((line) => [line.orderpoint_id, line.qty]), [[first.id, 15], [second.id, 20]]);
 });

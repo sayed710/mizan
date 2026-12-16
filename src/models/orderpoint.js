@@ -6,6 +6,7 @@ import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
   childLocationIds,
   computeDeadlineDate,
+  computeForecast,
   computeLeadDays,
   computeLeadHorizonDate,
   computeOrderpointVendorId,
@@ -29,6 +30,7 @@ import { buyOrderpoint } from './orderpoint-buy.js';
 export {
   childLocationIds,
   computeDeadlineDate,
+  computeForecast,
   computeLeadDays,
   computeLeadHorizonDate,
   computeOrderpointVendorId,
@@ -43,17 +45,17 @@ export {
   computeMinMaxFromDemand,
 };
 
-function executeOrderpoints(db, ids, { toMax = false } = {}) {
+function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
   let next = db;
   for (const id of ids) {
     const op = read(next, 'stock.warehouse.orderpoint', id);
     if (!op || op.active === false) continue;
     const manual = !toMax && op.qty_to_order_manual != null && op.qty_to_order_manual !== '';
     const qty = toMax
-      ? qtyToOrderMax(next, op)
+      ? qtyToOrderMax(next, op, at)
       : manual
         ? Number(op.qty_to_order_manual)
-        : computeQtyToOrder(next, op);
+        : computeQtyToOrder(next, op, at);
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
@@ -70,7 +72,7 @@ function executeOrderpoints(db, ids, { toMax = false } = {}) {
         ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
       }).db;
     } else {
-      const bought = buyOrderpoint(next, op, prod, qty);
+      const bought = buyOrderpoint(next, op, prod, qty, at);
       if (bought === next) continue;
       next = bought;
     }
@@ -83,7 +85,7 @@ function executeOrderpoints(db, ids, { toMax = false } = {}) {
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
-export const orderOrderpoints = (db, ids) => executeOrderpoints(db, ids, { toMax: false });
+export const orderOrderpoints = (db, ids, at = today()) => executeOrderpoints(db, ids, { at });
 
 /** Order up to Max - (forecast at horizon + in progress) rounded to Multiple even when above min. */
 export const orderToMax = (db, ids) => executeOrderpoints(db, ids, { toMax: true });
@@ -297,7 +299,7 @@ export const orderpointModels = {
         type: 'float',
         label: 'Forecast',
         readonly: true,
-        compute: (r, db) => getForecast(db, r),
+        compute: (r, db) => computeForecast(db, r),
       },
     },
     defaults: (id, db) => {
@@ -443,9 +445,9 @@ export const orderpointModels = {
         ['min_max_based_on', 'min_max_based_on_factor', 'daily_demand'],
       ],
       buttons: [
-        { label: 'Order', primary: true, run: (db, r) => ({ db: orderOrderpoints(db, [r.id]) }) },
+        { label: 'Order', primary: true, when: (r) => r.qty_to_order > 0, run: (db, r) => ({ db: orderOrderpoints(db, [r.id]) }) },
         { label: 'Order To Max', run: (db, r) => ({ db: orderToMax(db, [r.id]) }) },
-        { label: 'Automate', when: (r) => r.trigger === 'manual', run: (db, r) => ({ db: automateOrderpoint(db, [r.id]) }) },
+        { label: 'Automate', when: (r) => r.trigger === 'manual' && r.qty_to_order > 0, run: (db, r) => ({ db: automateOrderpoint(db, [r.id]) }) },
         { label: 'Compute Min/Max from Demand', run: (db, r) => ({ db: computeMinMaxFromDemand(db, [r.id]) }) },
         {
           label: 'Snooze',
