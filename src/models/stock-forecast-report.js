@@ -321,10 +321,10 @@ export const productQuantityModels = {
       ...base,
       fields: {
         ...base.fields,
-        incoming_qty: { type: 'float', label: 'Incoming', readonly: true, optional: 'hide', compute: (r, db) => productQuantities(db, r.id).incoming },
-        outgoing_qty: { type: 'float', label: 'Outgoing', readonly: true, optional: 'hide', compute: (r, db) => productQuantities(db, r.id).outgoing },
-        free_qty: { type: 'float', label: 'Free to Use', readonly: true, optional: 'hide', compute: (r, db) => productQuantities(db, r.id).free },
-        virtual_available: { type: 'float', label: 'Forecasted', readonly: true, optional: 'hide', compute: (r, db) => productQuantities(db, r.id).forecasted },
+        incoming_qty: { type: 'float', label: 'Incoming', readonly: true, optional: 'hide', lazy: true, compute: (r, db) => productQuantities(db, r.id).incoming },
+        outgoing_qty: { type: 'float', label: 'Outgoing', readonly: true, optional: 'hide', lazy: true, compute: (r, db) => productQuantities(db, r.id).outgoing },
+        free_qty: { type: 'float', label: 'Free to Use', readonly: true, optional: 'hide', lazy: true, compute: (r, db) => productQuantities(db, r.id).free },
+        virtual_available: { type: 'float', label: 'Forecasted', readonly: true, optional: 'hide', lazy: true, compute: (r, db) => productQuantities(db, r.id).forecasted },
       },
       form: {
         ...base.form,

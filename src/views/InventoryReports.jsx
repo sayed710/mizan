@@ -38,6 +38,7 @@ function exportXlsxFile(tableEl, name, sheetName, columnTypes, db) {
   downloadXlsx(`${name}.xlsx`, tableEl, { sheetName: t(sheetName), columnTypes, negativeFormat: companyNegativeFormat(db, currentCompany(db)) });
 }
 
+const day = (date) => (date ? formatDate(date) : '');
 const ROW_STEP = 500;
 /**
  * Long reports show their first rows and a "Load more..." row. Printing shows them all, and so does `whole` while an
@@ -143,7 +144,7 @@ function MoveRow({ row, showContact }) {
   const href = `#/inventory/transfers/${row.pickingId}`;
   return (
     <tr className="row-click" onClick={(e) => { if (e.target.tagName !== 'A') window.location.hash = href; }}>
-      <td>{formatDate(row.date)}</td>
+      <td>{day(row.date)}</td>
       <td><a href={href}>{row.reference}</a></td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
       <td>{row.lotName}</td>
@@ -232,8 +233,8 @@ function StockRow({ row }) {
       <td>{row.locationName}</td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
       <td>{row.lotName}</td>
-      <td>{formatDate(row.expirationDate)}</td>
-      <td>{formatDate(row.removalDate)}</td>
+      <td>{day(row.expirationDate)}</td>
+      <td>{day(row.removalDate)}</td>
       <td className="num qty">{fmtQty(row.quantity)}</td>
       <td className="num qty">{fmtQty(row.reserved)}</td>
       <td className="num qty">{fmtQty(row.available)}</td>
@@ -335,7 +336,7 @@ function ForecastKpis({ header }) {
         ))}
       </div>
       {(header.draftIncoming > 0 || header.draftOutgoing > 0) && (
-        <div className="muted" style={{ margin: '0 0 12px' }}>
+        <div className="muted" style={{ margin: '0 16px 12px' }}>
           {`${t('Draft Incoming')}: ${fmtQty(header.draftIncoming)} · ${t('Draft Outgoing')}: ${fmtQty(header.draftOutgoing)}`}
         </div>
       )}
@@ -349,10 +350,10 @@ function ForecastRow({ line, idx }) {
   return (
     <tr key={idx}>
       <td>{repNode}{line.late && <> <span className="pill">{t('Late')}</span></>}</td>
-      <td>{formatDate(line.receiptDate)}</td>
+      <td>{day(line.receiptDate)}</td>
       <td className="num qty">{fmtQty(line.qty)}</td>
       <td>{usedNode}</td>
-      <td>{formatDate(line.deliveryDate)}</td>
+      <td>{day(line.deliveryDate)}</td>
     </tr>
   );
 }

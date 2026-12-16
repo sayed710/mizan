@@ -5,6 +5,7 @@ import { pastRemoval } from './location-strategy.js';
 import { heldQty, quantReservationMap } from './picking.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
+import { externalLocationId } from './stock-location.js';
 import { uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
@@ -119,13 +120,13 @@ function matchesMoveFilters(row, opts) {
 }
 
 function buildMoveRow(p, line, lineIndex, ctx) {
-  const { db, locById, locLabel, scrapIds, products, uoms, partners, lotById, lotByName, categoryOf } = ctx;
+  const { db, locById, locLabel, scrapIds, products, uoms, partners, lotById, lotByName, categoryOf, vendors, customers } = ctx;
   const product = products.get(line.product_id);
   if (!product || product.type !== 'goods') return null;
   const isDone = p.state === 'done';
   const date = isDone ? (p.date_done || p.scheduled_date || '') : (p.scheduled_date || '');
-  const fromId = line.location_id ?? p.location_id ?? null;
-  const toId = lineDestination(p, line);
+  const fromId = line.location_id ?? p.location_id ?? (p.picking_type === 'incoming' ? vendors : null);
+  const toId = lineDestination(p, line) ?? (p.picking_type === 'outgoing' ? customers : null);
   const lot = line.lot_id ? lotById.get(line.lot_id) : (line.lot_name ? lotByName.get(`${product.id}|${line.lot_name}`) : null);
   return {
     id: `${p.id}:${lineIndex}`,
@@ -159,7 +160,8 @@ export function movesHistory(db, options = {}) {
   const company = activeCompany(db, options.companyId);
   const { byId: locById, labelOf: locLabel } = buildLocationLabelMap(db);
   const scrapIds = buildScrapPickingIds(db, company, locById);
-  const ctx = { db, locById, locLabel, scrapIds, ...buildLookups(db, company) };
+  const ctx = { db, locById, locLabel, scrapIds, ...buildLookups(db, company),
+    vendors: externalLocationId(db, 'supplier', company) ?? null, customers: externalLocationId(db, 'customer', company) ?? null };
   const rows = [];
 
   for (const p of db.records['stock.picking'] ?? []) {
