@@ -191,8 +191,9 @@ test('replenishment rounds up to a vendor minimum and skips products without a v
   db = create(db, 'product.supplierinfo', { partner_id: vendor.id, product_id: product.id, min_qty: 10, price: 4 }).db;
   const before = search(db, 'purchase.order').length;
   const line = search(replenish(db), 'purchase.order').slice(before).flatMap((po) => po.order_line).find((l) => l.product_id === product.id);
-  assert.equal(line.qty, 10);
-  assert.equal(line.price_unit, 4);
+  // A2: min_qty 10 never raises demand (0.5 -> 1 in Units); below min_qty without vendor_id prices at 0.
+  assert.equal(line.qty, 1);
+  assert.equal(line.price_unit, 0);
   const expired = write(db, 'product.supplierinfo', search(db, 'product.supplierinfo').at(-1).id, { date_end: '2000-01-01' });
   assert.doesNotThrow(() => replenish(expired));
 });

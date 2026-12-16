@@ -528,11 +528,11 @@ test('replenishment retries with its own company\'s vendor minimum, not a smalle
   // The vendor is picked on the raised minimum, but the RFQ orders the demand (1), which no vendor line prices: as Odoo's
   // _prepare_purchase_order_line, 0, not the 10-piece tier's 4.
   assert.deepEqual([rfq.partner_id, rfq.company_id, rfq.order_line[0].qty, rfq.order_line[0].price_unit], [2, 1, 1, 0]);
-  // Extending the same draft RFQ (merge path) keeps quantity and price consistent too.
+  // Extending the same draft RFQ adds the new 3 units onto the existing 1 unit (A5 -> 4).
   const again = orderOrderpoints(write(next, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 3 }), [op.id]);
   assert.equal(search(again, 'purchase.order').length, before + 1, 'the draft RFQ is extended');
   const [merged] = read(again, 'purchase.order', rfq.id).order_line;
-  assert.deepEqual([merged.qty, merged.price_unit], [3, 0]);
+  assert.deepEqual([merged.qty, merged.price_unit], [4, 0]);
 });
 
 test('an exact blanket quantity after unit conversion is accepted, a larger one refused, and exhaustion leaves nothing', () => {
@@ -865,10 +865,11 @@ test('replenishment meets a fractional pack minimum exactly (0.7 dozen is 8.4 un
   const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
   const op = create(db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 6, route_id: 'buy', company_id: 1 });
   db = op.db;
-  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 8.4);
+  // A2/A3: demand 6 is never raised to 8.4; blank Multiple on Buy uses Dozens -> 6 rounds up to 12 (>= 8.4 -> price 1).
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 12);
   const before = search(db, 'purchase.order').length;
   const [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
-  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 8.4, 1]);
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 12, 1]);
   const [small] = search(orderOrderpoints(write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 8 }), [op.id]), 'purchase.order').slice(before);
   assert.deepEqual([small?.partner_id, small?.order_line[0].qty, small?.order_line[0].price_unit], [2, 8, 0], 'picked on the minimum, priced 0 below it');
 });
@@ -942,11 +943,11 @@ test('replenishment orders a vendor minimum only from the vendor it belongs to',
   const before = search(db, 'purchase.order').length;
   let [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
   assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [3, 1, 1.5]);
-  // Vendor 3 now needs five: nobody accepts one, so the product's vendor's dozen is ordered from that vendor.
+  // Vendor 3 now needs five: A2 never raises 1 to 12; falls back to product vendor 2 at cost for 1 unit.
   db = write(db, 'product.supplierinfo', singles.id, { min_qty: 5 });
-  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 12);
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 1);
   [rfq] = search(orderOrderpoints(db, [op.id]), 'purchase.order').slice(before);
-  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 12, 1], 'not vendor 3 at a dozen it never asked for');
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 1, 2], 'orders demand 1 from product vendor without raising');
 });
 
 test('a vendor tier is reached only by its own quantity, at any size and across units', () => {
@@ -1007,7 +1008,7 @@ test('a vendor price without an exchange rate never stops reading reordering rul
   db = create(auto.db, 'product.supplierinfo', { partner_id: 3, product_id: auto.product, price: 2.5, min_qty: 1 }).db;
 
   const rules = search(db, 'stock.warehouse.orderpoint');
-  assert.deepEqual(rules.filter((r) => r.id === manual.op).map((r) => [r.qty_to_order_computed, r.qty_to_order]), [[4, 4]], 'the list reads the vendor minimum without converting its price');
+  assert.deepEqual(rules.filter((r) => r.id === manual.op).map((r) => [r.qty_to_order_computed, r.qty_to_order]), [[1, 1]], 'reads without converting XTS price and without raising to min 4');
   assert.throws(() => vendorPrice(db, manual.product, { qty: 4, companyId: 1 }), /No XTS exchange rate is configured/, 'pricing still needs the rate');
 
   const before = search(db, 'purchase.order').length;
@@ -1029,16 +1030,16 @@ test('replenishment raises the demand only to vendor tiers in effect, and orders
   db = create(rule.db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 3, min_qty: 10 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 2, min_qty: 5, date_start: '2020-01-01', date_end: '2020-01-31' }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: rule.product, price: 1, min_qty: 2, date_start: '2099-01-01' }).db;
-  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', rule.op)), 10, 'the regular tier, not the expired or future one');
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', rule.op)), 1, 'A2: never raises demand 1 to tier 10');
   const before = search(db, 'purchase.order').length;
   let [rfq] = search(orderOrderpoints(db, [rule.op]), 'purchase.order').slice(before);
-  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 10, 3], 'ten units at the vendor price, not five at product cost');
+  assert.deepEqual([rfq?.partner_id, rfq?.order_line[0].qty, rfq?.order_line[0].price_unit], [2, 1, 7], 'orders 1 unit at product cost when no in-effect tier is met');
 
   // Without a product vendor, a typed quantity below every tier still picks the vendor of a tier in effect.
   const loose = ruleFor(db, { name: 'Latch' });
   db = create(loose.db, 'product.supplierinfo', { partner_id: 3, product_id: loose.product, price: 3, min_qty: 10 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: loose.product, price: 2, min_qty: 5, date_end: '2020-01-31' }).db;
-  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', loose.op)), 10);
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', loose.op)), 1);
   db = write(db, 'stock.warehouse.orderpoint', loose.op, { qty_to_order_manual: 1 });
   const count = search(db, 'purchase.order').length;
   [rfq] = search(orderOrderpoints(db, [loose.op]), 'purchase.order').slice(count);

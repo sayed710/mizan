@@ -51,8 +51,8 @@ test('replenishment buys on the blanket order whose vendor price wins: linked RF
   assert.deepEqual(linked.order_line.map((l) => [l.product_id, l.qty, l.price_unit]), [[p.id, 6, 10]], 'priced in the agreement currency');
   assert.ok(read(db, REQ, req.id).purchase_ids.some((x) => x.purchase_id === linked.id));
 
-  // Running the rule again extends and reprices the same linked RFQ from the agreement's row.
-  db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 8 });
+  // Running the rule again adds the incremental 2 onto the same linked RFQ (6 + 2 = 8 <= 10 remaining).
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 2 });
   db = orderOrderpoints(db, [op.id]);
   assert.equal(search(db, PO).filter((o) => o.requisition_id === req.id).length, 1);
   assert.deepEqual(read(db, PO, linked.id).order_line.map((l) => [l.qty, l.price_unit]), [[8, 10]]);

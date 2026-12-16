@@ -363,7 +363,8 @@ test('a vendor minimum without its own unit counts in the product purchase unit'
   const product = create(db, 'product', { name: 'Nuts', type: 'goods', cost: 1, uom_id: unitId(db, 'Units'), uom_po_id: unitId(db, 'Dozens') });
   const info = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 2, price: 6 });
   const rule = create(info.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
-  assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 24);
+  // A2/A3: never raises to 24, blank Multiple uses the vendor line's Dozens (uom_po_id) -> 10 rounds up to 12.
+  assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 12);
 });
 
 test('updating a replenishment line kept in dozens takes the exact new quantity, not a whole dozen', async () => {
@@ -375,13 +376,13 @@ test('updating a replenishment line kept in dozens takes the exact new quantity,
   const units = unitId(db, 'Units');
   const dozens = unitId(db, 'Dozens');
   const product = create(db, 'product', { name: 'Washers', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens, vendor_id: 2 });
-  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 22, trigger: 'manual', route_id: 'buy', replenishment_uom_id: units });
   const rfq = create(rule.db, 'purchase.order', { partner_id: 2, company_id: 1, origin: 'Replenishment', order_line: [{ product_id: product.id, orderpoint_id: rule.id, qty: 1, uom_id: dozens, price_unit: 12, tax: 0 }] });
   db = orderOrderpoints(rfq.db, [rule.id]);
   const line = read(db, 'purchase.order', rfq.id).order_line.find((l) => l.product_id === product.id);
   assert.equal(line.uom_id, dozens);
-  // Ten units is five sixths of a dozen; rounding up to a whole dozen would buy two more than the rule asks.
-  assert.ok(Math.abs(line.qty * 12 - 10) < 1e-9, `got ${line.qty} dozens`);
+  // A5 adds the 10-unit shortage (5/6 dozen) onto the 1 dozen already in progress -> 22 units total, not rounded to 2 dozens.
+  assert.ok(Math.abs(line.qty * 12 - 22) < 1e-9, `got ${line.qty} dozens`);
 });
 
 test('a tender compares lead times with the vendor tier that fits the quotation line in its own unit', async () => {
