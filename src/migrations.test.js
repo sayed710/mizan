@@ -33,7 +33,7 @@ test('migration 104 initializes report snapshots without overwriting existing va
 
 test('the shipped seed is current and every seeded record can be saved again unchanged', () => {
   const db = seed();
-  assert.equal(db.schema_version, 113);
+  assert.equal(db.schema_version, 114);
   assert.equal(migrate(db), db);
   for (const [model, recs] of Object.entries(db.records)) {
     for (const r of recs) {
@@ -63,7 +63,7 @@ function legacyDb() {
 test('older data is migrated once, then saves cleanly', () => {
   const old = legacyDb();
   const db = migrate(old);
-  assert.equal(db.schema_version, 113);
+  assert.equal(db.schema_version, 114);
   assert.equal(migrate(db), db, 'a migrated database is left alone');
 
   const doc = db.records['documents.document'][0];
@@ -126,7 +126,7 @@ test('the migrated data and its version are persisted', () => {
   const db = migrate(loaded);
   storage.save(loaded, db);
   const again = storage.load();
-  assert.equal(again.schema_version, 113);
+  assert.equal(again.schema_version, 114);
   assert.equal(migrate(again), again, 'nothing left to run after a restart');
   assert.deepEqual(again.records['documents.document'][0].tag_ids, db.records['documents.document'][0].tag_ids);
 });
@@ -320,4 +320,9 @@ test('migration 112 gives an existing warehouse its operation types, and leaves 
   assert.deepEqual([findCat(901).removal_strategy_id, findCat(902).removal_strategy_id, findCat(903).removal_strategy_id, findCat(904).removal_strategy_id], [1, 2, 5, 5]);
   for (const id of [901, 902, 903, 904]) assert.equal('removal_strategy' in findCat(id), false);
   assert.equal(migrate(migratedCats), migratedCats);
+});
+
+test('114 turns auto-confirm on for operation types saved before the option existed', () => {
+  const db = { schema_version: 113, records: { 'stock.picking.type': [{ id: 1 }, { id: 2, batch_auto_confirm: false }] } };
+  assert.deepEqual(migrate(db).records['stock.picking.type'].map((type) => type.batch_auto_confirm), [true, false]);
 });

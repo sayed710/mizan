@@ -99,7 +99,7 @@ test('migration 110 publishes the vendor prices of old ongoing blanket orders, a
 
   // Through migrate() from version 107.
   const upgraded = migrate(old);
-  assert.equal(upgraded.schema_version, 113);
+  assert.equal(upgraded.schema_version, 114);
   assert.deepEqual(upgraded.records, migrated.records);
 });
 

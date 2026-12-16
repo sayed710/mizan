@@ -692,3 +692,52 @@ test('new screens metadata: every form field, smart button model and wizard fiel
   const wiz = models['stock.picking'].listActions.find((a) => a.label === 'Add to Wave').wizard(p.db, [p.id]);
   for (const f of wiz.fields) checkFieldRel(f, `Add to Wave wizard.${f.name}`);
 });
+
+const delivery = (db, w, move_ids) => create(db, 'stock.picking', { picking_type_id: w.out_type_id, state: 'ready', partner_id: 1, move_ids });
+
+test('a transfer sits in one open batch or wave, whichever comes first, and Add to Batch never takes a wave', () => {
+  const { db: base, w, pA } = setupWarehouseAndProducts();
+  const t1 = delivery(base, w, [{ product_id: pA, qty: 1 }]);
+  const t2 = delivery(t1.db, w, [{ product_id: pA, qty: 1 }]);
+  const waved = addToWave(t2.db, [{ picking_id: t1.id, index: 0 }]).db;
+  const batchOf = (id, is_wave) => ({ is_wave, picking_type_id: w.out_type_id, picking_lines: [{ picking_id: id }] });
+  assert.throws(() => create(waved, 'stock.picking.batch', batchOf(t1.id, false)), /two open batches or waves/);
+  const batched = create(waved, 'stock.picking.batch', batchOf(t2.id, false)).db;
+  assert.throws(() => create(batched, 'stock.picking.batch', batchOf(t2.id, true)), /two open batches or waves/);
+
+  const wave = search(waved, 'stock.picking.batch').find((b) => b.is_wave);
+  assert.throws(() => addToBatch(waved, [t2.id], { mode: 'existing', batch_id: wave.id }), /Select a draft or in-progress batch transfer/);
+  const spec = models['stock.picking'].listActions.find((a) => a.label === 'Add to Batch').wizard(waved, [t2.id]);
+  assert.equal(spec.fields.find((f) => f.name === 'batch_id').domain(wave), false);
+});
+
+test('auto-confirm off leaves a new wave in draft; once on, the next lines start the draft wave', () => {
+  const { db: base, w, pA } = setupWarehouseAndProducts();
+  const off = write(base, 'stock.picking.type', w.out_type_id, { batch_auto_confirm: false });
+  const t1 = delivery(off, w, [{ product_id: pA, qty: 1 }]);
+  const manual = addToWave(t1.db, [{ picking_id: t1.id, index: 0 }]).db;
+  assert.equal(search(manual, 'stock.picking.batch').at(-1).state, 'draft');
+
+  const auto = write(off, 'stock.picking.type', w.out_type_id, { auto_batch: true, wave_group_by_product: true });
+  const first = delivery(auto, w, [{ product_id: pA, qty: 1 }]).db;
+  const draft = search(first, 'stock.picking.batch').at(-1);
+  assert.equal(draft.state, 'draft');
+  const on = write(first, 'stock.picking.type', w.out_type_id, { batch_auto_confirm: true });
+  const started = read(delivery(on, w, [{ product_id: pA, qty: 1 }]).db, 'stock.picking.batch', draft.id);
+  assert.equal(started.state, 'in_progress');
+  assert.match(started.name, /^BATCH\/\d{5}$/);
+  assert.equal(started.picking_lines.length, 2);
+});
+
+test('splitting a lot line keeps the quantity and dates of the waiting step that has no lot yet', () => {
+  const { db: base, w, pA } = setupWarehouseAndProducts();
+  const pick = create(base, 'stock.picking', { picking_type_id: w.out_type_id, state: 'ready', partner_id: 1,
+    move_ids: [{ product_id: pA, qty: 2, lot_name: 'L1' }, { product_id: pA, qty: 3, lot_name: 'L2' }] });
+  const next = create(pick.db, 'stock.picking', { picking_type_id: w.out_type_id, state: 'waiting', partner_id: 1, move_orig_picking_id: pick.id,
+    move_ids: [{ product_id: pA, qty: 5, scheduled_date: '2027-01-05' }] });
+  const { db } = addToWave(next.db, [{ picking_id: pick.id, index: 1 }]);
+  const split = search(db, 'stock.picking').find((p) => p.state === 'waiting' && p.id !== next.id);
+  const moves = (p) => p.move_ids.map((m) => [m.qty, m.scheduled_date]);
+  assert.deepEqual(moves(split), [[3, '2027-01-05']]);
+  assert.deepEqual(moves(read(db, 'stock.picking', next.id)), [[2, '2027-01-05']]);
+});

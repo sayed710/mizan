@@ -1,7 +1,7 @@
 import { create, read, search, write } from '../orm.js';
-import { nextName, today } from './common.js';
+import { today } from './common.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
-import { autoBatchPicking, batchCountsFit, destGroupKey, pickingTypeOf, validateCandidates } from './batch.js';
+import { autoBatchPicking, batchCountsFit, confirmBatch, destGroupKey, pickingTypeOf, validateCandidates } from './batch.js';
 import { countryIdFor } from './country.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { locationCompleteName } from './location-fields.js';
@@ -48,37 +48,36 @@ function waitingSuccessors(db, pickingId) {
   }
 }
 
+const lineKey = (m) => `${m.product_id}|${m.so_line ?? ''}|${m.po_line ?? ''}`;
+
+/** Share a waiting step's moves between the split and the remaining transfer. */
 function splitSuccessorMoves(stepMoves, origMoves, chosenIndices, chosenLines) {
-  if (stepMoves.length === origMoves.length) {
+  if (stepMoves.length === origMoves.length && stepMoves.every((m, i) => lineKey(m) === lineKey(origMoves[i]) && Number(m.qty) === Number(origMoves[i].qty))) {
     const chosenSet = new Set(chosenIndices);
     return {
       stepChosen: stepMoves.filter((_, i) => chosenSet.has(i)).map((m) => ({ ...m })),
       stepRemaining: stepMoves.filter((_, i) => !chosenSet.has(i)).map((m) => ({ ...m })),
     };
   }
-  const needed = new Map();
-  for (const m of chosenLines) {
-    const k = `${m.product_id}|${m.so_line ?? ''}|${m.po_line ?? ''}|${m.lot_name ?? ''}`;
-    needed.set(k, (needed.get(k) ?? 0) + (Number(m.qty) || 0));
-  }
-  const stepChosen = [];
-  const stepRemaining = [];
-  for (const m of stepMoves) {
-    const k = `${m.product_id}|${m.so_line ?? ''}|${m.po_line ?? ''}|${m.lot_name ?? ''}`;
-    const want = needed.get(k) ?? 0;
-    const qty = Number(m.qty) || 0;
-    if (want <= 1e-8) {
-      stepRemaining.push({ ...m });
-    } else if (qty <= want + 1e-8) {
-      stepChosen.push({ ...m });
-      needed.set(k, want - qty);
-    } else {
-      stepChosen.push({ ...m, qty: want });
-      stepRemaining.push({ ...m, qty: qty - want });
-      needed.set(k, 0);
+  // The first step can be reserved by lot while the next one still has the original line without a lot.
+  const needed = chosenLines.map((m) => ({ key: lineKey(m), lot: m.lot_name || '', qty: Number(m.qty) || 0 }));
+  const taken = stepMoves.map(() => 0);
+  for (const sameLot of [true, false]) {
+    for (const want of needed) {
+      for (const [i, m] of stepMoves.entries()) {
+        const free = (Number(m.qty) || 0) - taken[i];
+        if (want.qty <= 1e-8 || free <= 1e-8 || lineKey(m) !== want.key) continue;
+        if (sameLot ? (m.lot_name || '') !== want.lot : m.lot_name) continue;
+        const part = Math.min(free, want.qty);
+        taken[i] += part;
+        want.qty -= part;
+      }
     }
   }
-  return { stepChosen, stepRemaining };
+  return {
+    stepChosen: stepMoves.flatMap((m, i) => (taken[i] > 1e-8 ? [{ ...m, qty: taken[i] }] : [])),
+    stepRemaining: stepMoves.flatMap((m, i) => ((Number(m.qty) || 0) - taken[i] > 1e-8 ? [{ ...m, qty: (Number(m.qty) || 0) - taken[i] }] : [])),
+  };
 }
 
 /** Move `chosenIndices` of `picking.move_ids` to a new ready transfer (no origin, no backorder_id), splitting any waiting route chain. */
@@ -170,6 +169,13 @@ function validateWaveCandidates(db, pickingIds) {
   return result;
 }
 
+/** Start a draft wave as soon as it gets lines, unless its operation type turned auto-confirm off. */
+function confirmWave(db, waveId) {
+  const wave = read(db, 'stock.picking.batch', waveId);
+  const type = wave.picking_type_id ? read(db, 'stock.picking.type', wave.picking_type_id) : null;
+  return wave.state === 'draft' && (!type || type.batch_auto_confirm) ? confirmBatch(db, wave) : db;
+}
+
 /** Add selected transfer lines (`[{ picking_id, index }]`) to a new in-progress wave or an existing open wave. */
 export function addToWave(db, lines, values = {}) {
   if (!Array.isArray(lines) || !lines.length) throw new Error('Select at least one line to add to a wave');
@@ -243,18 +249,16 @@ export function addToWave(db, lines, values = {}) {
       picking_lines: [...(targetWave.picking_lines ?? []), ...joinedLines],
       ...(!targetWave.picking_type_id && typeId ? { picking_type_id: typeId } : {}),
     });
-    return { db: nextDb, go: `#/inventory/waves/${targetWave.id}` };
+    return { db: confirmWave(nextDb, targetWave.id), go: `#/inventory/waves/${targetWave.id}` };
   }
   const created = create(nextDb, 'stock.picking.batch', {
     company_id: company,
     picking_type_id: typeId,
     user_id: values?.user_id ?? null,
     is_wave: true,
-    state: 'in_progress',
-    name: nextName(nextDb, 'stock.picking.batch', 'BATCH/'),
     picking_lines: joinedLines,
   });
-  return { db: created.db, go: `#/inventory/waves/${created.id}` };
+  return { db: confirmWave(created.db, created.id), go: `#/inventory/waves/${created.id}` };
 }
 
 function addToWaveWizard(db, pickingIds) {
@@ -478,7 +482,7 @@ export function autoWavePicking(db, picking, explicitType = null) {
   const company = picking.company_id ?? 1;
   const maxPickings = Number(type.batch_max_pickings) || 0;
   const maxLines = Number(type.batch_max_lines) || 0;
-  const allowedStates = type.batch_auto_confirm === true ? ['draft', 'in_progress'] : ['draft'];
+  const allowedStates = type.batch_auto_confirm ? ['draft', 'in_progress'] : ['draft'];
 
   const pickingGroups = new Map();
   for (const [index, line] of (picking.move_ids ?? []).entries()) {
@@ -602,15 +606,12 @@ export function autoWavePicking(db, picking, explicitType = null) {
   const ensureRealWave = (wv) => {
     if (!wv.isNew) return wv.id;
     if (createdWaveIds.has(wv.id)) return createdWaveIds.get(wv.id);
-    const autoConfirm = type.batch_auto_confirm === true;
     const made = create(nextDb, 'stock.picking.batch', {
       company_id: company,
       picking_type_id: type.id,
       is_wave: true,
       is_auto: true,
       description: wv.description,
-      state: autoConfirm ? 'in_progress' : 'draft',
-      ...(autoConfirm ? { name: nextName(nextDb, 'stock.picking.batch', 'BATCH/') } : {}),
       picking_lines: [],
     });
     nextDb = made.db;
@@ -649,6 +650,7 @@ export function autoWavePicking(db, picking, explicitType = null) {
       nextDb = write(nextDb, 'stock.picking.batch', waveId, {
         picking_lines: [...(waveRec.picking_lines ?? []), { picking_id: joinedPickingId }],
       });
+      nextDb = confirmWave(nextDb, waveId);
     }
   }
   return nextDb;
