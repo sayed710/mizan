@@ -667,7 +667,7 @@ export const salesModels = {
         type: 'one2many',
         label: 'Operations',
         // qty is the demand; quantity is what was actually done (empty = all of the demand).
-        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
+        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
         newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '' }),
       },
     },
@@ -787,7 +787,7 @@ export const salesModels = {
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const prod = read(d, 'product', m.product_id);
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  return { ...m, unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
+                  return { ...m, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
                 });
                 return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
                   stockLine: { location_id: sign > 0 ? p.location_dest_id : p.location_id, company_id: p.company_id } });

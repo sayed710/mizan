@@ -5,6 +5,7 @@ import { applyCount, startCount, valuationModels } from './valuation.js';
 import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
+import { removalOrder } from './location-strategy.js';
 import { quantReservationMap } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
@@ -19,10 +20,11 @@ function defaultLocation(db, company) {
   return create(db, 'stock.location', { name: 'Stock', usage: 'internal', company_id: company });
 }
 
-function change(db, product_id, location_id, lot_id, company_id, delta) {
-  const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null));
+function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null) {
+  const pkgId = package_id || null;
+  const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null) && (r.package_id || null) === pkgId);
   return q ? write(db, 'stock.quant', q.id, { quantity: q.quantity + delta })
-    : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, company_id, quantity: delta }).db;
+    : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, package_id: pkgId, company_id, quantity: delta }).db;
 }
 
 /** One-time upgrade: preserve located done-move history and allocate unlocated legacy opening stock. */
@@ -35,7 +37,7 @@ export function ensureQuants(db, productIds) {
       const company = picking.company_id ?? 1;
       const lot = companyRows(next, 'stock.lot', company).find((l) => l.product_id === p.id && l.name === line.lot_name);
       for (const [loc, sign] of [[picking.location_id, -1], [picking.location_dest_id, 1]]) {
-        if (read(next, 'stock.location', loc)?.usage === 'internal') next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty));
+        if (read(next, 'stock.location', loc)?.usage === 'internal') next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null);
       }
     }
     const located = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
@@ -73,9 +75,33 @@ export function moveQuantStock(db, lines, sign) {
     const selectedLot = lot && read(next, 'stock.lot', lot);
     if (['lot', 'serial'].includes(p.tracking) && l.lot_name && !lot) throw new Error(`Lot ${l.lot_name} is not in stock for this company`);
     if (lot && (!selectedLot || selectedLot.product_id !== p.id || (selectedLot.company_id ?? 1) !== company || (l.lot_name && selectedLot.name !== l.lot_name))) throw new Error('Select a lot for this product and company');
-    const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && r.location_id === loc.id && (r.lot_id || null) === (lot || null));
-    if (sign * Number(l.qty || 0) < 0 && (Number(q?.quantity) || 0) + sign * Number(l.qty || 0) < -1e-8) throw new Error('Not enough stock at the source location');
-    next = change(next, p.id, loc.id, lot, company, sign * Number(l.qty || 0));
+    const pkgId = l.package_id || null;
+    if (pkgId) {
+      const pkg = read(next, 'stock.quant.package', pkgId);
+      if (!pkg) throw new Error('The package does not exist');
+      if ((pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
+    }
+    const delta = sign * Number(l.qty || 0);
+    if (delta >= 0 || pkgId) {
+      const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && r.location_id === loc.id && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
+      if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
+      next = change(next, p.id, loc.id, lot, company, delta, pkgId);
+    } else {
+      const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && r.location_id === loc.id && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
+      const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+      const need = -delta;
+      if (totalAvail + EPS < need) throw new Error('Not enough stock at the source location');
+      const loose = candidates.filter((r) => !r.package_id).sort((a, b) => a.id - b.id);
+      const packaged = removalOrder(next, p.id, loc.id, candidates.filter((r) => r.package_id));
+      let left = need;
+      for (const cand of [...loose, ...packaged]) {
+        const take = Math.min(left, Number(cand.quantity) || 0);
+        if (take <= EPS) continue;
+        next = change(next, p.id, loc.id, lot, company, -take, cand.package_id || null);
+        left -= take;
+        if (left <= EPS) break;
+      }
+    }
     const total = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
     next = write(next, 'product', p.id, { qty_available: total });
   }
@@ -85,11 +111,14 @@ export function moveQuantStock(db, lines, sign) {
 /** Internal transfers have no boundary valuation or lot-total change. */
 export function transferQuants(db, picking) {
   let next = db;
-  for (const line of picking.move_ids ?? []) {
+  const moves = picking.move_ids ?? [];
+  for (const line of moves) {
     const product = read(next, 'product', line.product_id);
     checkTrackedLine(product, line);
-    next = moveQuantStock(next, [{ ...line, location_id: picking.location_id, company_id: picking.company_id }], -1);
-    next = moveQuantStock(next, [{ ...line, location_id: picking.location_dest_id, company_id: picking.company_id }], 1);
+    next = moveQuantStock(next, [{ ...line, package_id: line.package_id || null, location_id: picking.location_id, company_id: picking.company_id }], -1);
+  }
+  for (const line of moves) {
+    next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: picking.location_dest_id, company_id: picking.company_id }], 1);
   }
   return next;
 }
@@ -192,14 +221,14 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
           // syncStockValuation.js recognises a count's own transfer by this origin; the reason goes on the valuation.
           origin: 'Physical Inventory', company_id: q.company_id,
           location_id: difference > 0 ? adjustment.id : q.location_id, location_dest_id: difference > 0 ? q.location_id : adjustment.id,
-          move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '' }] });
+          move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '', ...(difference > 0 ? { result_package_id: q.package_id || null } : { package_id: q.package_id || null }) }] });
         next = applyLots(move.db, read(move.db, 'stock.picking', move.id), Math.sign(difference));
         // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
         const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
         const p = read(count.db, 'product', q.product_id);
         const number = read(count.db, 'stock.inventory.count', count.id).name;
         next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
-        next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, company_id: q.company_id }, pickingId: move.id, movedOn: date });
+        next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, package_id: q.package_id || null, company_id: q.company_id }, pickingId: move.id, movedOn: date });
         next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
       }
       next = clearInventory(next, [q.id]);
@@ -214,9 +243,9 @@ function untrackedStockQuant(db, productId, company) {
   if (!p || p.type !== 'goods') throw new Error('Select a stockable product');
   if (['lot', 'serial'].includes(p.tracking)) throw new Error('Count lots and serial numbers in Physical Inventory');
   const loc = defaultLocation(ensureQuants(db, [productId]), company);
-  const q = companyRows(loc.db, 'stock.quant', company).find((r) => r.product_id === productId && r.location_id === loc.id && !r.lot_id);
+  const q = companyRows(loc.db, 'stock.quant', company).find((r) => r.product_id === productId && r.location_id === loc.id && !r.lot_id && !r.package_id);
   if (q) return { db: loc.db, quant: q };
-  const created = create(loc.db, 'stock.quant', { product_id: productId, location_id: loc.id, lot_id: null, company_id: company, quantity: 0 });
+  const created = create(loc.db, 'stock.quant', { product_id: productId, location_id: loc.id, lot_id: null, package_id: null, company_id: company, quantity: 0 });
   return { db: created.db, quant: read(created.db, 'stock.quant', created.id) };
 }
 
@@ -325,6 +354,7 @@ export const quantModels = {
       product_id: { ...relation('product', 'Product'), required: true },
       location_id: { ...relation('stock.location', 'Location'), required: true },
       lot_id: relation('stock.lot', 'Lot/Serial Number'),
+      package_id: relation('stock.quant.package', 'Package'),
       quantity: { type: 'float', label: 'On Hand', readonly: true },
       reserved_quantity: { type: 'float', label: 'Reserved Quantity', readonly: true, compute: (q, db) => reserved(db, q) },
       available_quantity: { type: 'float', label: 'Available Quantity', compute: (q, db) => q.quantity - reserved(db, q) },
@@ -346,7 +376,7 @@ export const quantModels = {
       stock_revision: { type: 'integer', label: 'On Hand', readonly: true, hidden: true },
       inventory_revision: { type: 'integer', label: 'Count Set', readonly: true, hidden: true },
     },
-    defaults: () => ({ quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null }),
+    defaults: () => ({ package_id: null, quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null }),
     onchange: (r, key) => {
       if (key === 'quantity') return { stock_revision: (r.stock_revision ?? 0) + 1 };
       if (key !== 'inventory_quantity') return {};
@@ -360,8 +390,20 @@ export const quantModels = {
       const lot = read(db, 'stock.lot', q.lot_id);
       if (q.lot_id && (!lot || lot.product_id !== q.product_id || (lot.company_id ?? 1) !== q.company_id)) return 'Select a lot for this product and company';
       if (q.user_id && !companyRows(db, 'hr.employee', q.company_id).some((u) => u.id === q.user_id)) return 'Select an existing counter';
-      if (records(db, 'stock.quant').some((r) => r.id !== q.id && r.company_id === q.company_id && r.product_id === q.product_id && r.location_id === q.location_id && (r.lot_id || null) === (q.lot_id || null))) return 'A quant already exists for this product, location and lot';
-      if (before && ['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k])) return 'Quant identity cannot change';
+      if (records(db, 'stock.quant').some((r) => r.id !== q.id && (r.company_id ?? 1) === (q.company_id ?? 1) && r.product_id === q.product_id && r.location_id === q.location_id && (r.lot_id || null) === (q.lot_id || null) && (r.package_id || null) === (q.package_id || null))) return 'A quant already exists for this product, location, lot and package';
+      if (before && (['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k]) || (before.package_id || null) !== (q.package_id || null))) return 'Quant identity cannot change';
+      if (q.package_id) {
+        const pkg = read(db, 'stock.quant.package', q.package_id);
+        // An emptied quant may outlive its deleted package.
+        if (!pkg && (!before || (Number(q.quantity) || 0) > EPS)) return 'The package does not exist';
+        if (pkg && (pkg.company_id ?? 1) !== (q.company_id ?? 1)) return 'Package must belong to the same company';
+        if ((Number(q.quantity) || 0) > EPS) {
+          const conflict = records(db, 'stock.quant').find(
+            (r) => r.id !== q.id && r.package_id === q.package_id && r.location_id !== q.location_id && (Number(r.quantity) || 0) > EPS,
+          );
+          if (conflict) return `Package ${pkg?.name ?? `#${q.package_id}`} cannot have stock in two locations at once`;
+        }
+      }
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';
       if (q.inventory_quantity != null && (typeof q.inventory_quantity !== 'number' || !Number.isFinite(q.inventory_quantity) || q.inventory_quantity < 0)) return 'Counted quantity must be a nonnegative number';
       if (q.inventory_date && !validDate(q.inventory_date)) return 'Enter a valid count date';
@@ -392,9 +434,9 @@ export const quantModels = {
     protectDelete: () => 'Quants are maintained by stock movements',
     invariant: (db, q) => Math.abs(records(db, 'stock.quant').filter((r) => r.product_id === q.product_id).reduce((s, r) => s + r.quantity, 0)
       - Number(read(db, 'product', q.product_id)?.qty_available || 0)) > 1e-8 ? 'Quants must match the product on-hand quantity' : null,
-    list: ['product_id', 'location_id', 'lot_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
+    list: ['product_id', 'location_id', 'lot_id', 'package_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
     editableList: ['inventory_quantity', 'inventory_date', 'user_id', 'accounting_date'],
-    groupBys: ['location_id', 'product_id'],
+    groupBys: ['location_id', 'product_id', 'package_id'],
     filters: [[{ id: 'to_count', label: 'To Count', fn: (q) => !!q.inventory_date && q.inventory_date <= today() }], [{ id: 'to_apply', label: 'To Apply', fn: (q) => !!q.inventory_quantity_set }]],
     listActions: [
       {
@@ -411,7 +453,7 @@ export const quantModels = {
       { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date']], buttons: [
+    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date']], buttons: [
       // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
       { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
         run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },

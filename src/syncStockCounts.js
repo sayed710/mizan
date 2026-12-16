@@ -26,9 +26,10 @@ export function replayCount(db, { count, inbound, layer }) {
   setActiveCompany(company);
   try {
     let next = ensureQuants(db, [line.product_id]);
-    let quant = (next.records['stock.quant'] ?? []).find((q) => q.product_id === line.product_id && q.location_id === location_id && (q.lot_id ?? null) === lot_id && (q.company_id ?? 1) === company);
+    const package_id = (inbound ? line.result_package_id : line.package_id) || null;
+    let quant = (next.records['stock.quant'] ?? []).find((q) => q.product_id === line.product_id && q.location_id === location_id && (q.lot_id ?? null) === lot_id && (q.package_id ?? null) === package_id && (q.company_id ?? 1) === company);
     if (!quant) {
-      const made = create(next, 'stock.quant', { product_id: line.product_id, location_id, lot_id, company_id: company });
+      const made = create(next, 'stock.quant', { product_id: line.product_id, location_id, lot_id, package_id, company_id: company });
       next = made.db;
       quant = read(next, 'stock.quant', made.id);
     }

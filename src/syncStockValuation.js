@@ -108,7 +108,7 @@ const keepingStored = (rec, before, keys) => ({ ...rec, ...Object.fromEntries(ke
 
 /**
  * The server's data with the diff's non-valuation records the validations price from: purchase orders (price,
- * currency, confirmation), products, categories, locations and currency rates. Costs and costing methods are repeated as edits,
+ * currency, confirmation), products, categories, locations, packages and currency rates. Costs and costing methods are repeated as edits,
  * and bills posted by the diff are shown one by one (see replayTransfer).
  * Records the validations themselves produce (layers, their entries, quants, lots, received quantities) are left
  * out, so the replay computes them again and only those outputs are compared.
@@ -121,7 +121,7 @@ function withStagedInputs(original, changed) {
     if (model === 'purchase.order') put(model, poBeforeValidation(original, rec, before));
     else if (model === 'product' && before) put(model, keepingStored(rec, before, [...PRODUCT_OUTPUTS, ...COSTING_KEYS.product]));
     else if (model === 'product.category') put(model, before ? keepingStored(rec, before, COSTING_KEYS[model]) : rec);
-    else if (model === 'res.currency' || model === 'stock.location' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
+    else if (model === 'res.currency' || model === 'stock.location' || model === 'stock.quant.package' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
   }
   if (!seeded.size) return original;
   const records = { ...original.records };

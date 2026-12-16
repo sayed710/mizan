@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { seed } from './seed.js';
 import { create, read, write } from './orm.js';
 import { salesModels } from './models/sales.js';
-import { confirmBatch, validateBatch, packageContents } from './models/batch.js';
+import { confirmBatch, validateBatch } from './models/batch.js';
+import { packageContents } from './models/package.js';
 
 const validatePicking = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
 
