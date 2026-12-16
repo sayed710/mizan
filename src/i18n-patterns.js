@@ -36,6 +36,7 @@ const patterns = {
   'Cannot {1} this budget in its current state': 'لا يمكن تنفيذ الإجراء ({1*}) على هذه الموازنة في حالتها الحالية',
   'Please answer: {1}': 'يرجى الإجابة عن: {1}',
   '{1} record(s) match': 'عدد السجلات المطابقة: {1}',
+  'Confirmation email sent to {1}': 'أُرسل بريد التأكيد إلى {1}',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
   // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
   '{1} entry as of {2}': 'قيد {1*} في {2}',

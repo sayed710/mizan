@@ -12,7 +12,7 @@ import { formatTrackingChange, postTracking, read, referenceTo, validate, SHARED
 import { itemCurrencyId } from './models/glReconcile.js';
 import { cleanCustomField, installCustomFields } from './models/studio.js';
 import { cleanFavorites, cleanMessage, cleanRecord, cleanValue } from './validate.js';
-import { scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
+import { propagateShippingPolicy, scopeNestedCompanyArrays, setCompanies, visibleTo } from './models/company.js';
 import { authorityDeleteRules, authorityRules } from './models/authority.js';
 import { commercialPartnerId, total } from './models/common.js';
 import { intercompanyBill, journalInvoiceSequence, postedInvoiceLines, recomputeAccountGroups, releaseCashBasis, residual, selfBillingSequenceName } from './models/accounting.js';
@@ -1685,6 +1685,16 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       const nextDb = propagatePurchaseCurrency({ ...db, records, seq: stagedSeq }, rec, before);
       if (nextDb.records !== records) {
         growth += json(nextDb.records['product.supplierinfo']) - json(records['product.supplierinfo']);
+        records = nextDb.records;
+        seen.records = records;
+      }
+    }
+    // A company's shipping policy reaches its operation types on the server too, except those sent with their own.
+    if (model === 'res.company' && before && rec.picking_policy !== before.picking_policy) {
+      const sent = new Set((d.upserts?.['stock.picking.type'] ?? []).map((type) => type?.id));
+      const nextDb = propagateShippingPolicy({ ...db, records, seq: stagedSeq }, rec, before, sent);
+      if (nextDb.records !== records) {
+        growth += json(nextDb.records['stock.picking.type']) - json(records['stock.picking.type']);
         records = nextDb.records;
         seen.records = records;
       }
