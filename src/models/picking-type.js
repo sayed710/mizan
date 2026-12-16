@@ -298,7 +298,8 @@ export const pickingTypeModels = {
         picking_type: { ...base.fields.picking_type, label: 'Type of Operation' },
         picking_type_id: m2o('stock.picking.type', 'Operation Type', { domain: (t, r, db) => t.active !== false && (t.company_id ?? 1) === (r?.company_id ?? getActiveCompany() ?? 1) && (!db || !t.warehouse_id || read(db, 'stock.warehouse', t.warehouse_id)?.active !== false) }),
       },
-      // New transfers take their warehouse's operation type; one given explicitly sets the type of operation and omitted defaults.
+      // New transfers take their warehouse's operation type; one given explicitly sets the type of operation.
+      // Either way the type's default locations fill the ones left empty.
       // Transfers recorded already done (scrap, inventory counts) have no operation type, as their Odoo moves have none.
       prepareCreate: (db, vals) => {
         const prepared = base.prepareCreate?.(db, vals);
@@ -314,12 +315,14 @@ export const pickingTypeModels = {
             type = read(next, 'stock.picking.type', res.id);
           }
         }
+        // A backorder or return of a transfer stored without locations stays without them, as its original.
+        const fillLocations = explicitType || !(v.backorder_id || v.return_of);
         if (type) {
           v = {
             ...v,
             ...(!v.picking_type ? { picking_type: type.code } : {}),
-            ...(explicitType && v.location_id == null && type.default_location_src_id ? { location_id: type.default_location_src_id } : {}),
-            ...(explicitType && v.location_dest_id == null && type.default_location_dest_id ? { location_dest_id: type.default_location_dest_id } : {}),
+            ...(fillLocations && v.location_id == null && type.default_location_src_id ? { location_id: type.default_location_src_id } : {}),
+            ...(fillLocations && v.location_dest_id == null && type.default_location_dest_id ? { location_dest_id: type.default_location_dest_id } : {}),
           };
         }
         if (!v.name && type?.sequence_code?.trim()) {

@@ -163,6 +163,24 @@ test('8: an Inventory user edits a cost and validates a receipt without access t
   assert.throws(() => sync(db, forged, STOCK), /does not match/);
 });
 
+test('8: an Inventory user cannot change anything else on the entries their stock moves book', () => {
+  const p = goods(seed());
+  const db = receive(p.db, p.id, 4, 10);
+  const pick = transfer(db, p.id, 2);
+  const ready = sync(db, pick.db, STOCK);
+  const next = run(ready, 'stock.picking', pick.id, 'Validate');
+  const entry = layersOf(next, p.id).at(-1).move_id;
+  const forge = (change) => ({ ...next, records: { ...next.records, 'account.move': next.records['account.move'].map((m) => (m.id === entry ? change(m) : m)) } });
+  assert.equal(read(sync(ready, next, STOCK), 'account.move', entry).state, 'posted');
+  for (const change of [
+    (m) => ({ ...m, ref: 'Forged' }), (m) => ({ ...m, narration: 'Forged' }), (m) => ({ ...m, partner_id: 2 }), (m) => ({ ...m, invoice_date: '2020-01-01' }),
+    (m) => ({ ...m, line_ids: m.line_ids.map((l) => ({ ...l, analytic_distribution: { 1: 100 } })) }),
+    (m) => ({ ...m, line_ids: m.line_ids.map((l) => ({ ...l, name: 'Forged' })) }),
+  ]) assert.throws(() => sync(ready, forge(change), STOCK), /does not match|No access/, String(change));
+  const counted = updateProductQuantity(ready, p.id, 3);
+  assert.equal(read(sync(ready, counted, STOCK), 'account.move', layersOf(counted, p.id).at(-1).move_id).state, 'posted');
+});
+
 test('9: a receipt and a bill at another price sync together in either order', () => {
   const p = goods(seed());
   const po = purchase(p.db, [{ product_id: p.id, qty: 5, price_unit: 20 }]);

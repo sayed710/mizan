@@ -238,16 +238,18 @@ export function shouldAutoReserve(db, picking, at = today()) {
   return at >= addDays(dayOf(picking.scheduled_date), -(Number(days) || 0));
 }
 
-/** Scheduled job: reserve waiting transfers whose type reserves automatically and whose reservation date has come (Odoo's scheduler). */
-export function reserveDueTransfers(db, at = today()) {
+/** Scheduled job: reserve waiting transfers whose type reserves automatically and whose reservation date has come (Odoo's scheduler).
+ * `tolerant` wraps each reservation, so the scheduler skips one that fails and reserves the others. */
+export function reserveDueTransfers(db, at = today(), tolerant = (step) => step) {
   const candidates = (db.records['stock.picking'] ?? [])
     .filter((p) => p.state === 'waiting' && ['outgoing', 'internal'].includes(p.picking_type) && (p.move_ids ?? []).length > 0)
     .filter((p) => shouldAutoReserve(db, p, at))
     .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0) || (a.scheduled_date ?? '').localeCompare(b.scheduled_date ?? '') || a.id - b.id);
-  return candidates.reduce((acc, p) => {
-    const current = read(acc, 'stock.picking', p.id);
+  const reserveOne = tolerant(function reserveDueTransfer(acc, id) {
+    const current = read(acc, 'stock.picking', id);
     return current?.state === 'waiting' ? reservePicking(acc, current) : acc;
-  }, db);
+  });
+  return candidates.reduce((acc, p) => reserveOne(acc, p.id), db);
 }
 
 /**

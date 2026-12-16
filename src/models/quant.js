@@ -254,8 +254,8 @@ export function updateProductQuantity(db, productId, qty, { date = today() } = {
 }
 
 /**
- * Inventory Counts (Mizan's count sheet): each counted difference goes to the product's quant in the company's
- * stock location and is applied there, with the sheet's reference as the reason, so there is one counting flow.
+ * Inventory Counts (Mizan's count sheet): each counted difference goes to the product's only stocked quant, or to the
+ * company's stock location when there is no stock, and is applied there, with the sheet's reference as the reason, so there is one counting flow.
  */
 export function applyCountSheet(db, countId) {
   const count = read(db, 'stock.inventory.count', countId);
@@ -271,8 +271,8 @@ export function applyCountSheet(db, countId) {
     if (p.qty_available !== l.theoretical_qty) throw new Error('Stock changed since this count started; start a fresh count');
     const difference = l.counted_qty - l.theoretical_qty;
     if (!difference) continue;
-    const target = untrackedStockQuant(next, p.id, company);
-    if (target.quant.inventory_quantity_set) throw new Error('This product already has a count to apply in Physical Inventory');
+    const { target, error } = quickCountResolution(next, p.id, company);
+    if (error) throw new Error(error);
     const counted = target.quant.quantity + difference;
     if (counted < -EPS) throw new Error('Count this product per location in Physical Inventory');
     next = write(target.db, 'stock.quant', target.quant.id, { inventory_quantity: Math.max(0, counted) });

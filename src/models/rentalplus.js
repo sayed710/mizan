@@ -1,5 +1,6 @@
 import { accountInCompany } from './account-company.js';
-import { create, read, search, write } from '../orm.js';
+import { create, getActiveCompany, read, search, write } from '../orm.js';
+import { defaultStockLocationId } from './stock-location.js';
 import { paymentJournal, postEntry } from './ledger.js';
 import { extraModels } from './extra.js';
 import { round } from '../money.js';
@@ -74,7 +75,10 @@ function rentalPicking(db, rental, incoming) {
   const current = rentalOf(db, rental.id);
   const key = incoming ? 'return_picking_id' : 'pickup_picking_id';
   if (current[key]) return db;
+  // Rentals move in one step, so they use the stock location even when the warehouse picks or stores in several steps.
+  const stock = defaultStockLocationId(db, getActiveCompany() ?? current.company_id ?? 1, { requireExisting: true });
   const picking = create(db, 'stock.picking', {
+    ...(stock ? { [incoming ? 'location_dest_id' : 'location_id']: stock } : {}),
     picking_type: incoming ? 'incoming' : 'outgoing', partner_id: current.partner_id, origin: current.name,
     scheduled_date: incoming ? current.return_date : current.pickup_date,
     move_ids: [{ product_id: current.product_id, qty: current.qty }], state: 'draft',

@@ -2,6 +2,7 @@ import { models } from './registry.js';
 import { read } from './orm.js';
 import { addDays, today } from './models/common.js';
 import { purchaseLineId } from './models/purchase-links.js';
+import { cleanRecord } from './validate.js';
 import { COSTING_KEYS } from './models/valuation-changes.js';
 import { appliedCounts, isCountAdjustment, replayCount } from './syncStockCounts.js';
 import { costingEdits, editPosition, newLayersByProduct, replayCostingEdit } from './syncCostingEdits.js';
@@ -15,10 +16,22 @@ const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits)
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
 const remaining = (layer) => [round(layer.remaining_qty, 4), round(layer.remaining_value, 2)];
 
-/** The journal entry a layer posted, in a comparable form: its state, journal, date, amounts and taxes. */
-function entryOf(db, moveId) {
+const filled = (value) => value != null && value !== '' && !(Array.isArray(value) && !value.length);
+
+/** Every stored value of a record, without the ids and numbers the client and the server give out separately. */
+const contentOf = (rec, skip) => Object.entries(rec).filter(([key, value]) => !skip.includes(key) && filled(value)).sort(([a], [b]) => (a < b ? -1 : 1));
+
+/** A whole journal entry: what a user without access to entries sends must be exactly what the server books. */
+function fullEntryOf(move) {
+  const { line_ids = [], ...header } = cleanRecord('account.move', move);
+  return [contentOf(header, ['id', 'name']), sortJson(line_ids.map((line) => contentOf(line, ['id', 'line_id'])))];
+}
+
+/** The journal entry a layer posted, in a comparable form: its state, journal, date, amounts and taxes, or all of it. */
+function entryOf(db, moveId, full) {
   const move = moveId ? read(db, 'account.move', moveId) : null;
   if (!move) return null;
+  if (full) return fullEntryOf(move);
   const lines = (move.line_ids ?? []).filter((line) => line.debit || line.credit)
     .map((line) => [line.account_id, line.partner_id ?? null, round(line.debit, 2), round(line.credit, 2),
       line.tax_id ?? null, [...(line.tax_ids ?? []), ...(line.tax_tag_ids ?? [])].sort()]);
@@ -26,8 +39,8 @@ function entryOf(db, moveId) {
 }
 
 /** One valuation layer without record ids (a count creates its own transfer), with the entry it posted. */
-const layerOutcome = (db, layer) => [layer.kind === 'adjustment' ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
-  round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id)];
+const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
+  round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id, full)];
 
 /**
  * Everything the validated transfers and costing edits changed in valuation, compared without record ids (the client
@@ -42,7 +55,7 @@ function valuationOutcome(db, base, scope) {
     const prior = before.get(layer.id);
     if (prior) {
       if (scope.products.has(layer.product_id) && JSON.stringify(remaining(prior)) !== JSON.stringify(remaining(layer))) consumed.push([layer.id, ...remaining(layer)]);
-    } else if (inScope(layer, scope)) created.push(layerOutcome(db, layer));
+    } else if (inScope(layer, scope)) created.push(layerOutcome(db, layer, scope.fullEntries));
   }
   return JSON.stringify([sortJson(created), sortJson(consumed)]);
 }
@@ -208,7 +221,7 @@ function missesCompany(replay, original, costed, companies) {
  * Transfers completed, costs edited and counts applied in a synced diff are repeated on the server's own data, seeded with the diff's
  * pricing inputs, in the client's order and on the client's date, and every valuation record the client sent must equal
  * what the server computes. `companies` are the ones the user may open (null: all). Counts are repeated when another of
- * these operations touches their products, or when the user posts no entries themself. Returns the error message, or null, and the journal entries this verified.
+ * these operations touches their products, or when the user posts no entries themself; such a user's entries must match in every field. Returns the error message, or null, and the journal entries this verified.
  */
 export function verifySyncedValuation(original, staged, changed, { companies = null, postsEntries = true } = {}) {
   const done = completedTransfers(original, staged, changed);
@@ -227,7 +240,7 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   if (edits.some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
   const ids = new Set(pickings.map((rec) => rec.id));
   const counted = new Set(counts.map(({ layer }) => layer.product_id));
-  const scope = { pickings: ids, costed, counted, products: new Set([...moved, ...counted]) };
+  const scope = { fullEntries: !postsEntries, pickings: ids, costed, counted, products: new Set([...moved, ...counted]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
   const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);

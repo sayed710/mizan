@@ -278,6 +278,21 @@ test('an Inventory Counts sheet applies through the stock quant with its referen
   assert.throws(() => applyCountSheet(lost, serial.id), /lots and serial numbers/);
 });
 
+test('a count sheet adjusts the only location holding the product, and asks for a count per location when there are several', () => {
+  const { db: base, product, a, b } = setup();
+  const stock = search(base, 'stock.warehouse').find((w) => w.lot_stock_id)?.lot_stock_id;
+  const shelf = b === stock ? a : b;
+  const counted = (db, qty) => {
+    const sheet = startCount(db, { productIds: [product], date });
+    const theoretical_qty = read(db, 'product', product).qty_available;
+    return { db: write(sheet.db, 'stock.inventory.count', sheet.id, { line_ids: [{ product_id: product, theoretical_qty, counted_qty: qty }] }), id: sheet.id };
+  };
+  const one = counted(transfer(base, product, 6, 'incoming', null, shelf), 4);
+  assert.equal(quantAt(applyCountSheet(one.db, one.id), product, shelf).quantity, 4);
+  const two = counted(transfer(one.db, product, 3, 'incoming', null, shelf === a ? b : a), 8);
+  assert.throws(() => applyCountSheet(two.db, two.id), /per location/);
+});
+
 test('a count sheet applied in the second company moves only that company stock', () => {
   const { db: base, product } = setup();
   const company = createCompany(base, { name: 'Branch two' });

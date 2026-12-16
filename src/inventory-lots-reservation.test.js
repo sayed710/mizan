@@ -5,6 +5,8 @@ import { seed } from './seed.js';
 import { create, read, search, write } from './orm.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
 import { reserveDueTransfers } from './models/picking.js';
+import { runScheduledJobs } from './models/scheduler.js';
+import { pickupPicking } from './models/rentalplus.js';
 import { applyDiff, diffDb } from './sync.js';
 
 const run = (db, id, label) => models['stock.picking'].form.buttons.find((b) => b.label === label).run(db, read(db, 'stock.picking', id));
@@ -70,4 +72,31 @@ test('two browsers that number a transfer from the same snapshot end with differ
   const layer = search(merged, 'stock.valuation.layer').find((l) => l.picking_id === b.id);
   assert.equal(layer.reference, name);
   if (layer.move_id) assert.equal(read(merged, 'account.move', layer.move_id).ref, name);
+});
+
+test('a transfer that cannot be reserved does not stop the scheduler from reserving the others', () => {
+  const { db, product, wh } = setup();
+  const bad = deliver(db, wh, product, 1);
+  const good = deliver(bad.db, wh, product, 2);
+  const stocked = receive(good.db, wh, product, 'L1', 5);
+  const broken = { ...stocked, records: { ...stocked.records, 'stock.picking': stocked.records['stock.picking'].map((p) => (p.id === bad.id ? { ...p, move_ids: [{ get product_id() { throw new Error('Broken line'); }, qty: 1 }] } : p)) } };
+  const errors = [];
+  const next = reserveDueTransfers(broken, undefined, (step) => (acc, id) => { try { return step(acc, id); } catch (e) { errors.push(e.message); return acc; } });
+  assert.deepEqual(errors, ['Broken line']);
+  assert.equal(read(next, 'stock.picking', good.id).state, 'ready');
+  assert.equal(read(runScheduledJobs(stocked), 'stock.picking', good.id).state, 'ready');
+});
+
+test('a transfer without a chosen operation type takes the default locations of the one it gets', () => {
+  const { db: base, product, wh } = setup();
+  const db = write(base, 'stock.warehouse', wh.id, { reception_steps: 'two_steps', delivery_steps: 'pick_ship' });
+  const at = (res) => { const p = read(res.db, 'stock.picking', res.id); return [p.location_id, p.location_dest_id]; };
+  const move_ids = [{ product_id: product, qty: 1 }];
+  const ends = (id) => { const t = read(db, 'stock.picking.type', id); return [t.default_location_src_id, t.default_location_dest_id]; };
+  assert.deepEqual(at(create(db, 'stock.picking', { picking_type: 'incoming', move_ids })), ends(wh.in_type_id));
+  assert.deepEqual(at(create(db, 'stock.picking', { picking_type: 'outgoing', move_ids })), ends(wh.out_type_id));
+  assert.deepEqual(at(create(db, 'stock.picking', { picking_type: 'outgoing', location_id: wh.lot_stock_id, move_ids })), [wh.lot_stock_id, ends(wh.out_type_id)[1]]);
+  const rental = create(db, 'sale.rental', { partner_id: 2, product_id: product, qty: 1, pickup_date: '2026-12-01', return_date: '2026-12-02' });
+  const rented = pickupPicking(rental.db, { id: rental.id });
+  assert.equal(read(rented, 'stock.picking', read(rented, 'sale.rental', rental.id).pickup_picking_id).location_id, wh.lot_stock_id, 'rentals have no pick step');
 });

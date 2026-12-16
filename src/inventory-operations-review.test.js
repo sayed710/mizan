@@ -107,7 +107,7 @@ test('Finding 2: validatePicking and Validate buttons honor create_backorder alw
 
   // Untyped transfer behaves as 'ask'.
   const untyped = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'ready', move_ids: [{ product_id: p.id, qty: 4, quantity: 1 }] });
-  const cleared = { ...untyped.db, records: { ...untyped.db.records, 'stock.picking': untyped.db.records['stock.picking'].map((x) => (x.id === untyped.id ? { ...x, picking_type_id: null } : x)), 'stock.picking.type': [] } };
+  const cleared = { ...untyped.db, records: { ...untyped.db.records, 'stock.picking': untyped.db.records['stock.picking'].map((x) => (x.id === untyped.id ? { ...x, picking_type_id: null, location_id: null } : x)), 'stock.picking.type': [] } };
   let asked = 0;
   globalThis.confirm = () => { asked += 1; return false; };
   try {

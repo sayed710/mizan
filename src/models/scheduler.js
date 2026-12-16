@@ -63,7 +63,7 @@ export function runScheduledJobs(db, at = today(), { onError = () => {}, deliver
     ['subscriptions', tolerant(subscriptionJobs)],
     ['maintenance', schedulePreventive],
     ['inventory', (db, at) => replenish(db, at)],
-    ['inventory', (db, at) => reserveDueTransfers(db, at)],
+    ['inventory', (db, at) => reserveDueTransfers(db, at, tolerant)],
     // Sent reminders are saved at once (commitFollowUps returns the db to continue from), so a later failing job
     // or conflict cannot leave an already-emailed follow-up eligible again (Qodo 11).
     ['accounting', (db, at) => {
