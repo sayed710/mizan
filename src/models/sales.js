@@ -970,7 +970,7 @@ export const salesModels = {
         {
           label: 'Revalue', when: (r) => r.type === 'goods' && Number(r.qty_available) > 0,
           ask: [{ label: 'New unit cost', type: 'number', default: (r) => String(r.cost ?? 0) }],
-          // A FIFO product keeps its layers on a cost edit, so its stock is revalued here; otherwise this is a cost edit.
+          // FIFO stock valued before the product cost followed it can differ from quantity times that cost: revalue it directly.
           run: (db, r, [cost]) => ({ db: costMethod(db, r.id) === 'fifo' ? revalue(db, r.id, cost) : write(db, 'product', r.id, { cost }) }),
         },
         { label: 'Generate Variants', when: (r) => !r.variant_of && (r.attribute_line_ids?.length || parseAttributes(r.attributes).length), run: (db, r) => ({ db: generateVariants(db, r) }) },

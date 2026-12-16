@@ -147,8 +147,9 @@ test('POS sale/refund restore original FIFO cost despite a changed current cost 
   const changed = write(sale.db, 'product', f.id, { cost: 99 });
   const refund = refundOrder(changed, read(changed, 'pos.order', sale.id));
   assert.equal(qty(refund.db, f.id), 4);
-  assert.equal(delta(before, refund.db, '500000'), 0);
-  assert.equal(delta(before, refund.db, '110100'), 0);
+  // The cost edit revalued the unit left from 20 to 99; the refund itself reverses exactly the 40 sold.
+  assert.equal(delta(changed, refund.db, '500000'), -40);
+  assert.equal(delta(changed, refund.db, '110100'), 40);
   assert.equal(delta(changed, refund.db, '110200'), 0);
   const session = search(refund.db, 'pos.session').find((s) => s.state === 'opened');
   assert.equal(sessionTotals(refund.db, session).cash, 0);

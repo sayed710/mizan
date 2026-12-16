@@ -304,7 +304,7 @@ test('COGS lines cannot be added to drafts or changed after posting', () => {
 
 test('delivery and posting in one diff derive COGS from staged valuation', () => {
   const f = postingFixture();
-  let draft = write(f.db, 'product', f.product, { cost: 25 });
+  let draft = receive(f.db, f.product, 4, 20);
   draft = run(draft, 'sale.order', f.sale, 'Create Invoice');
   const invoice = search(draft, 'account.move').find((move) => move.sale_id === f.sale);
   let next = run(draft, 'stock.picking', f.pick, 'Validate');
@@ -315,14 +315,14 @@ test('delivery and posting in one diff derive COGS from staged valuation', () =>
 
 test('a same-diff later delivery preserves posting-time cost and rejects tampering', () => {
   const f = postingFixture();
-  let draft = write(f.db, 'product', f.product, { cost: 25 });
+  let draft = receive(f.db, f.product, 4, 20);
   draft = run(draft, 'sale.order', f.sale, 'Create Invoice');
   const invoice = search(draft, 'account.move').find((move) => move.sale_id === f.sale);
   let next = postMove(draft, invoice.id);
-  assert.equal(read(next, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense').debit, 100);
+  assert.equal(read(next, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense').debit, 60);
   next = run(next, 'stock.picking', f.pick, 'Validate');
   const synced = applyDiff(draft, diffDb(draft, next));
-  assert.equal(read(synced, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense').debit, 100);
+  assert.equal(read(synced, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense').debit, 60);
   const tampered = structuredClone(next);
   const items = tampered.records['account.move'].find((move) => move.id === invoice.id).line_ids;
   items.find((line) => line.cogs_role === 'expense').debit += 1;

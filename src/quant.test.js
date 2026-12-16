@@ -18,8 +18,8 @@ function setup(tracking = 'none') {
   const b = create(a.db, 'stock.location', { name: 'Quant B' });
   return { db: b.db, product: p.id, a: a.id, b: b.id };
 }
-function transfer(db, product, qty, type, source, dest, lot_name = '') {
-  const p = create(db, 'stock.picking', { picking_type: type, state: 'ready', location_id: source, location_dest_id: dest, move_ids: [{ product_id: product, qty, lot_name }] });
+function transfer(db, product, qty, type, source, dest, lot_name = '', priced = {}) {
+  const p = create(db, 'stock.picking', { picking_type: type, state: 'ready', location_id: source, location_dest_id: dest, move_ids: [{ product_id: product, qty, lot_name, ...priced }] });
   return models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(p.db, read(p.db, 'stock.picking', p.id)).db;
 }
 const quants = (db, product) => search(db, 'stock.quant').filter((q) => q.product_id === product);
@@ -233,8 +233,7 @@ test('FIFO counts consume receipt costs and isolate another lot at the same loca
   const { db: base, product, a } = setup('lot');
   let db = write(base, 'product', product, { cost_method: 'fifo' });
   db = transfer(db, product, 4, 'incoming', null, a, 'A');
-  db = write(db, 'product', product, { cost: 20 });
-  db = transfer(db, product, 4, 'incoming', null, a, 'B');
+  db = transfer(db, product, 4, 'incoming', null, a, 'B', { unit_cost: 20 });
   const qa = quants(db, product).find((q) => read(db, 'stock.lot', q.lot_id)?.name === 'A');
   const qb = quants(db, product).find((q) => read(db, 'stock.lot', q.lot_id)?.name === 'B');
   db = applyInventory(write(db, 'stock.quant', qa.id, { inventory_quantity: 1 }), [qa.id], { date });

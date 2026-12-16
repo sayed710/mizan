@@ -47,12 +47,42 @@ test('editing the cost of a standard-cost product revalues the stock, and receip
   assert.equal(remaining(db, p.id), 150);
 });
 
-test('a FIFO product keeps its layer values when its cost is edited (Odoo skips FIFO)', () => {
+// Measured on a running Odoo 20 (2026-12-16): [cost, quantity, value] after each step.
+test('a FIFO product costs its value per unit, and editing its cost revalues what is on hand', () => {
   const p = goods(seed(), { cost_method: 'fifo' });
-  let db = receive(p.db, p.id, 3, 10);
-  db = write(db, 'product', p.id, { cost: 40 });
-  assert.equal(revaluations(db, p.id).length, 0);
-  assert.equal(remaining(db, p.id), 30);
+  let db = p.db;
+  const step = (change, cost, qty, value) => {
+    db = change(db);
+    assert.ok(Math.abs(read(db, 'product', p.id).cost - cost) < 1e-9, `cost ${read(db, 'product', p.id).cost}, expected ${cost}`);
+    assert.deepEqual([read(db, 'product', p.id).qty_available, remaining(db, p.id)], [qty, value]);
+  };
+  step((d) => receive(d, p.id, 10, 10), 10, 10, 100);
+  step((d) => receive(d, p.id, 10, 20), 15, 20, 300);
+  step((d) => write(d, 'product', p.id, { cost: 40 }), 40, 20, 800);
+  step((d) => deliver(d, p.id, 4).db, 40, 16, 640);
+  step((d) => receive(d, p.id, 5, 10), 690 / 21, 21, 690);
+  step((d) => deliver(d, p.id, 16).db, 10, 5, 50);
+  step((d) => deliver(d, p.id, 2).db, 10, 3, 30);
+});
+
+test('a FIFO product with nothing left keeps the cost of its last receipt', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  let db = receive(receive(p.db, p.id, 10, 10), p.id, 10, 20);
+  db = deliver(db, p.id, 4).db;
+  assert.equal(read(db, 'product', p.id).cost, 16.25);
+  db = deliver(db, p.id, 16).db;
+  assert.deepEqual([read(db, 'product', p.id).cost, remaining(db, p.id)], [20, 0]);
+  assert.equal(read(receive(db, p.id, 5, 30), 'product', p.id).cost, 30);
+});
+
+test('a FIFO cost edit between movements syncs, and is refused without its revaluation', () => {
+  const p = goods(seed(), { cost_method: 'fifo' });
+  const base = receive(receive(p.db, p.id, 10, 10), p.id, 10, 20);
+  const edited = write(base, 'product', p.id, { cost: 40 });
+  const synced = applyDiff(base, diffDb(base, edited), { isAdmin: true, author: 'Admin' });
+  assert.equal(remaining(synced, p.id), 800);
+  const bare = { ...base, records: { ...base.records, product: edited.records.product } };
+  assert.throws(() => applyDiff(base, diffDb(base, bare), { isAdmin: true, author: 'Admin' }), /does not match/);
 });
 
 test('a cost edit without stock, or with the same cost, changes no valuation', () => {

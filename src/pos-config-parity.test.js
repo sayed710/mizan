@@ -761,11 +761,11 @@ test('return cancellation preserves differently valued stock and rejects consume
     const receipt = read(returned.db, 'stock.valuation.layer', order.return_layers[0].layer_id);
     assert.equal(receipt.value, 40);
     const reversed = refundOrder(returned.db, order);
-    // Editing an average cost revalues the unit on hand to 20 (Odoo _change_standard_price); FIFO keeps its layers.
+    // Editing the cost revalues the unit on hand to 20 under either method (Odoo _change_standard_price).
     const ls = search(reversed.db, 'stock.valuation.layer').filter((l) => l.product_id === prod.id && l.kind !== 'revaluation');
     assert.deepEqual(ls.map((l) => [l.quantity, l.value]), [[1, 10], [2, 40], [-2, -40]]);
     assert.equal(ls.reduce((s, l) => s + l.remaining_qty, 0), 1);
-    assert.equal(ls.reduce((s, l) => s + l.remaining_value, 0), method === 'average' ? 20 : 10);
+    assert.equal(ls.reduce((s, l) => s + l.remaining_value, 0), 20);
     const originalMove = read(reversed.db, 'account.move', receipt.move_id);
     const reverseMove = read(reversed.db, 'account.move', ls[2].move_id);
     assert.deepEqual(reverseMove.line_ids.map((l) => [l.account_id, l.debit, l.credit]), originalMove.line_ids.map((l) => [l.account_id, l.credit, l.debit]));
