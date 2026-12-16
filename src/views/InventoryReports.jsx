@@ -148,8 +148,8 @@ function MoveRow({ row, showContact }) {
       <td><a href={href}>{row.reference}</a></td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
       <td>{row.lotName}</td>
-      <td>{row.fromLocationName}</td>
-      <td>{row.toLocationName}</td>
+      <td>{t(row.fromLocationName)}</td>
+      <td>{t(row.toLocationName)}</td>
       {showContact && <td>{row.partnerName}</td>}
       <td className="num qty">{fmtQty(row.qty)}</td>
       <td>{row.uomName}</td>

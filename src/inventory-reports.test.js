@@ -247,6 +247,9 @@ test('Partial delivery with backorder, return, cancelled transfer', () => {
   // Done moves (newest first) shows 4 (12-11) then 10 (12-01); To Do moves shows 6
   assert.deepEqual(movesHistory(db, { statuses: ['done'] }).filter((m) => m.productId === prod.id).map((m) => m.qty), [4, 10]);
   assert.deepEqual(movesHistory(db, { statuses: ['todo'] }).filter((m) => m.productId === prod.id).map((m) => m.qty), [6]);
+  // A transfer without a partner location still names the side the goods come from or go to.
+  const bare = { ...db, records: { ...db.records, 'stock.picking': db.records['stock.picking'].map((p) => ({ ...p, ...(p.picking_type === 'incoming' ? { location_id: null } : { location_dest_id: null }) })) } };
+  assert.deepEqual(movesHistory(bare, { statuses: ['done'] }).filter((m) => m.productId === prod.id).map((m) => [m.fromLocationName === 'Vendors', m.toLocationName === 'Customers']), [[false, true], [true, false]]);
 
   // Return 2 from the done delivery
   const ret = returnPicking(db, read(db, 'stock.picking', del.id));
