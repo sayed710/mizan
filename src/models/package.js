@@ -2,7 +2,7 @@ import { create, getActiveCompany, read } from '../orm.js';
 import { pad } from './common.js';
 import { moveQuantStock, transferQuants } from './quant.js';
 import { arrivalOrder } from './location-strategy.js';
-import { validatePicking } from './picking.js';
+import { arrivedWith, heldQty, reserveArrivals, validatePicking } from './picking.js';
 
 const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
 
@@ -145,9 +145,9 @@ export function reservedTransferForPackage(db, pkg) {
   const company = pkg.company_id ?? 1;
   return (db.records['stock.picking'] ?? []).find((p) => (
     (p.company_id ?? 1) === company
-    && p.state === 'ready'
     && ['outgoing', 'internal'].includes(p.picking_type)
-    && (p.move_ids ?? []).some((m) => m.package_id === pkg.id)
+    && ['waiting', 'ready'].includes(p.state)
+    && (p.move_ids ?? []).some((m) => m.package_id === pkg.id && heldQty(p, m) > 0)
   )) ?? null;
 }
 
@@ -211,9 +211,10 @@ export function movePackage(db, pkg, locationDestId) {
     move_ids,
   });
   const picking = read(created.db, 'stock.picking', created.id);
-  return validatePicking(created.db, picking, {
+  const { db: moved } = validatePicking(created.db, picking, {
     apply: (d, p) => transferQuants(d, p),
-  }).db;
+  });
+  return reserveArrivals(moved, company, arrivedWith(picking, move_ids));
 }
 
 const movePackageWizard = (db, pkg) => {

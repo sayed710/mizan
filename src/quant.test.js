@@ -151,7 +151,7 @@ test('unlocated multi-line picking reserves once across default-location quants'
   let competing;
   ({ db, id: competing } = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: product, qty: 2 }] }));
   db = todo.run(db, read(db, 'stock.picking', competing)).db;
-  assert.equal(read(db, 'stock.picking', competing).state, 'waiting');
+  assert.deepEqual(read(db, 'stock.picking', competing).move_ids.map((l) => [l.lot_name || null, l.quantity]), [['B', 1], [null, 0]]);
 });
 
 test('migration derives done moves once and preserves unlocated opening quantities and lot identities', () => {
@@ -438,10 +438,9 @@ test('Mark as Todo shares stock between specified and unspecified lot lines', ()
   ({ db, id: picking } = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', location_id: a, move_ids: [{ product_id: product, qty: 5 }, { product_id: product, qty: 5, lot_name: 'A' }] }));
   const todo = models['stock.picking'].form.buttons.find((b) => b.label === 'Mark as Todo');
   db = todo.run(db, read(db, 'stock.picking', picking)).db;
-  assert.equal(read(db, 'stock.picking', picking).state, 'waiting');
-  assert.throws(() => models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', picking)), /not enough free stock/i);
+  assert.deepEqual(read(db, 'stock.picking', picking).move_ids.map((l) => [l.lot_name || null, l.quantity]), [[null, 0], ['A', 5]]);
+  // The goods that arrive go to the line still short of them.
   db = transfer(db, product, 5, 'incoming', null, a, 'B');
-  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Check Availability').run(db, read(db, 'stock.picking', picking)).db;
   assert.equal(read(db, 'stock.picking', picking).state, 'ready');
 });
 

@@ -2,7 +2,7 @@
 // stock.picking (the last definition before it): its Cancel button replaces the plain state write, and Unreserve is new.
 import { read, search, write } from '../orm.js';
 import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchase-receipts.js';
-import { releasePlaces } from './picking.js';
+import { joinHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
@@ -65,6 +65,9 @@ function settleBatches(before, db) {
     }, db);
 }
 
+/** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
+const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some((l) => l.auto_qty)));
+
 /**
  * Odoo's do_unreserve: the reserved stock goes back to free stock and the transfer waits for availability again
  * ("Waiting"), until Check Availability reserves it anew. The lots it held are released with it, so the next reservation
@@ -74,9 +77,11 @@ export function unreservePicking(db, picking) {
   const r = read(db, 'stock.picking', picking.id);
   if (!r) throw new Error('Transfer not found');
   if (r.state === 'done') throw new Error("You cannot unreserve a stock move that has been set to 'Done'.");
-  if (r.state !== 'ready' || !RESERVING.includes(r.picking_type)) return db;
+  if (!holdsStock(r)) return db;
   const picked = (l) => l.quantity != null && l.quantity !== '';
-  const move_ids = releasePlaces((r.move_ids ?? []).map((l) => {
+  const move_ids = releasePlaces((r.move_ids ?? []).map((line) => {
+    const { auto_qty, quantity: _held, ...released } = line;
+    const l = auto_qty ? released : line;
     if (picked(l) || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
     const nextLine = { ...l };
     if (nextLine.lot_name) nextLine.lot_name = '';
@@ -84,7 +89,7 @@ export function unreservePicking(db, picking) {
     if ('result_package_id' in nextLine) nextLine.result_package_id = null;
     return nextLine;
   }));
-  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids });
+  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some((l) => l.auto_qty) ? joinHeld(move_ids) : move_ids });
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;
@@ -104,7 +109,7 @@ export const pickingActionModels = {
       label: 'Cancel', when: (r) => OPEN.includes(r.state), run: (db, r) => ({ db: cancelPicking(db, r) }),
     }));
     const at = buttons.findIndex((b) => b.label === 'Cancel');
-    const unreserve = { label: 'Unreserve', when: (r) => r.state === 'ready' && RESERVING.includes(r.picking_type), run: (db, r) => ({ db: unreservePicking(db, r) }) };
+    const unreserve = { label: 'Unreserve', when: holdsStock, run: (db, r) => ({ db: unreservePicking(db, r) }) };
     const scrap = { label: 'Scrap', when: (r) => ['ready', 'done'].includes(r.state), run: (db, r) => openPickingScrap(db, r) };
     return { ...picking, listActions: [...(picking.listActions ?? []), ...printListActions], form: { ...picking.form, buttons: [...buttons.slice(0, at), unreserve, scrap, ...buttons.slice(at), ...printButtons] } };
   },

@@ -6,6 +6,9 @@ import { cashRound, documentCurrency, roundCurrency } from '../money.js';
 import { mixedDiscountFactor } from './terms.js';
 import { invoiceTaxGroups } from './ledger.js';
 
+/** Odoo's picking_policy / move_type. */
+export const SHIPPING_POLICIES = [['direct', 'As soon as possible, with back orders'], ['one', 'When all products are ready']];
+
 /** Record ids inside a line's tax repartition snapshot rows, so id remaps follow them. */
 const REPARTITION_REFS = { account_id: 'account.account', tag_ids: 'account.account.tag' };
 

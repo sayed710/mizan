@@ -46,10 +46,11 @@ test('unreserving releases the lots, so the next reservation takes whichever are
 test('the scheduler reserves waiting deliveries once stock arrives, except those reserved manually', () => {
   const { db, product, wh } = setup();
   const waiting = deliver(db, wh, product, 2);
-  const stocked = receive(waiting.db, wh, product, 'L1', 2);
-  assert.equal(read(reserveDueTransfers(stocked), 'stock.picking', waiting.id).state, 'ready');
-  const manual = write(stocked, 'stock.picking.type', wh.out_type_id, { reservation_method: 'manual' });
+  assert.equal(read(receive(waiting.db, wh, product, 'L1', 2), 'stock.picking', waiting.id).state, 'ready');
+  const manual = receive(write(waiting.db, 'stock.picking.type', wh.out_type_id, { reservation_method: 'manual' }), wh, product, 'L1', 2);
   assert.equal(read(reserveDueTransfers(manual), 'stock.picking', waiting.id).state, 'waiting');
+  const automatic = write(manual, 'stock.picking.type', wh.out_type_id, { reservation_method: 'at_confirm' });
+  assert.equal(read(reserveDueTransfers(automatic), 'stock.picking', waiting.id).state, 'ready');
 });
 
 test('two browsers that number a transfer from the same snapshot end with different references, layers and entries included', () => {
@@ -78,8 +79,9 @@ test('a transfer that cannot be reserved does not stop the scheduler from reserv
   const { db, product, wh } = setup();
   const bad = deliver(db, wh, product, 1);
   const good = deliver(bad.db, wh, product, 2);
-  const stocked = receive(good.db, wh, product, 'L1', 5);
-  const broken = { ...stocked, records: { ...stocked.records, 'stock.picking': stocked.records['stock.picking'].map((p) => (p.id === bad.id ? { ...p, move_ids: [{ get product_id() { throw new Error('Broken line'); }, qty: 1 }] } : p)) } };
+  const method = (d, reservation_method) => write(d, 'stock.picking.type', wh.out_type_id, { reservation_method });
+  const stocked = method(receive(method(good.db, 'manual'), wh, product, 'L1', 5), 'at_confirm');
+  const broken = { ...stocked, records: { ...stocked.records, 'stock.picking': stocked.records['stock.picking'].map((p) => (p.id === bad.id ? { ...p, move_ids: [{ product_id: product, get qty() { throw new Error('Broken line'); } }] } : p)) } };
   const errors = [];
   const next = reserveDueTransfers(broken, undefined, (step) => (acc, id) => { try { return step(acc, id); } catch (e) { errors.push(e.message); return acc; } });
   assert.deepEqual(errors, ['Broken line']);

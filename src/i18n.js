@@ -5679,6 +5679,7 @@ const ar = {
   'If this is checked only, it will suppose you want to create new Lots/Serial Numbers, so you can provide them in a text field. ': 'إذا حُدد هذا وحده، فسيُفترض أنك تريد إنشاء أرقام دفعات/أرقام تسلسلية جديدة، فتُدخلها في حقل نصي. ',
   'Use Existing Lots/Serial Numbers': 'استخدام أرقام الدفعات/الأرقام التسلسلية الموجودة',
   'If this is checked, you will be able to choose the Lots/Serial Numbers. You can also decide to not put lots in this operation type.  This means it will create stock with no lot or not put a restriction on the lot taken. ': 'إذا حُدد هذا، فستتمكن من اختيار أرقام الدفعات/الأرقام التسلسلية. ويمكنك أيضاً ألا تستخدم الدفعات في هذا النوع من العمليات، فيُنشأ مخزون بلا دفعة أو لا يُقيَّد بالدفعة المأخوذة. ',
+  'Shipping Policy': 'سياسة الشحن', 'As soon as possible, with back orders': 'في أقرب وقت، مع طلبات متأخرة', 'When all products are ready': 'عندما تكون جميع المنتجات جاهزة',
   'Reservation Method': 'طريقة الحجز', 'At Confirmation': 'عند التأكيد', 'Before scheduled date': 'قبل التاريخ المجدول', 'Days when starred': 'الأيام عند التمييز بنجمة',
   'How products in transfers of this operation type should be reserved.': 'كيفية حجز المنتجات في تحويلات هذا النوع من العمليات.',
   'Maximum number of days before scheduled date that products should be reserved.': 'أقصى عدد من الأيام قبل التاريخ المجدول تُحجز فيه المنتجات.',

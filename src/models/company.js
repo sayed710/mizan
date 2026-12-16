@@ -3,7 +3,7 @@ import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, 
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
-import { companyRoundingMethod, today, validDate } from './common.js';
+import { SHIPPING_POLICIES, companyRoundingMethod, today, validDate } from './common.js';
 import { companyCurrencyRecord, documentCurrency } from '../money.js';
 import { ensureReturnTypes } from './taxreturn.js';
 import { ensureStatementReports } from './statementReports.js';
@@ -345,7 +345,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'stock_move_email_validation', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -792,6 +792,12 @@ function legacyDeferredFieldPatch(after, vals = {}) {
 /** Sync legacy shared deferred fields, localization packages, and tax return types after writing `res.company`. */
 function onCompanyWrite(db, after, before, vals) {
   let next = db;
+  // The company's policy is the one of its operation types (a type can still be set apart afterwards).
+  if (vals?.picking_policy && vals.picking_policy !== before?.picking_policy) {
+    for (const type of next.records['stock.picking.type'] ?? []) {
+      if ((type.company_id ?? 1) === after.id && type.move_type !== vals.picking_policy) next = write(next, 'stock.picking.type', type.id, { move_type: vals.picking_policy });
+    }
+  }
   if (after.anglo_saxon_accounting && (!before?.anglo_saxon_accounting || after.account_stock_output_id !== before?.account_stock_output_id)) {
     for (const id of deliveredInterimAccountIds(next.records, after)) {
       const account = record(next, 'account.account', id);
@@ -1090,6 +1096,7 @@ export const companyModels = {
       horizon_days: { type: 'integer', label: 'Replenishment Horizon (Days)' }, // unset: 365
       days_to_purchase: { type: 'integer', label: 'Days to Purchase' },
       stock_move_email_validation: { type: 'boolean', label: 'Confirmation Email', default: false },
+      picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, default: 'direct' },
       scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => scrapLocationId(db, c.id) },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
       domestic_fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Domestic Fiscal Position' },
