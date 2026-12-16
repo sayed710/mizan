@@ -35,7 +35,8 @@ function Address({ label, partner }) {
     <address>
       {label && <div className="muted">{t(label)}</div>}
       <b>{partner.name}</b>
-      {[...addressLines(partner, t('Tax ID')), partner.phone].filter(Boolean).map((line, i) => <div key={`${i}-${line}`}>{line}</div>)}
+      {addressLines(partner, t('Tax ID')).map((line, i) => <div key={`${i}-${line}`}>{line}</div>)}
+      {partner.phone && <div><bdi dir="ltr">{partner.phone}</bdi></div>}
     </address>
   );
 }
