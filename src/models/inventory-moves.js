@@ -2,7 +2,7 @@
 import { getActiveCompany } from '../orm.js';
 import { dayOf, today } from './common.js';
 import { pastRemoval } from './location-strategy.js';
-import { quantReservationMap } from './picking.js';
+import { heldQty, quantReservationMap } from './picking.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { uomForLegacy } from './uom.js';
@@ -204,8 +204,8 @@ export function groupMovesHistory(rows, groupBy) {
 function reservedProductIds(db, company) {
   const active = new Set();
   for (const p of db.records['stock.picking'] ?? []) {
-    if ((p.company_id ?? 1) !== company || p.state !== 'ready' || !['outgoing', 'internal'].includes(p.picking_type)) continue;
-    for (const l of p.move_ids ?? []) if (l.product_id) active.add(l.product_id);
+    if ((p.company_id ?? 1) !== company || !['waiting', 'ready'].includes(p.state) || !['outgoing', 'internal'].includes(p.picking_type)) continue;
+    for (const l of p.move_ids ?? []) if (l.product_id && heldQty(p, l) > 0) active.add(l.product_id);
   }
   for (const mo of db.records['mrp.production'] ?? []) {
     if ((mo.company_id ?? 1) !== company || !['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available') continue;

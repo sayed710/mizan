@@ -4,13 +4,14 @@ import { today } from './common.js';
 import { pastRemoval } from './location-strategy.js';
 import { lotExpiryModels } from './lot-expiry.js';
 import { componentMoves } from './orderpoint-forecast.js';
-import { quantReservationMap } from './picking.js';
+import { heldQty, quantReservationMap } from './picking.js';
 import { lineDestination } from './putaway.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
 const OPEN_PICKING = new Set(['waiting', 'ready']);
+const RESERVING_TYPES = new Set(['outgoing', 'internal']);
 const OPEN_MO = new Set(['confirmed', 'progress']);
 const QTY_CACHE = new WeakMap();
 
@@ -38,9 +39,9 @@ function unquantedReserved(db, productId, company) {
   const location = defaultStockLocationId(db, company);
   let total = 0;
   for (const p of db.records['stock.picking'] ?? []) {
-    if ((p.company_id ?? 1) !== company || p.state !== 'ready' || !['outgoing', 'internal'].includes(p.picking_type)) continue;
+    if ((p.company_id ?? 1) !== company || !OPEN_PICKING.has(p.state) || !RESERVING_TYPES.has(p.picking_type)) continue;
     if ((p.location_id ?? location) !== location) continue;
-    for (const m of p.move_ids ?? []) if (m.product_id === productId) total += Number(m.qty) || 0;
+    for (const m of p.move_ids ?? []) if (m.product_id === productId) total += heldQty(p, m);
   }
   for (const mo of db.records['mrp.production'] ?? []) {
     if ((mo.company_id ?? 1) !== company || !OPEN_MO.has(mo.state) || mo.components_availability !== 'available') continue;
@@ -54,11 +55,11 @@ function accumulatePickingQuantities(db, company, internalLocIds, products, stat
     if ((p.company_id ?? 1) !== company) continue;
     const isDraft = p.state === 'draft';
     if (!isDraft && !OPEN_PICKING.has(p.state)) continue;
-    const isRes = p.state === 'ready' && ['outgoing', 'internal'].includes(p.picking_type);
+    const isRes = !isDraft && RESERVING_TYPES.has(p.picking_type);
     for (const m of p.move_ids ?? []) {
       const prod = products.get(m.product_id);
       if (!prod || prod.type !== 'goods') continue;
-      if (isRes) reservingProds.add(prod.id);
+      if (isRes && heldQty(p, m) > 0) reservingProds.add(prod.id);
       const sign = boundarySign(p, m, internalLocIds);
       if (!sign) continue;
       addEntry(stats, prod.id, sign > 0 ? (isDraft ? 'draftIncoming' : 'incoming') : (isDraft ? 'draftOutgoing' : 'outgoing'), Number(m.qty) || 0);
@@ -174,18 +175,29 @@ export function productQuantities(db, productId, options = {}) {
   return res;
 }
 
-function isChainReserved(picking, pickingById) {
-  if (picking.state === 'ready') return true;
-  let cur = picking;
-  const seen = new Set([cur.id]);
-  while (cur?.move_orig_picking_id && !seen.has(cur.move_orig_picking_id)) {
-    seen.add(cur.move_orig_picking_id);
-    const prev = pickingById.get(cur.move_orig_picking_id);
-    if (!prev || prev.state === 'cancel' || prev.state === 'done') return false;
-    if (prev.state === 'ready') return true;
-    cur = prev;
+/** The earlier open step that holds the goods of a later one, if any. */
+function holdingStep(picking, pickingById, productId) {
+  const seen = new Set([picking.id]);
+  for (let id = picking.move_orig_picking_id; id && !seen.has(id);) {
+    seen.add(id);
+    const step = pickingById.get(id);
+    if (!step || !OPEN_PICKING.has(step.state)) return null;
+    if ((step.move_ids ?? []).some((m) => m.product_id === productId && heldQty(step, m) > EPS)) return step;
+    id = step.move_orig_picking_id;
   }
-  return false;
+  return null;
+}
+
+/** What each demand line of a transfer has reserved: its own, or its share of what an earlier step holds for it. */
+function reservedPerLine(picking, pickingById, productId) {
+  const step = RESERVING_TYPES.has(picking.picking_type) ? holdingStep(picking, pickingById, productId) : null;
+  let held = step ? step.move_ids.filter((m) => m.product_id === productId).reduce((sum, m) => sum + heldQty(step, m), 0) : 0;
+  return (line) => {
+    if (!step) return RESERVING_TYPES.has(picking.picking_type) ? heldQty(picking, line) : 0;
+    const take = Math.min(held, Number(line.qty) || 0);
+    held -= take;
+    return take;
+  };
 }
 
 function collectPickingFlows(db, productId, company, internalLocIds, demands, supplies) {
@@ -194,14 +206,14 @@ function collectPickingFlows(db, productId, company, internalLocIds, demands, su
   const poSaleById = new Map((db.records['purchase.order'] ?? []).map((po) => [po.id, po.sale_id ?? null]));
   for (const p of companyPickings) {
     if (!OPEN_PICKING.has(p.state)) continue;
-    const reserved = isChainReserved(p, pickingById);
+    const reservedOf = reservedPerLine(p, pickingById, productId);
     const docName = p.name || p.origin || `#${p.id}`;
     (p.move_ids ?? []).forEach((m, lineIndex) => {
       const sign = m.product_id === productId ? boundarySign(p, m, internalLocIds) : 0;
       const qty = Number(m.qty) || 0;
       if (!sign || qty <= EPS) return;
       const base = { kind: 'picking', id: p.id, lineIndex, docName, docHref: `#/inventory/transfers/${p.id}`, qty, so_line: Number.isInteger(m.so_line) ? m.so_line : null };
-      if (sign < 0) demands.push({ ...base, priority: Number(p.priority) || 0, date: p.scheduled_date || m.date || '', reserved: reserved ? qty : 0, sale_id: p.sale_id ?? null });
+      if (sign < 0) demands.push({ ...base, priority: Number(p.priority) || 0, date: p.scheduled_date || m.date || '', reserved: reservedOf(m), sale_id: p.sale_id ?? null });
       else supplies.push({ ...base, date: m.date || p.scheduled_date || '', remaining: qty, sale_id: p.sale_id ?? (p.purchase_id ? poSaleById.get(p.purchase_id) ?? null : null) });
     });
   }

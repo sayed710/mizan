@@ -125,11 +125,9 @@ test('MEASURED product quantities and Forecasted report lines (2026-12-16)', () 
   assert.equal(rec.outgoing_qty, 18);
   assert.equal(rec.virtual_available, -3);
 
-  // When delivery 6 is also reserved (ready) -> free_qty is 0 (MEASURED free 0)
-  const allReserved = run(db, 'stock.picking', d3.id, 'Check Availability').db;
-  assert.equal(read(allReserved, 'product', prod.id).free_qty, 0);
+  assert.equal(rec.free_qty, 0);
 
-  // Forecasted Report lines in exact MEASURED order when d1=ready(4), d2=waiting(8), d3=waiting(6):
+  // Forecasted Report lines in exact MEASURED order: d1 holds 4, d2 holds 6 of 8, d3 nothing:
   const report = forecastReport(db, prod.id, { asOf: ref });
   assert.equal(report.header.onHand, 10);
   assert.equal(report.header.incoming, 5);
@@ -141,7 +139,7 @@ test('MEASURED product quantities and Forecasted report lines (2026-12-16)', () 
     report.lines.map((l) => [l.usedById, l.replenishment, l.qty, l.late]),
     [
       [d1.id, 'Reserved from stock', 4, false],
-      [d2.id, 'Inventory On Hand', 6, false],
+      [d2.id, 'Reserved from stock', 6, false],
       [d2.id, read(db, 'stock.picking', r2.id).name, 2, false],
       [d3.id, read(db, 'stock.picking', r2.id).name, 3, false],
       [d3.id, 'Not Available', 3, false],
@@ -394,6 +392,10 @@ test('Two- and three-step receipt and delivery counted once', () => {
   assert.equal(q.incoming, 5);
   assert.equal(q.outgoing, 4);
   assert.equal(q.forecasted, 11);
+  // A pick step that found only part of its demand reserves that part of the Ship demand.
+  const short = createOrderTransfers(db, { type: 'outgoing', warehouse_id: w.id, origin: 'SO-SHORT', lines: [{ product_id: prod.id, qty: 9 }] });
+  const ship = search(short, 'stock.picking').find((p) => p.origin === 'SO-SHORT' && p.picking_type === 'outgoing');
+  assert.deepEqual(forecastReport(short, prod.id).lines.filter((l) => l.usedById === ship.id).map((l) => [l.kind, l.qty]), [['reserved', 6], ['supply', 3]]);
   // Pick step is ready -> reserved from stock on the 3-step Ship demand
   const f = forecastReport(db, prod.id);
   assert.equal(f.lines.find((l) => l.usedBy)?.replenishment, 'Reserved from stock');
