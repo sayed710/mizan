@@ -235,7 +235,11 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
     const step = suffix[0];
     // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
-    const move_ids = done.map(({ quantity: _done, ...l }) => ownDate(step, l));
+    const carryPackage = ({ quantity: _done, package_id: _pkg, result_package_id: resPkg, ...l }) => ({
+      ...l,
+      ...(resPkg ? { package_id: resPkg, result_package_id: resPkg } : {}),
+    });
+    const move_ids = done.map((l) => ownDate(step, carryPackage(l)));
     const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
     const stepMethod = effectivePickingType(next, step)?.reservation_method ?? 'at_confirm';
     const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';

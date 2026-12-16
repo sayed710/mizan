@@ -7,7 +7,7 @@ import { appraisalAnalysis, goalProgress } from './appraisalplus.js';
 import { pendingFor } from './approvalsplus.js';
 import { workedDaysForPayslip } from './attendanceplus.js';
 import { stepStats } from './automation.js';
-import { packageContents } from './batch.js';
+import { packageContents } from './package.js';
 import { matchBill } from './billcontrol.js';
 import { overdueRequests } from './documentsplus.js';
 import { eventDashboard } from './eventsplus.js';

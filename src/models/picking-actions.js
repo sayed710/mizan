@@ -75,7 +75,14 @@ export function unreservePicking(db, picking) {
   if (r.state === 'done') throw new Error("You cannot unreserve a stock move that has been set to 'Done'.");
   if (r.state !== 'ready' || !RESERVING.includes(r.picking_type)) return db;
   const picked = (l) => l.quantity != null && l.quantity !== '';
-  const move_ids = (r.move_ids ?? []).map((l) => (l.lot_name && !picked(l) ? { ...l, lot_name: '' } : l));
+  const move_ids = (r.move_ids ?? []).map((l) => {
+    if (picked(l) || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
+    const nextLine = { ...l };
+    if (nextLine.lot_name) nextLine.lot_name = '';
+    if ('package_id' in nextLine) nextLine.package_id = null;
+    if ('result_package_id' in nextLine) nextLine.result_package_id = null;
+    return nextLine;
+  });
   return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids });
 }
 

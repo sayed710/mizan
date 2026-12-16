@@ -1,5 +1,5 @@
 import { create, read, search, write } from '../orm.js';
-import { nextName, pad, today } from './common.js';
+import { nextName, today } from './common.js';
 import { models } from '../registry.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
 import { countryIdFor } from './country.js';
@@ -232,18 +232,6 @@ export function autoBatchPicking(db, picking) {
   }).db;
 }
 
-/** Return merged [{ product_id, qty }] contents for a package. */
-export function packageContents(db, packageId) {
-  const pkg = read(db, 'stock.quant.package', packageId);
-  if (!pkg) throw new Error(`Package ${packageId} not found`);
-  const totals = new Map();
-  for (const line of pkg.content || []) {
-    if (!line.product_id) continue;
-    totals.set(line.product_id, (totals.get(line.product_id) || 0) + (Number(line.qty) || 0));
-  }
-  return Array.from(totals, ([product_id, qty]) => ({ product_id, qty }));
-}
-
 export const batchModels = {
   'stock.picking.batch': {
     label: 'Batch Transfers',
@@ -346,48 +334,6 @@ export const batchModels = {
       title: 'name',
       groups: [['user_id', 'user', 'picking_type_id'], ['scheduled_date', 'company_id']],
       tabs: [{ label: 'Transfers', fields: ['picking_lines'] }],
-      chatter: true,
-    },
-  },
-  'stock.quant.package': {
-    label: 'Packages',
-    fields: {
-      name: { type: 'char', label: 'Package Reference', required: true },
-      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route' },
-      package_type: {
-        type: 'selection',
-        label: 'Package Type',
-        options: [
-          ['box', 'Box'],
-          ['pallet', 'Pallet'],
-          ['crate', 'Crate'],
-        ],
-      },
-      weight: { type: 'float', label: 'Weight (kg)' },
-      picking_id: { type: 'many2one', relation: 'stock.picking', label: 'Transfer' },
-      content: {
-        type: 'one2many',
-        label: 'Content',
-        fields: {
-          product_id: { type: 'many2one', relation: 'product', label: 'Product' },
-          qty: { type: 'float', label: 'Quantity' },
-        },
-        newLine: () => ({ product_id: null, qty: 1 }),
-      },
-    },
-    defaults: (id) => ({
-      name: `PACK${pad(id, 7)}`,
-      package_type: 'box',
-      weight: 0,
-      picking_id: null,
-      content: [],
-    }),
-    kanban: { title: 'name', lines: ['package_type', 'weight'], badge: 'package_type' },
-    list: ['name', 'package_type', 'picking_id', 'weight'],
-    form: {
-      title: 'name',
-      groups: [['package_type', 'weight', 'route_id'], ['picking_id']],
-      tabs: [{ label: 'Content', fields: ['content'] }],
       chatter: true,
     },
   },

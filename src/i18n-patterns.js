@@ -318,6 +318,9 @@ const patterns = {
   'Cannot add done transfer(s) to a batch: {1}': 'لا يمكن إضافة تحويلات مكتملة إلى دفعة: {1}',
   'Cannot add cancelled transfer(s) to a batch: {1}': 'لا يمكن إضافة تحويلات ملغاة إلى دفعة: {1}',
   'Transfer(s) already in a batch: {1}': 'تحويلات موجودة بالفعل في دفعة: {1}',
+  'Package {1} has reserved stock for transfer {2}': 'الطرد {1} لديه مخزون محجوز للتحويل {2}',
+  'Package {1} cannot have stock in two locations at once': 'لا يمكن أن يحتوي الطرد {1} على مخزون في موقعين في آنٍ واحد',
+  'Overweight: {1} kg exceeds max weight {2} kg': 'وزن زائد: {1} كجم يتجاوز الحد الأقصى للوزن {2} كجم',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
