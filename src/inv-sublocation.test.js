@@ -8,6 +8,8 @@ import { seed } from './seed.js';
 import { createOrderTransfers, ensureMainWarehouse } from './models/warehouse.js';
 import { freeQty, quantReservationMap, reservePicking, returnPicking } from './models/picking.js';
 import { moveQuantStock } from './models/quant.js';
+import { valuationProductLayers } from './models/valuation.js';
+import { getForecast } from './models/orderpoint-forecast.js';
 import { translate } from './i18n.js';
 import { applyDiff, diffDb } from './sync.js';
 
@@ -215,4 +217,74 @@ test('random receipts, moves, deliveries and returns: nothing is lost and what i
     }
     for (const p of search(db, 'stock.picking').filter((x) => x.state === 'ready' && x.move_ids.some((l) => l.product_id === e.p))) db = validate(db, p.id);
   }
+});
+
+test('a moved part keeps the arrival of the goods it took, not of older goods left on a shelf', () => {
+  const e = env();
+  let { db } = receive(e, e.db, [{ qty: 2, location_dest_id: e.b }]);
+  db = receive(e, db, [{ qty: 2, location_dest_id: e.a }]).db;
+  db = receive(e, db, [{ qty: 2 }]).db;
+  // The newest goods, those of Stock itself, go to A1: they must still leave last.
+  const moved = create(db, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: e.stock, location_dest_id: e.a1, move_ids: [{ product_id: e.p, qty: 2, location_id: e.stock }] });
+  db = validate(moved.db, moved.id);
+  assert.deepEqual(at(db, e.p), { B: 2, A: 2, A1: 2 });
+  const d = transfer(e, db, 6);
+  assert.deepEqual(places(d.db, d.id), [['B', 2], ['A', 2], ['A1', 2]]);
+});
+
+test('a line on Stock leaves the goods of a shelf to the line on that shelf', () => {
+  const e = env();
+  let { db } = receive(e, e.db, [{ qty: 3, location_dest_id: e.a }]);
+  db = receive(e, db, [{ qty: 3, location_dest_id: e.b }]).db;
+  db = receive(e, db, [{ qty: 2 }]).db;
+  const lines = [{ product_id: e.p, qty: 5, location_id: e.stock }, { product_id: e.p, qty: 3, location_id: e.a }];
+  const d = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'ready', location_id: e.stock, location_dest_id: e.outside, move_ids: lines });
+  assert.deepEqual(at(validate(d.db, d.id), e.p), {});
+  const again = reservePicking(d.db, pick(d.db, d.id));
+  assert.deepEqual(places(again, d.id), [['Stock', 2], ['B', 3], ['A', 3]]);
+});
+
+test('a line place is checked when the transfer names none', () => {
+  const e = env();
+  const { db } = receive(e, e.db, [{ qty: 3 }]);
+  const outside = create(db, 'stock.location', { name: 'Elsewhere', usage: 'internal', parent_id: e.wh.view_location_id });
+  const line = (vals) => [{ product_id: e.p, qty: 1, ...vals }];
+  assert.throws(() => create(outside.db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: line({ location_id: outside.id }) }), /Line source must be within the transfer source/);
+  assert.throws(() => create(outside.db, 'stock.picking', { picking_type: 'incoming', state: 'draft', move_ids: line({ location_dest_id: outside.id }) }), /Line destination must be within the transfer destination/);
+  assert.ok(create(outside.db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: line({ location_id: e.a }) }).id);
+});
+
+test('the valuation of one shelf lists the moves of that shelf only', () => {
+  const e = env();
+  const { db } = receive(e, e.db, [{ qty: 4, location_dest_id: e.a }, { qty: 5, location_dest_id: e.b }]);
+  const d = transfer(e, db, 6);
+  const done = validate(d.db, d.id);
+  const shelf = (locationId) => valuationProductLayers(done, e.p, { locationId }).map((l) => l.quantity);
+  assert.deepEqual(shelf(e.a), [4, -4]);
+  assert.deepEqual(shelf(e.b), [5, -2]);
+  assert.deepEqual(shelf(e.stock), [4, 5, -4, -2]);
+  const layer = search(done, 'stock.valuation.layer').find((l) => l.picking_id === d.id);
+  const { id: _id, ...copy } = layer;
+  assert.throws(() => create(done, 'stock.valuation.layer', { ...copy, location_id: e.a1 }), /one the transfer uses/);
+});
+
+test('the forecast of a shelf counts what leaves it', () => {
+  const e = env();
+  const { db } = receive(e, e.db, [{ qty: 4, location_dest_id: e.a }]);
+  const d = transfer(e, db, 3);
+  assert.equal(getForecast(d.db, { product_id: e.p, location_id: e.a, company_id: 1 }), 1);
+  assert.equal(getForecast(d.db, { product_id: e.p, location_id: e.b, company_id: 1 }), 0);
+});
+
+test('a scrap of a receipt starts from a shelf that still holds the goods', () => {
+  const e = env();
+  const r = receive(e, e.db, [{ qty: 4, location_dest_id: e.a }, { qty: 5, location_dest_id: e.b }]);
+  const from = (db) => models['stock.scrap'].createDefaults(db, { picking_id: r.id, product_id: e.p }).location_id;
+  assert.equal(from(r.db), e.a);
+  const first = transfer(e, r.db, 4);
+  const emptied = validate(first.db, first.id);
+  assert.equal(from(emptied), e.b);
+  assert.equal(models['stock.scrap'].onchange({ picking_id: r.id, product_id: e.p }, 'product_id', emptied).location_id, e.b);
+  const rest = transfer(e, emptied, 5);
+  assert.equal(from(validate(rest.db, rest.id)), e.stock);
 });

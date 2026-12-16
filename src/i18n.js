@@ -5901,6 +5901,7 @@ const ar = {
   'Line destination must be within the transfer destination': 'يجب أن تكون وجهة البند ضمن وجهة التحويل',
   'Source location does not exist': 'موقع المصدر غير موجود',
   'Source location must belong to the same company': 'يجب أن ينتمي موقع المصدر إلى نفس الشركة',
+  'The location must be one the transfer uses for this product': 'يجب أن يكون الموقع من المواقع التي يستخدمها التحويل لهذا المنتج',
   'Line source must be within the transfer source': 'يجب أن يكون مصدر البند ضمن مصدر التحويل',
   // Printed inventory documents (StockPrint.jsx).
   'Delivery Note': 'إذن تسليم', 'Goods Receipt Note': 'إذن استلام بضاعة', 'Internal Move': 'نقل داخلي', 'Warehouse Address': 'عنوان المستودع',

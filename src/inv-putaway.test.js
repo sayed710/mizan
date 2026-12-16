@@ -373,3 +373,18 @@ test('multi-destination return removes from both sublocations and Arabic transla
     assert.notEqual(translate(label, 'ar'), label, `Missing Arabic translation for "${label}"`);
   }
 });
+
+test('a line added to a ready receipt: its other lines count once, and the position of the new line does not matter', () => {
+  const e = baseEnv();
+  const cat = create(e.db, 'stock.storage.category', { name: 'Ten', max_weight: 100, product_capacity_ids: [{ product_id: e.prodId, quantity: 10 }] });
+  let db = write(cat.db, 'stock.location', e.c1, { storage_category_id: cat.id });
+  db = create(db, 'stock.putaway.rule', { location_in_id: e.stockId, location_out_id: e.c1, product_id: e.prodId }).db;
+  const r = create(db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_dest_id: e.stockId, move_ids: [{ product_id: e.prodId, qty: 6 }] });
+  const placed = read(r.db, 'stock.picking', r.id).move_ids[0];
+  assert.equal(placed.location_dest_id, e.c1);
+  const dests = (moves) => read(write(r.db, 'stock.picking', r.id, { move_ids: moves }), 'stock.picking', r.id).move_ids.map((m) => m.location_dest_id ?? null);
+  assert.deepEqual(dests([placed, { product_id: e.prodId, qty: 4 }]), [e.c1, e.c1]);
+  assert.deepEqual(dests([{ product_id: e.prodId, qty: 4 }, placed]), [e.c1, e.c1]);
+  assert.deepEqual(dests([{ product_id: e.prodId, qty: 5 }, placed]), [null, e.c1]);
+  assert.deepEqual(dests([{ product_id: e.prodId, qty: 4 }, { ...placed, qty: 5 }]), [e.c1, e.c1]);
+});
