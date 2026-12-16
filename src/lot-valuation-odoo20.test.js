@@ -602,6 +602,9 @@ test('D1-D3: switching lot_valuated on/off, unlotted stock refusal, determinable
   assert.equal(valuationReport(sdb)[std.id].value, 100);
   sdb = write(sdb, 'product', std.id, { lot_valuated: false });
   assert.equal(valuationReport(sdb)[std.id].value, 55);
-  assert.equal(lotByName(sdb, std.id, 'SA').cost, 11);
+  assert.equal(lotByName(sdb, std.id, 'SA').cost, 20); // Odoo keeps the lot's cost while it is not used
+  assertStockLedgerMatch(sdb, std.db, std.id);
+  sdb = write(sdb, 'product', std.id, { lot_valuated: true });
+  assert.equal(valuationReport(sdb)[std.id].value, 100); // and values the lot at it again
   assertStockLedgerMatch(sdb, std.db, std.id);
 });

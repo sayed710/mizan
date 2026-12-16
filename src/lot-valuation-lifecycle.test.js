@@ -24,12 +24,17 @@ function ship(db, product, picking_type, qty, lot_name) {
   const made = create(db, 'stock.picking', { picking_type, state: 'ready', partner_id: search(db, 'res.partner')[0].id, move_ids: [{ product_id: product, qty, lot_name }] });
   return { before: made.db, db: validate(made.db, 'stock.picking', made.id) };
 }
+/** Buy and receive `qty` of one lot at `price`. */
+function buy(db, product, qty, price, lot_name) {
+  const po = create(db, 'purchase.order', { partner_id: search(db, 'res.partner')[0].id, order_line: [{ product_id: product, qty, price_unit: price, tax: 0 }] });
+  const ordered = models['purchase.order'].form.buttons.find((b) => b.label === 'Confirm Order').run(po.db, read(po.db, 'purchase.order', po.id)).db;
+  const receipt = search(ordered, 'stock.picking').find((k) => k.purchase_id === po.id);
+  return validate(write(ordered, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, lot_name })) }), 'stock.picking', receipt.id);
+}
 /** Receive 10 of lot A at 10 and 10 of lot B at 20. */
 function twoLots(vals) {
   const p = tracked(vals);
-  const a = ship(p.db, p.id, 'incoming', 10, 'A').db;
-  const b = ship(write(a, 'product', p.id, { cost: 20 }), p.id, 'incoming', 10, 'B').db;
-  return { id: p.id, db: read(b, 'product', p.id).lot_valuated ? write(b, 'stock.lot', lot(b, p.id, 'A').id, { cost: 10 }) : b };
+  return { id: p.id, db: buy(buy(p.db, p.id, 10, 10, 'A'), p.id, 10, 20, 'B') };
 }
 function assertConsistent(db, product) {
   const all = layers(db, product);
@@ -97,3 +102,32 @@ test('lot valuation is refused while units are out on rent', () => {
   const p = tracked({ lot_valuated: false, qty_rented: 1 });
   assert.throws(() => write(p.db, 'product', p.id, { lot_valuated: true }), /Lot Lamp while units are out on rent/);
 });
+
+// Same steps on Odoo saas~20.1: [quantity, value, lot A value, lot B value] after each one.
+for (const [first, second, expected] of [
+  ['average', 'fifo', [[16, 240, 0, 0], [16, 220, 100, 120], [22, 328, 208, 120], [20, 302, 182, 120], [20, 308, 188, 120], [20, 348, 0, 0], [20, 348, 0, 0], [20, 308, 188, 120]]],
+  ['fifo', 'average', [[16, 260, 0, 0], [16, 220, 100, 120], [22, 328, 208, 120], [20, 308, 188, 120], [20, 302, 182, 120], [20, 316.36, 0, 0], [20, 316.36, 0, 0], [20, 302, 182, 120]]],
+]) {
+  test(`MEASURED: lot valuation switched on, ${first} changed to ${second}, switched off, standard, switched on`, () => {
+    const p = twoLots({ cost_method: first, lot_valuated: false, cost: 10 });
+    const seen = [];
+    const step = (db) => {
+      const all = layers(db, p.id);
+      const worth = (name) => lot(db, p.id, name).total_value;
+      seen.push([read(db, 'product', p.id).qty_available, sum(all, 'value'), worth('A'), worth('B')]);
+      assert.equal(sum(all, 'value'), sum(all, 'remaining_value'));
+      return db;
+    };
+    const edit = (db, vals) => step(write(db, 'product', p.id, vals));
+    let db = step(ship(p.db, p.id, 'outgoing', 4, 'B').db);
+    db = edit(db, { lot_valuated: true });
+    assert.equal(read(db, 'product', p.id).cost, 13.75);
+    db = step(buy(db, p.id, 6, 18, 'A'));
+    db = step(ship(db, p.id, 'outgoing', 2, 'A').db);
+    db = edit(db, { cost_method: second });
+    db = edit(db, { lot_valuated: false });
+    db = edit(db, { cost_method: 'standard' });
+    edit(db, { lot_valuated: true });
+    assert.deepEqual(seen, expected);
+  });
+}

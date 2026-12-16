@@ -359,13 +359,13 @@ function inferLayerLots(db, productId, company, ls) {
 const sumBy = (rows, key) => rows.reduce((sum, row) => sum + row[key], 0);
 
 /**
- * What each lot holds when lot valuation is switched on: at the standard price, from the lot's own moves when every
+ * What each lot holds when lot valuation is switched on: at the lot's standard price, from the lot's own moves when every
  * old layer can be traced to a lot, else its share of the current value by quantity.
  */
 function switchTiers(db, p, company, existing, lots, { method, productCost, total }, ops) {
-  const held = lots.map((lot) => ({ lot_id: lot.id, qty: lotStockQuantity(db, p, company, lot.id) })).filter(({ qty }) => qty > 1e-8);
+  const held = lots.map((lot) => ({ lot_id: lot.id, qty: lotStockQuantity(db, p, company, lot.id), cost: Number(lot.cost) || productCost })).filter(({ qty }) => qty > 1e-8);
   if (!held.length) return [];
-  if (method === 'standard') return held.map((row) => ({ ...row, value: round(row.qty * productCost) }));
+  if (method === 'standard') return held.map((row) => ({ ...row, value: round(row.qty * row.cost) }));
   const inferred = inferLayerLots(db, p.id, company, existing);
   if (!inferred) {
     const shares = allocateCents(total, held.map(({ qty }) => qty));
@@ -393,7 +393,8 @@ export function switchLotValuated(db, before, after, { date = today() } = {}, op
       const owned = ops.ownedQuantity(next, p, company);
       const existing = ops.history(next, after.id, company);
       const lots = (next.records['stock.lot'] ?? []).filter((l) => l.product_id === after.id && (l.company_id ?? 1) === company);
-      for (const lot of lots) next = setLotCost(next, lot.id, productCost);
+      // A lot costed before, in an earlier time under lot valuation, keeps its cost; the others start at the product's.
+      for (const lot of lots) if (!Number(lot.cost)) next = setLotCost(next, lot.id, productCost);
       if (!existing.length) {
         if (owned > 1e-8) next = ops.prepare(next, after.id, date, company);
         continue;
@@ -423,12 +424,6 @@ export function switchLotValuated(db, before, after, { date = today() } = {}, op
   }
 
   // Switching OFF: revalue whole product from its whole history, one revaluation per company.
-  if (method === 'standard') {
-    for (const company of companies) {
-      const lots = (next.records['stock.lot'] ?? []).filter((l) => l.product_id === after.id && (l.company_id ?? 1) === company);
-      for (const lot of lots) next = setLotCost(next, lot.id, productCost);
-    }
-  }
   const activeCompanies = companies.filter((company) => ops.ownedQuantity(next, read(next, 'product', after.id), company) > 1e-8 || ops.history(next, after.id, company).length > 0);
   if (!activeCompanies.length) return next;
   const changes = [];
