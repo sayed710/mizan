@@ -248,6 +248,7 @@ export const orderpointModels = {
       lead_days: {
         type: 'integer',
         label: 'Lead Days',
+        optional: 'show',
         readonly: true,
         compute: (r, db) => computeLeadDays(db, r),
       },
@@ -260,6 +261,7 @@ export const orderpointModels = {
       deadline_date: {
         type: 'date',
         label: 'Deadline',
+        optional: 'show',
         readonly: true,
         compute: (r, db) => computeDeadlineDate(db, r),
       },
@@ -275,7 +277,7 @@ export const orderpointModels = {
         readonly: true,
         compute: (r, db) => computeQtyToOrder(db, r),
       },
-      qty_to_order_manual: { type: 'float', label: 'To Order (Manual)' },
+      qty_to_order_manual: { type: 'float', label: 'To Order (Manual)', optional: 'show' },
       qty_to_order: {
         type: 'float',
         label: 'To Order',
@@ -390,24 +392,10 @@ export const orderpointModels = {
       return null;
     },
     list: [
-      'product_id',
-      { field: 'location_id', optional: 'hide' },
-      { field: 'warehouse_id', optional: 'hide' },
-      'qty_on_hand',
-      'qty_forecast',
-      'route_id',
-      'vendor_id',
-      'trigger',
-      'product_min_qty',
-      'product_max_qty',
-      'replenishment_uom_id',
-      { field: 'lead_days', optional: 'show' },
-      { field: 'deadline_date', optional: 'show' },
-      'qty_to_order',
-      { field: 'qty_to_order_manual', optional: 'show' },
-      { field: 'qty_in_progress', optional: 'hide' },
-      { field: 'supplier_id', optional: 'hide' },
+      'product_id', 'location_id', 'qty_on_hand', 'qty_forecast', 'route_id', 'vendor_id', 'trigger', 'product_min_qty', 'product_max_qty',
+      'replenishment_uom_id', 'lead_days', 'deadline_date', 'qty_to_order', 'qty_to_order_manual',
     ],
+    optionalList: ['warehouse_id', 'qty_in_progress', 'supplier_id'],
     editableList: ['qty_to_order_manual', 'product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'route_id', 'trigger'],
     groupBys: ['warehouse_id', 'location_id', 'product_id', 'trigger'],
     filters: [

@@ -115,7 +115,7 @@ import { valuationChangeModels } from './valuation-changes.js';
 import { physicalInventoryModels } from './physical-inventory.js';
 import { locationFieldModels } from './location-fields.js';
 import { pickingTypeModels } from './picking-type.js';
-import { orderpointForecastModels } from './orderpoint-company.js';
+import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
@@ -141,7 +141,7 @@ MODEL_MODULES.pickingActionModels = pickingActionModels;
 MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
 MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
-MODEL_MODULES.orderpointForecastModels = orderpointForecastModels;
+MODEL_MODULES.productionWarehouseModels = productionWarehouseModels; // mrp.production (workorder.js)
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
