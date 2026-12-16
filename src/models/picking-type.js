@@ -7,6 +7,7 @@ import { today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
 import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, warehouseTypeField } from './stock-location.js';
+import { autoBatchPicking } from './batch.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
 const CODES = [['incoming', 'Receipt'], ['outgoing', 'Delivery'], ['internal', 'Internal Transfer'], ['dropship', 'Dropship']];
@@ -156,6 +157,11 @@ function pickingTypeGuard(db, before, r) {
   if (r.return_picking_type_id && (!back || (back.company_id ?? 1) !== company)) return 'Select a return operation type in the same company';
   if (!CODES.some(([c]) => c === r.code)) return 'Select a type of operation';
   if (!['at_confirm', 'manual', 'by_date'].includes(r.reservation_method ?? 'at_confirm') || !['ask', 'always', 'never'].includes(r.create_backorder ?? 'ask')) return 'Select a valid reservation method and backorder policy';
+  for (const key of ['batch_max_pickings', 'batch_max_lines']) {
+    if (r[key] != null && r[key] !== '' && (!Number.isInteger(Number(r[key])) || Number(r[key]) < 0)) {
+      return 'Batch limits must be nonnegative integers';
+    }
+  }
   if (before && before.code !== r.code && pickings(db).some((p) => p.picking_type_id === r.id)) return 'The type of operation cannot change once transfers use this operation type';
   return null;
 }
@@ -221,6 +227,10 @@ export const pickingTypeModels = {
       create_backorder: { type: 'selection', label: 'Create Backorder', options: [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']], help: 'When validating a transfer:\n * Ask: users are asked to choose if they want to make a backorder for remaining products\n * Always: a backorder is automatically created for the remaining products\n * Never: remaining products are cancelled' },
       show_entire_packs: { type: 'boolean', label: 'Move Entire Packages', help: 'If ticked, packages to move will be directly displayed in Barcode instead of the products they contain' },
       auto_batch: { type: 'boolean', label: 'Automatic Batches', help: 'Automatically put pickings into batches as they are confirmed when possible.' },
+      batch_group_by_partner: { type: 'boolean', label: 'Contact', hideWhen: (r) => !r?.auto_batch },
+      batch_group_by_destination: { type: 'boolean', label: 'Destination Country', hideWhen: (r) => !r?.auto_batch },
+      batch_max_pickings: { type: 'integer', label: 'Maximum Transfers per Batch', hideWhen: (r) => !r?.auto_batch },
+      batch_max_lines: { type: 'integer', label: 'Maximum Lines per Batch', hideWhen: (r) => !r?.auto_batch },
       count_picking_draft: count('Draft', (p) => p.state === 'draft'),
       count_picking_ready: count('Ready', (p) => p.state === 'ready'),
       count_picking_waiting: count('Waiting', (p) => p.state === 'waiting'),
@@ -229,7 +239,7 @@ export const pickingTypeModels = {
       count_picking: count('To Process', (p) => OPEN.includes(p.state)),
     },
     defaults: () => ({ code: 'incoming', active: true, sequence: 10, reservation_method: 'at_confirm', reservation_days_before: 0, reservation_days_before_priority: 0,
-      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, color: 0 }),
+      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_max_pickings: 0, batch_max_lines: 0, color: 0 }),
     onchange: (r, key, db) => (key === 'code' || key === 'warehouse_id' ? codeDefaults(db, r) : {}),
     guard: pickingTypeGuard,
     protectDelete: (db, r) => (pickings(db).some((p) => p.picking_type_id === r.id) || (db.records['stock.warehouse'] ?? []).some((w) => WAREHOUSE_TYPES.some(([f]) => w[f] === r.id))
@@ -243,7 +253,7 @@ export const pickingTypeModels = {
       title: 'name',
       groups: [['code', 'sequence_code', 'warehouse_id', 'company_id'], ['default_location_src_id', 'default_location_dest_id', 'return_picking_type_id', 'barcode', 'active']],
       tabs: [
-        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch'] },
+        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_max_pickings', 'batch_max_lines'] },
         { label: 'Overview', fields: ['count_picking_draft', 'count_picking_ready', 'count_picking_waiting', 'count_picking_late', 'count_picking_backorders', 'count_picking'] },
       ],
     },
@@ -367,6 +377,14 @@ export const pickingTypeModels = {
         return null;
       },
       groupBys: [...(base.groupBys ?? []), 'picking_type_id'],
+      onCreate: (db, after, before, vals) => {
+        const next = base.onCreate?.(db, after, before, vals) ?? db;
+        return after.state === 'ready' ? autoBatchPicking(next, after) : next;
+      },
+      onWrite: (db, after, before, vals) => {
+        const next = base.onWrite?.(db, after, before, vals) ?? db;
+        return before?.state !== 'ready' && after.state === 'ready' ? autoBatchPicking(next, after) : next;
+      },
       form: { ...base.form, groups: base.form.groups.map((g, i) => (i === 0 ? g.flatMap((f) => (f === 'picking_type' ? ['picking_type_id', 'picking_type'] : [f])) : g)) },
     };
   },

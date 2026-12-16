@@ -4,6 +4,16 @@ import { today } from './common.js';
 import { round } from '../money.js';
 import { effectivePickingType } from './stock-location.js';
 
+let lotReceiptDate = null;
+/** Run `fn` with `date` as the receipt date used when creating new lots for expiring products. */
+export function withLotReceiptDate(date, fn) {
+  const prev = lotReceiptDate;
+  lotReceiptDate = date || null;
+  try { return fn(); } finally { lotReceiptDate = prev; }
+}
+/** Receipt date currently active during transfer validation, or null outside it. */
+export const getLotReceiptDate = () => lotReceiptDate;
+
 
 /** Total weight (kg) of an order's lines. */
 export const orderWeight = (db, lines = []) => round(lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(read(db, 'product', l.product_id)?.weight) || 0), 0));

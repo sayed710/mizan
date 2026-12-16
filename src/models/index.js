@@ -70,7 +70,10 @@ import { logisticsModels } from './logistics.js';
 import { routeModels } from './routes.js';
 import { financeModels, isFollowUpSmsDiff, postponeFollowUp, postponeFollowUpWizardSpec, unpostponeFollowUp } from './finance.js';
 import { currencyModels } from './currency.js';
-import { batchModels } from './batch.js';
+import { batchModels, extendPickingForBatch } from './batch.js';
+import { lotExpiryModels } from './lot-expiry.js';
+import { lotTraceModels } from './lot-trace.js';
+import { scrapModels, extendPickingForScrap } from './scrap.js';
 import { termModels } from './terms.js';
 import { deferredModels } from './deferred.js';
 import { paymentModels } from './payments.js';
@@ -142,6 +145,12 @@ MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
 MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 MODEL_MODULES.productionWarehouseModels = productionWarehouseModels; // mrp.production (workorder.js)
+MODEL_MODULES.lotExpiryModels = lotExpiryModels;
+MODEL_MODULES.lotTraceModels = lotTraceModels;
+MODEL_MODULES.scrapModels = scrapModels;
+MODEL_MODULES.pickingExtensionModels = {
+  get 'stock.picking'() { return extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking'])); },
+};
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -565,7 +574,7 @@ const allApps = [
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
-      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
+      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'scrap-reason-tags', label: 'Scrap Reason Tags', model: 'stock.scrap.reason.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
@@ -1107,6 +1116,8 @@ export function modelsForApps(appIds) {
       for (const sub of Object.values(f.fields ?? {})) if (sub.relation) out.add(sub.relation);
     }
   }
+  // A transfer that becomes ready, done or cancelled also moves its batch.
+  if (out.has('stock.picking')) out.add('stock.picking.batch');
   return out;
 }
 
