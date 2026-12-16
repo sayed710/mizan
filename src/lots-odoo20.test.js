@@ -7,7 +7,7 @@ import { seed } from './seed.js';
 import { addDays, today } from './models/common.js';
 import { createCompany } from './models/company.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
-import { quantReservationMap, returnPicking } from './models/picking.js';
+import { freeQty, quantReservationMap, returnPicking } from './models/picking.js';
 import { generateSerialsOrLots, pastRemoval } from './models/lot-expiry.js';
 import { lotTraceability } from './models/lot-trace.js';
 import { validateScrap } from './models/mrp.js';
@@ -435,4 +435,17 @@ test('C1: lotTraceability lists done transfers, MOs, and scraps oldest first and
   assert.equal(rows[2].document, read(db, 'stock.scrap', sc.id).name);
   assert.ok(models['stock.lot'].form.tabs.some((tab) => tab.label === 'Traceability'));
   assert.equal(read(db, 'stock.lot', lot.id).traceability_lines.length, 3);
+});
+
+test('A5: stock past its removal date is on hand but not in a reordering rule forecast (measured on Odoo 20)', () => {
+  const p = expiringProduct(seed());
+  const lot = create(p.db, 'stock.lot', { product_id: p.id, name: 'OLD', expiration_date: addDays(today(), -5) });
+  let db = create(lot.db, 'stock.quant', { product_id: p.id, location_id: wh(lot.db).lot_stock_id, lot_id: lot.id, quantity: 10, company_id: 1 }).db;
+  db = write(db, 'product', p.id, { qty_available: 10 });
+  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: p.id, location_id: wh(db).lot_stock_id, warehouse_id: wh(db).id, product_min_qty: 1, product_max_qty: 5 });
+  const op = read(rule.db, 'stock.warehouse.orderpoint', rule.id);
+  const value = (name) => models['stock.warehouse.orderpoint'].fields[name].compute(op, rule.db);
+  assert.deepEqual(['qty_on_hand', 'qty_forecast', 'qty_to_order_computed'].map(value), [10, 0, 5]);
+  assert.equal(value('deadline_date') ?? null, null);
+  assert.equal(freeQty(rule.db, p.id), 0);
 });

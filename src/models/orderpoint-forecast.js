@@ -1,6 +1,7 @@
 // Reordering rule lead times, horizon-bounded forecast, in-progress quantities, deadline, and company settings.
 import { read, search } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
+import { pastRemoval } from './location-strategy.js';
 import {
   blanketCanServe,
   supplierMinQty,
@@ -40,8 +41,11 @@ export function childLocationIds(db, rootLocationId) {
   return ids;
 }
 
-/** Total on-hand quantity for this rule's product from internal quants at location and children. */
-export function getOnHand(db, op) {
+/**
+ * Total on-hand quantity for this rule's product from internal quants at location and children. With `fresh`, lots past
+ * their removal date are left out: the forecast does not count on them, while the on-hand quantity still shows them.
+ */
+export function getOnHand(db, op, { fresh = false } = {}) {
   const companyId = op.company_id ?? 1;
   const childIds = childLocationIds(db, op.location_id);
   const locs = db.records['stock.location'] ?? [];
@@ -60,7 +64,7 @@ export function getOnHand(db, op) {
     return 0;
   }
   return companyQuants
-    .filter((q) => internalLocs.has(q.location_id))
+    .filter((q) => internalLocs.has(q.location_id) && !(fresh && q.lot_id && pastRemoval(db, q.lot_id)))
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 
@@ -130,14 +134,14 @@ function collectPlannedMoves(db, op) {
 
 /** Displayed total forecast quantity across all planned moves. */
 export function getForecast(db, op) {
-  const onHand = getOnHand(db, op);
+  const onHand = getOnHand(db, op, { fresh: true });
   const netMoves = collectPlannedMoves(db, op).reduce((sum, m) => sum + m.qty, 0);
   return onHand + netMoves;
 }
 
 /** Forecast quantity counting only planned moves dated on or before `horizonDate` (undated moves count). */
 export function getForecastAtHorizon(db, op, horizonDate) {
-  const onHand = getOnHand(db, op);
+  const onHand = getOnHand(db, op, { fresh: true });
   const netMoves = collectPlannedMoves(db, op)
     .filter((m) => !horizonDate || !m.date || m.date <= horizonDate)
     .reduce((sum, m) => sum + m.qty, 0);
