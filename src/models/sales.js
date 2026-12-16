@@ -11,7 +11,7 @@ import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
-import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withPolicyState } from './picking.js';
+import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -681,7 +681,7 @@ export const salesModels = {
     },
     defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
     prepareCreate: (db, vals) => ({ db, vals: completedWithDoneQuantity(vals, null) }),
-    finalizeWrite: (db, vals, before) => completedWithDoneQuantity(withPolicyState(db, vals, before), before),
+    finalizeWrite: (db, vals, before) => completedWithDoneQuantity(withPolicyState(db, withHoldsInDemand(vals), before), before),
     protectDelete: (db, r) => {
       if (r.state === 'done') return 'Completed transfers cannot be deleted; create a return instead';
       if ((db.records['stock.picking'] ?? []).some((p) => p.move_orig_picking_id === r.id)) return 'Referenced transfers cannot be deleted';
@@ -694,7 +694,7 @@ export const salesModels = {
         ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(db, before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
-      [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => !!r.backorder_id }],
+      [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
     ],
     groupBys: ['picking_type', 'state', 'partner_id', 'scheduled_date'],
     kanban: { groupBy: 'state', title: 'name', lines: ['partner_id', 'origin', 'scheduled_date'], badge: 'picking_type', priority: 'priority' },

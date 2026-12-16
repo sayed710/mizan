@@ -310,8 +310,8 @@ html[dir="rtl"] .fold-caret:not(.open)::before { content: '◂'; }
 .list.pivot tfoot th, .list.pivot tfoot td { font-weight: 700; }
 
 .view-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 0 16px 10px; }
-.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
-.inline-select select { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); max-width: 100%; }
+.inline-select select { min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; background: var(--surface); padding: 5px 12px; cursor: pointer; }
 .seg button[aria-pressed='true'] { background: var(--brand-soft); color: var(--brand); font-weight: 600; }

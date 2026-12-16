@@ -431,7 +431,7 @@ export const orderpointModels = {
         label: 'Forecast Report',
         run: (db, ids) => {
           const first = ids?.length === 1 ? read(db, 'stock.warehouse.orderpoint', ids[0]) : null;
-          return { db, go: first ? `#/inventory/report?product_id=${first.product_id}` : '#/inventory/report' };
+          return { db, go: first ? `#/inventory/forecast?product_id=${first.product_id}` : '#/inventory/forecast' };
         },
       },
     ],
@@ -454,7 +454,7 @@ export const orderpointModels = {
           ask: [{ label: 'Snooze for (1 day, 1 week, 1 month, or YYYY-MM-DD)', default: () => '1 day' }],
           run: (db, r, [duration]) => ({ db: snoozeOrderpoint(db, [r.id], duration || '1 day') }),
         },
-        { label: 'Forecast Report', run: (db, r) => ({ db, go: `#/inventory/report?product_id=${r.product_id}` }) },
+        { label: 'Forecast Report', run: (db, r) => ({ db, go: `#/inventory/forecast?product_id=${r.product_id}` }) },
       ],
       chatter: true,
     },

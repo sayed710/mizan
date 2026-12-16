@@ -5,6 +5,7 @@ import { companyFilter, currentCompany, restrictRecords, scopeAuditChanges, visi
 import { resolveDocumentJournal } from './models/ledger.js';
 import { isMoveSettledByPayment } from './models/pay.js';
 import { deferralLinksMove } from './models/deferred.js';
+import { effectivePickingType } from './models/stock-location.js';
 
 /** Search UI records in the allowed companies, keeping shared records. */
 export const viewRecords = (db, model, options) => companyFilter(db, search(db, model, options), model);
@@ -29,6 +30,10 @@ export const actionRecords = (db, leaf, rel, archived = false) =>
       if (rel.field === 'journal_id' && leaf.model === 'account.move') {
         const jId = r.journal_id ?? (r.state === 'draft' && r.move_type !== 'entry' ? resolveDocumentJournal(db, r)?.id : null);
         return jId === rel.id;
+      }
+      if (rel.field === 'picking_type_id' && leaf.model === 'stock.picking') {
+        const ptId = effectivePickingType(db, r)?.id ?? null;
+        return rel.ids ? rel.ids.includes(ptId) : ptId === rel.id;
       }
       if (leaf.model === 'account.analytic.line' && rel.field === 'account_id') return analyticLineAccountIds(r).some((id) => (rel.ids ?? [rel.id]).includes(id));
       return rel.ids ? rel.ids.includes(r[rel.field]) : r[rel.field] === rel.id;

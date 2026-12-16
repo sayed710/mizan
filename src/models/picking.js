@@ -21,6 +21,10 @@ export const heldQty = (picking, l) => {
   return Math.max(0, Math.min(Number(l.auto_qty) || 0, Number(l.qty) || 0, entered(l) ? Number(l.quantity) || 0 : Infinity));
 };
 const OPEN_STEPS = ['waiting', 'ready'];
+/** A demand lowered below the part its line holds takes the held quantity down with it, so the line shows what will ship. */
+export const withHoldsInDemand = (vals) => (vals.move_ids?.some((l) => autoQuantity(l) && Number(l.auto_qty) > (Number(l.qty) || 0))
+  ? { ...vals, move_ids: vals.move_ids.map((l) => (autoQuantity(l) && Number(l.auto_qty) > (Number(l.qty) || 0) ? { ...l, quantity: Number(l.qty) || 0, auto_qty: Number(l.qty) || 0 } : l)) }
+  : vals);
 const RESERVING = ['outgoing', 'internal'];
 /** A transfer's shipping policy; one made before the policy existed follows its operation type. */
 const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
