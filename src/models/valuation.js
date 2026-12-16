@@ -9,7 +9,8 @@ import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '
 import { categoryPath, categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
-import { inventoryAdjustmentLocation } from './stock-location.js';
+import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
+import { lineDestination } from './putaway.js';
 import {
   correctLotValuatedMethodChange, lotStockQuantity, lotValuatedSwitchGuard as lotSwitchGuard,
   openingLotPlans, resolveLotId, revalueLotCostChange as revalueLotCost, revalueLotValuatedProduct,
@@ -218,6 +219,13 @@ export function postValuation(db, layerId, counterpartRole) {
   return write(entry.db, 'stock.valuation.layer', l.id, { move_id: entry.id });
 }
 
+/** Where a layer's transfer takes or puts its product; a transfer without a stock location uses the company's own. */
+function transferPlaces(db, layer) {
+  const picking = read(db, 'stock.picking', layer.picking_id);
+  const lines = (picking?.move_ids ?? []).filter((m) => m.product_id === layer.product_id);
+  return new Set([defaultStockLocationId(db, layer.company_id ?? 1), picking?.location_id, picking?.location_dest_id, ...lines.flatMap((m) => [m.location_id ?? picking.location_id, lineDestination(picking, m)])]);
+}
+
 function addLayer(db, vals, counterpartRole) {
   // Unset options stay out of the record so saved data round-trips through JSON.
   const result = create(db, 'stock.valuation.layer', Object.fromEntries(Object.entries({ company_id: companyOf(db), ...vals }).filter(([, v]) => v !== undefined)));
@@ -298,7 +306,7 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   next = moveStock(next, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], 1);
   next = addLayer(next, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Receipt',
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
-    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role);
+    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
   return settleCost(next, productId, lotId, compId, method);
 }
 
@@ -368,7 +376,7 @@ export function deliver(db, productId, qty, { date = today(), reference = '', co
   const value = used.value;
   const stocked = moveStock(used.db, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], -1);
   let out = addLayer(stocked, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Delivery',
-    quantity: -qty, unit_cost: value / qty, value: -value, kind: 'out', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, company_id: compId }, counterpart_role);
+    quantity: -qty, unit_cost: value / qty, value: -value, kind: 'out', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
   out = settleCost(out, productId, lotId, compId, method);
   return { db: out, value };
 }
@@ -888,8 +896,10 @@ export function valuationProductLayers(db, productId, {
     if (l.picking_id != null) {
       const pick = read(db, 'stock.picking', l.picking_id);
       if (!pick) return allStockInScope;
-      const pickLoc = l.kind === 'out' ? pick.location_id : pick.location_dest_id;
-      if (pickLoc != null) return allowedLocIds.has(pickLoc);
+      const lineLocs = [...new Set((pick.move_ids ?? []).filter((m) => m.product_id === l.product_id)
+        .map((m) => (l.kind === 'out' ? m.location_id ?? pick.location_id : lineDestination(pick, m))).filter(Boolean))];
+      const locs = lineLocs.length ? lineLocs : (l.kind === 'out' ? [pick.location_id] : [pick.location_dest_id]).filter(Boolean);
+      if (locs.length) return locs.some((loc) => allowedLocIds.has(loc));
       if (pick.warehouse_id != null) {
         if (whId != null && pick.warehouse_id !== whId) return false;
         const whLocs = resolveValuationScope(db, { warehouseId: pick.warehouse_id }).allowedLocIds;
@@ -1212,7 +1222,7 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
     }
     next = moveStock(next, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: p.id, qty: difference }], 1);
     next = addLayer(next, { product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), company_id: compId, date: count.date, ...(movedOn && movedOn !== count.date ? { moved_on: movedOn } : {}), reference: count.name, description: 'Physical inventory',
-      quantity: difference, unit_cost: value / difference, value, kind: 'adjustment', picking_id: pickingId,
+      quantity: difference, unit_cost: value / difference, value, kind: 'adjustment', picking_id: pickingId, location_id: stockLine?.location_id ?? undefined,
       remaining_qty: Math.max(0, difference), remaining_value: difference > 0 ? value : 0 });
     next = settleCost(next, p.id, lotId, compId, method);
   }
@@ -1253,6 +1263,7 @@ export const valuationModels = {
       date: { type: 'date', label: 'Date' }, moved_on: { type: 'date', label: 'Movement Date', readonly: true, hidden: true }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
       switched_qty: { ...number('Quantity When Switched', true), hidden: true }, switched_value: { ...money('Value When Switched'), hidden: true }, remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
+      location_id: { ...relation('stock.location', 'Location'), readonly: true, hidden: true },
       so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
       reference: { type: 'char', label: 'Reference' }, move_id: { ...relation('account.move', 'Journal Entry'), readonly: true },
       method_change: { type: 'boolean', label: 'Costing Method Change', readonly: true, hidden: true },
@@ -1267,9 +1278,10 @@ export const valuationModels = {
       return settleCost(db, rec.product_id, null, rec.company_id ?? 1, costMethod(db, rec.product_id));
     },
     guard: (db, before, layer) => {
-      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
+      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'location_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
         return 'Stock valuation history cannot be changed';
       }
+      if (!before && layer.location_id != null && layer.picking_id != null && !transferPlaces(db, layer).has(layer.location_id)) return 'The location must be one the transfer uses for this product';
       if (!before && layer.lot_id != null) {
         const lot = read(db, 'stock.lot', layer.lot_id);
         if (!lot || lot.product_id !== layer.product_id || (lot.company_id ?? 1) !== (layer.company_id ?? 1)) return 'Select a lot for this product and company';

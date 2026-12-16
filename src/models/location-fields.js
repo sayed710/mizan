@@ -5,6 +5,7 @@ import { write } from '../orm.js';
 import { valuationChangeModels } from './valuation-changes.js';
 import { removalStrategyField, removalStrategyModels } from './location-strategy.js';
 import { locationWarehouseId } from './stock-location.js';
+import { locationStorageCategoryGuard } from './putaway-models.js';
 
 export { locationWarehouseId };
 
@@ -107,13 +108,14 @@ export const locationFieldModels = {
         company_id: { type: 'many2one', relation: 'res.company', label: 'Company', help: 'Let this field empty if this location is shared between companies' },
         warehouse_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Warehouse', readonly: true, compute: (r, db) => locationWarehouseId(db, r) },
         replenish_location: { type: 'boolean', label: 'Replenishments', help: 'Trigger replenishment suggestions for this location when required' },
+        storage_category_id: { type: 'many2one', relation: 'stock.storage.category', label: 'Storage Category', domain: (c, r) => !c.company_id || c.company_id === (r?.company_id ?? 1), hideWhen: (r) => r?.usage !== 'internal' },
         removal_strategy_id: removalStrategyField(),
       },
       defaults: (id, db) => ({ ...base.defaults?.(id, db), active: true, replenish_location: false }),
       // Only internal locations are replenished (Odoo _compute_replenish_location).
-      prepareCreate: (db, vals) => (vals?.replenish_location && (vals.usage ?? 'internal') !== 'internal' ? { db, vals: { ...vals, replenish_location: false } } : undefined),
-      onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && r.usage !== 'internal' ? { replenish_location: false } : {}) }),
-      guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? locationGuard(db, before, r),
+      prepareCreate: (db, vals) => ((vals?.replenish_location || vals?.storage_category_id) && (vals.usage ?? 'internal') !== 'internal' ? { db, vals: { ...vals, replenish_location: false, storage_category_id: null } } : undefined),
+      onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && r.usage !== 'internal' ? { replenish_location: false, storage_category_id: null } : {}) }),
+      guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? locationGuard(db, before, r) ?? locationStorageCategoryGuard(db, r),
       onWrite: (db, after, before, vals) => cascadeActive(base.onWrite?.(db, after, before, vals) ?? db, after, before),
       filters: [...(base.filters ?? []), [
         { id: 'internal', label: 'Internal', fn: (r) => r.usage === 'internal' },
@@ -127,7 +129,11 @@ export const locationFieldModels = {
       searchFields: ['name', 'barcode'],
       kanban: { ...base.kanban, lines: ['complete_name', 'usage'] },
       list: ['complete_name', 'usage', 'warehouse_id', 'company_id', 'barcode'],
-      form: { ...base.form, groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'removal_strategy_id', 'valuation_account_id', 'active']] },
+      form: {
+        ...base.form,
+        groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'storage_category_id', 'removal_strategy_id', 'valuation_account_id', 'active']],
+        smart: [...(base.form?.smart ?? []), { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'id', ids: (db, r) => (db.records['stock.putaway.rule'] ?? []).filter((p) => p.active !== false && (p.location_in_id === r.id || p.location_out_id === r.id)).map((p) => p.id), target: 'inventory/putaway-rules' }],
+      },
     };
   },
   get 'product.category'() {
@@ -140,7 +146,11 @@ export const locationFieldModels = {
         removal_strategy: { ...base.fields.removal_strategy, hidden: true },
         removal_strategy_id: { ...removalStrategyField('Force Removal Strategy'), help: 'Set a specific removal strategy that will be used regardless of the source location for this product category.' },
       },
-      form: { ...base.form, tabs: base.form.tabs.map((tab) => (tab.label === 'Inventory' ? { ...tab, fields: tab.fields.map((f) => (f === 'removal_strategy' ? 'removal_strategy_id' : f)) } : tab)) },
+      form: {
+        ...base.form,
+        smart: [...(base.form?.smart ?? []), { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'category_id', target: 'inventory/putaway-rules' }],
+        tabs: base.form.tabs.map((tab) => (tab.label === 'Inventory' ? { ...tab, fields: tab.fields.map((f) => (f === 'removal_strategy' ? 'removal_strategy_id' : f)) } : tab)),
+      },
     };
   },
 };

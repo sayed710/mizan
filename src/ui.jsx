@@ -479,7 +479,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   const cols = allCols.filter(([k, f]) => !f.optional || isVisible(k, f.optional !== 'hide'));
   const totalCols = field.totalColumns?.(record, db) ?? [];
   // The row a cell (and a footer total) evaluates against: the line plus the parent values its fields read.
-  const lineCellRec = (l) => ({ ...l, parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id });
+  const lineCellRec = (l) => ({ ...l, parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, parent_location_id: record?.location_id, parent_location_dest_id: record?.location_dest_id, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id });
   const priced = 'price_unit' in field.fields && field.subtotal !== false;
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');

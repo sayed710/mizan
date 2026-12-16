@@ -8,6 +8,7 @@ import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { computeQtyToOrder, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
+import { lineDestination } from './putaway.js';
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
@@ -368,8 +369,10 @@ export function locationStock(db, productId) {
   const by = new Map();
   for (const p of search(db, 'stock.picking').filter((x) => x.state === 'done')) {
     for (const m of (p.move_ids ?? []).filter((x) => x.product_id === productId)) {
-      if (p.location_dest_id) by.set(p.location_dest_id, (by.get(p.location_dest_id) ?? 0) + Number(m.qty));
-      if (p.location_id) by.set(p.location_id, (by.get(p.location_id) ?? 0) - Number(m.qty));
+      const dest = lineDestination(p, m);
+      if (dest) by.set(dest, (by.get(dest) ?? 0) + Number(m.qty));
+      const source = m.location_id ?? p.location_id;
+      if (source) by.set(source, (by.get(source) ?? 0) - Number(m.qty));
     }
   }
   return [...by].filter(([, q]) => q !== 0).map(([location_id, qty]) => ({ location_id, qty }));

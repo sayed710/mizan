@@ -1,7 +1,7 @@
 // Reordering rule lead times, horizon-bounded forecast, in-progress quantities, deadline, and company settings.
 import { read, search } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
+import { childLocationIds, pastRemoval } from './location-strategy.js';
 import {
   blanketCanServe,
   supplierMinQty,
@@ -12,6 +12,7 @@ import {
 } from './routes.js';
 import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
 import { mainWarehouse } from './warehouse.js';
+import { lineDestination } from './putaway.js';
 
 export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
 const PLAN_CACHE = new WeakMap();
@@ -28,18 +29,7 @@ export function companyDaysToPurchase(db, companyId = 1) {
   return v == null || v === '' ? 0 : Number(v);
 }
 
-export function childLocationIds(db, rootLocationId) {
-  const ids = new Set([rootLocationId]);
-  const all = db.records['stock.location'] ?? [];
-  let size;
-  do {
-    size = ids.size;
-    for (const l of all) {
-      if (ids.has(l.parent_id)) ids.add(l.id);
-    }
-  } while (size !== ids.size);
-  return ids;
-}
+export { childLocationIds };
 
 /**
  * Total on-hand quantity for this rule's product from internal quants at location and children. With `fresh`, lots past
@@ -100,8 +90,8 @@ function collectPlannedMoves(db, op) {
 
   // Every transfer crossing the rule's location counts once, so a routed chain moves the stock at the step that
   // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt).
-  const isInside = (p, field) => {
-    const loc = p[field];
+  const isInside = (p, field, locOverride = null) => {
+    const loc = locOverride ?? p[field];
     if (loc) return childIds.has(loc);
     const isStockEnd = p.picking_type === 'internal' || p.picking_type === (field === 'location_dest_id' ? 'incoming' : 'outgoing');
     if (!isWhStockLoc || !isStockEnd) return false;
@@ -111,10 +101,10 @@ function collectPlannedMoves(db, op) {
 
   for (const p of db.records['stock.picking'] ?? []) {
     if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
-    const sign = Number(isInside(p, 'location_dest_id')) - Number(isInside(p, 'location_id'));
-    if (!sign) continue;
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
+      const sign = Number(isInside(p, 'location_dest_id', lineDestination(p, m))) - Number(isInside(p, 'location_id', m.location_id));
+      if (!sign) continue;
       const qty = lineToStockQty(db, m, prod);
       if (qty) moves.push({ date: planDay(m.date || p.scheduled_date), qty: sign * qty });
     }
