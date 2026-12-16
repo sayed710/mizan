@@ -2713,7 +2713,7 @@ const ar = {
   Unavailable: 'غير متاح', 'Employee Questions': 'أسئلة الموظف', 'Manager Questions': 'أسئلة المدير', 'Expected Duration (min)': 'المدة المتوقعة (دقيقة)',
   'Actual Duration (min)': 'المدة الفعلية (دقيقة)', 'Waiting for another WO': 'بانتظار أمر عمل آخر', 'Quantity Produced': 'الكمية المنتجة',
   Minutes: 'دقائق', Productive: 'منتج', 'Reduced Speed': 'سرعة منخفضة', 'Unplanned Stop': 'توقف غير مخطط', 'Blanket Order': 'أمر شامل',
-  'Call for Tenders': 'طلب مناقصات', 'Remaining Quantity': 'الكمية المتبقية', 'Remaining Value': 'القيمة المتبقية',
+  'Call for Tenders': 'طلب مناقصات', 'Remaining Quantity': 'الكمية المتبقية', 'Quantity When Switched': 'الكمية عند التحويل', 'Value When Switched': 'القيمة عند التحويل', 'Remaining Value': 'القيمة المتبقية',
   Agreement: 'الاتفاقية', 'Line Description': 'وصف البند', 'My Agreements': 'اتفاقياتي', 'Blanket Orders': 'الأوامر الشاملة', 'Calls for Tenders': 'طلبات المناقصات', 'e.g. PO0025': 'مثال: PO0025',
   'Only draft or ongoing agreements can be cancelled': 'لا يمكن إلغاء إلا الاتفاقيات المسودة أو الجارية', 'Only cancelled agreements can be reset to draft': 'لا يمكن إعادة إلا الاتفاقيات الملغاة إلى مسودة',
   'A section or note line cannot have a product.': 'لا يمكن أن يحتوي بند القسم أو الملاحظة على منتج.', 'A product is required on purchase agreement lines.': 'المنتج مطلوب في بنود اتفاقية الشراء.',

@@ -5,6 +5,7 @@ import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
+import { findLotByName } from './lot-valuation.js';
 import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
@@ -767,7 +768,7 @@ export const salesModels = {
                 const lines = p.move_ids.map((m) => {
                   const prod = read(d, 'product', m.product_id);
                   const company = p.company_id ?? 1;
-                  const retLot = prod?.lot_valuated ? (m.lot_id ? read(d, 'stock.lot', m.lot_id) : (m.lot_name ? (d.records['stock.lot'] ?? []).find((l) => l.product_id === prod.id && l.name === m.lot_name && (l.company_id ?? 1) === company) : null)) : null;
+                  const retLot = prod?.lot_valuated ? (m.lot_id ? read(d, 'stock.lot', m.lot_id) : findLotByName(d, prod.id, m.lot_name, company)) : null;
                   const source = original && search(d, 'stock.valuation.layer').filter((l) => l.picking_id === original.id && l.product_id === m.product_id && !l.opening && (!retLot || l.lot_id === retLot.id));
                   const qty = source?.reduce((s, l) => s + Math.abs(l.quantity), 0);
                   let left = Number(m.qty);

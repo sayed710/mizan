@@ -357,6 +357,7 @@ export function reverseReceipt(db, layerId, { reference = '', company_id } = {})
   const p = product(next, l.product_id);
   if (stockQuantity(next, p, company) + 1e-8 < l.quantity) throw new Error('Not enough stock to cancel return');
   next = write(next, 'stock.valuation.layer', l.id, { remaining_qty: 0, remaining_value: 0 });
+  const lotValued = p.lot_valuated && l.lot_id != null ? { lot_id: l.lot_id } : {};
   next = moveStock(next, [{ product_id: p.id, ...(l.lot_id != null ? { lot_id: l.lot_id } : {}), qty: l.quantity, company_id: company }], -1);
   if (!p.lot_valuated && costMethod(next, p.id) === 'average') {
     const qty = ownedQuantity(next, product(next, p.id), company);
@@ -371,7 +372,7 @@ export function reverseReceipt(db, layerId, { reference = '', company_id } = {})
     next = result.db;
     move_id = result.id;
   }
-  const out = create(next, 'stock.valuation.layer', { product_id: p.id, ...(l.lot_id != null ? { lot_id: l.lot_id } : {}), company_id: company, date, reference, description: reference || 'Return cancellation', quantity: -l.quantity, unit_cost: l.unit_cost, value: -l.value, kind: 'out', reversed_layer_id: l.id, ...(move_id ? { move_id } : {}) }).db;
+  const out = create(next, 'stock.valuation.layer', { product_id: p.id, ...lotValued, company_id: company, date, reference, description: reference || 'Return cancellation', quantity: -l.quantity, unit_cost: l.unit_cost, value: -l.value, kind: 'out', reversed_layer_id: l.id, ...(move_id ? { move_id } : {}) }).db;
   return p.lot_valuated && l.lot_id != null ? syncLotAndProductCosts(out, p.id, l.lot_id, company, costMethod(out, p.id), lotOps) : out;
 }
 
@@ -492,7 +493,10 @@ const history = (db, productId, company, lotId = null) => layers(db, productId, 
  */
 const replayInputs = (ls) => ls.filter((l) => !l.method_change);
 
-/** Average cost replayed over the whole layer history: the stock value it leaves on hand. */
+/**
+ * Average cost replayed over the whole layer history: the stock value it leaves on hand. A layer that revalued one
+ * lot of the product moves the value by its amount; any other revaluation set the price of everything on hand.
+ */
 function replayAverage(ls) {
   const byId = new Map(ls.map((l) => [l.id, l]));
   let qty = 0;
@@ -503,7 +507,7 @@ function replayAverage(ls) {
     if (q > 0) value += amount;
     // A cancelled receipt takes back what that receipt brought in; any other issue leaves at the average.
     else if (q < 0) value -= l.reversed_layer_id ? Number(byId.get(l.reversed_layer_id)?.value) || 0 : qty > 1e-8 ? value * Math.min(-q, qty) / qty : 0;
-    else value = l.kind === 'revaluation' ? (l.lot_id != null ? value + amount : qty * (Number(l.unit_cost) || 0)) : value + amount;
+    else value = l.kind === 'revaluation' ? (l.lot_id != null ? Math.max(value + amount, 0) : qty * (Number(l.unit_cost) || 0)) : value + amount;
     qty = Math.max(qty + q, 0);
     if (qty <= 1e-8) value = 0;
   }
@@ -547,11 +551,13 @@ function replayFifo(ls) {
 function methodPlan(ls, method, unitCost) {
   if (method === 'fifo') {
     const queue = replayFifo(ls);
+    if (!queue.length) return new Map();
     const weights = queue.some((item) => item.value > 0) ? queue.map((item) => Math.max(item.value, 0)) : queue.map((item) => item.qty);
     const shares = allocateCents(round(queue.reduce((sum, item) => sum + item.value, 0)), weights);
     return new Map(queue.map((item, i) => [item.id, { remaining_qty: item.qty, remaining_value: shares[i] }]));
   }
   const onHand = ls.filter((l) => l.remaining_qty > 1e-8);
+  if (!onHand.length) return new Map();
   const total = method === 'average' ? replayAverage(ls) : onHand.reduce((sum, l) => sum + l.remaining_qty, 0) * unitCost;
   const shares = allocateCents(round(total), onHand.map((l) => l.remaining_qty));
   return new Map(onHand.map((l, i) => [l.id, { remaining_qty: l.remaining_qty, remaining_value: shares[i] }]));
@@ -1191,7 +1197,8 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
 }
 
 const lotOps = {
-  prepare, addLayer, costMethod, methodPlan, writeCost, layers, ownedQuantity, valuedCompanyIds, history, revalue, valueOf, openingStock,
+  prepare, addLayer, costMethod, methodPlan, writeCost, layers, ownedQuantity, valuedCompanyIds, history, revalue, valueOf,
+  averageValue: (ls) => round(replayAverage(ls)),
 };
 export const revalueLotCostChange = (db, before, after, options) => revalueLotCost(db, before, after, options, lotOps);
 export const switchLotValuated = (db, before, after, options) => switchLotVal(db, before, after, options, lotOps);
@@ -1221,7 +1228,7 @@ export const valuationModels = {
       lot_id: { ...relation('stock.lot', 'Lot/Serial Number'), readonly: true },
       product_categ_id: { ...relation('product.category', 'Product Category'), readonly: true, compute: (layer, db) => readStoredField(db, 'product', layer.product_id, 'categ_id') ?? null },
       date: { type: 'date', label: 'Date' }, moved_on: { type: 'date', label: 'Movement Date', readonly: true, hidden: true }, quantity: number('Quantity', true), unit_cost: money('Unit Cost'), value: money('Value'),
-      remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
+      switched_qty: { ...number('Quantity When Switched', true), hidden: true }, switched_value: { ...money('Value When Switched'), hidden: true }, remaining_qty: number('Remaining Quantity', true), remaining_value: money('Remaining Value'),
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
       so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
       reference: { type: 'char', label: 'Reference' }, move_id: { ...relation('account.move', 'Journal Entry'), readonly: true },
@@ -1234,7 +1241,7 @@ export const valuationModels = {
     defaults: () => ({ date: today(), remaining_qty: 0, remaining_value: 0 }),
     onCreate: (db, rec) => splitLandedLayerOnCreate(db, rec, lotOps),
     guard: (db, before, layer) => {
-      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
+      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
         return 'Stock valuation history cannot be changed';
       }
       if (!before && layer.lot_id != null) {

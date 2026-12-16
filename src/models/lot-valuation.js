@@ -224,6 +224,20 @@ export function revalueLotValuatedProduct(db, productId, newUnitCost, { date = t
   return ops.writeCost(next, productId, newUnitCost);
 }
 
+/** One lot's layers to replay by themselves: there, revaluing the lot sets the price of all that is on hand. */
+const alone = (ls) => ls.map(({ lot_id: _lot, ...l }) => l);
+
+/**
+ * A lot's layers since its product was last switched to valuation by lot. The switch layers stand for the stock the
+ * lot held then: older layers may name no lot, so they cannot be replayed per lot.
+ */
+function lotHistory(db, productId, company, lotId, ops) {
+  const all = ops.history(db, productId, company);
+  const since = Math.max(0, ...all.filter((l) => l.lot_id == null && l.switched_qty === 0).map((l) => l.id));
+  return alone(all.filter((l) => l.lot_id === lotId && l.id > since)
+    .map((l) => (l.switched_qty > 0 ? { ...l, quantity: l.switched_qty, value: l.switched_value, method_change: false } : l)));
+}
+
 /** Replay each lot's own history on a costing method change of a lot-valued product. */
 export function correctLotValuatedMethodChange(db, productId, fromMethod, { date = today() } = {}, ops) {
   const to = ops.costMethod(db, productId);
@@ -239,23 +253,13 @@ export function correctLotValuatedMethodChange(db, productId, fromMethod, { date
     const lots = (next.records['stock.lot'] ?? []).filter((l) => l.product_id === productId && (l.company_id ?? 1) === company);
     const lotIds = [...new Set([...lots.map((l) => l.id), ...ops.layers(next, productId, company).map((l) => l.lot_id).filter((id) => id != null)])];
     for (const lotId of lotIds) {
-      const ls = ops.history(next, productId, company, lotId);
+      const ls = lotHistory(next, productId, company, lotId, ops);
       if (!ls.length) continue;
       const lot = read(next, 'stock.lot', lotId);
       const lotRemQty = ls.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
       const lotRemVal = round(ls.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0));
       const lotPrice = fromMethod === 'fifo' && lotRemQty > 1e-8 ? lotRemVal / lotRemQty : Number(lot?.cost) || 0;
-      let plan;
-      if (!ls.some((l) => !l.method_change && l.quantity > 0)) {
-        const onHand = ls.filter((l) => l.remaining_qty > 1e-8);
-        const total = to === 'standard' || fromMethod === 'standard'
-          ? onHand.reduce((s, l) => s + l.remaining_qty, 0) * lotPrice
-          : lotRemVal;
-        const shares = allocateCents(round(total), onHand.map((l) => l.remaining_qty));
-        plan = new Map(onHand.map((l, i) => [l.id, { remaining_qty: l.remaining_qty, remaining_value: shares[i] }]));
-      } else {
-        plan = ops.methodPlan(ls, to, lotPrice);
-      }
+      const plan = ops.methodPlan(ls, to, lotPrice);
       const target = round([...plan.values()].reduce((sum, item) => sum + item.remaining_value, 0));
       for (const l of ls) {
         const want = plan.get(l.id) ?? { remaining_qty: 0, remaining_value: 0 };
@@ -266,7 +270,7 @@ export function correctLotValuatedMethodChange(db, productId, fromMethod, { date
       const newLotQty = [...plan.values()].reduce((s, item) => s + item.remaining_qty, 0);
       const lotCost = to === 'standard' ? lotPrice : (newLotQty > 1e-8 ? target / newLotQty : lot?.cost ?? 0);
       if (lot) next = setLotCost(next, lotId, lotCost);
-      const diff = round(target - ops.valueOf(ls));
+      const diff = round(target - lotRemVal);
       if (diff) changes.push({ company, lot_id: lotId, value: diff, unit_cost: lotCost });
     }
   }
@@ -285,6 +289,7 @@ export function correctLotValuatedMethodChange(db, productId, fromMethod, { date
 export function lotValuatedSwitchGuard(db, before, after, valuedCompanyIds) {
   if (!after || before?.lot_valuated || !after.lot_valuated) return null;
   const qs = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === after.id);
+  if (Number(after.qty_rented) > 0) return `Cannot enable Valuation by Lot/Serial Number for ${after.name} while units are out on rent`;
   for (const company of valuedCompanyIds(db, after)) {
     if (qs.length) {
       if (qs.some((q) => (q.company_id ?? 1) === company && !q.lot_id && Math.abs(Number(q.quantity) || 0) > 1e-8)) {
@@ -351,6 +356,28 @@ function inferLayerLots(db, productId, company, ls) {
   return inferred;
 }
 
+const sumBy = (rows, key) => rows.reduce((sum, row) => sum + row[key], 0);
+
+/**
+ * What each lot holds when lot valuation is switched on: at the standard price, from the lot's own moves when every
+ * old layer can be traced to a lot, else its share of the current value by quantity.
+ */
+function switchTiers(db, p, company, existing, lots, { method, productCost, total }, ops) {
+  const held = lots.map((lot) => ({ lot_id: lot.id, qty: lotStockQuantity(db, p, company, lot.id) })).filter(({ qty }) => qty > 1e-8);
+  if (!held.length) return [];
+  if (method === 'standard') return held.map((row) => ({ ...row, value: round(row.qty * productCost) }));
+  const inferred = inferLayerLots(db, p.id, company, existing);
+  if (!inferred) {
+    const shares = allocateCents(total, held.map(({ qty }) => qty));
+    return held.map((row, i) => ({ ...row, value: shares[i] }));
+  }
+  return held.flatMap(({ lot_id, qty }) => {
+    const own = alone(existing.filter((l) => !l.method_change && inferred.get(l.id) === lot_id));
+    if (method === 'average') return [{ lot_id, qty, value: ops.averageValue(own) }];
+    return [...ops.methodPlan(own, method, productCost).values()].map((t) => ({ lot_id, qty: t.remaining_qty, value: t.remaining_value }));
+  });
+}
+
 /** Switch `product.lot_valuated` on or off: revalue stock on hand per lot (on) or across the whole product (off). */
 export function switchLotValuated(db, before, after, { date = today() } = {}, ops) {
   if (!before || !after || after.type !== 'goods' || Boolean(before.lot_valuated) === Boolean(after.lot_valuated)) return db;
@@ -365,85 +392,28 @@ export function switchLotValuated(db, before, after, { date = today() } = {}, op
       const p = read(next, 'product', after.id);
       const owned = ops.ownedQuantity(next, p, company);
       const existing = ops.history(next, after.id, company);
-      const allLots = (next.records['stock.lot'] ?? []).filter((l) => l.product_id === after.id && (l.company_id ?? 1) === company);
-      if (method === 'standard') {
-        for (const lot of allLots) next = setLotCost(next, lot.id, productCost);
-      }
-      if (owned > 1e-8 && !existing.length) {
-        next = ops.prepare(next, after.id, date, company);
-        continue;
-      }
+      const lots = (next.records['stock.lot'] ?? []).filter((l) => l.product_id === after.id && (l.company_id ?? 1) === company);
+      for (const lot of lots) next = setLotCost(next, lot.id, productCost);
       if (!existing.length) {
-        for (const lot of allLots) next = setLotCost(next, lot.id, productCost);
+        if (owned > 1e-8) next = ops.prepare(next, after.id, date, company);
         continue;
       }
-      const onHandLots = allLots
-        .map((l) => ({ lot: l, qty: lotStockQuantity(next, p, company, l.id) }))
-        .filter((item) => item.qty > 1e-8);
-      const currentTotal = ops.valueOf(existing);
-      const avgCost = owned > 1e-8 ? currentTotal / owned : productCost;
-      const inferred = method === 'standard' ? null : inferLayerLots(next, after.id, company, existing);
-
+      const total = ops.valueOf(existing);
+      const tiers = switchTiers(next, p, company, existing, lots, { method, productCost, total }, ops);
       for (const l of existing) {
         if (Math.abs(l.remaining_qty) > 1e-8 || round(l.remaining_value) !== 0) {
           next = write(next, 'stock.valuation.layer', l.id, { remaining_qty: 0, remaining_value: 0 });
         }
       }
-      if (method === 'standard') {
-        for (const lot of allLots) next = setLotCost(next, lot.id, productCost);
+      // One layer marks the switch and carries its difference; the next ones hold what each lot has on hand.
+      const switched = { product_id: after.id, date, quantity: 0, method_change: true, description: 'Lot valuation enabled', kind: 'revaluation', company_id: company };
+      next = ops.addLayer(next, { ...switched, unit_cost: productCost, value: round(sumBy(tiers, 'value') - total), switched_qty: 0, switched_value: 0 });
+      for (const { lot_id, qty, value } of tiers) {
+        next = ops.addLayer(next, { ...switched, lot_id, unit_cost: value / qty, value: 0, remaining_qty: qty, remaining_value: value, switched_qty: qty, switched_value: value });
       }
-
-      const avgShares = !inferred && method !== 'standard' && onHandLots.length
-        ? allocateCents(currentTotal, onHandLots.map((item) => item.qty))
-        : [];
-      const currentShares = onHandLots.length
-        ? allocateCents(currentTotal, onHandLots.map((item) => item.qty))
-        : [];
-
-      for (const [idx, { lot, qty }] of onHandLots.entries()) {
-        if (method === 'standard') {
-          const target = round(qty * productCost);
-          const diff = round(target - currentShares[idx]);
-          next = ops.addLayer(next, {
-            product_id: after.id, lot_id: lot.id, date, quantity: 0, unit_cost: productCost, value: diff,
-            remaining_qty: qty, remaining_value: target, method_change: true,
-            description: 'Lot valuation enabled', kind: 'revaluation', company_id: company,
-          });
-          continue;
-        }
-        if (inferred) {
-          const lotLayers = existing.filter((l) => !l.method_change && inferred.get(l.id) === lot.id);
-          const plan = ops.methodPlan(lotLayers, method, productCost);
-          const tiers = lotLayers.filter((l) => plan.has(l.id)).map((l) => plan.get(l.id));
-          const target = round(tiers.reduce((s, item) => s + item.remaining_value, 0));
-          const diff = round(target - currentShares[idx]);
-          const unitCost = qty > 1e-8 ? target / qty : productCost;
-          next = setLotCost(next, lot.id, unitCost);
-          if (method === 'fifo' && tiers.length > 1) {
-            for (const [ti, tier] of tiers.entries()) {
-              next = ops.addLayer(next, {
-                product_id: after.id, lot_id: lot.id, date, quantity: 0, unit_cost: tier.remaining_value / tier.remaining_qty,
-                value: ti === 0 ? diff : 0, remaining_qty: tier.remaining_qty, remaining_value: tier.remaining_value,
-                method_change: true, description: 'Lot valuation enabled', kind: 'revaluation', company_id: company,
-              });
-            }
-          } else {
-            next = ops.addLayer(next, {
-              product_id: after.id, lot_id: lot.id, date, quantity: 0, unit_cost: unitCost, value: diff,
-              remaining_qty: qty, remaining_value: target, method_change: true,
-              description: 'Lot valuation enabled', kind: 'revaluation', company_id: company,
-            });
-          }
-        } else {
-          const target = avgShares[idx];
-          const unitCost = qty > 1e-8 ? target / qty : avgCost;
-          next = setLotCost(next, lot.id, unitCost);
-          next = ops.addLayer(next, {
-            product_id: after.id, lot_id: lot.id, date, quantity: 0, unit_cost: unitCost, value: 0,
-            remaining_qty: qty, remaining_value: target, method_change: true,
-            description: 'Lot valuation enabled', kind: 'revaluation', company_id: company,
-          });
-        }
+      for (const lot_id of new Set(method === 'standard' ? [] : tiers.map((t) => t.lot_id))) {
+        const own = tiers.filter((t) => t.lot_id === lot_id);
+        next = setLotCost(next, lot_id, sumBy(own, 'value') / sumBy(own, 'qty'));
       }
       if (method !== 'standard' && owned > 1e-8) {
         next = ops.writeCost(next, after.id, ops.valueOf(ops.layers(next, after.id, company)) / owned);

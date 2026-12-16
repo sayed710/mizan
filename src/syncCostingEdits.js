@@ -54,9 +54,9 @@ function costEdits(staged, rec, before, layers, { skipFallback = false } = {}) {
   }
   if (skipFallback) return [];
   if ((Number(before.cost) || 0) === (Number(rec.cost) || 0)) return [];
-  if (!rec.lot_valuated && method === 'fifo') return [];
-  if (method === 'average' && layers.some(movesCost)) return [];
-  if (rec.lot_valuated && method === 'fifo' && layers.some(movesCost)) return [];
+  // Every movement of a lot-valued product moves its cost: a delivery changes the mix of lots it averages.
+  if (rec.lot_valuated && method !== 'standard') return layers.length ? [] : [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
+  if (method === 'fifo' || (method === 'average' && layers.some(movesCost))) return [];
   return [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
 }
 

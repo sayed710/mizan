@@ -3,6 +3,7 @@ import { create, read, search, write } from '../orm.js';
 import { moreModels, explode } from './more.js';
 import { postEntry } from './ledger.js';
 import { capitalizeStock, costMethod, stockAccount } from './valuation.js';
+import { findLotByName } from './lot-valuation.js';
 import { round } from '../money.js';
 
 const get = (db, model, id) => {
@@ -105,7 +106,7 @@ export function productionCost(db, productionId) {
   const moves = mo.move_raw?.length ? mo.move_raw : explode(db, mo).move_raw;
   const components = round(moves.reduce((s, m) => {
     const p = read(db, 'product', m.product_id);
-    const lot = p?.lot_valuated ? (m.lot_id ? read(db, 'stock.lot', m.lot_id) : (m.lot_name ? (db.records['stock.lot'] ?? []).find((l) => l.product_id === p.id && l.name === m.lot_name && (l.company_id ?? 1) === company) : null)) : null;
+    const lot = p?.lot_valuated && findLotByName(db, p.id, m.lot_name, company);
     const unit = Number(lot ? lot.cost : p?.cost) || 0;
     return s + Number(m.consumed === '' ? m.to_consume : m.consumed ?? m.to_consume ?? 0) * unit;
   }, 0));

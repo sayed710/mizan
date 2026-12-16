@@ -45,7 +45,7 @@ function entryOf(db, moveId, full) {
 
 /** One valuation layer without record ids (a count or a scrap creates its own transfer), with the entry it posted. */
 const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, lotKey(db, layer), layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
-  round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id, full)];
+  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...remaining(layer), entryOf(db, layer.move_id, full)];
 
 /**
  * Everything the validated transfers and costing edits changed in valuation, compared without record ids (the client

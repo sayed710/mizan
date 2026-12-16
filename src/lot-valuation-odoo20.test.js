@@ -471,8 +471,8 @@ test('Physical count up and down of one lot, and scrap of one lot', () => {
 test('Production of a lot valued product and consumption of a lot valued component', () => {
   const base = seed();
   const comp = createTrackedProduct(base, { name: 'Comp', cost_method: 'average', lot_valuated: true, cost: 10 });
-  const lotC1 = create(comp.db, 'stock.lot', { name: 'C1', product_id: comp.id });
-  const lotC2 = create(lotC1.db, 'stock.lot', { name: 'C2', product_id: comp.id });
+  const lotC1 = create(comp.db, 'stock.lot', { name: 'C1', product_id: comp.id, qty: 10 });
+  const lotC2 = create(lotC1.db, 'stock.lot', { name: 'C2', product_id: comp.id, qty: 10 });
   let db = receive(lotC2.db, comp.id, 10, 10, { date, lot_id: lotC1.id });
   db = receive(db, comp.id, 10, 30, { date, lot_id: lotC2.id });
 
@@ -500,6 +500,7 @@ test('Production of a lot valued product and consumption of a lot valued compone
   assert.equal(finLot.total_value, 150); // 120 components + 30 operation
   assert.equal(finLot.cost, 75);
   assert.equal(read(db, 'stock.lot', lotC2.id).total_value, 180); // 300 - 120
+  assert.equal(search(db, 'stock.quant').find((q) => q.lot_id === lotC2.id).quantity, 6);
   assertStockLedgerMatch(db, base, comp.id);
   assertStockLedgerMatch(db, base, fin.id);
 });
@@ -554,13 +555,10 @@ test('D1-D3: switching lot_valuated on/off, unlotted stock refusal, determinable
 
   db = write(db, 'product', p2.id, { lot_valuated: true });
   const switchOnLayers = layersOf(db, p2.id).filter((l) => l.description === 'Lot valuation enabled');
-  assert.equal(switchOnLayers.length, 2);
-  const onA = switchOnLayers.find((l) => l.lot_id === lotByName(db, p2.id, 'A').id);
-  const onB = switchOnLayers.find((l) => l.lot_id === lotByName(db, p2.id, 'B').id);
-  assert.equal(onA.value, -50);
-  assert.equal(onB.value, 30);
-  assert.equal(read(db, 'account.move', onA.move_id).line_ids.find((l) => l.credit > 0).credit, 50);
-  assert.equal(read(db, 'account.move', onB.move_id).line_ids.find((l) => l.debit > 0).debit, 30);
+  // One layer posts the whole difference (240 -> 220); the lot layers only hold what each lot has.
+  assert.deepEqual(switchOnLayers.map((l) => [l.lot_id ?? null, l.value]), [[null, -20], [lotByName(db, p2.id, 'A').id, 0], [lotByName(db, p2.id, 'B').id, 0]]);
+  assert.equal(read(db, 'account.move', switchOnLayers[0].move_id).line_ids.find((l) => l.credit > 0).credit, 20);
+  assert.ok(switchOnLayers.slice(1).every((l) => !l.move_id));
   assert.equal(lotByName(db, p2.id, 'A').total_value, 100);
   assert.equal(lotByName(db, p2.id, 'B').total_value, 120);
   assert.equal(valuationReport(db)[p2.id].value, 220);
