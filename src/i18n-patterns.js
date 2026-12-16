@@ -312,6 +312,12 @@ const patterns = {
   'You cannot archive location {1} because it is used by warehouse {2}': 'لا يمكنك أرشفة الموقع {1} لأن المستودع {2} يستخدمه',
   "You can't disable locations {1} because they still contain products.": 'لا يمكنك تعطيل المواقع {1} لأنها لا تزال تحتوي على منتجات.',
   'Another parent/sub replenish location {1} exists, if you wish to change it, uncheck it first': 'يوجد موقع إعادة تزويد أب/فرعي آخر {1}؛ إذا أردت تغييره فألغِ تحديده أولاً',
+  'Only {1} {2} in stock at {3}': 'يتوفر {1} {2} فقط في المخزون في {3}',
+  'Serial {1} already exists for {2}': 'الرقم التسلسلي {1} موجود مسبقاً للمنتج {2}',
+  'You are going to transfer expired product lots: {1}. Do you want to proceed?': 'أنت على وشك نقل دفعات منتجات منتهية الصلاحية: {1}. هل تريد المتابعة؟',
+  'Cannot add done transfer(s) to a batch: {1}': 'لا يمكن إضافة تحويلات مكتملة إلى دفعة: {1}',
+  'Cannot add cancelled transfer(s) to a batch: {1}': 'لا يمكن إضافة تحويلات ملغاة إلى دفعة: {1}',
+  'Transfer(s) already in a batch: {1}': 'تحويلات موجودة بالفعل في دفعة: {1}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

@@ -3,7 +3,7 @@ import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
-import { removalOrder } from './location-strategy.js';
+import { pastRemoval, removalOrder } from './location-strategy.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
@@ -16,16 +16,17 @@ const lotNameLookup = (db) => {
   };
 };
 
-/** Free default-location stock after reservations in the active company. */
+/** Free default-location stock after reservations in the active company; lots past their removal date are not free. */
 export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null) {
   const company = getActiveCompany() ?? db.settings?.current_company_id ?? 1;
   const location = defaultStockLocationId(db, company);
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
-  const onHand = quants.length ? quants.filter((q) => (q.company_id ?? 1) === company && q.location_id === location).reduce((sum, q) => sum + q.quantity, 0)
+  const usable = quants.filter((q) => (q.company_id ?? 1) === company && q.location_id === location && !(q.lot_id && pastRemoval(db, q.lot_id)));
+  const onHand = quants.length ? usable.reduce((sum, q) => sum + q.quantity, 0)
     : company === (read(db, 'product', productId)?.company_id ?? 1) ? Number(read(db, 'product', productId)?.qty_available) || 0 : 0;
   if (quants.length) {
     const allocation = quantReservationMap(db, productId, company, { exceptPickingId, exceptMoId });
-    const held = quants.filter((q) => (q.company_id ?? 1) === company && q.location_id === location).reduce((sum, q) => sum + (allocation.get(q.id) || 0), 0);
+    const held = usable.reduce((sum, q) => sum + (allocation.get(q.id) || 0), 0);
     return Math.min(onHand, Number(read(db, 'product', productId)?.qty_available) || 0) - held;
   }
   const reserved = (db.records['stock.picking'] ?? []).filter((p) => p.id !== exceptPickingId && (p.company_id ?? 1) === company && ['outgoing', 'internal'].includes(p.picking_type) && p.state === 'ready' && (p.location_id ?? location) === location)
@@ -60,40 +61,25 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   const demands = [];
   for (const picking of db.records['stock.picking'] ?? []) {
     if (picking.id === exceptPickingId || (picking.company_id ?? 1) !== company || picking.state !== 'ready' || !['outgoing', 'internal'].includes(picking.picking_type)) continue;
-    for (const line of picking.move_ids ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.qty) || 0, location: picking.location_id ?? defaultLocation, lot: ['lot', 'serial'].includes(product?.tracking) ? line.lot_name : null });
+    const date = picking.scheduled_date || today();
+    for (const line of picking.move_ids ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.qty) || 0, location: picking.location_id ?? defaultLocation, lot: ['lot', 'serial'].includes(product?.tracking) ? line.lot_name : null, date });
   }
   for (const mo of db.records['mrp.production'] ?? []) {
     if (mo.id === exceptMoId || (mo.company_id ?? 1) !== company || !['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available') continue;
-    for (const line of mo.move_raw ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.to_consume) || 0, location: defaultLocation, lot: null });
+    for (const line of mo.move_raw ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.to_consume) || 0, location: defaultLocation, lot: null, date: today() });
   }
   demands.sort((a, b) => Number(!!b.lot) - Number(!!a.lot));
   for (const demand of demands) {
     let left = demand.qty;
     for (const q of orderedFor(demand.location)) {
-      if ((demand.lot && lotNameOf(q.lot_id) !== demand.lot)) continue;
+      if (demand.lot && lotNameOf(q.lot_id) !== demand.lot) continue;
+      if (!demand.lot && q.lot_id && pastRemoval(db, q.lot_id, demand.date)) continue;
       const take = Math.min(left, Math.max(0, q.quantity - reserved.get(q.id)));
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;
       if (left <= 1e-8) break;
     }
   }
   return reserved;
-}
-
-/** Free stock for a specific transfer, respecting company, source location and lot. */
-function freeForPicking(db, picking, productId, lotName) {
-  const company = picking.company_id ?? getActiveCompany() ?? 1;
-  const product = read(db, 'product', productId);
-  if (!['lot', 'serial'].includes(product?.tracking)) lotName = null;
-  const all = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
-  const defaultLocation = defaultStockLocationId(db, company);
-  const source = picking.location_id ?? defaultLocation;
-  if (!all.length) {
-    if (source !== defaultLocation || lotName) return 0;
-    return freeQty(db, productId, picking.id);
-  }
-  const reserved = quantReservationMap(db, productId, company, { exceptPickingId: picking.id });
-  return all.filter((q) => (q.company_id ?? 1) === company && q.location_id === source && (!lotName || read(db, 'stock.lot', q.lot_id)?.name === lotName))
-    .reduce((sum, q) => sum + q.quantity - (reserved.get(q.id) || 0), 0);
 }
 
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
@@ -113,8 +99,12 @@ function procurementAvailable(db, picking, line) {
   return Math.max(0, supplied - delivered);
 }
 
-/** Allocate constrained lots first, then unrestricted demand from the same product balance. */
+/** Allocate constrained lots first, then unrestricted demand from non-past-removal stock. */
 function pickingShortage(db, picking, moveLines) {
+  const company = picking.company_id ?? getActiveCompany() ?? 1;
+  const defaultLocation = defaultStockLocationId(db, company);
+  const source = picking.location_id ?? defaultLocation;
+  const date = picking.scheduled_date || today();
   const demands = new Map();
   for (const l of moveLines.filter((l) => isGoods(db, l))) {
     const lotName = ['lot', 'serial'].includes(read(db, 'product', l.product_id)?.tracking) ? l.lot_name : null;
@@ -123,13 +113,46 @@ function pickingShortage(db, picking, moveLines) {
     demand.qty += Number(l.qty) || 0; demands.set(key, demand);
   }
   const lines = [...demands.values()].sort((a, b) => Number(!!b.lot_name) - Number(!!a.lot_name));
-  const remaining = new Map();
+  const state = new Map();
+  const stateFor = (productId) => {
+    if (state.has(productId)) return state.get(productId);
+    const all = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
+    if (!all.length) {
+      const entry = { quantBased: false, unquantFree: source === defaultLocation ? Math.max(0, freeQty(db, productId, picking.id)) : 0 };
+      state.set(productId, entry);
+      return entry;
+    }
+    const reserved = quantReservationMap(db, productId, company, { exceptPickingId: picking.id });
+    const buckets = all
+      .filter((q) => (q.company_id ?? 1) === company && q.location_id === source)
+      .map((q) => ({
+        lotName: q.lot_id ? (read(db, 'stock.lot', q.lot_id)?.name ?? null) : null,
+        past: q.lot_id ? pastRemoval(db, q.lot_id, date) : false,
+        free: Math.max(0, q.quantity - (reserved.get(q.id) || 0)),
+      }));
+    const entry = { quantBased: true, buckets };
+    state.set(productId, entry);
+    return entry;
+  };
   let allocated = 0, short = null;
   for (const line of lines) {
-    if (!remaining.has(line.product_id)) remaining.set(line.product_id, Math.max(0, freeForPicking(db, picking, line.product_id, null)));
-    const free = line.lot_name ? Math.min(remaining.get(line.product_id), Math.max(0, freeForPicking(db, picking, line.product_id, line.lot_name))) : remaining.get(line.product_id);
-    const take = Math.min(Math.max(0, line.qty), free);
-    remaining.set(line.product_id, remaining.get(line.product_id) - take);
+    const st = stateFor(line.product_id);
+    let take = 0;
+    if (!st.quantBased) {
+      const avail = line.lot_name ? 0 : st.unquantFree;
+      take = Math.min(Math.max(0, line.qty), avail);
+      st.unquantFree -= take;
+    } else {
+      let left = Math.max(0, line.qty);
+      for (const b of st.buckets) {
+        if (line.lot_name ? b.lotName !== line.lot_name : b.past) continue;
+        const used = Math.min(left, b.free);
+        b.free -= used;
+        left -= used;
+        take += used;
+        if (left <= 1e-8) break;
+      }
+    }
     allocated += take;
     if (line.qty > take + 1e-8 && !short) short = line;
   }
@@ -194,10 +217,12 @@ function reserveMoveLines(db, picking) {
         if (left <= 1e-8) break;
       }
     }
+    const date = picking.scheduled_date || today();
     for (const { l, i } of indexed.filter(({ l }) => !l.lot_name)) {
       let left = Number(l.qty) || 0;
       const chunks = [];
       for (const q of ordered) {
+        if (q.lot_id && pastRemoval(db, q.lot_id, date)) continue;
         const avail = free.get(q.id) || 0;
         if (avail <= 1e-8) continue;
         const take = Math.min(left, avail);

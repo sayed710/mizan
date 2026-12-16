@@ -2,6 +2,7 @@
 // stock.picking (the last definition before it): its Cancel button replaces the plain state write, and Unreserve is new.
 import { read, search, write } from '../orm.js';
 import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchase-receipts.js';
+import { openPickingScrap } from './scrap.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
 // Only deliveries and internal transfers hold stock while ready (picking.js quantReservationMap); a receipt reserves nothing.
@@ -86,6 +87,7 @@ export const pickingActionModels = {
     }));
     const at = buttons.findIndex((b) => b.label === 'Cancel');
     const unreserve = { label: 'Unreserve', when: (r) => r.state === 'ready' && RESERVING.includes(r.picking_type), run: (db, r) => ({ db: unreservePicking(db, r) }) };
-    return { ...picking, form: { ...picking.form, buttons: [...buttons.slice(0, at), unreserve, ...buttons.slice(at)] } };
+    const scrap = { label: 'Scrap', when: (r) => ['ready', 'done'].includes(r.state), run: (db, r) => openPickingScrap(db, r) };
+    return { ...picking, form: { ...picking.form, buttons: [...buttons.slice(0, at), unreserve, scrap, ...buttons.slice(at)] } };
   },
 };

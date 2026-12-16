@@ -5,6 +5,7 @@ import { purchaseLineId } from './models/purchase-links.js';
 import { cleanRecord } from './validate.js';
 import { COSTING_KEYS } from './models/valuation-changes.js';
 import { appliedCounts, isCountAdjustment, replayCount } from './syncStockCounts.js';
+import { isScrapLayer, replayScrap, validatedScraps } from './syncStockScraps.js';
 import { costingEdits, editPosition, newLayersByProduct, replayCostingEdit } from './syncCostingEdits.js';
 
 const MISMATCH = 'Stock valuation of transfer {1} does not match the server computation';
@@ -38,8 +39,8 @@ function entryOf(db, moveId, full) {
   return [move.state, move.journal_id ?? null, move.date, move.move_type ?? 'entry', move.company_id ?? 1, sortJson(lines)];
 }
 
-/** One valuation layer without record ids (a count creates its own transfer), with the entry it posted. */
-const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
+/** One valuation layer without record ids (a count or a scrap creates its own transfer), with the entry it posted. */
+const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
   round(layer.quantity, 4), round(layer.value, 2), ...remaining(layer), entryOf(db, layer.move_id, full)];
 
 /**
@@ -55,15 +56,16 @@ function valuationOutcome(db, base, scope) {
     const prior = before.get(layer.id);
     if (prior) {
       if (scope.products.has(layer.product_id) && JSON.stringify(remaining(prior)) !== JSON.stringify(remaining(layer))) consumed.push([layer.id, ...remaining(layer)]);
-    } else if (inScope(layer, scope)) created.push(layerOutcome(db, layer, scope.fullEntries));
+    } else if (inScope(db, layer, scope)) created.push(layerOutcome(db, layer, scope.fullEntries));
   }
   return JSON.stringify([sortJson(created), sortJson(consumed)]);
 }
 
 /** Whether a new layer belongs to the operations the server repeats. */
-const inScope = (layer, { pickings, products, costed, counted }) => pickings.has(layer.picking_id) || (layer.opening && products.has(layer.product_id))
+const inScope = (db, layer, { pickings, products, costed, counted, scrapped }) => pickings.has(layer.picking_id) || (layer.opening && products.has(layer.product_id))
   || (layer.kind === 'revaluation' && costed.has(layer.product_id))
-  || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id));
+  || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id))
+  || (scrapped.has(layer.product_id) && isScrapLayer(db, layer));
 
 /** Transfers in the order the client validated them: a batch in its line order, the rest by id. */
 function validationOrder(original, changed, pickings) {
@@ -106,7 +108,7 @@ const keepingStored = (rec, before, keys) => ({ ...rec, ...Object.fromEntries(ke
 
 /**
  * The server's data with the diff's non-valuation records the validations price from: purchase orders (price,
- * currency, confirmation), products, categories and currency rates. Costs and costing methods are repeated as edits,
+ * currency, confirmation), products, categories, locations and currency rates. Costs and costing methods are repeated as edits,
  * and bills posted by the diff are shown one by one (see replayTransfer).
  * Records the validations themselves produce (layers, their entries, quants, lots, received quantities) are left
  * out, so the replay computes them again and only those outputs are compared.
@@ -119,7 +121,7 @@ function withStagedInputs(original, changed) {
     if (model === 'purchase.order') put(model, poBeforeValidation(original, rec, before));
     else if (model === 'product' && before) put(model, keepingStored(rec, before, [...PRODUCT_OUTPUTS, ...COSTING_KEYS.product]));
     else if (model === 'product.category') put(model, before ? keepingStored(rec, before, COSTING_KEYS[model]) : rec);
-    else if (model === 'res.currency' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
+    else if (model === 'res.currency' || model === 'stock.location' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
   }
   if (!seeded.size) return original;
   const records = { ...original.records };
@@ -153,7 +155,7 @@ function validateAgain(db, original, rec, date) {
   const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids: (rec.move_ids ?? []).map(({ quantity, ...line }) => line) };
   const list = db.records['stock.picking'] ?? [];
   const seeded = { ...db, records: { ...db.records, 'stock.picking': before ? list.map((item) => (item.id === rec.id ? pending : item)) : [...list, pending] } };
-  return validate.run(seeded, pending, undefined, { date }).db;
+  return validate.run(seeded, pending, undefined, { date, confirmExpired: true }).db;
 }
 
 /**
@@ -183,7 +185,7 @@ const completedTransfers = (original, staged, changed) => changed
   .filter((rec) => {
     const before = read(original, 'stock.picking', rec.id);
     if (before) return OPEN.includes(before.state);
-    // A transfer created done carries no valuation of its own (scrap moves are internal) unless it is a count.
+    // A transfer created done carries no valuation of its own (scraps are repeated from their own order) unless it is a count.
     return rec.picking_type !== 'internal' && !isCountAdjustment(staged, rec);
   });
 
@@ -195,7 +197,10 @@ function replayAll(start, original, staged, { pickings, edits, bills, layers }, 
   const runEdits = (until) => {
     const due = queue.filter((item) => item.at < until);
     queue = queue.slice(due.length);
-    for (const { edit } of due) db = edit.count ? replayCount(db, edit) : replayCostingEdit(db, edit, edit.layer?.date ?? today());
+    for (const { edit } of due) {
+      if (edit.count) db = replayCount(db, edit);
+      else db = edit.scrap ? replayScrap(db, edit) : replayCostingEdit(db, edit, edit.layer?.date ?? today());
+    }
   };
   try {
     for (const rec of pickings) {
@@ -218,9 +223,9 @@ function missesCompany(replay, original, costed, companies) {
 }
 
 /**
- * Transfers completed, costs edited and counts applied in a synced diff are repeated on the server's own data, seeded with the diff's
+ * Transfers completed, costs edited, counts applied and scraps validated in a synced diff are repeated on the server's own data, seeded with the diff's
  * pricing inputs, in the client's order and on the client's date, and every valuation record the client sent must equal
- * what the server computes. `companies` are the ones the user may open (null: all). Counts are repeated when another of
+ * what the server computes. `companies` are the ones the user may open (null: all). Counts and scraps are repeated when another of
  * these operations touches their products, or when the user posts no entries themself; such a user's entries must match in every field. Returns the error message, or null, and the journal entries this verified.
  */
 export function verifySyncedValuation(original, staged, changed, { companies = null, postsEntries = true } = {}) {
@@ -230,26 +235,29 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const verified = new Set();
   const layers = [...layersOf.values()].flat();
   const moved = new Set([...costed, ...done.flatMap((rec) => (rec.move_ids ?? []).map((line) => line.product_id))]);
-  const counts = appliedCounts(original, staged, changed, layers).filter(({ layer }) => moved.has(layer.product_id) || (!postsEntries && layer.move_id));
-  if (!done.length && !costed.size && !counts.length) return { error: null, verified };
+  const repeated = ({ layer }) => moved.has(layer.product_id) || (!postsEntries && layer.move_id);
+  const counts = appliedCounts(original, staged, changed, layers).filter(repeated);
+  const scraps = validatedScraps(original, changed, layers).filter(repeated);
+  if (!done.length && !costed.size && !counts.length && !scraps.length) return { error: null, verified };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
-  const mismatch = pickings.length ? MISMATCH.replace('{1}', name(pickings[0])) : COST_MISMATCH.replace('{1}', name(read(staged, 'product', [...costed][0] ?? counts[0].layer.product_id)));
+  const mismatch = pickings.length ? MISMATCH.replace('{1}', name(pickings[0])) : COST_MISMATCH.replace('{1}', name(read(staged, 'product', [...costed][0] ?? [...counts, ...scraps][0].layer.product_id)));
   const late = pickings.find((rec) => rec.date_done && !nearToday(rec.date_done));
   if (late) return { error: MISMATCH.replace('{1}', name(late)), verified };
-  if (edits.some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
+  if ([...edits, ...scraps].some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
   const ids = new Set(pickings.map((rec) => rec.id));
   const counted = new Set(counts.map(({ layer }) => layer.product_id));
-  const scope = { fullEntries: !postsEntries, pickings: ids, costed, counted, products: new Set([...moved, ...counted]) };
+  const scrapped = new Set(scraps.map(({ layer }) => layer.product_id));
+  const scope = { fullEntries: !postsEntries, pickings: ids, costed, counted, scrapped, products: new Set([...moved, ...counted, ...scrapped]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
   const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);
   const replays = (edits.some((edit) => !edit.layer) && pickings.length ? [false, true] : [false])
-    .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts], bills, layers }, placedLate));
+    .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps], bills, layers }, placedLate));
   if (!replays.some((replay) => replay && valuationOutcome(replay, original, scope) === expected)) {
     const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };
   }
-  for (const layer of layers) if (layer.move_id && inScope(layer, scope)) verified.add(layer.move_id);
+  for (const layer of layers) if (layer.move_id && inScope(staged, layer, scope)) verified.add(layer.move_id);
   return { error: null, verified };
 }

@@ -1,6 +1,7 @@
 // Removal strategies (Odoo product.removal): the order in which quants are taken when stock is reserved.
 // Leaf module (imports only the ORM) so picking.js can call it without joining the model import cycles.
 import { getActiveCompany, read } from '../orm.js';
+import { dayOf, today } from './common.js';
 
 const HELP = 'FIFO: products/lots that were stocked first will be moved out first.\n'
   + 'LIFO: products/lots that were stocked last will be moved out first.\n'
@@ -69,6 +70,15 @@ export function removalStrategy(db, productId, locationId) {
 export function quantRemovalDate(db, quant) {
   const lot = quant.lot_id ? read(db, 'stock.lot', quant.lot_id) : null;
   return lot?.removal_date || lot?.expiration_date || null;
+}
+
+/** Whether `lot` belongs to an expiry-tracked product and its removal_date is strictly before `date` (today when omitted). */
+export function pastRemoval(db, lot, date) {
+  const rec = typeof lot === 'number' ? read(db, 'stock.lot', lot) : lot;
+  if (!rec?.product_id || !rec?.removal_date) return false;
+  const product = read(db, 'product', rec.product_id);
+  if (!product?.use_expiration_date) return false;
+  return dayOf(rec.removal_date) < dayOf(date || today());
 }
 
 // Odoo orders by in_date; Mizan quants have no in_date yet, so the quant id (creation order) stands in.
