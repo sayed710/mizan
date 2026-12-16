@@ -1209,7 +1209,8 @@ export const crmModels = {
           label: 'Sales & Purchase',
           groups: [
             { title: 'Sales', fields: ['user_id', 'property_payment_term_id', 'pricelist_id', 'sale_warn_msg'] },
-            { title: 'Purchase', fields: ['property_supplier_payment_term_id', 'purchase_warn_msg', 'picking_warn_msg'] },
+            { title: 'Purchase', fields: ['property_supplier_payment_term_id', 'purchase_warn_msg'] },
+            { title: 'Inventory', fields: ['picking_warn_msg'] },
             { title: 'Misc', fields: ['ref', 'company_id', 'industry_id'] },
           ],
         },
