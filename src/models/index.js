@@ -127,6 +127,7 @@ import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
+import { productQuantityModels } from './stock-forecast-report.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -163,6 +164,7 @@ MODEL_MODULES.putawayModels = putawayModels;
 MODEL_MODULES.pickingExtensionModels = {
   get 'stock.picking'() { return extendPickingForPutaway(extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))))); },
 };
+MODEL_MODULES.productQuantityModels = productQuantityModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -569,6 +571,7 @@ const allApps = [
   {
     id: 'inventory', name: 'Inventory', color: ['#a855f7', '#be185d'],
     menus: [
+      { key: 'overview', label: 'Overview', type: 'report', report: 'inventoryOverview' },
       { label: 'Operations', children: [
         { key: 'transfers', label: 'Transfers', model: 'stock.picking' },
         { key: 'replenishment', label: 'Replenishment', model: 'stock.warehouse.orderpoint' },
@@ -589,8 +592,11 @@ const allApps = [
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
       { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'scrap-reason-tags', label: 'Scrap Reason Tags', model: 'stock.scrap.reason.tag' }, { key: 'package-types', label: 'Package Types', model: 'stock.package.type' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'storage-categories', label: 'Storage Categories', model: 'stock.storage.category' }, { key: 'putaway-rules', label: 'Putaway Rules', model: 'stock.putaway.rule' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
+        { key: 'moves-history', label: 'Moves History', type: 'report', report: 'inventoryMoves' },
+        { key: 'stock-by-location', label: 'Locations', type: 'report', report: 'stockByLocation' },
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
+        { key: 'forecast', label: 'Forecasted', type: 'report', report: 'forecastReport', hidden: true },
       ] },
     ],
   },

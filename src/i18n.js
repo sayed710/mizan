@@ -5902,6 +5902,22 @@ const ar = {
   'Source location does not exist': 'موقع المصدر غير موجود',
   'Source location must belong to the same company': 'يجب أن ينتمي موقع المصدر إلى نفس الشركة',
   'Line source must be within the transfer source': 'يجب أن يكون مصدر البند ضمن مصدر التحويل',
+  'Moves History': 'سجل الحركات',
+  'Inventory Adjustments': 'تعديلات المخزون',
+  Scrapped: 'متلف',
+  'Clear Filters': 'مسح عوامل التصفية',
+  'No Lot': 'بدون دفعة',
+  'Negative Stock': 'المخزون السالب',
+  'Expired Lots': 'الدفعات المنتهية الصلاحية',
+  'Free to Use': 'متاح للاستخدام',
+  Forecasted: 'المتوقع',
+  'Draft Incoming': 'الوارد المسودة',
+  'Draft Outgoing': 'الصادر المسودة',
+  'Reserved from stock': 'محجوز من المخزون',
+  'Inventory On Hand': 'المخزون المتاح',
+  'Free Stock': 'مخزون حر',
+  'Receipt Date': 'تاريخ الاستلام',
+  'Used by': 'مستخدم بواسطة',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
