@@ -117,7 +117,7 @@ test('done transfer in batch is rejected on confirm', () => {
   assert.throws(() => confirmBatch(db, read(db, 'stock.picking.batch', batchId)), /already done/i);
 });
 
-test('transfer in two non-cancelled batches is rejected on confirm', () => {
+test('a transfer in a non-cancelled batch is refused by a second one, even a draft', () => {
   let db = seed();
   let p1;
   ({ db, id: p1 } = create(db, 'stock.picking', {
@@ -134,13 +134,11 @@ test('transfer in two non-cancelled batches is rejected on confirm', () => {
   }));
   db = confirmBatch(db, read(db, 'stock.picking.batch', b1));
 
-  ({ db, id: b2 } = create(db, 'stock.picking.batch', {
-    state: 'draft',
-    picking_lines: [{ picking_id: p1 }],
-  }));
-  assert.throws(() => confirmBatch(db, read(db, 'stock.picking.batch', b2)), /another/i);
+  const second = { state: 'draft', picking_lines: [{ picking_id: p1 }] };
+  assert.throws(() => create(db, 'stock.picking.batch', second), /two open batches or waves/);
 
   db = write(db, 'stock.picking.batch', b1, { state: 'cancel' });
+  ({ db, id: b2 } = create(db, 'stock.picking.batch', second));
   db = confirmBatch(db, read(db, 'stock.picking.batch', b2));
   assert.equal(read(db, 'stock.picking.batch', b2).state, 'in_progress');
 });

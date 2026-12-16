@@ -7,7 +7,7 @@ import { today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
 import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, warehouseTypeField } from './stock-location.js';
-import { autoBatchPicking } from './batch.js';
+import { autoBatchOrWave } from './wave.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
 const CODES = [['incoming', 'Receipt'], ['outgoing', 'Delivery'], ['internal', 'Internal Transfer'], ['dropship', 'Dropship']];
@@ -162,6 +162,21 @@ function pickingTypeGuard(db, before, r) {
       return 'Batch limits must be nonnegative integers';
     }
   }
+  if (r.auto_batch && r.wave_group_by_category && !(r.wave_category_ids?.length)) {
+    return 'Select at least one product category for automatic wave grouping';
+  }
+  if (r.auto_batch && r.wave_group_by_location && !(r.wave_location_ids?.length)) {
+    return 'Select at least one location for automatic wave grouping';
+  }
+  for (const catId of r.wave_category_ids ?? []) {
+    if (!read(db, 'product.category', catId)) return 'Select existing product categories';
+  }
+  for (const locId of r.wave_location_ids ?? []) {
+    const loc = read(db, 'stock.location', locId);
+    if (!loc || loc.usage !== 'internal' || (loc.company_id ?? 1) !== company) {
+      return 'Wave grouping locations must be internal locations in the operation type company';
+    }
+  }
   if (before && before.code !== r.code && pickings(db).some((p) => p.picking_type_id === r.id)) return 'The type of operation cannot change once transfers use this operation type';
   return null;
 }
@@ -229,6 +244,14 @@ export const pickingTypeModels = {
       auto_batch: { type: 'boolean', label: 'Automatic Batches', help: 'Automatically put pickings into batches as they are confirmed when possible.' },
       batch_group_by_partner: { type: 'boolean', label: 'Contact', hideWhen: (r) => !r?.auto_batch },
       batch_group_by_destination: { type: 'boolean', label: 'Destination Country', hideWhen: (r) => !r?.auto_batch },
+      batch_group_by_src_loc: { type: 'boolean', label: 'Source Location', hideWhen: (r) => !r?.auto_batch },
+      batch_group_by_dest_loc: { type: 'boolean', label: 'Destination Location', hideWhen: (r) => !r?.auto_batch },
+      batch_auto_confirm: { type: 'boolean', label: 'Auto-confirm', help: 'Automatic batches and waves start in progress instead of draft.', hideWhen: (r) => !r?.auto_batch },
+      wave_group_by_product: { type: 'boolean', label: 'Product', help: 'Group transfer lines into waves by product.', hideWhen: (r) => !r?.auto_batch },
+      wave_group_by_category: { type: 'boolean', label: 'Product Category', help: 'Group transfer lines into waves by product category. Only the selected categories are grouped.', hideWhen: (r) => !r?.auto_batch },
+      wave_category_ids: { type: 'many2many', relation: 'product.category', label: 'Categories', widget: 'many2many_tags', hideWhen: (r) => !r?.auto_batch || !r?.wave_group_by_category },
+      wave_group_by_location: { type: 'boolean', label: 'Location', help: 'Group transfer lines into waves by source location. Only stock in the selected locations is grouped.', hideWhen: (r) => !r?.auto_batch },
+      wave_location_ids: { type: 'many2many', relation: 'stock.location', label: 'Locations', widget: 'many2many_tags', domain: (loc, r) => loc.usage === 'internal' && (loc.company_id ?? 1) === (r?.company_id ?? 1), hideWhen: (r) => !r?.auto_batch || !r?.wave_group_by_location },
       batch_max_pickings: { type: 'integer', label: 'Maximum Transfers per Batch', hideWhen: (r) => !r?.auto_batch },
       batch_max_lines: { type: 'integer', label: 'Maximum Lines per Batch', hideWhen: (r) => !r?.auto_batch },
       count_picking_draft: count('Draft', (p) => p.state === 'draft'),
@@ -239,7 +262,7 @@ export const pickingTypeModels = {
       count_picking: count('To Process', (p) => OPEN.includes(p.state)),
     },
     defaults: () => ({ code: 'incoming', active: true, sequence: 10, reservation_method: 'at_confirm', reservation_days_before: 0, reservation_days_before_priority: 0,
-      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_max_pickings: 0, batch_max_lines: 0, color: 0 }),
+      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0 }),
     onchange: (r, key, db) => (key === 'code' || key === 'warehouse_id' ? codeDefaults(db, r) : {}),
     guard: pickingTypeGuard,
     protectDelete: (db, r) => (pickings(db).some((p) => p.picking_type_id === r.id) || (db.records['stock.warehouse'] ?? []).some((w) => WAREHOUSE_TYPES.some(([f]) => w[f] === r.id))
@@ -253,7 +276,7 @@ export const pickingTypeModels = {
       title: 'name',
       groups: [['code', 'sequence_code', 'warehouse_id', 'company_id'], ['default_location_src_id', 'default_location_dest_id', 'return_picking_type_id', 'barcode', 'active']],
       tabs: [
-        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_max_pickings', 'batch_max_lines'] },
+        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
         { label: 'Overview', fields: ['count_picking_draft', 'count_picking_ready', 'count_picking_waiting', 'count_picking_late', 'count_picking_backorders', 'count_picking'] },
       ],
     },
@@ -379,11 +402,11 @@ export const pickingTypeModels = {
       groupBys: [...(base.groupBys ?? []), 'picking_type_id'],
       onCreate: (db, after, before, vals) => {
         const next = base.onCreate?.(db, after, before, vals) ?? db;
-        return after.state === 'ready' ? autoBatchPicking(next, after) : next;
+        return after.state === 'ready' ? autoBatchOrWave(next, after) : next;
       },
       onWrite: (db, after, before, vals) => {
         const next = base.onWrite?.(db, after, before, vals) ?? db;
-        return before?.state !== 'ready' && after.state === 'ready' ? autoBatchPicking(next, after) : next;
+        return before?.state !== 'ready' && after.state === 'ready' ? autoBatchOrWave(next, after) : next;
       },
       form: { ...base.form, groups: base.form.groups.map((g, i) => (i === 0 ? g.flatMap((f) => (f === 'picking_type' ? ['picking_type_id', 'picking_type'] : [f])) : g)) },
     };

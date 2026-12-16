@@ -3136,6 +3136,13 @@ MIGRATIONS.push({ version: 113, name: 'orderpoint-factor-percentage', up: (db) =
   if (!rules?.some((op) => Number(op.min_max_based_on_factor) === 1)) return db;
   return { ...db, records: { ...db.records, 'stock.warehouse.orderpoint': rules.map((op) => (Number(op.min_max_based_on_factor) === 1 ? { ...op, min_max_based_on_factor: 100 } : op)) } };
 } });
+
+// Automatic batches and waves start in progress unless auto-confirm is off; it is on by default.
+MIGRATIONS.push({ version: 114, name: 'operation-type-auto-confirm', up: (db) => {
+  const types = db.records?.['stock.picking.type'];
+  if (!types?.some((type) => type.batch_auto_confirm == null)) return db;
+  return { ...db, records: { ...db.records, 'stock.picking.type': types.map((type) => ({ ...type, batch_auto_confirm: type.batch_auto_confirm ?? true })) } };
+} });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

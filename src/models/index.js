@@ -71,6 +71,7 @@ import { routeModels } from './routes.js';
 import { financeModels, isFollowUpSmsDiff, postponeFollowUp, postponeFollowUpWizardSpec, unpostponeFollowUp } from './finance.js';
 import { currencyModels } from './currency.js';
 import { batchModels, extendPickingForBatch } from './batch.js';
+import { extendBatchForWave, extendPickingForWave } from './wave.js';
 import { packageModels } from './package.js';
 import { extendPickingForPackages } from './put-in-pack.js';
 import { lotExpiryModels } from './lot-expiry.js';
@@ -154,8 +155,11 @@ MODEL_MODULES.lotValuationModels = {
   get 'stock.lot'() { return extendLotForValuation(lotTraceModels['stock.lot']); },
 };
 MODEL_MODULES.scrapModels = scrapModels;
+MODEL_MODULES.batchExtensionModels = {
+  get 'stock.picking.batch'() { return extendBatchForWave(batchModels['stock.picking.batch']); },
+};
 MODEL_MODULES.pickingExtensionModels = {
-  get 'stock.picking'() { return extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))); },
+  get 'stock.picking'() { return extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking'])))); },
 };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
@@ -576,7 +580,8 @@ const allApps = [
       { key: 'products', label: 'Products', model: 'product' },
       { key: 'stock', label: 'Stock', model: 'product', view: 'list', domain: (r) => r.type === 'goods' },
       { key: 'lots', label: 'Lots/Serial Numbers', model: 'stock.lot' },
-      { key: 'batches', label: 'Batch Transfers', model: 'stock.picking.batch' },
+      { key: 'batches', label: 'Batch Transfers', model: 'stock.picking.batch', domain: (r) => !r.is_wave, defaults: { is_wave: false } },
+      { key: 'waves', label: 'Wave Transfers', model: 'stock.picking.batch', domain: (r) => Boolean(r.is_wave), defaults: { is_wave: true } },
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
