@@ -8,24 +8,30 @@ import { childLocationIds, pastRemoval, removalOrder } from './location-strategy
 import { lineDestination } from './putaway.js';
 
 const EPS = 1e-8;
-const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
-/**
- * What an open line holds of the stock: all its demand once the transfer is ready, or exactly `quantity` when the
- * reservation found only part of it (`auto_qty` marks a quantity the reservation wrote, not the user).
- */
-export const heldQty = (picking, l) => (l.auto_qty ? Math.max(0, Number(l.quantity) || 0) : picking.state === 'ready' ? Number(l.qty) || 0 : 0);
+const entered = (l) => l.quantity != null && l.quantity !== '';
+/** Whether a partial reservation looked after this line: `auto_qty` is the part of its demand it holds. */
+export const partlyHeld = (l) => l.auto_qty != null;
+/** Whether the line's quantity is still the one the reservation wrote; the user's own edit makes it differ from `auto_qty`. */
+export const autoQuantity = (l) => partlyHeld(l) && entered(l) && Number(l.quantity) === Number(l.auto_qty);
+/** A quantity the reservation wrote never ships more than the demand, which may have been lowered since. */
+const doneQty = (l) => (!entered(l) ? Number(l.qty) || 0 : autoQuantity(l) ? Math.min(Number(l.quantity), Number(l.qty) || 0) : Number(l.quantity) || 0);
+/** What an open line holds of the stock: all its demand once the transfer is ready, or the part a partial reservation found. */
+export const heldQty = (picking, l) => {
+  if (!partlyHeld(l)) return picking.state === 'ready' ? Number(l.qty) || 0 : 0;
+  return Math.max(0, Math.min(Number(l.auto_qty) || 0, Number(l.qty) || 0, entered(l) ? Number(l.quantity) || 0 : Infinity));
+};
 const OPEN_STEPS = ['waiting', 'ready'];
 const RESERVING = ['outgoing', 'internal'];
 /** A transfer's shipping policy; one made before the policy existed follows its operation type. */
 const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
 /** Whether Check Availability may still find stock for a transfer: it waits, or it holds only part of its demand. */
-export const isShort = (picking) => picking.state === 'waiting' || (picking.state === 'ready' && (picking.move_ids ?? []).some((l) => l.auto_qty));
+export const isShort = (picking) => picking.state === 'waiting' || (picking.state === 'ready' && (picking.move_ids ?? []).some(partlyHeld));
 /** Changing the policy of a transfer that holds part of its goods moves it between Waiting and Ready at once. */
 export function withPolicyState(db, vals, before) {
   const next = { ...before, ...vals };
   if (!before || (before.move_type ?? null) === (next.move_type ?? null) || before.state !== next.state || !OPEN_STEPS.includes(next.state)) return vals;
   const lines = next.move_ids ?? [];
-  if (!lines.some((l) => l.auto_qty) || !lines.some((l) => heldQty(next, l) > EPS)) return vals;
+  if (!lines.some(partlyHeld) || !lines.some((l) => heldQty(next, l) > EPS)) return vals;
   const state = shippingPolicy(db, next) === 'one' ? 'waiting' : 'ready';
   return state === next.state ? vals : { ...vals, state };
 }
@@ -318,18 +324,19 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
 }
 
 const placed = (chunks) => chunks.length > 1 || chunks.some((c) => c.lotName || c.packageId || c.locationId);
-const typedDone = (l) => l.quantity != null && l.quantity !== '' && !l.auto_qty;
+const typedDone = (l) => entered(l) && !autoQuantity(l);
+const unmarked = ({ auto_qty: _held, ...l }) => l;
 
 /** A line the stock covers in part: what was found, held by quantity, and the rest of its demand still to come. */
 function partlyReserved(line, chunks, isSerial) {
   const found = chunks.reduce((sum, c) => sum + c.qty, 0);
   const rest = (Number(line.qty) || 0) - found;
-  const held = (l) => ({ ...l, quantity: Number(l.qty) || 0, auto_qty: true });
+  const held = (l) => ({ ...l, quantity: Number(l.qty) || 0, auto_qty: Number(l.qty) || 0 });
   // The line keeps its whole demand when the stock found is where (and the lot) the line already asks for.
   const [only] = chunks;
   const asAsked = chunks.length === 1 && (only.lotName || null) === (line.lot_name || null) && (only.packageId || null) === (line.package_id || null) && (only.locationId || null) === (line.location_id || null);
-  if (asAsked || !placed(chunks)) return [{ ...line, quantity: found, auto_qty: true }];
-  return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: true, qty: rest }] : [])];
+  if (asAsked || !placed(chunks)) return [{ ...line, quantity: found, auto_qty: found }];
+  return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: 0, qty: rest }] : [])];
 }
 
 /** Whether the transfer that brings this one its goods is still to be validated. */
@@ -340,11 +347,12 @@ export function joinHeld(lines) {
   const out = [];
   const at = new Map();
   for (const line of lines) {
-    const { qty, quantity, ...rest } = line;
-    const key = JSON.stringify(Object.entries(rest).filter(([, v]) => v != null && v !== '').sort(([a], [b]) => (a < b ? -1 : 1)));
+    const { qty, quantity, auto_qty, ...rest } = line;
+    const key = JSON.stringify(Object.entries({ ...rest, marked: auto_qty != null }).filter(([, v]) => v != null && v !== '').sort(([a], [b]) => (a < b ? -1 : 1)));
     const same = typedDone(line) ? undefined : at.get(key);
     if (same === undefined) { if (!typedDone(line)) at.set(key, out.length); out.push(line); continue; }
-    out[same] = { ...out[same], qty: (Number(out[same].qty) || 0) + (Number(qty) || 0), ...(quantity != null ? { quantity: (Number(out[same].quantity) || 0) + (Number(quantity) || 0) } : {}) };
+    out[same] = { ...out[same], qty: (Number(out[same].qty) || 0) + (Number(qty) || 0), ...(quantity != null ? { quantity: (Number(out[same].quantity) || 0) + (Number(quantity) || 0) } : {}),
+      ...(auto_qty != null ? { auto_qty: Number(out[same].auto_qty) + Number(auto_qty) } : {}) };
   }
   return out;
 }
@@ -359,8 +367,8 @@ function reserveMoveLines(db, picking) {
   if (!RESERVING.includes(picking.picking_type)) return { state: 'ready', move_ids: given };
   // A later step takes only what the step before it brings (Odoo's "Waiting Another Operation").
   if (awaitsStep(db, picking)) return { state: 'waiting', move_ids: given };
-  const again = given.some((l) => l.auto_qty);
-  const lines = given.map((line) => { const { auto_qty, quantity: _held, ...l } = line; return auto_qty ? l : line; });
+  const again = given.some(partlyHeld);
+  const lines = given.map((line) => { const { quantity: _held, ...l } = unmarked(line); return autoQuantity(line) ? l : unmarked(line); });
   const type = effectivePickingType(db, picking);
   const assignLots = !(type && !type.use_existing_lots && !picking.return_of);
   const company = picking.company_id ?? getActiveCompany() ?? 1;
@@ -381,24 +389,31 @@ function reserveMoveLines(db, picking) {
     const chunks = takeStock(db, stock, l, Math.min(Number(l.qty), supplied), { ...where, tracked });
     const qty = chunks.reduce((sum, c) => sum + c.qty, 0);
     const short = qty < Number(l.qty) - EPS;
-    // Quantities the user entered stay as entered: such a line holds all of its demand or nothing.
+    // Quantities the user entered stay as entered: such a line holds all of its demand or nothing, except one changed
+    // after a partial reservation, which keeps holding what it ships.
     const refused = short && typedDone(l);
-    if (refused) stocks.set(l.product_id, untouched);
-    else supplies.set(supplyKey, supplied - qty);
-    found.set(i, { chunks: refused ? [] : chunks, short, serial: tracked && assignLots && read(db, 'product', l.product_id)?.tracking === 'serial' });
+    let kept = 0;
+    if (refused) {
+      const back = { ...untouched, ...(untouched.free ? { free: new Map(untouched.free) } : {}) };
+      stocks.set(l.product_id, back);
+      if (partlyHeld(given[i])) kept = takeStock(db, back, l, Math.min(Number(l.quantity) || 0, qty), { ...where, tracked }).reduce((sum, c) => sum + c.qty, 0);
+    }
+    supplies.set(supplyKey, supplied - (refused ? kept : qty));
+    found.set(i, { chunks: refused ? [] : chunks, kept, short, serial: tracked && assignLots && read(db, 'product', l.product_id)?.tracking === 'serial' });
   }
   const results = [...found.values()];
   const complete = !results.some((f) => f.short);
-  if (!complete && !results.some((f) => f.chunks.length)) return { state: 'waiting', move_ids: lines };
+  if (!complete && !results.some((f) => f.chunks.length || f.kept)) return { state: 'waiting', move_ids: lines };
   let move_ids = lines.flatMap((l, i) => {
     const f = found.get(i);
     if (!f) return [l];
     if (complete) return placed(f.chunks) ? splitReservedLine(l, f.chunks, f.serial) : [l];
-    if (typedDone(l)) return placed(f.chunks) ? splitReservedLine(l, f.chunks, f.serial) : [l];
+    // Held in full, a typed quantity is marked with the whole demand: equal to the quantity it would read as the reservation's own.
+    if (typedDone(l)) return f.short ? [{ ...l, auto_qty: f.kept >= Number(l.quantity) - EPS ? Number(l.qty) : f.kept }] : placed(f.chunks) ? splitReservedLine(l, f.chunks, f.serial) : [l];
     return partlyReserved(l, f.chunks, f.serial);
   });
   if (again) move_ids = joinHeld(move_ids);
-  const whole = wholePackages(db, complete ? move_ids : move_ids.map((l) => (l.auto_qty ? { ...l, qty: l.quantity } : l)), source, company);
+  const whole = wholePackages(db, complete ? move_ids : move_ids.map((l) => ({ ...l, qty: heldQty({ state: 'ready' }, l) })), source, company);
   if (whole.size) move_ids = move_ids.map((l) => (whole.has(l.package_id) && !l.result_package_id ? { ...l, result_package_id: l.package_id } : l));
   return { state: complete || shippingPolicy(db, picking) !== 'one' ? 'ready' : 'waiting', move_ids };
 }

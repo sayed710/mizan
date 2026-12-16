@@ -20,10 +20,16 @@ export function queuedDeliveryMail(db, picking) {
     ? { delivery_email: 'pending' } : {};
 }
 
-export function deliveryMailGuard(before, r) {
+/** A delivery is confirmed once its goods left: validating writes a valuation layer for each product it ships. */
+function goodsLeft(db, picking) {
+  const shipped = new Set((db.records['stock.valuation.layer'] ?? []).filter((l) => l.picking_id === picking.id && Number(l.quantity) < 0).map((l) => l.product_id));
+  return (picking.move_ids ?? []).every((l) => !(Number(l.qty) > 0) || read(db, 'product', l.product_id)?.type !== 'goods' || shipped.has(l.product_id));
+}
+
+export function deliveryMailGuard(db, before, r) {
   const was = before?.delivery_email ?? null;
   const now = r.delivery_email ?? null;
   if (was === now) return null;
-  if (now === 'pending' && !was && before?.state !== 'done' && r.state === 'done' && r.picking_type === 'outgoing') return null;
+  if (now === 'pending' && !was && before?.state !== 'done' && r.state === 'done' && queuedDeliveryMail(db, r).delivery_email && goodsLeft(db, r)) return null;
   return NEXT[was]?.includes(now) ? null : 'The confirmation email is sent only when a delivery is validated';
 }
