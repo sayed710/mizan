@@ -54,13 +54,13 @@ function CodeSvg({ value, type }) {
 
 function LabelCard({ label, format, type }) {
   return (
-    <div className={`label label-${format} label-${type}`}>
-      <div className="label-name" dir="auto">{label.name}</div>
+    <div className={`label label-${format} label-${type}`} dir="auto">
+      <div className="label-name">{label.name}</div>
       <div className="label-code"><CodeSvg value={label.barcode} type={type} /></div>
       <div className="label-text" dir="ltr">{label.text}</div>
-      <div className="label-reference" dir="auto">{label.reference}</div>
-      <div className="label-packaging" dir="auto">{label.packaging}</div>
-      {format === '2x7' && <div className="label-extra" dir="auto">{label.extra}</div>}
+      <div className="label-reference">{label.reference}</div>
+      <div className="label-packaging">{label.packaging}</div>
+      {format === '2x7' && <div className="label-extra">{label.extra}</div>}
       <div className="label-price" dir="ltr">{label.price}</div>
     </div>
   );

@@ -821,9 +821,9 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 }
 .label > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .label > :empty { display: none; }
-.label-name { grid-area: name; font-weight: 700; font-size: 1.15em; text-align: center; }
+.label-name { grid-area: name; font-weight: 700; font-size: 1.15em; line-height: 1.35; text-align: center; }
 .label-code { grid-area: code; display: flex; justify-content: center; direction: ltr; }
-.label-code svg { display: block; width: auto; max-width: 100%; height: var(--code); }
+.label-code svg { display: block; width: 100%; max-width: 60mm; height: var(--code); }
 .label-text { grid-area: text; text-align: center; font-size: 0.9em; letter-spacing: 0.06em; }
 .label-reference { grid-area: ref; }
 .label-packaging { grid-area: pack; font-weight: 600; }
@@ -834,7 +834,7 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 .label-dymo { --code: 9mm; padding: 2mm 3mm; font-size: 7.5pt; gap: 0.4mm 2mm; }
 /* A price tag: the product on one side, its price on the other, the code along the bottom. */
 .label-2x7 {
-  --code: 10mm; padding: 5mm 8mm; font-size: 9pt;
+  --code: 10mm; padding: 3mm 8mm; row-gap: 0.4mm; font-size: 9pt;
   grid-template: 'name price' auto 'ref price' auto 'pack price' auto 'extra extra' auto 'code code' auto 'text text' auto / minmax(0, 1fr) auto;
 }
 .label-2x7 .label-name { text-align: start; font-size: 1.35em; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
@@ -847,7 +847,9 @@ html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
 .label-qr.label-4x7 { --code: 20mm; padding: 3mm; gap: 0.8mm 2mm; }
 .label-qr.label-4x12 { --code: 17mm; gap: 0.3mm 2mm; padding: 2.2mm 3mm; }
 .label-qr .label-name, .label-qr .label-text { text-align: start; }
-.label-qr .label-price { justify-self: start; }
+.label-qr .label-price, .label-qr .label-text { justify-self: start; }
+.label-qr .label-code svg { width: auto; }
+.label-qr.label-dymo .label-name { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .label-qr .label-code { align-self: center; }
 .label-qr:not(:has(svg)) { grid-template-columns: 0 minmax(0, 1fr); }
 .label-empty { display: block; }
