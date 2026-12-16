@@ -7,7 +7,6 @@ import { models } from './models/index.js';
 import { agreementSupplierInfos, confirmRequisition, newQuotationFromRequisition } from './models/purchaseplus.js';
 import { purchaseReportLines } from './models/purchaseReport.js';
 import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
-import { stockUomId } from './models/uom.js';
 import { today } from './models/common.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
@@ -147,18 +146,24 @@ test('selecting an order on a vendor bill leaves its receipt and pricing fields 
   assert.deepEqual(stray, []);
 });
 
-test('replenishment rounds a fractional vendor minimum up to whole stock units', () => {
-  const { db: start, goods } = setup();
-  let db = create(start, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 9, min_qty: 1.5, company_id: 1 }).db;
+test('replenishment rounds up to Multiple when configured without raising to vendor minimum', () => {
+  const { db: start } = setup();
+  const part = create(start, 'product', { name: 'Frac Part', type: 'goods', cost: 5 });
+  const units = search(part.db, 'uom.uom').find((u) => u.name === 'Units');
+  let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, min_qty: 1.5, company_id: 1 }).db;
   const wh = search(db, 'stock.warehouse')[0];
-  const op = create(db, 'stock.warehouse.orderpoint', { product_id: goods, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 1, company_id: 1 });
-  db = write(op.db, 'uom.uom', stockUomId(op.db, read(op.db, 'product', goods)), { rounding: 1 });
-  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 2);
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 1, replenishment_uom_id: units.id, company_id: 1 });
+  // A2: min_qty 1.5 does not raise 1; A3: Multiple Units rounds fractional demand 1.2 -> 2.
+  assert.equal(computeQtyToOrder(op.db, read(op.db, 'stock.warehouse.orderpoint', op.id)), 1);
+  const frac = write(op.db, 'stock.warehouse.orderpoint', op.id, { product_max_qty: 1.2 });
+  assert.equal(computeQtyToOrder(frac, read(frac, 'stock.warehouse.orderpoint', op.id)), 2);
 });
 
 test('replenishment orders into the warehouse of the rule, never into a quotation delivering elsewhere', () => {
-  const { db: start, goods } = setup();
-  let db = create(start, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 9, company_id: 1 }).db;
+  const { db: start } = setup();
+  const part = create(start, 'product', { name: 'Multi-WH Part', type: 'goods', cost: 5 }).db;
+  const goods = search(part, 'product').at(-1).id;
+  let db = create(part, 'product.supplierinfo', { partner_id: 2, product_id: goods, price: 9, company_id: 1 }).db;
   const main = search(db, 'stock.warehouse')[0];
   const location = create(db, 'stock.location', { name: 'Second stock', usage: 'internal', company_id: 1 });
   const second = create(location.db, 'stock.warehouse', { name: 'Second', code: 'SEC', company_id: 1, lot_stock_id: location.id });
@@ -187,14 +192,16 @@ test('a secondary warehouse never extends a replenishment quotation without a wa
 });
 
 test('a blanket order without room beside the draft lines never raises the demand another vendor takes', () => {
-  const { db: start, goods } = setup();
-  const req = blanket(start, goods);
+  const { db: start } = setup();
+  const part = create(start, 'product', { name: 'Blanket Overflow Part', type: 'goods', cost: 40, vendor_id: 3 });
+  const goods = part.id;
+  const req = blanket(part.db, goods);
   let db = write(req.db, 'product.supplierinfo', agreementSupplierInfos(req.db, req.id)[0].id, { min_qty: 12 });
-  db = write(db, 'product', goods, { vendor_id: 3 });
   const wh = search(db, 'stock.warehouse')[0];
   const quote = newQuotationFromRequisition(db, req.id);
-  db = write(quote.db, 'purchase.order', quote.id, { origin: 'Replenishment', warehouse_id: wh.id, order_line: [{ product_id: goods, qty: 15, price_unit: 30, tax: 0 }] });
-  const op = create(db, 'stock.warehouse.orderpoint', { product_id: goods, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 3, product_max_qty: 3, company_id: 1 });
+  // 18 of 20 on draft RFQ leaves only 2 (< 3 needed): vendor 3 takes 3 without blanket min raising it.
+  db = write(quote.db, 'purchase.order', quote.id, { origin: 'Replenishment', warehouse_id: wh.id, order_line: [{ product_id: goods, qty: 18, price_unit: 30, tax: 0 }] });
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: goods, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 3, product_max_qty: 3, qty_to_order_manual: 3, trigger: 'manual', company_id: 1 });
   db = orderOrderpoints(op.db, [op.id]);
   const made = search(db, 'purchase.order').find((p) => p.partner_id === 3 && p.origin === 'Replenishment');
   assert.deepEqual(made.order_line.map((l) => l.qty), [3]);

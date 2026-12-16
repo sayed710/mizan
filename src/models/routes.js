@@ -5,7 +5,7 @@ import { invoiceCounterpartAccount, partnerAccount, postEntry, postedBillLine } 
 import { costMethod, ownedQuantity, stockAccount, writeCost } from './valuation.js';
 import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
-import { getForecast, orderOrderpoints } from './orderpoint.js';
+import { computeQtyToOrder, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 
@@ -223,11 +223,11 @@ export function replenish(db, at = today()) {
   );
 
   const toOrder = orderpoints.filter(
-    (op) => getForecast(db, op) < op.product_min_qty || (op.qty_to_order_manual != null && Number(op.qty_to_order_manual) > 0),
+    (op) => (op.qty_to_order_manual != null && op.qty_to_order_manual !== '' ? Number(op.qty_to_order_manual) : computeQtyToOrder(db, op, at)) > 0,
   );
   if (!toOrder.length) return db;
 
-  return orderOrderpoints(db, toOrder.map((op) => op.id));
+  return orderOrderpoints(db, toOrder.map((op) => op.id), at);
 }
 
 /** Cost reclassification, difference and capitalization lines shared across periodic and perpetual landed costs. */

@@ -1,0 +1,370 @@
+// Reordering rule lead times, horizon-bounded forecast, in-progress quantities, deadline, and company settings.
+import { read, search } from '../orm.js';
+import { addDays, dayOf, today } from './common.js';
+import {
+  blanketCanServe,
+  supplierMinQty,
+  supplierUomId,
+  supplierValidOn,
+  usableSuppliers,
+  vendorLine,
+} from './routes.js';
+import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
+import { mainWarehouse } from './warehouse.js';
+
+export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
+const PLAN_CACHE = new WeakMap();
+
+export function companyHorizonDays(db, companyId = 1) {
+  const company = read(db, 'res.company', companyId ?? 1);
+  const v = company?.horizon_days;
+  return v == null || v === '' ? 365 : Number(v);
+}
+
+export function companyDaysToPurchase(db, companyId = 1) {
+  const company = read(db, 'res.company', companyId ?? 1);
+  const v = company?.days_to_purchase;
+  return v == null || v === '' ? 0 : Number(v);
+}
+
+export function childLocationIds(db, rootLocationId) {
+  const ids = new Set([rootLocationId]);
+  const all = db.records['stock.location'] ?? [];
+  let size;
+  do {
+    size = ids.size;
+    for (const l of all) {
+      if (ids.has(l.parent_id)) ids.add(l.id);
+    }
+  } while (size !== ids.size);
+  return ids;
+}
+
+/** Total on-hand quantity for this rule's product from internal quants at location and children. */
+export function getOnHand(db, op) {
+  const companyId = op.company_id ?? 1;
+  const childIds = childLocationIds(db, op.location_id);
+  const locs = db.records['stock.location'] ?? [];
+  const internalLocs = new Set(
+    [...childIds].filter((id) => locs.find((l) => l.id === id)?.usage === 'internal'),
+  );
+  const companyQuants = (db.records['stock.quant'] ?? []).filter(
+    (q) => q.product_id === op.product_id && (q.company_id ?? 1) === companyId,
+  );
+  if (!companyQuants.length) {
+    const wh = op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id) : null;
+    if (!wh || op.location_id === wh.lot_stock_id) {
+      const p = read(db, 'product', op.product_id);
+      if (p && (!p.company_id || p.company_id === companyId)) return Number(p.qty_available) || 0;
+    }
+    return 0;
+  }
+  return companyQuants
+    .filter((q) => internalLocs.has(q.location_id))
+    .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
+}
+
+/** Calendar day of a planned date, or null when there is none. */
+export const planDay = (date) => (date ? dayOf(date) : null);
+
+/** Components of a manufacturing order: its own lines, else its bill of materials scaled to the order. */
+export function componentMoves(db, mo) {
+  if (mo.move_raw?.length) return mo.move_raw;
+  const bom = mo.bom_id ? read(db, 'mrp.bom', mo.bom_id) : null;
+  const factor = (Number(mo.product_qty) || 0) / (Number(bom?.product_qty) || 1);
+  return (bom?.components ?? []).map((c) => ({
+    product_id: c.product_id,
+    to_consume: lineToStockQty(db, { ...c, qty: (Number(c.qty) || 0) * factor }, read(db, 'product', c.product_id)),
+  }));
+}
+
+const moWarehouseMatches = (op, moWhId, mainWh, isWhStockLoc) => {
+  if (!isWhStockLoc && op.warehouse_id) return false;
+  if (moWhId) return !op.warehouse_id || moWhId === op.warehouse_id;
+  return !op.warehouse_id || !mainWh || op.warehouse_id === mainWh.id;
+};
+
+/** All planned stock moves (transfers in and out, products made, components used) scoped to the rule's location. */
+function collectPlannedMoves(db, op) {
+  const companyId = op.company_id ?? 1;
+  const childIds = childLocationIds(db, op.location_id);
+  const wh = op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id) : null;
+  const mainWh = mainWarehouse(db, companyId);
+  const isWhStockLoc = Boolean(wh && wh.lot_stock_id === op.location_id);
+  const prod = read(db, 'product', op.product_id);
+  const moves = [];
+
+  // Every transfer crossing the rule's location counts once, so a routed chain moves the stock at the step that
+  // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt).
+  const isInside = (p, field) => {
+    const loc = p[field];
+    if (loc) return childIds.has(loc);
+    const isStockEnd = p.picking_type === 'internal' || p.picking_type === (field === 'location_dest_id' ? 'incoming' : 'outgoing');
+    if (!isWhStockLoc || !isStockEnd) return false;
+    const pWh = p.warehouse_id ?? mainWh?.id ?? null;
+    return !op.warehouse_id || !pWh || pWh === op.warehouse_id;
+  };
+
+  for (const p of db.records['stock.picking'] ?? []) {
+    if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
+    const sign = Number(isInside(p, 'location_dest_id')) - Number(isInside(p, 'location_id'));
+    if (!sign) continue;
+    for (const m of p.move_ids ?? []) {
+      if (m.product_id !== op.product_id) continue;
+      const qty = lineToStockQty(db, m, prod);
+      if (qty) moves.push({ date: planDay(m.date || p.scheduled_date), qty: sign * qty });
+    }
+  }
+
+  for (const mo of db.records['mrp.production'] ?? []) {
+    if (!['confirmed', 'progress'].includes(mo.state) || (mo.company_id ?? 1) !== companyId) continue;
+    if (!moWarehouseMatches(op, mo.warehouse_id ?? null, mainWh, isWhStockLoc)) continue;
+    const made = mo.product_id === op.product_id ? Number(mo.product_qty) || 0 : 0;
+    if (made) moves.push({ date: planDay(mo.date_finished || mo.date_deadline || mo.date_start), qty: made });
+    const used = componentMoves(db, mo).filter((m) => m.product_id === op.product_id)
+      .reduce((sum, m) => sum + (Number(m.to_consume) || 0), 0); // stock moves only when the order is done
+    if (used) moves.push({ date: planDay(mo.date_start || mo.date_deadline), qty: -used });
+  }
+  return moves;
+}
+
+/** Displayed total forecast quantity across all planned moves. */
+export function getForecast(db, op) {
+  const onHand = getOnHand(db, op);
+  const netMoves = collectPlannedMoves(db, op).reduce((sum, m) => sum + m.qty, 0);
+  return onHand + netMoves;
+}
+
+/** Forecast quantity counting only planned moves dated on or before `horizonDate` (undated moves count). */
+export function getForecastAtHorizon(db, op, horizonDate) {
+  const onHand = getOnHand(db, op);
+  const netMoves = collectPlannedMoves(db, op)
+    .filter((m) => !horizonDate || !m.date || m.date <= horizonDate)
+    .reduce((sum, m) => sum + m.qty, 0);
+  return onHand + netMoves;
+}
+
+/** Whether a reordering rule manufactures or buys: its own route, else the product's. */
+export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
+
+export const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+
+export const isReplenishment = (op, states = ['draft']) => (po) =>
+  states.includes(po.state) && po.origin === 'Replenishment' && (po.company_id ?? 1) === (op.company_id ?? 1);
+
+/**
+ * A blanket order competes while it can serve the new demand plus all lines of this product already on active
+ * draft/sent/to-approve replenishment RFQs of that agreement (including this rule's own lines since POs append).
+ */
+export const servesDemand = (db, op, stockUnit, { includeOwn = true } = {}) => (s, qty) => {
+  if (!s.purchase_requisition_id) return true;
+  const alongside = search(db, 'purchase.order')
+    .filter((po) => isReplenishment(op, IN_PROGRESS_PO_STATES)(po) && po.requisition_id === s.purchase_requisition_id)
+    .flatMap((po) => po.order_line ?? [])
+    .filter((l) => !l.display_type && l.product_id === op.product_id && (includeOwn || !ownLineOf(op)(l)));
+  return blanketCanServe(db, s.purchase_requisition_id, op.product_id, qty, {
+    uomId: stockUnit,
+    companyId: op.company_id ?? 1,
+    alongside,
+  });
+};
+
+/** Validated rule `supplier_id` if set and applicable to this rule's product and company. */
+export function explicitSupplierLine(db, op, prod, stockUnit, date) {
+  if (!op.supplier_id || !prod) return null;
+  const s = read(db, 'product.supplierinfo', op.supplier_id);
+  if (!s || s.product_id !== prod.id) return null;
+  const companyId = op.company_id ?? 1;
+  if (s.company_id && s.company_id !== companyId) return null;
+  if (stockUnit && s.uom_id && !unitsCompatible(db, s.uom_id, stockUnit)) return null;
+  if (!supplierValidOn(s, date)) return null;
+  return s;
+}
+
+/**
+ * Selects the supplierinfo line and vendor partner that a Buy rule would order `qty` from.
+ * Never raises qty to vendor min; when no line's minimum is met, picks the vendor as if the smallest min were ordered.
+ */
+export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
+  if (!prod || orderpointRoute(op, prod) === 'manufacture') return { seller: null, partnerId: null, qualified: false };
+  const companyId = op.company_id ?? 1;
+  const stockUnit = stockUomId(db, prod);
+  const serves = servesDemand(db, op, stockUnit);
+  const explicit = explicitSupplierLine(db, op, prod, stockUnit, at);
+  if (explicit) {
+    const min = supplierMinQty(db, prod, explicit, stockUnit, { round: false });
+    // A fixed blanket order without room left keeps its vendor, but the order is not made against the agreement.
+    const offAgreement = !serves(explicit, qty || 0);
+    const qualified = min <= (qty || 0) + 1e-9 && !offAgreement;
+    return { seller: explicit, partnerId: explicit.partner_id ?? null, qualified, explicit: true, offAgreement };
+  }
+  const probeQty = Math.max(qty || 0, 0);
+  const qualified = vendorLine(db, prod.id, {
+    qty: probeQty, date: at, companyId, uomId: stockUnit, accept: (s) => serves(s, probeQty),
+  });
+  if (qualified) return { seller: qualified, partnerId: qualified.partner_id ?? null, qualified: true, explicit: false };
+
+  if (!prod.vendor_id) {
+    const suppliers = usableSuppliers(db, prod, stockUnit, { date: at, companyId })
+      .map((s) => ({ ...s, stockMin: supplierMinQty(db, prod, s, stockUnit, { round: true }) }))
+      .filter((s) => serves(s, Math.max(probeQty, s.stockMin)));
+    if (suppliers.length) {
+      const raised = Math.max(probeQty, Math.min(...suppliers.map((s) => s.stockMin)));
+      const best = vendorLine(db, prod.id, {
+        qty: raised, date: at, companyId, uomId: stockUnit, accept: (s) => serves(s, raised),
+      });
+      if (best) return { seller: best, partnerId: best.partner_id ?? null, qualified: false, explicit: false };
+    }
+  }
+  return { seller: null, partnerId: prod.vendor_id ?? null, qualified: false, explicit: false };
+}
+
+/** Rounds a positive stock-unit quantity UP to whole units of `multipleUnitId`, if provided and compatible. */
+export function roundUpToMultiple(db, prod, qty, multipleUnitId) {
+  if (!(qty > 0) || !multipleUnitId || !prod) return qty;
+  const stockUnit = stockUomId(db, prod);
+  if (!stockUnit || !unitsCompatible(db, stockUnit, multipleUnitId)) return qty;
+  const inUnit = multipleUnitId === stockUnit ? qty : convert(db, qty, stockUnit, multipleUnitId, { round: false });
+  const ceiled = Math.ceil(inUnit - 1e-9);
+  const back = multipleUnitId === stockUnit ? ceiled : convert(db, ceiled, multipleUnitId, stockUnit, { round: false });
+  return Math.round(back * 1e9) / 1e9;
+}
+
+/** Quantities in stock units on open RFQs (draft/sent/to approve) and draft MOs for the rule's company/warehouse. */
+export function getQtyInProgress(db, op) {
+  const companyId = op.company_id ?? 1;
+  const childIds = childLocationIds(db, op.location_id);
+  const mainWh = mainWarehouse(db, companyId);
+  const prod = read(db, 'product', op.product_id);
+  let total = 0;
+
+  for (const po of db.records['purchase.order'] ?? []) {
+    if (!IN_PROGRESS_PO_STATES.includes(po.state) || (po.company_id ?? 1) !== companyId || po.dropship_partner_id) continue;
+    const poWhId = po.warehouse_id ?? mainWh?.id ?? null;
+    const poWh = poWhId ? read(db, 'stock.warehouse', poWhId) : null;
+    for (const l of po.order_line ?? []) {
+      if (l.display_type || l.product_id !== op.product_id) continue;
+      let matches;
+      if (l.orderpoint_id) {
+        if (l.orderpoint_id === op.id) matches = true;
+        else {
+          const lineOp = (db.records['stock.warehouse.orderpoint'] ?? []).find((x) => x.id === l.orderpoint_id);
+          matches = lineOp
+            ? childIds.has(lineOp.location_id)
+            : ((!op.warehouse_id || !poWhId || poWhId === op.warehouse_id) && (!poWh?.lot_stock_id || childIds.has(poWh.lot_stock_id)));
+        }
+      } else {
+        matches = (!op.warehouse_id || !poWhId || poWhId === op.warehouse_id)
+          && (!poWh?.lot_stock_id || childIds.has(poWh.lot_stock_id));
+      }
+      if (matches) total += lineToStockQty(db, l, prod);
+    }
+  }
+
+  for (const mo of db.records['mrp.production'] ?? []) {
+    if (mo.state !== 'draft' || mo.product_id !== op.product_id || (mo.company_id ?? 1) !== companyId) continue;
+    const moWhId = mo.warehouse_id ?? mainWh?.id ?? null;
+    const moWh = moWhId ? read(db, 'stock.warehouse', moWhId) : null;
+    const matchesWh = !op.warehouse_id || !moWhId || moWhId === op.warehouse_id;
+    const matchesLoc = !moWh?.lot_stock_id || childIds.has(moWh.lot_stock_id);
+    if (matchesWh && matchesLoc) total += Number(mo.product_qty) || 0;
+  }
+  return total;
+}
+
+const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
+  const prod = read(db, 'product', op.product_id);
+  const companyId = op.company_id ?? 1;
+  const route = prod ? orderpointRoute(op, prod) : op.route_id;
+  const horizonDays = companyHorizonDays(db, companyId);
+  const daysToPurchase = route === 'manufacture' ? 0 : companyDaysToPurchase(db, companyId);
+  const min = Number(op.product_min_qty) || 0;
+  const max = Math.max(Number(op.product_max_qty) || 0, min);
+  const inProgress = getQtyInProgress(db, op);
+
+  // Two-pass convergence: vendor choice can depend on qty, and horizon date can depend on vendor lead time.
+  // The minimum is checked against what the horizon will hold, open quotations included, as Odoo's qty_forecast.
+  const needed = (forecast) => (ignoreMin || forecast + inProgress < min ? Math.max(0, max - (forecast + inProgress)) : 0);
+  // With nothing to order, the vendor and its delay are those of an order up to the maximum.
+  const supplierFor = (qty) => effectiveSupplierForRule(db, op, prod, qty || max || 1, at);
+  const probeQty = needed(getForecast(db, op));
+  let chosen = route === 'manufacture' ? { seller: null, partnerId: null, qualified: false } : supplierFor(probeQty);
+  let leadDays = route === 'manufacture' ? 0 : (Number(chosen.seller?.delay ?? 0) + daysToPurchase);
+  let leadHorizonDate = addDays(at, leadDays + horizonDays);
+  let forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
+  let rawQty = needed(forecastAtHorizon);
+
+  if (route !== 'manufacture' && !chosen.explicit && Math.abs(rawQty - probeQty) > 1e-9) {
+    chosen = supplierFor(rawQty);
+    leadDays = Number(chosen.seller?.delay ?? 0) + daysToPurchase;
+    leadHorizonDate = addDays(at, leadDays + horizonDays);
+    forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
+    rawQty = needed(forecastAtHorizon);
+  }
+
+  const multipleUnit = op.replenishment_uom_id
+    ?? (route !== 'manufacture' && chosen.seller ? supplierUomId(db, prod, chosen.seller) : null);
+  const qty = rawQty > 0 ? roundUpToMultiple(db, prod, rawQty, multipleUnit) : 0;
+  return { qty, leadDays, leadHorizonDate, horizonDays, forecastAtHorizon, inProgress, chosen, prod, route, multipleUnit };
+};
+
+const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
+  if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin });
+  let perDb = PLAN_CACHE.get(db.records);
+  if (!perDb) {
+    perDb = new Map();
+    PLAN_CACHE.set(db.records, perDb);
+  }
+  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
+  if (perDb.has(key)) return perDb.get(key);
+  const plan = computeRulePlan(db, op, at, { ignoreMin });
+  perDb.set(key, plan);
+  return plan;
+};
+
+export const computeLeadDays = (db, op, at = today()) => resolvedRulePlan(db, op, at).leadDays;
+export const computeLeadHorizonDate = (db, op, at = today()) => resolvedRulePlan(db, op, at).leadHorizonDate;
+export const computeOrderpointVendorId = (db, op, at = today()) => resolvedRulePlan(db, op, at).chosen?.partnerId ?? null;
+
+export function qtyToOrder(db, op, at = today()) {
+  const plan = resolvedRulePlan(db, op, at);
+  return { qty: plan.qty, seller: plan.chosen?.seller ?? null, partnerId: plan.chosen?.partnerId ?? null, leadDays: plan.leadDays };
+}
+
+/** Forecast shown on the rule: stock at the lead horizon plus the quantity in progress. */
+export const computeForecast = (db, op, at = today()) => {
+  const plan = resolvedRulePlan(db, op, at);
+  return plan.forecastAtHorizon + plan.inProgress;
+};
+export const computeQtyToOrder = (db, op, at = today()) => resolvedRulePlan(db, op, at).qty;
+export const qtyToOrderMax = (db, op, at = today()) => resolvedRulePlan(db, op, at, { ignoreMin: true }).qty;
+
+/**
+ * Computed deadline: today when on hand < min; else first date in [today, today + horizon] where running stock
+ * falls below min, minus lead_days (a late move keeps its own date, an undated one counts as today), blank if never or not
+ * before today + horizon.
+ */
+export function computeDeadlineDate(db, op, at = today()) {
+  const min = Number(op.product_min_qty) || 0;
+  const onHand = getOnHand(db, op);
+  if (onHand < min) return at;
+  const { leadDays, horizonDays } = resolvedRulePlan(db, op, at);
+  const horizonEnd = addDays(at, horizonDays);
+
+  const byDate = new Map();
+  for (const m of collectPlannedMoves(db, op)) {
+    const eff = m.date || at;
+    if (eff > horizonEnd) continue;
+    byDate.set(eff, (byDate.get(eff) ?? 0) + m.qty);
+  }
+  const dates = [...byDate.keys()].sort();
+  let running = onHand;
+  for (const d of dates) {
+    running += byDate.get(d);
+    if (running < min) {
+      const deadline = addDays(d, -leadDays);
+      return deadline < horizonEnd ? deadline : null;
+    }
+  }
+  return null;
+}

@@ -118,15 +118,15 @@ test('ordering brings forecast to max, rounding up to vendor minimum and packagi
   // Without vendor min or packaging: target 50 - 5 = 45
   assert.equal(computeQtyToOrder(db, op), 45);
 
-  // With vendor minimum quantity of 60
+  // Vendor minimum quantity of 60 does not raise the 45 demand (A2)
   db = create(db, 'product.supplierinfo', { partner_id: vendor.id, product_id: prodId, min_qty: 60, price: 9 }).db;
   op = read(db, 'stock.warehouse.orderpoint', opRes.id);
-  assert.equal(computeQtyToOrder(db, op), 60);
+  assert.equal(computeQtyToOrder(db, op), 45);
 
-  // With packaging of 24 units: 60 rounded up to next multiple of 24 is 72 (3 * 24)
+  // product.packaging is not used for rounding (A3); only replenishment_uom_id rounds
   db = create(db, 'product.packaging', { name: 'Box of 24', product_id: prodId, qty: 24 }).db;
   op = read(db, 'stock.warehouse.orderpoint', opRes.id);
-  assert.equal(computeQtyToOrder(db, op), 72);
+  assert.equal(computeQtyToOrder(db, op), 45);
 
   // Manual override: qty_to_order_manual set to 15 overrides computed
   db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 15 });
@@ -195,7 +195,7 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
   db = order(db, [first.id, second.id]);
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
-  db = write(db, 'stock.warehouse.orderpoint', first.id, { product_max_qty: 15 });
+  db = write(db, 'stock.warehouse.orderpoint', first.id, { product_min_qty: 12, product_max_qty: 15 });
   db = order(db, [first.id]);
   assert.deepEqual(lines(db).map((line) => [line.orderpoint_id, line.qty]), [[first.id, 15], [second.id, 20]]);
 });

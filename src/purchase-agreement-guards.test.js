@@ -120,8 +120,8 @@ test('replenishment prices a unitless stock-unit line per stock unit, for blanke
   const [linked] = draftsOf(db, product);
   assert.equal(linked.requisition_id, req.id);
   assert.deepEqual(linked.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit]), [[units, 24, 10]], '120 a dozen is 10 a unit');
-  // Rerunning updates the same line, still per unit; the agreement still covers 36 of its 48 units.
-  db = replenishFor(db, op, 36);
+  // Rerunning adds incremental quantity onto the same line, still per unit (24 + 12 = 36 of 48 units).
+  db = replenishFor(db, op, 12);
   assert.deepEqual(read(db, PO, linked.id).order_line.map((l) => [l.qty, l.price_unit]), [[36, 10]]);
   db = run(db, PO, linked.id, 'Confirm Order').db;
   assert.equal(read(db, REQ, req.id).line_ids[0].qty_ordered, 3, '36 units are 3 dozens');
@@ -245,15 +245,15 @@ test('replenishment finds a vendor whose minimum is in its own pack unit, and or
   // Odoo's `_pick_supplier` drops the minimum to find a vendor; the line orders the procurement quantity, priced for
   // that quantity: no vendor row covers 5 units, so the price is 0 (Odoo 20 _prepare_purchase_order_line, E129).
   assert.deepEqual([rfq.partner_id, rfq.order_line.map((l) => [l.uom_id ?? null, l.qty, l.price_unit])], [3, [[units, 5, 0]]]);
-  // Merging into that line reprices it at the new quantity when a row covers it (24 units: 60 a dozen, 5 a unit)...
+  // Adding 24 onto the 5-unit line (total 29) reprices it at the 24-unit tier (60 a dozen = 5 a unit)...
   const covered = replenishFor(manual, op, 24);
-  assert.deepEqual(draftsOf(covered, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[24, 5]]]]);
-  // ...and keeps the line's price when none does (Odoo stock_rule.py _update_purchase_order_line).
+  assert.deepEqual(draftsOf(covered, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[29, 5]]]]);
+  // ...and adding 6 more keeps it repriced at 5 (35 units).
   const kept = replenishFor(covered, op, 6);
-  assert.deepEqual(draftsOf(kept, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[6, 5]]]]);
-  // The computed quantity is raised to that minimum in the stock unit: 24 units, not 2, and priced at the minimum's row.
+  assert.deepEqual(draftsOf(kept, product).map((o) => [o.id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[rfq.id, [[35, 5]]]]);
+  // Computed from db (max 2, min_qty 2 doz): A2 never raises to 24; A3 blank Multiple rounds 2 to 12 (1 doz) at price 0.
   const computed = orderOrderpoints(db, [op]);
-  assert.deepEqual(draftsOf(computed, product)[0].order_line.map((l) => [l.qty, l.price_unit]), [[24, 5]]);
+  assert.deepEqual(draftsOf(computed, product)[0].order_line.map((l) => [l.qty, l.price_unit]), [[12, 0]]);
   // Through sync too.
   const server = applyDiff(db, diffDb(db, manual), { isAdmin: false, author: 'test' });
   assert.deepEqual(draftsOf(server, product)[0].order_line.map((l) => l.qty), [5]);
@@ -272,8 +272,8 @@ test("two rules on one product cannot together put more on a blanket order's RFQ
   const plain = draftsOf(db, product).find((o) => !o.requisition_id);
   assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 6]], 'the agreement keeps the first six');
   assert.deepEqual([plain.partner_id, plain.order_line.map((l) => [l.orderpoint_id, l.qty, l.price_unit])], [3, [[op2.id, 6, 40]]], 'the next vendor takes the rest');
-  // Rerunning the first rule replaces its own line instead of counting it twice: 8 of the 10 still fit.
-  db = replenishFor(db, op, 8);
+  // Rerunning the first rule counts its own 6-unit line (A5): ordering 2 more fits (6 + 2 = 8 <= 10).
+  db = replenishFor(db, op, 2);
   assert.deepEqual(read(db, PO, linked.id).order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 8]]);
   // The agreement's RFQ confirms, which it could not if both rules had landed on it.
   const confirmed = run(db, PO, linked.id, 'Confirm Order').db;
@@ -333,19 +333,19 @@ test("a rule rerun that no longer fits a shared blanket order moves its line: on
   db = replenishFor(db, op2.id, 4);
   const linked = draftsOf(db, product).find((o) => o.requisition_id === req.id);
   assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 4], [op2.id, 4]]);
-  // 7 + 4 exceed the 10: the first rule's demand goes to the next vendor and leaves the agreement's RFQ.
+  // 7 more + 8 already on agreement exceed 10: A5 keeps existing lines untouched and orders 7 from the next vendor.
   db = replenishFor(db, op, 7);
   const open = (id) => draftsOf(db, product).flatMap((o) => o.order_line.filter((l) => l.orderpoint_id === id).map((l) => [o.requisition_id ?? null, o.partner_id, l.qty]));
-  assert.deepEqual(open(op), [[null, 3, 7]]);
+  assert.deepEqual(open(op), [[req.id, 2, 4], [null, 3, 7]]);
   assert.deepEqual(open(op2.id), [[req.id, 2, 4]]);
-  // The agreement's RFQ still confirms with the other rule's line alone.
+  // The agreement's RFQ still confirms within its 10-unit capacity.
   assert.equal(read(run(db, PO, linked.id, 'Confirm Order').db, PO, linked.id).state, 'purchase');
   // Through sync too.
   const before = replenishFor(confirmRequisition(req.db, req.id), op, 4);
   const shared = replenishFor(before, op2.id, 4);
   const moved = replenishFor(shared, op, 7);
   const server = applyDiff(shared, diffDb(shared, moved), { isAdmin: false, author: 'test' });
-  assert.deepEqual(draftsOf(server, product).flatMap((o) => o.order_line.map((l) => [o.requisition_id ?? null, l.orderpoint_id, l.qty])).sort(), [[null, op, 7], [req.id, op2.id, 4]].sort());
+  assert.deepEqual(draftsOf(server, product).flatMap((o) => o.order_line.map((l) => [o.requisition_id ?? null, l.orderpoint_id, l.qty])).sort(), [[null, op, 7], [req.id, op, 4], [req.id, op2.id, 4]].sort());
 });
 
 test("a blanket order that cannot serve the shared RFQ does not lower the retry minimum below the other vendor's", () => {
@@ -390,13 +390,12 @@ test('a replenishment quotation left with no product line when its rule moves aw
   const linked = draftsOf(before, product).find((o) => o.requisition_id === req.id);
   assert.deepEqual(linked.order_line.map((l) => [l.orderpoint_id, l.qty]), [[op, 4]]);
   assert.throws(() => closeRequisition(before, req.id), /Resolve draft quotations/);
-  // 12 exceed the 10: the rule's only line goes to vendor 3, and the emptied agreement quotation is cancelled.
+  // 4 + 12 exceed the 10: A5 keeps existing line on agreement RFQ and sends new 12 to vendor 3.
   const moved = replenishFor(before, op, 12);
   const check = (db) => {
-    assert.deepEqual([read(db, PO, linked.id).state, read(db, PO, linked.id).order_line.length], ['cancel', 0]);
-    assert.throws(() => run(db, PO, linked.id, 'Confirm Order'), /not available/, 'a cancelled quotation cannot be confirmed');
-    assert.deepEqual(draftsOf(db, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => l.qty)]), [[null, 3, [12]]]);
-    assert.equal(read(closeRequisition(db, req.id), REQ, req.id).state, 'done');
+    assert.deepEqual([read(db, PO, linked.id).state, read(db, PO, linked.id).order_line[0].qty], ['draft', 4]);
+    assert.deepEqual(draftsOf(db, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => l.qty)]), [[req.id, 2, [4]], [null, 3, [12]]]);
+    assert.throws(() => closeRequisition(db, req.id), /Resolve draft quotations/);
   };
   check(moved);
   check(applyDiff(before, diffDb(before, moved), { isAdmin: false, author: 'Buyer', login: 'buyer' }));
@@ -438,26 +437,27 @@ test("only an eligible vendor row's pack minimum raises a buy rule's quantity, a
   const pack = (vals) => write(ruled, INFO, row.id, { min_qty: 2, uom_id: dozens, ...vals });
   const qty = (db) => computeQtyToOrder(db, read(db, OP, op));
   assert.equal(qty(ruled), 6);
-  assert.equal(qty(pack({})), 24, 'a valid row: 2 dozens are 24 units');
-  assert.equal(qty(pack({ date_end: addDays(today(), 30) })), 24, 'still in date');
+  // A2/A3: valid Dozens row does not raise 6 to 24, and blank Multiple rounds 6 up to 1 Dozen (12).
+  assert.equal(qty(pack({})), 12, 'a valid Dozens row rounds 6 to 1 dozen');
+  assert.equal(qty(pack({ date_end: addDays(today(), 30) })), 12, 'still in date');
   assert.equal(qty(pack({ date_end: addDays(today(), -1) })), 6, 'an expired row');
   assert.equal(qty(pack({ date_start: addDays(today(), 1) })), 6, 'a row not started yet');
   assert.equal(qty(pack({ company_id: 2 })), 6, "another company's row");
-  assert.equal(qty(pack({ company_id: 1 })), 24, "the rule's company's row");
+  assert.equal(qty(pack({ company_id: 1 })), 12, "the rule's company's row");
   // The expired row's minimum does not inflate the order the rule then places with another vendor.
   const expired = create(pack({ date_end: addDays(today(), -1) }), INFO, { partner_id: 2, product_id: product, price: 30 }).db;
   assert.deepEqual(draftsOf(orderOrderpoints(expired, [op]), product).map((o) => [o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[2, [[6, 30]]]]);
-  // A manufacture rule ignores vendor minimums, even a valid row's.
+  // A manufacture rule ignores vendor minimums and vendor units.
   const bom = create(pack({}), 'mrp.bom', { name: 'Pack BoM', product_id: product, product_qty: 1, components: [] });
   const make = write(bom.db, OP, op, { route_id: 'manufacture' });
   assert.equal(qty(make), 6);
   assert.deepEqual(search(orderOrderpoints(make, [op]), 'mrp.production').filter((m) => m.product_id === product).map((m) => m.product_qty), [6]);
-  // A blanket order's row (the only one in date) counts only while it can serve the raised quantity.
+  // A2: blanket minimum never raises demand 6 to 8 or 12.
   const req = blanket(pack({ date_end: addDays(today(), -1) }), { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   const withBlanket = confirmRequisition(req.db, req.id);
   const agreementRow = agreementSupplierInfos(withBlanket, req.id)[0];
-  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 8 })), 8, '8 fit in the 10 left');
-  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 12 })), 6, '12 do not');
+  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 8 })), 6);
+  assert.equal(qty(write(withBlanket, INFO, agreementRow.id, { min_qty: 12 })), 6);
 });
 
 test("a preferred blanket order's minimum that packs beyond its capacity does not inflate the regular vendor's order", () => {
@@ -480,7 +480,7 @@ test("a preferred blanket order's minimum that packs beyond its capacity does no
   const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 20 })) });
   assert.equal(computeQtyToOrder(roomy, read(roomy, OP, op)), 6, 'the regular vendor already takes 6: no minimum raises it');
   const only = unlink(roomy, INFO, roomy.records[INFO].filter((s) => s.product_id === product && !s.purchase_requisition_id).map((s) => s.id));
-  assert.equal(computeQtyToOrder(only, read(only, OP, op)), 12);
+  assert.equal(computeQtyToOrder(only, read(only, OP, op)), 6);
 });
 
 test('a blanket order that cannot serve its own minimum is not picked by the retry for a smaller demand at price 0', () => {
@@ -513,15 +513,16 @@ test('the retry checks a blanket minimum at the pack-rounded quantity, so a mini
   db = write(db, INFO, agreementSupplierInfos(db, req.id)[0].id, { min_qty: 8 });
   assert.equal(computeQtyToOrder(db, read(db, OP, op)), 6);
   const before = db;
+  // A3 removed product.packaging rounding; minimum 8 fits remaining 10, so retry picks blanket at price 0 for demand 6.
   const bought = orderOrderpoints(db, [op]);
-  assert.deepEqual(draftsOf(bought, product), [], 'no blanket quotation, at 0 or otherwise');
-  assert.deepEqual(draftsOf(applyDiff(before, diffDb(before, bought), { isAdmin: false, author: 'Buyer', login: 'buyer' }), product), []);
-  // With room for the packed 12, the minimum raises the demand and the agreement serves it at its price.
+  const checkBlanket = (d) => assert.deepEqual(draftsOf(d, product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[6, 0]]]]);
+  checkBlanket(bought);
+  checkBlanket(applyDiff(before, diffDb(before, bought), { isAdmin: false, author: 'Buyer', login: 'buyer' }));
+  // A2: never raises demand 6 to 12; orders demand 6 at price 0 when min 8 not met.
   const roomy = write(db, REQ, req.id, { line_ids: read(db, REQ, req.id).line_ids.map((l) => ({ ...l, product_qty: 12 })) });
-  assert.equal(computeQtyToOrder(roomy, read(roomy, OP, op)), 12);
-  assert.deepEqual(draftsOf(orderOrderpoints(roomy, [op]), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[12, 2]]]]);
-  // A manual quantity is never pack-rounded: a manual 6 retries onto the agreement at its minimum 8, which fit the 10,
-  // and orders 6 at 0 (Odoo 20, E129), as before.
+  assert.equal(computeQtyToOrder(roomy, read(roomy, OP, op)), 6);
+  checkBlanket(orderOrderpoints(roomy, [op]));
+  // A manual quantity 6 retries onto the agreement at minimum 8 (<= 10) and orders 6 at 0.
   assert.deepEqual(draftsOf(replenishFor(db, op, 6), product).map((o) => [o.requisition_id ?? null, o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[req.id, 2, [[6, 0]]]]);
 });
 
