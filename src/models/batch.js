@@ -3,6 +3,7 @@ import { nextName, today } from './common.js';
 import { models } from '../registry.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
 import { countryIdFor } from './country.js';
+import { lineDestination } from './putaway.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 export const pickingTypeOf = (db, p) => p?.picking_type_id ?? resolvePickingTypeId(db, p);
@@ -208,7 +209,9 @@ export function destGroupKey(db, p) {
   const partner = p.partner_id ? read(db, 'res.partner', p.partner_id) : null;
   const country = partner ? (partner.country_id ?? countryIdFor(db, partner.country) ?? partner.country ?? null) : null;
   if (country != null && country !== '') return `c:${country}`;
-  return p.picking_type === 'internal' ? `l:${p.location_dest_id ?? ''}` : 'none';
+  if (p.picking_type !== 'internal') return 'none';
+  const dests = [...new Set((p.move_ids ?? []).map((m) => lineDestination(p, m)).filter(Boolean))];
+  return `l:${dests.length === 1 ? dests[0] : (p.location_dest_id ?? '')}`;
 }
 
 /** Deterministically add a newly ready transfer to the first matching draft/in-progress auto batch, or create one. */

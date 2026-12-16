@@ -75,6 +75,7 @@ import { extendBatchForWave, extendPickingForWave } from './wave.js';
 import { packageModels } from './package.js';
 import { extendPickingForPackages } from './put-in-pack.js';
 import { lotExpiryModels } from './lot-expiry.js';
+import { putawayModels, extendPickingForPutaway } from './putaway-models.js';
 import { lotTraceModels } from './lot-trace.js';
 import { scrapModels, extendPickingForScrap } from './scrap.js';
 import { termModels } from './terms.js';
@@ -158,8 +159,9 @@ MODEL_MODULES.scrapModels = scrapModels;
 MODEL_MODULES.batchExtensionModels = {
   get 'stock.picking.batch'() { return extendBatchForWave(batchModels['stock.picking.batch']); },
 };
+MODEL_MODULES.putawayModels = putawayModels;
 MODEL_MODULES.pickingExtensionModels = {
-  get 'stock.picking'() { return extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking'])))); },
+  get 'stock.picking'() { return extendPickingForPutaway(extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))))); },
 };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
@@ -585,7 +587,7 @@ const allApps = [
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
-      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'scrap-reason-tags', label: 'Scrap Reason Tags', model: 'stock.scrap.reason.tag' }, { key: 'package-types', label: 'Package Types', model: 'stock.package.type' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
+      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'scrap-reason-tags', label: 'Scrap Reason Tags', model: 'stock.scrap.reason.tag' }, { key: 'package-types', label: 'Package Types', model: 'stock.package.type' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'storage-categories', label: 'Storage Categories', model: 'stock.storage.category' }, { key: 'putaway-rules', label: 'Putaway Rules', model: 'stock.putaway.rule' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
@@ -975,7 +977,7 @@ export const leavesOf = (app) => {
 const SHARED = ['ir.exports', 'mail.activity', 'mail.activity.type', 'discuss.channel', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product'];
 /** Accounting, HR and company records: only an app that shows them in its menus (or owns them below) may change them. */
 const PROTECTED = ['account.move', 'account.payment', 'account.payment.method', 'account.payment.method.line', 'account.account', 'account.account.fiscal.rate', 'account.audit.account.status', 'account.journal', 'account.tax', 'account.fiscal.position',
-  'account.bank.statement.line', 'account.bank.statement', 'account.online.link', 'account.online.account', 'account.partial.reconcile', 'payment.transaction', 'hr.employee', 'hr.contract', 'hr.payslip', 'hr.payslip.run', 'res.company', 'sms.campaign', 'sms.trace'];
+  'account.bank.statement.line', 'account.bank.statement', 'account.online.link', 'account.online.account', 'account.partial.reconcile', 'payment.transaction', 'hr.employee', 'hr.contract', 'hr.payslip', 'hr.payslip.run', 'res.company', 'sms.campaign', 'sms.trace', 'stock.storage.category', 'stock.putaway.rule'];
 /** Protected models without their own menu, explicitly owned by an app. */
 const OWNED_PROTECTED = { accounting: ['account.partial.reconcile', 'payment.transaction', 'account.payment.method', 'account.payment.method.line', 'account.account.fiscal.rate', 'account.audit.account.status'] };
 const HR_OWNERS = ['hr.employee', 'hr.contract', 'hr.payslip', 'hr.payslip.run'];

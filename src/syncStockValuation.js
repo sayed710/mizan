@@ -133,7 +133,7 @@ function withStagedInputs(original, changed) {
     if (model === 'purchase.order') put(model, poBeforeValidation(original, rec, before));
     else if (model === 'product' && before) put(model, keepingStored(rec, before, [...PRODUCT_OUTPUTS, ...COSTING_KEYS.product]));
     else if (model === 'product.category') put(model, before ? keepingStored(rec, before, COSTING_KEYS[model]) : rec);
-    else if (model === 'res.currency' || model === 'stock.location' || model === 'stock.quant.package' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
+    else if (model === 'res.currency' || model === 'stock.location' || model === 'stock.quant.package' || model === 'stock.storage.category' || model === 'stock.putaway.rule' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
   }
   if (!seeded.size) return original;
   const records = { ...original.records };

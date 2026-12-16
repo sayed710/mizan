@@ -235,7 +235,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
     const step = suffix[0];
     // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
-    const carryPackage = ({ quantity: _done, package_id: _pkg, result_package_id: resPkg, ...l }) => ({
+    const carryPackage = ({ quantity: _done, package_id: _pkg, location_dest_id: _ld, result_package_id: resPkg, ...l }) => ({
       ...l,
       ...(resPkg ? { package_id: resPkg, result_package_id: resPkg } : {}),
     });
@@ -257,7 +257,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
     const fallback = bo.scheduled_date ?? r.scheduled_date;
     const specs = suffix.map((p) => {
-      const move_ids = bo.move_ids.map((l) => ownDate(p, l));
+      const move_ids = bo.move_ids.map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
       const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
       return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
         picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),

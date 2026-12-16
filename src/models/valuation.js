@@ -10,6 +10,7 @@ import { categoryPath, categoryProperty, isPeriodicValuation, productProperty } 
 import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
 import { inventoryAdjustmentLocation } from './stock-location.js';
+import { lineDestination } from './putaway.js';
 import {
   correctLotValuatedMethodChange, lotStockQuantity, lotValuatedSwitchGuard as lotSwitchGuard,
   openingLotPlans, resolveLotId, revalueLotCostChange as revalueLotCost, revalueLotValuatedProduct,
@@ -888,8 +889,11 @@ export function valuationProductLayers(db, productId, {
     if (l.picking_id != null) {
       const pick = read(db, 'stock.picking', l.picking_id);
       if (!pick) return allStockInScope;
-      const pickLoc = l.kind === 'out' ? pick.location_id : pick.location_dest_id;
-      if (pickLoc != null) return allowedLocIds.has(pickLoc);
+      const lineLocs = l.kind === 'out'
+        ? (pick.location_id != null ? [pick.location_id] : [])
+        : [...new Set((pick.move_ids ?? []).filter((m) => m.product_id === l.product_id).map((m) => lineDestination(pick, m)).filter(Boolean))];
+      const locs = lineLocs.length ? lineLocs : (l.kind === 'out' ? [pick.location_id] : [pick.location_dest_id]).filter(Boolean);
+      if (locs.length) return locs.some((loc) => allowedLocIds.has(loc));
       if (pick.warehouse_id != null) {
         if (whId != null && pick.warehouse_id !== whId) return false;
         const whLocs = resolveValuationScope(db, { warehouseId: pick.warehouse_id }).allowedLocIds;

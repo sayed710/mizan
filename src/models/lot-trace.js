@@ -3,6 +3,7 @@
 import { read } from '../orm.js';
 import { lotExpiryModels } from './lot-expiry.js';
 import { defaultStockLocationId } from './stock-location.js';
+import { lineDestination } from './putaway.js';
 
 const matchesLot = (lot, item) => item?.product_id === lot.product_id
   && (item.lot_id === lot.id || (Boolean(item.lot_name) && item.lot_name === lot.name));
@@ -48,12 +49,12 @@ export function lotTraceability(db, lotId) {
       if (scope === 'downstream' && !['outgoing', 'internal'].includes(p.picking_type)) continue;
       const phase = p.picking_type === 'incoming' ? 0 : p.picking_type === 'internal' ? 1 : 2;
       const from = locationLabel(db, p.location_id);
-      const to = locationLabel(db, p.location_dest_id);
       const partner = p.partner_id ? (read(db, 'res.partner', p.partner_id)?.name ?? '') : '';
       const date = p.date_done || p.scheduled_date || '';
       const document = p.name || p.origin || '';
       for (const m of p.move_ids ?? []) {
         if (!matchesLot(lot, m)) continue;
+        const to = locationLabel(db, lineDestination(p, m));
         out.push({ date, document, from, to, quantity: Number(m.quantity ?? m.qty) || 0, partner, _depth: depth, _phase: phase, _id: p.id });
       }
     }

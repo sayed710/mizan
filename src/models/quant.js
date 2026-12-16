@@ -9,6 +9,7 @@ import { removalOrder } from './location-strategy.js';
 import { quantReservationMap } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
+import { lineDestination } from './putaway.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
@@ -36,7 +37,7 @@ export function ensureQuants(db, productIds) {
     for (const picking of done) for (const line of (picking.move_ids ?? []).filter((l) => l.product_id === p.id)) {
       const company = picking.company_id ?? 1;
       const lot = companyRows(next, 'stock.lot', company).find((l) => l.product_id === p.id && l.name === line.lot_name);
-      for (const [loc, sign] of [[picking.location_id, -1], [picking.location_dest_id, 1]]) {
+      for (const [loc, sign] of [[picking.location_id, -1], [lineDestination(picking, line), 1]]) {
         if (read(next, 'stock.location', loc)?.usage === 'internal') next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null);
       }
     }
@@ -118,7 +119,7 @@ export function transferQuants(db, picking) {
     next = moveQuantStock(next, [{ ...line, package_id: line.package_id || null, location_id: picking.location_id, company_id: picking.company_id }], -1);
   }
   for (const line of moves) {
-    next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: picking.location_dest_id, company_id: picking.company_id }], 1);
+    next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: lineDestination(picking, line), company_id: picking.company_id }], 1);
   }
   return next;
 }
