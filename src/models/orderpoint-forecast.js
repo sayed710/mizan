@@ -101,10 +101,9 @@ function collectPlannedMoves(db, op) {
 
   for (const p of db.records['stock.picking'] ?? []) {
     if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
-    const fromIn = isInside(p, 'location_id');
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
-      const sign = Number(isInside(p, 'location_dest_id', lineDestination(p, m))) - Number(fromIn);
+      const sign = Number(isInside(p, 'location_dest_id', lineDestination(p, m))) - Number(isInside(p, 'location_id', m.location_id));
       if (!sign) continue;
       const qty = lineToStockQty(db, m, prod);
       if (qty) moves.push({ date: planDay(m.date || p.scheduled_date), qty: sign * qty });

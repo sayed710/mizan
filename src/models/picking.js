@@ -10,6 +10,23 @@ const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) 
 const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
 /** How many of lot, package and location a demand fixes: the tighter ones choose their stock first. */
 const constraints = (...values) => values.filter(Boolean).length;
+/** The location itself before the shelves below it: goods on a shelf are left for the lines that name it. */
+const ownFirst = (location, of) => (a, b) => Number(of(a) !== location) - Number(of(b) !== location);
+/** How deep a line's place is: a line on a shelf chooses before one on the location above it, which can take from either. */
+const depthOf = (db, place) => {
+  const seen = new Set();
+  for (let loc = place; loc && !seen.has(loc); loc = read(db, 'stock.location', loc)?.parent_id) seen.add(loc);
+  return seen.size;
+};
+const deepestFirst = (db, place) => {
+  const depths = new Map();
+  const depth = (line) => {
+    const id = place(line) ?? null;
+    if (!depths.has(id)) depths.set(id, depthOf(db, id));
+    return depths.get(id);
+  };
+  return (a, b) => depth(b) - depth(a);
+};
 const lotNameLookup = (db) => {
   const names = new Map();
   return (lotId) => {
@@ -57,7 +74,7 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
       const places = loc ? childLocationIds(db, loc) : null;
       const candidates = places ? quants.filter((q) => places.has(q.location_id)) : quants;
       orderedByLoc.set(key, candidates.length ? removalOrder(db, productId, loc, candidates)
-        .sort((a, b) => Number(a.location_id !== loc) - Number(b.location_id !== loc)) : []);
+        .sort(ownFirst(loc, (q) => q.location_id)) : []);
     }
     return orderedByLoc.get(key);
   };
@@ -72,7 +89,8 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
     if (mo.id === exceptMoId || (mo.company_id ?? 1) !== company || !['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available') continue;
     for (const line of mo.move_raw ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.to_consume) || 0, location: defaultLocation, lot: null, packageId: null, date: today() });
   }
-  demands.sort((a, b) => constraints(b.lot, b.packageId, b.place) - constraints(a.lot, a.packageId, a.place));
+  const deepest = deepestFirst(db, (d) => d.place);
+  demands.sort((a, b) => constraints(b.lot, b.packageId, b.place) - constraints(a.lot, a.packageId, a.place) || deepest(a, b));
   for (const demand of demands) {
     let left = demand.qty;
     for (const q of orderedFor(demand.location)) {
@@ -119,7 +137,8 @@ function pickingShortage(db, picking, moveLines) {
     const demand = demands.get(key) ?? { product_id: l.product_id, lot_name: lotName, package_id, location_id, places: location_id ? childLocationIds(db, location_id) : null, qty: 0 };
     demand.qty += Number(l.qty) || 0; demands.set(key, demand);
   }
-  const lines = [...demands.values()].sort((a, b) => constraints(b.lot_name, b.package_id, b.location_id) - constraints(a.lot_name, a.package_id, a.location_id));
+  const deepest = deepestFirst(db, (d) => d.location_id);
+  const lines = [...demands.values()].sort((a, b) => constraints(b.lot_name, b.package_id, b.location_id) - constraints(a.lot_name, a.package_id, a.location_id) || deepest(a, b));
   const sourcePlaces = childLocationIds(db, source);
   const state = new Map();
   const stateFor = (productId) => {
@@ -154,7 +173,7 @@ function pickingShortage(db, picking, moveLines) {
       st.unquantFree -= take;
     } else {
       let left = Math.max(0, line.qty);
-      for (const b of st.buckets) {
+      for (const b of line.places ? [...st.buckets].sort(ownFirst(line.location_id, (x) => x.locationId)) : st.buckets) {
         if (line.lot_name ? b.lotName !== line.lot_name : b.past) continue;
         if (line.package_id && b.packageId !== line.package_id) continue;
         if (line.places && !line.places.has(b.locationId)) continue;
@@ -246,6 +265,7 @@ function reserveMoveLines(db, picking) {
   const sourcePlaces = childLocationIds(db, source);
   const lotNameOf = lotNameLookup(db);
   const replacements = new Map();
+  const deepest = deepestFirst(db, ({ l }) => l.location_id);
   const productIds = [...new Set(lines.filter((l) => isGoods(db, l) && Number(l.qty) > 0).map((l) => l.product_id))];
   const date = picking.scheduled_date || today();
   for (const productId of productIds) {
@@ -260,7 +280,7 @@ function reserveMoveLines(db, picking) {
     const free = new Map(ordered.map((q) => [q.id, Math.max(0, q.quantity - (reservedByOthers.get(q.id) || 0))]));
     const indexed = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.product_id === productId && Number(l.qty) > 0);
     const constrainedFirst = [
-      ...indexed.filter(({ l }) => (isTracked && l.lot_name) || l.package_id || l.location_id),
+      ...indexed.filter(({ l }) => (isTracked && l.lot_name) || l.package_id || l.location_id).sort(deepest),
       ...indexed.filter(({ l }) => !((isTracked && l.lot_name) || l.package_id || l.location_id)),
     ];
     for (const { l, i } of constrainedFirst) {
@@ -269,7 +289,7 @@ function reserveMoveLines(db, picking) {
       const wantPlaces = l.location_id ? childLocationIds(db, l.location_id) : null;
       let left = Number(l.qty) || 0;
       const chunks = [];
-      for (const q of ordered) {
+      for (const q of wantPlaces ? [...ordered].sort(ownFirst(l.location_id, (x) => x.location_id)) : ordered) {
         if (wantLot && lotNameOf(q.lot_id) !== wantLot) continue;
         if (wantPkg && (q.package_id || null) !== wantPkg) continue;
         if (wantPlaces && !wantPlaces.has(q.location_id)) continue;
@@ -365,8 +385,10 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   // A package keeps its name only when all of it leaves; a part of it arrives loose.
   const whole = sign > 0 ? null : wholePackages(db, done, picking.location_id ?? defaultStockLocationId(db, picking.company_id ?? 1), picking.company_id ?? 1);
   const moved = whole ? done.map((l) => (l.package_id && l.result_package_id === l.package_id && !whole.has(l.package_id) ? { ...l, result_package_id: null } : l)) : done;
-  const applied = apply(db, { ...picking, move_ids: moved }, sign);
-  const appliedDone = applied.move_ids ?? moved;
+  // Goods leave the named shelves first, so a line on the location above them takes what is left.
+  const leaving = whole && moved.some((l) => l.location_id) ? [...moved].sort(deepestFirst(db, (l) => l.location_id)) : moved;
+  const applied = apply(db, { ...picking, move_ids: leaving }, sign);
+  const appliedDone = applied.move_ids ?? leaving;
   let next = write(applied.db ?? applied, 'stock.picking', picking.id, {
     state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, ...l }) => l),
   });

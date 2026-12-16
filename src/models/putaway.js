@@ -46,7 +46,6 @@ function locationPath(db, loc) {
 }
 
 const packageTypeOf = (db, pkgId) => (pkgId ? read(db, 'stock.quant.package', pkgId)?.package_type_id ?? null : null);
-const productWeight = (db, prodId) => Number(read(db, 'product', prodId)?.weight) || 0;
 
 function matchingRules(db, company, destId, product, packageTypeId) {
   const chain = categoryChain(db, product?.categ_id);
@@ -74,54 +73,71 @@ function addPkgUsage(map, ptypeId, pkgId) {
   map.get(ptypeId).add(pkgId);
 }
 
-function recordMoveIncoming(db, state, m, pkgId, pkgTypeId) {
-  const qty = Number(m.qty) || 0;
-  state.hasIncoming = true;
-  state.incomingWeight += qty * productWeight(db, m.product_id);
-  state.products.add(m.product_id);
-  addUsage(state.inQtyByProduct, m.product_id, qty);
-  addPkgUsage(state.inPkgIdsByType, pkgTypeId, pkgId);
+function pushTo(map, key, value) {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
 }
 
-function locationState(db, company, locId, placedHere, skipPickingId, skipIndices) {
+/**
+ * Stock and open moves of a company by location, read once for a whole placement. The lines of the transfer being
+ * placed come in through its own placed lines, so they are left out here.
+ */
+function stockIndex(db, company, pickingId) {
+  const index = { quants: new Map(), incoming: new Map(), outgoing: new Map(), weights: new Map() };
+  for (const q of db.records['stock.quant'] ?? []) {
+    if ((q.company_id ?? 1) === company && (Number(q.quantity) || 0) > EPS) pushTo(index.quants, q.location_id, q);
+  }
+  for (const p of db.records['stock.picking'] ?? []) {
+    if ((p.company_id ?? 1) !== company || !OPEN_STATES.has(p.state)) continue;
+    for (const m of p.move_ids ?? []) {
+      if (!m.product_id) continue;
+      if (p.state !== 'draft') pushTo(index.outgoing, m.location_id ?? p.location_id, m);
+      if (p.id === pickingId) continue;
+      const pkgId = m.result_package_id || m.package_id || null;
+      pushTo(index.incoming, lineDestination(p, m), { product_id: m.product_id, qty: Number(m.qty) || 0, pkgId, pkgTypeId: packageTypeOf(db, pkgId) });
+    }
+  }
+  return index;
+}
+
+function productWeight(db, index, productId) {
+  if (!index.weights.has(productId)) index.weights.set(productId, Number(read(db, 'product', productId)?.weight) || 0);
+  return index.weights.get(productId);
+}
+
+function locationState(db, index, locId, placedHere) {
   const state = {
     hasQuants: false, hasIncoming: false, weightThere: 0, incomingWeight: 0, outgoingWeight: 0,
     products: new Set(), qtyByProduct: new Map(), inQtyByProduct: new Map(),
     pkgIdsByType: new Map(), inPkgIdsByType: new Map(),
   };
-  for (const q of db.records['stock.quant'] ?? []) {
+  for (const q of index.quants.get(locId) ?? []) {
     const qty = Number(q.quantity) || 0;
-    if ((q.company_id ?? 1) !== company || q.location_id !== locId || qty <= EPS) continue;
     state.hasQuants = true;
-    state.weightThere += qty * productWeight(db, q.product_id);
+    state.weightThere += qty * productWeight(db, index, q.product_id);
     state.products.add(q.product_id);
     addUsage(state.qtyByProduct, q.product_id, qty);
     addPkgUsage(state.pkgIdsByType, packageTypeOf(db, q.package_id), q.package_id);
   }
-  for (const p of db.records['stock.picking'] ?? []) {
-    if ((p.company_id ?? 1) !== company || !OPEN_STATES.has(p.state)) continue;
-    if (p.location_id === locId && ['waiting', 'ready'].includes(p.state)) {
-      for (const m of p.move_ids ?? []) state.outgoingWeight += (Number(m.qty) || 0) * productWeight(db, m.product_id);
-    }
-    (p.move_ids ?? []).forEach((m, idx) => {
-      if (p.id === skipPickingId && (skipIndices.has(idx) || !m.location_dest_id)) return;
-      if (!m.product_id || lineDestination(p, m) !== locId) return;
-      const pkgId = m.result_package_id || m.package_id || null;
-      recordMoveIncoming(db, state, m, pkgId, packageTypeOf(db, pkgId));
-    });
+  for (const m of index.outgoing.get(locId) ?? []) state.outgoingWeight += (Number(m.qty) || 0) * productWeight(db, index, m.product_id);
+  for (const m of [...(index.incoming.get(locId) ?? []), ...placedHere]) {
+    state.hasIncoming = true;
+    state.incomingWeight += m.qty * productWeight(db, index, m.product_id);
+    state.products.add(m.product_id);
+    addUsage(state.inQtyByProduct, m.product_id, m.qty);
+    addPkgUsage(state.inPkgIdsByType, m.pkgTypeId, m.pkgId);
   }
-  for (const item of placedHere) recordMoveIncoming(db, state, item, item.pkgId, item.pkgTypeId);
   return state;
 }
 
-function canAcceptGroup(db, loc, lines, pkgId, pkgTypeId, state) {
+function canAcceptGroup(db, index, loc, lines, pkgId, pkgTypeId, state) {
   const cat = loc?.storage_category_id ? read(db, 'stock.storage.category', loc.storage_category_id) : null;
   if (!cat) return true;
   const lineProds = new Set(lines.map((l) => l.product_id));
   const allow = cat.allow_new_product || 'mixed';
   if (allow === 'empty' && (state.hasQuants || state.hasIncoming)) return false;
   if (allow === 'same' && (lineProds.size > 1 || [...state.products].some((pid) => pid !== [...lineProds][0]))) return false;
-  const addWeight = lines.reduce((s, l) => s + (Number(l.qty) || 0) * productWeight(db, l.product_id), 0);
+  const addWeight = lines.reduce((s, l) => s + (Number(l.qty) || 0) * productWeight(db, index, l.product_id), 0);
   if (state.weightThere + state.incomingWeight - state.outgoingWeight + addWeight > (Number(cat.max_weight) || 0) + EPS) return false;
   const addByProd = new Map();
   for (const l of lines) addUsage(addByProd, l.product_id, Number(l.qty) || 0);
@@ -151,14 +167,14 @@ function lastUsedCandidate(db, company, destId, storeToId, prodId) {
   return null;
 }
 
-function closestCandidates(db, company, destId, rule, lines, pkgTypeId, placedMap, picking, skipIndices) {
+function closestCandidates(db, company, destId, rule, lines, pkgTypeId, placedMap, index) {
   const prodIds = new Set(lines.map((l) => l.product_id));
   return (db.records['stock.location'] ?? [])
     .filter((l) => l.active !== false && (l.company_id ?? 1) === company && l.usage === 'internal'
       && l.id !== rule.location_out_id && l.storage_category_id === rule.storage_category_id
       && isLocationDescendantOrSelf(db, l.id, rule.location_out_id) && isLocationDescendantOrSelf(db, l.id, destId))
     .map((l) => {
-      const st = locationState(db, company, l.id, placedMap.get(l.id) ?? [], picking.id, skipIndices);
+      const st = locationState(db, index, l.id, placedMap.get(l.id) ?? []);
       const hasPkgType = Boolean(pkgTypeId && (st.pkgIdsByType.get(pkgTypeId)?.size || st.inPkgIdsByType.get(pkgTypeId)?.size));
       const preferred = [...prodIds].some((pid) => st.products.has(pid)) || hasPkgType ? 0 : 1;
       return { loc: l, st, preferred, path: locationPath(db, l) };
@@ -166,15 +182,15 @@ function closestCandidates(db, company, destId, rule, lines, pkgTypeId, placedMa
     .sort((a, b) => a.preferred - b.preferred || a.path.localeCompare(b.path) || (a.loc.id - b.loc.id));
 }
 
-function pickFromRule(db, company, destId, rule, lines, pkgId, pkgTypeId, placedMap, picking, skipIndices) {
+function pickFromRule(db, company, destId, rule, lines, pkgId, pkgTypeId, placedMap, index) {
   const tryIds = (ids) => ids.find((id) => {
     const loc = id ? read(db, 'stock.location', id) : null;
     if (!loc || loc.active === false || (loc.company_id ?? 1) !== company || !isLocationDescendantOrSelf(db, id, destId)) return false;
-    return canAcceptGroup(db, loc, lines, pkgId, pkgTypeId, locationState(db, company, id, placedMap.get(id) ?? [], picking.id, skipIndices));
+    return canAcceptGroup(db, index, loc, lines, pkgId, pkgTypeId, locationState(db, index, id, placedMap.get(id) ?? []));
   }) ?? null;
   if (rule.sublocation === 'closest_location') {
-    const cands = closestCandidates(db, company, destId, rule, lines, pkgTypeId, placedMap, picking, skipIndices);
-    return cands.find((c) => canAcceptGroup(db, c.loc, lines, pkgId, pkgTypeId, c.st))?.loc.id ?? null;
+    const cands = closestCandidates(db, company, destId, rule, lines, pkgTypeId, placedMap, index);
+    return cands.find((c) => canAcceptGroup(db, index, c.loc, lines, pkgId, pkgTypeId, c.st))?.loc.id ?? null;
   }
   if (rule.sublocation === 'last_used') {
     const last = lastUsedCandidate(db, company, destId, rule.location_out_id, lines[0].product_id);
@@ -183,10 +199,10 @@ function pickFromRule(db, company, destId, rule, lines, pkgId, pkgTypeId, placed
   return tryIds([rule.location_out_id]);
 }
 
-function placeSingleGroup(db, company, destId, lines, pkgId, pkgTypeId, placedMap, picking, skipIndices) {
+function placeSingleGroup(db, company, destId, lines, pkgId, pkgTypeId, placedMap, index) {
   const prod = read(db, 'product', lines[0].product_id);
   for (const rule of matchingRules(db, company, destId, prod, pkgTypeId)) {
-    const chosen = pickFromRule(db, company, destId, rule, lines, pkgId, pkgTypeId, placedMap, picking, skipIndices);
+    const chosen = pickFromRule(db, company, destId, rule, lines, pkgId, pkgTypeId, placedMap, index);
     if (chosen) return chosen;
   }
   return null;
@@ -198,22 +214,22 @@ function commitPlaced(placedMap, locId, lines, pkgId, pkgTypeId) {
   for (const l of lines) bucket.push({ product_id: l.product_id, qty: Number(l.qty) || 0, pkgId, pkgTypeId });
 }
 
-function chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, picking, targetSet) {
+function chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, index) {
   const pkgTypeId = packageTypeOf(db, pkgId);
   const hasPkgRule = Boolean(pkgId && pkgTypeId && matchingRules(db, company, destId, read(db, 'product', groupLines[0].product_id), pkgTypeId).some((r) => (r.package_type_ids ?? []).length > 0));
   if (hasPkgRule || groupLines.length === 1) {
-    return placeSingleGroup(db, company, destId, groupLines, pkgId, pkgTypeId, placedMap, picking, targetSet) ?? destId;
+    return placeSingleGroup(db, company, destId, groupLines, pkgId, pkgTypeId, placedMap, index) ?? destId;
   }
   const temp = new Map([...placedMap].map(([k, v]) => [k, [...v]]));
   const locs = groupLines.map((l) => {
-    const d = placeSingleGroup(db, company, destId, [l], pkgId, pkgTypeId, temp, picking, targetSet) ?? destId;
+    const d = placeSingleGroup(db, company, destId, [l], pkgId, pkgTypeId, temp, index) ?? destId;
     commitPlaced(temp, d, [l], pkgId, pkgTypeId);
     return d;
   });
   const chosen = new Set(locs).size === 1 ? locs[0] : destId;
   if (chosen === destId) return destId;
-  const st = locationState(db, company, chosen, placedMap.get(chosen) ?? [], picking.id, targetSet);
-  return canAcceptGroup(db, read(db, 'stock.location', chosen), groupLines, pkgId, pkgTypeId, st) ? chosen : destId;
+  const st = locationState(db, index, chosen, placedMap.get(chosen) ?? []);
+  return canAcceptGroup(db, index, read(db, 'stock.location', chosen), groupLines, pkgId, pkgTypeId, st) ? chosen : destId;
 }
 
 /** Place lines of a ready transfer according to putaway rules and storage category capacities. */
@@ -225,11 +241,12 @@ export function placePickingLines(db, picking, { onlyIndices = null } = {}) {
   const company = picking.company_id ?? getActiveCompany() ?? 1;
   const targetSet = new Set(moves.map((_, i) => i).filter((i) => (!onlyIndices || onlyIndices.has(i)) && !moves[i].location_dest_id && moves[i].product_id));
   if (!targetSet.size) return moves;
+  const index = stockIndex(db, company, picking.id);
   const placedMap = new Map();
   moves.forEach((m, i) => {
-    if (targetSet.has(i) || !m.location_dest_id || !m.product_id) return;
+    if (targetSet.has(i) || !m.product_id) return;
     const pkgId = m.result_package_id || m.package_id || null;
-    commitPlaced(placedMap, m.location_dest_id, [m], pkgId, packageTypeOf(db, pkgId));
+    commitPlaced(placedMap, lineDestination(picking, m), [m], pkgId, packageTypeOf(db, pkgId));
   });
   const result = moves.map((m) => ({ ...m }));
   const doneIdx = new Set();
@@ -239,7 +256,7 @@ export function placePickingLines(db, picking, { onlyIndices = null } = {}) {
     const groupIdx = pkgId ? moves.map((_, j) => j).filter((j) => targetSet.has(j) && (moves[j].result_package_id || moves[j].package_id || null) === pkgId) : [i];
     for (const j of groupIdx) doneIdx.add(j);
     const groupLines = groupIdx.map((j) => moves[j]);
-    const chosen = chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, picking, targetSet);
+    const chosen = chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, index);
     commitPlaced(placedMap, chosen, groupLines, pkgId, packageTypeOf(db, pkgId));
     // A line that stays at the transfer's destination keeps following it.
     if (chosen !== destId) for (const j of groupIdx) result[j] = { ...result[j], location_dest_id: chosen };

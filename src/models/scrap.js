@@ -27,6 +27,16 @@ export function scrapSourceLocationId(db, picking, company = 1, line = null) {
   return defaultStockLocationId(db, company);
 }
 
+/** The transfer's line for a product, at a place that still holds it; without a place when all its goods have moved on. */
+function scrapLine(db, picking, productId) {
+  const lines = (picking?.move_ids ?? []).filter((m) => m.product_id === productId);
+  const product = read(db, 'product', productId);
+  if (!product || picking?.state !== 'done') return lines[0] ?? null;
+  const company = picking.company_id ?? 1;
+  const held = lines.find((m) => availableAtLocation(db, product, lineDestination(picking, m), m.lot_name ? lotByName(db, productId, m.lot_name, company) : null, company) > 1e-8);
+  return held ?? { ...lines[0], location_dest_id: null };
+}
+
 function resolveScrapLot(db, product, scrap, company) {
   if (!product?.tracking || product.tracking === 'none') return { lot: null, lotName: '' };
   const byId = scrap.lot_id ? read(db, 'stock.lot', scrap.lot_id) : null;
@@ -245,7 +255,7 @@ export const scrapModels = {
       const picking = vals.picking_id ? read(db, 'stock.picking', vals.picking_id) : null;
       const lot = vals.lot_id ? read(db, 'stock.lot', vals.lot_id) : null;
       const byName = !vals.lot_id && vals.lot_name && vals.product_id ? lotByName(db, vals.product_id, vals.lot_name, company) : null;
-      const line = vals.product_id ? picking?.move_ids?.find((m) => m.product_id === vals.product_id) : picking?.move_ids?.[0];
+      const line = scrapLine(db, picking, vals.product_id ?? picking?.move_ids?.[0]?.product_id);
       return {
         ...(vals.location_id === undefined ? { location_id: scrapSourceLocationId(db, picking, company, line) } : {}),
         ...(vals.scrap_location_id === undefined ? { scrap_location_id: scrapLocationId(db, company) } : {}),
@@ -257,10 +267,11 @@ export const scrapModels = {
       const company = r.company_id ?? 1;
       if (key === 'picking_id' && r.picking_id) {
         const p = read(db, 'stock.picking', r.picking_id);
-        const line = !r.product_id ? (p?.move_ids ?? [])[0] : null;
+        const from = scrapLine(db, p, r.product_id ?? p?.move_ids?.[0]?.product_id);
+        const line = r.product_id ? null : from;
         const lot = line?.lot_name ? lotByName(db, line.product_id, line.lot_name, company) : null;
         return {
-          location_id: scrapSourceLocationId(db, p, company, line ?? p?.move_ids?.find((m) => m.product_id === r.product_id) ?? p?.move_ids?.[0]),
+          location_id: scrapSourceLocationId(db, p, company, from ?? p?.move_ids?.[0]),
           origin: p?.name || r.origin || '',
           ...(line?.product_id ? {
             product_id: line.product_id,
@@ -280,7 +291,7 @@ export const scrapModels = {
       }
       if (key === 'product_id') {
         const p = r.picking_id ? read(db, 'stock.picking', r.picking_id) : null;
-        const line = p?.move_ids?.find((m) => m.product_id === r.product_id);
+        const line = scrapLine(db, p, r.product_id);
         if (line) {
           const lot = line.lot_name ? lotByName(db, r.product_id, line.lot_name, company) : null;
           return { location_id: scrapSourceLocationId(db, p, company, line), scrap_qty: Number(line.qty) || 1, lot_name: line.lot_name || '', lot_id: line.lot_id ?? lot?.id ?? null };
