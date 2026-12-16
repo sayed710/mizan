@@ -1,6 +1,7 @@
 // Product forecast quantities (incoming, outgoing, free, virtual_available) and Forecasted Report matching.
 import { getActiveCompany, read } from '../orm.js';
 import { today } from './common.js';
+import { forecastPool, warehouseOfLocation } from './forecast-pool.js';
 import { pastRemoval } from './location-strategy.js';
 import { lotExpiryModels } from './lot-expiry.js';
 import { componentMoves } from './orderpoint-forecast.js';
@@ -188,9 +189,19 @@ function holdingStep(picking, pickingById, productId) {
   return null;
 }
 
+/** The first step still open on the way to a transfer: the goods it needs are taken from where that step starts. */
+function firstOpenStep(picking, pickingById) {
+  let first = picking;
+  for (const seen = new Set([picking.id]); ;) {
+    const step = pickingById.get(first.move_orig_picking_id);
+    if (!step || seen.has(step.id) || !OPEN_PICKING.has(step.state)) return first;
+    seen.add(step.id);
+    first = step;
+  }
+}
+
 /** What each demand line of a transfer has reserved: its own, or its share of what an earlier step holds for it. */
-function reservedPerLine(picking, pickingById, productId) {
-  const step = RESERVING_TYPES.has(picking.picking_type) ? holdingStep(picking, pickingById, productId) : null;
+function reservedPerLine(picking, step, productId) {
   let held = step ? step.move_ids.filter((m) => m.product_id === productId).reduce((sum, m) => sum + heldQty(step, m), 0) : 0;
   return (line) => {
     if (!step) return RESERVING_TYPES.has(picking.picking_type) ? heldQty(picking, line) : 0;
@@ -203,18 +214,28 @@ function reservedPerLine(picking, pickingById, productId) {
 function collectPickingFlows(db, productId, company, internalLocIds, demands, supplies) {
   const companyPickings = (db.records['stock.picking'] ?? []).filter((p) => (p.company_id ?? 1) === company);
   const pickingById = new Map(companyPickings.map((p) => [p.id, p]));
+  const mainStock = defaultStockLocationId(db, company);
   const poSaleById = new Map((db.records['purchase.order'] ?? []).map((po) => [po.id, po.sale_id ?? null]));
   for (const p of companyPickings) {
     if (!OPEN_PICKING.has(p.state)) continue;
-    const reservedOf = reservedPerLine(p, pickingById, productId);
+    const step = RESERVING_TYPES.has(p.picking_type) ? holdingStep(p, pickingById, productId) : null;
+    const reservedOf = reservedPerLine(p, step, productId);
+    const first = firstOpenStep(p, pickingById);
     const docName = p.name || p.origin || `#${p.id}`;
     (p.move_ids ?? []).forEach((m, lineIndex) => {
-      const sign = m.product_id === productId ? boundarySign(p, m, internalLocIds) : 0;
       const qty = Number(m.qty) || 0;
-      if (!sign || qty <= EPS) return;
+      if (m.product_id !== productId || qty <= EPS) return;
+      const sign = boundarySign(p, m, internalLocIds);
+      const from = m.location_id ?? p.location_id ?? mainStock;
+      const fromWarehouse = warehouseOfLocation(db, from);
+      const toWarehouse = warehouseOfLocation(db, lineDestination(p, m));
+      // Goods on their way between two warehouses leave one and arrive in the other.
+      const between = !sign && fromWarehouse && toWarehouse && fromWarehouse !== toWarehouse;
+      if (!sign && !between) return;
       const base = { kind: 'picking', id: p.id, lineIndex, docName, docHref: `#/inventory/transfers/${p.id}`, qty, so_line: Number.isInteger(m.so_line) ? m.so_line : null };
-      if (sign < 0) demands.push({ ...base, priority: Number(p.priority) || 0, date: p.scheduled_date || m.date || '', reserved: reservedOf(m), sale_id: p.sale_id ?? null });
-      else supplies.push({ ...base, date: m.date || p.scheduled_date || '', remaining: qty, sale_id: p.sale_id ?? (p.purchase_id ? poSaleById.get(p.purchase_id) ?? null : null) });
+      const at = (of) => ({ location: of === p ? from : of.location_id ?? mainStock, lot: m.lot_name || null, packageId: of === p ? m.package_id || null : null, warehouse: fromWarehouse });
+      if (sign < 0 || between) demands.push({ ...base, priority: Number(p.priority) || 0, date: p.scheduled_date || m.date || '', reserved: reservedOf(m), heldAt: at(step ?? p), takenFrom: at(first), sale_id: p.sale_id ?? null });
+      if (sign > 0 || between) supplies.push({ ...base, warehouse: toWarehouse, date: m.date || p.scheduled_date || '', remaining: qty, sale_id: p.sale_id ?? (p.purchase_id ? poSaleById.get(p.purchase_id) ?? null : null) });
     });
   }
 }
@@ -224,13 +245,14 @@ function collectMoFlows(db, productId, company, demands, supplies) {
     if ((mo.company_id ?? 1) !== company || !OPEN_MO.has(mo.state)) continue;
     const docName = mo.name || `#${mo.id}`;
     const docHref = `#/manufacturing/orders/${mo.id}`;
+    const at = { warehouse: mo.warehouse_id ?? null };
     if (mo.product_id === productId && (Number(mo.product_qty) || 0) > EPS) {
       const qty = Number(mo.product_qty) || 0;
-      supplies.push({ kind: 'mo', id: mo.id, lineIndex: 0, docName, docHref, date: mo.date_finished || mo.date_deadline || mo.date_start || '', qty, remaining: qty, sale_id: mo.sale_id ?? null, so_line: Number.isInteger(mo.so_line) ? mo.so_line : null });
+      supplies.push({ kind: 'mo', warehouse: mo.warehouse_id ?? null, id: mo.id, lineIndex: 0, docName, docHref, date: mo.date_finished || mo.date_deadline || mo.date_start || '', qty, remaining: qty, sale_id: mo.sale_id ?? null, so_line: Number.isInteger(mo.so_line) ? mo.so_line : null });
     }
     componentMoves(db, mo).forEach((m, lineIndex) => {
       const qty = Number(m.to_consume) || 0;
-      if (m.product_id === productId && qty > EPS) demands.push({ kind: 'mo', id: mo.id, lineIndex, docName, docHref, priority: Number(mo.priority) || 0, date: mo.date_start || mo.date_deadline || '', qty, reserved: mo.components_availability === 'available' ? qty : 0, sale_id: null, so_line: null });
+      if (m.product_id === productId && qty > EPS) demands.push({ kind: 'mo', id: mo.id, lineIndex, docName, docHref, priority: Number(mo.priority) || 0, date: mo.date_start || mo.date_deadline || '', qty, reserved: mo.components_availability === 'available' ? qty : 0, heldAt: at, takenFrom: at, sale_id: null, so_line: null });
     });
   }
 }
@@ -275,15 +297,12 @@ export function forecastReport(db, productId, options = {}) {
   const uomName = product ? (product.uom_id ? read(db, 'uom.uom', product.uom_id)?.name : uomForLegacy(db, product.uom || 'unit')?.name) ?? product.uom ?? '' : '';
   if (!product || product.type !== 'goods') return { header: { ...header, uomName, product }, lines: [] };
 
-  const cache = getCache(db, company, refDate);
-  let stockPool = Math.max(0, cache.stats.get(productId)?.usableOnHand ?? 0);
+  const pool = forecastPool(db, product, company, refDate);
   const { demands, supplies } = collectForecastFlows(db, productId, company);
-  for (const d of demands) {
-    d.ownReserved = Math.min(d.reserved, stockPool);
-    stockPool -= d.ownReserved;
-  }
+  for (const d of demands) d.ownReserved = pool.take(d.heldAt, d.reserved);
+  // What is free for a demand is settled for all of them first, so goods in transit to one are not promised to another.
+  for (const d of demands) d.fromStock = pool.take(d.takenFrom, d.qty - d.ownReserved);
 
-  let freeStock = stockPool;
   const lines = [];
   for (const d of demands) {
     let left = d.qty;
@@ -291,18 +310,18 @@ export function forecastReport(db, productId, options = {}) {
       lines.push({ kind: 'reserved', replenishment: 'Reserved from stock', receiptDate: '', qty: d.ownReserved, usedBy: d.docName, usedById: d.id, usedByHref: d.docHref, deliveryDate: d.date, late: false });
       left -= d.ownReserved;
     }
-    if (left > EPS && freeStock > EPS) {
-      const take = Math.min(left, freeStock);
-      freeStock -= take;
+    for (const [kind, replenishment, take] of [['stock', 'Inventory On Hand', d.fromStock], ['transit', 'Stock In Transit', pool.take(d.takenFrom, left - d.fromStock, 'transit')]]) {
+      if (take <= EPS) continue;
       left -= take;
-      lines.push({ kind: 'stock', replenishment: 'Inventory On Hand', receiptDate: '', qty: take, usedBy: d.docName, usedById: d.id, usedByHref: d.docHref, deliveryDate: d.date, late: false });
+      lines.push({ kind, replenishment, receiptDate: '', qty: take, usedBy: d.docName, usedById: d.id, usedByHref: d.docHref, deliveryDate: d.date, late: false });
     }
     if (left > EPS && d.sale_id) left = takeFromSupplies(supplies, (s) => isLinkedSupply(d, s), d, left, lines);
-    if (left > EPS) left = takeFromSupplies(supplies, () => true, d, left, lines);
+    if (left > EPS) left = takeFromSupplies(supplies, (s) => s.warehouse == null || d.takenFrom.warehouse == null || s.warehouse === d.takenFrom.warehouse, d, left, lines);
     if (left > EPS) {
       lines.push({ kind: 'not_available', replenishment: 'Not Available', receiptDate: '', qty: left, usedBy: d.docName, usedById: d.id, usedByHref: d.docHref, deliveryDate: d.date, late: false });
     }
   }
+  const freeStock = pool.left();
   if (freeStock > EPS) {
     lines.push({ kind: 'free_stock', replenishment: 'Free Stock', receiptDate: '', qty: freeStock, usedBy: null, usedById: null, usedByHref: null, deliveryDate: '', late: false });
   }

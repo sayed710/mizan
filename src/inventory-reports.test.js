@@ -7,7 +7,7 @@ import { appOpen } from './access.js';
 import { seed } from './seed.js';
 import { createCompany } from './models/company.js';
 import { addDays, today } from './models/common.js';
-import { ensureMainWarehouse, createOrderTransfers } from './models/warehouse.js';
+import { ensureMainWarehouse, ensureWarehouseLocations, createOrderTransfers } from './models/warehouse.js';
 import { applyInventory } from './models/quant.js';
 import { returnPicking } from './models/picking.js';
 import { cancelPicking } from './models/picking-actions.js';
@@ -313,6 +313,53 @@ test('Lot split, two shelves, Stock by Location, and Moves History filters/group
   const groupedMoves = groupMovesHistory(movesHistory(db, { statuses: ['done'], search: 'Tracked Shelf Item' }), 'product');
   assert.equal(groupedMoves.groups.length, 1);
   assert.equal(groupedMoves.totalQty, 12); // receipts 3 + 4 and delivery 3 + 2
+});
+
+const deliverFrom = (db, w, location_id, productId, line, date) => {
+  const r = create(db, 'stock.picking', { picking_type_id: w.out_type_id, picking_type: 'outgoing', state: 'waiting', location_id, scheduled_date: date, move_ids: [{ product_id: productId, ...line }] });
+  return r.db;
+};
+const forecastLines = (db, id) => forecastReport(db, id).lines.map((l) => [l.kind, l.qty]);
+
+test('MEASURED Forecasted report gives a demand only stock of its place and warehouse (2026-12-16)', () => {
+  let { db, w } = cleanWarehouseDb();
+  const shelfA = create(db, 'stock.location', { name: 'A', parent_id: w.lot_stock_id, usage: 'internal' });
+  const shelfB = create(shelfA.db, 'stock.location', { name: 'B', parent_id: w.lot_stock_id, usage: 'internal' });
+  const second = create(shelfB.db, 'stock.warehouse', { name: 'Second', code: 'W2' });
+  const placed = ensureWarehouseLocations(second.db, second.id);
+  const w2 = read(placed, 'stock.warehouse', second.id);
+  assert.ok(w2.lot_stock_id && w2.lot_stock_id !== w.lot_stock_id);
+  const prod = makeProduct(placed, { name: 'Placed Goods' });
+  db = receiveStock(prod.db, w, prod.id, 5, { destLocId: shelfA.id }).db;
+  db = receiveStock(db, w, prod.id, 6, { destLocId: w2.lot_stock_id }).db;
+  // 3 from the main stock, which includes its shelves; 4 from a shelf that has none.
+  db = deliverFrom(db, w, w.lot_stock_id, prod.id, { qty: 3 }, '2026-12-18');
+  db = deliverFrom(db, w, shelfB.id, prod.id, { qty: 4 }, '2026-12-19');
+  assert.deepEqual(forecastLines(db, prod.id), [['stock', 3], ['not_available', 4], ['free_stock', 8]]);
+  // A receipt in the other warehouse does not cover it either; one in its own does.
+  const receipt = (to) => create(db, 'stock.picking', { picking_type: 'incoming', picking_type_id: w.in_type_id, state: 'ready', scheduled_date: '2026-12-18', location_dest_id: to, move_ids: [{ product_id: prod.id, qty: 4 }] }).db;
+  assert.deepEqual(forecastLines(receipt(w2.lot_stock_id), prod.id), [['stock', 3], ['not_available', 4], ['free_stock', 8], ['unused_supply', 4]]);
+  assert.deepEqual(forecastLines(receipt(w.lot_stock_id), prod.id), [['stock', 3], ['supply', 4], ['free_stock', 8]]);
+  // A transfer from the second warehouse takes its stock there and arrives here.
+  const moved = create(db, 'stock.picking', { picking_type: 'internal', state: 'waiting', location_id: w2.lot_stock_id, location_dest_id: w.lot_stock_id, scheduled_date: '2026-12-17', move_ids: [{ product_id: prod.id, qty: 4 }] }).db;
+  assert.deepEqual(forecastLines(moved, prod.id), [['stock', 4], ['stock', 3], ['supply', 4], ['free_stock', 4]]);
+});
+
+test('Forecasted report: a named lot is the only one that counts, also past its removal date', () => {
+  let { db, w } = cleanWarehouseDb();
+  const prod = makeProduct(db, { name: 'Lot Goods', tracking: 'lot', use_expiration_date: true });
+  db = receiveStock(prod.db, w, prod.id, 5, { lotName: 'OLD', expirationDate: '2020-01-01' }).db;
+  db = receiveStock(db, w, prod.id, 2, { lotName: 'NEW' }).db;
+  const old = search(db, 'stock.lot').find((l) => l.name === 'OLD');
+  db = write(db, 'stock.lot', old.id, { removal_date: '2020-01-01' });
+  const named = deliverFrom(db, w, w.lot_stock_id, prod.id, { qty: 3, lot_name: 'OLD' }, '2026-12-18');
+  const id = search(named, 'stock.picking').find((p) => p.picking_type === 'outgoing').id;
+  const held = write(named, 'stock.picking', id, { state: 'ready' });
+  assert.deepEqual(forecastLines(held, prod.id), [['reserved', 3], ['free_stock', 2]]);
+  assert.deepEqual(forecastLines(deliverFrom(db, w, w.lot_stock_id, prod.id, { qty: 3 }, '2026-12-18'), prod.id), [['stock', 2], ['not_available', 1]]);
+  assert.deepEqual(forecastLines(deliverFrom(db, w, w.lot_stock_id, prod.id, { qty: 3, lot_name: 'NONE' }, '2026-12-18'), prod.id), [['not_available', 3], ['free_stock', 2]]);
+  const lotNew = search(db, 'stock.lot').find((l) => l.name === 'NEW');
+  assert.deepEqual(movesHistory(db, { productId: prod.id, lotId: lotNew.id }).map((m) => [m.lotName, m.qty]), [['NEW', 2]]);
 });
 
 test('Scrap, applied count, expired lot, service product, and product with no stock', () => {
