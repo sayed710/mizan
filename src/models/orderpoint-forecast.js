@@ -70,7 +70,7 @@ const moWarehouseMatches = (op, moWhId, mainWh, isWhStockLoc) => {
   return !op.warehouse_id || !mainWh || op.warehouse_id === mainWh.id;
 };
 
-/** All planned stock moves (incoming receipts, incoming MOs, outgoing deliveries) scoped to the rule. */
+/** All planned stock moves (transfers in and out, products made, components used) scoped to the rule's location. */
 function collectPlannedMoves(db, op) {
   const companyId = op.company_id ?? 1;
   const childIds = childLocationIds(db, op.location_id);
@@ -80,37 +80,36 @@ function collectPlannedMoves(db, op) {
   const prod = read(db, 'product', op.product_id);
   const moves = [];
 
-  const pickingMatchesLoc = (p, locField) => {
-    const loc = p[locField];
+  // Every transfer crossing the rule's location counts once, so a routed chain moves the stock at the step that
+  // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt).
+  const isInside = (p, field) => {
+    const loc = p[field];
     if (loc) return childIds.has(loc);
-    if (!isWhStockLoc) return false;
+    const isStockEnd = p.picking_type === 'internal' || p.picking_type === (field === 'location_dest_id' ? 'incoming' : 'outgoing');
+    if (!isWhStockLoc || !isStockEnd) return false;
     const pWh = p.warehouse_id ?? mainWh?.id ?? null;
     return !op.warehouse_id || !pWh || pWh === op.warehouse_id;
   };
 
   for (const p of db.records['stock.picking'] ?? []) {
     if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
-    if (p.picking_type === 'incoming' && pickingMatchesLoc(p, 'location_dest_id')) {
-      for (const m of p.move_ids ?? []) {
-        if (m.product_id !== op.product_id) continue;
-        const qty = lineToStockQty(db, m, prod);
-        if (qty) moves.push({ date: dayOf(m.date || p.scheduled_date) || null, qty });
-      }
-    } else if (p.picking_type === 'outgoing' && pickingMatchesLoc(p, 'location_id')) {
-      for (const m of p.move_ids ?? []) {
-        if (m.product_id !== op.product_id) continue;
-        const qty = lineToStockQty(db, m, prod);
-        if (qty) moves.push({ date: dayOf(m.date || p.scheduled_date) || null, qty: -qty });
-      }
+    const sign = Number(isInside(p, 'location_dest_id')) - Number(isInside(p, 'location_id'));
+    if (!sign) continue;
+    for (const m of p.move_ids ?? []) {
+      if (m.product_id !== op.product_id) continue;
+      const qty = lineToStockQty(db, m, prod);
+      if (qty) moves.push({ date: dayOf(m.date || p.scheduled_date) || null, qty: sign * qty });
     }
   }
 
   for (const mo of db.records['mrp.production'] ?? []) {
-    if (mo.product_id !== op.product_id || !['confirmed', 'progress'].includes(mo.state)) continue;
-    if ((mo.company_id ?? 1) !== companyId) continue;
+    if (!['confirmed', 'progress'].includes(mo.state) || (mo.company_id ?? 1) !== companyId) continue;
     if (!moWarehouseMatches(op, mo.warehouse_id ?? null, mainWh, isWhStockLoc)) continue;
-    const qty = Number(mo.product_qty) || 0;
-    if (qty) moves.push({ date: dayOf(mo.date_finished || mo.date_deadline || mo.date_start) || null, qty });
+    const made = mo.product_id === op.product_id ? Number(mo.product_qty) || 0 : 0;
+    if (made) moves.push({ date: dayOf(mo.date_finished || mo.date_deadline || mo.date_start) || null, qty: made });
+    const used = (mo.move_raw ?? []).filter((m) => m.product_id === op.product_id)
+      .reduce((sum, m) => sum + (Number(m.to_consume) || 0), 0); // stock moves only when the order is done
+    if (used) moves.push({ date: dayOf(mo.date_start || mo.date_deadline) || null, qty: -used });
   }
   return moves;
 }

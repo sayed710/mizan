@@ -3,6 +3,7 @@ import { read, write } from '../orm.js';
 import { addDays, dayOf, daysInMonth, pad, shiftMonth, today } from './common.js';
 import { supplierUomId } from './routes.js';
 import { lineToStockQty } from './uom.js';
+import { locationWarehouseId } from './stock-location.js';
 import { mainWarehouse } from './warehouse.js';
 import {
   childLocationIds,
@@ -83,7 +84,8 @@ export function computeDailyDemand(db, op, at = today()) {
 
   const matchesPicking = (p, locField) => {
     const loc = p[locField];
-    if (loc) return childIds.has(loc);
+    // A rule on the warehouse stock also counts deliveries shipped from (and returns received at) its other areas.
+    if (loc) return childIds.has(loc) || (isWhStockLoc && locationWarehouseId(db, read(db, 'stock.location', loc)) === wh.id);
     if (!isWhStockLoc) return false;
     const pWh = p.warehouse_id ?? mainWh?.id ?? null;
     return !op.warehouse_id || !pWh || pWh === op.warehouse_id;

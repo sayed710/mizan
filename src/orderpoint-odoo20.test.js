@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
-import { ensureMainWarehouse } from './models/warehouse.js';
+import { createOrderTransfers, ensureMainWarehouse } from './models/warehouse.js';
 import { addDays, shiftMonth, today } from './models/common.js';
 import {
   getOnHand,
@@ -688,4 +688,44 @@ test('Sync: inventory-only user Order replays through applyDiff(base, diffDb(bas
   assert.equal(rfqs.length, 1);
   assert.equal(rfqs[0].order_line[0].qty, 7);
   assert.equal(read(synced, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual ?? null, null);
+});
+
+test('a multi-step warehouse counts each routed delivery and receipt once, at the step that moves the rule stock', () => {
+  const { db: start, wh, stockLocId, prodId } = setup();
+  let db = write(start, 'stock.warehouse', wh.id, { reception_steps: 'two_steps', delivery_steps: 'pick_ship' });
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: prodId, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 20, company_id: 1 });
+  db = op.db;
+  const rule = (d) => read(d, 'stock.warehouse.orderpoint', op.id);
+  const validate = (d, id) => pickBtn('Validate').run(d, read(d, 'stock.picking', id)).db;
+  const made = (before, after) => search(after, 'stock.picking').filter((p) => !read(before, 'stock.picking', p.id)).sort((a, b) => a.id - b.id);
+
+  const bought = createOrderTransfers(db, { type: 'incoming', origin: 'IN', lines: [{ product_id: prodId, qty: 10 }] });
+  const [receipt, storage] = made(db, bought);
+  assert.equal(getForecast(bought, rule(bought)), 10);
+  const received = validate(bought, receipt.id);
+  assert.deepEqual([getOnHand(received, rule(received)), getForecast(received, rule(received))], [0, 10], 'still in Input');
+  const stored = validate(received, storage.id);
+  assert.deepEqual([getOnHand(stored, rule(stored)), getForecast(stored, rule(stored))], [10, 10]);
+
+  const sold = createOrderTransfers(stored, { type: 'outgoing', origin: 'OUT', lines: [{ product_id: prodId, qty: 6 }] });
+  const [pick, ship] = made(stored, sold);
+  assert.equal(getForecast(sold, rule(sold)), 4);
+  const picked = validate(sold, pick.id);
+  assert.deepEqual([getOnHand(picked, rule(picked)), getForecast(picked, rule(picked))], [4, 4], 'the goods left the stock once');
+  const shipped = validate(picked, ship.id);
+  assert.equal(getForecast(shipped, rule(shipped)), 4);
+  assert.equal(opField(shipped, op.id, 'qty_to_order'), 0);
+  assert.equal(read(shipped, 'stock.warehouse.orderpoint', op.id).daily_demand, 0.2, 'the delivery from Output is demand of the warehouse');
+});
+
+test('components of confirmed manufacturing orders lower the forecast of their rule', () => {
+  const { db: start, wh, stockLocId, prodId } = setup();
+  const desk = create(start, 'product', { name: 'Assembled Desk', type: 'goods', cost: 10 });
+  const bom = create(desk.db, 'mrp.bom', { name: 'Desk', product_id: desk.id, product_qty: 1, components: [{ product_id: prodId, qty: 4 }] });
+  const op = create(bom.db, 'stock.warehouse.orderpoint', { product_id: prodId, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 0, product_max_qty: 0, company_id: 1 });
+  const mo = create(op.db, 'mrp.production', { product_id: desk.id, bom_id: bom.id, product_qty: 2, state: 'draft' });
+  const confirm = models['mrp.production'].form.buttons.find((b) => b.label === 'Confirm');
+  const db = confirm.run(mo.db, read(mo.db, 'mrp.production', mo.id)).db;
+  assert.equal(getForecast(db, read(db, 'stock.warehouse.orderpoint', op.id)), -8);
+  assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 8);
 });
