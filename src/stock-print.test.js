@@ -70,6 +70,34 @@ test('delivery slip: ordered, delivered and what is still to come', () => {
   assert.deepEqual(slipRows(write(db, 'stock.picking', back.id, { state: 'cancel' }), d.id), [['Print a', 4, 4], ['Print lot', 2, 2]]);
 });
 
+test('a backorder delivered in parts does not add to what was ordered', () => {
+  const e = env();
+  let d = delivery(e, { move_ids: [{ product_id: e.b, qty: 10 }] });
+  const first = d.id;
+  for (const quantity of [4, 2]) {
+    const move_ids = pick(d.db, d.id).move_ids.map((l) => ({ ...l, quantity }));
+    const db = press(write(d.db, 'stock.picking', d.id, { move_ids }), d.id, 'Validate', { backorder: true }).db;
+    d = { db, id: search(db, 'stock.picking').find((p) => p.backorder_id === d.id).id };
+  }
+  assert.deepEqual(slipRows(d.db, first), [['Print b', 10, 4]]);
+  assert.deepEqual(deliverySlip(d.db, pick(d.db, first)).remaining.map((r) => r.qty), [4]);
+});
+
+test('a slip with tracked goods names the lots delivered', () => {
+  const e = env();
+  const d = delivery(e, { move_ids: [{ product_id: e.lot, qty: 2, lot_name: 'LOT-1' }, { product_id: e.lot, qty: 1, lot_name: 'LOT-2' }, { product_id: e.b, qty: 1 }] });
+  const slip = deliverySlip(d.draft, pick(d.draft, d.id));
+  assert.deepEqual([slip.showLot, slip.rows.map((r) => [r.product, r.lot, r.ordered])], [true, [['Print lot', 'LOT-1', 2], ['Print lot', 'LOT-2', 1], ['Print b', '', 1]]]);
+  const plain = delivery(e, { move_ids: [{ product_id: e.b, qty: 1 }] });
+  assert.equal(deliverySlip(plain.db, pick(plain.db, plain.id)).showLot, false);
+});
+
+test('old packages and batches print what was typed on them', () => {
+  const e = env();
+  assert.deepEqual(packageContents(e.db, { id: 999, content: [{ product_id: e.b, qty: 3 }] }).map((r) => [r.product, r.qty]), [['Print b', 3]]);
+  assert.equal(batchOperations(e.db, { user: 'Omar', picking_lines: [] }).responsible, 'Omar');
+});
+
 test('the address on a slip: the customer, the vendor or the warehouse', () => {
   const e = env();
   const d = delivery(e);
