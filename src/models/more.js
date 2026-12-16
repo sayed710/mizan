@@ -80,7 +80,13 @@ function consumption(db, mo) {
   const producing = Number(mo.qty_producing) > 0 ? Math.min(Number(mo.qty_producing), planned) : planned;
   const ratio = planned ? producing / planned : 1;
   const recorded = (m) => m.consumed !== null && m.consumed !== undefined && m.consumed !== '';
-  const used = moves.map((m) => ({ product_id: m.product_id, qty: recorded(m) ? Number(m.consumed) || 0 : round2((Number(m.to_consume) || 0) * ratio), expected: round2((Number(m.to_consume) || 0) * ratio) }));
+  const used = moves.map((m) => ({
+    product_id: m.product_id,
+    qty: recorded(m) ? Number(m.consumed) || 0 : round2((Number(m.to_consume) || 0) * ratio),
+    expected: round2((Number(m.to_consume) || 0) * ratio),
+    ...(m.lot_id ? { lot_id: m.lot_id } : {}),
+    ...(m.lot_name ? { lot_name: m.lot_name } : {}),
+  }));
   return { moves, planned, producing, ratio, used };
 }
 
@@ -118,19 +124,22 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
     const p = read(consumed, 'product', l.product_id);
     if (p?.type !== 'goods' || !l.qty) continue;
     if (p.valuation === 'manual_periodic') {
+      const comp = mo.company_id ?? 1;
+      const lot = p.lot_valuated ? (l.lot_id ? read(consumed, 'stock.lot', l.lot_id) : (l.lot_name ? (consumed.records['stock.lot'] ?? []).find((x) => x.product_id === p.id && x.name === l.lot_name && (x.company_id ?? 1) === comp) : null)) : null;
       consumed = moveValued(consumed, [l], -1);
-      value += l.qty * (Number(p.cost) || 0);
+      value += l.qty * (Number(lot ? lot.cost : p.cost) || 0);
     } else {
-      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1 });
+      const lotOpts = l.lot_id || l.lot_name ? { ...(l.lot_id ? { lot_id: l.lot_id } : {}), stockLine: { ...(l.lot_id ? { lot_id: l.lot_id } : {}), ...(l.lot_name ? { lot_name: l.lot_name } : {}) } } : {};
+      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1, ...lotOpts });
       consumed = out.db;
       value += out.value;
     }
   }
-  let stocked = moveValued(applyLots(consumed, { move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1 });
+  let stocked = moveValued(applyLots(consumed, { company_id: mo.company_id ?? 1, move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1 });
   if (mo.operation_cost_move_id && product?.valuation !== 'manual_periodic') {
     const operation = read(stocked, 'account.move', mo.operation_cost_move_id);
     const cost = (operation?.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
-    if (cost) stocked = capitalizeStock(stocked, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: operation.id, company_id: mo.company_id ?? 1 });
+    if (cost) stocked = capitalizeStock(stocked, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: operation.id, company_id: mo.company_id ?? 1, ...(mo.lot_name ? { lot_name: mo.lot_name } : {}) });
   }
   let closed = write(stocked, 'mrp.production', mo.id, {
     state: 'done', date_finished: today(), product_qty: producing, qty_producing: producing,
@@ -276,7 +285,7 @@ export const moreModels = {
       components_availability: { type: 'selection', label: 'Component Status', readonly: true, options: [['available', 'Available'], ['waiting', 'Not Available']] },
       move_raw: {
         type: 'one2many', label: 'Components',
-        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, to_consume: { type: 'float', label: 'To Consume', readonly: true }, consumed: { type: 'float', label: 'Consumed' } },
+        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, to_consume: { type: 'float', label: 'To Consume', readonly: true }, consumed: { type: 'float', label: 'Consumed' }, lot_id: { type: 'many2one', relation: 'stock.lot', label: 'Lot/Serial Number' }, lot_name: { type: 'char', label: 'Lot/Serial Number' } },
         newLine: () => ({ product_id: null, to_consume: 0, consumed: null }),
       },
       workorders: {

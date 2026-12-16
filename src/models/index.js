@@ -116,7 +116,7 @@ import { paymentMethodModels } from './paymentmethod.js';
 import { lockExceptionModels } from './lockexception.js';
 import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
-import { valuationChangeModels } from './valuation-changes.js';
+import { extendLotForValuation, valuationChangeModels } from './valuation-changes.js';
 import { physicalInventoryModels } from './physical-inventory.js';
 import { locationFieldModels } from './location-fields.js';
 import { pickingTypeModels } from './picking-type.js';
@@ -150,6 +150,9 @@ MODEL_MODULES.productionWarehouseModels = productionWarehouseModels; // mrp.prod
 MODEL_MODULES.lotExpiryModels = lotExpiryModels;
 MODEL_MODULES.packageModels = packageModels;
 MODEL_MODULES.lotTraceModels = lotTraceModels;
+MODEL_MODULES.lotValuationModels = {
+  get 'stock.lot'() { return extendLotForValuation(lotTraceModels['stock.lot']); },
+};
 MODEL_MODULES.scrapModels = scrapModels;
 MODEL_MODULES.pickingExtensionModels = {
   get 'stock.picking'() { return extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))); },

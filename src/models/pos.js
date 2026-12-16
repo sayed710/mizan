@@ -611,7 +611,8 @@ function moveOrderStock(db, { next, id, name, lines, refund_of, original, sessio
     } else if (original && qty < 0 && !periodic) {
       throw new Error('Original return valuation provenance was not found; historical orders require manual refund');
     } else if (!refund_of && !periodic && qty > 0) {
-      const out = deliver(stocked, p.id, qty, { reference: name, counterpart_role: 'cogs', company_id: session.company_id });
+      const lotOpts = l.lot_id || l.lot_name ? { ...(l.lot_id ? { lot_id: l.lot_id } : {}), stockLine: { ...(l.lot_id ? { lot_id: l.lot_id } : {}), ...(l.lot_name ? { lot_name: l.lot_name } : {}) } } : {};
+      const out = deliver(stocked, p.id, qty, { reference: name, counterpart_role: 'cogs', company_id: session.company_id, ...lotOpts });
       stocked = out.db;
       costs.push({ index, unit_cost: out.value / qty });
     } else {

@@ -314,10 +314,14 @@ export const lotExpiryModels = {
           if (!product?.use_expiration_date) return out;
           return { ...out, ...computeFromExpiration(product, r.expiration_date) };
         }
-        if (!product?.use_expiration_date) return out;
-        if (key === 'product_id' && !r.expiration_date) {
-          const exp = addDays(today(), Number(product.expiration_time) || 0);
-          return { ...out, expiration_date: exp, ...computeFromExpiration(product, exp) };
+        if (key === 'product_id') {
+          const costPatch = { cost: product?.lot_valuated ? (Number(product.cost) || 0) : 0 };
+          if (!product?.use_expiration_date) return { ...out, ...costPatch };
+          if (!r.expiration_date) {
+            const exp = addDays(today(), Number(product.expiration_time) || 0);
+            return { ...out, ...costPatch, expiration_date: exp, ...computeFromExpiration(product, exp) };
+          }
+          return { ...out, ...costPatch };
         }
         return out;
       },
@@ -337,7 +341,7 @@ export const lotExpiryModels = {
         ...base.form,
         smart: [...(base.form.smart ?? []), { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' }],
         groups: [
-          ['product_id', 'qty', 'ref', 'last_delivery_partner_id'],
+          ['product_id', 'qty', 'cost', 'avg_cost', 'total_value', 'ref', 'last_delivery_partner_id'],
           ['expiration_date', 'use_date', 'removal_date', 'alert_date', 'product_expiry_alert'],
         ],
         tabs: [...(base.form.tabs ?? []), { label: 'Description', fields: ['note'] }],

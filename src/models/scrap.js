@@ -101,7 +101,7 @@ export function validateScrap(db, scrap, date = today()) {
     const out = automated
       ? deliver(next, product.id, qty, { date, reference: `Scrap ${scrap.name}: ${product.name}`, counterpart_role: 'price_difference', pickingId: move.id, stockLine })
       : null;
-    const value = out?.value ?? round2(qty * (Number(product.cost) || 0));
+    const value = out?.value ?? round2(qty * (Number(product.lot_valuated && lot ? lot.cost : product.cost) || 0));
     next = out?.db ?? moveValued(next, [{ product_id: product.id, qty }], -1, { stockLine, pickingId: move.id });
     const moveId = out ? next.records['stock.valuation.layer'].at(-1).move_id ?? null : null;
     next = write(next, 'stock.scrap', scrap.id, {

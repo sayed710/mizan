@@ -30,11 +30,33 @@ function valuedProducts(original) {
 const movesCost = (layer) => ['in', 'landed'].includes(layer.kind) || layer.reversed_layer_id != null;
 
 /** The cost edits of one product: one per revaluation it booked, else the new cost when nothing else explains it. */
-function costEdits(staged, rec, before, layers) {
+function costEdits(staged, rec, before, layers, { skipFallback = false } = {}) {
   const revaluations = layers.filter((layer) => layer.kind === 'revaluation' && !layer.method_change);
-  if (revaluations.length) return revaluations.map((layer) => ({ model: 'product', id: rec.id, vals: { cost: layer.unit_cost }, layer }));
   const method = methodOf(staged, rec);
-  if (method === 'fifo' || (Number(before.cost) || 0) === (Number(rec.cost) || 0) || (method === 'average' && layers.some(movesCost))) return [];
+  if (revaluations.length) {
+    if (!rec.lot_valuated) return revaluations.map((layer) => ({ model: 'product', id: rec.id, vals: { cost: layer.unit_cost }, layer }));
+    const productCostChanged = (Number(before.cost) || 0) !== (Number(rec.cost) || 0);
+    const lotsOfProduct = (staged.records['stock.lot'] ?? []).filter((l) => l.product_id === rec.id);
+    const allLotsMatchProductCost = lotsOfProduct.length > 0 && lotsOfProduct.every((l) => Number(l.cost) === Number(rec.cost));
+    const edits = [];
+    let emittedProductReval = false;
+    for (const layer of revaluations) {
+      if (layer.lot_id == null || (productCostChanged && allLotsMatchProductCost && Number(layer.unit_cost) === Number(rec.cost))) {
+        if (!emittedProductReval) {
+          edits.push({ model: 'product', id: rec.id, vals: { cost: layer.unit_cost }, layer });
+          emittedProductReval = true;
+        }
+      } else {
+        edits.push({ model: 'stock.lot', id: layer.lot_id, vals: { cost: layer.unit_cost }, layer });
+      }
+    }
+    return edits;
+  }
+  if (skipFallback) return [];
+  if ((Number(before.cost) || 0) === (Number(rec.cost) || 0)) return [];
+  if (!rec.lot_valuated && method === 'fifo') return [];
+  if (method === 'average' && layers.some(movesCost)) return [];
+  if (rec.lot_valuated && method === 'fifo' && layers.some(movesCost)) return [];
   return [{ model: 'product', id: rec.id, vals: { cost: rec.cost } }];
 }
 
@@ -46,7 +68,8 @@ export function costingEdits(original, staged, changed, layersOf) {
   const valued = valuedProducts(original);
   const edits = [];
   const products = new Set();
-  const methodLayer = (id) => (layersOf.get(id) ?? []).find((layer) => layer.method_change);
+  const methodLayer = (id) => (layersOf.get(id) ?? []).filter((layer) => layer.method_change).sort((a, b) => a.id - b.id)[0];
+  const editedLots = new Set();
   for (const [model, rec] of changed) {
     const before = COSTING_KEYS[model] && read(original, model, rec.id);
     if (!before) continue;
@@ -57,11 +80,26 @@ export function costingEdits(original, staged, changed, layersOf) {
         && methodOf(original, read(original, 'product', p.id)) !== methodOf(staged, p));
       affected.forEach((p) => products.add(p.id));
       edits.push({ model, id: rec.id, vals: pick(rec, settings), layer: affected.map((p) => methodLayer(p.id)).find(Boolean) });
-    } else if (rec.type === 'goods' && (valued.has(rec.id) || layersOf.has(rec.id))) {
-      const own = [...(settings.length ? [{ model, id: rec.id, vals: pick(rec, settings), layer: methodLayer(rec.id) }] : []), ...costEdits(staged, rec, before, layersOf.get(rec.id) ?? [])];
+    } else if (model === 'product' && rec.type === 'goods' && (valued.has(rec.id) || layersOf.has(rec.id))) {
+      const pLayers = layersOf.get(rec.id) ?? [];
+      const costPart = costEdits(staged, rec, before, pLayers, { skipFallback: settings.includes('lot_valuated') });
+      for (const e of costPart) if (e.model === 'stock.lot') editedLots.add(e.id);
+      const own = [...(settings.length ? [{ model, id: rec.id, vals: pick(rec, settings), layer: methodLayer(rec.id) }] : []), ...costPart];
       if (own.length) products.add(rec.id);
       edits.push(...own);
     }
+  }
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.lot' || editedLots.has(rec.id)) continue;
+    const before = read(original, 'stock.lot', rec.id);
+    if (!before || (Number(before.cost) || 0) === (Number(rec.cost) || 0)) continue;
+    const p = read(staged, 'product', rec.product_id);
+    if (!p?.lot_valuated || products.has(rec.product_id)) continue;
+    const pLayers = layersOf.get(rec.product_id) ?? [];
+    const lotMoved = pLayers.some((l) => l.lot_id === rec.id && (movesCost(l) || l.kind === 'adjustment' || l.kind === 'out' || l.method_change));
+    if (lotMoved || methodOf(staged, p) === 'fifo') continue;
+    products.add(rec.product_id);
+    edits.push({ model: 'stock.lot', id: rec.id, vals: { cost: rec.cost } });
   }
   return { edits, products };
 }
@@ -70,9 +108,20 @@ export function costingEdits(original, staged, changed, layersOf) {
 export const editPosition = (edit, late) => edit.layer?.id ?? (late ? LAST : FIRST);
 
 /** Repeat one edit on the server's data. A FIFO product is only revalued on request, for one company. */
-export function replayCostingEdit(db, edit, date) {
+export function replayCostingEdit(db, edit, date, staged = null) {
+  if (edit.model === 'stock.lot') {
+    const stagedLot = staged ? read(staged, 'stock.lot', edit.id) : null;
+    const lot = (stagedLot && (db.records['stock.lot'] ?? []).find((l) => l.product_id === stagedLot.product_id && l.name === stagedLot.name && (l.company_id ?? 1) === (stagedLot.company_id ?? 1)))
+      ?? read(db, 'stock.lot', edit.id);
+    if (!lot) throw new Error('The lot does not exist');
+    const p = read(db, 'product', lot.product_id);
+    if (p && edit.layer && methodOf(db, p) === 'fifo') {
+      return revalue(db, p.id, edit.layer.unit_cost, { date, company_id: edit.layer.company_id ?? 1, lot_id: lot.id });
+    }
+    return applyCostingEdit(db, 'stock.lot', lot.id, edit.vals, { date });
+  }
   const p = edit.model === 'product' && read(db, 'product', edit.id);
-  if (p && edit.layer && !edit.layer.method_change && methodOf(db, p) === 'fifo') {
+  if (p && edit.layer && !edit.layer.method_change && !p.lot_valuated && methodOf(db, p) === 'fifo') {
     return revalue(db, p.id, edit.layer.unit_cost, { date, company_id: edit.layer.company_id ?? 1 });
   }
   return applyCostingEdit(db, edit.model, edit.id, edit.vals, { date });

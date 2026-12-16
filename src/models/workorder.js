@@ -101,8 +101,14 @@ export function workorderCost(db, id) {
 /** Component consumption (or planned BOM consumption) plus recorded operation cost. */
 export function productionCost(db, productionId) {
   const mo = get(db, 'mrp.production', productionId);
+  const company = mo.company_id ?? 1;
   const moves = mo.move_raw?.length ? mo.move_raw : explode(db, mo).move_raw;
-  const components = round(moves.reduce((s, m) => s + Number(m.consumed === '' ? m.to_consume : m.consumed ?? m.to_consume ?? 0) * (Number(read(db, 'product', m.product_id)?.cost) || 0), 0));
+  const components = round(moves.reduce((s, m) => {
+    const p = read(db, 'product', m.product_id);
+    const lot = p?.lot_valuated ? (m.lot_id ? read(db, 'stock.lot', m.lot_id) : (m.lot_name ? (db.records['stock.lot'] ?? []).find((l) => l.product_id === p.id && l.name === m.lot_name && (l.company_id ?? 1) === company) : null)) : null;
+    const unit = Number(lot ? lot.cost : p?.cost) || 0;
+    return s + Number(m.consumed === '' ? m.to_consume : m.consumed ?? m.to_consume ?? 0) * unit;
+  }, 0));
   const operations = round(orders(db, productionId).reduce((s, w) => s + workorderCost(db, w.id), 0));
   return { components, operations, total: round(components + operations) };
 }
@@ -123,7 +129,7 @@ export function postOperationCost(db, productionId) {
   const valuation = stockAccount(db, product, 'valuation', company);
   const production = stockAccount(db, product, 'production', company);
   const entry = postEntry(db, { journal: 'MISC', company, ref: `Operation costs ${mo.name}`, lines: [{ account_id: valuation, debit: cost }, { account_id: production, credit: cost }] });
-  const next = mo.state === 'done' ? capitalizeStock(entry.db, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: entry.id, company_id: company }) : entry.db;
+  const next = mo.state === 'done' ? capitalizeStock(entry.db, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: entry.id, company_id: company, ...(mo.lot_name ? { lot_name: mo.lot_name } : {}) }) : entry.db;
   return write(next, 'mrp.production', productionId, { operation_cost_move_id: entry.id });
 }
 

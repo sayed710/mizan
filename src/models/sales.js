@@ -765,7 +765,10 @@ export const salesModels = {
                   }
                 }
                 const lines = p.move_ids.map((m) => {
-                  const source = original && search(d, 'stock.valuation.layer').filter((l) => l.picking_id === original.id && l.product_id === m.product_id && !l.opening);
+                  const prod = read(d, 'product', m.product_id);
+                  const company = p.company_id ?? 1;
+                  const retLot = prod?.lot_valuated ? (m.lot_id ? read(d, 'stock.lot', m.lot_id) : (m.lot_name ? (d.records['stock.lot'] ?? []).find((l) => l.product_id === prod.id && l.name === m.lot_name && (l.company_id ?? 1) === company) : null)) : null;
+                  const source = original && search(d, 'stock.valuation.layer').filter((l) => l.picking_id === original.id && l.product_id === m.product_id && !l.opening && (!retLot || l.lot_id === retLot.id));
                   const qty = source?.reduce((s, l) => s + Math.abs(l.quantity), 0);
                   let left = Number(m.qty);
                   let value = 0;
@@ -785,7 +788,6 @@ export const salesModels = {
                   }
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
-                  const prod = read(d, 'product', m.product_id);
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
                   return { ...m, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
                 });
@@ -874,6 +876,7 @@ export const salesModels = {
       route: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor' },
       tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']] },
+      lot_valuated: { type: 'boolean', label: 'Valuation by Lot/Serial Number', hideWhen: (r) => r?.type !== 'goods' || !['lot', 'serial'].includes(r?.tracking) },
       uom: { type: 'selection', label: 'Unit of Measure', options: [['unit', 'Units'], ['kg', 'kg'], ['m', 'm'], ['l', 'L'], ['hour', 'Hours'], ['box', 'Box']] },
       uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Stock / Sales Unit', optional: 'show' },
       uom_po_id: { type: 'many2one', relation: 'uom.uom', label: 'Purchase Unit' },
@@ -888,12 +891,19 @@ export const salesModels = {
       below_min: { type: 'boolean', label: 'Below Minimum', compute: (r, db) => (db.records['stock.warehouse.orderpoint'] ?? []).some((op) => op.product_id === r.id && op.active !== false && (op.qty_forecast < op.product_min_qty || Number(r.qty_available) < Number(op.product_min_qty))) },
       website_published: { type: 'boolean', label: 'Sold Online' },
     },
-    prepareCreate: (db, vals) => ({ db, vals: normalizeProductTaxVals(vals) }),
+    prepareCreate: (db, vals) => {
+      const normalized = normalizeProductTaxVals(vals);
+      const trackedGoods = (normalized?.type ?? 'goods') === 'goods' && ['lot', 'serial'].includes(normalized?.tracking);
+      return { db, vals: !trackedGoods && normalized?.lot_valuated ? { ...normalized, lot_valuated: false } : normalized };
+    },
     prepareWrite: (db, vals) => ({ db, vals: normalizeProductTaxVals(vals) }),
     createDefaults: (db, vals) => defaultProductTaxes(db, vals),
     onchange: (r, key) => {
       if (key === 'type' && r.type === 'combo') {
-        return { purchase_ok: false, taxes_id: [], tax_id: null, supplier_taxes_id: [], supplier_tax_id: null, sale_tax: null, purchase_tax: null };
+        return { purchase_ok: false, taxes_id: [], tax_id: null, supplier_taxes_id: [], supplier_tax_id: null, sale_tax: null, purchase_tax: null, lot_valuated: false };
+      }
+      if (['tracking', 'type'].includes(key) && (r.type !== 'goods' || !['lot', 'serial'].includes(r.tracking))) {
+        return { lot_valuated: false };
       }
       if (key === 'taxes_id') return { tax_id: r.taxes_id?.[0] ?? null };
       if (key === 'tax_id') return { taxes_id: r.tax_id != null ? [r.tax_id] : [] };
@@ -921,13 +931,16 @@ export const salesModels = {
         if (!tax) return 'Select an existing tax';
         if (r.company_id && tax.company_id && tax.company_id !== r.company_id) return 'Tax belongs to another company';
       }
+      if (r.lot_valuated && (r.type !== 'goods' || !['lot', 'serial'].includes(r.tracking))) {
+        return 'Only goods tracked by lot or serial number can be valued by lot';
+      }
       if (!r.uom_po_id) return null;
       const stock = r.uom_id ? read(db, 'uom.uom', r.uom_id) : uomForLegacy(db, r.uom ?? 'unit');
       const purchase = read(db, 'uom.uom', r.uom_po_id);
       return !stock || !purchase ? 'Select existing stock and purchase units of measure'
         : stock.category_id !== purchase.category_id ? 'Stock and purchase units must belong to the same category' : null;
     },
-    defaults: () => ({ type: 'goods', uom: 'unit', list_price: 0, cost: 0, qty_available: 0, sale_ok: true, purchase_ok: true, invoice_policy: 'order', pos_categ_ids: [], taxes_id: [], supplier_taxes_id: [], combo_ids: [] }),
+    defaults: () => ({ type: 'goods', uom: 'unit', list_price: 0, cost: 0, qty_available: 0, lot_valuated: false, sale_ok: true, purchase_ok: true, invoice_policy: 'order', pos_categ_ids: [], taxes_id: [], supplier_taxes_id: [], combo_ids: [] }),
     filters: [
       [{ id: 'goods', label: 'Goods', fn: (r) => r.type === 'goods' }, { id: 'services', label: 'Services', fn: (r) => r.type === 'service' }, { id: 'combo', label: 'Combo', fn: (r) => r.type === 'combo' }],
       [{ id: 'low', label: 'Below Minimum', fn: (r) => r.type === 'goods' && Boolean(r.below_min) }],
@@ -964,7 +977,7 @@ export const salesModels = {
       smart: [{ label: 'Variants', model: 'product', field: 'variant_of', target: 'inventory/products' },
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },

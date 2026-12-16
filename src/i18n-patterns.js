@@ -321,6 +321,8 @@ const patterns = {
   'Package {1} has reserved stock for transfer {2}': 'الطرد {1} لديه مخزون محجوز للتحويل {2}',
   'Package {1} cannot have stock in two locations at once': 'لا يمكن أن يحتوي الطرد {1} على مخزون في موقعين في آنٍ واحد',
   'Overweight: {1} kg exceeds max weight {2} kg': 'وزن زائد: {1} كجم يتجاوز الحد الأقصى للوزن {2} كجم',
+  '{1} is valued by lot/serial number: select a lot/serial number': '{1} مقيم حسب رقم الدفعة/التسلسل: اختر رقم دفعة/تسلسل',
+  'Cannot enable Valuation by Lot/Serial Number for {1} while unlotted stock exists': 'لا يمكن تفعيل التقييم حسب رقم الدفعة/التسلسل للمنتج {1} لوجود مخزون بدون دفعة',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
