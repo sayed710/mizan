@@ -21,6 +21,7 @@ export const pricelistModels = {
     label: 'Pricelists',
     fields: {
       name: { type: 'char', label: 'Pricelist Name', required: true },
+      currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency' },
       items: {
         type: 'one2many',
         label: 'Price Rules',
@@ -35,7 +36,7 @@ export const pricelistModels = {
     },
     defaults: () => ({ items: [] }),
     kanban: { title: 'name', lines: [] },
-    list: ['name'],
-    form: { title: 'name', groups: [[], []], tabs: [{ label: 'Price Rules', fields: ['items'] }], chatter: true },
+    list: ['name', 'currency_id'],
+    form: { title: 'name', groups: [['currency_id'], []], tabs: [{ label: 'Price Rules', fields: ['items'] }], chatter: true },
   },
 };

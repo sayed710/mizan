@@ -127,6 +127,7 @@ import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
+import { printLabelsButton, printLabelsListAction } from './labels.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -167,6 +168,11 @@ export const models = registerModels(withLocks(withCompany(composeModels(MODEL_M
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
 models['account.move'].form.buttons.push(linkBillButton);
+for (const m of ['product', 'stock.lot', 'stock.location', 'stock.picking']) {
+  const extra = m === 'stock.picking' ? { when: (r) => (r.move_ids ?? []).length > 0 } : {};
+  models[m].form = { ...models[m].form, buttons: [...(models[m].form?.buttons ?? []), printLabelsButton(m, extra)] };
+  models[m].listActions = [...(models[m].listActions ?? []), printLabelsListAction(m)];
+}
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
 // a server action) runs through this check, so a hidden transition cannot run.
