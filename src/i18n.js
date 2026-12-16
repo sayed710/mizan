@@ -2612,6 +2612,7 @@ const ar = {
   'Warehouses': 'المستودعات',
   'Warehouse': 'المستودع',
   'Short Name': 'الاسم المختصر',
+  'Incoming Date': 'تاريخ الورود',
   'Incoming Shipments': 'الشحنات الواردة',
   'Outgoing Shipments': 'الشحنات الصادرة',
   'Receive in one step': 'استلام بخطوة واحدة',
@@ -5880,7 +5881,6 @@ const ar = {
   'Store to': 'تخزين في',
   Sublocation: 'الموقع الفرعي',
   'Last Used': 'آخر موقع مستخدم',
-  'Closest Location': 'أقرب موقع',
   'Having Category': 'له الفئة',
   'Max weight should be a positive number.': 'يجب أن يكون الحد الأقصى للوزن رقماً موجباً.',
   'Quantity should be a positive number.': 'يجب أن تكون الكمية رقماً موجباً.',
@@ -5899,6 +5899,9 @@ const ar = {
   'Destination location does not exist': 'موقع الوجهة غير موجود',
   'Destination location must belong to the same company': 'يجب أن ينتمي موقع الوجهة إلى نفس الشركة',
   'Line destination must be within the transfer destination': 'يجب أن تكون وجهة البند ضمن وجهة التحويل',
+  'Source location does not exist': 'موقع المصدر غير موجود',
+  'Source location must belong to the same company': 'يجب أن ينتمي موقع المصدر إلى نفس الشركة',
+  'Line source must be within the transfer source': 'يجب أن يكون مصدر البند ضمن مصدر التحويل',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

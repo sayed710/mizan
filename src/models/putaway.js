@@ -241,7 +241,8 @@ export function placePickingLines(db, picking, { onlyIndices = null } = {}) {
     const groupLines = groupIdx.map((j) => moves[j]);
     const chosen = chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, picking, targetSet);
     commitPlaced(placedMap, chosen, groupLines, pkgId, packageTypeOf(db, pkgId));
-    for (const j of groupIdx) result[j] = { ...result[j], location_dest_id: chosen };
+    // A line that stays at the transfer's destination keeps following it.
+    if (chosen !== destId) for (const j of groupIdx) result[j] = { ...result[j], location_dest_id: chosen };
   }
   return result;
 }

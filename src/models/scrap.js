@@ -7,6 +7,7 @@ import { isPeriodicValuation } from './productconfig-helpers.js';
 import { defaultStockLocationId, locationWarehouseId, mainWarehouse, scrapLocationId } from './stock-location.js';
 import { deliver, moveValued } from './valuation.js';
 import { lineDestination } from './putaway.js';
+import { childLocationIds } from './location-strategy.js';
 
 function lotByName(db, productId, name, company) {
   if (!productId || !name) return null;
@@ -41,8 +42,9 @@ function availableAtLocation(db, product, source, lot, company) {
   if (!quants.length) {
     return source === defaultStockLocationId(db, company) ? (Number(product.qty_available) || 0) : 0;
   }
+  const places = childLocationIds(db, source);
   return quants
-    .filter((q) => (q.company_id ?? 1) === company && q.location_id === source && (!lot || q.lot_id === lot.id))
+    .filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && (!lot || q.lot_id === lot.id))
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 

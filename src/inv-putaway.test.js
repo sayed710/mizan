@@ -1,10 +1,9 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write, setActiveCompany } from './orm.js';
+import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
-import { createCompany } from './models/company.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
 import { reservePicking, returnPicking, validatePicking } from './models/picking.js';
 import { transferQuants } from './models/quant.js';
@@ -296,7 +295,9 @@ test('partial receipt backorder, return from sublocation, lots/trace, scrap, for
 
   // 4. Return starts from c1 and removes stock from c1
   const ret = returnPicking(cur, read(cur, 'stock.picking', pIn.id));
-  assert.equal(read(ret.db, 'stock.picking', ret.id).location_id, c1);
+  // As measured on Odoo 20: the return leaves from Stock, and its line from the shelf the receipt used.
+  assert.equal(read(ret.db, 'stock.picking', ret.id).location_id, stockId);
+  assert.equal(read(ret.db, 'stock.picking', ret.id).move_ids[0].location_id, c1);
   cur = validate(ret.db, ret.id);
   assert.equal(quantsFor(cur, lotProd.id).reduce((s, q) => s + q.quantity, 0), 0);
 

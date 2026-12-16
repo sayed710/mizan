@@ -1,6 +1,7 @@
 import { create, getActiveCompany, read } from '../orm.js';
 import { pad } from './common.js';
 import { moveQuantStock, transferQuants } from './quant.js';
+import { arrivalOrder } from './location-strategy.js';
 import { validatePicking } from './picking.js';
 
 const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
@@ -169,7 +170,7 @@ export function unpackPackage(db, pkg) {
     const lotId = q.lot_id || null;
     const qty = Number(q.quantity) || 0;
     next = moveQuantStock(next, [{ product_id: q.product_id, location_id: locId, lot_id: lotId, package_id: pkg.id, company_id: q.company_id ?? company, qty }], -1);
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: locId, lot_id: lotId, package_id: null, company_id: q.company_id ?? company, qty }], 1);
+    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: locId, lot_id: lotId, package_id: null, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q) }], 1);
   }
   return next;
 }

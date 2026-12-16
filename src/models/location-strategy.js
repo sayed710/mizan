@@ -40,6 +40,20 @@ export const removalStrategyModels = {
   },
 };
 
+/** A location and every location below it: stock on the shelves of a location counts as its stock (Odoo child_of). */
+export function childLocationIds(db, rootLocationId) {
+  const ids = new Set([rootLocationId]);
+  const all = db.records['stock.location'] ?? [];
+  let size;
+  do {
+    size = ids.size;
+    for (const l of all) {
+      if (ids.has(l.parent_id)) ids.add(l.id);
+    }
+  } while (size !== ids.size);
+  return ids;
+}
+
 const methodOf = (id) => REMOVAL_STRATEGIES.find((r) => r.id === Number(id))?.method ?? null;
 const SUPPORTED_METHODS = new Set(['fifo', 'lifo', 'fefo']);
 const normalizeMethod = (method) => (SUPPORTED_METHODS.has(method) ? method : 'fifo');
@@ -85,8 +99,9 @@ export function pastRemoval(db, lot, date) {
   return dayOf(removal) < dayOf(date || today());
 }
 
-// Odoo orders by in_date; Mizan quants have no in_date yet, so the quant id (creation order) stands in.
-const byIn = (a, b) => ((a.in_date ?? '') < (b.in_date ?? '') ? -1 : (a.in_date ?? '') > (b.in_date ?? '') ? 1 : a.id - b.id);
+/** When a quant's goods came in (Odoo in_date), as an order number so that every replay gives the same one; the id of a quant saved before it. */
+export const arrivalOrder = (q) => q.arrival_order ?? q.id;
+const byIn = (a, b) => arrivalOrder(a) - arrivalOrder(b) || a.id - b.id;
 
 /**
  * Quants in the order the strategy takes them (Odoo _get_removal_strategy_order and _gather): FIFO by incoming date,

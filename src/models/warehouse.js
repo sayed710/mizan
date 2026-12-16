@@ -1,7 +1,7 @@
 // Warehouse routes reuse transfer validation and boundary valuation.
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { salesModels } from './sales.js';
-import { reservePicking, validatePicking } from './picking.js';
+import { releasePlaces, reservePicking, validatePicking } from './picking.js';
 import { canValidatePicking } from './qualityplus.js';
 import { locationStock, routeAction } from './routes.js';
 import { lineToStockQty } from './uom.js';
@@ -235,11 +235,13 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
     const step = suffix[0];
     // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
-    const carryPackage = ({ quantity: _done, package_id: _pkg, location_dest_id: _ld, result_package_id: resPkg, ...l }) => ({
+    // It takes the goods from where this step put them: a shelf below its source when the line has one.
+    const carryPackage = ({ location_dest_id: shelf, result_package_id: resPkg, ...l }) => ({
       ...l,
+      ...(shelf && shelf !== step.location_id ? { location_id: shelf } : {}),
       ...(resPkg ? { package_id: resPkg, result_package_id: resPkg } : {}),
     });
-    const move_ids = done.map((l) => ownDate(step, carryPackage(l)));
+    const move_ids = releasePlaces(done.map(({ quantity: _done, package_id: _pkg, ...l }) => l)).map((l) => ownDate(step, carryPackage(l)));
     const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
     const stepMethod = effectivePickingType(next, step)?.reservation_method ?? 'at_confirm';
     const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';
@@ -257,7 +259,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
     const fallback = bo.scheduled_date ?? r.scheduled_date;
     const specs = suffix.map((p) => {
-      const move_ids = bo.move_ids.map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
+      const move_ids = releasePlaces(bo.move_ids).map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
       const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
       return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
         picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),

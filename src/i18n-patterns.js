@@ -165,6 +165,7 @@ const patterns = {
   'Configure a net salary rule on {1}': 'حدّد قاعدة صافي الراتب في {1}',
   'Configure the payroll journal on {1}': 'حدّد دفتر يومية الرواتب في {1}',
   'Lot {1} is not in stock': 'التشغيلة {1} غير موجودة في المخزون',
+  'Not enough free stock for {1} in {2}: use Unreserve and Check Availability to take it from other locations': 'المخزون الحر من {1} في {2} غير كافٍ: استخدم «إلغاء الحجز» ثم «التحقق من التوفر» لأخذه من مواقع أخرى',
   'Not enough free stock for {1}: the rest is reserved for other operations': 'المخزون الحر من {1} غير كافٍ: الباقي محجوز لعمليات أخرى',
   'Stock valuation of transfer {1} does not match the server computation': 'تقييم المخزون للتحويل {1} لا يطابق حساب الخادم',
   'The stock revaluation of {1} does not match the server computation': 'إعادة تقييم مخزون {1} لا تطابق حساب الخادم',

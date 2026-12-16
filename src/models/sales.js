@@ -669,7 +669,7 @@ export const salesModels = {
         type: 'one2many',
         label: 'Operations',
         // qty is the demand; quantity is what was actually done (empty = all of the demand).
-        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
+        fields: { product_id: { type: 'many2one', relation: 'product', label: 'Product' }, qty: { type: 'float', label: 'Demand' }, quantity: { type: 'float', label: 'Quantity' }, location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) }, location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) }, lot_name: { type: 'char', label: 'Lot/Serial Number' }, expiration_date: { type: 'date', label: 'Expiration Date' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package' }, result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true }, po_line: { type: 'integer', label: 'Order Line', hidden: true } },
         newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '', location_dest_id: null }),
       },
     },
@@ -791,13 +791,10 @@ export const salesModels = {
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  const returnLoc = sign < 0 && original && p.location_id
-                    ? (d.records['stock.quant'] ?? []).find((q) => (q.company_id ?? 1) === company && q.product_id === m.product_id && Number(q.quantity) > 0 && isLocationDescendantOrSelf(d, q.location_id, p.location_id) && (!m.package_id || q.package_id === m.package_id))?.location_id ?? p.location_id
-                    : null;
-                  return { ...m, ...(sign > 0 ? { location_id: lineDestination(p, m) } : returnLoc ? { location_id: returnLoc } : {}), package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
+                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
                 });
                 return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
-                  stockLine: sign > 0 || original ? { company_id: p.company_id } : { location_id: p.location_id, company_id: p.company_id } });
+                  stockLine: { company_id: p.company_id } });
               } });
               let next = out.db;
               const adjust = r.return_of ? removeLineQty : addLineQty;

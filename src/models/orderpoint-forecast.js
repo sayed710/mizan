@@ -1,7 +1,7 @@
 // Reordering rule lead times, horizon-bounded forecast, in-progress quantities, deadline, and company settings.
 import { read, search } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
+import { childLocationIds, pastRemoval } from './location-strategy.js';
 import {
   blanketCanServe,
   supplierMinQty,
@@ -29,18 +29,7 @@ export function companyDaysToPurchase(db, companyId = 1) {
   return v == null || v === '' ? 0 : Number(v);
 }
 
-export function childLocationIds(db, rootLocationId) {
-  const ids = new Set([rootLocationId]);
-  const all = db.records['stock.location'] ?? [];
-  let size;
-  do {
-    size = ids.size;
-    for (const l of all) {
-      if (ids.has(l.parent_id)) ids.add(l.id);
-    }
-  } while (size !== ids.size);
-  return ids;
-}
+export { childLocationIds };
 
 /**
  * Total on-hand quantity for this rule's product from internal quants at location and children. With `fresh`, lots past

@@ -371,7 +371,8 @@ export function locationStock(db, productId) {
     for (const m of (p.move_ids ?? []).filter((x) => x.product_id === productId)) {
       const dest = lineDestination(p, m);
       if (dest) by.set(dest, (by.get(dest) ?? 0) + Number(m.qty));
-      if (p.location_id) by.set(p.location_id, (by.get(p.location_id) ?? 0) - Number(m.qty));
+      const source = m.location_id ?? p.location_id;
+      if (source) by.set(source, (by.get(source) ?? 0) - Number(m.qty));
     }
   }
   return [...by].filter(([, q]) => q !== 0).map(([location_id, qty]) => ({ location_id, qty }));

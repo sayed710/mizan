@@ -35,6 +35,12 @@ export function locationStorageCategoryGuard(db, r) {
 export function pickingPutawayGuard(db, _before, r) {
   const company = r.company_id ?? 1;
   for (const l of r.move_ids ?? []) {
+    if (l?.location_id != null) {
+      const src = read(db, 'stock.location', l.location_id);
+      if (!src) return 'Source location does not exist';
+      if (src.company_id != null && src.company_id !== company) return 'Source location must belong to the same company';
+      if (r.location_id && !isLocationDescendantOrSelf(db, src.id, r.location_id)) return 'Line source must be within the transfer source';
+    }
     if (l?.location_dest_id == null) continue;
     const loc = read(db, 'stock.location', l.location_dest_id);
     if (!loc) return 'Destination location does not exist';

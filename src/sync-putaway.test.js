@@ -1,7 +1,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write, setActiveCompany } from './orm.js';
+import { create, read, search, setActiveCompany } from './orm.js';
 import { models, readOnlyForApps, writableModelsForApps } from './models/index.js';
 import { seed } from './seed.js';
 import { createCompany } from './models/company.js';
