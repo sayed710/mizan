@@ -178,6 +178,59 @@ test('goods a manufacturing order finishes go to the deliveries short of them', 
   assert.deepEqual(holds(db, d.id), ['ready', 3]);
 });
 
+test('lowering the demand or the quantity of a partly reserved line holds and ships no more than that', () => {
+  const e = env(6);
+  const d = deliver(e, e.db, [[e.a, 8]]);
+  const edit = (db, vals) => write(db, 'stock.picking', d.id, { move_ids: pick(db, d.id).move_ids.map((l) => ({ ...l, ...vals })) });
+  const less = edit(d.db, { qty: 4 });
+  assert.equal(freeQty(less, e.a), 2);
+  assert.deepEqual(pick(press(less, d.id, 'Validate'), d.id).move_ids.map((l) => l.qty), [4]);
+
+  // The user ships 5 of the 6 held: one is free again, and neither an arrival nor a check changes the 5.
+  const typed = edit(d.db, { quantity: 5 });
+  assert.equal(freeQty(typed, e.a), 1);
+  const checked = press(typed, d.id, 'Check Availability');
+  assert.deepEqual([holds(checked, d.id), freeQty(checked, e.a)], [['ready', 5], 1]);
+  const more = receive(e, checked, e.a, 1);
+  assert.deepEqual([holds(more, d.id), freeQty(more, e.a)], [['ready', 5], 2]);
+  assert.deepEqual(pick(press(more, d.id, 'Validate', { backorder: true }), d.id).move_ids.map((l) => l.qty), [5]);
+});
+
+test('a typed line the stock does not cover holds nothing while the rest of its transfer is ready', () => {
+  const e = env(4);
+  const db = receive(e, e.db, e.b, 3);
+  const r = transfer(db, { picking_type_id: e.wh.out_type_id, move_ids: [{ product_id: e.a, qty: 6, quantity: 2 }, { product_id: e.b, qty: 3 }] });
+  const ready = press(r.db, r.id, 'Mark as Todo');
+  assert.deepEqual(holds(ready, r.id), ['ready', 2, 3]);
+  assert.deepEqual([freeQty(ready, e.a), freeQty(ready, e.b)], [4, 0]);
+});
+
+test('a synced company policy reaches its operation types, except one sent with its own', () => {
+  const e = env(0);
+  const company = { ...read(e.db, 'res.company', 1), picking_policy: 'one' };
+  const policy = (db) => Object.fromEntries(search(db, 'stock.picking.type').filter((x) => (x.company_id ?? 1) === 1).map((x) => [x.id, x.move_type]));
+  const alone = policy(applyDiff(e.db, { upserts: { 'res.company': [company] } }, { isAdmin: true, author: 'Admin' }));
+  assert.ok(Object.values(alone).every((p) => p === 'one'));
+  const own = { ...read(e.db, 'stock.picking.type', e.wh.in_type_id), name: 'Goods in' };
+  const apart = policy(applyDiff(e.db, { upserts: { 'res.company': [company], 'stock.picking.type': [own] } }, { isAdmin: true, author: 'Admin' }));
+  assert.deepEqual([apart[e.wh.in_type_id], apart[e.wh.out_type_id]], ['direct', 'one']);
+});
+
+test('a confirmation email waits only for a delivery whose goods left, when the company asks for it', () => {
+  const e = env(5);
+  const base = write(write(e.db, 'res.partner', 2, { email: 'customer@example.com' }), 'res.company', 1, { stock_move_email_validation: true });
+  const opts = { isAdmin: true, author: 'Admin' };
+  const forged = { picking_type: 'outgoing', partner_id: 2, state: 'done', date_done: '2026-12-16', move_ids: [{ product_id: e.a, qty: 1 }], delivery_email: 'pending' };
+  assert.throws(() => create(base, 'stock.picking', forged), /only when a delivery is validated/);
+  const d = deliver(e, base, [[e.a, 1]], { partner_id: 2 });
+  assert.throws(() => applyDiff(d.db, { upserts: { 'stock.picking': [{ ...pick(d.db, d.id), state: 'done', date_done: '2026-12-16', delivery_email: 'pending' }] } }, opts), /does not match the server computation/);
+  const done = press(d.db, d.id, 'Validate');
+  assert.equal(pick(applyDiff(d.db, diffDb(d.db, done), opts), d.id).delivery_email, 'pending');
+  assert.equal(pick(applyDiff(base, diffDb(base, done), opts), d.id).delivery_email, 'pending');
+  const off = write(d.db, 'res.company', 1, { stock_move_email_validation: false });
+  assert.throws(() => applyDiff(off, diffDb(d.db, done), opts), /only when a delivery is validated/);
+});
+
 test('reservations never exceed the stock, and a synced client ends with the same transfers', () => {
   let state = 11;
   const rnd = (n) => { state = (state * 1103515245 + 12345) % 2147483648; return Math.floor((state / 2147483648) * n); };

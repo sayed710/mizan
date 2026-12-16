@@ -675,8 +675,8 @@ export const salesModels = {
       move_ids: {
         type: 'one2many',
         label: 'Operations',
-        // qty is the demand; quantity is what was actually done (empty = all of the demand). auto_qty marks a quantity a
-        // partial reservation wrote (picking.js heldQty): the next reservation may raise it.
+        // qty is the demand; quantity is what was actually done (empty = all of the demand). auto_qty is the part of it a
+        // partial reservation holds (picking.js heldQty): while quantity equals it, the next reservation may raise both.
         columnsFor: (record, db) => {
           const moves = record?.move_ids ?? [];
           const hasAny = (...keys) => moves.some((m) => keys.some((k) => Boolean(m?.[k])));
@@ -696,7 +696,7 @@ export const salesModels = {
           product_id: { type: 'many2one', relation: 'product', label: 'Product' },
           qty: { type: 'float', label: 'Demand' },
           quantity: { type: 'float', label: 'Quantity' },
-          auto_qty: { type: 'boolean', label: 'Reserved Quantity', hidden: true, readonly: true },
+          auto_qty: { type: 'float', label: 'Reserved Quantity', hidden: true, readonly: true },
           location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
           location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
           lot_name: { type: 'char', label: 'Lot/Serial Number', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_name && !r?.lot_id },
@@ -722,7 +722,7 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(before, r),
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(db, before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
