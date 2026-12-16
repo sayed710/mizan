@@ -5,13 +5,26 @@ import { effectivePickingType, resolvePickingTypeId } from './stock-location.js'
 import { countryIdFor } from './country.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
-const pickingTypeOf = (db, p) => p?.picking_type_id ?? resolvePickingTypeId(db, p);
+export const pickingTypeOf = (db, p) => p?.picking_type_id ?? resolvePickingTypeId(db, p);
 
 /** Open or done (non-cancelled) batch containing `picking`, computed from `picking_lines`. */
 export function pickingBatchId(db, picking) {
   if (!picking?.id) return null;
   return (db.records['stock.picking.batch'] ?? [])
     .find((b) => b.state !== 'cancel' && (b.picking_lines ?? []).some((l) => l.picking_id === picking.id))?.id ?? null;
+}
+
+/** Check numeric picking and line count limits against `maxPickings` / `maxLines` (0 = unlimited). */
+export function batchCountsFit(pickingCount, lineCount, addPickingsCount, addLinesCount, maxPickings, maxLines) {
+  if (maxPickings > 0 && pickingCount + addPickingsCount > maxPickings) return false;
+  if (maxLines > 0 && lineCount > 0 && lineCount + addLinesCount > maxLines) return false;
+  return true;
+}
+
+/** Check whether adding `addPickingsCount` transfers and `addLinesCount` lines fits `maxPickings` / `maxLines` (0 = unlimited). */
+export function batchFitsLimits(existing, addPickingsCount, addLinesCount, maxPickings, maxLines) {
+  const currentLines = existing.reduce((s, p) => s + (p.move_ids ?? []).length, 0);
+  return batchCountsFit(existing.length, currentLines, addPickingsCount, addLinesCount, maxPickings, maxLines);
 }
 
 /** Confirm a draft batch transfer, validating its picking lines and assigning a sequence name. */
@@ -85,7 +98,8 @@ export function validateBatch(db, batch, options = {}) {
   });
 }
 
-function validateCandidates(db, pickingIds) {
+export function validateCandidates(db, pickingIds, options = {}) {
+  const { allowInBatch = false, requireReady = false, sameTypeMessage = null } = options;
   if (!pickingIds?.length) throw new Error('Select at least one transfer first');
   const pickings = pickingIds.map((id) => {
     const p = read(db, 'stock.picking', id);
@@ -96,13 +110,20 @@ function validateCandidates(db, pickingIds) {
   if (doneNames.length) throw new Error(`Cannot add done transfer(s) to a batch: ${doneNames.join(', ')}`);
   const cancelNames = pickings.filter((p) => p.state === 'cancel').map((p) => p.name || `#${p.id}`);
   if (cancelNames.length) throw new Error(`Cannot add cancelled transfer(s) to a batch: ${cancelNames.join(', ')}`);
-  const batchedNames = pickings.filter((p) => pickingBatchId(db, p) != null).map((p) => p.name || `#${p.id}`);
-  if (batchedNames.length) throw new Error(`Transfer(s) already in a batch: ${batchedNames.join(', ')}`);
+  if (requireReady) {
+    const waitNames = pickings.filter((p) => p.state !== 'ready').map((p) => p.name || `#${p.id}`);
+    if (waitNames.length) throw new Error(`Only ready transfers can be added to a wave: ${waitNames.join(', ')}`);
+  }
+  if (!allowInBatch) {
+    const batchedNames = pickings.filter((p) => pickingBatchId(db, p) != null).map((p) => p.name || `#${p.id}`);
+    if (batchedNames.length) throw new Error(`Transfer(s) already in a batch: ${batchedNames.join(', ')}`);
+  }
   const companies = new Set(pickings.map((p) => p.company_id ?? 1));
   if (companies.size > 1) throw new Error('All transfers in a batch must belong to the same company');
   const codes = new Set(pickings.map((p) => p.picking_type));
-  if (codes.size > 1) throw new Error('Cannot mix incoming and outgoing transfers in one batch');
   const typeIds = new Set(pickings.map((p) => pickingTypeOf(db, p)).filter(Boolean));
+  if ((codes.size > 1 || typeIds.size > 1) && sameTypeMessage) throw new Error(sameTypeMessage);
+  if (codes.size > 1) throw new Error('Cannot mix incoming and outgoing transfers in one batch');
   if (typeIds.size > 1) throw new Error('All transfers in a batch must have the same operation type');
   return { pickings, company: pickings[0].company_id ?? 1, code: pickings[0].picking_type, typeId: [...typeIds][0] ?? null };
 }
@@ -183,7 +204,7 @@ function addToBatchWizard(db, ids) {
   };
 }
 
-function destGroupKey(db, p) {
+export function destGroupKey(db, p) {
   const partner = p.partner_id ? read(db, 'res.partner', p.partner_id) : null;
   const country = partner ? (partner.country_id ?? countryIdFor(db, partner.country) ?? partner.country ?? null) : null;
   if (country != null && country !== '') return `c:${country}`;
@@ -201,18 +222,18 @@ export function autoBatchPicking(db, picking) {
   const maxLines = Number(type.batch_max_lines) || 0;
   const lineCount = (picking.move_ids ?? []).length;
   const targetDest = type.batch_group_by_destination ? destGroupKey(db, picking) : null;
+  const allowedStates = type.batch_auto_confirm === false ? ['draft'] : ['draft', 'in_progress'];
 
   const matches = (db.records['stock.picking.batch'] ?? [])
-    .filter((b) => b.is_auto === true && ['draft', 'in_progress'].includes(b.state) && (b.company_id ?? 1) === company && b.picking_type_id === type.id)
+    .filter((b) => b.is_auto === true && !b.is_wave && allowedStates.includes(b.state) && (b.company_id ?? 1) === company && b.picking_type_id === type.id)
+    .filter((b) => !(picking.backorder_id && (b.picking_lines ?? []).some((l) => l.picking_id === picking.backorder_id)))
     .filter((b) => {
       const existing = (b.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter(Boolean);
-      if (maxPickings > 0 && existing.length >= maxPickings) return false;
-      if (maxLines > 0) {
-        const currentLines = existing.reduce((s, p) => s + (p.move_ids ?? []).length, 0);
-        if (currentLines > 0 && currentLines + lineCount > maxLines) return false;
-      }
+      if (!batchFitsLimits(existing, 1, lineCount, maxPickings, maxLines)) return false;
       if (type.batch_group_by_partner && existing.some((p) => (p.partner_id ?? null) !== (picking.partner_id ?? null))) return false;
       if (type.batch_group_by_destination && existing.some((p) => destGroupKey(db, p) !== targetDest)) return false;
+      if (type.batch_group_by_src_loc && existing.some((p) => (p.location_id ?? null) !== (picking.location_id ?? null))) return false;
+      if (type.batch_group_by_dest_loc && existing.some((p) => (p.location_dest_id ?? null) !== (picking.location_dest_id ?? null))) return false;
       return true;
     })
     .sort((a, b) => a.id - b.id);
@@ -223,10 +244,12 @@ export function autoBatchPicking(db, picking) {
       picking_lines: [...(target.picking_lines ?? []), { picking_id: picking.id }],
     });
   }
+  const autoConfirm = type.batch_auto_confirm === true;
   return create(db, 'stock.picking.batch', {
     company_id: company,
     picking_type_id: type.id,
-    state: 'draft',
+    state: autoConfirm ? 'in_progress' : 'draft',
+    ...(autoConfirm ? { name: nextName(db, 'stock.picking.batch', 'BATCH/') } : {}),
     is_auto: true,
     picking_lines: [{ picking_id: picking.id }],
   }).db;
@@ -242,6 +265,8 @@ export const batchModels = {
       picking_type_id: { type: 'many2one', relation: 'stock.picking.type', label: 'Operation Type' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
       is_auto: { type: 'boolean', label: 'Automatic Batch', readonly: true, hidden: true },
+      is_wave: { type: 'boolean', label: 'Wave Transfer', readonly: true },
+      description: { type: 'char', label: 'Description' },
       scheduled_date: { type: 'date', label: 'Scheduled Date' },
       state: {
         type: 'selection',
@@ -269,6 +294,8 @@ export const batchModels = {
       state: 'draft',
       picking_lines: [],
       is_auto: false,
+      is_wave: false,
+      description: '',
     }),
     createDefaults: (db, vals = {}) => {
       const firstId = vals.picking_lines?.[0]?.picking_id;
@@ -286,7 +313,10 @@ export const batchModels = {
       }
       return {};
     },
-    guard: (db, _before, batch) => {
+    guard: (db, before, batch) => {
+      if (before && Boolean(before.is_wave) !== Boolean(batch.is_wave)) {
+        return 'Wave status cannot be changed after creation';
+      }
       const company = batch.company_id ?? 1;
       if (batch.picking_type_id) {
         const type = read(db, 'stock.picking.type', batch.picking_type_id);
@@ -294,8 +324,17 @@ export const batchModels = {
       }
       const pickings = (batch.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter(Boolean);
       if (pickings.some((p) => (p.company_id ?? 1) !== company)) return 'All transfers in a batch must belong to the same company';
-      if (batch.state !== 'draft' && batch.picking_type_id && pickings.some((p) => pickingTypeOf(db, p) && pickingTypeOf(db, p) !== batch.picking_type_id)) {
-        return 'All transfers in a batch must have the same operation type';
+      if ((batch.is_wave || batch.state !== 'draft') && pickings.length) {
+        const codes = new Set(pickings.map((p) => p.picking_type));
+        const typeIds = new Set(pickings.map((p) => pickingTypeOf(db, p)).filter(Boolean));
+        if (codes.size > 1 || typeIds.size > 1 || (batch.picking_type_id && pickings.some((p) => pickingTypeOf(db, p) && pickingTypeOf(db, p) !== batch.picking_type_id))) {
+          return 'All transfers in a batch must have the same operation type';
+        }
+      }
+      if (batch.state !== 'cancel' && (batch.is_wave || batch.state !== 'draft')) {
+        const ids = new Set((batch.picking_lines ?? []).map((l) => l.picking_id).filter(Boolean));
+        const clash = (db.records['stock.picking.batch'] ?? []).find((other) => other.id !== batch.id && other.state !== 'cancel' && (other.picking_lines ?? []).some((l) => ids.has(l.picking_id)));
+        if (clash) return 'A transfer cannot belong to two open batches or waves';
       }
       return null;
     },
@@ -307,8 +346,13 @@ export const batchModels = {
       if (live.every((l) => stateOf(l) === 'done')) return write(db, 'stock.picking.batch', after.id, { state: 'done' });
       return db;
     },
+    filters: [[
+      { id: 'draft', label: 'Draft', fn: (r) => r.state === 'draft' },
+      { id: 'in_progress', label: 'In Progress', fn: (r) => r.state === 'in_progress' },
+      { id: 'done', label: 'Done', fn: (r) => r.state === 'done' },
+    ]],
     kanban: { title: 'name', lines: ['user_id', 'picking_type_id', 'scheduled_date'], badge: 'state' },
-    list: ['name', 'user_id', 'picking_type_id', 'scheduled_date', 'company_id', 'state'],
+    list: ['name', 'description', 'user_id', 'picking_type_id', 'scheduled_date', 'company_id', 'state'],
     form: {
       statusbar: 'state',
       lockedWhen: (r) => r.state === 'done' || r.state === 'cancel',
@@ -331,8 +375,9 @@ export const batchModels = {
           run: (db, r) => ({ db: write(db, 'stock.picking.batch', r.id, { state: 'cancel' }) }),
         },
       ],
+      smart: [{ label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, r) => (r?.picking_lines ?? []).map((l) => l.picking_id).filter(Boolean), target: 'inventory/transfers' }],
       title: 'name',
-      groups: [['user_id', 'user', 'picking_type_id'], ['scheduled_date', 'company_id']],
+      groups: [['user_id', 'user', 'picking_type_id', 'description'], ['scheduled_date', 'company_id', 'is_wave']],
       tabs: [{ label: 'Transfers', fields: ['picking_lines'] }],
       chatter: true,
     },

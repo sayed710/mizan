@@ -324,6 +324,10 @@ const patterns = {
   '{1} is valued by lot/serial number: select a lot/serial number': '{1} مقيم حسب رقم الدفعة/التسلسل: اختر رقم دفعة/تسلسل',
   'Cannot enable Valuation by Lot/Serial Number for {1} while units are out on rent': 'لا يمكن تفعيل التقييم حسب رقم الدفعة/التسلسل للمنتج {1} ووحدات منه مؤجرة',
   'Cannot enable Valuation by Lot/Serial Number for {1} while unlotted stock exists': 'لا يمكن تفعيل التقييم حسب رقم الدفعة/التسلسل للمنتج {1} لوجود مخزون بدون دفعة',
+  'Only ready transfers can be added to a wave: {1}': 'يمكن إضافة التحويلات الجاهزة فقط إلى موجة: {1}',
+  'Transfer(s) already in an open wave: {1}': 'تحويلات موجودة بالفعل في موجة مفتوحة: {1}',
+  'Cannot add {1} to {2}: incompatible operation type': 'لا يمكن إضافة {1} إلى {2}: نوع العملية غير متوافق',
+  'Batch transfer {1} not found': 'تحويل الدفعة {1} غير موجود',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
