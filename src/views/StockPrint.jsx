@@ -136,7 +136,7 @@ function Operations({ db, picking, company }) {
               <Fragment key={p.product_id}>
                 <tr><td><b>{p.product}</b></td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
                 {p.details.map((l, i) => (
-                  <tr key={i} className="paper-subsection"><td><bdi>{l.lot}</bdi></td>{cells(l, false)}{ops.showBarcode && <td>{l.lot && <Barcode value={l.lot} height={32} />}</td>}</tr>
+                  <tr key={i} className="paper-detail"><td><bdi>{l.lot}</bdi></td>{cells(l, false)}{ops.showBarcode && <td>{l.lot && <Barcode value={l.lot} height={32} />}</td>}</tr>
                 ))}
               </Fragment>
             ))}
