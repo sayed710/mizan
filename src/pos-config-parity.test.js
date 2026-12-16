@@ -761,10 +761,11 @@ test('return cancellation preserves differently valued stock and rejects consume
     const receipt = read(returned.db, 'stock.valuation.layer', order.return_layers[0].layer_id);
     assert.equal(receipt.value, 40);
     const reversed = refundOrder(returned.db, order);
-    const ls = search(reversed.db, 'stock.valuation.layer').filter((l) => l.product_id === prod.id);
+    // Editing an average cost revalues the unit on hand to 20 (Odoo _change_standard_price); FIFO keeps its layers.
+    const ls = search(reversed.db, 'stock.valuation.layer').filter((l) => l.product_id === prod.id && l.kind !== 'revaluation');
     assert.deepEqual(ls.map((l) => [l.quantity, l.value]), [[1, 10], [2, 40], [-2, -40]]);
     assert.equal(ls.reduce((s, l) => s + l.remaining_qty, 0), 1);
-    assert.equal(ls.reduce((s, l) => s + l.remaining_value, 0), 10);
+    assert.equal(ls.reduce((s, l) => s + l.remaining_value, 0), method === 'average' ? 20 : 10);
     const originalMove = read(reversed.db, 'account.move', receipt.move_id);
     const reverseMove = read(reversed.db, 'account.move', ls[2].move_id);
     assert.deepEqual(reverseMove.line_ids.map((l) => [l.account_id, l.debit, l.credit]), originalMove.line_ids.map((l) => [l.account_id, l.credit, l.debit]));
@@ -910,7 +911,7 @@ test('migration 11 repairs schema 10 databases by resolving tenders within order
     seq: { ...base.seq, 'pos.payment.method': 102, 'pos.config': 2, 'pos.order': 1 },
   };
   const repaired = migrate(schema10Db);
-  assert.equal(repaired.schema_version, 111);
+  assert.equal(repaired.schema_version, 112);
   const order = read(repaired, 'pos.order', 1);
   assert.equal(order.payment_method_id, 102, 'Order tender repaired to match the configuration payment method');
   assert.equal(order.payment_ids[0].payment_method_id, 102);

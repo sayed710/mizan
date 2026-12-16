@@ -31,14 +31,15 @@ export function confirmBatch(db, batch) {
   return write(db, 'stock.picking.batch', batch.id, { name, state: 'in_progress' });
 }
 
-/** Validate each non-done transfer in a batch in line order and mark the batch done. */
+/** Validate each open transfer of a batch in line order, skipping those cancelled meanwhile, and close the batch. */
 export function validateBatch(db, batch) {
   const validate = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
   const done = (batch.picking_lines ?? []).reduce((acc, line) => {
     const picking = read(acc, 'stock.picking', line.picking_id);
-    return picking && picking.state !== 'done' ? validate.run(acc, picking).db : acc;
+    return picking && !['done', 'cancel'].includes(picking.state) ? validate.run(acc, picking).db : acc;
   }, db);
-  return write(done, 'stock.picking.batch', batch.id, { state: 'done' });
+  const allCancelled = (batch.picking_lines ?? []).every((line) => read(done, 'stock.picking', line.picking_id)?.state === 'cancel');
+  return write(done, 'stock.picking.batch', batch.id, { state: allCancelled ? 'cancel' : 'done' });
 }
 
 /** Return merged [{ product_id, qty }] contents for a package. */

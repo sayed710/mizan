@@ -167,6 +167,8 @@ const patterns = {
   'Lot {1} is not in stock': 'التشغيلة {1} غير موجودة في المخزون',
   'Not enough free stock for {1}: the rest is reserved for other operations': 'المخزون الحر من {1} غير كافٍ: الباقي محجوز لعمليات أخرى',
   'Stock valuation of transfer {1} does not match the server computation': 'تقييم المخزون للتحويل {1} لا يطابق حساب الخادم',
+  'The stock revaluation of {1} does not match the server computation': 'إعادة تقييم مخزون {1} لا تطابق حساب الخادم',
+  'Stock of {1} in another company must be revalued too; ask a user of all its companies to change its cost': 'يجب إعادة تقييم مخزون {1} في شركة أخرى أيضاً؛ اطلب من مستخدم له صلاحية على كل الشركات تغيير التكلفة',
   'Tax {1} has no refund distribution lines; configure the tax refund distribution before refunding this order': 'الضريبة {1} ليس لها بنود توزيع للاسترداد؛ حدّد توزيع استرداد الضريبة قبل استرداد هذا الطلب',
   'Configure the {1} account on cash journal {2}': 'حدّد حساب {1*} فرق النقدية على دفتر اليومية النقدي {2}',
   'Counted cash in the drawer (expected {1})': 'النقد المعدود في الدرج (المتوقع {1})',
@@ -184,6 +186,8 @@ const patterns = {
   'Configure the down payment account on company {1}': 'حدّد حساب الدفعات المقدمة على الشركة {1}',
   '{1} quality check(s) still to do before validating': 'يتبقى {1} من فحوصات الجودة قبل الاعتماد',
   '"{1}" is not a valid quantity': '"{1}" ليست كمية صالحة',
+  '{1} @ {2}: on hand {3}, counted {4}, difference {5}': '{1} @ {2}: الكمية الفعلية {3}، المعدودة {4}، الفرق {5}',
+  'Product Quantity Updated [Accounted on {1}]': 'تم تحديث كمية المنتج [مسجل محاسبياً في {1}]',
   'Select one partner for role {1}': 'اختر شريكاً واحداً للدور {1*}',
   'Required field {1} is missing': 'الحقل المطلوب رقم {1} ناقص',
   'Enter {1} for field {2}{3}': 'أدخل قيمة من النوع {1*} للحقل رقم {2}{3}',
@@ -305,6 +309,9 @@ const patterns = {
   'ETA submission outcome unknown: {1}': 'نتيجة إرسال مصلحة الضرائب غير معروفة: {1}',
   'ETA submission outcome unknown (HTTP {1}): {2}': 'نتيجة إرسال مصلحة الضرائب غير معروفة (HTTP {1}): {2}',
   '{1}: record created': '{1*}: تم إنشاء السجل',
+  'You cannot archive location {1} because it is used by warehouse {2}': 'لا يمكنك أرشفة الموقع {1} لأن المستودع {2} يستخدمه',
+  "You can't disable locations {1} because they still contain products.": 'لا يمكنك تعطيل المواقع {1} لأنها لا تزال تحتوي على منتجات.',
+  'Another parent/sub replenish location {1} exists, if you wish to change it, uncheck it first': 'يوجد موقع إعادة تزويد أب/فرعي آخر {1}؛ إذا أردت تغييره فألغِ تحديده أولاً',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

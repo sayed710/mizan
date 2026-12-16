@@ -4,6 +4,7 @@ import { subscriptionJobs } from './subscriptionplus.js';
 import { accrue } from './timeoff.js';
 import { schedulePreventive } from './maintplus.js';
 import { replenish } from './routes.js';
+import { reserveDueTransfers } from './picking.js';
 import { runFollowUps } from './finance.js';
 import { postDepreciation } from './assets.js';
 import { postDueLines } from './loans.js';
@@ -62,6 +63,7 @@ export function runScheduledJobs(db, at = today(), { onError = () => {}, deliver
     ['subscriptions', tolerant(subscriptionJobs)],
     ['maintenance', schedulePreventive],
     ['inventory', (db, at) => replenish(db, at)],
+    ['inventory', (db, at) => reserveDueTransfers(db, at, tolerant)],
     // Sent reminders are saved at once (commitFollowUps returns the db to continue from), so a later failing job
     // or conflict cannot leave an already-emailed follow-up eligible again (Qodo 11).
     ['accounting', (db, at) => {

@@ -202,9 +202,9 @@ test('form view matches Odoo 20 layout: titleLabel, placeholder, smart button, t
     assert.ok(ctx.host.textContent.includes('Account holding the accrued value of the goods invoiced but not delivered yet.'));
     assert.ok(ctx.host.textContent.includes('At closing, register the inventory variation of the period into a specific account'));
 
-    // Inventory tab shows Routes & Removal Strategy
+    // Inventory tab shows Routes & Force Removal Strategy (Odoo 20 removal_strategy_id string)
     await ctx.React.act(async () => { props(tabs[1]).onClick(); });
-    assert.deepEqual(fieldLabelsOf(find(ctx.host, (n) => hasClass(n, 'tab-panel'))), ['Routes', 'Removal Strategy']);
+    assert.deepEqual(fieldLabelsOf(find(ctx.host, (n) => hasClass(n, 'tab-panel'))), ['Routes', 'Force Removal Strategy']);
 
     // Chatter kept
     assert.ok(find(ctx.host, (n) => hasClass(n, 'chatter')), 'chatter rendered on existing category');
@@ -282,8 +282,8 @@ test('canonical income/expense accounts resolve invoice lines and COGS after mig
   };
 
   const migrated = migrate(legacyDb);
-  assert.equal(SCHEMA_VERSION, 111);
-  assert.equal(migrated.schema_version, 111);
+  assert.equal(SCHEMA_VERSION, 112);
+  assert.equal(migrated.schema_version, 112);
   assert.equal(migrate(migrated), migrated, 'migration 48 is idempotent');
 
   const cat = read(migrated, 'product.category', 950);

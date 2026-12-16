@@ -1,12 +1,13 @@
 // Located stock is maintained by the same quantity path as valuation; counts never write on-hand directly.
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { today } from './common.js';
-import { applyCount, startCount } from './valuation.js';
+import { applyCount, startCount, valuationModels } from './valuation.js';
 import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { quantReservationMap } from './picking.js';
-import { defaultStockLocationId } from './stock-location.js';
+import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
+import { isPeriodicValuation } from './productconfig-helpers.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
@@ -98,8 +99,9 @@ function selectedRows(db, ids) {
   if (ids?.length && ids.some((id) => !visible.some((q) => q.id === id))) throw new Error('Quant is not accessible in this company');
   return ids?.length ? visible.filter((q) => ids.includes(q.id)) : visible;
 }
+/** Odoo action_clear_inventory_quantity: forget the count and who was asked to make it. */
 export function clearInventory(db, ids) {
-  return selectedRows(db, ids).reduce((next, q) => write(next, 'stock.quant', q.id, { inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null }), db);
+  return selectedRows(db, ids).reduce((next, q) => write(next, 'stock.quant', q.id, { inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null, user_id: null }), db);
 }
 function validDate(date) {
   return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
@@ -110,22 +112,76 @@ export function requestCount(db, ids, { date = today(), user_id = null } = {}) {
   return selectedRows(db, ids).reduce((next, q) => write(next, 'stock.quant', q.id, { inventory_date: date, user_id }), db);
 }
 
-/** Reuse count valuation (FIFO/average/standard and accounting guards), with the quant's location and lot. */
-export function applyInventory(db, ids, { date = today() } = {}) {
+const EPS = 1e-8;
+/** Odoo stock.inventory.adjustment.name default reason. */
+export const INVENTORY_REASON = 'Physical Inventory';
+/** Odoo stock.move reference of an inventory move applied without a reason. */
+export const QUANTITY_UPDATED = 'Product Quantity Updated';
+export const INVENTORY_CONFLICT = 'Stock changed since this count was recorded; keep the counted quantity or the difference';
+const CONFLICT_HELP = 'Due to some stock moves done between your initial update of the quantity and now, the difference of quantity is not consistent anymore.';
+export const CONFLICT_OPTIONS = [['counted', 'Keep Counted Quantity'], ['difference', 'Keep Difference']];
+
+/**
+ * Odoo is_outdated: the on-hand quantity is no longer the one the count was compared with. The difference stored
+ * when the count was entered says which quantity that was, so Keep Difference can restore it.
+ */
+export function isOutdated(q) {
+  if (!q?.inventory_quantity_set) return false;
+  // Mizan also counts movements that offset each other (the revision), which Odoo's quantity comparison misses.
+  if (q.inventory_revision == null || q.inventory_revision !== (q.stock_revision ?? 0)) return true;
+  return q.inventory_count_diff != null && Math.abs(Number(q.inventory_quantity) - Number(q.inventory_count_diff) - Number(q.quantity)) > EPS;
+}
+
+/** Odoo action_set_inventory_quantity: counted = on hand, for the rows that have no count yet. */
+export function setInventoryQuantity(db, ids) {
+  return selectedRows(db, ids).filter((q) => !q.inventory_quantity_set)
+    .reduce((next, q) => write(next, 'stock.quant', q.id, { inventory_quantity: read(next, 'stock.quant', q.id).quantity }), db);
+}
+
+/** Odoo stock.inventory.conflict: keep the counted quantity (the difference follows) or keep the difference (the count follows). */
+function resolveConflicts(db, rows, conflict) {
+  let next = db;
+  for (const row of rows) {
+    const q = read(next, 'stock.quant', row.id);
+    if (!isOutdated(q)) continue;
+    if (conflict === 'counted') continue;
+    if (q.inventory_count_diff == null) throw new Error('Stock changed since this count was recorded; count it again');
+    const resolved = q.quantity + Number(q.inventory_count_diff);
+    if (resolved !== q.inventory_quantity) next = write(next, 'stock.quant', q.id, { inventory_quantity: resolved });
+  }
+  return next;
+}
+
+/** Counted quants of the active company that Apply All takes (Odoo: every quant in the Physical Inventory list). */
+export const countedQuantIds = (db) => selectedRows(db).filter((q) => q.inventory_quantity_set).map((q) => q.id);
+
+/**
+ * Apply counts through one located, valued adjustment per quant (Odoo _apply_inventory). `name` is the reason
+ * (stock.inventory.adjustment.name); `accounting_date` dates the valuation and its journal entry (stock_account's
+ * force_period_date), and a quant's own accounting date wins over it. A count whose stock moved since it was
+ * entered needs `conflict`: 'counted' or 'difference' (stock.inventory.conflict).
+ */
+export function applyInventory(db, ids, { date = today(), name, accounting_date = null, conflict, sheetId = null } = {}) {
   if (!validDate(date)) throw new Error('Enter a valid count date');
+  if (accounting_date && !validDate(accounting_date)) throw new Error('Enter a valid accounting date');
+  if (conflict && !CONFLICT_OPTIONS.some(([key]) => key === conflict)) throw new Error('Choose to keep the counted quantity or the difference');
   const comp = (db.records['res.company'] ?? []).find((c) => c.id === companyOf(db)) ?? {};
-  if (date <= [lockDateFor(comp), closedYearLock(db, companyOf(db))].sort().at(-1)) throw new Error('The accounting period is locked');
+  const lock = [lockDateFor(comp), closedYearLock(db, companyOf(db))].sort().at(-1);
   const rows = selectedRows(db, ids).filter((q) => q.inventory_quantity_set);
-  if (rows.some((q) => q.inventory_revision == null || q.inventory_revision !== (q.stock_revision ?? 0))) throw new Error('Stock changed since this count was recorded; count it again');
+  const accountedOn = (q) => (isPeriodicValuation(db, read(db, 'product', q.product_id), q.company_id) ? null : (q.accounting_date || accounting_date || null));
+  if (rows.some((q) => (accountedOn(q) || date) <= lock)) throw new Error('The accounting period is locked');
+  if (!conflict && rows.some(isOutdated)) throw new Error(INVENTORY_CONFLICT);
   const previousCompany = getActiveCompany();
   setActiveCompany(companyOf(db));
   try {
-    let next = db;
+    let next = resolveConflicts(db, rows, conflict);
     for (const row of rows) {
       const q = read(next, 'stock.quant', row.id);
       const difference = q.inventory_quantity - q.quantity;
+      const accounted = accountedOn(q);
       if (difference) {
-        let adjustment = companyRows(next, 'stock.location', q.company_id).find((l) => l.usage === 'inventory');
+        const reference = String(name ?? '').trim() || (accounted ? `${QUANTITY_UPDATED} [Accounted on ${accounted}]` : QUANTITY_UPDATED);
+        let adjustment = inventoryAdjustmentLocation(next, q.company_id);
         if (!adjustment) {
           const loc = create(next, 'stock.location', { name: 'Inventory Adjustment', usage: 'inventory', company_id: q.company_id });
           next = loc.db;
@@ -133,21 +189,129 @@ export function applyInventory(db, ids, { date = today() } = {}) {
         }
         const lot = read(next, 'stock.lot', q.lot_id);
         const move = create(next, 'stock.picking', { picking_type: difference > 0 ? 'incoming' : 'outgoing', state: 'done', date_done: date,
+          // syncStockValuation.js recognises a count's own transfer by this origin; the reason goes on the valuation.
           origin: 'Physical Inventory', company_id: q.company_id,
           location_id: difference > 0 ? adjustment.id : q.location_id, location_dest_id: difference > 0 ? q.location_id : adjustment.id,
           move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '' }] });
         next = applyLots(move.db, read(move.db, 'stock.picking', move.id), Math.sign(difference));
-        const count = startCount(next, { productIds: [q.product_id], date });
+        // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
+        const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
         const p = read(count.db, 'product', q.product_id);
-        next = write(count.db, 'stock.inventory.count', count.id, { line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
-        next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, company_id: q.company_id }, pickingId: move.id });
+        const number = read(count.db, 'stock.inventory.count', count.id).name;
+        next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
+        next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, company_id: q.company_id }, pickingId: move.id, movedOn: date });
+        next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
       }
       next = clearInventory(next, [q.id]);
-      next = write(next, 'stock.quant', q.id, { inventory_date: null, user_id: null });
+      next = write(next, 'stock.quant', q.id, { inventory_date: null });
     }
     return next;
   } finally { setActiveCompany(previousCompany); }
 }
+
+function untrackedStockQuant(db, productId, company) {
+  const p = read(db, 'product', productId);
+  if (!p || p.type !== 'goods') throw new Error('Select a stockable product');
+  if (['lot', 'serial'].includes(p.tracking)) throw new Error('Count lots and serial numbers in Physical Inventory');
+  const loc = defaultLocation(ensureQuants(db, [productId]), company);
+  const q = companyRows(loc.db, 'stock.quant', company).find((r) => r.product_id === productId && r.location_id === loc.id && !r.lot_id);
+  if (q) return { db: loc.db, quant: q };
+  const created = create(loc.db, 'stock.quant', { product_id: productId, location_id: loc.id, lot_id: null, company_id: company, quantity: 0 });
+  return { db: created.db, quant: read(created.db, 'stock.quant', created.id) };
+}
+
+function quickCountResolution(db, productId, company) {
+  const p = read(db, 'product', productId);
+  if (!p || p.type !== 'goods') return { error: 'Select a stockable product' };
+  if (['lot', 'serial'].includes(p.tracking)) return { error: 'Count lots and serial numbers in Physical Inventory' };
+  const ensured = ensureQuants(db, [productId]);
+  const quants = companyRows(ensured, 'stock.quant', company).filter((q) => q.product_id === productId);
+  if (quants.some((q) => q.inventory_quantity_set)) return { error: 'This product already has a count to apply in Physical Inventory' };
+  const stocked = quants.filter((q) => Math.abs(q.quantity) > EPS);
+  if (stocked.length > 1) return { error: 'Count this product per location in Physical Inventory' };
+  if (stocked.length === 1) {
+    if (stocked[0].lot_id) return { error: 'Count lots and serial numbers in Physical Inventory' };
+    return { target: { db: ensured, quant: stocked[0] } };
+  }
+  return { target: untrackedStockQuant(ensured, productId, company) };
+}
+
+/**
+ * Product Update Quantity: the counted quantity of the company's sole stocked untracked quant (or the
+ * company's default stock location when there is no stock yet), applied through the quant (Odoo product
+ * _inverse_qty_available). Returns null when stock is spread, tracked, or has a pending count, where Odoo
+ * opens the Physical Inventory of the product instead.
+ */
+export function quantityUpdateQuant(db, productId) {
+  return quickCountResolution(db, productId, companyOf(db)).target ?? null;
+}
+export function updateProductQuantity(db, productId, qty, { date = today() } = {}) {
+  if (typeof qty !== 'number' || !Number.isFinite(qty) || qty < 0) throw new Error('Counted quantity must be a nonnegative number');
+  const res = quickCountResolution(db, productId, companyOf(db));
+  if (res.error) throw new Error(res.error);
+  const counted = write(res.target.db, 'stock.quant', res.target.quant.id, { inventory_quantity: qty });
+  return applyInventory(counted, [res.target.quant.id], { date });
+}
+
+/**
+ * Inventory Counts (Mizan's count sheet): each counted difference goes to the product's only stocked quant, or to the
+ * company's stock location when there is no stock, and is applied there, with the sheet's reference as the reason, so there is one counting flow.
+ */
+export function applyCountSheet(db, countId) {
+  const count = read(db, 'stock.inventory.count', countId);
+  if (!count || count.state !== 'in_progress') throw new Error('Only an inventory in progress can be applied');
+  if (!count.line_ids.length || new Set(count.line_ids.map((l) => l.product_id)).size !== count.line_ids.length) throw new Error('Select distinct stockable products');
+  const company = companyOf(db);
+  let next = db;
+  const ids = [];
+  for (const l of count.line_ids) {
+    if (typeof l.counted_qty !== 'number' || !Number.isFinite(l.counted_qty) || l.counted_qty < 0) throw new Error('Counted quantity must be a nonnegative number');
+    const p = read(next, 'product', l.product_id);
+    if (!p || p.type !== 'goods') throw new Error('Select a stockable product');
+    if (p.qty_available !== l.theoretical_qty) throw new Error('Stock changed since this count started; start a fresh count');
+    const difference = l.counted_qty - l.theoretical_qty;
+    if (!difference) continue;
+    const { target, error } = quickCountResolution(next, p.id, company);
+    if (error) throw new Error(error);
+    const counted = target.quant.quantity + difference;
+    if (counted < -EPS) throw new Error('Count this product per location in Physical Inventory');
+    next = write(target.db, 'stock.quant', target.quant.id, { inventory_quantity: Math.max(0, counted) });
+    ids.push(target.quant.id);
+  }
+  if (ids.length) next = applyInventory(next, ids, { date: count.date || today(), name: count.name, sheetId: countId });
+  return write(next, 'stock.inventory.count', countId, { state: 'done' });
+}
+
+const conflictFields = (db, rows) => {
+  const conflicts = rows.filter(isOutdated);
+  const line = (q) => `${read(db, 'product', q.product_id)?.name ?? ''} @ ${read(db, 'stock.location', q.location_id)?.name ?? ''}: on hand ${q.quantity}, counted ${q.inventory_quantity}, difference ${q.inventory_count_diff ?? ''}`;
+  return conflicts.length ? [
+    { name: 'conflict_warning', type: 'alerts', label: 'Conflict in Inventory Adjustment', default: [{ code: 'conflict', level: 'warning', message: CONFLICT_HELP }, ...conflicts.map((q) => ({ code: `quant-${q.id}`, level: 'warning', message: line(q) }))] },
+    { name: 'conflict', type: 'selection', label: 'Conflicts', options: CONFLICT_OPTIONS, required: true, default: 'counted' },
+  ] : [];
+};
+/** Odoo stock.inventory.adjustment.name (reason, counting date, stock_account accounting date) with the conflict choice. */
+export function applyWizard(db, ids, { captureIds = false } = {}) {
+  const rows = Array.isArray(ids) && !ids.length ? [] : selectedRows(db, ids).filter((q) => q.inventory_quantity_set);
+  const perpetual = rows.some((q) => !isPeriodicValuation(db, read(db, 'product', q.product_id), q.company_id));
+  return { title: 'Inventory Adjustment', confirmLabel: 'Update Quantities', fields: [
+    ...conflictFields(db, rows),
+    ...(captureIds ? [{ name: 'quant_ids', type: 'json', label: 'Selected Counts', default: rows.map((q) => q.id), invisible: () => true }] : []),
+    { name: 'inventory_adjustment_name', type: 'char', label: 'Inventory Reason', default: INVENTORY_REASON },
+    { name: 'counting_date', type: 'date', label: 'Counting Date', required: true, default: today(), help: 'Date at which the resulting moves will be dated.' },
+    { name: 'accounting_date', type: 'date', label: 'Accounting Date', invisible: () => !perpetual, help: ACCOUNTING_DATE_HELP },
+  ] };
+}
+const wizardOptions = (values) => (values && !Array.isArray(values) ? {
+  date: values.counting_date || today(), name: values.inventory_adjustment_name ?? undefined,
+  accounting_date: values.accounting_date || null, conflict: values.conflict || undefined,
+} : {});
+const ACCOUNTING_DATE_HELP = 'Date at which the accounting entries will be created in case of automated inventory valuation. If empty, the inventory date will be used.';
+/** Odoo stock.inventory.warning: Set skips rows that already have a count; Clear discards every unapplied count. */
+const setWarning = (db, ids) => selectedRows(db, ids).some((q) => q.inventory_quantity_set)
+  ? { title: 'Quantities Already Set', confirmLabel: 'Continue', fields: [{ name: 'warning', type: 'alerts', label: 'Warning', default: [{ code: 'set', level: 'warning', message: 'Some selected lines already have quantities set, they will be ignored.' }] }] }
+  : null;
+const resetWarning = () => ({ title: 'Quantities To Reset', confirmLabel: 'Continue', fields: [{ name: 'warning', type: 'alerts', label: 'Warning', default: [{ code: 'reset', level: 'warning', message: 'This will discard all unapplied counts, do you want to proceed?' }] }] });
 
 function reserved(db, q) {
   return quantReservationMap(db, q.product_id, q.company_id ?? 1).get(q.id) || 0;
@@ -171,16 +335,24 @@ export const quantModels = {
       company_id: relation('res.company', 'Company', true),
       tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']], compute: (q, db) => read(db, 'product', q.product_id)?.tracking || 'none' },
       inventory_quantity: { type: 'float', label: 'Counted Quantity' },
-      inventory_diff_quantity: { type: 'float', label: 'Difference', compute: (q) => q.inventory_quantity_set ? Number(q.inventory_quantity) - q.quantity : 0 },
+      // Odoo keeps the difference of the moment the count was entered, so a later move shows as a conflict.
+      inventory_diff_quantity: { type: 'float', label: 'Difference', compute: (q) => q.inventory_quantity_set ? (q.inventory_count_diff ?? Number(q.inventory_quantity) - q.quantity) : 0 },
+      inventory_count_diff: { type: 'float', label: 'Difference', readonly: true, hidden: true },
+      is_outdated: { type: 'boolean', label: 'Quantity has been moved since last count', hidden: true, compute: (q) => isOutdated(q) },
+      accounting_date: { type: 'date', label: 'Accounting Date', optional: 'hide', help: ACCOUNTING_DATE_HELP },
       inventory_date: { type: 'date', label: 'Scheduled Count Date' },
       user_id: relation('hr.employee', 'Counter'),
       inventory_quantity_set: { type: 'boolean', label: 'Count Set', readonly: true },
       stock_revision: { type: 'integer', label: 'On Hand', readonly: true, hidden: true },
       inventory_revision: { type: 'integer', label: 'Count Set', readonly: true, hidden: true },
     },
-    defaults: () => ({ quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null }),
-    onchange: (r, key) => key === 'inventory_quantity' ? { inventory_quantity_set: r.inventory_quantity != null && r.inventory_quantity !== '', inventory_revision: r.inventory_quantity != null && r.inventory_quantity !== '' ? (r.stock_revision ?? 0) : null }
-      : key === 'quantity' ? { stock_revision: (r.stock_revision ?? 0) + 1 } : {},
+    defaults: () => ({ quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null }),
+    onchange: (r, key) => {
+      if (key === 'quantity') return { stock_revision: (r.stock_revision ?? 0) + 1 };
+      if (key !== 'inventory_quantity') return {};
+      const set = r.inventory_quantity != null && r.inventory_quantity !== '';
+      return { inventory_quantity_set: set, inventory_revision: set ? (r.stock_revision ?? 0) : null, inventory_count_diff: set ? Number(r.inventory_quantity) - Number(r.quantity ?? 0) : null };
+    },
     guard: (db, before, q) => {
       const loc = read(db, 'stock.location', q.location_id);
       if (!loc || loc.usage !== 'internal' || (loc.company_id ?? 1) !== q.company_id) return 'Select an internal location in the same company';
@@ -193,25 +365,71 @@ export const quantModels = {
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';
       if (q.inventory_quantity != null && (typeof q.inventory_quantity !== 'number' || !Number.isFinite(q.inventory_quantity) || q.inventory_quantity < 0)) return 'Counted quantity must be a nonnegative number';
       if (q.inventory_date && !validDate(q.inventory_date)) return 'Enter a valid count date';
-      if (q.inventory_quantity_set && q.inventory_quantity == null) return 'Enter a counted quantity';
+      if (q.accounting_date && !validDate(q.accounting_date)) return 'Enter a valid accounting date';
+      if (q.inventory_quantity_set) {
+        if (q.inventory_quantity == null) return 'Enter a counted quantity';
+        if (before && before.inventory_quantity_set && (before.inventory_quantity ?? null) === (q.inventory_quantity ?? null)) {
+          if ((q.inventory_count_diff ?? null) !== (before.inventory_count_diff ?? null)
+            || (q.inventory_revision ?? null) !== (before.inventory_revision ?? null)) {
+            return 'Count difference can only change when the counted quantity changes';
+          }
+        } else {
+          const matchesAt = (rev, qty) => q.inventory_revision === rev && q.inventory_count_diff != null
+            && Math.abs(Number(q.inventory_count_diff) - (Number(q.inventory_quantity) - Number(qty))) <= EPS;
+          const matchesBefore = before && matchesAt(before.stock_revision ?? 0, before.quantity);
+          const matchesCurrent = matchesAt(q.stock_revision ?? 0, q.quantity);
+          if (before && q.quantity === before.quantity) {
+            if (!matchesBefore) return 'Count difference must match the counted quantity and on-hand stock';
+          } else if (!matchesCurrent && !(before && (q.stock_revision ?? 0) > (before.stock_revision ?? 0) && matchesBefore)) {
+            return 'Count difference must match the counted quantity and on-hand stock';
+          }
+        }
+      } else if (q.inventory_quantity != null || q.inventory_count_diff != null || q.inventory_revision != null) {
+        return 'Clear the count difference and revision when no count is set';
+      }
       return null;
     },
     protectDelete: () => 'Quants are maintained by stock movements',
     invariant: (db, q) => Math.abs(records(db, 'stock.quant').filter((r) => r.product_id === q.product_id).reduce((s, r) => s + r.quantity, 0)
       - Number(read(db, 'product', q.product_id)?.qty_available || 0)) > 1e-8 ? 'Quants must match the product on-hand quantity' : null,
-    list: ['product_id', 'location_id', 'lot_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id'],
-    editableList: ['inventory_quantity', 'inventory_date', 'user_id'],
+    list: ['product_id', 'location_id', 'lot_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
+    editableList: ['inventory_quantity', 'inventory_date', 'user_id', 'accounting_date'],
     groupBys: ['location_id', 'product_id'],
     filters: [[{ id: 'to_count', label: 'To Count', fn: (q) => !!q.inventory_date && q.inventory_date <= today() }], [{ id: 'to_apply', label: 'To Apply', fn: (q) => !!q.inventory_quantity_set }]],
     listActions: [
-      { label: 'Apply', run: (db, ids) => applyInventory(db, ids) },
-      { label: 'Clear', run: clearInventory },
+      {
+        label: 'Apply All', noSelection: true,
+        wizard: (db) => applyWizard(db, countedQuantIds(db), { captureIds: true }),
+        run: (db, ids, values) => {
+          const captured = values && !Array.isArray(values) && Array.isArray(values.quant_ids) ? values.quant_ids : null;
+          if (captured && !captured.length) return db;
+          return applyInventory(db, captured ?? countedQuantIds(db), wizardOptions(values));
+        },
+      },
+      { label: 'Apply', wizard: (db, ids) => applyWizard(db, ids), run: (db, ids, values) => applyInventory(db, ids, wizardOptions(values)) },
+      { label: 'Set to quantity on hand', wizard: (db, ids) => setWarning(db, ids), run: (db, ids) => setInventoryQuantity(db, ids) },
+      { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id']], buttons: [
-      { label: 'Apply', run: (db, q) => ({ db: applyInventory(db, [q.id]) }) },
+    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date']], buttons: [
+      // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
+      { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
+        run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },
+      { label: 'Set to quantity on hand', when: (q) => !q.inventory_quantity_set, run: (db, q) => ({ db: setInventoryQuantity(db, [q.id]) }) },
       { label: 'Clear', run: (db, q) => ({ db: clearInventory(db, [q.id]) }) },
       { label: 'Request a count', run: (db, q) => ({ db: requestCount(db, [q.id], { date: q.inventory_date || today(), user_id: q.user_id }) }) },
     ] },
+  },
+  // One counting flow: the count sheet applies its differences through the quants (see applyCountSheet).
+  get 'stock.inventory.count'() {
+    const base = valuationModels['stock.inventory.count'];
+    return {
+      ...base,
+      fields: {
+        ...base.fields,
+        sheet_id: { type: 'many2one', relation: 'stock.inventory.count', label: 'Count Sheet', readonly: true, hidden: true },
+      },
+      form: { ...base.form, buttons: base.form.buttons.map((b) => (b.label === 'Apply' ? { ...b, run: (db, r) => ({ db: applyCountSheet(db, r.id) }) } : b)) },
+    };
   },
 };

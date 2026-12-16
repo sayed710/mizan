@@ -2,7 +2,7 @@
 import { create, read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { invoiceCounterpartAccount, partnerAccount, postEntry, postedBillLine } from './ledger.js';
-import { costMethod, stockAccount } from './valuation.js';
+import { costMethod, ownedQuantity, stockAccount, writeCost } from './valuation.js';
 import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
 import { getForecast, orderOrderpoints } from './orderpoint.js';
@@ -340,13 +340,13 @@ export function applyLandedCost(db, lc) {
     const active = layers.filter((l) => l.remaining_qty > 0);
     const layerShares = active.length ? allocateCents(capitalized, active.map((l) => l.remaining_qty)) : [];
     if (active.some((layer, index) => round(layer.remaining_value + layerShares[index]) < 0)) throw new Error('Landed cost would make a valuation layer negative');
-    const qty = (next.records['stock.quant'] ?? []).filter((q) => q.product_id === p.id && (q.company_id ?? 1) === (lc.company_id ?? 1)).reduce((sum, q) => sum + q.quantity, 0);
+    const qty = ownedQuantity(next, read(next, 'product', p.id), lc.company_id ?? 1);
     if (!isPeriodic && method === 'average' && capitalized && qty > 0 && round((Number(p.cost) || 0) + capitalized / qty) < 0) throw new Error('Landed cost would make inventory value negative');
     for (const [index, layer] of active.entries()) {
       const share = layerShares[index];
       if (share) next = write(next, 'stock.valuation.layer', layer.id, { remaining_value: round(layer.remaining_value + share) });
     }
-    if (!isPeriodic && method === 'average' && capitalized && qty > 0) next = write(next, 'product', p.id, { cost: round((Number(p.cost) || 0) + capitalized / qty) });
+    if (!isPeriodic && method === 'average' && capitalized && qty > 0) next = writeCost(next, p.id, round((Number(p.cost) || 0) + capitalized / qty));
     let entryId = null;
     if (group.costs.some((c) => c.amount || c.recognized)) {
       const stock = isPeriodic ? null : stockAccount(next, p, 'valuation', lc.company_id ?? 1);

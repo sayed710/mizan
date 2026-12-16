@@ -135,6 +135,7 @@ test('unlocated multi-line picking reserves once across default-location quants'
   db = write(db, 'stock.warehouse', warehouse.id, { lot_stock_id: a });
   let picking;
   ({ db, id: picking } = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: product, qty: 3 }, { product_id: product, qty: 3 }] }));
+  db = write(db, 'stock.picking', picking, { location_id: null }); // as transfers stored before locations were filled
   const todo = models['stock.picking'].form.buttons.find((button) => button.label === 'Mark as Todo');
   db = todo.run(db, read(db, 'stock.picking', picking)).db;
   assert.equal(read(db, 'stock.picking', picking).state, 'ready');

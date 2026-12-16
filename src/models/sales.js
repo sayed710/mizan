@@ -3,13 +3,14 @@ import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, vendorWarnings } from './crm.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
-import { adjustQuantity, moveValued, revalue } from './valuation.js';
-import { addShipping, applyLots, checkTrackedLine, shippingPrice } from './logistics.js';
+import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
+import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
 import { reservePicking, returnableQty, returnPicking, validatePicking } from './picking.js';
+import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
@@ -698,13 +699,20 @@ export const salesModels = {
       lockedWhen: (r) => ['done', 'cancel'].includes(r.state),
       buttons: [
         // Planning a transfer also creates the quality checks its control points require.
-        { label: 'Mark as Todo', primary: true, when: (r) => r.state === 'draft', run: (db, r) => { const reserved = reservePicking(db, r); return { db: createChecks(reserved, read(reserved, 'stock.picking', r.id)) }; } },
+        { label: 'Mark as Todo', primary: true, when: (r) => r.state === 'draft', run: (db, r) => {
+          if (!(r.move_ids ?? []).length) throw new Error('Add at least one product to the transfer');
+          const method = effectivePickingType(db, r)?.reservation_method ?? 'at_confirm';
+          const reserved = ['outgoing', 'internal'].includes(r.picking_type) && method !== 'at_confirm'
+            ? write(db, 'stock.picking', r.id, { state: 'waiting' })
+            : reservePicking(db, r);
+          return { db: createChecks(reserved, read(reserved, 'stock.picking', r.id)) };
+        } },
         { label: 'Check Availability', primary: true, when: (r) => r.state === 'waiting', run: (db, r) => ({ db: reservePicking(db, r) }) },
         {
           // Done quantities below the demand ask whether the rest becomes a backorder (Odoo's backorder wizard).
           label: 'Validate', primary: true, when: (r) => ['ready', 'waiting'].includes(r.state),
           // The server replays a synced validation on the client's date, so both value it at the same rate.
-          run: (db, r, _answers, { date = today() } = {}) => {
+          run: (db, r, _answers, { date = today(), backorder } = {}) => {
             const previousCompany = getActiveCompany();
             if (previousCompany && previousCompany !== (r.company_id ?? 1)) throw new Error('Transfer is not accessible in this company');
             setActiveCompany(r.company_id ?? 1);
@@ -713,9 +721,7 @@ export const salesModels = {
               if (!quality.ok) throw new Error(`${quality.pending} quality check(s) still to do before validating`);
               const over = overDeliveryError(db, r);
               if (over) throw new Error(over);
-              const partial = (r.move_ids ?? []).some((l) => l.quantity != null && l.quantity !== '' && Number(l.quantity) < Number(l.qty));
-              const backorder = !partial || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
-              const out = validatePicking(db, r, { backorder, date, apply: (d, p, sign) => {
+              const out = validatePicking(db, r, { ...(backorder !== undefined ? { backorder } : {}), date, apply: (d, p, sign) => {
                 const original = p.return_of ? read(d, 'stock.picking', p.return_of) : null;
                 if (p.picking_type === 'dropship') {
                   let nextD = d;
@@ -726,6 +732,7 @@ export const salesModels = {
                     checkTrackedLine(product, m);
                     if (product?.tracking && product.tracking !== 'none') {
                       let lot = (nextD.records['stock.lot'] ?? []).find((l) => l.product_id === product.id && l.name === m.lot_name && (l.company_id ?? 1) === company);
+                      checkLotPermission(nextD, p, lot ?? null, 1);
                       if (!lot) {
                         const createdLot = create(nextD, 'stock.lot', { name: m.lot_name, product_id: product.id, company_id: company, qty: 0, expiration_date: m.expiration_date || null });
                         nextD = createdLot.db;
@@ -949,12 +956,13 @@ export const salesModels = {
         {
           label: 'Revalue', when: (r) => r.type === 'goods' && Number(r.qty_available) > 0,
           ask: [{ label: 'New unit cost', type: 'number', default: (r) => String(r.cost ?? 0) }],
-          run: (db, r, [cost]) => ({ db: revalue(db, r.id, cost) }),
+          // A FIFO product keeps its layers on a cost edit, so its stock is revalued here; otherwise this is a cost edit.
+          run: (db, r, [cost]) => ({ db: costMethod(db, r.id) === 'fifo' ? revalue(db, r.id, cost) : write(db, 'product', r.id, { cost }) }),
         },
         { label: 'Generate Variants', when: (r) => !r.variant_of && (r.attribute_line_ids?.length || parseAttributes(r.attributes).length), run: (db, r) => ({ db: generateVariants(db, r) }) },
       ],
       smart: [{ label: 'Variants', model: 'product', field: 'variant_of', target: 'inventory/products' },
-        { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory' },
+        { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
       groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
@@ -1207,8 +1215,9 @@ export const salesModels = {
             const moves = r.order_line.flatMap((l, i) => (l.display_type ? [] : [{ product_id: l.product_id, qty: toStock(confirmed, l, Number(l.qty)), so_line: l.so_line, po_line: i, ...(l.date_planned ? { date: l.date_planned } : {}) }]));
             let next = confirmed;
             const external = (name) => {
-              let location = (next.records['stock.location'] ?? []).find((l) => l.name === name && l.usage === 'view' && (l.company_id ?? 1) === (r.company_id ?? 1));
-              if (!location) { const made = create(next, 'stock.location', { name, usage: 'view', company_id: r.company_id ?? 1 }); next = made.db; location = read(next, 'stock.location', made.id); }
+              const usage = name === 'Vendors' ? 'supplier' : 'customer';
+              let location = read(next, 'stock.location', externalLocationId(next, usage, r.company_id ?? 1));
+              if (!location) { const made = create(next, 'stock.location', { name, usage, company_id: r.company_id ?? 1 }); next = made.db; location = read(next, 'stock.location', made.id); }
               return location.id;
             };
             const source = external('Vendors');

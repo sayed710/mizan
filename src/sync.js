@@ -2,7 +2,7 @@ import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
-import { syncedStockValuationError } from './syncStockValuation.js';
+import { verifySyncedValuation } from './syncStockValuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -580,7 +580,7 @@ function refuseDuplicateKeys(keyOf, rows, prior, where) {
   }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
-const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
+const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
 const SEQUENCE_NAME = /^(.*\D)(\d+)$/;
 const sequencedName = (model, name) => model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null : SEQUENCE_NAME.exec(name ?? '');
 // Serialized size per db snapshot, measured once and then carried forward by what each diff adds or removes.
@@ -666,7 +666,23 @@ function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
   return { records: out, renamed };
 }
 
-
+/** The valuation layers of a renumbered transfer, and their entries, quote its reference: they follow the new one. */
+function renameTransferReferences(records, renamed) {
+  const names = new Map(renamed.filter(([model]) => model === 'stock.picking').map(([, id, from, to]) => [id, { from, to }]));
+  if (!names.size) return records;
+  const entries = new Map();
+  const layers = (records['stock.valuation.layer'] ?? []).map((layer) => {
+    const name = names.get(layer.picking_id);
+    if (!name || layer.reference !== name.from) return layer;
+    if (layer.move_id) entries.set(layer.move_id, name);
+    return { ...layer, reference: name.to, ...(layer.description === name.from ? { description: name.to } : {}) };
+  });
+  const moves = (records['account.move'] ?? []).map((move) => {
+    const name = entries.get(move.id);
+    return name && move.ref === name.from ? { ...move, ref: name.to } : move;
+  });
+  return { ...records, 'stock.valuation.layer': layers, 'account.move': moves };
+}
 
 /** Highest id in a list of records, without spreading the list into Math.max (argument limits on large models). */
 export const maxId = (recs = []) => { let top = 0; for (const r of recs) if (r.id > top) top = r.id; return top; };
@@ -1161,6 +1177,14 @@ function stripUnverifiedTrackingFields(m, db, afterDb, finalRec, storedRec, wasU
   return m;
 }
 
+/** Whether every entry a user without access to entries sends is new and comes with the valuation layer that posted it. */
+function bookedByValuation(d, allowed, storedRecord) {
+  const booked = new Set((d.upserts?.['stock.valuation.layer'] ?? []).filter((layer) => !storedRecord('stock.valuation.layer', layer?.id)).map((layer) => layer?.move_id));
+  const moves = d.upserts?.['account.move'] ?? [];
+  return allowed.has('stock.valuation.layer') && moves.length > 0 && !d.deletes?.['account.move']?.length
+    && moves.every((move) => booked.has(move?.id) && !storedRecord('account.move', move.id));
+}
+
 /**
  * Apply an untrusted diff to the authoritative db. Throws on invalid input. `login` is the acting user, used with
  * `author` (their name) by the approval rules in authority.js.
@@ -1177,7 +1201,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {
     if (!models[model]) throw new Error(`Unknown model ${model}`);
-    if (allowed && !allowed.has(model)) throw new Error(`No access to ${model}`);
+    if (allowed && !allowed.has(model) && !(model === 'account.move' && bookedByValuation(d, allowed, storedRecord))) throw new Error(`No access to ${model}`);
     if (readOnly?.has(model)) throw new Error(`Only Accounting users can change ${models[model].label}`);
   };
   installCustomFields(db.settings?.customFields);
@@ -1362,8 +1386,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   let stagedSeq = { ...db.seq };
   for (const model of Object.keys(d.upserts ?? {})) stagedSeq[model] = Math.max(stagedSeq[model] ?? 0, maxId(records[model]));
   const staged = { ...db, records, seq: stagedSeq };
-  const valuationError = syncedStockValuationError(db, staged, changed);
-  if (valuationError) throw new Error(valuationError);
+  const valuation = verifySyncedValuation(db, staged, changed, { companies, postsEntries: !allowed || allowed.has('account.move') });
+  if (valuation.error) throw new Error(valuation.error);
+  // Stock users post no entries of their own: only those of the valuation the server has just computed itself.
+  if (allowed && !allowed.has('account.move') && changed.some(([model, rec]) => model === 'account.move' && !valuation.verified.has(rec.id))) throw new Error('No access to account.move');
   const revaluationMoves = generatedRevaluationMoves(staged, db, changed);
   for (const [model, counterpart] of changed) {
     if (model !== 'account.move' || stored(model, counterpart.id) || !['in_invoice', 'in_refund'].includes(counterpart.move_type) || !counterpart.intercompany_move_id) continue;
@@ -1721,7 +1747,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   for (const [model, id] of numbered.renamed) {
     growth += json(numbered.records[model].find((r) => r.id === id)) - json(records[model].find((r) => r.id === id));
   }
-  records = numbered.records;
+  records = renameTransferReferences(numbered.records, numbered.renamed);
+  for (const model of ['stock.valuation.layer', 'account.move']) {
+    if (records[model] !== numbered.records[model]) growth += json(records[model]) - json(numbered.records[model]);
+  }
   const allDeletes = Object.fromEntries(
     Object.entries(d.deletes ?? {}).map(([m, ids]) => [m, new Set(Array.isArray(ids) ? ids : [])])
   );

@@ -2,6 +2,7 @@
 import { create, getActiveCompany, read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { round } from '../money.js';
+import { effectivePickingType } from './stock-location.js';
 
 
 /** Total weight (kg) of an order's lines. */
@@ -39,6 +40,21 @@ export function checkTrackedLine(product, line) {
 }
 
 /**
+ * Whether the transfer's operation type lets it create or reuse `lot`. A lot name typed where lots may be created is
+ * also accepted when the lot already exists (a second receipt of the same lot), as Odoo takes the existing one.
+ */
+export function checkLotPermission(db, picking, lot, sign) {
+  const type = effectivePickingType(db, picking);
+  if (!type) return;
+  if (!lot) {
+    if (sign >= 0 && !type.use_create_lots) throw new Error('This operation type does not allow creating new lots/serial numbers');
+    return;
+  }
+  const mayCreate = type.use_create_lots && ['incoming', 'dropship'].includes(picking.picking_type);
+  if (!type.use_existing_lots && !mayCreate && !picking.return_of) throw new Error('This operation type does not allow using existing lots/serial numbers');
+}
+
+/**
  * Validate lots on a transfer: tracked products need a lot/serial per line; serials are unique units.
  * Incoming creates/raises lots, outgoing lowers them. Returns the new db.
  */
@@ -52,11 +68,13 @@ export function applyLots(db, picking, sign) {
     const lot = (next.records['stock.lot'] ?? []).find((l) => l.product_id === product.id && l.name === m.lot_name && (l.company_id ?? 1) === company);
     if (!lot) {
       if (sign < 0) throw new Error(`Lot ${m.lot_name} of ${product.name} is not in stock`);
+      checkLotPermission(next, picking, null, sign);
       next = create(next, 'stock.lot', { name: m.lot_name, product_id: product.id, company_id: company, qty: Number(m.qty), expiration_date: m.expiration_date || null }).db;
     } else {
       const qty = (Number(lot.qty) || 0) + sign * Number(m.qty);
       if (qty < 0) throw new Error(`Lot ${m.lot_name} has only ${lot.qty} units`);
       if (product.tracking === 'serial' && qty > 1) throw new Error(`Serial ${m.lot_name} is already in stock`);
+      checkLotPermission(next, picking, lot, sign);
       next = write(next, 'stock.lot', lot.id, { qty });
     }
   }

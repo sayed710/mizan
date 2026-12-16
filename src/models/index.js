@@ -47,6 +47,7 @@ import { billControlModels } from './billcontrol.js';
 import { purchaseReceiptModels } from './purchase-receipts.js';
 import { purchaseOrderLineModels } from './purchase-order-lines.js';
 import { purchaseAccountingModels } from './purchaseaccounting.js';
+import { pickingActionModels } from './picking-actions.js';
 import { linkBillButton } from './purchase-bill-link.js';
 import { frontdeskPlusModels } from './frontdeskplus.js';
 import { quotePlusModels } from './quoteplus.js';
@@ -110,6 +111,10 @@ import { paymentMethodModels } from './paymentmethod.js';
 import { lockExceptionModels } from './lockexception.js';
 import { countryGroupModels } from './countrygroup.js';
 import { countryModels } from './country.js';
+import { valuationChangeModels } from './valuation-changes.js';
+import { physicalInventoryModels } from './physical-inventory.js';
+import { locationFieldModels } from './location-fields.js';
+import { pickingTypeModels } from './picking-type.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
@@ -130,6 +135,11 @@ MODEL_MODULES.purchaseVendorModels = purchaseVendorModels;
 MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 // Last of the purchase.order chain (purchase-accounting link).
 MODEL_MODULES.purchaseAccountingModels = purchaseAccountingModels;
+MODEL_MODULES.valuationChangeModels = valuationChangeModels;
+MODEL_MODULES.pickingActionModels = pickingActionModels;
+MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
+MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
+MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -209,6 +219,9 @@ const vendors = {
   listActions: [partnerCreateBillAction, partnerRegisterPaymentAction],
 };
 const products = { key: 'products', label: 'Products', model: 'product' };
+
+/** The adjustment a physical count booked: a stock move in Odoo, so it is not listed with the receipts and deliveries. */
+const isAppliedCount = (r) => r.origin === 'Physical Inventory' && r.state === 'done';
 
 /**
  * A menu leaf is { key, label, model, view?, domain?, defaults? } or { key, label, type } for custom pages.
@@ -537,11 +550,11 @@ const allApps = [
         { key: 'transfers', label: 'Transfers', model: 'stock.picking' },
         { key: 'replenishment', label: 'Replenishment', model: 'stock.warehouse.orderpoint' },
         { key: 'scrap', label: 'Scrap', model: 'stock.scrap' },
-        { key: 'receipts', label: 'Receipts', model: 'stock.picking', domain: (r) => r.picking_type === 'incoming', defaults: { picking_type: 'incoming' } },
-        { key: 'deliveries', label: 'Deliveries', model: 'stock.picking', domain: (r) => r.picking_type === 'outgoing', defaults: { picking_type: 'outgoing' } },
+        { key: 'receipts', label: 'Receipts', model: 'stock.picking', domain: (r) => r.picking_type === 'incoming' && !isAppliedCount(r), defaults: { picking_type: 'incoming' } },
+        { key: 'deliveries', label: 'Deliveries', model: 'stock.picking', domain: (r) => r.picking_type === 'outgoing' && !isAppliedCount(r), defaults: { picking_type: 'outgoing' } },
         { key: 'internal', label: 'Internal', model: 'stock.picking', domain: (r) => r.picking_type === 'internal', defaults: { picking_type: 'internal' } },
         { key: 'physical-inventory', label: 'Physical Inventory', model: 'stock.quant' },
-        { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count' },
+        { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count', domain: (r) => !r.sheet_id },
       ] },
       { key: 'products', label: 'Products', model: 'product' },
       { key: 'stock', label: 'Stock', model: 'product', view: 'list', domain: (r) => r.type === 'goods' },
@@ -550,7 +563,7 @@ const allApps = [
       { key: 'packages', label: 'Packages', model: 'stock.quant.package' },
       { key: 'landed', label: 'Landed Costs', model: 'stock.landed.cost' },
       { key: 'valuation', label: 'Inventory Valuation', model: 'stock.valuation.layer', filters: [[{ id: 'remaining', label: 'Remaining', fn: (r) => r.remaining_qty > 1e-8 }]] },
-      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
+      { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location' }, { key: 'routes', label: 'Routes', model: 'stock.route' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },

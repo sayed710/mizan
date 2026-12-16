@@ -1,0 +1,95 @@
+// Removal strategies (Odoo product.removal): the order in which quants are taken when stock is reserved.
+// Leaf module (imports only the ORM) so picking.js can call it without joining the model import cycles.
+import { getActiveCompany, read } from '../orm.js';
+
+const HELP = 'FIFO: products/lots that were stocked first will be moved out first.\n'
+  + 'LIFO: products/lots that were stocked last will be moved out first.\n'
+  + 'Closest Location: products/lots closest to the target location will be moved out first.\n'
+  + 'Least Packages: products/lots that were stocked in package with least amount of qty will be moved out first.\n'
+  + 'FEFO: products/lots with the closest removal date will be moved out first.';
+
+/** Odoo's data records (stock_data.xml, product_expiry_data.xml), with fixed ids so stored references stay valid. */
+export const REMOVAL_STRATEGIES = [
+  { id: 1, name: 'First In First Out (FIFO)', method: 'fifo' },
+  { id: 2, name: 'Last In First Out (LIFO)', method: 'lifo' },
+  { id: 3, name: 'Closest Location', method: 'closest' },
+  { id: 4, name: 'Least Packages', method: 'least_packages' },
+  { id: 5, name: 'First Expiry First Out (FEFO)', method: 'fefo' },
+];
+
+/** `removal_strategy_id` as Odoo declares it on locations and (as "Force Removal Strategy") on product categories. */
+export const removalStrategyField = (label = 'Removal Strategy') => ({
+  type: 'many2one', relation: 'product.removal', label, help: HELP,
+  domain: (r) => ['fifo', 'lifo', 'fefo'].includes(r.method),
+});
+
+export const removalStrategyModels = {
+  // Master data, not editable: each method needs code. Records carry the active company so every company sees them.
+  'product.removal': {
+    label: 'Removal Strategy',
+    readonly: true,
+    records: () => REMOVAL_STRATEGIES.map((r) => ({ ...r, company_id: getActiveCompany() ?? 1 })),
+    fields: {
+      name: { type: 'char', label: 'Name', required: true },
+      method: { type: 'char', label: 'Method', required: true, help: 'FIFO, LIFO...' },
+    },
+    views: ['list'],
+    list: ['name', 'method'],
+    form: { title: 'name', groups: [['method']] },
+  },
+};
+
+const methodOf = (id) => REMOVAL_STRATEGIES.find((r) => r.id === Number(id))?.method ?? null;
+const SUPPORTED_METHODS = new Set(['fifo', 'lifo', 'fefo']);
+const normalizeMethod = (method) => (SUPPORTED_METHODS.has(method) ? method : 'fifo');
+
+/**
+ * The removal method for a product taken from a location (Odoo stock.quant._get_removal_strategy): the category's
+ * forced strategy, else the nearest strategy up the location's parents, else FIFO. Unsupported strategies
+ * (closest, least_packages) on legacy records fall back to FIFO.
+ */
+export function removalStrategy(db, productId, locationId) {
+  const category = read(db, 'product.category', read(db, 'product', productId)?.categ_id);
+  const forced = methodOf(category?.removal_strategy_id);
+  if (forced) return normalizeMethod(forced);
+  const seen = new Set();
+  for (let loc = read(db, 'stock.location', locationId); loc && !seen.has(loc.id); loc = read(db, 'stock.location', loc.parent_id)) {
+    seen.add(loc.id);
+    const method = methodOf(loc.removal_strategy_id);
+    if (method) return normalizeMethod(method);
+  }
+  return 'fifo';
+}
+
+/**
+ * Removal date used by FEFO (Odoo stock.quant.removal_date, related to the lot). Hook for the expiry package:
+ * a lot's own `removal_date` wins; until lots carry one, the expiration date stands in (Odoo's removal date when the
+ * product's removal time is 0). Quants without either sort after dated ones, so FEFO without dates is FIFO.
+ */
+export function quantRemovalDate(db, quant) {
+  const lot = quant.lot_id ? read(db, 'stock.lot', quant.lot_id) : null;
+  return lot?.removal_date || lot?.expiration_date || null;
+}
+
+// Odoo orders by in_date; Mizan quants have no in_date yet, so the quant id (creation order) stands in.
+const byIn = (a, b) => ((a.in_date ?? '') < (b.in_date ?? '') ? -1 : (a.in_date ?? '') > (b.in_date ?? '') ? 1 : a.id - b.id);
+
+/**
+ * Quants in the order the strategy takes them (Odoo _get_removal_strategy_order and _gather): FIFO by incoming date,
+ * LIFO the reverse, FEFO by removal date then incoming date. Quants with a lot come first, as in Odoo.
+ */
+export function removalOrder(db, productId, locationId, quants) {
+  const method = removalStrategy(db, productId, locationId);
+  let sorted;
+  if (method === 'lifo') sorted = [...quants].sort((a, b) => byIn(b, a));
+  else if (method === 'fefo') {
+    const date = new Map(quants.map((q) => [q.id, quantRemovalDate(db, q)]));
+    sorted = [...quants].sort((a, b) => {
+      const x = date.get(a.id), y = date.get(b.id);
+      if (x && y && x !== y) return x < y ? -1 : 1;
+      if (!x !== !y) return x ? -1 : 1;
+      return byIn(a, b);
+    });
+  } else sorted = [...quants].sort(byIn);
+  return sorted.sort((a, b) => Number(!a.lot_id) - Number(!b.lot_id));
+}
