@@ -84,7 +84,10 @@ export function costingEdits(original, staged, changed, layersOf) {
       const pLayers = layersOf.get(rec.id) ?? [];
       const costPart = costEdits(staged, rec, before, pLayers, { skipFallback: settings.includes('lot_valuated') });
       for (const e of costPart) if (e.model === 'stock.lot') editedLots.add(e.id);
-      const own = [...(settings.length ? [{ model, id: rec.id, vals: pick(rec, settings), layer: methodLayer(rec.id) }] : []), ...costPart];
+      const layer = methodLayer(rec.id);
+      // The switch starts from the product's cost, which may be edited with it: its first layer holds that cost.
+      const cost = settings.includes('lot_valuated') ? { cost: layer?.unit_cost ?? rec.cost } : {};
+      const own = [...(settings.length ? [{ model, id: rec.id, vals: { ...pick(rec, settings), ...cost }, layer }] : []), ...costPart];
       if (own.length) products.add(rec.id);
       edits.push(...own);
     }

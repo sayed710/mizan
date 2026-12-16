@@ -6,7 +6,7 @@ import { create, read, search, write } from './orm.js';
 import { models, readOnlyForApps, writableModelsForApps } from './models/index.js';
 import { seed } from './seed.js';
 import { applyInventory } from './models/quant.js';
-import { receive, reverseReceipt } from './models/valuation.js';
+import { countProduct, postOpeningStock, receive, reverseReceipt } from './models/valuation.js';
 import { today } from './models/common.js';
 import { round } from './money.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -130,4 +130,50 @@ for (const [first, second, expected] of [
     edit(db, { lot_valuated: true });
     assert.deepEqual(seen, expected);
   });
+}
+
+const ADMIN = { isAdmin: true, author: 'Admin' };
+const synced = (base, next) => applyDiff(base, diffDb(base, next), ADMIN);
+
+for (const [method, productCost] of [['standard', 10], ['average', 22]]) {
+  test(`opening stock values each lot at its own cost (${method})`, () => {
+    const p = tracked({ cost_method: method });
+    let db = p.db;
+    for (const [name, cost] of [['A', 40], ['B', 0]]) db = create(db, 'stock.lot', { name, product_id: p.id, cost }).db;
+    // Imported stock: quantities on the product and its lots, and nothing valued yet.
+    const stored = (model, id, vals) => { db = { ...db, records: { ...db.records, [model]: db.records[model].map((r) => (r.id === id ? { ...r, ...vals } : r)) } }; };
+    stored('product', p.id, { qty_available: 10 });
+    for (const [name, qty] of [['A', 4], ['B', 6]]) stored('stock.lot', lot(db, p.id, name).id, { qty });
+    db = postOpeningStock(db, today());
+    assert.deepEqual(layers(db, p.id).filter((l) => l.opening).map((l) => l.value), [160, 60]);
+    assert.deepEqual(['A', 'B'].map((name) => lot(db, p.id, name).cost), [40, 10]);
+    assert.equal(read(db, 'product', p.id).cost, productCost);
+  });
+}
+
+test('a lot cost forged while lot valuation is switched off is refused', () => {
+  const p = twoLots();
+  const off = write(p.db, 'product', p.id, { lot_valuated: false });
+  const id = lot(off, p.id, 'A').id;
+  const forged = { ...off, records: { ...off.records, 'stock.lot': off.records['stock.lot'].map((l) => (l.id === id ? { ...l, cost: 99 } : l)) } };
+  assert.throws(() => synced(p.db, forged), /does not match/);
+  const db = synced(p.db, off);
+  assert.equal(lot(synced(db, write(db, 'product', p.id, { lot_valuated: true })), p.id, 'A').cost, 10);
+});
+
+test('a product total cannot count lot-valued stock', () => {
+  const p = twoLots();
+  assert.throws(() => countProduct(p.db, { productId: p.id, counted: 19, observed: 20 }), /Count lots and serial numbers in Physical Inventory/);
+});
+
+for (const method of ['standard', 'average', 'fifo']) {
+  for (const on of [true, false]) {
+    test(`a cost edited together with switching lot valuation ${on ? 'on' : 'off'} syncs (${method})`, () => {
+      const p = twoLots({ cost_method: method, lot_valuated: !on });
+      const next = write(p.db, 'product', p.id, { lot_valuated: on, cost: 33 });
+      const db = synced(p.db, next);
+      assert.equal(read(db, 'product', p.id).cost, read(next, 'product', p.id).cost);
+      assertConsistent(db, p.id);
+    });
+  }
 }

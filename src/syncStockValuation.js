@@ -66,8 +66,9 @@ function valuationOutcome(db, base, scope) {
     const p = read(db, 'product', pid);
     return [pid, Boolean(p?.lot_valuated), round(p?.cost ?? 0, 6)];
   });
+  // Switching off keeps the lots' costs for the next switch on, so they are compared in both directions.
   const lotCosts = (db.records['stock.lot'] ?? [])
-    .filter((lot) => scope.products.has(lot.product_id) && read(db, 'product', lot.product_id)?.lot_valuated)
+    .filter((lot) => scope.products.has(lot.product_id) && [db, base].some((source) => read(source, 'product', lot.product_id)?.lot_valuated))
     .map((lot) => [lot.product_id, lot.company_id ?? 1, lot.name, round(lot.cost ?? 0, 6)]);
   return JSON.stringify([sortJson(created), sortJson(consumed), sortJson(productStates), sortJson(lotCosts)]);
 }

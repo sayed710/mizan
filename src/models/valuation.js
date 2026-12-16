@@ -76,11 +76,12 @@ function openingStock(db, ids, date, company = companyOf(db)) {
   const plans = [];
   for (const id of ids) {
     const p = product(db, id);
-    const unitCost = Number(p.cost) || 0;
     const entries = p.lot_valuated
       ? openingLotPlans(db, p, company)
       : [{ lot_id: undefined, qty: ownedQuantity(db, p, company) }];
     for (const { lot_id, qty } of entries) {
+      // A lot with its own cost opens at it; the others open at the product's.
+      const unitCost = Number(lot_id != null && read(db, 'stock.lot', lot_id)?.cost) || Number(p.cost) || 0;
       const value = round(qty * unitCost);
       plans.push({
         id, p, qty, value, lot_id, unitCost,
@@ -100,6 +101,9 @@ function openingStock(db, ids, date, company = companyOf(db)) {
     next = res.db;
     if (lot_id != null) next = setLotCost(next, lot_id, unitCost);
     if (accounts) opened.push({ id: res.id, value, ...accounts });
+  }
+  for (const id of new Set(plans.filter((plan) => plan.lot_id != null && plan.unitCost !== (Number(plan.p.cost) || 0)).map((plan) => plan.id))) {
+    next = syncLotAndProductCosts(next, id, null, company, costMethod(next, id), lotOps);
   }
   const groups = new Map();
   for (const item of opened) { const key = JSON.stringify([item.account, item.journal]); groups.set(key, [...(groups.get(key) ?? []), item]); }
@@ -1140,6 +1144,8 @@ export function startCount(db, { productIds, date = today() } = {}) {
 /** Apply inventory gains/losses once; intervening stock movements require a fresh count. */
 /** Set a product's on-hand quantity as a one-line physical inventory, so the change is valued and posted. */
 export function adjustQuantity(db, productId, newQty, { date = today(), reference } = {}) {
+  // A product total does not say which lot it counts.
+  if (product(db, productId).lot_valuated) throw new Error('Count lots and serial numbers in Physical Inventory');
   const started = startCount(db, { productIds: [productId], date });
   const count = read(started.db, 'stock.inventory.count', started.id);
   const counted = write(started.db, 'stock.inventory.count', started.id, {
