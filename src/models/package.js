@@ -13,6 +13,9 @@ export function packageQuants(db, packageId) {
   );
 }
 
+/** Whether a package may receive new goods: no stock, and no old free-text contents that stock would hide. */
+export const isEmptyPackage = (db, pkg) => !packageQuants(db, pkg.id).length && !(pkg.content ?? []).some((l) => l.product_id);
+
 /** Current internal location of a stocked package, or null when empty. */
 export function packageLocationId(db, pkg) {
   const qs = packageQuants(db, pkg?.id);

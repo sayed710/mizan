@@ -5821,6 +5821,8 @@ const ar = {
   'Move': 'نقل',
   'Move Package': 'نقل الطرد',
   'Package is not accessible in this company': 'لا يمكن الوصول إلى الطرد في هذه الشركة',
+  'The package does not exist': 'الطرد غير موجود',
+  'Enter the done quantities to pack': 'أدخل الكميات المنجزة لتعبئتها',
   'The package is already in this location': 'الطرد موجود بالفعل في هذا الموقع',
   'Cannot move an empty package': 'لا يمكن نقل طرد فارغ',
   'Cannot pack a done or cancelled transfer': 'لا يمكن تعبئة تحويل منتهٍ أو ملغى',

@@ -1,9 +1,10 @@
 import { create, getActiveCompany, read, write } from '../orm.js';
-import { packageQuants } from './package.js';
+import { isEmptyPackage, packageWeight } from './package.js';
 
 const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
 const lineWeightQty = (l) => (l.quantity == null || l.quantity === '' ? (Number(l.qty) || 0) : (Number(l.quantity) || 0));
-const hasExplicitDone = (l) => l.quantity != null && l.quantity !== '' && Number(l.quantity) > 1e-8;
+const isEntered = (l) => l.quantity != null && l.quantity !== '';
+const hasExplicitDone = (l) => isEntered(l) && Number(l.quantity) > 1e-8;
 
 /** Compute shipping weight of a transfer from its unpacked and packed lines. */
 export function pickingShippingWeight(db, picking) {
@@ -16,7 +17,9 @@ export function pickingShippingWeight(db, picking) {
     const qty = lineWeightQty(m);
     const pw = Number(read(db, 'product', m.product_id)?.weight) || 0;
     if (m.result_package_id) {
-      packed.set(m.result_package_id, (packed.get(m.result_package_id) ?? 0) + qty * pw);
+      // Until the transfer is done, what the package already holds (these goods included) is counted from its stock below.
+      const inStock = picking.state !== 'done' && m.package_id === m.result_package_id;
+      packed.set(m.result_package_id, (packed.get(m.result_package_id) ?? 0) + (inStock ? 0 : qty * pw));
     } else {
       looseWeight += qty * pw;
     }
@@ -28,7 +31,7 @@ export function pickingShippingWeight(db, picking) {
       packedWeight += Number(pkg.shipping_weight) || 0;
     } else {
       const ptype = pkg?.package_type_id ? read(db, 'stock.package.type', pkg.package_type_id) : null;
-      packedWeight += contentWeight + (Number(ptype?.base_weight) || 0);
+      packedWeight += contentWeight + (picking.state === 'done' ? Number(ptype?.base_weight) || 0 : packageWeight(db, pkg));
     }
   }
   return roundQty(looseWeight + packedWeight);
@@ -49,12 +52,16 @@ export function putInPack(db, picking, { package_type_id = null, package_id = nu
     if (!ptype || (ptype.company_id ?? 1) !== company) throw new Error('Package type must belong to the same company');
   }
 
+  const anyExplicit = moves.some((m) => !m.result_package_id && hasExplicitDone(m));
+  // An entered zero means nothing was done: such a line is never packed.
+  if (!anyExplicit && !moves.some((m) => !m.result_package_id && !isEntered(m))) throw new Error('Enter the done quantities to pack');
+
   let nextDb = db;
   let destPkgId = package_id || null;
   if (destPkgId) {
     const pkg = read(nextDb, 'stock.quant.package', destPkgId);
     if (!pkg || (pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
-    const eligible = packageQuants(nextDb, pkg.id).length === 0
+    const eligible = isEmptyPackage(nextDb, pkg)
       || moves.some((m) => m.result_package_id === pkg.id);
     if (!eligible) throw new Error('Select an empty package or one already used as destination by this transfer');
   } else {
@@ -66,7 +73,6 @@ export function putInPack(db, picking, { package_type_id = null, package_id = nu
     destPkgId = created.id;
   }
 
-  const anyExplicit = moves.some((m) => !m.result_package_id && hasExplicitDone(m));
   const nextMoves = [];
   for (const m of moves) {
     if (m.result_package_id) {
@@ -87,6 +93,8 @@ export function putInPack(db, picking, { package_type_id = null, package_id = nu
       } else {
         nextMoves.push({ ...m, quantity: roundQty(done), result_package_id: destPkgId });
       }
+    } else if (isEntered(m)) {
+      nextMoves.push(m);
     } else {
       nextMoves.push({ ...m, quantity: roundQty(demand), result_package_id: destPkgId });
     }
@@ -113,7 +121,7 @@ const putInPackWizard = (db, picking) => {
         label: 'Destination Package',
         domain: (pkg) => (
           (pkg.company_id ?? 1) === company
-          && (packageQuants(db, pkg.id).length === 0
+          && (isEmptyPackage(db, pkg)
             || (picking.move_ids ?? []).some((m) => m.result_package_id === pkg.id))
         ),
       },
@@ -154,6 +162,8 @@ export function extendPickingForPackages(pickingDef) {
         for (const key of ['package_id', 'result_package_id']) {
           if (!m[key]) continue;
           const pkg = read(db, 'stock.quant.package', m[key]);
+          // A past transfer may name a package deleted since.
+          if (!pkg && !(before?.move_ids ?? []).some((l) => l[key] === m[key])) return 'The package does not exist';
           if (pkg && (pkg.company_id ?? 1) !== company) {
             return 'Package must belong to the same company';
           }

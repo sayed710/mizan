@@ -199,7 +199,9 @@ test('C1 & C7: Put in Pack splits partial done line (6 of 10 -> 6 in PACK0000001
   // shipping_weight: 6 * 2 = 12 (unpacked remainder has quantity: 0)
   assert.equal(packed.shipping_weight, 12);
 
-  // Pack the remaining 4 into emptyPkg (no explicit done qty on unpacked line -> packs all unpacked lines)
+  // MEASURED: the remainder is not packed by itself; once its done quantity is entered it goes into emptyPkg
+  assert.throws(() => runBtn(db, 'stock.picking', rec, 'Put in Pack', { package_id: emptyPkg }), /Enter the done quantities/);
+  db = write(db, 'stock.picking', rec, { move_ids: packed.move_ids.map((l) => ({ ...l, quantity: l.qty })) });
   db = runBtn(db, 'stock.picking', rec, 'Put in Pack', { package_id: emptyPkg }).db;
   const packed2 = read(db, 'stock.picking', rec);
   assert.equal(packed2.move_ids[1].result_package_id, emptyPkg);
@@ -272,6 +274,7 @@ test('SCENARIO: purchase receipt packed into two packages preserves PO received 
   // Pack 6 into package 1, then remaining 4 into package 2
   db = write(db, 'stock.picking', rec.id, { move_ids: [{ ...rec.move_ids[0], quantity: 6 }] });
   db = runBtn(db, 'stock.picking', rec.id, 'Put in Pack', {}).db;
+  db = write(db, 'stock.picking', rec.id, { move_ids: read(db, 'stock.picking', rec.id).move_ids.map((l) => ({ ...l, quantity: l.qty })) });
   db = runBtn(db, 'stock.picking', rec.id, 'Put in Pack', {}).db;
   const recPacked = read(db, 'stock.picking', rec.id);
   const pkg1 = recPacked.move_ids[0].result_package_id;

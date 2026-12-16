@@ -78,7 +78,8 @@ export function moveQuantStock(db, lines, sign) {
     const pkgId = l.package_id || null;
     if (pkgId) {
       const pkg = read(next, 'stock.quant.package', pkgId);
-      if (pkg && (pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
+      if (!pkg) throw new Error('The package does not exist');
+      if ((pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
     }
     const delta = sign * Number(l.qty || 0);
     if (delta >= 0 || pkgId) {
@@ -393,6 +394,8 @@ export const quantModels = {
       if (before && (['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k]) || (before.package_id || null) !== (q.package_id || null))) return 'Quant identity cannot change';
       if (q.package_id) {
         const pkg = read(db, 'stock.quant.package', q.package_id);
+        // An emptied quant may outlive its deleted package.
+        if (!pkg && (!before || (Number(q.quantity) || 0) > EPS)) return 'The package does not exist';
         if (pkg && (pkg.company_id ?? 1) !== (q.company_id ?? 1)) return 'Package must belong to the same company';
         if ((Number(q.quantity) || 0) > EPS) {
           const conflict = records(db, 'stock.quant').find(
