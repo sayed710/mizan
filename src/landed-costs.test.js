@@ -396,3 +396,44 @@ test('a client may validate landed costs, and the server refuses values, lines o
   // Receipt and landed cost validated offline and sent together.
   assert.equal(read(sync(rec.db, done), 'product', prod.id).cost, 15);
 });
+
+test('synced landed costs: each company keeps its own numbers, the typed date obeys the lock dates, and entries go to general journals only', () => {
+  const sync = (base, next) => applyDiff(base, diffDb(base, next), { isAdmin: false, author: 'Clerk' });
+  const c2 = create(seed(), 'res.company', { name: 'Company 2', currency_id: 1 });
+  const year = new Date().toISOString().slice(0, 4);
+  const mine = create(c2.db, 'stock.landed.cost', {});
+  const both = create(sync(c2.db, mine.db), 'stock.landed.cost', { company_id: c2.id });
+  const names = (db) => search(db, 'stock.landed.cost').map((r) => [r.company_id ?? 1, r.name]);
+  assert.deepEqual(names(applyDiff(sync(c2.db, mine.db), diffDb(sync(c2.db, mine.db), both.db), { isAdmin: true })), [[1, `LC/${year}/0001`], [c2.id, `LC/${year}/0001`]]);
+  // Two clients of one company that took the same number: the second gets the next one.
+  const other = create(c2.db, 'stock.landed.cost', { date: `${year}-01-05` });
+  const second = { ...other.db, records: { ...other.db.records, 'stock.landed.cost': other.db.records['stock.landed.cost'].map((r) => ({ ...r, id: r.id + 1 })) } };
+  assert.deepEqual(names(applyDiff(sync(c2.db, mine.db), diffDb(c2.db, second), { isAdmin: true })).map(([, n]) => n), [`LC/${year}/0001`, `LC/${year}/0002`]);
+
+  const sale = search(c2.db, 'account.journal').find((j) => j.type === 'sale');
+  assert.throws(() => write(mine.db, 'stock.landed.cost', mine.id, { journal_id: sale.id }), /general journal/);
+
+  const prod = create(seed(), 'product', { name: 'Dated LC', type: 'goods', cost: 10, cost_method: 'average', valuation: 'real_time', qty_available: 0 });
+  const rec = create(prod.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: prod.id, qty: 10, quantity: 10 }] });
+  const base = run(rec.db, 'stock.picking', rec.id, 'Validate');
+  const back = `${Number(year) - 1}-06-15`;
+  const lc = create(base, 'stock.landed.cost', { date: back, picking_ids: [rec.id], cost_lines: [{ name: 'Freight', amount: 50, split_method: 'equal' }] });
+  const done = run(lc.db, 'stock.landed.cost', lc.id, 'Validate');
+  assert.equal(read(sync(base, done), 'product', prod.id).cost, 15); // a late freight bill dated in an open period
+  const locked = write(base, 'res.company', search(base, 'res.company')[0].id, { hard_lock_date: `${Number(year) - 1}-12-31` });
+  assert.throws(() => applyDiff(locked, diffDb(base, done), { isAdmin: false, author: 'Clerk' }), /does not match/); // the server cannot book it on that date
+});
+
+test('a periodic receipt can be corrected below an older landed cost that kept no adjustment lines', () => {
+  const prod = create(seed(), 'product', { name: 'Old periodic', type: 'goods', cost: 10, cost_method: 'average', valuation: 'manual_periodic', qty_available: 0 });
+  const rec = create(prod.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: prod.id, qty: 10, quantity: 10 }] });
+  let db = run(rec.db, 'stock.picking', rec.id, 'Validate');
+  const landed = (amount) => create(db, 'stock.landed.cost', { picking_ids: [rec.id], cost_lines: [{ name: 'Freight', amount, split_method: 'equal' }] });
+  const old = landed(100);
+  db = run(old.db, 'stock.landed.cost', old.id, 'Validate');
+  db = { ...db, records: { ...db.records, 'stock.landed.cost': db.records['stock.landed.cost'].map(({ valuation_adjustment_lines: _l, ...r }) => r) } };
+  const fix = landed(-150);
+  assert.equal(read(run(fix.db, 'stock.landed.cost', fix.id, 'Validate'), 'stock.landed.cost', fix.id).state, 'done');
+  const tooMuch = landed(-250);
+  assert.throws(() => run(tooMuch.db, 'stock.landed.cost', tooMuch.id, 'Validate'), /negative/);
+});

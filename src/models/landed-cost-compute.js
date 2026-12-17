@@ -201,11 +201,21 @@ export function validateAdjustmentLines(lc, targets) {
   }
 }
 
+/** What a posted landed cost gave each target. Records posted before adjustment lines were kept are split again. */
+function postedAdjustments(db, lc) {
+  if (lc.valuation_adjustment_lines?.length) return lc.valuation_adjustment_lines;
+  try {
+    return buildValuationAdjustmentLines(db, lc).valuation_adjustment_lines;
+  } catch {
+    return []; // another of its receipts was returned since: its share is unknown, so it allows no larger reversal
+  }
+}
+
 function priorPeriodicLanded(db, group, currentLcId) {
   let total = 0;
   for (const other of db.records['stock.landed.cost'] ?? []) {
     if (other.id === currentLcId || other.state !== 'done' || (other.company_id ?? 1) !== (group.picking.company_id ?? 1)) continue;
-    for (const l of other.valuation_adjustment_lines ?? []) {
+    for (const l of postedAdjustments(db, other)) {
       if (l.picking_id === group.picking.id && l.product_id === group.product.id && (l.lot_id ?? null) === (group.lotId ?? null)) {
         total = round(total + (Number(l.additional_landed_cost) || 0));
       }

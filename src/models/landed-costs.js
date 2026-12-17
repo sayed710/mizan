@@ -100,6 +100,7 @@ function landedCostGuard(db, before, after) {
   if (after.journal_id) {
     const j = read(db, 'account.journal', after.journal_id);
     if (!j || (j.company_id && j.company_id !== compId)) return 'Select a journal belonging to this company';
+    if (before?.journal_id !== after.journal_id && (j.type !== 'general' || j.active === false)) return 'Select an active general journal belonging to this company';
   }
   for (const pid of selectedPickingIds(after)) {
     const p = read(db, 'stock.picking', pid);
@@ -221,7 +222,10 @@ export const landedCostModels = {
       account_move_ids: { type: 'many2many', relation: 'account.move', label: 'Journal Entries', widget: 'many2many_tags', readonly: true, hideWhen: (r) => !(r?.account_move_ids?.length) },
       source_warning: { type: 'text', label: 'Bill Source Warning', readonly: true, hideWhen: (r) => !r?.source_warning },
       date: { type: 'date', label: 'Date' },
-      journal_id: { type: 'many2one', relation: 'account.journal', label: 'Journal' },
+      journal_id: {
+        type: 'many2one', relation: 'account.journal', label: 'Journal',
+        domain: (j, r) => j.type === 'general' && j.active !== false && (!j.company_id || j.company_id === (r?.company_id ?? 1)),
+      },
       cost_lines: {
         type: 'one2many',
         label: 'Additional Costs',
