@@ -160,6 +160,19 @@ function transitSourceAllowed(db, p, src, dest) {
   return false;
 }
 
+const moved = (p) => (p.move_ids ?? []).map((l) => [l.product_id, l.lot_name || '', Number(p.state === 'done' ? l.qty : l.quantity ?? l.qty) || 0]);
+
+/** A receipt and its backorders take no more of a product (or of a named lot) out of transit than their delivery put there. */
+function exceedsDelivery(db, p) {
+  const orig = p.move_orig_picking_id && p.state !== 'cancel' ? read(db, 'stock.picking', p.move_orig_picking_id) : null;
+  if (orig?.state !== 'done') return false;
+  const taken = [p, ...(db.records['stock.picking'] ?? []).filter((x) => x.id !== p.id && x.move_orig_picking_id === orig.id && x.state === 'done')].flatMap(moved);
+  const delivered = moved(orig);
+  const sum = (rows, productId, lot) => rows.reduce((total, [id, name, qty]) => total + (id === productId && (!lot || name === lot) ? qty : 0), 0);
+  return moved(p).some(([productId, lot]) => sum(taken, productId) > sum(delivered, productId) + 1e-6
+    || (lot && sum(taken, productId, lot) > sum(delivered, productId, lot) + 1e-6));
+}
+
 /** Reject any transfer moving stock out of a transit location except its valid chain receipt, backorder, or return. */
 export function transitTransferError(db, picking) {
   const dest = picking.location_dest_id ? read(db, 'stock.location', picking.location_dest_id) : null;
@@ -169,5 +182,6 @@ export function transitTransferError(db, picking) {
   if (lineTransit) return 'Transit stock can only move through its receipt';
   if (!isTransit(db, picking.location_id)) return null;
   const src = read(db, 'stock.location', picking.location_id);
-  return transitSourceAllowed(db, picking, src, dest) ? null : 'Transit stock can only move through its receipt';
+  if (!transitSourceAllowed(db, picking, src, dest)) return 'Transit stock can only move through its receipt';
+  return exceedsDelivery(db, picking) ? 'A receipt cannot take more than its delivery sent' : null;
 }

@@ -410,6 +410,7 @@ export const routeModels = {
       if ((db.records['stock.route'] ?? []).some((x) => x.id !== r.id && x.supplied_wh_id === r.supplied_wh_id && x.supplier_wh_id === r.supplier_wh_id)) {
         return 'A resupply route already exists for these warehouses';
       }
+      if (r.active !== false && !(w.resupply_wh_ids ?? []).includes(s.id)) return 'Select this supplier under Resupply From on the warehouse first';
       return null;
     },
     list: ['name', 'active'],

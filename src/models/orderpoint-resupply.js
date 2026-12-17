@@ -106,7 +106,7 @@ export function resupplyOptions(db, orderpoint, { at = today() } = {}) {
   const op = typeof orderpoint === 'number' ? read(db, 'stock.warehouse.orderpoint', orderpoint) : orderpoint;
   const prod = op?.product_id ? read(db, 'product', op.product_id) : null;
   if (!op || !prod || !op.warehouse_id) return [];
-  const routeIds = [...new Set([prod.route_id, ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
+  const routeIds = [...new Set([op.route_id === 'resupply' ? op.resupply_route_id : null, prod.route_id, ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
   const toOrder = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
     ? Number(op.qty_to_order_manual)
     : computeQtyToOrder(db, op, at);

@@ -32,6 +32,7 @@ import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/b
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
+import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
   dropMissingStoredLinks,
@@ -1754,6 +1755,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       seen.records = records;
     }
   }
+  const transitError = changed.some(([model]) => model === 'stock.quant' || model === 'stock.picking') ? transitStockError(db, { ...db, records }) : null;
+  if (transitError) throw new Error(transitError);
   if (generatedMoves.size) {
     const generatedRecords = new Map((records['account.move'] ?? []).filter((move) => generatedMoves.has(move.id)).map((move) => [move.id, { ...move, system_generated: true }]));
     for (const [id, marked] of generatedRecords) {

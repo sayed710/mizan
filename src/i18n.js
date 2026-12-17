@@ -6028,6 +6028,8 @@ const ar = {
   'Supplied and supplier warehouses cannot be changed after creation': 'لا يمكن تغيير المستودع المُمدّ والمستودع المورّد بعد الإنشاء',
   'Select both supplied and supplier warehouses': 'اختر المستودع المُمدّ والمستودع المورّد معاً',
   'Supplied and supplier warehouses must be different': 'يجب أن يكون المستودع المُمدّ والمستودع المورّد مختلفين',
+  'A receipt cannot take more than its delivery sent': 'لا يمكن لإذن الاستلام أن يأخذ أكثر مما أرسله إذن تسليمه',
+  'Select this supplier under Resupply From on the warehouse first': 'اختر هذا المورد أولاً ضمن "الإمداد من" في المستودع',
   'A resupply route already exists for these warehouses': 'يوجد مسار إمداد بالفعل لهذين المستودعين',
   'Select an existing resupply route for this warehouse': 'اختر مسار إمداد موجوداً لهذا المستودع',
   'Resupply route must belong to this warehouse': 'يجب أن ينتمي مسار الإمداد إلى هذا المستودع',
