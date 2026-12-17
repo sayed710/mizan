@@ -129,15 +129,17 @@ export function applyPackageReservation(db, pickingId, beforeMoves, wholeSet) {
   const beforePlanned = plannedPackagesFromMoves(next, beforeMoves);
   const usedElsewhere = openTransfersUsedPackages(next, pickingId);
   const { idx, nextDest } = computeReservedContainers(next, picking, wholeSet);
+  const stillPlanned = new Set(plannedPackagesFromMoves(next, picking.move_ids ?? []));
+  // A container put around packages by hand stays: only the links a reservation made (to the container they are in) follow it.
+  const byHand = (pkg) => Boolean(pkg?.package_dest_id) && stillPlanned.has(pkg.id) && pkg.package_dest_id !== pkg.parent_package_id;
   for (const id of beforePlanned) {
-    if (!nextDest.has(id) && !usedElsewhere.has(id) && idx.byId.get(id)?.package_dest_id) {
-      next = write(next, 'stock.quant.package', id, { package_dest_id: null });
-    }
+    const pkg = idx.byId.get(id);
+    if (!pkg?.package_dest_id || nextDest.has(id) || usedElsewhere.has(id) || byHand(pkg)) continue;
+    next = write(next, 'stock.quant.package', id, { package_dest_id: null });
   }
   for (const [id, destId] of nextDest.entries()) {
-    if (read(next, 'stock.quant.package', id)?.package_dest_id !== destId) {
-      next = write(next, 'stock.quant.package', id, { package_dest_id: destId });
-    }
+    const pkg = idx.byId.get(id);
+    if (pkg?.package_dest_id !== destId && !byHand(pkg)) next = write(next, 'stock.quant.package', id, { package_dest_id: destId });
   }
   return next;
 }
@@ -350,6 +352,8 @@ export function removeFromPackage(db, picking, packageId) {
   if (['done', 'cancel'].includes(picking.state)) throw new Error('Cannot pack a done or cancelled transfer');
   if (!packageId) throw new Error('Select a package to remove');
   const scopeIds = new Set(plannedPackagesFromMoves(db, picking.move_ids ?? []));
+  if (!scopeIds.has(packageId)) throw new Error('Select a package of this transfer');
+  const usedElsewhere = openTransfersUsedPackages(db, picking.id);
   const moves = picking.move_ids ?? [];
   const places = childLocationIds(db, picking.location_id ?? defaultStockLocationId(db, company));
   const taken = new Map();
@@ -367,9 +371,9 @@ export function removeFromPackage(db, picking, packageId) {
     nextMoves.push({ ...l, result_package_id: null });
   }
   let next = write(db, 'stock.picking', picking.id, { move_ids: nextMoves });
-  if (read(next, 'stock.quant.package', packageId)?.package_dest_id) next = write(next, 'stock.quant.package', packageId, { package_dest_id: null });
-  for (const p of next.records['stock.quant.package'] ?? []) {
-    if (p.package_dest_id === packageId) next = write(next, 'stock.quant.package', p.id, { package_dest_id: null });
+  for (const id of scopeIds) {
+    const dest = read(next, 'stock.quant.package', id)?.package_dest_id;
+    if (dest && (id === packageId || dest === packageId) && !usedElsewhere.has(id)) next = write(next, 'stock.quant.package', id, { package_dest_id: null });
   }
   return freeUnusedContainers(next, scopeIds);
 }

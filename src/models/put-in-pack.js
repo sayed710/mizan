@@ -9,6 +9,7 @@ import {
 } from './package-ops.js';
 
 const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
+const MAX_SPLIT_PACKAGES = 1000;
 const isEntered = (l) => l.quantity != null && l.quantity !== '';
 const hasExplicitDone = (l) => isEntered(l) && Number(l.quantity) > 1e-8;
 
@@ -65,10 +66,11 @@ function packIntoContainer(db, picking, { package_type_id = null, package_id = n
 function splitLineByPackageSize(db, line, { anyExplicit, package_size, package_id, company, package_type_id, restLine }) {
   const demand = Number(line.qty) || 0;
   const packQty = anyExplicit ? (Number(line.quantity) || 0) : demand;
-  const size = Number(package_size);
+  const size = roundQty(package_size);
   if (!(size > 0) || size > packQty + 1e-8) {
     throw new Error('Package size must be greater than zero and not exceed the initial quantity.');
   }
+  if (!package_id && packQty / size > MAX_SPLIT_PACKAGES) throw new Error('This package size makes more than 1,000 packages. Choose a larger one.');
   let next = db;
   const out = [];
   if (package_id) {

@@ -5839,6 +5839,8 @@ const ar = {
   'Cannot delete a package that contains stock': 'لا يمكن حذف طرد يحتوي على مخزون',
   'Cannot delete a package that contains other packages': 'لا يمكن حذف طرد يحتوي على طرود أخرى',
   'A package cannot be placed inside one of its own contained packages': 'لا يمكن وضع طرد داخل أحد الطرود المحتواة فيه',
+  'This package size makes more than 1,000 packages. Choose a larger one.': 'حجم الطرد هذا ينتج أكثر من 1,000 طرد. اختر حجماً أكبر.',
+  'Select a package of this transfer': 'اختر طرداً من هذا التحويل',
   'Shipping Volume (m³)': 'حجم الشحن (م³)', 'Volume (m³)': 'الحجم (م³)',
   'Package History': 'سجل الطرود',
   'Package Name': 'اسم الطرد',

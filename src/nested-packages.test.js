@@ -6,7 +6,7 @@ import { models, readOnlyForApps, writableModelsForApps } from './models/index.j
 import { seed } from './seed.js';
 import { createCompany } from './models/company.js';
 import { createOrderTransfers, ensureMainWarehouse } from './models/warehouse.js';
-import { returnPicking } from './models/picking.js';
+import { returnPicking, reservePicking } from './models/picking.js';
 import { applyInventory } from './models/quant.js';
 import { lineDestination } from './models/putaway.js';
 import { deliverySlip, pickingOperations } from './models/stock-print.js';
@@ -408,4 +408,60 @@ test('a package taken out of its container prints alone on the slip, and a waiti
   }).db;
   db = run(db, 'stock.quant.package', cont.id, 'Move', { location_dest_id: e.locB });
   assert.equal(read(db, 'stock.quant.package', other.id).location_id, e.locB);
+});
+
+/** X 6 in IN1 and Y 4 in IN2, received at Stock. */
+function twoPackages(e) {
+  const a = create(e.db, 'stock.quant.package', { name: 'IN1' });
+  const b = create(a.db, 'stock.quant.package', { name: 'IN2' });
+  const rec = create(b.db, 'stock.picking', {
+    picking_type: 'incoming', state: 'ready', location_dest_id: e.locA,
+    move_ids: [{ product_id: e.prodX, qty: 6, result_package_id: a.id }, { product_id: e.prodY, qty: 4, result_package_id: b.id }],
+  });
+  return { db: validate(rec.db, rec.id), a: a.id, b: b.id };
+}
+const out = (db, e, move_ids) => create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', location_id: e.locA, move_ids });
+const destOf = (db, id) => read(db, 'stock.quant.package', id).package_dest_id ?? null;
+
+test('checking availability again keeps a container made with Put in Pack', () => {
+  const e = env();
+  const { db: stocked, a, b } = twoPackages(e);
+  const o = out(stocked, e, [{ product_id: e.prodX, qty: 6 }, { product_id: e.prodY, qty: 4 }]);
+  let db = reservePicking(o.db, read(o.db, 'stock.picking', o.id));
+  db = run(db, 'stock.picking', o.id, 'Put in Pack', {});
+  const box = destOf(db, a);
+  assert.ok(box && destOf(db, b) === box);
+  db = reservePicking(db, read(db, 'stock.picking', o.id));
+  assert.deepEqual([destOf(db, a), destOf(db, b)], [box, box]);
+  db = validate(db, o.id);
+  assert.equal(read(db, 'stock.quant.package', a).parent_package_id, box);
+});
+
+test('Remove from Package refuses a package of another transfer and keeps its links', () => {
+  const e = env();
+  const { db: stocked, a, b } = twoPackages(e);
+  const first = out(stocked, e, [{ product_id: e.prodX, qty: 6 }]);
+  let db = run(reservePicking(first.db, read(first.db, 'stock.picking', first.id)), 'stock.picking', first.id, 'Put in Pack', {});
+  const second = out(db, e, [{ product_id: e.prodY, qty: 4 }]);
+  db = run(reservePicking(second.db, read(second.db, 'stock.picking', second.id)), 'stock.picking', second.id, 'Put in Pack', {});
+  assert.throws(() => run(db, 'stock.picking', second.id, 'Remove from Package', { package_id: a }), /Select a package of this transfer/);
+  const kept = destOf(db, a);
+  db = run(db, 'stock.picking', second.id, 'Remove from Package', { package_id: b });
+  assert.ok(kept && destOf(db, a) === kept);
+});
+
+test('a package size too small to count or making too many packages is refused', () => {
+  const e = env();
+  const rec = create(e.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_dest_id: e.locA, move_ids: [{ product_id: e.prodX, qty: 10 }] });
+  const pack = (package_size) => run(rec.db, 'stock.picking', rec.id, 'Put in Pack', { package_size });
+  assert.throws(() => pack(1e-7), /greater than zero/);
+  assert.throws(() => pack(0.001), /more than 1,000 packages/);
+});
+
+test('goods taken out of a package are not printed under it on the slip', () => {
+  const e = env();
+  const { db: stocked } = twoPackages(e);
+  const o = out(stocked, e, [{ product_id: e.prodX, qty: 2 }]);
+  const db = validate(reservePicking(o.db, read(o.db, 'stock.picking', o.id)), o.id);
+  assert.deepEqual(deliverySlip(db, read(db, 'stock.picking', o.id)).packages, ['']);
 });

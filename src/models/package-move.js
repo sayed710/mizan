@@ -94,7 +94,7 @@ export function movePackageTree(db, pkg, locationDestId, assertAccess, validateP
 
 /** Resolve { outerName, innerName } for print/slip grouping, isolated by `package_history_ids` on done transfers. */
 export function resolvePrintPackageNames(db, picking, line) {
-  const pkgId = line.result_package_id || line.package_id || null;
+  const pkgId = line.result_package_id ?? null;
   if (!pkgId) return { outerName: '', innerName: '' };
   if (picking.state === 'done' && (picking.package_history_ids ?? []).length > 0) {
     const byId = new Map(picking.package_history_ids.map((h) => [h.package_id, h]));
