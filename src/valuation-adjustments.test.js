@@ -60,6 +60,7 @@ for (const [method, steps] of [
     // MEASURED H7: a receipt that came before the cost change no longer moves the stock value.
     const account = stockAccount(db, read(db, 'product', p.id), 'valuation', 1);
     const before = [stock(db, p.id), read(db, 'product', p.id).cost, accountBalance(db, account)];
+    assert.equal(accountBalance(db, account), steps.at(-1));
     db = adjust(db, first.id, p.id, 500);
     assert.deepEqual([stock(db, p.id), read(db, 'product', p.id).cost, accountBalance(db, account)], before);
     assert.equal(receiptValue(db, read(db, 'stock.picking', first.id), p.id).value, 500);
