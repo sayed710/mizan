@@ -10,6 +10,7 @@ import {
   orderpointRoute,
   resolvedRulePlan,
 } from './orderpoint-forecast.js';
+import { effectiveResupplyRoute } from './orderpoint-resupply.js';
 
 export const hasManualQty = (op) => op?.qty_to_order_manual != null
   && op.qty_to_order_manual !== ''
@@ -46,13 +47,17 @@ function replenishLocations(db, companyId) {
   return byLoc;
 }
 
-/** Notice summarizing purchase/manufacturing orders created or updated by a replenishment action. */
+/** Notice summarizing purchase/manufacturing orders and resupply transfers created or updated by a replenishment action. */
 export function replenishmentOrderNotice(before, after) {
   const links = [];
-  for (const model of ['purchase.order', 'mrp.production']) {
+  for (const model of ['purchase.order', 'mrp.production', 'stock.picking']) {
     const prevById = new Map((before?.records?.[model] ?? []).map((r) => [r.id, r]));
     for (const rec of after?.records?.[model] ?? []) {
-      if (prevById.get(rec.id) !== rec) {
+      if (model === 'stock.picking') {
+        if (!prevById.has(rec.id) && !rec.move_orig_picking_id) {
+          links.push({ label: rec.name || `${model} #${rec.id}`, href: `#/open/${model}/${rec.id}` });
+        }
+      } else if (prevById.get(rec.id) !== rec) {
         links.push({ label: rec.name || `${model} #${rec.id}`, href: `#/open/${model}/${rec.id}` });
       }
     }
@@ -97,7 +102,9 @@ function findMissingAutoRules(db, companyId, at) {
   for (const [locId, wh] of locWh) {
     for (const p of storableProducts) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
-      const route = defaultRuleRoute(p, bomProducts.has(p.id));
+      const route = effectiveResupplyRoute(db, { warehouse_id: wh.id, route_id: null }, p)
+        ? null
+        : defaultRuleRoute(p, bomProducts.has(p.id));
       const cand = autoRuleCandidate(p, locId, wh, companyId, route);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);
@@ -119,9 +126,14 @@ export function orderpointWarnings(r, db, at = today()) {
   const companyId = r.company_id ?? 1;
   const route = orderpointRoute(r, prod);
   const toOrder = effectiveToOrder(db, r, at);
-  const hasWay = route === 'manufacture'
-    ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
-    : Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
+  const resupplyRoute = effectiveResupplyRoute(db, r, prod);
+  const hasWay = resupplyRoute
+    ? true
+    : r.route_id === 'resupply'
+      ? false
+      : route === 'manufacture'
+        ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
+        : Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
   if (!hasWay) {
     warnings.push({ key: 'missing_way', message: 'Your product is missing a way to be replenished (Route, Vendor, Bill of Materials).' });
   }

@@ -8,6 +8,7 @@ import { lineToStockQty } from './uom.js';
 import { checkLotPermission, checkTrackedLine } from './logistics.js';
 import { transferQuants } from './quant.js';
 import { effectivePickingType, externalLocationId, mainWarehouse, nextPickingName } from './stock-location.js';
+import { resupplyChain, resupplyWarehouseError, syncWarehouseResupplyRoutes } from './resupply.js';
 import { applyPackageReservation } from './package-ops.js';
 
 export { mainWarehouse };
@@ -80,21 +81,29 @@ function checkLines(db, lines) {
   }
 }
 
+/** Ordered location path for a warehouse's incoming or outgoing steps ending/starting at `endpointId`. */
+export function warehouseStepPath(db, wh, type, endpointId = null) {
+  const company = wh.company_id ?? 1;
+  let path;
+  if (type === 'incoming') {
+    const start = endpointId ?? external(db, 'Vendors', company);
+    path = [start, ...(wh.reception_steps === 'one_step' ? [] : [wh.wh_input_stock_loc_id]),
+      ...(wh.reception_steps === 'three_steps' ? [wh.wh_qc_stock_loc_id] : []), wh.lot_stock_id];
+  } else if (type === 'outgoing') {
+    const end = endpointId ?? external(db, 'Customers', company);
+    path = [wh.lot_stock_id, ...(wh.delivery_steps === 'pick_pack_ship' ? [wh.wh_pack_stock_loc_id] : []),
+      ...(wh.delivery_steps === 'ship_only' ? [] : [wh.wh_output_stock_loc_id]), end];
+  } else throw new Error('Select a receipt or delivery route');
+  if (path.some((id) => !id)) throw new Error('Initialize the warehouse and external locations first');
+  return path;
+}
+
 /** Ordered location-to-location picking specs for an initialized warehouse. */
 export function planTransfers(db, warehouseId, type, lines) {
   const wh = warehouse(db, warehouseId);
   if (wh.active === false) throw new Error('This warehouse is archived');
   checkLines(db, lines);
-  let path;
-  const company = wh.company_id ?? 1;
-  if (type === 'incoming') {
-    path = [external(db, 'Vendors', company), ...(wh.reception_steps === 'one_step' ? [] : [wh.wh_input_stock_loc_id]),
-      ...(wh.reception_steps === 'three_steps' ? [wh.wh_qc_stock_loc_id] : []), wh.lot_stock_id];
-  } else if (type === 'outgoing') {
-    path = [wh.lot_stock_id, ...(wh.delivery_steps === 'pick_pack_ship' ? [wh.wh_pack_stock_loc_id] : []),
-      ...(wh.delivery_steps === 'ship_only' ? [] : [wh.wh_output_stock_loc_id]), external(db, 'Customers', company)];
-  } else throw new Error('Select a receipt or delivery route');
-  if (path.some((id) => !id)) throw new Error('Initialize the warehouse and external locations first');
+  const path = warehouseStepPath(db, wh, type);
   return path.slice(1).map((location_dest_id, i) => ({
     warehouse_id: wh.id, location_id: path[i], location_dest_id,
     picking_type: type === 'incoming' && i === 0 ? 'incoming' : type === 'outgoing' && i === path.length - 2 ? 'outgoing' : 'internal',
@@ -107,7 +116,7 @@ function ensureExternalLocations(db, company) {
     : create(next, 'stock.location', { name, usage: EXTERNAL_USAGE[name], company_id: company }).db, db);
 }
 
-function createChain(db, specs, vals, predecessor = null) {
+export function createChain(db, specs, vals, predecessor = null) {
   let next = db;
   let previous = predecessor;
   for (const spec of specs) {
@@ -254,7 +263,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,
-      move_orig_picking_id: r.move_orig_picking_id ?? null });
+      move_orig_picking_id: r.move_orig_picking_id ?? null, ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) });
     // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
     // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
     // date it had: its step's Scheduled Date when that step holds it, else the backorder's date. A step staff rescheduled
@@ -265,25 +274,24 @@ export function validateWarehousePicking(db, picking, options = {}) {
       const move_ids = releasePlaces(bo.move_ids).map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
       const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
       return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
-        picking_type: p.picking_type, move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
+        picking_type: p.picking_type, ...(p.picking_type_id ? { picking_type_id: p.picking_type_id } : {}),
+        move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
         ...(p.manual_scheduled_date ? { manual_scheduled_date: p.manual_scheduled_date } : {}) };
     });
     next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
-      carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1 }, bo.id);
+      carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1,
+      ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) }, bo.id);
   }
   return ['incoming', 'internal'].includes(r.picking_type) ? reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, done)) : next;
 }
 
-/** Create a ready internal resupply; validation moves location stock but never company stock. */
+/** Create a linked internal resupply chain; validation moves location stock but never company stock. */
 export function resupplyTransfer(db, fromWarehouseId, toWarehouseId, lines) {
   if (fromWarehouseId === toWarehouseId) throw new Error('Select two different warehouses');
   checkLines(db, lines);
   const next = ensureWarehouseLocations(ensureWarehouseLocations(db, fromWarehouseId), toWarehouseId);
   if (warehouse(next, fromWarehouseId).active === false || warehouse(next, toWarehouseId).active === false) throw new Error('This warehouse is archived');
-  return createChain(next, [{ warehouse_id: fromWarehouseId, picking_type: 'internal',
-    location_id: warehouse(next, fromWarehouseId).lot_stock_id, location_dest_id: warehouse(next, toWarehouseId).lot_stock_id,
-    move_ids: lines.map((l) => ({ ...l })),
-  }], { origin: 'Inter-warehouse resupply' });
+  return resupplyChain(next, { fromWarehouseId, toWarehouseId, lines, origin: 'Inter-warehouse resupply' });
 }
 
 /** Sum located stock in all internal warehouse locations and their descendants. */
@@ -308,15 +316,33 @@ export const warehouseModels = {
       partner_id: relation('res.partner', 'Address'),
       reception_steps: { type: 'selection', label: 'Incoming Shipments', options: [['one_step', 'Receive in one step'], ['two_steps', 'Receive then stock'], ['three_steps', 'Receive, quality, then stock']] },
       delivery_steps: { type: 'selection', label: 'Outgoing Shipments', options: [['ship_only', 'Deliver in one step'], ['pick_ship', 'Pick then ship'], ['pick_pack_ship', 'Pick, pack, then ship']] },
+      resupply_wh_ids: {
+        type: 'many2many', relation: 'stock.warehouse', label: 'Resupply From', widget: 'many2many_tags',
+        domain: (w, r) => w.id !== r?.id && w.active !== false && (w.company_id ?? 1) === (r?.company_id ?? 1),
+        hideWhen: (r, db) => (db.records['stock.warehouse'] ?? []).filter((w) => w.active !== false && (w.company_id ?? 1) === (r?.company_id ?? 1)).length <= 1,
+      },
       ...Object.fromEntries(locations.map(([field, label]) => [field, { ...relation('stock.location', label), readonly: true }])),
       active: { type: 'boolean', label: 'Active' },
     },
-    defaults: () => ({ reception_steps: 'one_step', delivery_steps: 'ship_only', active: true }),
-    guard: (db, before, r) => typeof r.code !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(r.code) ? 'Use a short warehouse code (1–10 letters, digits, hyphens or underscores)'
+    defaults: () => ({ reception_steps: 'one_step', delivery_steps: 'ship_only', resupply_wh_ids: [], active: true }),
+    prepareCreate: (db, vals) => (
+      Array.isArray(vals?.resupply_wh_ids)
+        ? { db, vals: { ...vals, resupply_wh_ids: [...new Set(vals.resupply_wh_ids)] } }
+        : undefined
+    ),
+    finalizeWrite: (_db, vals) => (
+      Array.isArray(vals.resupply_wh_ids)
+        ? { ...vals, resupply_wh_ids: [...new Set(vals.resupply_wh_ids)] }
+        : vals
+    ),
+    guard: (db, before, r) => (typeof r.code !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(r.code) ? 'Use a short warehouse code (1–10 letters, digits, hyphens or underscores)'
       : warehouses(db).some((w) => w.id !== r.id && w.code.toUpperCase() === r.code.toUpperCase()) ? 'Warehouse code must be unique'
-        : !['one_step', 'two_steps', 'three_steps'].includes(r.reception_steps) || !['ship_only', 'pick_ship', 'pick_pack_ship'].includes(r.delivery_steps) ? 'Select valid warehouse steps' : null,
+        : !['one_step', 'two_steps', 'three_steps'].includes(r.reception_steps) || !['ship_only', 'pick_ship', 'pick_pack_ship'].includes(r.delivery_steps) ? 'Select valid warehouse steps'
+          : resupplyWarehouseError(db, r, before)),
+    onCreate: (db, after) => syncWarehouseResupplyRoutes(db, after),
+    onWrite: (db, after, before) => syncWarehouseResupplyRoutes(db, after, before),
     list: ['name', 'code', 'partner_id', 'reception_steps', 'delivery_steps', 'active'],
-    form: { title: 'name', groups: [['code', 'partner_id', 'active'], ['reception_steps', 'delivery_steps'], locations.map(([field]) => field)],
+    form: { title: 'name', groups: [['code', 'partner_id', 'active'], ['reception_steps', 'delivery_steps', 'resupply_wh_ids'], locations.map(([field]) => field)],
       buttons: [
         { label: 'Initialize Locations', primary: true, run: (db, r) => ({ db: ensureWarehouseLocations(db, r.id) }) },
         {
@@ -336,7 +362,8 @@ export const warehouseModels = {
     const base = salesModels['stock.picking'];
     return { ...base, fields: { ...base.fields, warehouse_id: relation('stock.warehouse', 'Warehouse'),
       warehouse_route: { type: 'boolean', label: 'Warehouse Route', readonly: true, hidden: true },
-      move_orig_picking_id: { ...relation('stock.picking', 'Preceding Transfer'), readonly: true } },
+      move_orig_picking_id: { ...relation('stock.picking', 'Preceding Transfer'), readonly: true },
+      orderpoint_id: { ...relation('stock.warehouse.orderpoint', 'Reordering Rule'), readonly: true } },
     // A later step acts only once the step before it is done; buttons without run (state writes) stay as they are, and
     // Cancel stays available on a waiting step as in Odoo.
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
