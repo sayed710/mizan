@@ -279,23 +279,24 @@ test('the rule opens the page on its warehouse, the product on the first one', (
   assert.equal(models.product.form.smart.find((s) => s.label === 'Forecasted').target({ id }), `inventory/forecast?product_id=${id}`);
 });
 
-test('20,000 moves make a chart in under 100 ms', () => {
+test('the time of the chart grows with the number of moves, not with its square', () => {
   const { db: base, w1 } = twoWarehouses();
   const p = goods(base);
-  const pickings = Array.from({ length: 20000 }, (_, i) => ({ id: i + 1, name: `P${i}`, company_id: 1, picking_type: i % 2 ? 'outgoing' : 'incoming', state: i % 4 < 2 ? 'done' : 'waiting',
-    date_done: at(-(i % 80)), scheduled_date: at(i % 80), ...(i % 2 ? { location_id: w1.lot_stock_id } : { location_dest_id: w1.lot_stock_id }), move_ids: [{ product_id: p.id, qty: 1 }] }));
-  const db = { ...p.db, records: { ...p.db.records, 'stock.picking': pickings } };
-  forecastSeries(db, p.id, { warehouseId: w1.id });
-  // The best of five on a fresh database each: one run alone also measures what else the machine is doing.
-  let ms = Infinity;
-  for (let i = 0; i < 5; i += 1) {
-    const fresh = { ...db, records: { ...db.records } };
-    const t0 = performance.now();
-    const series = forecastSeries(fresh, p.id, { warehouseId: w1.id });
-    ms = Math.min(ms, performance.now() - t0);
-    assert.equal(series.at(-1).qty, 0);
-  }
-  assert.ok(ms < 100, `took ${ms.toFixed(0)} ms`);
+  // The best of five on a fresh database each, compared with a tenth of the moves: a limit in milliseconds would measure how busy the machine is.
+  const best = (count) => {
+    const pickings = Array.from({ length: count }, (_, i) => ({ id: i + 1, name: `P${i}`, company_id: 1, picking_type: i % 2 ? 'outgoing' : 'incoming', state: i % 4 < 2 ? 'done' : 'waiting',
+      date_done: at(-(i % 80)), scheduled_date: at(i % 80), ...(i % 2 ? { location_id: w1.lot_stock_id } : { location_dest_id: w1.lot_stock_id }), move_ids: [{ product_id: p.id, qty: 1 }] }));
+    return Math.min(...Array.from({ length: 5 }, () => {
+      const fresh = { ...p.db, records: { ...p.db.records, 'stock.picking': pickings } };
+      const t0 = performance.now();
+      assert.equal(forecastSeries(fresh, p.id, { warehouseId: w1.id }).at(-1).qty, 0);
+      return performance.now() - t0;
+    }));
+  };
+  best(2000);
+  const [small, large] = [best(2000), best(20000)];
+  // Ten times the moves take about ten times as long; a pass over all moves for each move would take a hundred.
+  assert.ok(large < 40 * small, `2,000 moves: ${small.toFixed(1)} ms, 20,000 moves: ${large.toFixed(1)} ms`);
 });
 
 test('the page shows the warehouse of its address, reserves from a row, and exports no button', async () => {
