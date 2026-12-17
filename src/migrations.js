@@ -16,7 +16,7 @@ import { migrateAppointments } from './models/appointments.js';
 import { analyticLinesForMove } from './models/analyticplus.js';
 import { migrateDocumentTags } from './models/signplus.js';
 import { migrateWorkorderTimes } from './models/workorder.js';
-import { ensureQuants } from './models/quant.js';
+import { ensureQuants, nextQuantInventoryDate } from './models/quant.js';
 import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
@@ -3142,6 +3142,13 @@ MIGRATIONS.push({ version: 114, name: 'operation-type-auto-confirm', up: (db) =>
   const types = db.records?.['stock.picking.type'];
   if (!types?.some((type) => type.batch_auto_confirm == null)) return db;
   return { ...db, records: { ...db.records, 'stock.picking.type': types.map((type) => ({ ...type, batch_auto_confirm: type.batch_auto_confirm ?? true })) } };
+} });
+
+// Stock lines saved before counts were scheduled get their next count date once; a computed date would always move on.
+MIGRATIONS.push({ version: 115, name: 'stock-line-count-date', up: (db) => {
+  const quants = db.records?.['stock.quant'];
+  if (!quants?.some((q) => !q.inventory_date)) return db;
+  return { ...db, records: { ...db.records, 'stock.quant': quants.map((q) => (q.inventory_date ? q : { ...q, inventory_date: nextQuantInventoryDate(db, q.location_id, q.company_id) })) } };
 } });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

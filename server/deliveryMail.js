@@ -21,7 +21,7 @@ function trackingUrl(db, picking) {
 }
 
 /** The delivery slip as a PDF table, in the customer's language. */
-function slipSpec(db, picking, company, lang) {
+export function slipSpec(db, picking, company, lang) {
   const tr = (label) => translate(label, lang);
   const slip = deliverySlip(db, picking);
   const qty = (value, uom) => `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 3 })} ${uom ? tr(uom) : ''}`.trim();
@@ -32,7 +32,8 @@ function slipSpec(db, picking, company, lang) {
   ]);
   const remaining = slip.remaining.length ? [
     { kind: 'section', cells: [tr('Remaining quantities not yet delivered:'), '', ''] },
-    ...slip.remaining.map((r) => ({ cells: slip.showLot ? [r.product, '', qty(r.qty, r.uom)] : [r.product, qty(r.qty, r.uom), ''] })),
+    // The other columns are headed Ordered (or Lot) and Delivered, so what is left stands beside the product.
+    ...slip.remaining.map((r) => ({ cells: [`${r.product}: ${qty(r.qty, r.uom)}`, '', ''] })),
   ] : [];
   const contact = slip.contact?.partner;
   return {

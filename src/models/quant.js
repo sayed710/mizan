@@ -270,7 +270,7 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
           updatedLocs.add(q.location_id);
         }
         next = clearInventory(next, [q.id]);
-        next = write(next, 'stock.quant', q.id, { inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
+        next = write(next, 'stock.quant', q.id, { last_count_date: date, inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
         if (difference > 0) found.push(q);
       }
       return found.length ? reserveArrivals(next, companyOf(db), found) : next;
@@ -418,11 +418,8 @@ export const quantModels = {
       inventory_count_diff: { type: 'float', label: 'Difference', readonly: true, hidden: true },
       is_outdated: { type: 'boolean', label: 'Quantity has been moved since last count', hidden: true, compute: (q) => isOutdated(q) },
       accounting_date: { type: 'date', label: 'Accounting Date', optional: 'hide', help: ACCOUNTING_DATE_HELP },
-      inventory_date: {
-        type: 'date',
-        label: 'Scheduled Count Date',
-        valueFallback: (r, db) => (db && r?.location_id ? nextQuantInventoryDate(db, r.location_id, r.company_id ?? companyOf(db)) : null),
-      },
+      inventory_date: { type: 'date', label: 'Scheduled Count Date' },
+      last_count_date: { type: 'date', label: 'Last Count Date', readonly: true },
       user_id: relation('hr.employee', 'Counter'),
       inventory_quantity_set: { type: 'boolean', label: 'Count Set', readonly: true },
       stock_revision: { type: 'integer', label: 'On Hand', readonly: true, hidden: true },
@@ -464,6 +461,7 @@ export const quantModels = {
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';
       if (q.inventory_quantity != null && (typeof q.inventory_quantity !== 'number' || !Number.isFinite(q.inventory_quantity) || q.inventory_quantity < 0)) return 'Counted quantity must be a nonnegative number';
       if (q.inventory_date && !validDate(q.inventory_date)) return 'Enter a valid count date';
+      if (q.last_count_date && !validDate(q.last_count_date)) return 'Enter a valid count date';
       if (q.accounting_date && !validDate(q.accounting_date)) return 'Enter a valid accounting date';
       if (q.inventory_quantity_set) {
         if (q.inventory_quantity == null) return 'Enter a counted quantity';
@@ -510,7 +508,7 @@ export const quantModels = {
       { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date']], buttons: [
+    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
       // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
       { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
         run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },

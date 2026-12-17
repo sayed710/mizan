@@ -649,6 +649,13 @@ const completedWithDoneQuantity = (vals, before) => {
 
 const companyPolicy = (db, id) => read(db, 'res.company', id ?? getActiveCompany() ?? 1)?.picking_policy || 'direct';
 
+/** Without storage locations a transfer shows only a place that is not its operation type's usual one. */
+function hidesUsualPlace(db, r, field) {
+  if (inventoryFeature(db, 'group_stock_multi_locations')) return false;
+  const type = effectivePickingType(db, r ?? {});
+  return !r?.[field] || (type != null && r[field] === type[field === 'location_id' ? 'default_location_src_id' : 'default_location_dest_id']);
+}
+
 export const salesModels = {
   'stock.picking': {
     label: 'Transfers',
@@ -662,8 +669,8 @@ export const salesModels = {
       sale_id: { type: 'many2one', relation: 'sale.order', label: 'Sales Order', readonly: true },
       purchase_id: { type: 'many2one', relation: 'purchase.order', label: 'Purchase Order', readonly: true },
       carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Carrier' },
-      location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (_, db) => !inventoryFeature(db, 'group_stock_multi_locations') },
-      location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (_, db) => !inventoryFeature(db, 'group_stock_multi_locations') },
+      location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => hidesUsualPlace(db, r, 'location_id') },
+      location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => hidesUsualPlace(db, r, 'location_dest_id') },
       carrier_tracking_ref: { type: 'char', label: 'Tracking Reference' },
       delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
