@@ -2882,6 +2882,7 @@ const ar = {
   'Snooze Reason': 'سبب التأجيل', 'Snooze Info': 'معلومات التأجيل',
   'Snooze for': 'تأجيل لمدة', '1 Day': 'يوم واحد', '1 Week': 'أسبوع واحد', '1 Month': 'شهر واحد',
   Unsnooze: 'إلغاء التأجيل',
+  'The snooze end date must be after today.': 'يجب أن يكون تاريخ انتهاء التأجيل بعد اليوم.',
   'You can not create a snoozed orderpoint that is not manually triggered.': 'لا يمكنك إنشاء نقطة طلب مؤجلة ما لم تكن مشغَّلة يدوياً.',
   "You can only snooze manual orderpoints. You should rather archive 'auto-trigger' orderpoints if you do not want them to be triggered.": 'يمكنك تأجيل نقاط الطلب اليدوية فقط. يُفضّل أرشفة نقاط الطلب ذات التشغيل التلقائي إذا كنت لا تريد تشغيلها.',
   'Replenishment Info': 'معلومات إعادة التزويد',

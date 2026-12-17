@@ -97,6 +97,7 @@ export function snoozeOrderpoint(db, ids, options = '1_day', at = today()) {
   const endDate = isObj && validDate(options.snoozed_until)
     ? options.snoozed_until
     : computeSnoozeEndDate(duration, at);
+  if (!(endDate > at)) throw new Error('The snooze end date must be after today.');
   const reason = isObj ? String(options.reason ?? '') : '';
   return ids.reduce(
     (d, id) => write(d, 'stock.warehouse.orderpoint', id, { snoozed_until: endDate, snooze_reason: reason }),

@@ -8,8 +8,8 @@ import {
   computeOrderpointInfo,
   coverageTone,
   saveOrderpointInfo,
+  selectOrderpointVendor,
 } from '../models/orderpoint-info.js';
-import { write } from '../orm.js';
 import { models } from '../models/index.js';
 import { display, formatDate } from '../ui.jsx';
 
@@ -211,7 +211,7 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
   const selectVendor = async (supplierId) => {
     setError(null);
     try {
-      const res = await commit(write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }), { quiet: true });
+      const res = await commit(selectOrderpointVendor(db, ruleId, supplierId, at), { quiet: true });
       if (res?.ok === false) setError(res.error);
     } catch (e) { setError(t(e.message)); }
   };

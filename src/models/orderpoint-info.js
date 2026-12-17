@@ -8,7 +8,9 @@ import {
   resolvedRulePlan,
 } from './orderpoint-forecast.js';
 import { computeDailyDemand, effectiveBasedOn } from './orderpoint-demand.js';
-import { usableSuppliers } from './routes.js';
+import { effectiveToOrder } from './orderpoint-auto.js';
+import { supplierMinQty, usableSuppliers } from './routes.js';
+import { stockUomId } from './uom.js';
 
 export function roundHalfUp(x) {
   if (!Number.isFinite(x)) return 0;
@@ -131,6 +133,18 @@ export function applySuggestionChange(state, patch = {}, { switchedDemand = fals
     return { ...next, min, max };
   }
   return next;
+}
+
+/** Set the rule's vendor. As in Odoo, a manual rule ordering less than that vendor's minimum is raised to it. */
+export function selectOrderpointVendor(db, ruleId, supplierId, at = today()) {
+  const next = write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId });
+  const op = read(next, 'stock.warehouse.orderpoint', ruleId);
+  if (op.trigger !== 'manual') return next;
+  const prod = read(next, 'product', op.product_id);
+  const min = supplierMinQty(next, prod, read(next, 'product.supplierinfo', supplierId), stockUomId(next, prod));
+  return effectiveToOrder(next, op, at) < min
+    ? write(next, 'stock.warehouse.orderpoint', ruleId, { qty_to_order_manual: min })
+    : next;
 }
 
 export function saveOrderpointInfo(db, ruleId, { min, max, basedOn, factor, demand }) {

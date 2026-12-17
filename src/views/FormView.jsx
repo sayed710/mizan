@@ -711,7 +711,11 @@ export function FormView({ leaf, id, base, params }) {
       const res = b.run(getDb(), finalRec, answers);
       const deleted = Boolean(res?.db && !read(res.db, model, finalId));
       if (deleted && res?.notice && !res?.go) setPendingNotice(base, res.notice);
-      if (res?.db) commit(res.db);
+      if (res?.db) {
+        const saving = commit(res.db);
+        // The list must not announce an order that the server refused.
+        if (deleted) saving.then((r) => { if (!r.ok) setPendingNotice(base, null); });
+      }
       if (!deleted) noteUnsent(finalId);
       if (res?.infoRuleId != null) { setInfoRuleId(res.infoRuleId); return; }
       if (res?.message) alert(res.message);
@@ -743,9 +747,9 @@ export function FormView({ leaf, id, base, params }) {
         { defaults: leaf?.defaults ?? {} },
       );
       const deleted = Boolean(res?.db && !read(res.db, model, savedId));
-      if (deleted && res?.notice && !res?.go) setPendingNotice(base, res.notice);
       const saved = await commit(res.db, { quiet: true });
       if (!saved.ok) throw new Error(saved.error || 'Could not save changes');
+      if (deleted && res?.notice && !res?.go) setPendingNotice(base, res.notice);
 
       if (!deleted && shouldEmail && (!res?.emailIds || res.emailIds.includes(savedId))) {
         if (live) {

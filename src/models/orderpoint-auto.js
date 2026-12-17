@@ -3,6 +3,7 @@ import { create, read, unlink } from '../orm.js';
 import { today } from './common.js';
 import {
   computeQtyToOrder,
+  defaultRuleRoute,
   effectiveSupplierForRule,
   getForecast,
   getForecastIndex,
@@ -96,7 +97,7 @@ function findMissingAutoRules(db, companyId, at) {
   for (const [locId, wh] of locWh) {
     for (const p of storableProducts) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
-      const route = p.route === 'mto_make' || bomProducts.has(p.id) ? 'manufacture' : 'buy';
+      const route = defaultRuleRoute(p, bomProducts.has(p.id));
       const cand = autoRuleCandidate(p, locId, wh, companyId, route);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);

@@ -216,6 +216,10 @@ export function getForecastAtHorizon(db, op, horizonDate) {
 }
 
 /** Whether a reordering rule manufactures or buys: its own route, else the product's. */
+/** Route of a new rule: the product's own buy or manufacture choice first, then its bill of materials. */
+export const defaultRuleRoute = (product, hasBom) =>
+  (product?.route === 'mto_make' || (hasBom && product?.route !== 'mto_buy') ? 'manufacture' : 'buy');
+
 export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
 
 export const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
