@@ -1,5 +1,5 @@
 // Transfer corrections and lifecycle helpers: Split, editable Return, Exchange, Deadline/Is Late, Responsible.
-import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
+import { create, getActiveCompany, read, setActiveCompany, write } from '../orm.js';
 import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
 import { effectivePickingType } from './stock-location.js';
@@ -30,45 +30,53 @@ function withTransferAccess(db, picking, fn) {
   }
 }
 
-const splitMovedLine = (l, qty) => {
-  const {
-    quantity: _q, auto_qty: _a, lot_name: _ln, lot_id: _li, package_id: _p,
-    result_package_id: _rp, location_id: _sl, location_dest_id: _dl, expiration_date: _ed, ...base
-  } = l;
-  return { ...base, qty, quantity: null };
-};
+/** The part of a line that moves keeps the lot, package and place it asked for or held; a part of a package is loose. */
+const splitMovedLine = ({ auto_qty: _a, result_package_id: pack, ...l }, qty) => ({
+  ...l, qty, quantity: null, ...(pack && qty >= (Number(l.qty) || 0) - EPS ? { result_package_id: pack } : {}),
+});
 
-function waitingSuccessors(db, pickingId) {
-  const out = [];
-  let prev = pickingId;
-  const seen = new Set([pickingId]);
-  for (;;) {
-    const p = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === prev && x.state === 'waiting');
-    if (!p || seen.has(p.id)) return out;
-    seen.add(p.id);
-    out.push(p);
-    prev = p.id;
-  }
+const sameDemand = (a, b) => a.product_id === b.product_id && (a.so_line ?? null) === (b.so_line ?? null) && (a.po_line ?? null) === (b.po_line ?? null);
+
+/** Divide a later step's lines: the moved quantities come first from lines of the same lot, then from lines without one. */
+export function splitStepMoves(stepMoves, movedLines) {
+  const taken = stepMoves.map(() => 0);
+  const left = movedLines.map((want) => {
+    let qty = Number(want.qty) || 0;
+    const fits = want.lot_name ? [(m) => m.lot_name === want.lot_name, (m) => !m.lot_name] : [() => true];
+    for (const fit of fits) {
+      for (const [i, m] of stepMoves.entries()) {
+        if (!sameDemand(m, want) || !fit(m)) continue;
+        const part = Math.min((Number(m.qty) || 0) - taken[i], qty);
+        taken[i] += part;
+        qty -= part;
+      }
+    }
+    return { ...want, qty };
+  }).filter((l) => l.qty > EPS);
+  const part = (m, qty) => (qty >= (Number(m.qty) || 0) - EPS ? m : { ...m, qty, quantity: null });
+  return {
+    left,
+    stepMoved: stepMoves.flatMap((m, i) => (taken[i] > EPS ? [part(m, taken[i])] : [])),
+    stepKept: stepMoves.flatMap((m, i) => ((Number(m.qty) || 0) - taken[i] > EPS ? [part(m, (Number(m.qty) || 0) - taken[i])] : [])),
+  };
 }
 
-const stepKey = (m) => `${m.product_id}|${m.so_line ?? ''}|${m.po_line ?? ''}`;
-
-function splitStepMoves(stepMoves, movedLines) {
-  const needed = movedLines.map((m) => ({ key: stepKey(m), qty: Number(m.qty) || 0 }));
-  const taken = stepMoves.map(() => 0);
-  for (const want of needed) {
-    for (const [i, m] of stepMoves.entries()) {
-      const free = (Number(m.qty) || 0) - taken[i];
-      if (want.qty <= EPS || free <= EPS || stepKey(m) !== want.key) continue;
-      const part = Math.min(free, want.qty);
-      taken[i] += part;
-      want.qty -= part;
-    }
+/** Divide the transfers waiting for `fromId` like it was: what moved to `toId` is brought on by steps of its own. */
+export function splitNextSteps(db, fromId, toId, moved, seen = new Set([fromId])) {
+  const steps = (db.records['stock.picking'] ?? []).filter((p) => p.move_orig_picking_id === fromId && p.id !== toId && p.state === 'waiting' && !seen.has(p.id)).sort((a, b) => b.id - a.id);
+  let next = db;
+  let want = moved;
+  for (const step of steps) {
+    seen.add(step.id);
+    const { stepMoved, stepKept, left } = splitStepMoves(step.move_ids ?? [], want);
+    want = left;
+    if (!stepMoved.length) continue;
+    if (!stepKept.length) { next = write(next, 'stock.picking', step.id, { move_orig_picking_id: toId }); continue; }
+    next = write(next, 'stock.picking', step.id, { move_ids: stepKept });
+    const copy = create(next, 'stock.picking', splitCopyVals(step, stepMoved, { move_orig_picking_id: toId, state: 'waiting' }));
+    next = splitNextSteps(copy.db, step.id, copy.id, stepMoved, seen);
   }
-  return {
-    stepMoved: stepMoves.flatMap((m, i) => (taken[i] > EPS ? [{ ...m, qty: taken[i] }] : [])),
-    stepKept: stepMoves.flatMap((m, i) => ((Number(m.qty) || 0) - taken[i] > EPS ? [{ ...m, qty: (Number(m.qty) || 0) - taken[i] }] : [])),
-  };
+  return next;
 }
 
 function splitCopyVals(src, move_ids, extra = {}) {
@@ -76,7 +84,7 @@ function splitCopyVals(src, move_ids, extra = {}) {
   return {
     company_id: src.company_id ?? 1, picking_type: src.picking_type,
     ...opt('picking_type_id'), ...opt('warehouse_id'), ...opt('move_type'), ...opt('priority'),
-    ...opt('manual_scheduled_date'), ...opt('date_deadline'), ...opt('orderpoint_id'),
+    ...opt('manual_scheduled_date'), ...opt('date_deadline'), ...opt('orderpoint_id'), ...opt('repair_id'),
     ...(src.warehouse_route ? { warehouse_route: true } : {}),
     partner_id: src.partner_id ?? null, origin: src.origin ?? '', scheduled_date: src.scheduled_date ?? today(),
     sale_id: src.sale_id ?? null, purchase_id: src.purchase_id ?? null, carrier_id: src.carrier_id ?? null,
@@ -95,9 +103,10 @@ function validateSplitInputs(picking, lines) {
   for (const l of lines) {
     const done = doneOf(l), rem = (Number(l.qty) || 0) - done;
     if (done > EPS) {
-      const { auto_qty, ...keptLine } = l;
+      const { auto_qty, result_package_id: pack, ...keptLine } = l;
       const keepAuto = partlyHeld(l) && done > (Number(auto_qty) || 0) + EPS;
-      kept.push({ ...keptLine, qty: done, quantity: typedDone(l) ? done : null, ...(keepAuto ? { auto_qty } : {}) });
+      kept.push({ ...keptLine, qty: done, quantity: typedDone(l) ? done : null, ...(keepAuto ? { auto_qty } : {}),
+        ...(pack && (rem <= EPS || pack !== l.package_id) ? { result_package_id: pack } : {}) });
     }
     if (rem > EPS) moved.push(splitMovedLine(l, rem));
   }
@@ -110,7 +119,6 @@ export function splitPicking(db, picking) {
     if (!['waiting', 'ready'].includes(r.state)) throw new Error('Split is only available on waiting or ready transfers');
     const lines = r.move_ids ?? [];
     const { kept, moved, doneOf } = validateSplitInputs(r, lines);
-    const suffix = waitingSuccessors(db, r.id);
     const needReserveKept = r.state === 'waiting' || lines.some((l) => partlyHeld(l) && doneOf(l) > (Number(l.auto_qty) || 0) + EPS);
     let next = write(db, 'stock.picking', r.id, { move_ids: kept });
     const keptRec = read(next, 'stock.picking', r.id);
@@ -127,16 +135,7 @@ export function splitPicking(db, picking) {
       ? reservePicking(splitRes.db, created)
       : write(splitRes.db, 'stock.picking', created.id, { state: 'waiting' });
 
-    let prevId = created.id;
-    for (const step of suffix) {
-      const { stepMoved, stepKept } = splitStepMoves(step.move_ids ?? [], moved);
-      if (!stepMoved.length) break;
-      next = write(next, 'stock.picking', step.id, { move_ids: stepKept });
-      const stepRes = create(next, 'stock.picking', splitCopyVals(step, stepMoved, { move_orig_picking_id: prevId, state: 'waiting' }));
-      next = stepRes.db;
-      prevId = stepRes.id;
-    }
-    return next;
+    return splitNextSteps(next, r.id, created.id, moved);
   });
 }
 
@@ -174,7 +173,7 @@ export function propagateSaleDeadlines(db, order, before, sent = null) {
   const deadline = saleDeadline(order);
   if ((deadline ?? null) === (saleDeadline(before) ?? null)) return db;
   const pickings = (db.records['stock.picking'] ?? []).filter((p) => (
-    p.sale_id === order.id && OPEN.includes(p.state) && !p.return_of && !p.exchange_of && !sent?.has(p.id)
+    p.sale_id === order.id && p.picking_type !== 'dropship' && OPEN.includes(p.state) && !p.return_of && !p.exchange_of && !sent?.has(p.id)
   ));
   return pickings.reduce((acc, p) => write(acc, 'stock.picking', p.id, { date_deadline: deadline }), db);
 }
@@ -182,7 +181,7 @@ export function propagateSaleDeadlines(db, order, before, sent = null) {
 /** Propagate planned date changes on a confirmed purchase order to open receipts. */
 export function propagatePurchaseDeadlines(db, order, before, sent = null, { moveScheduled = false } = {}) {
   if (!before || before.state !== 'purchase' || order.state !== 'purchase') return db;
-  const plannedChanged = Boolean(order.date_planned && order.date_planned !== before.date_planned);
+  const plannedChanged = (order.date_planned || null) !== (before.date_planned || null);
   const linesChanged = !plannedChanged && JSON.stringify((order.order_line ?? []).map((l) => l.date_planned ?? null))
     !== JSON.stringify((before.order_line ?? []).map((l) => l.date_planned ?? null));
   if (!plannedChanged && !linesChanged) return db;
@@ -191,8 +190,8 @@ export function propagatePurchaseDeadlines(db, order, before, sent = null, { mov
     && (!p.sale_id || p.picking_type === 'dropship') && !sent?.has(p.id)
   ));
   return pickings.reduce((acc, p) => {
-    const date_deadline = plannedChanged ? order.date_planned : purchaseLineDeadline(acc, order, p);
-    const patch = plannedChanged && moveScheduled
+    const date_deadline = plannedChanged && order.date_planned ? order.date_planned : purchaseLineDeadline(acc, order, p);
+    const patch = plannedChanged && order.date_planned && moveScheduled
       ? { date_deadline, scheduled_date: order.date_planned, move_ids: (p.move_ids ?? []).map((m) => (m.date ? { ...m, date: order.date_planned } : m)) }
       : { date_deadline };
     return write(acc, 'stock.picking', p.id, patch);
@@ -201,7 +200,7 @@ export function propagatePurchaseDeadlines(db, order, before, sent = null, { mov
 
 function exchangeLinkError(db, r) {
   const back = read(db, 'stock.picking', r.exchange_of);
-  if (!back || (back.company_id ?? 1) !== (r.company_id ?? 1) || r.picking_type !== 'outgoing' || r.return_of || !isReturnOfDelivery(db, back)) {
+  if (!back || !['ready', 'done'].includes(back.state) || (back.company_id ?? 1) !== (r.company_id ?? 1) || r.picking_type !== 'outgoing' || r.return_of || !isReturnOfDelivery(db, back)) {
     return 'Exchange is only available on a return of a delivery';
   }
   return hasLiveExchange(db, back, r.id) ? 'This return already has an exchange' : null;

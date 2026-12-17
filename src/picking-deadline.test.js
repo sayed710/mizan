@@ -150,3 +150,29 @@ test('Backorders keep deadline; hand-made, returns, and exchanges have none; Is 
   assert.ok(isLateField.badge);
   assert.equal(typeof isLateField.compute, 'function');
 });
+
+test('a promised date moves deliveries only: an open dropship follows its purchase order', () => {
+  let db = ensureMainWarehouse(seed());
+  const vendor = search(db, 'res.partner').find((p) => p.id === 2);
+  const prod = create(db, 'product', { name: 'Dropped', type: 'goods', route: 'dropship', vendor_id: vendor.id, cost: 5, list_price: 10, qty_available: 0 });
+  const so = create(prod.db, 'sale.order', { partner_id: 1, order_line: [{ product_id: prod.id, qty: 2, price_unit: 10, tax: 0 }] });
+  db = run(so.db, 'sale.order', so.id, 'Confirm');
+  const po = search(db, 'purchase.order').at(-1);
+  if (po.state !== 'purchase') db = run(db, 'purchase.order', po.id, 'Confirm Order');
+  const drop = search(db, 'stock.picking').find((p) => p.picking_type === 'dropship' && p.sale_id === so.id);
+  db = write(db, 'sale.order', so.id, { commitment_date: addDays(today(), 30) });
+  assert.equal(read(db, 'stock.picking', drop.id).date_deadline ?? null, drop.date_deadline ?? null);
+});
+
+test('clearing the planned date of an order gives its receipt the date of the lines again', () => {
+  const db0 = ensureMainWarehouse(seed());
+  const line = addDays(today(), 5);
+  const po = create(db0, 'purchase.order', { partner_id: 2, order_line: [{ product_id: goods(db0).id, qty: 2, price_unit: 10, tax: 0, date_planned: line }] });
+  let db = run(po.db, 'purchase.order', po.id, 'Confirm Order');
+  const rec = search(db, 'stock.picking').find((p) => p.purchase_id === po.id);
+  db = write(db, 'purchase.order', po.id, { date_planned: addDays(today(), 20) });
+  const before = db;
+  db = write(db, 'purchase.order', po.id, { date_planned: null });
+  assert.equal(read(db, 'stock.picking', rec.id).date_deadline, line);
+  assert.equal(read(sync(before, db), 'stock.picking', rec.id).date_deadline, line);
+});

@@ -7,6 +7,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { setActor } from './models/actor.js';
 import { createCompany, ensureMainCompany } from './models/company.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
+import { addToWave } from './models/wave.js';
 import { returnPicking } from './models/picking.js';
 import { valuationReport } from './models/valuation.js';
 import { addDays, today } from './models/common.js';
@@ -443,4 +444,109 @@ test('Multi-company, user of another company, nonexistent transfer, and applyDif
   assert.throws(() => sync(db, patchPick(ex.id, { exchange_of: null })), /Exchange link cannot be changed/);
   assert.throws(() => sync(db, patchPick(ex.id, { backorder_id: c2Del.id })), /Backorder link cannot be changed/);
   assert.throws(() => sync(db, patchPick(ex.id, { date_deadline: addDays(today(), 5) })), /Deadline/);
+});
+
+test('a split keeps the lot, shelf and package the moved part asked for, and a part of a package is loose', () => {
+  let db = ensureMainWarehouse(seed());
+  const stock = search(db, 'stock.warehouse').find((w) => w.code === 'WH').lot_stock_id;
+  const shelf = create(db, 'stock.location', { name: 'Shelf S', parent_id: stock, usage: 'internal' });
+  const p = stockProduct(shelf.db, { name: 'Two lots', qty: 0, tracking: 'lot' });
+  const rec = create(p.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [
+    { product_id: p.id, qty: 5, quantity: 5, lot_name: 'A' }, { product_id: p.id, qty: 5, quantity: 5, lot_name: 'B', location_dest_id: shelf.id }] });
+  db = run(rec.db, 'stock.picking', rec.id, 'Validate');
+  const del = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: p.id, qty: 4, lot_name: 'B', location_id: shelf.id }] });
+  db = run(del.db, 'stock.picking', del.id, 'Mark as Todo');
+  db = write(db, 'stock.picking', del.id, { move_ids: read(db, 'stock.picking', del.id).move_ids.map((m) => ({ ...m, quantity: 1 })) });
+  db = run(db, 'stock.picking', del.id, 'Split');
+  const rest = search(db, 'stock.picking').find((x) => x.backorder_id === del.id);
+  assert.equal(rest.state, 'ready');
+  assert.deepEqual(rest.move_ids.map((m) => [m.qty, m.lot_name, m.location_id]), [[3, 'B', shelf.id]]);
+});
+
+test('splitting a step divides every transfer that waits for it, lot by lot', () => {
+  let db = ensureMainWarehouse(seed());
+  const p = stockProduct(db, { name: 'Branches', qty: 10 });
+  const wh = search(p.db, 'stock.warehouse').find((w) => w.code === 'WH');
+  db = write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  const so = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: p.id, qty: 5, price_unit: 10, tax: 0 }] });
+  db = run(so.db, 'sale.order', so.id, 'Confirm');
+  const pick = search(db, 'stock.picking').find((x) => x.sale_id === so.id && x.picking_type === 'internal');
+  const ship = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === pick.id);
+  const typed = (id, quantity) => write(db, 'stock.picking', id, { move_ids: read(db, 'stock.picking', id).move_ids.map((m) => ({ ...m, quantity })) });
+  db = run(typed(ship.id, 2), 'stock.picking', ship.id, 'Split'); // ships 2 and 3 now wait for the pick of 5
+  const before = db;
+  db = run(typed(pick.id, 1), 'stock.picking', pick.id, 'Split'); // picks 1 and 4
+  const pick2 = search(db, 'stock.picking').find((x) => x.backorder_id === pick.id);
+  const waitingFor = (id) => search(db, 'stock.picking').filter((x) => x.move_orig_picking_id === id).flatMap((x) => x.move_ids.map((m) => m.qty)).reduce((s, q) => s + q, 0);
+  assert.deepEqual([waitingFor(pick.id), waitingFor(pick2.id)], [1, 4]);
+  assert.ok(search(db, 'stock.picking').every((x) => x.move_ids.length));
+  db = sync(before, db);
+  db = sync(db, run(db, 'stock.picking', pick.id, 'Validate'));
+  db = typed(pick2.id, 1); // one of its four is picked, the rest is a backorder
+  db = sync(db, run(db, 'stock.picking', pick2.id, 'Validate', undefined, { backorder: true }));
+  const pick3 = search(db, 'stock.picking').find((x) => x.backorder_id === pick2.id);
+  assert.deepEqual([waitingFor(pick3.id), pick3.move_ids[0].qty], [3, 3]);
+  db = run(db, 'stock.picking', pick3.id, 'Validate');
+  for (const x of search(db, 'stock.picking').filter((y) => y.sale_id === so.id && y.picking_type === 'outgoing')) db = run(db, 'stock.picking', x.id, 'Validate');
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 5);
+});
+
+test('a later step with lines per lot gives the split the same lot', () => {
+  const p = stockProduct(ensureMainWarehouse(seed()), { name: 'Step lots', qty: 0, tracking: 'lot' });
+  const lots = [{ product_id: p.id, qty: 2, quantity: 2, lot_name: 'A' }, { product_id: p.id, qty: 2, quantity: 2, lot_name: 'B' }];
+  const rec = create(p.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: lots });
+  let db = run(rec.db, 'stock.picking', rec.id, 'Validate');
+  const bare = lots.map(({ quantity: _q, ...l }) => l);
+  const first = create(db, 'stock.picking', { picking_type: 'internal', state: 'draft', move_ids: bare });
+  const second = create(first.db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', move_orig_picking_id: first.id, move_ids: bare });
+  db = run(second.db, 'stock.picking', first.id, 'Mark as Todo');
+  db = write(db, 'stock.picking', first.id, { move_ids: read(db, 'stock.picking', first.id).move_ids.map((m) => ({ ...m, quantity: m.lot_name === 'A' ? 2 : 0 })) });
+  db = run(db, 'stock.picking', first.id, 'Split');
+  const copy = search(db, 'stock.picking').find((x) => x.backorder_id === first.id);
+  const next = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === copy.id);
+  assert.deepEqual(read(db, 'stock.picking', second.id).move_ids.map((m) => [m.lot_name, m.qty]), [['A', 2]]);
+  assert.deepEqual(next.move_ids.map((m) => [m.lot_name, m.qty]), [['B', 2]]);
+});
+
+test('a draft return has no exchange, whoever sends it', () => {
+  const p = stockProduct(seed(), { qty: 5 });
+  const del = create(p.db, 'stock.picking', { picking_type: 'outgoing', state: 'ready', move_ids: [{ product_id: p.id, qty: 2 }] });
+  const out = press(run(del.db, 'stock.picking', del.id, 'Validate'), 'stock.picking', del.id, 'Return');
+  const ret = Number(out.go.split('/').at(-1));
+  assert.throws(() => create(out.db, 'stock.picking', { picking_type: 'outgoing', exchange_of: ret, state: 'draft', move_ids: [{ product_id: p.id, qty: 1 }] }), /only available on a return of a delivery/);
+});
+
+test('a pick validated short without a backorder cancels the waiting delivery that gets nothing', () => {
+  const p = stockProduct(ensureMainWarehouse(seed()), { name: 'Short', qty: 10 });
+  const wh = search(p.db, 'stock.warehouse').find((w) => w.code === 'WH');
+  let db = write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  const so = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: p.id, qty: 5, price_unit: 10, tax: 0 }] });
+  db = run(so.db, 'sale.order', so.id, 'Confirm');
+  const typed = (id, quantity) => write(db, 'stock.picking', id, { move_ids: read(db, 'stock.picking', id).move_ids.map((m) => ({ ...m, quantity })) });
+  const pick = search(db, 'stock.picking').find((x) => x.sale_id === so.id && x.picking_type === 'internal');
+  const ship = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === pick.id);
+  db = run(typed(ship.id, 2), 'stock.picking', ship.id, 'Split');
+  db = run(typed(pick.id, 2), 'stock.picking', pick.id, 'Validate', undefined, { backorder: false });
+  const ships = search(db, 'stock.picking').filter((x) => x.move_orig_picking_id === pick.id).sort((a, b) => a.id - b.id);
+  assert.deepEqual(ships.map((x) => [x.state, x.move_ids[0].qty]), [['ready', 2], ['cancel', 3]]);
+});
+
+test('a wave that takes one line of a pick moves every delivery part waiting for that line', () => {
+  let db = ensureMainWarehouse(seed());
+  db = { ...db, settings: { ...db.settings, group_stock_picking_wave: true, group_stock_picking_batch: true } };
+  const a = stockProduct(db, { name: 'Wave A' });
+  const b = stockProduct(a.db, { name: 'Wave B' });
+  const wh = search(b.db, 'stock.warehouse').find((w) => w.code === 'WH');
+  db = write(b.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  const so = create(db, 'sale.order', { partner_id: 1, order_line: [a, b].map((p) => ({ product_id: p.id, qty: 5, price_unit: 10, tax: 0 })) });
+  db = run(so.db, 'sale.order', so.id, 'Confirm');
+  const pick = search(db, 'stock.picking').find((x) => x.sale_id === so.id && x.picking_type === 'internal');
+  const ship = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === pick.id);
+  db = write(db, 'stock.picking', ship.id, { move_ids: ship.move_ids.map((m) => ({ ...m, quantity: 2 })) });
+  db = run(db, 'stock.picking', ship.id, 'Split');
+  db = addToWave(db, [{ picking_id: pick.id, index: 0 }]).db;
+  const waved = search(db, 'stock.picking').find((x) => x.picking_type === 'internal' && x.id !== pick.id && x.move_ids.some((m) => m.product_id === a.id));
+  const total = (id) => search(db, 'stock.picking').filter((x) => x.move_orig_picking_id === id).flatMap((x) => x.move_ids)
+    .reduce((sums, m) => ({ ...sums, [m.product_id]: (sums[m.product_id] ?? 0) + m.qty }), {});
+  assert.deepEqual([total(waved.id), total(pick.id)], [{ [a.id]: 5 }, { [b.id]: 5 }]);
 });
