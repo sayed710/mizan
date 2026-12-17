@@ -41,10 +41,53 @@ const LockDates = view(() => import('./views/LockDates.jsx'), 'LockDates');
 // Routes: #/                          home
 //         #/<app>/<menu>?view=v&rel=   action (kanban | list | graph | pivot | calendar)
 //         #/<app>/<menu>/<id|new>      form
-function parseHash() {
-  const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
+function parseHash(hash = location.hash) {
+  const [path, query = ''] = String(hash ?? '').replace(/^#\/?/, '').split('?');
   const [app, menu, id] = path.split('/').filter(Boolean);
   return { app, menu, id, query, params: new URLSearchParams(query) };
+}
+
+function remapIdList(raw, map) {
+  let changed = false;
+  const remapped = String(raw).split(',').map((part) => {
+    const trimmed = part.trim();
+    const mapped = map[Number(trimmed)] ?? map[trimmed];
+    if (mapped != null && String(mapped) !== trimmed) {
+      changed = true;
+      return String(mapped);
+    }
+    return trimmed;
+  });
+  return changed ? remapped.join(',') : null;
+}
+
+/** Return the updated hash when `mizan:remapped` changes an ID in the current route, or null. */
+export function remapHash(hash, detail) {
+  const { app: appId, menu, id, query, params } = parseHash(hash);
+  const model = (appId === 'print' || appId === 'preview' || appId === 'labels')
+    ? menu
+    : apps.find((a) => a.id === appId) && findLeaf(apps.find((a) => a.id === appId), menu)?.model;
+  const map = model && detail?.[model];
+  if (!map) return null;
+  if (appId === 'labels') {
+    const rawIds = params.get('ids');
+    const nextIds = rawIds ? remapIdList(rawIds, map) : null;
+    if (nextIds == null) return null;
+    params.set('ids', nextIds);
+    const nextQuery = [...params.entries()]
+      .map(([k, v]) => `${encodeURIComponent(k)}=${k === 'ids' ? v.split(',').map(encodeURIComponent).join(',') : encodeURIComponent(v)}`)
+      .join('&');
+    return `#/labels/${menu}?${nextQuery}`;
+  }
+  if (!id) return null;
+  let nextId = null;
+  if (appId === 'print' && id.includes(',')) {
+    nextId = remapIdList(id, map);
+  } else {
+    const moved = map[Number(id)] ?? map[id];
+    if (moved != null) nextId = String(moved);
+  }
+  return nextId != null ? `#/${appId}/${menu}/${nextId}${query ? `?${query}` : ''}` : null;
 }
 
 const PAGES = { analysis: AnalysisPage, dashboard: Dashboard, settings: Settings, pos: Pos, discuss: Discuss, report: Reports, barcode: Barcode, shopfloor: ShopFloor, overview: Overview, website: Website, appstore: AppStore, kiosk: Kiosk, surveytake: SurveyTake, surveyresults: SurveyResults, studio: Studio, kitchen: Kitchen, captable: CapTable, knowledge: Knowledge, spreadsheet: Spreadsheet, bankReconcile: BankReconcile, lockDates: LockDates };
@@ -60,32 +103,10 @@ export function App() {
 
   useEffect(() => {
     const follow = (e) => {
-      const { app: appId, menu, id, query } = parseHash();
-      const model = (appId === 'print' || appId === 'preview') ? menu : apps.find((a) => a.id === appId) && findLeaf(apps.find((a) => a.id === appId), menu)?.model;
-      const map = model && e.detail?.[model];
-      if (!map || !id) return;
-      let nextId = null;
-      if (appId === 'print' && id.includes(',')) {
-        let changed = false;
-        const remappedIds = id.split(',').map((part) => {
-          const trimmed = part.trim();
-          const mapped = map[Number(trimmed)] ?? map[trimmed];
-          if (mapped != null && String(mapped) !== trimmed) {
-            changed = true;
-            return String(mapped);
-          }
-          return trimmed;
-        });
-        if (changed) nextId = remappedIds.join(',');
-      } else {
-        const moved = map[Number(id)] ?? map[id];
-        if (moved != null) nextId = String(moved);
-      }
-      if (nextId != null) {
-        const next = `#/${appId}/${menu}/${nextId}${query ? `?${query}` : ''}`;
-        if (typeof location.replace === 'function') location.replace(next);
-        else location.hash = next;
-      }
+      const next = remapHash(location.hash, e.detail);
+      if (!next) return;
+      if (typeof location.replace === 'function') location.replace(next);
+      else location.hash = next;
     };
     window.addEventListener('mizan:remapped', follow);
     return () => window.removeEventListener('mizan:remapped', follow);

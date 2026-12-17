@@ -17,6 +17,80 @@ import { effectiveResupplyRoute } from './orderpoint-resupply.js';
 
 export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
 const PLAN_CACHE = new WeakMap();
+const INDEX_CACHE = new WeakMap();
+
+const pushToMap = (map, key, val) => {
+  let arr = map.get(key);
+  if (!arr) { arr = []; map.set(key, arr); }
+  arr.push(val);
+};
+
+function indexPickings(recs, pickingsByProduct) {
+  for (const p of recs['stock.picking'] ?? []) {
+    if (!['waiting', 'ready'].includes(p.state)) continue;
+    const seen = new Set();
+    for (const m of p.move_ids ?? []) {
+      if (!m.product_id || seen.has(m.product_id)) continue;
+      seen.add(m.product_id);
+      pushToMap(pickingsByProduct, m.product_id, p);
+    }
+  }
+}
+
+function indexMosAndPos(db, recs, maps) {
+  for (const mo of recs['mrp.production'] ?? []) {
+    if (mo.state === 'draft' && mo.product_id) pushToMap(maps.draftMoByProduct, mo.product_id, mo);
+    if (!['confirmed', 'progress'].includes(mo.state)) continue;
+    if (mo.product_id) pushToMap(maps.moMadeByProduct, mo.product_id, mo);
+    const seen = new Set();
+    for (const m of componentMoves(db, mo)) {
+      if (m.product_id && !seen.has(m.product_id)) { seen.add(m.product_id); pushToMap(maps.moUsedByProduct, m.product_id, mo); }
+    }
+  }
+  for (const po of recs['purchase.order'] ?? []) {
+    if (!IN_PROGRESS_PO_STATES.includes(po.state) || po.dropship_partner_id) continue;
+    const seen = new Set();
+    for (const l of po.order_line ?? []) {
+      if (l.display_type || !l.product_id || seen.has(l.product_id)) continue;
+      seen.add(l.product_id);
+      pushToMap(maps.draftPoByProduct, l.product_id, po);
+    }
+  }
+}
+
+function buildDbIndex(db) {
+  const recs = db.records;
+  const locUsage = new Map();
+  for (const l of recs['stock.location'] ?? []) locUsage.set(l.id, l.usage);
+  const quantsByProduct = new Map();
+  for (const q of recs['stock.quant'] ?? []) pushToMap(quantsByProduct, q.product_id, q);
+  const pickingsByProduct = new Map();
+  indexPickings(recs, pickingsByProduct);
+  const maps = { moMadeByProduct: new Map(), moUsedByProduct: new Map(), draftMoByProduct: new Map(), draftPoByProduct: new Map() };
+  indexMosAndPos(db, recs, maps);
+  const supplierByProduct = new Map();
+  for (const s of recs['product.supplierinfo'] ?? []) pushToMap(supplierByProduct, s.product_id, s);
+  const opById = new Map();
+  for (const op of recs['stock.warehouse.orderpoint'] ?? []) opById.set(op.id, op);
+  return {
+    locUsage, quantsByProduct, pickingsByProduct, ...maps,
+    supplierByProduct, opById, childLocs: new Map(),
+  };
+}
+
+export function getForecastIndex(db) {
+  if (!db?.records) return null;
+  let idx = INDEX_CACHE.get(db.records);
+  if (!idx) { idx = buildDbIndex(db); INDEX_CACHE.set(db.records, idx); }
+  return idx;
+}
+
+const indexedChildIds = (db, locId, idx) => {
+  if (!idx) return childLocationIds(db, locId);
+  let set = idx.childLocs.get(locId);
+  if (!set) { set = childLocationIds(db, locId); idx.childLocs.set(locId, set); }
+  return set;
+};
 
 export function companyHorizonDays(db, companyId = 1) {
   const company = read(db, 'res.company', companyId ?? 1);
@@ -38,14 +112,13 @@ export { childLocationIds };
  */
 export function getOnHand(db, op, { fresh = false } = {}) {
   const companyId = op.company_id ?? 1;
-  const childIds = childLocationIds(db, op.location_id);
-  const locs = db.records['stock.location'] ?? [];
+  const idx = getForecastIndex(db);
+  const childIds = indexedChildIds(db, op.location_id, idx);
   const internalLocs = new Set(
-    [...childIds].filter((id) => locs.find((l) => l.id === id)?.usage === 'internal'),
+    [...childIds].filter((id) => (idx ? idx.locUsage.get(id) : (db.records['stock.location'] ?? []).find((l) => l.id === id)?.usage) === 'internal'),
   );
-  const companyQuants = (db.records['stock.quant'] ?? []).filter(
-    (q) => q.product_id === op.product_id && (q.company_id ?? 1) === companyId,
-  );
+  const prodQuants = idx ? (idx.quantsByProduct.get(op.product_id) ?? []) : (db.records['stock.quant'] ?? []).filter((q) => q.product_id === op.product_id);
+  const companyQuants = prodQuants.filter((q) => (q.company_id ?? 1) === companyId);
   if (!companyQuants.length) {
     const wh = op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id) : null;
     if (!wh || op.location_id === wh.lot_stock_id) {
@@ -82,7 +155,8 @@ const moWarehouseMatches = (op, moWhId, mainWh, isWhStockLoc) => {
 /** All planned stock moves (transfers in and out, products made, components used) scoped to the rule's location. */
 function collectPlannedMoves(db, op) {
   const companyId = op.company_id ?? 1;
-  const childIds = childLocationIds(db, op.location_id);
+  const idx = getForecastIndex(db);
+  const childIds = indexedChildIds(db, op.location_id, idx);
   const wh = op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id) : null;
   const mainWh = mainWarehouse(db, companyId);
   const isWhStockLoc = Boolean(wh && wh.lot_stock_id === op.location_id);
@@ -100,7 +174,7 @@ function collectPlannedMoves(db, op) {
     return !op.warehouse_id || !pWh || pWh === op.warehouse_id;
   };
 
-  for (const p of db.records['stock.picking'] ?? []) {
+  for (const p of idx ? (idx.pickingsByProduct.get(op.product_id) ?? []) : (db.records['stock.picking'] ?? [])) {
     if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
@@ -111,7 +185,10 @@ function collectPlannedMoves(db, op) {
     }
   }
 
-  for (const mo of db.records['mrp.production'] ?? []) {
+  const moList = idx
+    ? [...new Set([...(idx.moMadeByProduct.get(op.product_id) ?? []), ...(idx.moUsedByProduct.get(op.product_id) ?? [])])]
+    : (db.records['mrp.production'] ?? []);
+  for (const mo of moList) {
     if (!['confirmed', 'progress'].includes(mo.state) || (mo.company_id ?? 1) !== companyId) continue;
     if (!moWarehouseMatches(op, mo.warehouse_id ?? null, mainWh, isWhStockLoc)) continue;
     const made = mo.product_id === op.product_id ? Number(mo.product_qty) || 0 : 0;
@@ -184,6 +261,10 @@ export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
   if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(op, prod) === 'manufacture') {
     return { seller: null, partnerId: null, qualified: false };
   }
+  const idx = getForecastIndex(db);
+  if (idx && !op.supplier_id && !(idx.supplierByProduct.get(prod.id)?.length)) {
+    return { seller: null, partnerId: prod.vendor_id ?? null, qualified: false, explicit: false };
+  }
   const companyId = op.company_id ?? 1;
   const stockUnit = stockUomId(db, prod);
   const serves = servesDemand(db, op, stockUnit);
@@ -230,12 +311,13 @@ export function roundUpToMultiple(db, prod, qty, multipleUnitId) {
 /** Quantities in stock units on open RFQs (draft/sent/to approve) and draft MOs for the rule's company/warehouse. */
 export function getQtyInProgress(db, op) {
   const companyId = op.company_id ?? 1;
-  const childIds = childLocationIds(db, op.location_id);
+  const idx = getForecastIndex(db);
+  const childIds = indexedChildIds(db, op.location_id, idx);
   const mainWh = mainWarehouse(db, companyId);
   const prod = read(db, 'product', op.product_id);
   let total = 0;
 
-  for (const po of db.records['purchase.order'] ?? []) {
+  for (const po of idx ? (idx.draftPoByProduct.get(op.product_id) ?? []) : (db.records['purchase.order'] ?? [])) {
     if (!IN_PROGRESS_PO_STATES.includes(po.state) || (po.company_id ?? 1) !== companyId || po.dropship_partner_id) continue;
     const poWhId = po.warehouse_id ?? mainWh?.id ?? null;
     const poWh = poWhId ? read(db, 'stock.warehouse', poWhId) : null;
@@ -245,7 +327,7 @@ export function getQtyInProgress(db, op) {
       if (l.orderpoint_id) {
         if (l.orderpoint_id === op.id) matches = true;
         else {
-          const lineOp = (db.records['stock.warehouse.orderpoint'] ?? []).find((x) => x.id === l.orderpoint_id);
+          const lineOp = idx ? idx.opById.get(l.orderpoint_id) : (db.records['stock.warehouse.orderpoint'] ?? []).find((x) => x.id === l.orderpoint_id);
           matches = lineOp
             ? childIds.has(lineOp.location_id)
             : ((!op.warehouse_id || !poWhId || poWhId === op.warehouse_id) && (!poWh?.lot_stock_id || childIds.has(poWh.lot_stock_id)));
@@ -258,7 +340,7 @@ export function getQtyInProgress(db, op) {
     }
   }
 
-  for (const mo of db.records['mrp.production'] ?? []) {
+  for (const mo of idx ? (idx.draftMoByProduct.get(op.product_id) ?? []) : (db.records['mrp.production'] ?? [])) {
     if (mo.state !== 'draft' || mo.product_id !== op.product_id || (mo.company_id ?? 1) !== companyId) continue;
     const moWhId = mo.warehouse_id ?? mainWh?.id ?? null;
     const moWh = moWhId ? read(db, 'stock.warehouse', moWhId) : null;
@@ -307,7 +389,7 @@ const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
   return { qty, leadDays, leadHorizonDate, horizonDays, forecastAtHorizon, inProgress, chosen, prod, route, multipleUnit };
 };
 
-const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
+export const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
   if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin });
   let perDb = PLAN_CACHE.get(db.records);
   if (!perDb) {

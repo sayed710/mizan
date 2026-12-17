@@ -3,6 +3,7 @@ import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { t } from '../i18n.js';
 import { downloadBlob } from '../csv.js';
+import { code128 } from '../code128.js';
 import { inventoryFeature } from '../models/inventory-features.js';
 import { qrMatrix } from '../models/qr.js';
 import {
@@ -17,8 +18,9 @@ import {
   pickingLabels,
   productLabels,
   sheets,
+  shortCode,
 } from '../models/labels.js';
-import { labelsToZpl } from '../models/zpl.js';
+import { labelsToZpl, zplNeedsUnicodeFont } from '../models/zpl.js';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 
 const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking']);
@@ -38,10 +40,10 @@ function resolveStoredType() {
   return LABEL_TYPES.some((item) => item.id === saved) ? saved : 'barcode';
 }
 
-function CodeSvg({ value, type }) {
+function CodeSvg({ value, type, qrCache }) {
   if (!value) return null;
   if (type === 'qr') {
-    const grid = qrMatrix(value);
+    const grid = qrCache?.get(value) ?? qrMatrix(value);
     return (
       <svg viewBox={`0 0 ${grid.length + 4} ${grid.length + 4}`} role="img" aria-label={value} shapeRendering="crispEdges">
         <rect width="100%" height="100%" fill="#fff" />
@@ -52,11 +54,11 @@ function CodeSvg({ value, type }) {
   return <BarcodeSvg value={value} />;
 }
 
-function LabelCard({ label, format, type }) {
+function LabelCard({ label, format, type, qrCache }) {
   return (
     <div className={`label label-${format} label-${type}`} dir="auto">
       <div className="label-name">{label.name}</div>
-      <div className="label-code"><CodeSvg value={label.barcode} type={type} /></div>
+      <div className="label-code"><CodeSvg value={label.barcode} type={type} qrCache={qrCache} /></div>
       <div className="label-text" dir="ltr">{label.text}</div>
       <div className="label-reference">{label.reference}</div>
       <div className="label-packaging">{label.packaging}</div>
@@ -136,7 +138,7 @@ function PickingOptions({ db, model, state, setState }) {
   );
 }
 
-function LabelsToolbar({ db, model, ids, state, setState, onAction, zplDisabled }) {
+function LabelsToolbar({ db, model, ids, state, setState, onAction, actionDisabled }) {
   const isProductLike = model === 'product' || (model === 'stock.picking' && state.kind === 'products');
   const showCopies = model !== 'stock.picking' || (state.kind === 'products' && state.quantity === 'custom');
   const formats = formatsForModel(model, state.kind);
@@ -170,7 +172,7 @@ function LabelsToolbar({ db, model, ids, state, setState, onAction, zplDisabled 
         </label>
       )}
       {isProductLike && <ProductOptions db={db} model={model} ids={ids} format={state.format} state={state} setState={setState} />}
-      <button type="button" className="btn primary" disabled={state.format === 'zpl' && zplDisabled} onClick={onAction}>
+      <button type="button" className="btn primary" disabled={actionDisabled} onClick={onAction}>
         {t(state.format === 'zpl' ? 'Download ZPL' : 'Print')}
       </button>
       <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
@@ -178,7 +180,36 @@ function LabelsToolbar({ db, model, ids, state, setState, onAction, zplDisabled 
   );
 }
 
-function buildLabelsData(db, model, ids, state) {
+function distinctCodes(labels) {
+  const seen = new Set();
+  for (const label of labels ?? []) {
+    const code = String(label?.barcode ?? '');
+    if (code) seen.add(code);
+  }
+  return [...seen];
+}
+
+function buildSheetCache(labels, type) {
+  const codes = distinctCodes(labels);
+  if (type !== 'qr') {
+    for (const code of codes) {
+      if (!code128(code)) throw new Error(`The barcode ${shortCode(code)} has characters a barcode cannot hold. Choose QR code.`);
+    }
+    return null;
+  }
+  const qrCache = new Map();
+  for (const code of codes) {
+    try {
+      qrCache.set(code, qrMatrix(code));
+    } catch {
+      throw new Error(`The QR code of ${shortCode(code)} is too large for this label size.`);
+    }
+  }
+  return qrCache;
+}
+
+/** Build sheets or ZPL output, validating codes and caching sheet QR matrices per build. */
+export function buildLabelsData(db, model, ids, state) {
   const copies = state.copies === '' ? '' : Number(state.copies);
   const common = { packagingId: state.packagingId || null, pricelistId: state.pricelistId || null, withPrice: state.withPrice, extra: state.extra };
   try {
@@ -187,11 +218,15 @@ function buildLabelsData(db, model, ids, state) {
     else if (model === 'stock.lot') labels = lotLabels(db, { ids, copies });
     else if (model === 'stock.location') labels = locationLabels(db, { ids, copies });
     else labels = pickingLabels(db, ids, { kind: state.kind, quantity: state.quantity, copies, perUnit: state.perUnit, ...common });
-    if (state.format === 'zpl') return { pages: [], zpl: labelsToZpl(labels, state.zplSize, state.type), error: null };
+    if (state.format === 'zpl') {
+      return { pages: [], zpl: labelsToZpl(labels, state.zplSize, state.type), needsUnicodeFont: zplNeedsUnicodeFont(labels, state.zplSize, state.type), qrCache: null, error: null };
+    }
     const spec = LABEL_FORMATS[state.format] ?? LABEL_FORMATS['2x7'];
-    return { pages: sheets(labels, spec.columns, spec.rows), zpl: '', error: null };
+    const pages = sheets(labels, spec.columns, spec.rows);
+    const qrCache = buildSheetCache(labels, state.type);
+    return { pages, zpl: '', needsUnicodeFont: false, qrCache, error: null };
   } catch (e) {
-    return { pages: [], zpl: '', error: e.message };
+    return { pages: [], zpl: '', needsUnicodeFont: false, qrCache: null, error: e.message };
   }
 }
 
@@ -221,10 +256,12 @@ export function Labels({ model, params }) {
     return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
   }
 
-  const { pages, zpl, error } = buildLabelsData(db, model, ids, state);
+  const { pages, zpl, needsUnicodeFont, qrCache, error } = buildLabelsData(db, model, ids, state);
+  const actionDisabled = Boolean(error) || (state.format === 'zpl' ? !zpl : !pages.length);
   const handleAction = () => {
+    if (actionDisabled) return;
     if (state.format === 'zpl') {
-      if (zpl) downloadBlob('labels.zpl', zpl, 'text/plain;charset=utf-8');
+      downloadBlob('labels.zpl', zpl, 'text/plain;charset=utf-8');
     } else {
       window.print();
     }
@@ -232,17 +269,22 @@ export function Labels({ model, params }) {
 
   return (
     <main className="print-page labels-page">
-      <LabelsToolbar db={db} model={model} ids={ids} state={state} setState={setState} onAction={handleAction} zplDisabled={Boolean(error) || !zpl} />
+      <LabelsToolbar db={db} model={model} ids={ids} state={state} setState={setState} onAction={handleAction} actionDisabled={actionDisabled} />
       {error ? (
         <p className="empty" role="alert">{t(error)}</p>
       ) : state.format === 'zpl' ? (
-        zpl ? <pre className="labels-zpl">{zpl}</pre> : <p className="empty">{t('No labels to print.')}</p>
+        zpl ? (
+          <>
+            {needsUnicodeFont && <p className="muted">{t('Names that are not in Latin letters need a Zebra printer with the Swiss 721 Unicode font.')}</p>}
+            <pre className="labels-zpl">{zpl}</pre>
+          </>
+        ) : <p className="empty">{t('No labels to print.')}</p>
       ) : pages.length ? (
         <div className="labels-sheets">
           {pages.map((page, pi) => (
             <div key={pi} className={`label-sheet label-sheet-${state.format}`}>
               {page.flatMap((row, ri) => row.map((label, ci) => (
-                label ? <LabelCard key={`${ri}-${ci}`} label={label} format={state.format} type={state.type} /> : <div key={`${ri}-${ci}`} className="label label-empty" />
+                label ? <LabelCard key={`${ri}-${ci}`} label={label} format={state.format} type={state.type} qrCache={qrCache} /> : <div key={`${ri}-${ci}`} className="label label-empty" />
               )))}
             </div>
           ))}

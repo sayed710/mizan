@@ -5,7 +5,7 @@ import { invoiceCounterpartAccount, partnerAccount, postEntry, postedBillLine } 
 import { costMethod, ownedQuantity, stockAccount, writeCost } from './valuation.js';
 import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
 import { allocateCents, companyCurrencyRecord, round } from '../money.js';
-import { computeQtyToOrder, orderOrderpoints } from './orderpoint.js';
+import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
@@ -224,7 +224,7 @@ export function replenish(db, at = today()) {
   );
 
   const toOrder = orderpoints.filter(
-    (op) => (op.qty_to_order_manual != null && op.qty_to_order_manual !== '' ? Number(op.qty_to_order_manual) : computeQtyToOrder(db, op, at)) > 0,
+    (op) => (hasManualQty(op) ? Number(op.qty_to_order_manual) : computeQtyToOrder(db, op, at)) > 0,
   );
   if (!toOrder.length) return db;
 

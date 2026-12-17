@@ -1,0 +1,146 @@
+// Pure computation and suggestion math for the Replenishment Information window.
+import { read, write } from '../orm.js';
+import { addDays, today } from './common.js';
+import {
+  companyDaysToPurchase,
+  computeQtyToOrder,
+  orderpointRoute,
+  resolvedRulePlan,
+} from './orderpoint-forecast.js';
+import { computeDailyDemand, effectiveBasedOn } from './orderpoint-demand.js';
+import { usableSuppliers } from './routes.js';
+
+export function roundHalfUp(x) {
+  if (!Number.isFinite(x)) return 0;
+  return x >= 0 ? Math.floor(x + 0.5 + 1e-12) : -Math.floor(-x + 0.5 + 1e-12);
+}
+
+export function coverageTone(coverage, leadDays) {
+  if (coverage > leadDays) return 'success';
+  if (coverage === leadDays) return 'warning';
+  return 'danger';
+}
+
+function vendorRows(db, op, prod, companyId, at) {
+  if (!prod) return [];
+  const uomId = op.replenishment_uom_id ?? prod.uom_po_id ?? prod.uom_id;
+  return usableSuppliers(db, prod, uomId, { date: at, companyId })
+    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)
+    .map((s) => ({
+      id: s.id,
+      partner_id: s.partner_id,
+      currency_id: s.currency_id ?? null,
+      company_id: s.company_id ?? companyId,
+      vendor: read(db, 'res.partner', s.partner_id)?.name ?? '',
+      min_qty: Number(s.min_qty ?? 0),
+      price: Number(s.price ?? 0),
+      delay: Number(s.delay ?? 0),
+      selected: s.id === op.supplier_id,
+    }));
+}
+
+function applyInfoDraft(op, draft) {
+  if (!draft) return op;
+  return {
+    ...op,
+    product_min_qty: draft.min ?? op.product_min_qty,
+    product_max_qty: draft.max ?? op.product_max_qty,
+    min_max_based_on: draft.basedOn ?? op.min_max_based_on,
+    min_max_based_on_factor: draft.factor ?? op.min_max_based_on_factor,
+    daily_demand: draft.demand ?? op.daily_demand,
+    supplier_id: draft.supplierId !== undefined ? draft.supplierId : op.supplier_id,
+  };
+}
+
+export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null } = {}) {
+  const op = read(db, 'stock.warehouse.orderpoint', ruleId);
+  if (!op) return null;
+  const eff = applyInfoDraft(op, draft);
+  const prod = read(db, 'product', eff.product_id);
+  const companyId = eff.company_id ?? 1;
+  const company = read(db, 'res.company', companyId);
+  const route = prod ? orderpointRoute(eff, prod) : eff.route_id;
+  const isManufacture = route === 'manufacture';
+  const plan = resolvedRulePlan(db, eff, at);
+  const daysToPurchase = isManufacture ? 0 : companyDaysToPurchase(db, companyId);
+  const vendorLeadTime = isManufacture ? 0 : Number(plan.chosen?.seller?.delay ?? 0);
+  const basedOn = effectiveBasedOn(eff.min_max_based_on);
+  const factor = eff.min_max_based_on_factor == null || eff.min_max_based_on_factor === '' ? 100 : Number(eff.min_max_based_on_factor);
+  const demand = computeDailyDemand(db, eff, at);
+  const min = Number(eff.product_min_qty ?? 0);
+  const max = Number(eff.product_max_qty ?? 0);
+  return {
+    rule: eff,
+    product: prod,
+    company,
+    title: `Replenishment Information for ${prod?.name ?? ''} in ${company?.name ?? ''}`,
+    productName: prod?.name ?? '',
+    companyName: company?.name ?? '',
+    isManufacture,
+    route,
+    daysToPurchase,
+    orderDeadline: addDays(at, daysToPurchase),
+    vendorLeadTime,
+    leadDays: plan.leadDays,
+    receiptDate: addDays(at, plan.leadDays),
+    horizonDays: plan.horizonDays,
+    forecastAtHorizon: plan.forecastAtHorizon + plan.inProgress,
+    min,
+    max,
+    toOrder: computeQtyToOrder(db, eff, at),
+    basedOn,
+    factor,
+    demand,
+    coverage: demand > 0 ? roundHalfUp(min / demand) : 0,
+    frequency: demand > 0 ? roundHalfUp((max - min) / demand) : 0,
+    uomName: read(db, 'uom.uom', prod?.uom_id)?.name ?? 'Units',
+    vendors: isManufacture ? [] : vendorRows(db, eff, prod, companyId, at),
+  };
+}
+
+export function applySuggestionChange(state, patch = {}, { switchedDemand = false, recalcDaysOnly = false } = {}) {
+  const next = { ...state, ...patch };
+  const d = Math.max(0, Number(next.demand) || 0);
+  if (recalcDaysOnly) {
+    const min = Number(next.min) || 0;
+    const max = Number(next.max) || 0;
+    return {
+      ...next,
+      coverage: d > 0 ? roundHalfUp(min / d) : 0,
+      frequency: d > 0 ? roundHalfUp((max - min) / d) : 0,
+    };
+  }
+  if (switchedDemand || 'demand' in patch) {
+    const cov = Math.max(0, Number(next.coverage) || 0);
+    const freq = Math.max(0, Number(next.frequency) || 0);
+    const min = roundHalfUp(d * cov);
+    const max = min + roundHalfUp(d * freq);
+    return { ...next, basedOn: 'custom', min, max };
+  }
+  if ('coverage' in patch) {
+    const cov = Math.max(0, Number(patch.coverage) || 0);
+    const freq = Math.max(0, Number(next.frequency) || 0);
+    const min = roundHalfUp(d * cov);
+    const max = min + roundHalfUp(d * freq);
+    return { ...next, min, max };
+  }
+  if ('frequency' in patch) {
+    const freq = Math.max(0, Number(patch.frequency) || 0);
+    const min = Number(next.min) || 0;
+    const max = min + roundHalfUp(d * freq);
+    return { ...next, min, max };
+  }
+  return next;
+}
+
+export function saveOrderpointInfo(db, ruleId, { min, max, basedOn, factor, demand }) {
+  const key = effectiveBasedOn(basedOn);
+  const vals = {
+    product_min_qty: Number(min),
+    product_max_qty: Number(max),
+    min_max_based_on: key,
+    min_max_based_on_factor: factor == null || factor === '' ? 100 : Number(factor),
+    ...(key === 'custom' ? { daily_demand: Number(demand) || 0 } : {}),
+  };
+  return write(db, 'stock.warehouse.orderpoint', ruleId, vals);
+}

@@ -186,17 +186,17 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   const first = create(location.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: 'buy' });
   const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: 'buy' });
   const order = orderpointModels['stock.warehouse.orderpoint'].listActions.find((action) => action.label === 'Order').run;
-  let db = order(second.db, [first.id, second.id]);
+  let db = order(second.db, [first.id, second.id]).db;
   const rfq = search(db, 'purchase.order').find((po) => po.origin === 'Replenishment' && po.partner_id === vendor.id);
   const lines = (state) => read(state, 'purchase.order', rfq.id).order_line.filter((line) => line.product_id === product.id);
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
   db = applyDiff(second.db, diffDb(second.db, db), { author: 'test', isAdmin: false, allowed: null });
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
-  db = order(db, [first.id, second.id]);
+  db = order(db, [first.id, second.id]).db;
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
   db = write(db, 'stock.warehouse.orderpoint', first.id, { product_min_qty: 12, product_max_qty: 15 });
-  db = order(db, [first.id]);
+  db = order(db, [first.id]).db;
   assert.deepEqual(lines(db).map((line) => [line.orderpoint_id, line.qty]), [[first.id, 15], [second.id, 20]]);
 });
 
@@ -259,29 +259,27 @@ test('snooze delays rule until snoozed_until date, and automate switches to auto
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prod.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: 'buy',
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy',
   });
   db = op.db;
 
-  // Snooze for 1 week from '2026-10-28' -> '2026-11-04'
+  // Snooze for 1 week from '2026-10-28' -> '2026-11-04' (only manual rules may be snoozed)
   db = snoozeOrderpoint(db, [op.id], '1_week', '2026-10-28');
   assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).snoozed_until, '2026-11-04');
 
-  // Scheduler on 2026-10-30 does not trigger snoozed rule
+  // Scheduler on 2026-10-30 does not trigger manual/snoozed rule
   let dbScheduled = runScheduledJobs(db, '2026-10-30');
   let rfqs = search(dbScheduled, 'purchase.order').filter((p) => p.origin === 'Replenishment');
   assert.ok(!rfqs.flatMap((p) => p.order_line ?? []).some((l) => l.product_id === prod.id));
 
-  // Scheduler on 2026-11-05 (after snooze) triggers it
-  dbScheduled = runScheduledJobs(db, '2026-11-05');
-  rfqs = search(dbScheduled, 'purchase.order').filter((p) => p.origin === 'Replenishment');
+  // Automate clears snooze, switches to auto, and orders
+  const dbAuto = automateOrderpoint(db, [op.id], '2026-10-30');
+  const automated = read(dbAuto, 'stock.warehouse.orderpoint', op.id);
+  assert.equal(automated.trigger, 'auto');
+  assert.equal(automated.snoozed_until, null);
+  rfqs = search(dbAuto, 'purchase.order').filter((p) => p.origin === 'Replenishment');
   assert.ok(rfqs.flatMap((p) => p.order_line ?? []).some((l) => l.product_id === prod.id));
-
-  // Automate switches manual to auto
-  let dbManual = write(db, 'stock.warehouse.orderpoint', op.id, { trigger: 'manual' });
-  assert.equal(read(dbManual, 'stock.warehouse.orderpoint', op.id).trigger, 'manual');
-  dbManual = automateOrderpoint(dbManual, [op.id]);
-  assert.equal(read(dbManual, 'stock.warehouse.orderpoint', op.id).trigger, 'auto');
+  assert.throws(() => snoozeOrderpoint(dbAuto, [op.id], '1_week', '2026-10-30'), /You can only snooze manual orderpoints/);
 });
 
 test('migration converts legacy product reorder_min/reorder_max into orderpoints on main warehouse', () => {

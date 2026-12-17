@@ -331,6 +331,9 @@ const patterns = {
   'Cannot add {1} to {2}: incompatible operation type': 'لا يمكن إضافة {1} إلى {2}: نوع العملية غير متوافق',
   'Batch transfer {1} not found': 'تحويل الدفعة {1} غير موجود',
   '{1} can only provide {2} {3}, while the quantity to order is {4} {5}.': 'لا يمكن للمستودع {1} توفير سوى {2} {3}، بينما الكمية المطلوب طلبها هي {4} {5}.',
+  'The barcode {1} is too long for this label size. Choose a larger label or QR code.': 'الباركود {1} طويل جداً بالنسبة لمقاس الملصق هذا. اختر مقاس ملصق أكبر أو رمز QR.',
+  'The barcode {1} has characters a barcode cannot hold. Choose QR code.': 'الباركود {1} يحتوي على أحرف لا يدعمها الباركود. اختر رمز QR.',
+  'The QR code of {1} is too large for this label size.': 'رمز QR الخاص بـ {1} كبير جداً بالنسبة لمقاس الملصق هذا.',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
