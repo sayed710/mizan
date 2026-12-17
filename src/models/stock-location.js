@@ -162,9 +162,11 @@ export function nextPickingName(db, prefix) {
 
 /**
  * The company's active inventory-loss location for physical counts, or null before its first count. The Scrap
- * location is an inventory-loss location too, but counts never use it.
+ * location is an inventory-loss location too, but counts never use it. A product may name its own place.
  */
-export function inventoryAdjustmentLocation(db, company) {
+export function inventoryAdjustmentLocation(db, company, product = null) {
+  const own = product?.property_stock_inventory ? read(db, 'stock.location', product.property_stock_inventory) : null;
+  if (own?.usage === 'inventory' && own.active !== false && (own.company_id ?? 1) === company) return own;
   const rows = (db.records['stock.location'] ?? []).filter((l) => l.usage === 'inventory' && l.active !== false && l.name !== 'Scrap' && (l.company_id ?? 1) === company);
   return rows.find((l) => l.name === 'Inventory Adjustment') ?? rows[0] ?? null;
 }
