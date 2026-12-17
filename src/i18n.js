@@ -5987,6 +5987,27 @@ const ar = {
   'You need to set a positive quantity.': 'يجب تحديد كمية موجبة.',
   'No product to print, if the product is archived please unarchive it before printing its label.': 'لا يوجد منتج للطباعة، إذا كان المنتج مؤرشفاً يرجى إلغاء أرشفته قبل طباعة ملصقه.',
   'Too many labels to print (maximum 5000).': 'عدد الملصقات كبير جداً للطباعة (الحد الأقصى 5000).',
+  // Inter-warehouse resupply (resupply.js, orderpoint-resupply.js, routes.js, warehouse.js, orderpoint.js).
+  'Resupply From': 'إمداد من',
+  'Supplied Warehouse': 'المستودع المُمدّ',
+  'Supplier Warehouse': 'المستودع المورّد',
+  'Resupply from Warehouse': 'الإمداد من مستودع',
+  'Resupply Route': 'مسار الإمداد',
+  'A warehouse cannot resupply itself': 'لا يمكن للمستودع إمداد نفسه',
+  'Resupply warehouses must belong to the same company': 'يجب أن تنتمي مستودعات الإمداد إلى الشركة نفسها',
+  'Select an active warehouse': 'اختر مستودعاً نشطاً',
+  'Select a resupply route': 'اختر مسار إمداد',
+  'Select existing warehouses': 'اختر مستودعات موجودة',
+  'Add at least one move line': 'أضف بند حركة واحداً على الأقل',
+  'Transit stock can only move through its receipt': 'لا يمكن لمخزون العبور أن يتحرك إلا عبر إذن استلامه',
+  'Supplied and supplier warehouses cannot be changed after creation': 'لا يمكن تغيير المستودع المُمدّ والمستودع المورّد بعد الإنشاء',
+  'Select both supplied and supplier warehouses': 'اختر المستودع المُمدّ والمستودع المورّد معاً',
+  'Supplied and supplier warehouses must be different': 'يجب أن يكون المستودع المُمدّ والمستودع المورّد مختلفين',
+  'A resupply route already exists for these warehouses': 'يوجد مسار إمداد بالفعل لهذين المستودعين',
+  'Select an existing resupply route for this warehouse': 'اختر مسار إمداد موجوداً لهذا المستودع',
+  'Resupply route must belong to this warehouse': 'يجب أن ينتمي مسار الإمداد إلى هذا المستودع',
+  'Select an active resupply route for this warehouse': 'اختر مسار إمداد نشطاً لهذا المستودع',
+  'Reordering rule not found': 'قاعدة إعادة الطلب غير موجودة',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

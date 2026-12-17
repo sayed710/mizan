@@ -406,9 +406,20 @@ export const pickingTypeModels = {
         if (type.code !== expectedCode) return 'The operation type does not match the type of operation of the transfer';
         const typeChanged = !before || (before.picking_type_id ?? null) !== (r.picking_type_id ?? null);
         const wh = type.warehouse_id && read(db, 'stock.warehouse', type.warehouse_id);
+        const hasBackorderOrigin = (origId) => {
+          const seen = new Set();
+          for (let cur = origId; cur && !seen.has(cur);) {
+            seen.add(cur);
+            const orig = read(db, 'stock.picking', cur);
+            if (!orig) return false;
+            if (orig.backorder_id) return true;
+            cur = orig.move_orig_picking_id;
+          }
+          return false;
+        };
         const backorderChain = !before && (
           (r.backorder_id && read(db, 'stock.picking', r.backorder_id)?.picking_type_id === r.picking_type_id)
-          || (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.backorder_id)
+          || (r.move_orig_picking_id && hasBackorderOrigin(r.move_orig_picking_id))
         );
         if (typeChanged && !backorderChain && (type.active === false || wh?.active === false)) {
           return 'Select an active operation type';

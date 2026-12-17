@@ -1,6 +1,6 @@
 import { create, read, search, write } from '../orm.js';
 import { transitLocationId } from './stock-location.js';
-import { createChain, warehouseStepPath } from './warehouse.js';
+import { createChain, ensureWarehouseLocations, warehouseStepPath } from './warehouse.js';
 
 export { transitLocationId };
 
@@ -23,6 +23,7 @@ export const resupplyRouteName = (suppliedName, supplierName) => `${suppliedName
 export function resupplyWarehouseError(db, wh, before = null) {
   const prev = new Set(before?.resupply_wh_ids ?? []);
   for (const id of wh.resupply_wh_ids ?? []) {
+    if (!Number.isInteger(id)) return 'Select an existing warehouse';
     if (id === wh.id) return 'A warehouse cannot resupply itself';
     const supplier = read(db, 'stock.warehouse', id);
     if (!supplier) return 'Select an existing warehouse';
@@ -90,8 +91,8 @@ const stepSpecs = (wh, path, lines, isOutgoing) => path.slice(1).map((location_d
   location_id: path[i],
   location_dest_id,
   picking_type: 'internal',
-  ...(isOutgoing && i === path.length - 2 ? { picking_type_id: wh.out_type_id } : {}),
-  ...(!isOutgoing && i === 0 ? { picking_type_id: wh.in_type_id } : {}),
+  ...(isOutgoing && i === path.length - 2 && wh.out_type_id ? { picking_type_id: wh.out_type_id } : {}),
+  ...(!isOutgoing && i === 0 && wh.in_type_id ? { picking_type_id: wh.in_type_id } : {}),
   move_ids: lines.map((l) => ({ ...l })),
 }));
 
@@ -101,17 +102,24 @@ export function resupplyChain(db, opts = {}) {
   if (opts.route && (!routeRec?.supplied_wh_id || !routeRec?.supplier_wh_id)) throw new Error('Select a resupply route');
   const supplierId = routeRec?.supplier_wh_id ?? opts.fromWarehouseId;
   const suppliedId = routeRec?.supplied_wh_id ?? opts.toWarehouseId;
-  const s = read(db, 'stock.warehouse', supplierId);
-  const w = read(db, 'stock.warehouse', suppliedId);
+  let next = db;
+  let s = read(next, 'stock.warehouse', supplierId);
+  let w = read(next, 'stock.warehouse', suppliedId);
   if (!s || !w) throw new Error('Select existing warehouses');
   if (s.id === w.id) throw new Error('Select two different warehouses');
   if ((s.company_id ?? 1) !== (w.company_id ?? 1)) throw new Error('Resupply warehouses must belong to the same company');
   const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty) }] : [];
   if (!lines.length) throw new Error('Add at least one move line');
+  if (!s.lot_stock_id || !w.lot_stock_id) {
+    next = ensureWarehouseLocations(ensureWarehouseLocations(next, s.id), w.id);
+    s = read(next, 'stock.warehouse', s.id);
+    w = read(next, 'stock.warehouse', w.id);
+  }
   const company = w.company_id ?? 1;
-  const { db: next, id: transitId } = ensureTransitLocation(db, company);
-  const sPath = warehouseStepPath(next, s, 'outgoing', transitId);
-  const wPath = warehouseStepPath(next, w, 'incoming', transitId);
+  const ensured = ensureTransitLocation(next, company);
+  next = ensured.db;
+  const sPath = warehouseStepPath(next, s, 'outgoing', ensured.id);
+  const wPath = warehouseStepPath(next, w, 'incoming', ensured.id);
   const specs = [...stepSpecs(s, sPath, lines, true), ...stepSpecs(w, wPath, lines, false)];
   const vals = {
     company_id: company,
@@ -127,18 +135,22 @@ const isTransit = (db, id) => Boolean(id && read(db, 'stock.location', id)?.usag
 function transitSourceAllowed(db, p, src, dest) {
   if (p.picking_type !== 'internal' || !dest || dest.usage !== 'internal') return false;
   if ((dest.company_id ?? 1) !== (src.company_id ?? 1)) return false;
+  if (p.backorder_id) {
+    const parent = read(db, 'stock.picking', p.backorder_id);
+    if (!parent || parent.picking_type !== 'internal' || parent.location_id !== src.id || parent.state !== 'done') return false;
+    const dup = (db.records['stock.picking'] ?? []).some(
+      (x) => x.id !== p.id && x.backorder_id === parent.id && x.state !== 'cancel',
+    );
+    return p.state === 'cancel' || !dup;
+  }
   if (p.move_orig_picking_id) {
     const orig = read(db, 'stock.picking', p.move_orig_picking_id);
     const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id);
     if (!orig || !origDest) return false;
     const dup = (db.records['stock.picking'] ?? []).some(
-      (x) => x.id !== p.id && x.move_orig_picking_id === orig.id && x.state !== 'cancel',
+      (x) => x.id !== p.id && !x.backorder_id && x.move_orig_picking_id === orig.id && x.state !== 'cancel',
     );
     return p.state === 'cancel' || !dup;
-  }
-  if (p.backorder_id) {
-    const parent = read(db, 'stock.picking', p.backorder_id);
-    return Boolean(parent && parent.picking_type === 'internal' && parent.location_id === src.id);
   }
   if (p.return_of) {
     const orig = read(db, 'stock.picking', p.return_of);

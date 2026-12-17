@@ -34,7 +34,8 @@ export function cancelPicking(db, picking) {
     seen.add(p.id);
     next = write(next, 'stock.picking', p.id, { state: 'cancel' });
     cancelled.push(p);
-    for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id && OPEN.includes(x.state))) cancel(later.id);
+    for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id
+      && OPEN.includes(x.state) && read(next, 'stock.location', x.location_id)?.usage !== 'transit')) cancel(later.id);
   };
   cancel(start.id);
   // Purchase lines bought for a sale: the cancelled receipts no longer supply it. The order itself still counts as a

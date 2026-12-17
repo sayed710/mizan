@@ -26,6 +26,7 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
+import { effectiveResupplyRoute, orderpointResupplyError, resupplyOrderpoint } from './orderpoint-resupply.js';
 
 export {
   childLocationIds,
@@ -59,7 +60,10 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    if (orderpointRoute(op, prod) === 'manufacture') {
+    const resupplyRoute = effectiveResupplyRoute(next, op, prod);
+    if (resupplyRoute || op.route_id === 'resupply') {
+      next = resupplyOrderpoint(next, op, resupplyRoute, qty, at);
+    } else if (orderpointRoute(op, prod) === 'manufacture') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
       if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
       next = create(next, 'mrp.production', {
@@ -224,7 +228,14 @@ export const orderpointModels = {
       route_id: {
         type: 'selection',
         label: 'Route',
-        options: [['buy', 'Buy'], ['manufacture', 'Manufacture']],
+        options: [['buy', 'Buy'], ['manufacture', 'Manufacture'], ['resupply', 'Resupply from Warehouse']],
+      },
+      resupply_route_id: {
+        type: 'many2one',
+        relation: 'stock.route',
+        label: 'Resupply Route',
+        domain: (route, r) => route.active !== false && Boolean(route.supplied_wh_id) && route.supplied_wh_id === r?.warehouse_id,
+        hideWhen: (r) => r?.route_id !== 'resupply' && !r?.resupply_route_id,
       },
       supplier_id: {
         type: 'many2one',
@@ -336,7 +347,16 @@ export const orderpointModels = {
         };
       }
       if (key === 'route_id' && (!r.route_id || r.route_id === 'manufacture')) {
+        return { supplier_id: null, resupply_route_id: null };
+      }
+      if (key === 'route_id' && r.route_id === 'resupply') {
         return { supplier_id: null };
+      }
+      if (key === 'route_id' && r.route_id === 'buy') {
+        return { resupply_route_id: null };
+      }
+      if (key === 'warehouse_id' && r.resupply_route_id && read(db, 'stock.route', r.resupply_route_id)?.supplied_wh_id !== r.warehouse_id) {
+        return { resupply_route_id: null };
       }
       if (key === 'trigger' && r.trigger === 'auto') {
         return { qty_to_order_manual: null };
@@ -391,7 +411,7 @@ export const orderpointModels = {
           && (op.company_id ?? 1) === (r.company_id ?? 1),
       );
       if (duplicate) return 'A reordering rule already exists for this product and location';
-      return null;
+      return orderpointResupplyError(db, before, r);
     },
     list: [
       'product_id', 'location_id', 'qty_on_hand', 'qty_forecast', 'route_id', 'vendor_id', 'trigger', 'product_min_qty', 'product_max_qty',
@@ -439,7 +459,7 @@ export const orderpointModels = {
       title: 'name',
       prepare: (r, db) => (effectiveBasedOn(r?.min_max_based_on) !== 'custom' && r?.product_id ? { ...r, daily_demand: computeDailyDemand(db, r) } : r),
       groups: [
-        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'supplier_id', 'vendor_id', 'trigger', 'active'],
+        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'resupply_route_id', 'supplier_id', 'vendor_id', 'trigger', 'active'],
         ['product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'qty_to_order_manual', 'deadline_date', 'snoozed_until'],
         ['qty_on_hand', 'qty_forecast', 'qty_in_progress', 'qty_to_order_computed', 'qty_to_order', 'lead_days', 'lead_horizon_date'],
         ['min_max_based_on', 'min_max_based_on_factor', 'daily_demand'],

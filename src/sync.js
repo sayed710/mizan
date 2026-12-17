@@ -31,6 +31,7 @@ import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingR
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
+import { syncWarehouseResupplyRoutes } from './models/resupply.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
   dropMissingStoredLinks,
@@ -1738,6 +1739,19 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (rec.state === 'posted' && before?.state !== 'posted') {
         checkMandatoryPlans(seen, rec, { systemGenerated: generated });
       }
+    }
+  }
+  const sentRoutes = Array.isArray(d.upserts?.['stock.route']) ? d.upserts['stock.route'] : [];
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.warehouse') continue;
+    const currentWh = (records['stock.warehouse'] ?? []).find((w) => w.id === rec.id);
+    if (!currentWh) continue;
+    const nextDb = syncWarehouseResupplyRoutes({ ...db, records, seq: stagedSeq }, currentWh, stored(model, rec.id), sentRoutes);
+    if (nextDb.records !== records) {
+      growth += json(nextDb.records['stock.route']) - json(records['stock.route']);
+      records = nextDb.records;
+      stagedSeq = nextDb.seq;
+      seen.records = records;
     }
   }
   if (generatedMoves.size) {

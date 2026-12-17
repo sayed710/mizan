@@ -13,6 +13,7 @@ import {
 import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
 import { mainWarehouse } from './warehouse.js';
 import { lineDestination } from './putaway.js';
+import { effectiveResupplyRoute } from './orderpoint-resupply.js';
 
 export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
 const PLAN_CACHE = new WeakMap();
@@ -180,7 +181,9 @@ export function explicitSupplierLine(db, op, prod, stockUnit, date) {
  * Never raises qty to vendor min; when no line's minimum is met, picks the vendor as if the smallest min were ordered.
  */
 export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
-  if (!prod || orderpointRoute(op, prod) === 'manufacture') return { seller: null, partnerId: null, qualified: false };
+  if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(op, prod) === 'manufacture') {
+    return { seller: null, partnerId: null, qualified: false };
+  }
   const companyId = op.company_id ?? 1;
   const stockUnit = stockUomId(db, prod);
   const serves = servesDemand(db, op, stockUnit);
@@ -269,9 +272,11 @@ export function getQtyInProgress(db, op) {
 const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
   const prod = read(db, 'product', op.product_id);
   const companyId = op.company_id ?? 1;
-  const route = prod ? orderpointRoute(op, prod) : op.route_id;
+  const isResupply = op.route_id === 'resupply' || Boolean(effectiveResupplyRoute(db, op, prod));
+  const route = isResupply ? 'resupply' : (prod ? orderpointRoute(op, prod) : op.route_id);
+  const noVendor = route === 'manufacture' || route === 'resupply';
   const horizonDays = companyHorizonDays(db, companyId);
-  const daysToPurchase = route === 'manufacture' ? 0 : companyDaysToPurchase(db, companyId);
+  const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);
   const min = Number(op.product_min_qty) || 0;
   const max = Math.max(Number(op.product_max_qty) || 0, min);
   const inProgress = getQtyInProgress(db, op);
@@ -282,13 +287,13 @@ const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
   // With nothing to order, the vendor and its delay are those of an order up to the maximum.
   const supplierFor = (qty) => effectiveSupplierForRule(db, op, prod, qty || max || 1, at);
   const probeQty = needed(getForecast(db, op));
-  let chosen = route === 'manufacture' ? { seller: null, partnerId: null, qualified: false } : supplierFor(probeQty);
-  let leadDays = route === 'manufacture' ? 0 : (Number(chosen.seller?.delay ?? 0) + daysToPurchase);
+  let chosen = noVendor ? { seller: null, partnerId: null, qualified: false } : supplierFor(probeQty);
+  let leadDays = noVendor ? 0 : (Number(chosen.seller?.delay ?? 0) + daysToPurchase);
   let leadHorizonDate = addDays(at, leadDays + horizonDays);
   let forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
   let rawQty = needed(forecastAtHorizon);
 
-  if (route !== 'manufacture' && !chosen.explicit && Math.abs(rawQty - probeQty) > 1e-9) {
+  if (!noVendor && !chosen.explicit && Math.abs(rawQty - probeQty) > 1e-9) {
     chosen = supplierFor(rawQty);
     leadDays = Number(chosen.seller?.delay ?? 0) + daysToPurchase;
     leadHorizonDate = addDays(at, leadDays + horizonDays);
@@ -297,7 +302,7 @@ const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
   }
 
   const multipleUnit = op.replenishment_uom_id
-    ?? (route !== 'manufacture' && chosen.seller ? supplierUomId(db, prod, chosen.seller) : null);
+    ?? (!noVendor && chosen.seller ? supplierUomId(db, prod, chosen.seller) : null);
   const qty = rawQty > 0 ? roundUpToMultiple(db, prod, rawQty, multipleUnit) : 0;
   return { qty, leadDays, leadHorizonDate, horizonDays, forecastAtHorizon, inProgress, chosen, prod, route, multipleUnit };
 };
@@ -309,7 +314,7 @@ const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
     perDb = new Map();
     PLAN_CACHE.set(db.records, perDb);
   }
-  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
+  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.resupply_route_id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
   if (perDb.has(key)) return perDb.get(key);
   const plan = computeRulePlan(db, op, at, { ignoreMin });
   perDb.set(key, plan);

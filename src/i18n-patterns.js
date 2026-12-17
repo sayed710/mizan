@@ -330,6 +330,7 @@ const patterns = {
   'Transfer(s) already in an open wave: {1}': 'تحويلات موجودة بالفعل في موجة مفتوحة: {1}',
   'Cannot add {1} to {2}: incompatible operation type': 'لا يمكن إضافة {1} إلى {2}: نوع العملية غير متوافق',
   'Batch transfer {1} not found': 'تحويل الدفعة {1} غير موجود',
+  '{1} can only provide {2} {3}, while the quantity to order is {4} {5}.': 'لا يمكن للمستودع {1} توفير سوى {2} {3}، بينما الكمية المطلوب طلبها هي {4} {5}.',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

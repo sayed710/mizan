@@ -1,16 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-import { create, read, search, setActiveCompany, write } from './orm.js';
+import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { createCompany } from './models/company.js';
 import { today } from './models/common.js';
-import { ensureMainWarehouse, warehouseQty } from './models/warehouse.js';
+import { ensureMainWarehouse, ensureWarehouseLocations, warehouseQty } from './models/warehouse.js';
 import { applyInventory, moveQuantStock } from './models/quant.js';
 import { cancelPicking } from './models/picking-actions.js';
 import { returnPicking } from './models/picking.js';
 import { routeAction, replenish } from './models/routes.js';
+import { translate } from './i18n.js';
 import { computeDailyDemand, computeLeadDays, computeOrderpointVendorId, computeQtyToOrder, getForecast, getOnHand, orderOrderpoints } from './models/orderpoint.js';
 import { productQuantities, forecastReport } from './models/stock-forecast-report.js';
 import { inventoryOverview } from './models/inventory-overview.js';
@@ -18,7 +19,7 @@ import { ownedQuantity, valuationReport } from './models/valuation.js';
 import { applyDiff, diffDb } from './sync.js';
 import { resupplyChain, transitLocationId } from './models/resupply.js';
 import { chooseResupply, resupplyOptions } from './models/orderpoint-resupply.js';
-import { setupDom, find, waitFor } from './test-support/dom.js';
+import { setupDom, find } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -43,7 +44,8 @@ function cleanSetup() {
   };
   const w1 = whOf(db, 'WH');
   const s = create(db, 'stock.warehouse', { name: 'Supplier Depot', code: 'SUP', company_id: 1 });
-  const prod = create(s.db, 'product', { name: 'Resupply Widget', type: 'goods', qty_available: 0, cost: 25, list_price: 50, vendor_id: 2 });
+  const sInit = ensureWarehouseLocations(s.db, s.id);
+  const prod = create(sInit, 'product', { name: 'Resupply Widget', type: 'goods', qty_available: 0, cost: 25, list_price: 50, vendor_id: 2 });
   return { db: prod.db, w: w1.id, s: s.id, p: prod.id };
 }
 
@@ -301,13 +303,41 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
     db2 = run(db2, 'stock.picking', dStep.id, 'Validate').db;
     db2 = run(db2, 'stock.picking', rStep.id, 'Validate').db;
   }
-  const lotAtW = search(db2, 'stock.quant').find((q) => q.product_id === lotProd.id && q.location_id === wWh.lot_stock_id);
+  const lotAtW = search(db2, 'stock.quant').find((q) => q.product_id === lotProd.id && q.location_id === wWh.lot_stock_id && q.quantity > 0);
   assert.equal(lotAtW.quantity, 4);
   assert.equal(lotAtW.package_id, pkg.id);
   assert.equal(read(db2, 'stock.lot', lotAtW.lot_id).name, 'L1');
-  const serAtW = search(db2, 'stock.quant').find((q) => q.product_id === serProd.id && q.location_id === wWh.lot_stock_id);
+  const serAtW = search(db2, 'stock.quant').find((q) => q.product_id === serProd.id && q.location_id === wWh.lot_stock_id && q.quantity > 0);
   assert.equal(serAtW.quantity, 1);
   assert.equal(read(db2, 'stock.lot', serAtW.lot_id).name, 'SN-1');
+
+  // Product kept in another unit (kg) with resupplyOptions warning and Arabic i18n pattern
+  db2 = write(db2, 'stock.warehouse', w, { resupply_wh_ids: [s] });
+  const kgRoute = search(db2, 'stock.route').find((r) => r.supplied_wh_id === w && r.supplier_wh_id === s);
+  const kgProd = create(db2, 'product', { name: 'Bulk Sugar', type: 'goods', qty_available: 0, cost: 10, uom: 'kg', uom_id: kgId, route_id: kgRoute.id });
+  let kgDb = stockAt(kgProd.db, sWh.lot_stock_id, kgProd.id, 3);
+  const opKg = create(kgDb, 'stock.warehouse.orderpoint', {
+    product_id: kgProd.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, route_id: null,
+  });
+  const kgOpts = resupplyOptions(opKg.db, read(opKg.db, 'stock.warehouse.orderpoint', opKg.id));
+  assert.equal(kgOpts.length, 1);
+  assert.equal(kgOpts[0].warning, 'Supplier Depot can only provide 3.0 kg, while the quantity to order is 10.0 kg.');
+  assert.match(translate(kgOpts[0].warning, 'ar'), /[\u0600-\u06FF]/);
+  assert.doesNotMatch(translate(kgOpts[0].warning, 'ar'), /can only provide/);
+
+  // Manufacturing order cannot consume stock in transit
+  const compProd = create(db, 'product', { name: 'Comp', type: 'goods', qty_available: 0, cost: 5 });
+  const finProd = create(compProd.db, 'product', { name: 'Finished', type: 'goods', qty_available: 0, cost: 20 });
+  const bom = create(finProd.db, 'mrp.bom', { name: 'BOM-1', product_id: finProd.id, product_qty: 1, components: [{ product_id: compProd.id, qty: 2 }] });
+  let moDb = stockAt(bom.db, sWh.lot_stock_id, compProd.id, 2);
+  moDb = resupplyChain(moDb, { route, product_id: compProd.id, qty: 2, origin: 'OP/MO-TRANSIT' });
+  const [moDeliv] = search(moDb, 'stock.picking').filter((pk) => pk.origin === 'OP/MO-TRANSIT').sort((a, b) => a.id - b.id);
+  moDb = run(moDb, 'stock.picking', moDeliv.id, 'Validate').db;
+  assert.equal(located(moDb, compProd.id, transitId), 2);
+  const mo = create(moDb, 'mrp.production', { product_id: finProd.id, bom_id: bom.id, product_qty: 1 });
+  const moConf = run(mo.db, 'mrp.production', mo.id, 'Confirm').db;
+  assert.equal(read(moConf, 'mrp.production', mo.id).components_availability, 'waiting');
+  assert.throws(() => run(moConf, 'mrp.production', mo.id, 'Produce'), /Not enough/i);
 });
 
 test('forecast at W/Stock and S/Stock, forecast report never double-counts, and cancel/return rules', () => {
@@ -463,7 +493,7 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
   const whA = whOf(ringDb, 'WH').id;
   const whB = whOf(ringDb, 'SUP').id;
   const whCRes = create(ringDb, 'stock.warehouse', { name: 'Depot C', code: 'DPC' });
-  ringDb = whCRes.db;
+  ringDb = ensureWarehouseLocations(whCRes.db, whCRes.id);
   const whC = whCRes.id;
   ringDb = write(ringDb, 'stock.warehouse', whA, { resupply_wh_ids: [whB] });
   ringDb = write(ringDb, 'stock.warehouse', whB, { resupply_wh_ids: [whC] });
@@ -480,20 +510,109 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
 });
 
 test('warehouse form hides Resupply From when company has one warehouse and shows it when two exist', async () => {
-  const { FormView } = await import('./views/FormView.jsx');
+  const { makeEl } = setupDom();
   const React = (await import('react')).default;
-  const dom = setupDom();
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  const { FormView } = await import('./views/FormView.jsx');
+  await initStore();
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  const leaf = { model: 'stock.warehouse', label: 'Warehouses' };
+  const base = '#/inventory/warehouses';
+  const fieldEl = () => find(host, (el) => el.getAttribute?.('aria-label') === 'Resupply From'
+    || (el.className === 'field-label' && el.textContent === 'Resupply From'));
   try {
-    let db = ensureMainWarehouse(seed());
+    const db = ensureMainWarehouse(seed());
     const w = whOf(db, 'WH').id;
-    dom.render(React.createElement(FormView, { model: 'stock.warehouse', id: w, db, onBack: () => {}, onOpen: () => {} }));
-    await waitFor(() => !find(dom.root, 'label', (l) => l.textContent.includes('Resupply From')));
+    await React.act(async () => {
+      await commit(db);
+      root.render(React.createElement(FormView, { leaf, id: w, base, params: new URLSearchParams() }));
+    });
+    assert.equal(Boolean(fieldEl()), false);
 
     const s = create(db, 'stock.warehouse', { name: 'Branch', code: 'BR' });
-    dom.render(React.createElement(FormView, { model: 'stock.warehouse', id: w, db: s.db, onBack: () => {}, onOpen: () => {} }));
-    await waitFor(() => find(dom.root, 'span', (el) => el.classList.contains('field-label') && el.textContent.includes('Resupply From'))
-      || find(dom.root, 'select', (el) => el.getAttribute('aria-label')?.includes('Resupply From')));
+    await React.act(async () => {
+      await commit(s.db);
+      root.render(React.createElement(FormView, { leaf, id: w, base, params: new URLSearchParams() }));
+    });
+    assert.equal(Boolean(fieldEl()), true);
   } finally {
-    dom.cleanup();
+    await React.act(async () => root.unmount());
   }
+});
+
+test('lifecycle: sale, credit/return, purchase/vendor-return invariants, and sync through applyDiff', () => {
+  let { db, w, s, p } = cleanSetup();
+  db = write(db, 'stock.warehouse', w, { resupply_wh_ids: [s] });
+  const route = search(db, 'stock.route').find((r) => r.supplied_wh_id === w && r.supplier_wh_id === s);
+  db = write(db, 'product', p, { route_id: route.id, invoice_policy: 'delivery' });
+  const sWh = read(db, 'stock.warehouse', s);
+  const wWh = read(db, 'stock.warehouse', w);
+  db = stockAt(db, sWh.lot_stock_id, p, 10);
+
+  // Confirm sale order at W (0 stock at W -> delivery waits; routeAction is 'stock')
+  const so = create(db, 'sale.order', {
+    partner_id: 1,
+    warehouse_id: w,
+    order_line: [{ product_id: p, qty: 4, price_unit: 50, tax: 0 }],
+  });
+  db = run(so.db, 'sale.order', so.id, 'Confirm').db;
+  const soOut = search(db, 'stock.picking').find((pk) => pk.sale_id === so.id);
+  assert.equal(soOut.state, 'waiting');
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered ?? 0, 0);
+
+  // Confirm a purchase order at W too -> resupply transfers never alter its received/returned quantities
+  const po = create(db, 'purchase.order', {
+    partner_id: 2,
+    warehouse_id: w,
+    order_line: [{ product_id: p, qty: 5, price_unit: 25, tax: 0 }],
+  });
+  db = run(po.db, 'purchase.order', po.id, 'Confirm Order').db;
+  const poIn = search(db, 'stock.picking').find((pk) => pk.purchase_id === po.id);
+
+  // Run resupply chain and sync its execution through applyDiff
+  const client1 = resupplyChain(db, { route, product_id: p, qty: 4, origin: 'SO-RESUP' });
+  const [resDeliv, resRcpt] = search(client1, 'stock.picking').filter((pk) => pk.origin === 'SO-RESUP').sort((a, b) => a.id - b.id);
+  const client2 = run(client1, 'stock.picking', resDeliv.id, 'Validate').db;
+  db = applyDiff(db, diffDb(db, client2));
+  assert.equal(located(db, p, transitLocationId(db, 1)), 4);
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered ?? 0, 0);
+  assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered ?? 0, 0);
+  assert.equal(search(db, 'account.move').filter((m) => m.sale_id === so.id).length, 0);
+
+  const client3 = run(db, 'stock.picking', resRcpt.id, 'Validate').db;
+  db = applyDiff(db, diffDb(db, client3));
+  assert.equal(located(db, p, wWh.lot_stock_id), 4);
+  // Resupply arrival reserved the waiting sale delivery into Ready
+  assert.equal(read(db, 'stock.picking', soOut.id).state, 'ready');
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered ?? 0, 0);
+  assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered ?? 0, 0);
+
+  // Deliver to customer, invoice, then return & credit note; vendor return on PO remains untouched
+  db = run(db, 'stock.picking', soOut.id, 'Validate').db;
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 4);
+  const invRes = run(db, 'sale.order', so.id, 'Create Invoice');
+  const invId = Number(invRes.go.split('/').at(-1));
+  db = run(invRes.db, 'account.move', invId, 'Confirm').db;
+  assert.equal(read(db, 'account.move', invId).amount_total, 200);
+  const cnRes = run(db, 'account.move', invId, 'Credit Note');
+  const cnId = Number(cnRes.go.split('/').at(-1));
+  db = run(cnRes.db, 'account.move', cnId, 'Confirm').db;
+  assert.equal(read(db, 'account.move', cnId).move_type, 'out_refund');
+
+  const retSale = returnPicking(db, read(db, 'stock.picking', soOut.id));
+  db = run(retSale.db, 'stock.picking', retSale.id, 'Validate').db;
+  assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 0);
+  assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered ?? 0, 0);
+  assert.equal(read(db, 'stock.picking', poIn.id).state, 'ready');
+
+  // Rename & archive warehouse through applyDiff without stock.route in diff, plus forged orderpoint route
+  const renamedClient = { ...db, records: { ...db.records, 'stock.warehouse': db.records['stock.warehouse'].map((rec) => (rec.id === w ? { ...rec, name: 'Hub W' } : rec)) } };
+  db = applyDiff(db, diffDb(db, renamedClient));
+  assert.equal(read(db, 'stock.route', route.id).name, 'Hub W: Supply Product from Supplier Depot');
+  const opS = create(db, 'stock.warehouse.orderpoint', { product_id: p, warehouse_id: s, location_id: sWh.lot_stock_id, product_min_qty: 0, product_max_qty: 5 });
+  const forgedOp = { ...opS.db, records: { ...opS.db.records, 'stock.warehouse.orderpoint': opS.db.records['stock.warehouse.orderpoint'].map((o) => (o.id === opS.id ? { ...o, resupply_route_id: route.id } : o)) } };
+  assert.throws(() => applyDiff(opS.db, diffDb(opS.db, forgedOp)), /warehouse/i);
 });

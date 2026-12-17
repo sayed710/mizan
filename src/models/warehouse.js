@@ -314,7 +314,7 @@ export const warehouseModels = {
       reception_steps: { type: 'selection', label: 'Incoming Shipments', options: [['one_step', 'Receive in one step'], ['two_steps', 'Receive then stock'], ['three_steps', 'Receive, quality, then stock']] },
       delivery_steps: { type: 'selection', label: 'Outgoing Shipments', options: [['ship_only', 'Deliver in one step'], ['pick_ship', 'Pick then ship'], ['pick_pack_ship', 'Pick, pack, then ship']] },
       resupply_wh_ids: {
-        type: 'many2many', relation: 'stock.warehouse', label: 'Resupply From',
+        type: 'many2many', relation: 'stock.warehouse', label: 'Resupply From', widget: 'many2many_tags',
         domain: (w, r) => w.id !== r?.id && w.active !== false && (w.company_id ?? 1) === (r?.company_id ?? 1),
         hideWhen: (r, db) => (db.records['stock.warehouse'] ?? []).filter((w) => w.active !== false && (w.company_id ?? 1) === (r?.company_id ?? 1)).length <= 1,
       },
@@ -322,9 +322,16 @@ export const warehouseModels = {
       active: { type: 'boolean', label: 'Active' },
     },
     defaults: () => ({ reception_steps: 'one_step', delivery_steps: 'ship_only', resupply_wh_ids: [], active: true }),
-    finalizeWrite: (_db, _before, after) => ({
-      resupply_wh_ids: [...new Set((after.resupply_wh_ids ?? []).filter((id) => Number.isInteger(id)))],
-    }),
+    prepareCreate: (db, vals) => (
+      Array.isArray(vals?.resupply_wh_ids)
+        ? { db, vals: { ...vals, resupply_wh_ids: [...new Set(vals.resupply_wh_ids)] } }
+        : undefined
+    ),
+    finalizeWrite: (_db, vals) => (
+      Array.isArray(vals.resupply_wh_ids)
+        ? { ...vals, resupply_wh_ids: [...new Set(vals.resupply_wh_ids)] }
+        : vals
+    ),
     guard: (db, before, r) => (typeof r.code !== 'string' || !/^[A-Za-z0-9_-]{1,10}$/.test(r.code) ? 'Use a short warehouse code (1–10 letters, digits, hyphens or underscores)'
       : warehouses(db).some((w) => w.id !== r.id && w.code.toUpperCase() === r.code.toUpperCase()) ? 'Warehouse code must be unique'
         : !['one_step', 'two_steps', 'three_steps'].includes(r.reception_steps) || !['ship_only', 'pick_ship', 'pick_pack_ship'].includes(r.delivery_steps) ? 'Select valid warehouse steps'
