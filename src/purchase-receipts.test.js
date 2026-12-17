@@ -639,6 +639,8 @@ test('a sibling receipt done and then returned in full still holds the sale deli
   db = run(db, 'stock.picking', receipt.id, 'Validate');
   db = run(db, 'stock.picking', receipt.id, 'Return');
   const back = search(db, 'stock.picking').find((p) => p.return_of === receipt.id);
+  db = run(db, 'stock.picking', back.id, 'Return All');
+  db = run(db, 'stock.picking', back.id, 'Mark as Todo');
   db = run(db, 'stock.picking', back.id, 'Validate');
   assert.equal(read(db, 'purchase.order', po).order_line[0].qty_delivered, 0, 'the vendor took the goods back');
   db = run(db, 'purchase.order', rfq.id, 'Cancel');

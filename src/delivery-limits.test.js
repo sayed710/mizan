@@ -29,17 +29,19 @@ test('a delivery is returned at most once in total, and returns reduce the deliv
   let next = press(db, 'stock.picking', picking, 'Validate').db;
   // First return: 4 of the 10.
   const first = press(next, 'stock.picking', picking, 'Return');
-  next = setQty(first.db, Number(first.go.split('/').at(-1)), 4);
   const firstId = Number(first.go.split('/').at(-1));
+  next = press(press(first.db, 'stock.picking', firstId, 'Return All').db, 'stock.picking', firstId, 'Mark as Todo').db;
+  next = setQty(next, firstId, 4);
   assert.equal(read(next, 'stock.picking', firstId).sale_id, so);
   next = press(next, 'stock.picking', firstId, 'Validate').db;
   assert.equal(delivered(next, so), 6);
   // The next return offers only what is left, and cannot be raised above it.
   const second = press(next, 'stock.picking', picking, 'Return');
   const secondId = Number(second.go.split('/').at(-1));
-  assert.equal(read(second.db, 'stock.picking', secondId).move_ids[0].qty, 6);
-  assert.throws(() => press(setQty(second.db, secondId, 7), 'stock.picking', secondId, 'Validate'), /Returning 7 .* more than .* has left to return \(6\)/);
-  next = press(second.db, 'stock.picking', secondId, 'Validate').db;
+  const secondReady = press(press(second.db, 'stock.picking', secondId, 'Return All').db, 'stock.picking', secondId, 'Mark as Todo').db;
+  assert.equal(read(secondReady, 'stock.picking', secondId).move_ids[0].qty, 6);
+  assert.throws(() => press(setQty(secondReady, secondId, 7), 'stock.picking', secondId, 'Validate'), /Returning 7 .* more than .* has left to return \(6\)/);
+  next = press(secondReady, 'stock.picking', secondId, 'Validate').db;
   assert.equal(delivered(next, so), 0);
   assert.throws(() => press(next, 'stock.picking', picking, 'Return'), /already been returned/);
 });
@@ -48,7 +50,8 @@ const unitId = (db, name) => search(db, 'uom.uom').find((u) => u.name === name).
 const returnOf = (db, picking, qty) => {
   const out = press(db, 'stock.picking', picking, 'Return');
   const id = Number(out.go.split('/').at(-1));
-  return { id, db: qty == null ? out.db : setQty(out.db, id, qty) };
+  const ready = press(press(out.db, 'stock.picking', id, 'Return All').db, 'stock.picking', id, 'Mark as Todo').db;
+  return { id, db: qty == null ? ready : setQty(ready, id, qty) };
 };
 
 test('returning stock units takes back the matching amount of a line sold in dozens', () => {

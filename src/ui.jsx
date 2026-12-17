@@ -1342,6 +1342,10 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       const text = display(db, field, value, record);
       return <pre className="readonly">{text}</pre>;
     }
+    if (field.badge && (value || value === false || value === 0)) {
+      const text = field.type === 'boolean' ? (value ? t(field.label) : '') : display(db, field, value, record);
+      if (text) return <span className={`badge${field.badge[value] ? ` badge-${field.badge[value]}` : ''}`}>{text}</span>;
+    }
     return <span className="readonly">{display(db, field, value, record)}</span>;
   }
   // aria-required rather than required: saving is validated by the app, not by native form validation.

@@ -6065,6 +6065,26 @@ const ar = {
   'Order available quantity': 'طلب الكمية المتاحة',
   'Order full quantity': 'طلب الكمية الكاملة',
   'Names that are not in Latin letters need a Zebra printer with the Swiss 721 Unicode font.': 'الأسماء غير المكتوبة بالحروف اللاتينية تتطلب طابعة Zebra مزودة بخط Swiss 721 Unicode.',
+  // Transfer corrections: Split, editable Return, Exchange, Deadline, Responsible (picking-corrections.js).
+  'Exchange of': 'استبدال من',
+  'Return All': 'إرجاع الكل',
+  Split: 'تقسيم',
+  Exchange: 'استبدال',
+  'My Transfers': 'تحويلاتي',
+  "Can't split: quantities done can't be above demand": 'لا يمكن التقسيم: الكميات المنفذة لا يمكن أن تتجاوز المطلوب',
+  'Nothing to split. Fill the quantities you want in a new transfer in the done quantities': 'لا يوجد ما يُقسَّم. أدخل الكميات التي تريدها في تحويل جديد ضمن الكميات المنفذة',
+  'Nothing to split, all demand is done. For split you need at least one line not fully fulfilled': 'لا يوجد ما يُقسَّم، كل الكمية المطلوبة منفذة. للتقسيم يلزم بند واحد على الأقل غير مكتمل التنفيذ',
+  'Split is only available on waiting or ready transfers': 'التقسيم متاح فقط للتحويلات قيد الانتظار أو الجاهزة',
+  'Exchange is only available on a ready or done return': 'الاستبدال متاح فقط لمرتجع جاهز أو منتهٍ',
+  'Exchange is only available on a return of a delivery': 'الاستبدال متاح فقط لمرتجع تسليم',
+  'This return already has an exchange': 'هذا المرتجع لديه استبدال بالفعل',
+  'Please specify at least one non-zero quantity.': 'يرجى تحديد كمية واحدة غير صفرية على الأقل.',
+  'Return All is only available on draft returns': 'إرجاع الكل متاح فقط للمرتجعات المسودة',
+  'Original transfer not found': 'لم يتم العثور على التحويل الأصلي',
+  'Clear is only available on draft returns': 'المسح متاح فقط للمرتجعات المسودة',
+  'Backorder link cannot be changed': 'لا يمكن تغيير رابط أمر المتابعة',
+  'Exchange link cannot be changed': 'لا يمكن تغيير رابط الاستبدال',
+  'Deadline cannot be changed manually': 'لا يمكن تغيير الموعد النهائي يدوياً',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

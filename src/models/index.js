@@ -130,6 +130,9 @@ import { purchaseReportModels } from './purchaseReport.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
 import { printLabelsButton, printLabelsListAction } from './labels.js';
 import { productQuantityModels } from './stock-forecast-report.js';
+import {
+  extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
+} from './picking-corrections.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -166,6 +169,11 @@ MODEL_MODULES.putawayModels = putawayModels;
 MODEL_MODULES.pickingExtensionModels = {
   get 'stock.picking'() { return extendPickingForPutaway(extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))))); },
 };
+MODEL_MODULES.pickingCorrectionModels = {
+  get 'stock.picking'() { return extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking']); },
+  get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
+  get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
+};
 MODEL_MODULES.productQuantityModels = productQuantityModels;
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
@@ -190,7 +198,7 @@ for (const [name, model] of Object.entries(models)) {
     const run = b.run;
     b.run = Object.assign((db, rec, ...rest) => {
       const current = (rec?.id && read(db, name, rec.id)) || rec;
-      if (!b.when(current, db)) throw new Error(b.unavailable || `${b.label} is not available for this record in its current state`);
+      if (!b.when(current, db)) throw new Error((typeof b.unavailable === 'function' ? b.unavailable(current, db) : b.unavailable) || `${b.label} is not available for this record in its current state`);
       return run(db, current, ...rest);
     }, { checked: true });
   }
