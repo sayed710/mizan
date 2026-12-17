@@ -5987,6 +5987,7 @@ const ar = {
   'You need to set a positive quantity.': 'يجب تحديد كمية موجبة.',
   'No product to print, if the product is archived please unarchive it before printing its label.': 'لا يوجد منتج للطباعة، إذا كان المنتج مؤرشفاً يرجى إلغاء أرشفته قبل طباعة ملصقه.',
   'Too many labels to print (maximum 5000).': 'عدد الملصقات كبير جداً للطباعة (الحد الأقصى 5000).',
+  'Names that are not in Latin letters need a Zebra printer with the Swiss 721 Unicode font.': 'الأسماء غير المكتوبة بالحروف اللاتينية تتطلب طابعة Zebra مزودة بخط Swiss 721 Unicode.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

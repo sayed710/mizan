@@ -75,9 +75,19 @@ function isCountInUnits(db, product) {
   const uomId = stockUomId(db, product);
   const uom = uomId ? read(db, 'uom.uom', uomId) : null;
   const cat = uom?.category_id ? read(db, 'uom.category', uom.category_id) : null;
-  if (cat) return cat.name === 'Unit';
+  if (cat) {
+    if (cat.name === 'Unit') return true;
+    const refUnit = (db.records?.['uom.uom'] ?? []).find((u) => u.category_id === cat.id && u.uom_type === 'reference');
+    return refUnit?.name === 'Units';
+  }
   return !product?.uom || ['unit', 'box'].includes(product.uom);
 }
+
+/** Shorten a code longer than 40 characters for error messages. */
+export const shortCode = (code) => {
+  const s = String(code ?? '');
+  return s.length > 40 ? `${s.slice(0, 39)}…` : s;
+};
 
 function pickingLineQty(picking, line, useDemand) {
   if (useDemand) return Number(line.qty) || 0;
