@@ -275,8 +275,12 @@ function buildContext(db, moveOrId) {
   const sellerRegistry = clean(company.company_registry);
   const sellerRegistryType = clean(company.pint_ae_legal_id_type);
   const sellerRegistryAuthority = clean(company.pint_ae_legal_authority);
-  if (sellerRegistry && !sellerRegistryType) errors.push('Seller registration type is missing');
+  // IBR-150-AE: a seller with a UAE endpoint (0235) declares its legal registration.
+  if (!sellerRegistry) errors.push('Seller legal registration is missing');
+  else if (!sellerRegistryType) errors.push('Seller registration type is missing');
+  // IBR-172-AE / IBR-012-AE: a trade license names its authority, a passport its issuing country.
   if (sellerRegistryType === 'TL' && !sellerRegistryAuthority) errors.push('Seller trade license authority is missing');
+  if (sellerRegistryType === 'PAS' && !sellerRegistryAuthority) errors.push('Seller passport issuing country is missing');
   const sellerEmail = clean(sellerRecord.email);
   const sellerPhone = clean(sellerRecord.phone);
 
@@ -295,6 +299,10 @@ function buildContext(db, moveOrId) {
   const buyerEmail = contactOr('email');
   const buyerPhone = contactOr('phone');
   const buyerRegistry = clean(legalBuyer?.company_registry || legalBuyer?.ref);
+  const buyerRegistryType = clean(legalBuyer?.pint_ae_legal_id_type);
+  const buyerRegistryAuthority = clean(legalBuyer?.pint_ae_legal_authority);
+  if (buyerRegistryType === 'TL' && !buyerRegistryAuthority) errors.push('Customer trade license authority is missing');
+  if (buyerRegistryType === 'PAS' && !buyerRegistryAuthority) errors.push('Customer passport issuing country is missing');
   let buyerSubentity = '';
 
   if (!partner) {
@@ -387,6 +395,7 @@ function buildContext(db, moveOrId) {
       ? clean(taxInfo.tax.tax_exemption_reason_code)
       : '';
 
+    if (taxInfo.category === 'E' && !exemptionReasonCode) errors.push(`Set the VAT exemption reason code of the tax on line "${lineLabel}"`);
     const unitCode = resolveUomCode(db, line);
     if (!unitCode) {
       errors.push(`Set the UN/ECE code of the unit of measure on line "${lineLabel}"`);
@@ -503,6 +512,11 @@ function buildContext(db, moveOrId) {
   const bank = move.partner_bank_id != null ? read(db, 'res.partner.bank', move.partner_bank_id) : null;
   const payeeAccount = clean(bank?.account_number || company.company_iban).replace(/\s+/g, '');
 
+  // IBR-151-AE: a document of only exempt/out-of-scope lines is the 480/81 kind,
+  // which needs the customer's legal registration and its type (IBR-136-AE, IBR-180-AE).
+  const allOutOfScope = parsedLines.length > 0 && parsedLines.every((l) => l.category === 'E' || l.category === 'O');
+  if (allOutOfScope && (!buyerRegistry || !buyerRegistryType)) errors.push('Customer legal registration and its type are required when every line is exempt or out of scope');
+
   return {
     errors,
     data: errors.length ? null : {
@@ -519,7 +533,7 @@ function buildContext(db, moveOrId) {
       docCurrency,
       docCurrencyCode,
       isExport,
-      allOutOfScope: parsedLines.every((l) => l.category === 'O'),
+      allOutOfScope,
       seller: {
         name: sellerName,
         vat: sellerVat,
@@ -547,6 +561,8 @@ function buildContext(db, moveOrId) {
         subentity: buyerSubentity,
         countryCode: buyerCountryCode,
         registry: buyerRegistry,
+        registryType: buyerRegistryType,
+        registryAuthority: buyerRegistryAuthority,
         email: buyerEmail,
         phone: buyerPhone,
       },
@@ -631,7 +647,7 @@ function renderTaxCategory(tagName, { category, percent, exemptionReasonCode, ex
     `${indent}<cac:${tagName}>`,
     `${indent}  <cbc:ID>${escapeXml(category)}</cbc:ID>`,
   ];
-  if (category !== 'O' && percent != null) {
+  if (category !== 'O' && category !== 'E' && percent != null) {
     lines.push(`${indent}  <cbc:Percent>${escapeXml(String(Number(percent)))}</cbc:Percent>`);
   }
   if (category === 'E') {
@@ -771,7 +787,7 @@ export function buildPintAeXml(db, moveOrId) {
       countryCode: seller.countryCode,
       legalCompanyId: seller.registry,
       legalAgencyId: seller.registryType,
-      legalAgencyName: seller.registryType === 'TL' ? seller.registryAuthority : '',
+      legalAgencyName: ['TL', 'PAS'].includes(seller.registryType) ? seller.registryAuthority : '',
       partyId: seller.vat || seller.tin,
       partyIdSchemeId: PINT_AE_ENDPOINT_SCHEME,
       email: seller.email,
@@ -789,8 +805,11 @@ export function buildPintAeXml(db, moveOrId) {
       zip: buyer.zip,
       subentity: buyer.subentity,
       countryCode: buyer.countryCode,
-      legalCompanyId: buyer.vat || buyer.registry,
-      legalSchemeId: buyer.vat && buyer.countryCode === 'AE' ? PINT_AE_ENDPOINT_SCHEME : undefined,
+      // IBR-180-AE: the legal registration goes out only with its type (BTAE-16); the TRN is in PartyTaxScheme.
+      legalCompanyId: buyer.registryType ? buyer.registry : '',
+      legalAgencyId: buyer.registry ? buyer.registryType : '',
+      legalAgencyName: buyer.registry && ['TL', 'PAS'].includes(buyer.registryType) ? buyer.registryAuthority : '',
+      // IBR-135-AE: without a TRN the registration also identifies the buyer (IBT-046).
       partyId: !buyer.vat ? buyer.registry : '',
       partyIdSchemeId: undefined,
       email: buyer.email,
@@ -830,6 +849,18 @@ export function buildPintAeXml(db, moveOrId) {
       ...(clean(move.payment_reference) ? [`    <cbc:PaymentID>${escapeXml(clean(move.payment_reference))}</cbc:PaymentID>`] : []),
       ...(payeeAccount ? ['    <cac:PayeeFinancialAccount>', `      <cbc:ID>${escapeXml(payeeAccount)}</cbc:ID>`, '    </cac:PayeeFinancialAccount>'] : []),
       '  </cac:PaymentMeans>',
+    );
+  }
+
+  // IBR-153-AE / IBR-159-AE: a foreign-currency document states its rate to AED (BTAE-04).
+  if (docCurrencyCode !== 'AED') {
+    out.push(
+      '  <cac:TaxExchangeRate>',
+      `    <cbc:SourceCurrencyCode>${escapeXml(docCurrencyCode)}</cbc:SourceCurrencyCode>`,
+      '    <cbc:TargetCurrencyCode>AED</cbc:TargetCurrencyCode>',
+      `    <cbc:CalculationRate>${round(aedContext.rateToAed, 6)}</cbc:CalculationRate>`,
+      `    <cbc:Date>${escapeXml(issueDate)}</cbc:Date>`,
+      '  </cac:TaxExchangeRate>',
     );
   }
 
@@ -882,30 +913,28 @@ export function buildPintAeXml(db, moveOrId) {
       `    <cbc:${qtyTag} ${unitAttr}>${fmtQty(line.qty)}</cbc:${qtyTag}>`,
       `    <cbc:LineExtensionAmount ${currAttr}>${fmtMoney(line.lineExtensionAmount, docCurrency)}</cbc:LineExtensionAmount>`,
       '    <cac:Item>',
-      ...(line.description && line.description !== line.itemName ? [`      <cbc:Description>${escapeXml(line.description)}</cbc:Description>`] : []),
+      `      <cbc:Description>${escapeXml(line.description || line.itemName)}</cbc:Description>`,
       `      <cbc:Name>${escapeXml(line.itemName)}</cbc:Name>`,
       ...renderTaxCategory('ClassifiedTaxCategory', line, '      '),
       '    </cac:Item>',
       '    <cac:Price>',
       `      <cbc:PriceAmount ${currAttr}>${priceAmtStr}</cbc:PriceAmount>`,
       `      <cbc:BaseQuantity ${unitAttr}>1</cbc:BaseQuantity>`,
-      ...(line.hasPriceDiscount ? [
-        '      <cac:AllowanceCharge>',
-        '        <cbc:ChargeIndicator>false</cbc:ChargeIndicator>',
-        `        <cbc:Amount ${currAttr}>${discountAmtStr}</cbc:Amount>`,
-        `        <cbc:BaseAmount ${currAttr}>${baseAmtStr}</cbc:BaseAmount>`,
-        '      </cac:AllowanceCharge>',
-      ] : []),
+      '      <cac:AllowanceCharge>',
+      '        <cbc:ChargeIndicator>false</cbc:ChargeIndicator>',
+      `        <cbc:Amount ${currAttr}>${line.hasPriceDiscount ? discountAmtStr : fmtUnitPrice(0, docCurrency)}</cbc:Amount>`,
+      `        <cbc:BaseAmount ${currAttr}>${line.hasPriceDiscount ? baseAmtStr : priceAmtStr}</cbc:BaseAmount>`,
+      '      </cac:AllowanceCharge>',
       '    </cac:Price>',
-      // Foreign-currency lines also carry their net amount and VAT in AED (IBR-104-AE).
-      ...(docCurrencyCode !== 'AED' ? [
-        '    <cac:ItemPriceExtension>',
-        `      <cbc:Amount currencyID="AED">${fmtMoney(line.lineExtensionAmount * aedContext.rateToAed, aedContext.aedCurrency)}</cbc:Amount>`,
+      // IBR-104-AE / IBR-194-AE: the line amount with VAT (BTAE-10) and its VAT (BTAE-08) in AED; no VAT on exempt lines (IBR-163-AE).
+      '    <cac:ItemPriceExtension>',
+      `      <cbc:Amount currencyID="AED">${fmtMoney((line.lineExtensionAmount + line.taxAmountRaw) * aedContext.rateToAed, aedContext.aedCurrency)}</cbc:Amount>`,
+      ...(line.category !== 'E' ? [
         '      <cac:TaxTotal>',
         `        <cbc:TaxAmount currencyID="AED">${fmtMoney(line.taxAmountRaw * aedContext.rateToAed, aedContext.aedCurrency)}</cbc:TaxAmount>`,
         '      </cac:TaxTotal>',
-        '    </cac:ItemPriceExtension>',
       ] : []),
+      '    </cac:ItemPriceExtension>',
       `  </cac:${lineTag}>`,
     );
   }
