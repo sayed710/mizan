@@ -1,6 +1,6 @@
 import { analyticPlanField } from '../analytic_distribution.js';
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { refreshReplenishment } from '../models/orderpoint-auto.js';
 import { ReplenishmentInfo } from './ReplenishmentInfo.jsx';
 import { canWriteModel, models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
@@ -30,6 +30,40 @@ import { ReportPrintView } from './FinancialReportPrint.jsx';
 import { propertyFilters, propertyListFields } from '../properties.js';
 
 export { actionRecords } from '../companyView.js';
+
+// One-shot handoff when a form button deletes the open record and returns to its menu list.
+let pendingNotice = null;
+export function setPendingNotice(base, notice) {
+  pendingNotice = notice ? { base, notice } : null;
+}
+function consumePendingNotice(base) {
+  if (!pendingNotice || (pendingNotice.base && pendingNotice.base !== base)) return null;
+  const { notice } = pendingNotice;
+  pendingNotice = null;
+  return notice;
+}
+
+export function NoticeBanner({ notice, onClose }) {
+  if (!notice) return null;
+  return (
+    <div className="alert alert-info" role="status">
+      <span>{t(notice.message)}</span>
+      {notice.links?.length > 0 && (
+        <>
+          {': '}
+          {notice.links.map((l, i) => (
+            <Fragment key={`${l.href}-${i}`}>
+              {i > 0 && ', '}
+              <a href={l.href}>{l.label}</a>
+            </Fragment>
+          ))}
+        </>
+      )}
+      {' '}
+      <button type="button" className="btn sm" aria-label={t('Close')} onClick={onClose}>×</button>
+    </div>
+  );
+}
 
 /** `rel=field:id` narrows an action to records linked to one parent (smart buttons). */
 export function parseRel(db, model, raw) {
@@ -121,9 +155,12 @@ export function ActionView({ leaf, base, params }) {
   const [infoRuleId, setInfoRuleId] = useState(null);
   const [batchReport, setBatchReport] = useState(null);
   const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
   const [isPrinting, setIsPrinting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const companyScope = db.settings?.allowed_company_ids?.join(',') ?? db.settings?.current_company_id ?? 1;
+  const noticeScope = `${leaf.key}:${base}:${companyScope}`;
+  const prevNoticeScope = useRef(noticeScope);
 
   // Pivot drill-down: only for account.invoice.report
   const [drillState, setDrillState] = useState(null); // null = closed; { ids: Set, db }
@@ -138,6 +175,16 @@ export function ActionView({ leaf, base, params }) {
 
   // Clear main selection and error only when company scope changes.
   useEffect(() => { setSelected(new Set()); setError(null); }, [companyScope]);
+  // Read a one-shot pending notice on mount, and clear notice when the menu or company changes.
+  useEffect(() => {
+    const pending = consumePendingNotice(base);
+    if (prevNoticeScope.current !== noticeScope) {
+      prevNoticeScope.current = noticeScope;
+      setNotice(pending);
+    } else if (pending) {
+      setNotice(pending);
+    }
+  }, [noticeScope, base]);
   // Reset drill panel on company scope or search/view changes.
   useEffect(() => { setDrillState(null); }, [companyScope, pageKey]);
 
@@ -208,6 +255,7 @@ export function ActionView({ leaf, base, params }) {
     if (!canWrite) return;
     if (!confirm(t('Delete {n} record(s)?', { n: selected.size }))) return;
     try {
+      setNotice(null);
       commit(unlink(getDb(), model, [...selected]));
       setSelected(new Set());
     } catch (e) {
@@ -247,12 +295,14 @@ export function ActionView({ leaf, base, params }) {
       return;
     }
     if (res?.results && res?.summary) setBatchReport(res);
+    if (res?.notice) setNotice(res.notice);
     if (res) commit(res.db ?? res);
     setSelected(new Set());
   };
   const confirmWizard = async (values) => {
     try {
       setError(null);
+      setNotice(null);
       const hasEmail = shouldSendEmail(wizard.action, wizard.spec, values);
       const { endpoint, live, channel } = sendTarget(wizard.action);
       if (hasEmail && channel && !confirmUnconfiguredSend(channel)) return;
@@ -329,6 +379,7 @@ export function ActionView({ leaf, base, params }) {
       setWizard(null);
       setSelected(new Set());
       if (res?.results && res?.summary) setBatchReport(res);
+      if (res?.notice) setNotice(res.notice);
       if (res?.message) alert(t(res.message));
       if (res?.downloads) triggerFileDownload(res.downloads);
       else if (res?.download) triggerFileDownload(res.download);
@@ -342,6 +393,7 @@ export function ActionView({ leaf, base, params }) {
       {listActions.map((action) => <button key={action.label} type="button" className="btn sm" onClick={() => {
         try {
           setError(null);
+          setNotice(null);
           const visibleSelection = records.filter((r) => selected.has(r.id)).map((r) => r.id);
           // Actions that change each record never fall back to "every filtered record".
           if (action.requiresSelection && !visibleSelection.length) throw new Error(selected.size ? 'None of the selected records match the current filter' : 'Select at least one record first');
@@ -437,6 +489,7 @@ export function ActionView({ leaf, base, params }) {
         view={view} search={{ ...search, groupBy }} setSearch={setSearch} extra={extra} besideNew={canUpload ? <UploadButton {...moveUpload} /> : null} filters={filters} groupBys={groupBys} listLabels={listLabels} groupByLabels={groupByLabels} listFields={listFields} />
       <SimulatedNote text={def.simulated} />
       {error && <div className="alert" role="alert">{error}</div>}
+      <NoticeBanner notice={notice} onClose={() => setNotice(null)} />
       {view === 'kanban' && <Kanban db={db} model={model} records={kanbanGroup ? records : records.slice(win.start, win.end)} open={open} groupBy={kanbanGroup} defaults={defaults} />}
       {view === 'list' && <List key={leaf.key || model} db={db} model={model} records={records} open={open} selected={selected} setSelected={setSelected} groupBy={groupBy} page={win} list={listCols} optionalList={optionalList} listFields={listFields} listDecoration={listDecoration} optionalStorageKey={leaf.key ? `mizan-list-cols:${leaf.key}` : null} listLabels={listLabels} emptyHelp={narrowed ? null : leaf.emptyHelp ?? def.emptyHelp} />}
       {view === 'graph' && <Graph db={db} model={model} records={records} groupBy={groupBy} listFields={listFields} />}

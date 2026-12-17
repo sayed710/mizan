@@ -9,6 +9,7 @@ import { apps, findLeaf, models, readOnlyForApps, writableModelsForApps } from '
 import { today, addDays } from './models/common.js';
 import { setupDom } from './test-support/dom.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
+import { setActor } from './models/actor.js';
 import { refreshReplenishment } from './models/orderpoint-auto.js';
 import { computeSnoozeEndDate, computeSnoozeInfo, snoozeWizardSpec, snoozeOrderpoint, unsnoozeOrderpoint } from './models/orderpoint-snooze.js';
 import { computeOrderpointInfo, applySuggestionChange, saveOrderpointInfo, coverageTone } from './models/orderpoint-info.js';
@@ -339,7 +340,245 @@ test('D List & ActionView: warnings, undo, deadline red, Category groupBy, open 
       assert.equal(allFind(host, (el) => props(el)?.role === 'alert').length, 0);
       assert.ok(getDb().records['stock.warehouse.orderpoint'].some((r) => r.product_id === raceProd.id));
       await React.act(async () => root2.unmount());
-    } finally { globalThis.fetch = prevFetch; globalThis.setInterval = prevSetInt; globalThis.alert = prevAlert; }
+    } finally { setActor(null); globalThis.fetch = prevFetch; globalThis.setInterval = prevSetInt; globalThis.alert = prevAlert; }
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+});
+
+test('Item 1 & 2: Order/Order To Max/Automate return { db, notice }, ActionView & FormView show/clear notice and redirect deleted auto rule', async () => {
+  const at = today();
+  const base = makeScenario();
+  let db = create(base.db, 'res.partner', { name: 'Second Vendor', supplier_rank: 1, company_id: 1 }).db;
+  const v2 = db.records['res.partner'].at(-1);
+  db = create(db, 'product', { name: 'Prod Two', type: 'goods', is_storable: true, company_id: 1 }).db;
+  const p2 = db.records.product.at(-1);
+  db = create(db, 'product.supplierinfo', { product_id: p2.id, partner_id: v2.id, min_qty: 1, price: 6, delay: 2, company_id: 1 }).db;
+  db = addPick(addPick(db, 'outgoing', base.wh, base.cust, base.prod, 5, at), 'outgoing', base.wh, base.cust, p2, 4, at);
+  db = refreshReplenishment(db, { at });
+  const r1 = search(db, 'stock.warehouse.orderpoint').find((r) => r.product_id === base.prod.id);
+  const r2 = search(db, 'stock.warehouse.orderpoint').find((r) => r.product_id === p2.id);
+
+  const orderAction = models['stock.warehouse.orderpoint'].listActions.find((a) => a.label === 'Order').run;
+  const maxAction = models['stock.warehouse.orderpoint'].listActions.find((a) => a.label === 'Order To Max').run;
+  const autoAction = models['stock.warehouse.orderpoint'].listActions.find((a) => a.label === 'Automate').run;
+
+  // Single document notice
+  const singleRes = orderAction(db, [r1.id]);
+  assert.ok(singleRes.db?.records && singleRes.notice);
+  assert.equal(singleRes.notice.message, 'The following replenishment order has been generated');
+  assert.equal(singleRes.notice.links.length, 1);
+  assert.match(singleRes.notice.links[0].href, /^#\/open\/purchase\.order\/\d+$/);
+
+  // Multiple documents notice
+  const multiRes = orderAction(db, [r1.id, r2.id]);
+  assert.equal(multiRes.notice.message, 'The following replenishment orders have been generated');
+  assert.equal(multiRes.notice.links.length, 2);
+
+  // Nothing to order notice
+  const zeroRuleDb = create(base.db, 'stock.warehouse.orderpoint', {
+    product_id: base.prod.id, location_id: base.wh.lot_stock_id, warehouse_id: base.wh.id,
+    company_id: 1, trigger: 'manual', product_min_qty: 0, product_max_qty: 0,
+  }).db;
+  const zeroRule = zeroRuleDb.records['stock.warehouse.orderpoint'].at(-1);
+  const emptyRes = orderAction(zeroRuleDb, [zeroRule.id]);
+  assert.equal(emptyRes.notice.message, 'Nothing to order.');
+  assert.equal(emptyRes.notice.links?.length ?? 0, 0);
+  assert.equal(maxAction(zeroRuleDb, [zeroRule.id]).notice.message, 'Nothing to order.');
+  assert.equal(autoAction(zeroRuleDb, [zeroRule.id]).notice.message, 'Nothing to order.');
+
+  // ActionView notice display, close, next action, menu change, company change
+  const host = mountHost();
+  const mem = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k), clear: () => mem.clear() };
+  try {
+    const React = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { initStore, commit, getDb } = await import('./store.js');
+    const { ActionView } = await import('./views/ActionView.jsx');
+    const { FormView } = await import('./views/FormView.jsx');
+    await initStore();
+
+    let uiDb = create(db, 'res.company', { name: 'Company Two' }).db;
+    const c2 = uiDb.records['res.company'].at(-1);
+    await commit(uiDb);
+    const invApp = apps.find((a) => a.id === 'inventory');
+    const leaf = findLeaf(invApp, 'replenishment');
+    const root = createRoot(host);
+    await React.act(async () => {
+      root.render(React.createElement(ActionView, { leaf, base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+    });
+    await React.act(async () => {});
+
+    const orderBtn = allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order')[0];
+    await React.act(async () => props(orderBtn).onClick());
+    const statusBox = () => allFind(host, (e) => props(e)?.role === 'status' && String(props(e)?.className || '').includes('alert-info'))[0];
+    assert.ok(statusBox(), 'ActionView renders alert-info status notice');
+    assert.ok(statusBox().textContent.includes('The following replenishment orders have been generated'));
+    const links = allFind(statusBox(), (e) => e.tagName === 'A');
+    assert.equal(links.length, 2);
+    assert.match(props(links[0]).href, /^#\/open\/purchase\.order\/\d+$/);
+
+    // Close button clears notice
+    const closeBtn = allFind(statusBox(), (e) => e.tagName === 'BUTTON')[0];
+    await React.act(async () => props(closeBtn).onClick());
+    assert.equal(statusBox(), undefined);
+
+    // Another action shows new notice or clears old notice
+    await commit(addPick(getDb(), 'outgoing', base.wh, base.cust, base.prod, 2, at));
+    const refreshedDb = refreshReplenishment(getDb(), { at });
+    await commit(refreshedDb);
+    const rSingle = search(getDb(), 'stock.warehouse.orderpoint').find((r) => r.product_id === base.prod.id);
+    assert.ok(rSingle);
+    await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order')[0]).onClick());
+    assert.ok(statusBox()?.textContent.includes('The following replenishment order has been generated'));
+
+    // Running another action clears previous notice
+    await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order To Max')[0]).onClick());
+    assert.equal(statusBox(), undefined);
+
+    // Company change clears notice
+    await commit(addPick(getDb(), 'outgoing', base.wh, base.cust, p2, 3, at));
+    await commit(refreshReplenishment(getDb(), { at }));
+    await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order')[0]).onClick());
+    assert.ok(statusBox());
+    await React.act(async () => {
+      await commit({ ...getDb(), settings: { ...getDb().settings, current_company_id: c2.id, allowed_company_ids: [c2.id] } });
+    });
+    assert.equal(statusBox(), undefined);
+
+    // Menu change clears notice
+    await React.act(async () => {
+      await commit({ ...getDb(), settings: { ...getDb().settings, current_company_id: 1, allowed_company_ids: [1] } });
+    });
+    await commit(addPick(getDb(), 'outgoing', base.wh, base.cust, base.prod, 2, at));
+    await commit(refreshReplenishment(getDb(), { at }));
+    await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order')[0]).onClick());
+    assert.ok(statusBox());
+    const prodLeaf = findLeaf(invApp, 'products');
+    await React.act(async () => {
+      root.render(React.createElement(ActionView, { leaf: prodLeaf, base: '#/inventory/products', params: new URLSearchParams('view=list') }));
+    });
+    assert.equal(statusBox(), undefined);
+
+    // FormView: manual rule shows notice on form, clears on next action or record change
+    const manRes = create(getDb(), 'stock.warehouse.orderpoint', {
+      product_id: base.prod.id, location_id: base.wh.lot_stock_id, warehouse_id: base.wh.id,
+      company_id: 1, trigger: 'manual', product_min_qty: 10, product_max_qty: 20,
+    });
+    const man2Res = create(manRes.db, 'stock.warehouse.orderpoint', {
+      product_id: p2.id, location_id: base.wh.lot_stock_id, warehouse_id: base.wh.id,
+      company_id: 1, trigger: 'manual', product_min_qty: 10, product_max_qty: 20,
+    });
+    await commit(man2Res.db);
+    await React.act(async () => {
+      root.render(React.createElement(FormView, { leaf, id: String(manRes.id), base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+    });
+    await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order')[0]).onClick());
+    assert.ok(statusBox()?.textContent.includes('The following replenishment order has been generated'));
+    await React.act(async () => {
+      root.render(React.createElement(FormView, { leaf, id: String(man2Res.id), base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+    });
+    assert.equal(statusBox(), undefined);
+
+    // Item 2: FormView Order & Order To Max on auto_created rule redirect to list and keep notice
+    for (const btnLabel of ['Order', 'Order To Max']) {
+      let autoDb = refreshReplenishment(addPick(base.db, 'outgoing', base.wh, base.cust, base.prod, 4, at), { at });
+      const autoRule = search(autoDb, 'stock.warehouse.orderpoint').find((r) => r.auto_created && r.product_id === base.prod.id);
+      await commit(autoDb);
+      globalThis.location.hash = `#/inventory/replenishment/${autoRule.id}?view=list`;
+      await React.act(async () => {
+        root.render(React.createElement(FormView, { key: `auto-${btnLabel}`, leaf, id: String(autoRule.id), base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+      });
+      await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === btnLabel)[0]).onClick());
+      assert.equal(read(getDb(), 'stock.warehouse.orderpoint', autoRule.id), undefined);
+      assert.equal(globalThis.location.hash, '#/inventory/replenishment?view=list');
+      await React.act(async () => {
+        root.render(React.createElement(ActionView, { key: `list-${btnLabel}`, leaf, base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+      });
+      assert.ok(statusBox()?.textContent.includes('The following replenishment order has been generated'));
+      assert.equal(allFind(statusBox(), (e) => e.tagName === 'A').length, 1);
+      // Consumed once
+      await React.act(async () => {
+        root.render(React.createElement(ActionView, { key: `list-2-${btnLabel}`, leaf, base: '#/inventory/replenishment', params: new URLSearchParams('view=list') }));
+      });
+      assert.equal(statusBox(), undefined);
+    }
+    await React.act(async () => root.unmount());
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+});
+
+test('Item 5: ReplenishmentInfo formats numbers like lists and uses dir="ltr" for forecast and To Order', async () => {
+  const at = today();
+  const base = makeScenario({ leadDays: 3, horizonDays: 365 });
+  let db = write(base.db, 'product.supplierinfo', base.seller.id, { min_qty: 0.1 + 0.2, price: 12.5 });
+  db = addPick(db, 'outgoing', base.wh, base.cust, base.prod, 5, at);
+  db = create(db, 'stock.warehouse.orderpoint', {
+    product_id: base.prod.id, location_id: base.wh.lot_stock_id, warehouse_id: base.wh.id,
+    company_id: 1, trigger: 'manual', product_min_qty: 0, product_max_qty: 0,
+  }).db;
+  const rule = db.records['stock.warehouse.orderpoint'].at(-1);
+
+  const host = mountHost();
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { ReplenishmentInfo } = await import('./views/ReplenishmentInfo.jsx');
+  const root = createRoot(host);
+  await React.act(async () => {
+    root.render(React.createElement(ReplenishmentInfo, { db, ruleId: rule.id, commit: async () => ({ ok: true }), onClose: () => {}, at }));
+  });
+  const ltrSpans = allFind(host, (e) => e.tagName === 'SPAN' && props(e)?.dir === 'ltr');
+  assert.ok(ltrSpans.some((s) => s.textContent === '-5.00'), 'negative forecast shown in dir="ltr" span formatted like list');
+  assert.ok(ltrSpans.some((s) => s.textContent === '5.00'), 'To Order shown in dir="ltr" span formatted like list');
+  await React.act(async () => props(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Vendors')[0]).onClick());
+  assert.equal(host.textContent.includes('0.30000000000000004'), false);
+  assert.ok(host.textContent.includes('0.30'));
+  assert.ok(host.textContent.includes('$12.50'));
+  await React.act(async () => root.unmount());
+});
+
+test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM, keeps normal BoM', () => {
+  const at = today();
+  const base = makeScenario();
+  let db = create(base.db, 'res.company', { name: 'Other Co', horizon_days: 365 }).db;
+  const c2 = db.records['res.company'].at(-1);
+  const mkProd = (d, name) => {
+    const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
+    return [res.db, res.id];
+  };
+  let pKit, pNorm, pOther;
+  [db, pKit] = mkProd(db, 'Kit Prod');
+  [db, pNorm] = mkProd(db, 'Normal BoM Prod');
+  [db, pOther] = mkProd(db, 'Other Co BoM Prod');
+  db = create(db, 'mrp.bom', { name: 'Kit BoM', product_id: pKit, product_qty: 1, type: 'phantom', company_id: 1, components: [] }).db;
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, type: 'normal', company_id: 1, components: [] }).db;
+  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, type: 'normal', company_id: c2.id, components: [] }).db;
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pKit, uom_id: base.prod.uom_id }, 3, at);
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pNorm, uom_id: base.prod.uom_id }, 3, at);
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pOther, uom_id: base.prod.uom_id }, 3, at);
+  const out = refreshReplenishment(db, { at });
+  const rules = search(out, 'stock.warehouse.orderpoint');
+  assert.equal(rules.find((r) => r.product_id === pKit)?.route_id, 'buy');
+  assert.equal(rules.find((r) => r.product_id === pNorm)?.route_id, 'manufacture');
+  assert.equal(rules.find((r) => r.product_id === pOther)?.route_id, 'buy');
+});
+
+test('Item 7: computeSnoozeInfo formats month name in current language', async () => {
+  const at = '2026-12-16';
+  assert.equal(computeSnoozeInfo({ snoozed_until: '2026-12-20', snooze_reason: 'Waiting for price' }, at), 'Dec 20 - Waiting for price');
+  const prevStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = { getItem: (k) => (k === 'mizan-lang' ? 'ar' : null), setItem() {} };
+    const { dateLocale: arLocale } = await import(`./i18n.js?snooze-ar=${Date.now()}`);
+    const out = computeSnoozeInfo({ snoozed_until: '2026-12-20', snooze_reason: 'Waiting for price' }, at, arLocale);
+    assert.notEqual(out, 'Dec 20 - Waiting for price');
+    assert.match(out, /[\u0600-\u06FF]/);
+    assert.ok(out.endsWith(' - Waiting for price'));
   } finally {
     if (prevStorage === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevStorage;

@@ -1,5 +1,5 @@
 // Automatic replenishment rule creation and cleanup for manual zero-min/max rules.
-import { create, read, unlink, validate } from '../orm.js';
+import { create, read, unlink } from '../orm.js';
 import { today } from './common.js';
 import {
   computeQtyToOrder,
@@ -43,49 +43,35 @@ function replenishLocations(db, companyId) {
   return byLoc;
 }
 
-function batchCreateOrderpoints(db, items) {
-  if (!items.length) return db;
-  if (items.length <= 20) return items.reduce((d, v) => create(d, 'stock.warehouse.orderpoint', v).db, db);
-  const existing = db.records['stock.warehouse.orderpoint'] ?? [];
-  let seq = existing.reduce((m, r) => Math.max(m, r.id ?? 0), db.seq?.['stock.warehouse.orderpoint'] ?? 0);
-  const now = new Date().toISOString();
-  const created = [];
-  const msgs = [];
-  for (const vals of items) {
-    seq += 1;
-    const rec = {
-      name: `OP/${String(seq).padStart(4, '0')}`,
-      trigger: 'auto',
-      route_id: 'buy',
-      product_min_qty: 0,
-      product_max_qty: 0,
-      min_max_based_on: 'thirty_days',
-      min_max_based_on_factor: 100,
-      daily_demand: 0,
-      qty_to_order_manual: null,
-      active: true,
-      ...vals,
-      id: seq,
-    };
-    const err = validate('stock.warehouse.orderpoint', rec, db, true);
-    if (err) throw new Error(err);
-    created.push(rec);
-    msgs.push({
-      id: crypto.randomUUID(),
-      model: 'stock.warehouse.orderpoint',
-      res_id: seq,
-      body: 'Reordering Rule: record created',
-      kind: 'tracking',
-      author: 'Admin',
-      date: now,
-      company_id: rec.company_id || 1,
-    });
+/** Notice summarizing purchase/manufacturing orders created or updated by a replenishment action. */
+export function replenishmentOrderNotice(before, after) {
+  const links = [];
+  for (const model of ['purchase.order', 'mrp.production']) {
+    const prevById = new Map((before?.records?.[model] ?? []).map((r) => [r.id, r]));
+    for (const rec of after?.records?.[model] ?? []) {
+      if (prevById.get(rec.id) !== rec) {
+        links.push({ label: rec.name || `${model} #${rec.id}`, href: `#/open/${model}/${rec.id}` });
+      }
+    }
   }
+  if (!links.length) return { message: 'Nothing to order.', links: [] };
+  const message = links.length === 1
+    ? 'The following replenishment order has been generated'
+    : 'The following replenishment orders have been generated';
+  return { message, links };
+}
+
+/** Run a replenishment DB transform and return `{ db, notice }` for list/form actions. */
+export function orderWithNotice(db, fn) {
+  const next = fn(db);
+  return { db: next, notice: replenishmentOrderNotice(db, next) };
+}
+
+function autoRuleCandidate(p, locId, wh, companyId, route) {
   return {
-    ...db,
-    records: { ...db.records, 'stock.warehouse.orderpoint': [...existing, ...created] },
-    seq: { ...db.seq, 'stock.warehouse.orderpoint': seq },
-    messages: [...(db.messages ?? []), ...msgs],
+    id: null, product_id: p.id, location_id: locId, warehouse_id: wh.id, company_id: companyId,
+    trigger: 'manual', product_min_qty: 0, product_max_qty: 0, route_id: route,
+    replenishment_uom_id: null, supplier_id: null,
   };
 }
 
@@ -97,7 +83,7 @@ function findMissingAutoRules(db, companyId, at) {
   );
   const bomProducts = new Set(
     (db.records['mrp.bom'] ?? [])
-      .filter((b) => b.active !== false && (!b.company_id || b.company_id === companyId))
+      .filter((b) => b.active !== false && b.type !== 'phantom' && b.type !== 'kit' && (!b.company_id || b.company_id === companyId))
       .map((b) => b.product_id),
   );
   const storableProducts = (db.records.product ?? []).filter(
@@ -109,33 +95,13 @@ function findMissingAutoRules(db, companyId, at) {
     for (const p of storableProducts) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
       const route = p.route === 'mto_make' || bomProducts.has(p.id) ? 'manufacture' : 'buy';
-      const cand = {
-        id: null,
-        product_id: p.id,
-        location_id: locId,
-        warehouse_id: wh.id,
-        company_id: companyId,
-        trigger: 'manual',
-        product_min_qty: 0,
-        product_max_qty: 0,
-        route_id: route,
-        replenishment_uom_id: null,
-        supplier_id: null,
-      };
+      const cand = autoRuleCandidate(p, locId, wh, companyId, route);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);
       if (!(plan.forecastAtHorizon < 0 && plan.forecastAtHorizon + plan.inProgress < 0)) continue;
       toCreate.push({
-        name: 'Replenishment Report',
-        product_id: p.id,
-        location_id: locId,
-        warehouse_id: wh.id,
-        company_id: companyId,
-        trigger: 'manual',
-        route_id: route,
-        product_min_qty: 0,
-        product_max_qty: 0,
-        auto_created: true,
+        name: 'Replenishment Report', product_id: p.id, location_id: locId, warehouse_id: wh.id,
+        company_id: companyId, trigger: 'manual', route_id: route, product_min_qty: 0, product_max_qty: 0, auto_created: true,
       });
     }
   }
@@ -174,5 +140,5 @@ export function refreshReplenishment(db, { at = today() } = {}) {
   if (deleteIds.length) next = unlink(next, 'stock.warehouse.orderpoint', deleteIds);
   const toCreate = findMissingAutoRules(next, companyId, at);
   if (!toCreate.length) return next;
-  return batchCreateOrderpoints(next, toCreate);
+  return toCreate.reduce((d, vals) => create(d, 'stock.warehouse.orderpoint', vals).db, next);
 }

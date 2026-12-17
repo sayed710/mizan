@@ -1,5 +1,6 @@
 // Reordering rule snooze calculations, guards, and dialog specification.
 import { read, write } from '../orm.js';
+import { dateLocale } from '../i18n.js';
 import { addDays, pad, today, validDate } from './common.js';
 
 export const SNOOZE_CHOICES = [
@@ -11,8 +12,6 @@ export const SNOOZE_CHOICES = [
 
 export const SNOOZE_CREATE_AUTO_ERROR = 'You can not create a snoozed orderpoint that is not manually triggered.';
 export const SNOOZE_WRITE_AUTO_ERROR = "You can only snooze manual orderpoints. You should rather archive 'auto-trigger' orderpoints if you do not want them to be triggered.";
-
-const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 export const isSnoozed = (r, at = today()) => Boolean(r?.snoozed_until && r.snoozed_until > at);
 
@@ -34,10 +33,10 @@ export function computeSnoozeEndDate(duration = '1_day', at = today()) {
   return addDays(at, 1);
 }
 
-export function computeSnoozeInfo(r, at = today()) {
+export function computeSnoozeInfo(r, at = today(), locale = dateLocale) {
   if (!isSnoozed(r, at) || !validDate(r.snoozed_until)) return '';
-  const [, m, d] = r.snoozed_until.split('-').map(Number);
-  const dateLabel = `${SHORT_MONTHS[m - 1]} ${d}`;
+  const dateLabel = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    .format(new Date(`${r.snoozed_until}T00:00:00Z`));
   const reason = String(r.snooze_reason ?? '').trim();
   return reason ? `${dateLabel} - ${reason}` : dateLabel;
 }

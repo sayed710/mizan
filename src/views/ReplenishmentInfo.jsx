@@ -10,11 +10,13 @@ import {
   saveOrderpointInfo,
 } from '../models/orderpoint-info.js';
 import { write } from '../orm.js';
-import { formatDate } from '../ui.jsx';
+import { models } from '../models/index.js';
+import { display, formatDate } from '../ui.jsx';
 
 const Line = ({ label, children }) => <div className="field"><span className="field-label">{t(label)}</span><span>{children}</span></div>;
 
-function LeadTimeline({ info, draft, onChangeMinMax }) {
+function LeadTimeline({ db, info, draft, onChangeMinMax }) {
+  const opFields = models['stock.warehouse.orderpoint'].fields;
   return (
     <div>
       {info.isManufacture
@@ -24,14 +26,14 @@ function LeadTimeline({ info, draft, onChangeMinMax }) {
       {!info.isManufacture && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
       <Line label="Receipt Date">{formatDate(info.receiptDate)}</Line>
       <Line label="Time Horizon">+ {info.horizonDays} {t('days')}</Line>
-      <Line label="Forecast at horizon date">{info.forecastAtHorizon}</Line>
+      <Line label="Forecast at horizon date"><span dir="ltr">{display(db, opFields.qty_forecast, info.forecastAtHorizon, info.rule)}</span></Line>
       {[['min', 'Min'], ['max', 'Max']].map(([key, label]) => (
         <div className="field" key={key}>
           <label htmlFor={`rep-info-${key}`}>{t(label)}</label>
           <input id={`rep-info-${key}`} type="number" step="any" value={draft[key]} onChange={(e) => onChangeMinMax({ [key]: e.target.value })} />
         </div>
       ))}
-      <Line label="To Order"><strong>{info.toOrder}</strong></Line>
+      <Line label="To Order"><strong><span dir="ltr">{display(db, opFields.qty_to_order, info.toOrder, info.rule)}</span></strong></Line>
     </div>
   );
 }
@@ -116,8 +118,9 @@ function SuggestionPanel({ db, ruleId, info, draft, setDraft, at }) {
   );
 }
 
-function VendorsTab({ info, onSelectVendor }) {
+function VendorsTab({ db, info, onSelectVendor }) {
   if (!info.vendors.length) return <p className="muted">{t('No vendor pricelists configured.')}</p>;
+  const supplierFields = models['product.supplierinfo'].fields;
   return (
     <div className="list-wrap">
       <table className="list">
@@ -134,8 +137,8 @@ function VendorsTab({ info, onSelectVendor }) {
           {info.vendors.map((v) => (
             <tr key={v.id} className={v.selected ? 'bold' : ''}>
               <td>{v.vendor}</td>
-              <td className="num">{v.min_qty}</td>
-              <td className="num">{v.price}</td>
+              <td className="num">{display(db, supplierFields.min_qty, v.min_qty, v)}</td>
+              <td className="num">{display(db, supplierFields.price, v.price, v)}</td>
               <td className="num">{v.delay} {t('days')}</td>
               <td>
                 <button type="button" className="btn sm" onClick={() => onSelectVendor(v.id)}>
@@ -165,6 +168,7 @@ function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, onSelectVendor }
     return (
       <div className="rep-info">
         <LeadTimeline
+          db={db}
           info={info}
           draft={draft}
           onChangeMinMax={(patch) => setDraft((prev) => applySuggestionChange({ ...prev, ...patch }, {}, { recalcDaysOnly: true }))}
@@ -173,7 +177,7 @@ function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, onSelectVendor }
       </div>
     );
   }
-  return <VendorsTab info={info} onSelectVendor={onSelectVendor} />;
+  return <VendorsTab db={db} info={info} onSelectVendor={onSelectVendor} />;
 }
 
 export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() }) {

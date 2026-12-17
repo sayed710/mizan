@@ -6011,6 +6011,9 @@ const ar = {
   'You need to set a positive quantity.': 'يجب تحديد كمية موجبة.',
   'No product to print, if the product is archived please unarchive it before printing its label.': 'لا يوجد منتج للطباعة، إذا كان المنتج مؤرشفاً يرجى إلغاء أرشفته قبل طباعة ملصقه.',
   'Too many labels to print (maximum 5000).': 'عدد الملصقات كبير جداً للطباعة (الحد الأقصى 5000).',
+  'The following replenishment order has been generated': 'تم إنشاء أمر إعادة التوريد التالي',
+  'The following replenishment orders have been generated': 'تم إنشاء أوامر إعادة التوريد التالية',
+  'Nothing to order.': 'لا يوجد ما يُطلب.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

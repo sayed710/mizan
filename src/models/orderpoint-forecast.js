@@ -162,6 +162,8 @@ function collectPlannedMoves(db, op) {
   const prod = read(db, 'product', op.product_id);
   const moves = [];
 
+  // Every transfer crossing the rule's location counts once, so a routed chain moves the stock at the step that
+  // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt).
   const isInside = (p, field, locOverride = null) => {
     const loc = locOverride ?? p[field];
     if (loc) return childIds.has(loc);
@@ -191,7 +193,7 @@ function collectPlannedMoves(db, op) {
     const made = mo.product_id === op.product_id ? Number(mo.product_qty) || 0 : 0;
     if (made) moves.push({ date: planDay(mo.date_finished || mo.date_deadline || mo.date_start), qty: made });
     const used = componentMoves(db, mo).filter((m) => m.product_id === op.product_id)
-      .reduce((sum, m) => sum + (Number(m.to_consume) || 0), 0);
+      .reduce((sum, m) => sum + (Number(m.to_consume) || 0), 0); // stock moves only when the order is done
     if (used) moves.push({ date: planDay(mo.date_start || mo.date_deadline), qty: -used });
   }
   return moves;

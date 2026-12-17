@@ -186,17 +186,17 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   const first = create(location.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: 'buy' });
   const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: 'buy' });
   const order = orderpointModels['stock.warehouse.orderpoint'].listActions.find((action) => action.label === 'Order').run;
-  let db = order(second.db, [first.id, second.id]);
+  let db = order(second.db, [first.id, second.id]).db;
   const rfq = search(db, 'purchase.order').find((po) => po.origin === 'Replenishment' && po.partner_id === vendor.id);
   const lines = (state) => read(state, 'purchase.order', rfq.id).order_line.filter((line) => line.product_id === product.id);
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
   db = applyDiff(second.db, diffDb(second.db, db), { author: 'test', isAdmin: false, allowed: null });
   assert.deepEqual(lines(db).map((line) => line.orderpoint_id), [first.id, second.id]);
-  db = order(db, [first.id, second.id]);
+  db = order(db, [first.id, second.id]).db;
   assert.equal(lines(db).reduce((sum, line) => sum + line.qty, 0), 30);
   db = write(db, 'stock.warehouse.orderpoint', first.id, { product_min_qty: 12, product_max_qty: 15 });
-  db = order(db, [first.id]);
+  db = order(db, [first.id]).db;
   assert.deepEqual(lines(db).map((line) => [line.orderpoint_id, line.qty]), [[first.id, 15], [second.id, 20]]);
 });
 

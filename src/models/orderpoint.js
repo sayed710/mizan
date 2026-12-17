@@ -26,7 +26,7 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
-import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings } from './orderpoint-auto.js';
+import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings, orderWithNotice } from './orderpoint-auto.js';
 import {
   computeSnoozeInfo,
   guardSnoozeOrderpoint,
@@ -471,9 +471,9 @@ export const orderpointModels = {
     ],
     defaultFilters: ['not_snoozed'],
     listActions: [
-      { label: 'Order', run: (db, ids) => orderOrderpoints(db, ids) },
-      { label: 'Order To Max', run: (db, ids) => orderToMax(db, ids) },
-      { label: 'Automate', run: (db, ids) => automateOrderpoint(db, ids) },
+      { label: 'Order', run: (db, ids) => orderWithNotice(db, (d) => orderOrderpoints(d, ids)) },
+      { label: 'Order To Max', run: (db, ids) => orderWithNotice(db, (d) => orderToMax(d, ids)) },
+      { label: 'Automate', run: (db, ids) => orderWithNotice(db, (d) => automateOrderpoint(d, ids)) },
       { label: 'Compute Min/Max from Demand', run: (db, ids) => computeMinMaxFromDemand(db, ids) },
       {
         label: 'Snooze',
@@ -514,9 +514,9 @@ export const orderpointModels = {
         ['min_max_based_on', 'min_max_based_on_factor', 'daily_demand'],
       ],
       buttons: [
-        { label: 'Order', primary: true, when: (r) => r.qty_to_order > 0, run: (db, r) => ({ db: orderOrderpoints(db, [r.id]) }) },
-        { label: 'Order To Max', run: (db, r) => ({ db: orderToMax(db, [r.id]) }) },
-        { label: 'Automate', when: (r) => r.trigger === 'manual' && r.qty_to_order > 0, run: (db, r) => ({ db: automateOrderpoint(db, [r.id]) }) },
+        { label: 'Order', primary: true, when: (r) => r.qty_to_order > 0, run: (db, r) => orderWithNotice(db, (d) => orderOrderpoints(d, [r.id])) },
+        { label: 'Order To Max', run: (db, r) => orderWithNotice(db, (d) => orderToMax(d, [r.id])) },
+        { label: 'Automate', when: (r) => r.trigger === 'manual' && r.qty_to_order > 0, run: (db, r) => orderWithNotice(db, (d) => automateOrderpoint(d, [r.id])) },
         { label: 'Compute Min/Max from Demand', run: (db, r) => ({ db: computeMinMaxFromDemand(db, [r.id]) }) },
         {
           label: 'Snooze',

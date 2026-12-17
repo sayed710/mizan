@@ -29,6 +29,8 @@ function vendorRows(db, op, prod, companyId, at) {
     .map((s) => ({
       id: s.id,
       partner_id: s.partner_id,
+      currency_id: s.currency_id ?? null,
+      company_id: s.company_id ?? companyId,
       vendor: read(db, 'res.partner', s.partner_id)?.name ?? '',
       min_qty: Number(s.min_qty ?? 0),
       price: Number(s.price ?? 0),
