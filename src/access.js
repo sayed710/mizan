@@ -9,3 +9,6 @@ export function appOpen(db, user, appId) {
 
 /** The employee linked to the signed-in login (hr.employee.user_login), if any. */
 export const myEmployeeId = (db, user) => (user ? (db.records['hr.employee'] ?? []).find((e) => e.user_login === user.login)?.id ?? null : null);
+
+/** True when `user` may view or adjust product valuation costs (Inventory, Accounting, Admin, or unrestricted). */
+export const canSeeCost = (db, user) => !user || user.isAdmin === true || !user.apps?.length || appOpen(db, user, 'inventory') || appOpen(db, user, 'accounting');

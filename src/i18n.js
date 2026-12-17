@@ -6116,6 +6116,10 @@ const ar = {
   'Backorder link cannot be changed': 'لا يمكن تغيير رابط أمر المتابعة',
   'Exchange link cannot be changed': 'لا يمكن تغيير رابط الاستبدال',
   'Deadline cannot be changed manually': 'لا يمكن تغيير الموعد النهائي يدوياً',
+  'Unit Cost History': 'سجل تكلفة الوحدة',
+  'Added Quantity': 'الكمية المضافة',
+  'Added Value': 'القيمة المضافة',
+  'Total Quantity': 'إجمالي الكمية',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

@@ -616,6 +616,7 @@ const allApps = [
         { key: 'stock-by-location', label: 'Locations', type: 'report', report: 'stockByLocation', feature: 'group_stock_multi_locations' },
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
+        { key: 'unit-cost-history', label: 'Unit Cost History', type: 'report', report: 'unitCostHistory', hidden: true },
         { key: 'forecast', label: 'Forecasted', type: 'report', report: 'forecastReport', hidden: true },
       ] },
     ],

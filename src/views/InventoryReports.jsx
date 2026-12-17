@@ -1,16 +1,20 @@
 import { Fragment, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { canSeeCost } from '../access.js';
+import { viewRecords } from '../companyView.js';
 import { downloadCsv, tableToRows } from '../csv.js';
 import { t } from '../i18n.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { groupMovesHistory, groupStockByLocation, movesHistory, stockByLocation } from '../models/inventory-moves.js';
 import { inventoryFeature } from '../models/inventory-features.js';
 import { inventoryOverview } from '../models/inventory-overview.js';
-import { useDb } from '../store.js';
+import { unitCostHistory } from '../models/unit-cost-history.js';
+import { read } from '../orm.js';
+import { getUser, useDb } from '../store.js';
 import { formatDate } from '../ui.jsx';
 import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
-import { companyNegativeFormat } from './reportCompany.jsx';
+import { companyNegativeFormat, reportMoney } from './reportCompany.jsx';
 
 export const fmtQty = (n) => Number((Number(n) || 0).toPrecision(12));
 export const paramNum = (params, key) => {
@@ -315,6 +319,94 @@ export function StockByLocationReport({ leaf }) {
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
       <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} limit={limit} more={more} />
+    </ReportPrintView>
+  );
+}
+
+const HISTORY_KINDS = {
+  in: 'Receipt',
+  out: 'Delivery',
+  adjustment: 'Inventory Adjustment',
+  revaluation: 'Revaluation',
+  landed: 'Landed Cost',
+};
+
+function CostHistoryTable({ tableRef, rows, showLot, fmtMoney, limit, more }) {
+  const headers = ['Date', 'Reference', 'Kind', ...(showLot ? ['Lot/Serial Number'] : []), 'Added Quantity', 'Added Value', 'Total Quantity', 'Total Value', 'Unit Cost', 'Description'];
+  const numStart = showLot ? 4 : 3;
+  return (
+    <div className="list-wrap"><table className="list report" ref={tableRef}>
+      <thead>
+        <tr>{headers.map((h, i) => <th key={h} className={i >= numStart && i <= numStart + 4 ? 'num' : undefined}>{t(h)}</th>)}</tr>
+      </thead>
+      <tbody>
+        {rows.slice(0, limit).map((row) => (
+          <tr key={row.id}>
+            <td>{row.date === '0001-01-01' ? t('Opening') : day(row.date)}</td>
+            <td>{row.pickingId ? <a href={`#/inventory/transfers/${row.pickingId}`}>{row.reference}</a> : row.reference}</td>
+            <td>{t(HISTORY_KINDS[row.kind] || row.kind)}</td>
+            {showLot && <td>{row.lotName}</td>}
+            <td className="num qty">{fmtQty(row.addedQty)}</td>
+            <td className="num">{fmtMoney(row.addedValue)}</td>
+            <td className="num qty">{fmtQty(row.totalQty)}</td>
+            <td className="num">{fmtMoney(row.totalValue)}</td>
+            <td className="num">{fmtMoney(row.unitCost)}</td>
+            <td>{row.description}</td>
+          </tr>
+        ))}
+        <MoreRow count={rows.length} limit={limit} more={more} cols={headers.length} />
+        {!rows.length && <tr><td colSpan={headers.length} className="muted">{t('No records found.')}</td></tr>}
+      </tbody>
+    </table></div>
+  );
+}
+
+export function UnitCostHistoryReport({ leaf, params }) {
+  const db = useDb();
+  const tableRef = useRef(null);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const { limit, more, whole } = useRowLimit(isPrinting);
+  const allowed = canSeeCost(db, getUser());
+  const goods = useMemo(() => viewRecords(db, 'product').filter((p) => p.type === 'goods'), [db]);
+  const paramId = paramNum(params, 'product_id');
+  const productId = (paramId && read(db, 'product', paramId)?.type === 'goods') ? paramId : (goods[0]?.id ?? null);
+  const product = productId ? read(db, 'product', productId) : null;
+  const rows = useMemo(() => (allowed && productId ? unitCostHistory(db, productId).slice().reverse() : []), [allowed, db, productId]);
+  const { company, companies } = printCtx(db, isPrinting);
+  const fmtMoney = reportMoney(db, currentCompany(db));
+  const showLot = Boolean(product?.lot_valuated || rows.some((r) => r.lotName));
+  const colTypes = ['date', 'text', 'text', ...(showLot ? ['text'] : []), 'quantity', 'number', 'quantity', 'number', 'number', 'text'];
+  const title = t(leaf?.label || 'Unit Cost History');
+
+  if (!allowed) {
+    return (
+      <div className="dashboard">
+        <div className="control-panel"><h1 className="cp-title">{title}</h1></div>
+        <p className="muted">{t('No records found.')}</p>
+      </div>
+    );
+  }
+
+  const controls = (
+    <div className="control-panel">
+      <h1 className="cp-title">{title}</h1>
+      <label className="inline-select">
+        {t('Product')}
+        <select aria-label={t('Product')} value={productId ?? ''} onChange={(e) => { window.location.hash = `#/inventory/unit-cost-history?product_id=${Number(e.target.value)}`; }}>
+          {goods.map((p) => <option key={p.id} value={p.id}>{p.default_code ? `[${p.default_code}] ${p.name}` : p.name}</option>)}
+        </select>
+      </label>
+      {product && <a className="btn sm" href={`#/inventory/products/${product.id}`}>{product.name}</a>}
+      <span className="spacer" />
+      <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
+      <button type="button" className="btn sm" onClick={whole(() => exportCsvFile(tableRef.current, 'unit_cost_history', colTypes.length))}>{t('Download CSV')}</button>
+      <button type="button" className="btn sm" onClick={whole(() => exportXlsxFile(tableRef.current, 'unit_cost_history', leaf?.label || 'Unit Cost History', colTypes, db))}>{t('Export XLSX')}</button>
+    </div>
+  );
+
+  return (
+    <ReportPrintView active={isPrinting} company={company} companies={companies} title={title} subtitle={product?.name || ''} controls={controls} onBack={() => setIsPrinting(false)}>
+      <CostHistoryTable tableRef={tableRef} rows={rows} showLot={showLot} fmtMoney={fmtMoney} limit={limit} more={more} />
     </ReportPrintView>
   );
 }

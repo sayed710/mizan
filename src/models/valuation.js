@@ -1,4 +1,5 @@
 // Stock valuation and physical inventory over warehouse-wide product quantities.
+import { canSeeCost } from '../access.js';
 import { accountInCompany } from './account-company.js';
 import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
@@ -514,7 +515,7 @@ export function revalueCostChange(db, before, after, { date = today() } = {}) {
 }
 
 /** Layers of one company in the order they happened. */
-const history = (db, productId, company, lotId = null) => layers(db, productId, company, lotId).slice().sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+export const history = (db, productId, company, lotId = null) => layers(db, productId, company, lotId).slice().sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
 
 /**
  * The layers a costing method is replayed over. Corrections posted by earlier method changes are left out: they
@@ -1251,7 +1252,18 @@ export const valuationModels = {
       valuation: { type: 'selection', label: 'Inventory Valuation', options: [['manual_periodic', 'Manual Periodic'], ['real_time', 'Automated']] },
     },
     defaults: (id) => ({ ...salesModels.product.defaults?.(id), cost_method: 'standard', valuation: null }),
-    form: { ...salesModels.product.form, groups: [...salesModels.product.form.groups, ['cost_method', 'valuation']] },
+    form: {
+      ...salesModels.product.form,
+      buttons: [
+        ...(salesModels.product.form?.buttons ?? []),
+        {
+          label: 'Unit Cost History',
+          when: (r, db, user) => Boolean(r?.id) && r.type === 'goods' && canSeeCost(db, user),
+          run: (_db, r) => ({ go: `#/inventory/unit-cost-history?product_id=${r.id}` }),
+        },
+      ],
+      groups: [...salesModels.product.form.groups, ['cost_method', 'valuation']],
+    },
     };
   },
   'stock.valuation.layer': {
