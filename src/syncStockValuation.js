@@ -15,6 +15,7 @@ const COST_MISMATCH = 'The stock revaluation of {1} does not match the server co
 const SHARED_COST = 'Stock of {1} in another company must be revalued too; ask a user of all its companies to change its cost';
 const OPEN = ['draft', 'waiting', 'ready'];
 
+const FORGED_DELIVERY = 'Delivered quantities of {1} do not match its validated transfers';
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
 const remaining = (layer) => [round(layer.remaining_qty, 4), round(layer.remaining_value, 2)];
@@ -261,7 +262,7 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const counts = appliedCounts(original, staged, changed, layers).filter(repeated);
   const scraps = validatedScraps(original, changed, layers).filter(repeated);
   const corrections = pickingCorrections(original, staged, changed, layers);
-  if (!done.length && !costed.size && !landedCosts.length && !counts.length && !scraps.length && !corrections.length) return { error: null, verified };
+  if (!done.length && !costed.size && !landedCosts.length && !counts.length && !scraps.length && !corrections.length) return { error: null, verified, replay: null };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
   const mismatchTarget = pickings[0] ?? corrections[0]?.picking;
@@ -284,11 +285,34 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const hasUnplaced = [...edits, ...corrections, ...landedCosts].some((edit) => !edit.layer);
   const replays = (hasUnplaced && pickings.length ? [false, true] : [false])
     .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps, ...landedCosts, ...corrections], bills, layers }, placedLate));
-  if (!replays.some((replay) => replay && valuationOutcome(replay, original, scope) === expected && (!corrections.length || correctionOutcome(replay, corrections) === expectedCorr))) {
+  const replay = replays.find((item) => item && valuationOutcome(item, original, scope) === expected && (!corrections.length || correctionOutcome(item, corrections) === expectedCorr));
+  if (!replay) {
     const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };
   }
   for (const layer of layers) if (layer.move_id && inScope(staged, layer, scope)) verified.add(layer.move_id);
   for (const { landed } of landedCosts) for (const id of landed.account_move_ids ?? []) if (!read(original, 'account.move', id)) verified.add(id);
-  return { error: null, verified };
+  return { error: null, verified, replay };
+}
+
+/**
+ * Delivered quantities of stored goods on the diff's sale orders, per product, must be what the server's replay of
+ * the diff's transfers gives (or what it stored, with nothing replayed). Services keep their manual delivered quantity.
+ * Returns the error message, or null.
+ */
+export function forgedDeliveryError(original, staged, changed, replay) {
+  const delivered = (db, order) => {
+    const sums = new Map();
+    for (const line of order?.order_line ?? []) {
+      if (read(staged, 'product', line.product_id)?.type === 'service') continue;
+      sums.set(line.product_id, round((sums.get(line.product_id) ?? 0) + (Number(line.qty_delivered) || 0), 4));
+    }
+    return [...sums].filter(([, qty]) => qty).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  };
+  for (const [model, rec] of changed) {
+    if (model !== 'sale.order') continue;
+    const expected = JSON.stringify(delivered(replay ?? original, read(replay ?? original, 'sale.order', rec.id)));
+    if (JSON.stringify(delivered(staged, rec)) !== expected) return FORGED_DELIVERY.replace('{1}', rec.name || String(rec.id));
+  }
+  return null;
 }

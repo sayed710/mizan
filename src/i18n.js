@@ -1354,7 +1354,7 @@ const ar = {
   'Select a warehouse in the order company': 'اختر مستودعاً في شركة الطلب',
   'Transfer not found': 'التحويل غير موجود',
   'Validate the preceding transfer first': 'اعتمد التحويل السابق أولاً',
-  'Done quantities must be finite and cannot exceed demand': 'يجب أن تكون الكميات المنفَّذة محددة وألا تتجاوز المطلوب',
+  'Done quantities must be valid numbers and cannot be negative': 'يجب أن تكون الكميات المنفَّذة أرقامًا صحيحة وغير سالبة',
   'Select two different warehouses': 'اختر مستودعين مختلفين',
   'No warehouse with that name or code': 'لا يوجد مستودع بهذا الاسم أو الرمز',
   'No product with that name or reference': 'لا يوجد منتج بهذا الاسم أو المرجع',

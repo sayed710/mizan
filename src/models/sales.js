@@ -19,7 +19,7 @@ import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
-import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { LANDED_SPLIT_METHODS, SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
@@ -78,6 +78,14 @@ export function linesWithAddedQty(db, order, field, moves) {
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - take);
     if (take) put(l, take);
   }
+  // More than was ordered still counts: on the line the goods came from, else on the product's last line.
+  const linked = field === 'qty_delivered' ? new Map(moves.map((m) => [m.product_id, sourceLine(order, m)])) : new Map();
+  for (const [productId, over] of left) {
+    if (!(over > 1e-9)) continue;
+    const line = lines[linked.get(productId)] ?? lines.findLast((l) => l.product_id === productId && !l.is_downpayment);
+    if (line) put(line, over);
+    left.set(productId, 0);
+  }
   // Billing is signed: a product's unlinked credits beyond its unlinked bills (a credit note linked to the order only
   // by its header) take billed quantity back off the matching lines, from the last one backwards, down to zero.
   if (field === 'qty_invoiced') {
@@ -118,41 +126,24 @@ export function linesWithRemovedQty(db, order, field, moves) {
 }
 const removeLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithRemovedQty(db, order, field, moves) });
 
-/** Per product, the order quantity not delivered yet, in stock units. */
-function undelivered(db, order) {
-  const left = new Map();
-  for (const l of order.order_line ?? []) {
-    const qty = Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0));
-    // Rounded up like the transfer demand.
-    left.set(l.product_id, (left.get(l.product_id) ?? 0) + lineToStockQty(db, { ...l, qty }, read(db, 'product', l.product_id)));
-  }
-  return left;
-}
-
 /**
- * Why a transfer cannot be validated with these done quantities: a delivery may not ship more than its sales order
- * still has to deliver, and returns of one transfer may not exceed what it moved.
+ * Why a return cannot be validated with these done quantities: returns of one transfer may not exceed what it moved.
+ * A delivery may ship more than its sales order asked for, as in Odoo.
  */
-export function overDeliveryError(db, picking) {
+export function overReturnError(db, picking) {
+  if (!picking.return_of) return null;
   const done = new Map();
   for (const l of picking.move_ids ?? []) {
     const qty = l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0;
     done.set(l.product_id, (done.get(l.product_id) ?? 0) + qty);
   }
   const name = (id) => read(db, 'product', id)?.name ?? `#${id}`;
-  if (picking.return_of) {
-    const original = read(db, 'stock.picking', picking.return_of);
-    const left = original ? returnableQty(db, original) : new Map();
-    // returnableQty already counts this return's demand; its done quantity must fit what that leaves plus the demand.
-    for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
-    const over = [...done].find(([id, qty]) => qty > (left.get(id) ?? 0) + 1e-9);
-    return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
-  }
-  const order = ['outgoing', 'dropship'].includes(picking.picking_type) && !picking.return_of && picking.sale_id && read(db, 'sale.order', picking.sale_id);
-  if (!order) return null;
-  const left = undelivered(db, order);
+  const original = read(db, 'stock.picking', picking.return_of);
+  const left = original ? returnableQty(db, original) : new Map();
+  // returnableQty already counts this return's demand; its done quantity must fit what that leaves plus the demand.
+  for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
   const over = [...done].find(([id, qty]) => qty > (left.get(id) ?? 0) + 1e-9);
-  return over ? `Delivering ${over[1]} ${name(over[0])} is more than ${order.name} still has to deliver (${left.get(over[0]) ?? 0})` : null;
+  return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
 }
 
 /** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
@@ -765,7 +756,7 @@ export const salesModels = {
             try {
               const quality = canValidatePicking(db, r);
               if (!quality.ok) throw new Error(`${quality.pending} quality check(s) still to do before validating`);
-              const over = overDeliveryError(db, r);
+              const over = overReturnError(db, r);
               if (over) throw new Error(over);
               const out = validatePicking(db, r, { ...(backorder !== undefined ? { backorder } : {}), date, apply: (d, p, sign) => {
                 const original = p.return_of ? read(d, 'stock.picking', p.return_of) : null;

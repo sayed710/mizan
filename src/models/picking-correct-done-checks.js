@@ -4,7 +4,7 @@ import { doneQty, reservePicking, returnableQty, shouldAutoReserve, withHoldsInD
 import { lineDestination } from './putaway.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { linesWithAddedQty, linesWithRemovedQty, toStock } from './sales.js';
-import { convert, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
 export const CORRECTABLE_TYPES = new Set(['incoming', 'outgoing', 'internal']);
@@ -87,32 +87,16 @@ function checkAlreadyReturned(db, picking, lines, changes) {
   checkGroupTotals(db, lines, retLines, (m, i) => byIdx.get(i) ?? doneQty(m), (l) => doneQty(l), 'Cannot go below the quantity already returned');
 }
 
-function checkOrderOverDelivery(db, picking, changes) {
+function checkReturnedTooMuch(db, picking, changes) {
+  if (!picking.return_of) return;
   const deltas = new Map();
   for (const c of changes) addQty(deltas, c.move.product_id, c.delta);
-  if (picking.return_of) {
-    const orig = read(db, 'stock.picking', picking.return_of);
-    const left = orig ? returnableQty(db, orig) : new Map();
-    for (const [id, d] of deltas) {
-      if (d > EPS && d > (left.get(id) ?? 0) + EPS) {
-        const name = read(db, 'product', id)?.name ?? `#${id}`;
-        throw new Error(`Returning ${d} ${name} is more than ${orig?.name ?? 'the original transfer'} has left to return (${left.get(id) ?? 0})`);
-      }
-    }
-    return;
-  }
-  if (picking.picking_type !== 'outgoing' || !picking.sale_id) return;
-  const order = read(db, 'sale.order', picking.sale_id);
-  if (!order) return;
-  const left = new Map();
-  for (const l of order.order_line ?? []) {
-    const qty = Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0));
-    addQty(left, l.product_id, lineToStockQty(db, { ...l, qty }, read(db, 'product', l.product_id)));
-  }
+  const orig = read(db, 'stock.picking', picking.return_of);
+  const left = orig ? returnableQty(db, orig) : new Map();
   for (const [id, d] of deltas) {
     if (d > EPS && d > (left.get(id) ?? 0) + EPS) {
       const name = read(db, 'product', id)?.name ?? `#${id}`;
-      throw new Error(`Delivering ${d} ${name} is more than ${order.name} still has to deliver (${left.get(id) ?? 0})`);
+      throw new Error(`Returning ${d} ${name} is more than ${orig?.name ?? 'the original transfer'} has left to return (${left.get(id) ?? 0})`);
     }
   }
 }
@@ -130,7 +114,7 @@ function checkDoneNextSteps(db, picking, lines, changes) {
 export function checkChangesAllowed(db, picking, lines, changes) {
   checkLandedCosts(db, picking, changes);
   checkAlreadyReturned(db, picking, lines, changes);
-  checkOrderOverDelivery(db, picking, changes);
+  checkReturnedTooMuch(db, picking, changes);
   checkDoneNextSteps(db, picking, lines, changes);
 }
 

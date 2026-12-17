@@ -94,7 +94,6 @@ const patterns = {
   'Configure a current-year earnings equity account for company {1}': 'حدّد حساب أرباح السنة الحالية ضمن حقوق الملكية للشركة {1}',
   'No contact named "{1}"': 'لا توجد جهة اتصال باسم "{1}"',
   'Returning {1} {2} is more than {3} has left to return ({4})': 'إرجاع {1} {2} أكثر من المتبقي للإرجاع في {3} ({4})',
-  'Delivering {1} {2} is more than {3} still has to deliver ({4})': 'تسليم {1} {2} أكثر من المتبقي للتسليم في {3} ({4})',
   'Quantity corrected from {1} to {2}': 'تم تصحيح الكمية من {1} إلى {2}',
   '"{1}" has no questions yet': 'لا توجد أسئلة في "{1}" بعد',
   '"{1}"\n{2}\n\nAnswer with comma-separated numbers': '"{1}"\n{2}\n\nأجب بأرقام مفصولة بفواصل',
@@ -270,6 +269,7 @@ const patterns = {
   "Account codes must be unique. You can't create accounts with these duplicate codes: {1}": 'يجب أن تكون رموز الحسابات فريدة. لا يمكنك إنشاء حسابات بهذه الرموز المكررة: {1}',
   '{1} has child accounts and cannot be deleted': 'الحساب {1} لديه حسابات فرعية ولا يمكن حذفه',
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
+  'Delivered quantities of {1} do not match its validated transfers': 'الكميات المسلّمة في {1} لا تطابق تحويلاتها المعتمدة',
   'Set the UN/ECE code of the unit of measure on line "{1}"': 'حدد رمز UN/ECE لوحدة القياس في البند "{1}"',
   'Unsupported or missing UAE tax on line "{1}"': 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "{1}"',
   // Whole-message fallback; the heading also has its own entry so line-by-line translation keeps it Arabic.
