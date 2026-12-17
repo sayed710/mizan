@@ -31,7 +31,7 @@ export const withHoldsInDemand = (vals) => (vals.move_ids?.some((l) => autoQuant
   : vals);
 const RESERVING = ['outgoing', 'internal'];
 /** A transfer's shipping policy; one made before the policy existed follows its operation type. */
-const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
+export const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
 /** Whether Check Availability may still find stock for a transfer: it waits, or it holds only part of its demand. */
 export const isShort = (picking) => picking.state === 'waiting' || (picking.state === 'ready' && (picking.move_ids ?? []).some(partlyHeld));
 /** Changing the policy of a transfer that holds part of its goods moves it between Waiting and Ready at once. */
@@ -43,7 +43,7 @@ export function withPolicyState(db, vals, before) {
   const state = shippingPolicy(db, next) === 'one' ? 'waiting' : 'ready';
   return state === next.state ? vals : { ...vals, state };
 }
-const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
+export const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
 /** How many of lot, package and location a demand fixes: the tighter ones choose their stock first. */
 const constraints = (...values) => values.filter(Boolean).length;
 /** The location itself before the shelves below it: goods on a shelf are left for the lines that name it. */
@@ -332,7 +332,7 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
 }
 
 const placed = (chunks) => chunks.length > 1 || chunks.some((c) => c.lotName || c.packageId || c.locationId);
-const typedDone = (l) => entered(l) && !autoQuantity(l);
+export const typedDone = (l) => entered(l) && !autoQuantity(l);
 const unmarked = ({ auto_qty: _held, ...l }) => l;
 
 /** A line the stock covers in part: what was found, held by quantity, and the rest of its demand still to come. */
@@ -370,7 +370,7 @@ export function joinHeld(lines) {
  * something, or only when it holds everything if its shipping policy is "When all products are ready". Either way it
  * keeps what it found.
  */
-function reserveMoveLines(db, picking) {
+export function reserveMoveLines(db, picking) {
   const given = picking.move_ids ?? [];
   if (!RESERVING.includes(picking.picking_type)) return { state: 'ready', move_ids: given };
   // A later step takes only what the step before it brings (Odoo's "Waiting Another Operation").
