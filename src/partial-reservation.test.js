@@ -184,6 +184,7 @@ test('lowering the demand or the quantity of a partly reserved line holds and sh
   const edit = (db, vals) => write(db, 'stock.picking', d.id, { move_ids: pick(db, d.id).move_ids.map((l) => ({ ...l, ...vals })) });
   const less = edit(d.db, { qty: 4 });
   assert.equal(freeQty(less, e.a), 2);
+  assert.deepEqual(holds(less, d.id), ['ready', 4]);
   assert.deepEqual(pick(press(less, d.id, 'Validate'), d.id).move_ids.map((l) => l.qty), [4]);
 
   // The user ships 5 of the 6 held: one is free again, and neither an arrival nor a check changes the 5.

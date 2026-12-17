@@ -3,25 +3,19 @@ import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { t } from '../i18n.js';
 import { display, formatDate } from '../ui.jsx';
+import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
 import { addressLines, documentCompany } from '../models/company.js';
 import { batchOperations, deliverySlip, packageContents, pickingOperations, returnSlip, stockDocument } from '../models/stock-print.js';
 
-const QUIET_ZONE = 10; // modules of white either side, which a scanner needs
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
 const STATES = { draft: 'Draft', waiting: 'Waiting', ready: 'Ready', done: 'Done', cancel: 'Cancelled' };
 
 function Barcode({ value, height = 44, text = false }) {
-  const widths = code128(value);
-  if (!widths) return text ? <span>{value}</span> : null;
-  let x = QUIET_ZONE;
-  const bars = [];
-  widths.forEach((w, i) => { if (i % 2 === 0) bars.push(<rect key={x} x={x} y="0" width={w} height={height} fill="#000" />); x += w; });
+  if (!code128(value)) return text ? <span>{value}</span> : null;
   return (
     <span className="paper-barcode">
-      <svg viewBox={`0 0 ${x + QUIET_ZONE} ${height}`} height={height} role="img" aria-label={value} preserveAspectRatio="none" shapeRendering="crispEdges">
-        <rect width="100%" height="100%" fill="#fff" />{bars}
-      </svg>
+      <BarcodeSvg value={value} height={height} />
       {text && <span>{value}</span>}
     </span>
   );
