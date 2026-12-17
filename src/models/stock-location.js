@@ -47,6 +47,23 @@ export function locationWarehouseId(db, loc) {
   return null;
 }
 
+/** Company's active inter-warehouse transit location id, or null if not yet created. */
+export function transitLocationId(db, company = 1) {
+  return (db.records['stock.location'] ?? []).find(
+    (l) => l.usage === 'transit' && l.name === 'Inter-warehouse transit' && l.active !== false && (l.company_id ?? 1) === company,
+  )?.id ?? null;
+}
+
+/** Expected operation type code for an internal transfer crossing the transit location boundary. */
+export function transitEdgeCode(db, vals) {
+  if ((vals?.picking_type ?? 'outgoing') !== 'internal') return null;
+  const src = vals.location_id ? read(db, 'stock.location', vals.location_id) : null;
+  const dest = vals.location_dest_id ? read(db, 'stock.location', vals.location_dest_id) : null;
+  if (src?.usage === 'transit' && dest?.usage !== 'transit') return 'incoming';
+  if (dest?.usage === 'transit' && src?.usage !== 'transit') return 'outgoing';
+  return null;
+}
+
 /** Active main warehouse of `company` (preferring code 'WH'). */
 export function mainWarehouse(db, company = 1) {
   const eligible = (db.records['stock.warehouse'] ?? []).filter((w) => (w.company_id ?? 1) === company && w.active !== false);
@@ -85,6 +102,7 @@ const isTypeSelectable = (db, type) => {
 /** Resolve the operation type id for transfer `vals` without mutating `db`. */
 export function resolvePickingTypeId(db, vals, { activeOnly = false, seen = new Set() } = {}) {
   const code = vals.picking_type ?? 'outgoing';
+  const expectedCode = transitEdgeCode(db, vals) ?? code;
   const company = vals.company_id ?? getActiveCompany() ?? 1;
   const types = db.records['stock.picking.type'] ?? [];
   if (code === 'dropship') {
@@ -99,7 +117,7 @@ export function resolvePickingTypeId(db, vals, { activeOnly = false, seen = new 
       const origTypeId = original.picking_type_id ?? resolvePickingTypeId(db, original, { activeOnly: false, seen: nextSeen });
       const backId = origTypeId && read(db, 'stock.picking.type', origTypeId)?.return_picking_type_id;
       const back = backId && read(db, 'stock.picking.type', backId);
-      if (back && back.code === code && (back.company_id ?? 1) === company && (!activeOnly || isTypeSelectable(db, back))) return back.id;
+      if (back && back.code === expectedCode && (back.company_id ?? 1) === company && (!activeOnly || isTypeSelectable(db, back))) return back.id;
     }
   }
   if (vals.backorder_id && !seen.has(vals.backorder_id)) {
@@ -110,12 +128,12 @@ export function resolvePickingTypeId(db, vals, { activeOnly = false, seen = new 
     if (parent) {
       const parentTypeId = parent.picking_type_id ?? resolvePickingTypeId(db, parent, { activeOnly: false, seen: nextSeen });
       const parentType = parentTypeId && read(db, 'stock.picking.type', parentTypeId);
-      if (parentType && parentType.code === code && (parentType.company_id ?? 1) === company && (!activeOnly || isTypeSelectable(db, parentType))) return parentType.id;
+      if (parentType && parentType.code === expectedCode && (parentType.company_id ?? 1) === company && (!activeOnly || isTypeSelectable(db, parentType))) return parentType.id;
     }
   }
   const wh = transferWarehouse(db, vals, company, { activeOnly });
   if (!wh?.lot_stock_id) return null;
-  const field = warehouseTypeField(wh, code, vals.location_id ?? null, vals.location_dest_id ?? null);
+  const field = warehouseTypeField(wh, expectedCode, vals.location_id ?? null, vals.location_dest_id ?? null);
   const id = wh[field] ?? null;
   if (!id) return null;
   return !activeOnly || isTypeSelectable(db, read(db, 'stock.picking.type', id)) ? id : null;
