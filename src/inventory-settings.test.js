@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { find, setupDom } from './test-support/dom.js';
 import { create, read, search, write, updateSettings } from './orm.js';
 import { seed } from './seed.js';
+import { migrate } from './migrations.js';
 import { models, findLeaf } from './models/index.js';
 import { createCompany } from './models/company.js';
 import { applyInventory, requestCount, ensureQuants, annualInventoryDate, locationNextInventoryDate, nextQuantInventoryDate } from './models/quant.js';
@@ -11,6 +12,7 @@ import { returnPicking, reservePicking } from './models/picking.js';
 import { pickingInstructions } from './models/crm.js';
 import { applyInventoryFeatureSettings, inventoryFeature, visibleMenus } from './models/inventory-features.js';
 import { applyDiff, diffDb } from './sync.js';
+import { slipSpec } from '../server/deliveryMail.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
@@ -219,11 +221,10 @@ test('MEASURED annual date, location frequency, quant scheduling, hand-set date,
   db = applyInventory(db, [qBin.id], { date: DATE });
   assert.equal(read(db, 'stock.quant', qBin.id).inventory_date, '2026-12-31');
 
-  // Dateless existing quant stays without stored inventory_date until counted
-  const dateless = { id: 99999, product_id: product, location_id: stockLoc, company_id: 1, quantity: 1, inventory_date: null };
-  const rawDb = { ...db, records: { ...db.records, 'stock.quant': [...db.records['stock.quant'], dateless] } };
-  assert.equal(read(rawDb, 'stock.quant', 99999).inventory_date, null);
-  assert.equal(models['stock.quant'].fields.inventory_date.valueFallback(dateless, rawDb), '2026-12-31');
+  // A stock line saved before scheduling existed gets its date once, on upgrade; a date already there is kept
+  const dateless = { id: 99999, product_id: product, location_id: stockLoc, company_id: 1, quantity: 1 };
+  const old = migrate({ ...db, schema_version: 114, records: { ...db.records, 'stock.quant': [{ ...dateless, id: 99998, inventory_date: '2026-03-01' }, dateless] } });
+  assert.deepEqual(old.records['stock.quant'].map((r) => r.inventory_date), ['2026-03-01', '2026-12-31']);
 
   // Edge dates + two companies
   assert.equal(annualInventoryDate({ annual_inventory_month: '12', annual_inventory_day: 31 }, '2026-12-31'), '2027-12-31');
@@ -234,6 +235,8 @@ test('MEASURED annual date, location frequency, quant scheduling, hand-set date,
   assert.equal(annualInventoryDate({ annual_inventory_month: '2', annual_inventory_day: 29 }, '2024-02-29'), '2025-02-28');
   assert.equal(annualInventoryDate({ annual_inventory_month: '2', annual_inventory_day: 29 }, '2025-01-10'), '2025-02-28');
   assert.equal(annualInventoryDate({ annual_inventory_month: '', annual_inventory_day: 31 }, '2026-12-16'), null);
+  assert.equal(annualInventoryDate({ annual_inventory_month: null }, '2026-12-16'), null);
+  assert.equal(annualInventoryDate({}, '2026-12-16'), '2026-12-31', 'a company saved before the setting uses the date the settings show');
   assert.equal(locationNextInventoryDate({ usage: 'internal', cyclic_inventory_frequency: 3, last_inventory_date: '2026-12-10' }, '2026-12-16'), '2026-12-17');
 
   const co2 = createCompany(db, { name: 'Second Co' });
@@ -311,4 +314,56 @@ test('partner picking instructions follow visibility rules, switch state, and ne
   const tr = create(db, 'stock.picking', { ...pickBase, state: 'ready', partner_id: childSame.id, move_ids: [{ product_id: product, qty: 1, lot_name: 'L-INST' }] });
   const validated = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(tr.db, read(tr.db, 'stock.picking', tr.id), undefined, { date: DATE }).db;
   assert.equal(read(validated, 'stock.picking', tr.id).state, 'done');
+});
+
+test('a synced count stamps its location only with proof of a zero-difference count and its own date', () => {
+  const env = setupEnv();
+  const box = create(env.db, 'product', { name: 'Count box', type: 'goods', cost: 5 });
+  let db = ensureQuants(box.db, [box.id]);
+  const line = search(db, 'stock.quant').find((r) => r.product_id === box.id);
+  const counted = (qty) => write(db, 'stock.quant', line.id, { inventory_quantity: qty });
+  const allowed = new Set(['stock.quant']);
+  const sync = (base, next, opts) => applyDiff(base, diffDb(base, next), opts);
+
+  const same = counted(line.quantity);
+  // Counted and applied before the first sync (Update Quantity with the same number does this): nothing else tells the server
+  const atOnce = applyInventory(same, [line.id], { date: DATE });
+  for (const opts of [{ allowed }, {}]) assert.equal(read(sync(db, atOnce, opts), 'stock.location', line.location_id).last_inventory_date, DATE);
+  const applied = applyInventory(same, [line.id], { date: DATE });
+  for (const opts of [{ allowed }, {}]) assert.equal(read(sync(same, applied, opts), 'stock.location', line.location_id).last_inventory_date, DATE);
+
+  const forge = (base, date, quant = {}) => ({ upserts: {
+    'stock.quant': [{ ...read(applied, 'stock.quant', line.id), ...quant }],
+    'stock.location': [{ ...read(base, 'stock.location', line.location_id), last_inventory_date: date }],
+  } });
+  for (const opts of [{ allowed }, {}]) {
+    assert.throws(() => applyDiff(counted(line.quantity + 4), forge(same, DATE), opts), /No access|Last inventory date/, 'a difference was thrown away');
+    assert.throws(() => applyDiff(same, forge(same, '2029-05-01'), opts), /No access|Last inventory date/, 'another date than the count');
+  }
+});
+
+test('storage locations off: a transfer keeps showing a place other than its usual one', () => {
+  const { db: base, product, bin } = setupEnv();
+  const off = applyInventoryFeatureSettings(base, { group_stock_multi_locations: false });
+  const { location_id: source, location_dest_id: dest } = models['stock.picking'].fields;
+  const usual = create(off, 'stock.picking', { picking_type: 'incoming', company_id: 1, move_ids: [{ product_id: product, qty: 1 }] });
+  const row = read(usual.db, 'stock.picking', usual.id);
+  assert.deepEqual([source.hideWhen(row, usual.db), dest.hideWhen(row, usual.db)], [true, true]);
+  const shelf = { ...row, location_dest_id: bin };
+  assert.deepEqual([source.hideWhen(shelf, usual.db), dest.hideWhen(shelf, usual.db)], [true, false]);
+  assert.equal(dest.hideWhen(row, base), false);
+});
+
+test('the emailed slip never lists what is left under Delivered', () => {
+  const { db: base, product, bin } = setupEnv();
+  for (const lots of [true, false]) {
+    let db = updateSettings(base, { group_lot_on_delivery_slip: lots });
+    const out = create(db, 'stock.picking', { picking_type: 'outgoing', company_id: 1, location_id: bin, partner_id: 6, state: 'done', date_done: DATE, move_ids: [{ product_id: product, qty: 2, quantity: 2, lot_name: 'L-1' }] });
+    db = create(out.db, 'stock.picking', { picking_type: 'outgoing', company_id: 1, partner_id: 6, state: 'waiting', backorder_id: out.id, move_ids: [{ product_id: product, qty: 3 }] }).db;
+    const { rows } = slipSpec(db, read(db, 'stock.picking', out.id), read(db, 'res.company', 1), 'en');
+    const left = rows.slice(rows.findIndex((r) => r.cells[0].startsWith('Remaining')) + 1);
+    assert.equal(left.length, 1);
+    assert.match(left[0].cells[0], /: 3 /);
+    assert.deepEqual(left[0].cells.slice(1), ['', '']);
+  }
 });

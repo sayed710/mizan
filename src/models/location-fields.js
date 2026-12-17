@@ -87,8 +87,7 @@ function locationGuard(db, before, r, ctx) {
   if (prevLast !== nextLast && !isApplyingInventoryCount()) {
     const allowedDates = ctx?.countedLocationDates;
     if (!allowedDates?.has(r.id)) return 'Last inventory date can only be changed when applying a physical inventory count';
-    const expectedDate = allowedDates.get(r.id);
-    if (expectedDate && nextLast !== expectedDate) return 'Last inventory date must match the applied inventory count date';
+    if (nextLast !== allowedDates.get(r.id)) return 'Last inventory date must match the applied inventory count date';
   }
   return null;
 }

@@ -24,7 +24,8 @@ const formatYmd = (y, m, d) => `${String(y).padStart(4, '0')}-${pad2(m)}-${pad2(
 
 /** Next annual inventory date for `company` strictly after `refDate`, clamping day to 1..lastDayOfMonth. */
 export function annualInventoryDate(company, refDate = today()) {
-  const monthRaw = company?.annual_inventory_month;
+  // A company saved before this setting existed uses the default the settings show; a cleared month means no annual date.
+  const monthRaw = company && company.annual_inventory_month === undefined ? '12' : company?.annual_inventory_month;
   if (monthRaw == null || monthRaw === '') return null;
   const month = Number(monthRaw);
   if (!Number.isInteger(month) || month < 1 || month > 12) return null;
@@ -59,7 +60,18 @@ export function nextQuantInventoryDate(db, locationId, companyId = null, refDate
   return dates[0] ?? null;
 }
 
-/** Map locationId -> expected date (or null for valid zero-diff clear) for applied counts in a synced diff. */
+/**
+ * Whether the stock line `after` proves a count without difference applied on the date `loc` now carries. Applying a count
+ * writes the line's last count date; a count with a difference is proved by its stock move instead.
+ */
+function zeroCountStamps(before, after, loc) {
+  if (!before || after.inventory_quantity_set || !loc?.last_inventory_date) return false;
+  const same = (a, b) => Math.abs(Number(a) - Number(b)) <= 1e-8;
+  return after.last_count_date === loc.last_inventory_date && before.last_count_date !== after.last_count_date && same(after.quantity, before.quantity)
+    && (!before.inventory_quantity_set || same(before.inventory_quantity, before.quantity) || (before.inventory_count_diff != null && same(before.inventory_count_diff, 0)));
+}
+
+/** Map locationId -> the count date it may be stamped with, for the counts applied in a synced diff. */
 export function countedLocationsInDiff(original, staged, changed) {
   const out = new Map();
   const layers = changed.filter(([m]) => m === 'stock.valuation.layer').map(([, l]) => l);
@@ -69,10 +81,8 @@ export function countedLocationsInDiff(original, staged, changed) {
   }
   for (const [model, rec] of changed) {
     if (model !== 'stock.quant' || !rec.location_id) continue;
-    const before = read(original, 'stock.quant', rec.id);
-    if (before?.inventory_quantity_set === true && rec.inventory_quantity_set === false && !out.has(rec.location_id)) {
-      out.set(rec.location_id, null);
-    }
+    const loc = read(staged, 'stock.location', rec.location_id);
+    if (!out.has(rec.location_id) && zeroCountStamps(read(original, 'stock.quant', rec.id), rec, loc)) out.set(rec.location_id, loc.last_inventory_date);
   }
   return out;
 }
@@ -93,7 +103,7 @@ export function locationStampedByCount(d, original, allowed, storedRecord) {
     if (JSON.stringify(beforeRest) !== JSON.stringify(afterRest)) return false;
     const hasCountMove = pickings.some((p) => p?.state === 'done' && !storedRecord('stock.picking', p.id) && p.origin === 'Physical Inventory'
       && (isLoss(p.location_id) ? p.location_dest_id : p.location_id) === loc.id && (!loc.last_inventory_date || loc.last_inventory_date === p.date_done));
-    const hasZeroClear = quants.some((q) => q?.location_id === loc.id && storedRecord('stock.quant', q.id)?.inventory_quantity_set === true && q.inventory_quantity_set === false);
+    const hasZeroClear = quants.some((q) => q?.location_id === loc.id && zeroCountStamps(storedRecord('stock.quant', q.id), q, loc));
     return hasCountMove || hasZeroClear;
   });
 }

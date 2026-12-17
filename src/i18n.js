@@ -1807,6 +1807,7 @@ const ar = {
   'Reserved Quantity': 'الكمية المحجوزة',
   'Available Quantity': 'الكمية المتاحة',
   'Scheduled Count Date': 'تاريخ الجرد المجدول',
+  'Last Count Date': 'تاريخ آخر جرد',
   'Counter': 'مسؤول الجرد',
   'Counter (name, optional)': 'مسؤول الجرد (الاسم، اختياري)',
   'Count Set': 'تم إدخال الجرد',
