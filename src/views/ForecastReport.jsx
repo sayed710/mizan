@@ -18,9 +18,11 @@ import { day, exportCsvFile, exportXlsxFile, fmtQty, paramNum, printCtx } from '
 const COLUMNS = ['Replenishment', 'Receipt Date', 'Quantity', 'Used by', 'Delivery Date'];
 const COLUMN_TYPES = ['text', 'date', 'quantity', 'text', 'date'];
 
+/** Written left to right in Arabic too, so a minus sign stays before its number. */
+const ltr = (text) => <bdi dir="ltr">{text}</bdi>;
+
 function ForecastKpis({ header, summary }) {
-  // Written left to right in Arabic too, so a minus sign stays before its number.
-  const qty = (n) => <bdi dir="ltr">{`${fmtQty(n)}${header.uomName ? ` ${header.uomName}` : ''}`}</bdi>;
+  const qty = (n) => ltr(`${fmtQty(n)}${header.uomName ? ` ${header.uomName}` : ''}`);
   const items = [
     ['On Hand', qty(header.onHand)],
     ['Incoming', qty(header.incoming)],
@@ -88,12 +90,13 @@ function ForecastTable({ tableRef, lines, footer, productId, free, editable }) {
       <thead><tr>{COLUMNS.map((h, i) => <th key={h} className={i === 2 ? 'num' : undefined}>{t(h)}</th>)}{editable && <th className="no-export no-print" aria-label={t('Actions')} />}</tr></thead>
       <tbody>
         {lines.map((line, idx) => <ForecastRow key={idx} line={line} actions={editable ? actions(line) : null} />)}
-        {!lines.length && <tr><td colSpan={5} className="muted">{t('No records found.')}</td></tr>}
+        {!lines.length && <tr><td colSpan={5} className="muted">{t('No records found.')}</td>{editable && <td className="no-export no-print" />}</tr>}
         {footer.map(({ label, qty, total }) => (
           <tr key={label} className={total ? 'rep-total' : undefined}>
             <td colSpan={2}>{total ? <strong>{t(label)}</strong> : t(label)}</td>
-            <td className={`num qty${total && qty < 0 ? ' danger' : ''}`}>{total ? <strong>{fmtQty(qty)}</strong> : fmtQty(qty)}</td>
+            <td className={`num qty${total && qty < 0 ? ' danger' : ''}`}>{total ? <strong>{ltr(fmtQty(qty))}</strong> : ltr(fmtQty(qty))}</td>
             <td colSpan={2} />
+            {editable && <td className="no-export no-print" />}
           </tr>
         ))}
       </tbody>
