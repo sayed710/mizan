@@ -179,6 +179,35 @@ test('the server repeats adjustments and cost changes, names the user itself and
   assert.throws(() => applyDiff(synced, diffDb(synced, edited), clerk), /cannot be changed/);
 });
 
+test('a receipt with a landed discount cannot take the stock value below zero, and two lines of a product stay positive', () => {
+  const p = product(seed(), { cost_method: 'fifo' });
+  const r = receipt(p.db, p.id, 10);
+  const expense = search(r.db, 'account.account').find((a) => a.account_type === 'expense');
+  const lc = create(r.db, 'stock.landed.cost', { picking_ids: [r.id], cost_lines: [{ name: 'Rebate', amount: -20, account_id: expense.id, split_method: 'quantity' }] });
+  const db = applyLandedCost(lc.db, read(lc.db, 'stock.landed.cost', lc.id));
+  assert.throws(() => adjust(db, r.id, p.id, 0), /stock value negative/);
+  assert.deepEqual(stock(adjust(db, r.id, p.id, 20), p.id), [10, 0]);
+
+  const two = transfer(p.db, 'incoming', [{ product_id: p.id, qty: 10, price_unit: 10 }, { product_id: p.id, qty: 10, price_unit: 1 }]);
+  const uneven = { ...two.db, records: { ...two.db.records, 'stock.valuation.layer': two.db.records['stock.valuation.layer'].map((l) => (l.id === lastLayer(two.db).id ? { ...l, value: 10, unit_cost: 1, remaining_value: 10 } : l)) } };
+  const after = adjust(uneven, two.id, p.id, 11);
+  const left = after.records['stock.valuation.layer'].filter((l) => l.product_id === p.id && l.remaining_qty > 0).map((l) => l.remaining_value);
+  assert.deepEqual(left, [10, 1]);
+});
+
+test('sync: a value change no operation explains is refused, a cost change without history figures is accepted', () => {
+  const p = product(seed());
+  const base = receipt(p.db, p.id, 10).db;
+  const clerk = { isAdmin: false, author: 'A', login: 'clerk', allowed: writableModelsForApps(['inventory']), companies: new Set([1]) };
+  const forge = (vals) => create(base, 'stock.valuation.layer', { company_id: 1, product_id: p.id, quantity: 0, unit_cost: 0, value: 0, ...vals }).db;
+  for (const vals of [{ kind: 'landed', new_value: 900, old_value: 100 }, { kind: 'landed' }, { kind: 'revaluation', new_value: 900 }]) assert.throws(() => applyDiff(base, diffDb(base, forge(vals)), clerk), /does not match/, JSON.stringify(vals));
+
+  const next = write(base, 'product', p.id, { cost: 30 });
+  const keys = ['adjusted_qty', 'old_unit_cost', 'new_unit_cost', 'old_value', 'new_value', 'done_by'];
+  const old = { ...next, records: { ...next.records, 'stock.valuation.layer': next.records['stock.valuation.layer'].map((l) => Object.fromEntries(Object.entries(l).filter(([key]) => !keys.includes(key)))) } };
+  assert.deepEqual(stock(applyDiff(base, diffDb(base, old), clerk), p.id), [10, 300]);
+});
+
 test('a corrected receipt can be adjusted, in one sync too; an adjusted one cannot be corrected', () => {
   const p = product(seed());
   const r = receipt(p.db, p.id, 10);

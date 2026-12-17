@@ -6127,6 +6127,7 @@ const ar = {
   'Only validated receipts can have their value adjusted': 'لا يمكن تعديل القيمة إلا لعمليات الاستلام المعتمدة',
   'Select a product of this receipt': 'اختر منتجاً من منتجات هذا الاستلام',
   'Standard cost products are valued at their cost': 'المنتجات ذات التكلفة القياسية تُقيَّم بتكلفتها',
+  'This value would make the stock value negative': 'هذه القيمة ستجعل قيمة المخزون سالبة',
   'Value cannot be negative': 'لا يمكن أن تكون القيمة سالبة',
   'Value must be a valid number': 'يجب أن تكون القيمة رقماً صالحاً',
   'Added Quantity': 'الكمية المضافة',

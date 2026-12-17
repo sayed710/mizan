@@ -47,9 +47,15 @@ function entryOf(db, moveId, full) {
   return [move.state, move.journal_id ?? null, move.date, move.move_type ?? 'entry', move.company_id ?? 1, sortJson(lines)];
 }
 
+const carriesFigures = (layer) => COST_CHANGE_KEYS.some((key) => layer[key] != null);
+
+/** The cost history figures of a layer. Cost changes queued by a client from before those figures carry none, and then none are compared. */
+const figuresOf = (layer, { figured }) => COST_CHANGE_KEYS.map((key) => (!layer.value_adjustment && !figured.has(layer.product_id) ? null
+  : typeof layer[key] === 'number' ? round(layer[key], 6) : layer[key] ?? null));
+
 /** One valuation layer without record ids (a count or a scrap creates its own transfer), with the entry it posted. */
-const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, lotKey(db, layer), layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
-  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...COST_CHANGE_KEYS.map((key) => (typeof layer[key] === 'number' ? round(layer[key], 6) : layer[key] ?? null)), ...remaining(layer), entryOf(db, layer.move_id, full)];
+const layerOutcome = (db, layer, scope) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, lotKey(db, layer), layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
+  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...figuresOf(layer, scope), ...remaining(layer), entryOf(db, layer.move_id, scope.fullEntries)];
 
 /**
  * Everything the validated transfers and costing edits changed in valuation, compared without record ids (the client
@@ -64,7 +70,7 @@ function valuationOutcome(db, base, scope) {
     const prior = before.get(layer.id);
     if (prior) {
       if (scope.products.has(layer.product_id) && JSON.stringify(remaining(prior)) !== JSON.stringify(remaining(layer))) consumed.push([layer.id, ...remaining(layer)]);
-    } else if (inScope(db, layer, scope)) created.push(layerOutcome(db, layer, scope.fullEntries));
+    } else if (inScope(db, layer, scope)) created.push(layerOutcome(db, layer, scope));
   }
   const productStates = [...scope.products].map((pid) => {
     const p = read(db, 'product', pid);
@@ -265,6 +271,11 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const counts = appliedCounts(original, staged, changed, layers).filter(repeated);
   const scraps = validatedScraps(original, changed, layers).filter(repeated);
   const corrections = pickingCorrections(original, staged, changed, layers);
+  const landedIds = new Set(landedCosts.map(({ landed }) => landed.id));
+  // A landed cost or a changed value that no operation of this diff explains is made up.
+  const unexplained = layers.find((layer) => !layer.value_adjustment
+    && ((layer.kind === 'landed' && !landedIds.size) || (carriesFigures(layer) && !(layer.kind === 'revaluation' && costed.has(layer.product_id)))));
+  if (unexplained) return { error: COST_MISMATCH.replace('{1}', read(staged, 'product', unexplained.product_id)?.name || String(unexplained.product_id)), verified };
   if (!done.length && !costed.size && !landedCosts.length && !valueEdits.length && !counts.length && !scraps.length && !corrections.length) return { error: null, verified };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
@@ -280,7 +291,7 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const counted = new Set(counts.map(({ layer }) => layer.product_id));
   const scrapped = new Set(scraps.map(({ layer }) => layer.product_id));
   const correctedProducts = new Set(corrections.flatMap((edit) => edit.products));
-  const scope = { fullEntries: !postsEntries, pickings: ids, corrected, costed, counted, scrapped, landed: new Set(landedCosts.map(({ landed }) => landed.id)), adjusted: new Set(valueEdits.flatMap((item) => item.products)), products: new Set([...moved, ...counted, ...scrapped, ...correctedProducts]) };
+  const scope = { fullEntries: !postsEntries, pickings: ids, corrected, costed, counted, scrapped, landed: landedIds, figured: new Set(layers.filter((layer) => !layer.value_adjustment && carriesFigures(layer)).map((layer) => layer.product_id)), adjusted: new Set(valueEdits.flatMap((item) => item.products)), products: new Set([...moved, ...counted, ...scrapped, ...correctedProducts]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
   const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);

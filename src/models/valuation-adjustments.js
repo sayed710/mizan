@@ -86,7 +86,10 @@ export function adjustReceiptValue(db, picking, { productId, lotId = null, value
   const remaining = current.layers.reduce((sum, l) => sum + Number(l.remaining_qty), 0);
   const capitalized = pricedAgain(next, p.id, company, lotId, current.layers) ? 0
     : round(difference * Math.min(1, remaining / current.quantity));
-  next = landOnLayers(next, p.id, company, lotId, current.layers, capitalized);
+  // Landed discounts and average deliveries can have taken more out of these layers than the receipt's own value.
+  if (capitalized < 0 && round(current.layers.reduce((sum, l) => sum + (Number(l.remaining_value) || 0), capitalized)) < 0) throw new Error('This value would make the stock value negative');
+  // A decrease follows the layers' values, so no line of the receipt goes below zero.
+  next = landOnLayers(next, p.id, company, lotId, current.layers, capitalized, capitalized < 0 ? 'remaining_value' : 'remaining_qty');
   const posted = postAdjustment(next, p, company, { date, ref: rec.name, capitalized, difference });
   next = create(posted.db, 'stock.valuation.layer', {
     company_id: company, product_id: p.id, ...(p.lot_valuated ? { lot_id: lotId } : {}), date, reference: rec.name,

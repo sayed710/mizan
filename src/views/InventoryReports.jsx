@@ -370,7 +370,7 @@ export function UnitCostHistoryReport({ leaf, params }) {
   const allowed = canSeeCost(db, getUser());
   const goods = useMemo(() => viewRecords(db, 'product').filter((p) => p.type === 'goods'), [db]);
   const paramId = paramNum(params, 'product_id');
-  const productId = (paramId && read(db, 'product', paramId)?.type === 'goods') ? paramId : (goods[0]?.id ?? null);
+  const productId = goods.some((p) => p.id === paramId) ? paramId : (goods[0]?.id ?? null);
   const product = productId ? read(db, 'product', productId) : null;
   const rows = useMemo(() => (allowed && productId ? unitCostHistory(db, productId).slice().reverse() : []), [allowed, db, productId]);
   const { company, companies } = printCtx(db, isPrinting);

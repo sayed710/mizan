@@ -225,10 +225,10 @@ function priorPeriodicLanded(db, group, currentLcId) {
 }
 
 /** Add an amount to what is left of some receipt layers of a product; under average cost its unit cost follows. */
-export function landOnLayers(db, productId, company, lotId, layers, amount) {
+export function landOnLayers(db, productId, company, lotId, layers, amount, weight = 'remaining_qty') {
   if (!amount) return db;
   const active = layers.filter((l) => l.remaining_qty > 0);
-  const shares = active.length ? allocateCents(amount, active.map((l) => l.remaining_qty)) : [];
+  const shares = active.length ? allocateCents(amount, active.map((l) => l[weight])) : [];
   const next = active.reduce((acc, layer, index) => (shares[index]
     ? write(acc, 'stock.valuation.layer', layer.id, { remaining_value: round(layer.remaining_value + shares[index]) }) : acc), db);
   const p = read(next, 'product', productId);
