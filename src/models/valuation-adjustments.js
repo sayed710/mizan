@@ -137,6 +137,7 @@ export function extendPickingForValueAdjustment(base) {
 /** The Valuation Adjustments page: every cost change and adjusted receipt that kept its figures. */
 export const valuationAdjustmentsMenu = {
   key: 'valuation-adjustments', label: 'Valuation Adjustments', model: 'stock.valuation.layer',
-  domain: (l) => l.new_value != null,
+  domain: (l) => l.new_value != null, readonly: true, groupBys: ['product_id', 'lot_id', 'done_by'],
+  sort: (a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id,
   list: ['date', 'description', 'product_id', 'lot_id', 'adjusted_qty', 'old_unit_cost', 'new_unit_cost', 'old_value', 'new_value', 'adjustment', 'move_id', 'done_by'],
 };

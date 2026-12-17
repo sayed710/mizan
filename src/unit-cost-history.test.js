@@ -1,12 +1,11 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read } from './orm.js';
+import { create } from './orm.js';
 import { seed } from './seed.js';
 import { receive, deliver, revalue, valuationReport } from './models/valuation.js';
 import { unitCostHistory } from './models/unit-cost-history.js';
 
-const date = '2026-10-01';
 const setup = (method = 'average', valuation = 'real_time') => create(seed(), 'product', {
   name: 'History Widget', type: 'goods', cost: 10, qty_available: 0, cost_method: method, valuation,
 });
