@@ -18,9 +18,9 @@ const productFields = {
     help: 'Counts of this product move stock from and to this location instead of the company\'s.',
     domain: (location, product) => usable(location, product ?? {}), hideWhen: (_r, db) => !inventoryFeature(db, 'group_stock_multi_locations'),
   },
-  description_pickingin: { type: 'text', label: 'Description for Receipts' },
-  description_pickingout: { type: 'text', label: 'Description for Delivery Orders' },
-  description_picking: { type: 'text', label: 'Description for Internal Transfers' },
+  description_pickingin: { type: 'text', showLabel: true, label: 'Description for Receipts' },
+  description_pickingout: { type: 'text', showLabel: true, label: 'Description for Delivery Orders' },
+  description_picking: { type: 'text', showLabel: true, label: 'Description for Internal Transfers' },
 };
 
 export function extendProductForInventoryInfo(base) {
