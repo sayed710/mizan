@@ -585,9 +585,13 @@ function refuseDuplicateKeys(keyOf, rows, prior, where) {
   }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
-const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
+const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet', 'stock.landed.cost'];
 const SEQUENCE_NAME = /^(.*\D)(\d+)$/;
-const sequencedName = (model, name) => model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null : SEQUENCE_NAME.exec(name ?? '');
+const sequencedName = (model, name) => (
+  model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null
+    : model === 'stock.landed.cost' && !/^LC\/\d{4}\/\d+$/.test(name ?? '') ? null
+      : SEQUENCE_NAME.exec(name ?? '')
+);
 // Serialized size per db snapshot, measured once and then carried forward by what each diff adds or removes.
 const sizes = new WeakMap();
 const json = (v) => (v === undefined ? 0 : JSON.stringify(v).length);
@@ -595,6 +599,10 @@ export const dbSize = (db) => {
   if (!sizes.has(db)) sizes.set(db, json(db));
   return sizes.get(db);
 };
+
+/** Models numbered per company: their marks are kept under `${company}:${prefix}`. */
+const COMPANY_SEQUENCED = ['account.batch.payment', 'stock.landed.cost'];
+const companyKey = (model, r, text) => (COMPANY_SEQUENCED.includes(model) ? `${r.company_id ?? 1}:${text}` : text);
 
 /** Highest number ever seen per model and prefix: the stored mark, raised by the records now in `records`. */
 function highWater(numbering = {}, records) {
@@ -611,7 +619,7 @@ function highWater(numbering = {}, records) {
     for (const r of candidates) {
       const m = sequencedName(model, r.name);
       if (m && Number.isSafeInteger(Number(m[2]))) {
-        const key = model === 'account.batch.payment' ? `${r.company_id ?? 1}:${m[1]}` : m[1];
+        const key = companyKey(model, r, m[1]);
         marks[key] = Math.max(marks[key] ?? 0, Number(m[2]));
       }
     }
@@ -651,19 +659,20 @@ function uniqueNumbers(records, upserts = {}, stored = {}, marks = {}) {
     // Records keeping their number claim it first.
     for (const r of [...list.filter((r) => !incoming.has(r.id)), ...list.filter((r) => incoming.has(r.id))]) {
       const m = sequencedName(model, r.name);
-      if (!m || !owner.has(r.name) || !incoming.has(r.id)) {
-        if (!owner.has(r.name)) owner.set(r.name, r.id);
+      const key = companyKey(model, r, r.name);
+      if (!m || !owner.has(key) || !incoming.has(r.id)) {
+        if (!owner.has(key)) owner.set(key, r.id);
         continue;
       }
       const [, prefix, digits] = m;
-      const top = Math.max(0, marks[model]?.[prefix] ?? 0, ...list.filter((x) => x.name?.startsWith(prefix)).map((x) => Number(x.name.slice(prefix.length))).filter(Number.isSafeInteger));
+      const top = Math.max(0, marks[model]?.[companyKey(model, r, prefix)] ?? 0, ...list.filter((x) => x.name?.startsWith(prefix) && companyKey(model, x, '') === companyKey(model, r, '')).map((x) => Number(x.name.slice(prefix.length))).filter(Number.isSafeInteger));
       const name = prefix + String(top + 1).padStart(digits.length, '0');
       const i = list.findIndex((x) => x.id === r.id);
       // Lines booked under the provisional number carry the final one.
       const renameLines = (ls) => (Array.isArray(ls) ? ls.map((l) => (isDocumentNumberLine(l, r.name) ? { ...l, name } : l)) : ls);
       list[i] = { ...r, name, ...(r.line_ids ? { line_ids: renameLines(r.line_ids) } : {}) };
       renamed.push([model, r.id, r.name, name]);
-      owner.set(name, r.id);
+      owner.set(companyKey(model, r, name), r.id);
     }
     const numbered = new Map(list.map((record) => [record.id, record]));
     out = { ...out, [model]: model === 'account.move' ? all.map((record) => numbered.get(record.id) ?? record) : list };

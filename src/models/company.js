@@ -346,7 +346,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'lc_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -467,6 +467,10 @@ function companyGuard(db, before, r, ctx) {
   if (r.account_stock_journal_id && (before?.account_stock_journal_id ?? null) !== r.account_stock_journal_id) {
     const journal = record(db, 'account.journal', r.account_stock_journal_id);
     if (!isValidCompanyJournal(journal, r.id, 'general', { requireActive: true })) return 'Stock Journal must be an active general journal shared with or belonging to this company';
+  }
+  if (r.lc_journal_id && (before?.lc_journal_id ?? null) !== r.lc_journal_id) {
+    const journal = record(db, 'account.journal', r.lc_journal_id);
+    if (!isValidCompanyJournal(journal, r.id, 'general', { requireActive: true })) return 'Default Landed Cost Journal must be an active general journal belonging to this company';
   }
   for (const field of LOCK_DATE_FIELDS) {
     if (r[field] != null && r[field] !== '' && !validDate(r[field])) return `${companyModels['res.company'].fields[field].label} must be a valid date`;
@@ -1104,6 +1108,7 @@ export const companyModels = {
       inventory_period: { type: 'selection', label: 'Inventory Period', options: INVENTORY_PERIOD_OPTIONS },
       inventory_closing_last_date: { type: 'date', label: 'Inventory Closing Date', readonly: true, hidden: true },
       account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
+      lc_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default Landed Cost Journal' },
       horizon_days: { type: 'integer', label: 'Replenishment Horizon (Days)' }, // unset: 365
       days_to_purchase: { type: 'integer', label: 'Days to Purchase' },
       annual_inventory_month: { type: 'selection', label: 'Annual Inventory Month', options: ANNUAL_MONTH_OPTIONS },
