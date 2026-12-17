@@ -1,6 +1,7 @@
 // Odoo 20 location types and fields (stock.location usage, active, company, full name, warehouse, replenishment,
 // removal strategy) and the product category's forced removal strategy (the company scrap location is in company.js).
 // Extends routes.js stock.location and productconfig.js product.category.
+import { isApplyingInventoryCount, locationNextInventoryDate } from './inventory-schedule.js';
 import { write } from '../orm.js';
 import { valuationChangeModels } from './valuation-changes.js';
 import { removalStrategyField, removalStrategyModels } from './location-strategy.js';
@@ -55,7 +56,7 @@ function companyDescendants(db, id, company) {
 
 const hasStock = (db, ids) => (db.records['stock.quant'] ?? []).some((q) => ids.has(q.location_id) && Math.abs(Number(q.quantity) || 0) > 1e-8);
 
-function locationGuard(db, before, r) {
+function locationGuard(db, before, r, ctx) {
   if (before && (before.company_id ?? 1) !== (r.company_id ?? 1)) return 'Changing the company of this record is forbidden at this point, you should rather archive it and create a new one.';
   const company = r.company_id ?? 1;
   const parent = r.parent_id ? byId(db, r.parent_id) : null;
@@ -77,6 +78,16 @@ function locationGuard(db, before, r) {
     const family = new Set([...companyDescendants(db, r.id, company), ...ancestors(db, r).filter((l) => (l.company_id ?? 1) === company).map((l) => l.id)]);
     const other = locations(db).find((l) => l.id !== r.id && (l.company_id ?? 1) === company && l.replenish_location && l.usage === 'internal' && family.has(l.id));
     if (other) return `Another parent/sub replenish location ${other.name} exists, if you wish to change it, uncheck it first`;
+  }
+  if (r.cyclic_inventory_frequency != null && r.cyclic_inventory_frequency !== '' && (!Number.isInteger(Number(r.cyclic_inventory_frequency)) || Number(r.cyclic_inventory_frequency) < 0)) {
+    return 'The inventory frequency (days) for a location must be non-negative';
+  }
+  const prevLast = before?.last_inventory_date ?? null;
+  const nextLast = r.last_inventory_date ?? null;
+  if (prevLast !== nextLast && !isApplyingInventoryCount()) {
+    const allowedDates = ctx?.countedLocationDates;
+    if (!allowedDates?.has(r.id)) return 'Last inventory date can only be changed when applying a physical inventory count';
+    if (nextLast !== allowedDates.get(r.id)) return 'Last inventory date must match the applied inventory count date';
   }
   return null;
 }
@@ -110,12 +121,15 @@ export const locationFieldModels = {
         replenish_location: { type: 'boolean', label: 'Replenishments', help: 'Trigger replenishment suggestions for this location when required' },
         storage_category_id: { type: 'many2one', relation: 'stock.storage.category', label: 'Storage Category', domain: (c, r) => !c.company_id || c.company_id === (r?.company_id ?? 1), hideWhen: (r) => r?.usage !== 'internal' },
         removal_strategy_id: removalStrategyField(),
+        cyclic_inventory_frequency: { type: 'integer', label: 'Inventory Frequency', hideWhen: (r) => !['internal', 'transit'].includes(r?.usage) },
+        last_inventory_date: { type: 'date', label: 'Last Inventory', readonly: true, hideWhen: (r) => !['internal', 'transit'].includes(r?.usage) },
+        next_inventory_date: { type: 'date', label: 'Next Expected', readonly: true, compute: (r) => locationNextInventoryDate(r), hideWhen: (r) => !['internal', 'transit'].includes(r?.usage) },
       },
-      defaults: (id, db) => ({ ...base.defaults?.(id, db), active: true, replenish_location: false }),
+      defaults: (id, db) => ({ ...base.defaults?.(id, db), active: true, replenish_location: false, cyclic_inventory_frequency: 0, last_inventory_date: null }),
       // Only internal locations are replenished (Odoo _compute_replenish_location).
       prepareCreate: (db, vals) => ((vals?.replenish_location || vals?.storage_category_id) && (vals.usage ?? 'internal') !== 'internal' ? { db, vals: { ...vals, replenish_location: false, storage_category_id: null } } : undefined),
       onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && r.usage !== 'internal' ? { replenish_location: false, storage_category_id: null } : {}) }),
-      guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? locationGuard(db, before, r) ?? locationStorageCategoryGuard(db, r),
+      guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? locationGuard(db, before, r, ctx) ?? locationStorageCategoryGuard(db, r),
       onWrite: (db, after, before, vals) => cascadeActive(base.onWrite?.(db, after, before, vals) ?? db, after, before),
       filters: [...(base.filters ?? []), [
         { id: 'internal', label: 'Internal', fn: (r) => r.usage === 'internal' },
@@ -131,7 +145,7 @@ export const locationFieldModels = {
       list: ['complete_name', 'usage', 'warehouse_id', 'company_id', 'barcode'],
       form: {
         ...base.form,
-        groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'storage_category_id', 'removal_strategy_id', 'valuation_account_id', 'active']],
+        groups: [['parent_id', 'usage', 'company_id', 'warehouse_id'], ['barcode', 'replenish_location', 'storage_category_id', 'removal_strategy_id', 'valuation_account_id', 'active', 'cyclic_inventory_frequency', 'last_inventory_date', 'next_inventory_date']],
         smart: [...(base.form?.smart ?? []), { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'id', ids: (db, r) => (db.records['stock.putaway.rule'] ?? []).filter((p) => p.active !== false && (p.location_in_id === r.id || p.location_out_id === r.id)).map((p) => p.id), target: 'inventory/putaway-rules' }],
       },
     };

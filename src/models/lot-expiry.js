@@ -1,6 +1,7 @@
 // Product expiration dates (Odoo product_expiry), lot details, FEFO delivery confirmation, and serial/lot generation.
 // Extends physical-inventory.js product, logistics.js stock.lot, and picking-type.js stock.picking.
 import { getActiveCompany, read, write } from '../orm.js';
+import { inventoryFeature } from './inventory-features.js';
 import { addDays, dayOf, today } from './common.js';
 import { pastRemoval } from './location-strategy.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
@@ -354,7 +355,7 @@ export const lotExpiryModels = {
     const baseValidate = base.form.buttons.find((b) => b.label === 'Validate');
     const generateBtn = {
       label: 'Generate Serials/Lots',
-      when: (r, db) => r.picking_type === 'incoming' && !['done', 'cancel'].includes(r.state)
+      when: (r, db) => inventoryFeature(db, 'group_stock_production_lot') && r.picking_type === 'incoming' && !['done', 'cancel'].includes(r.state)
         && (r.move_ids ?? []).some((m) => ['lot', 'serial'].includes(read(db, 'product', m.product_id)?.tracking)),
       wizard: (db, r) => generateWizardSpec(db, r),
       run: (db, r, values) => ({ db: generateSerialsOrLots(db, r, values) }),

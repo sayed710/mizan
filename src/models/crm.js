@@ -3,7 +3,8 @@ import { commercialPartnerId, today, validDate } from './common.js';
 import { syncPartnerBankAccounts, validatePartnerBankLines } from './partnerbank.js';
 import { creditLimitEnabled, isPartnerFollowUpPostponed, partnerFollowUpStatus, postponeFollowUp, postponeFollowUpWizardSpec, unpostponeFollowUp, updatePartnerFollowUp } from './finance.js';
 import { appOpen } from '../access.js';
-import { LANGUAGES } from '../i18n.js';
+import { LANGUAGES, t } from '../i18n.js';
+import { inventoryFeature } from './inventory-features.js';
 import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
 import { isAuditedPartner } from './auditRules.js';
@@ -614,6 +615,26 @@ export function vendorWarnings(db, record) {
   return warnings;
 }
 
+/** Information banner of partner then parent picking instructions when partner instructions are enabled. */
+export function pickingInstructions(db, record) {
+  if (!db || !inventoryFeature(db, 'group_warning_stock') || !record?.partner_id) return [];
+  const docCompany = record.company_id ?? db.settings?.current_company_id ?? 1;
+  const partner = read(db, 'res.partner', record.partner_id);
+  if (!isAllowedPartner(partner, docCompany)) return [];
+  const lines = [];
+  const ownMsg = typeof partner.picking_warn_msg === 'string' ? partner.picking_warn_msg.trim() : '';
+  if (ownMsg) lines.push(ownMsg);
+  if (partner.parent_id && partner.parent_id !== partner.id) {
+    const parent = read(db, 'res.partner', partner.parent_id);
+    if (isAllowedPartner(parent, docCompany)) {
+      const parentMsg = typeof parent.picking_warn_msg === 'string' ? parent.picking_warn_msg.trim() : '';
+      if (parentMsg) lines.push(parentMsg);
+    }
+  }
+  if (!lines.length) return [];
+  return [{ key: 'picking-instructions', level: 'info', message: `${t('Picking Instructions')}\n${lines.join('\n')}` }];
+}
+
 export function isRotting(db, model, r) {
   if (!r) return false;
   const stageModel = model === 'crm.lead' ? 'crm.stage' : model === 'project.task' ? 'project.task.type' : null;
@@ -858,6 +879,13 @@ export const crmModels = {
         placeholder: 'Type a warning message…',
         showLabel: true,
         hideWhen: (_r, db) => db?.settings?.group_warning_purchase !== true,
+      },
+      picking_warn_msg: {
+        type: 'text',
+        label: 'Message for Stock Picking',
+        placeholder: 'Type a message…',
+        showLabel: true,
+        hideWhen: (r, db) => !inventoryFeature(db, 'group_warning_stock') && !r?.picking_warn_msg,
       },
       property_account_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
       property_account_receivable_id: { type: 'many2one', relation: 'account.account', label: 'Receivable Account' },
@@ -1182,6 +1210,7 @@ export const crmModels = {
           groups: [
             { title: 'Sales', fields: ['user_id', 'property_payment_term_id', 'pricelist_id', 'sale_warn_msg'] },
             { title: 'Purchase', fields: ['property_supplier_payment_term_id', 'purchase_warn_msg'] },
+            { title: 'Inventory', fields: ['picking_warn_msg'] },
             { title: 'Misc', fields: ['ref', 'company_id', 'industry_id'] },
           ],
         },

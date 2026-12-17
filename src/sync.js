@@ -1,3 +1,5 @@
+import { INVENTORY_FEATURE_KEYS, resolveInventoryFeaturePatch } from './models/inventory-features.js';
+import { countedLocationsInDiff, locationStampedByCount } from './models/inventory-schedule.js';
 import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
@@ -1201,7 +1203,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {
     if (!models[model]) throw new Error(`Unknown model ${model}`);
-    if (allowed && !allowed.has(model) && !(model === 'account.move' && bookedByValuation(d, allowed, storedRecord))) throw new Error(`No access to ${model}`);
+    if (allowed && !allowed.has(model) && !(model === 'account.move' && bookedByValuation(d, allowed, storedRecord)) && !(model === 'stock.location' && locationStampedByCount(d, db, allowed, storedRecord))) throw new Error(`No access to ${model}`);
     if (readOnly?.has(model)) throw new Error(`Only Accounting users can change ${models[model].label}`);
   };
   installCustomFields(db.settings?.customFields);
@@ -1586,6 +1588,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     records = frozen;
     seen.records = records;
   }
+  const countedLocationDates = changed.some(([m]) => m === 'stock.location') ? countedLocationsInDiff(db, seen, changed) : null;
   for (const [model, rec] of changed) {
     const before = stored(model, rec.id);
     if (model === 'account.move' && !before && rec.reversed_entry_id) {
@@ -1643,7 +1646,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
     const err = validate(model, rec, seen, !before, before) ?? propertiesGuard(seen, model, before, rec, baseCtx)
       ?? authorityRules[model]?.(seen, before, rec, { isAdmin, login, name: author })
-      ?? models[model].guard?.(seen, before, rec, { ...baseCtx, ...cashDiffSync.ctx, settings: isAdmin ? d.settings : null, archivedOriginIds, includeCashBasisTargets, verifiedBankRewrite }, submittedByRecord.get(`${model}:${rec.id}`));
+      ?? models[model].guard?.(seen, before, rec, { ...baseCtx, ...cashDiffSync.ctx, settings: isAdmin ? d.settings : null, archivedOriginIds, includeCashBasisTargets, verifiedBankRewrite, countedLocationDates }, submittedByRecord.get(`${model}:${rec.id}`));
     if (err) throw new Error(err);
     if (model === 'account.return' && before && ['new', 'reviewed'].includes(before.state) && ['submitted', 'paid'].includes(rec.state)) {
       const closingIds = new Set(rec.closing_move_ids ?? []);
@@ -1924,6 +1927,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   }
   const company = s && ('current_company_id' in s || 'allowed_company_ids' in s)
     ? setCompanies({ ...db, records }, { current: s.current_company_id, allowed: s.allowed_company_ids }).settings : null;
+  const invFeaturePatch = isAdmin && s ? Object.fromEntries(INVENTORY_FEATURE_KEYS.filter((k) => typeof s[k] === 'boolean').map((k) => [k, s[k]])) : {};
+  const resolvedInvFeatures = Object.keys(invFeaturePatch).length ? resolveInventoryFeaturePatch({ ...db, records }, invFeaturePatch, { checkWarehouses: db.settings.group_stock_multi_locations !== false }) : {};
   let settings = !s ? db.settings : {
     ...db.settings,
     ...(company ? { current_company_id: company.current_company_id, allowed_company_ids: company.allowed_company_ids } : {}),
@@ -1948,6 +1953,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       customFields: Array.isArray(s.customFields) ? s.customFields.map(cleanCustomField).filter(Boolean).slice(0, 500) : db.settings.customFields,
       ...(typeof s.group_warning_sale === 'boolean' ? { group_warning_sale: s.group_warning_sale } : {}),
       ...(typeof s.invoice_cash_rounding_enabled === 'boolean' ? { invoice_cash_rounding_enabled: s.invoice_cash_rounding_enabled } : {}),
+      ...resolvedInvFeatures,
     } : {}),
   };
   if (!settings.analytic_project_plan_id) {

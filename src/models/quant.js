@@ -1,5 +1,8 @@
 // Located stock is maintained by the same quantity path as valuation; counts never write on-hand directly.
+import { annualInventoryDate, locationNextInventoryDate, nextQuantInventoryDate, withInventoryCountApply } from './inventory-schedule.js';
+import { inventoryFeature } from './inventory-features.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
+export { annualInventoryDate, locationNextInventoryDate, nextQuantInventoryDate };
 import { today } from './common.js';
 import { applyCount, startCount, valuationModels } from './valuation.js';
 import { applyLots, checkTrackedLine } from './logistics.js';
@@ -225,40 +228,50 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
   const previousCompany = getActiveCompany();
   setActiveCompany(companyOf(db));
   try {
-    let next = resolveConflicts(db, rows, conflict);
-    const found = [];
-    for (const row of rows) {
-      const q = read(next, 'stock.quant', row.id);
-      const difference = q.inventory_quantity - q.quantity;
-      const accounted = accountedOn(q);
-      if (difference) {
-        const reference = String(name ?? '').trim() || (accounted ? `${QUANTITY_UPDATED} [Accounted on ${accounted}]` : QUANTITY_UPDATED);
-        let adjustment = inventoryAdjustmentLocation(next, q.company_id);
-        if (!adjustment) {
-          const loc = create(next, 'stock.location', { name: 'Inventory Adjustment', usage: 'inventory', company_id: q.company_id });
-          next = loc.db;
-          adjustment = read(next, 'stock.location', loc.id);
+    return withInventoryCountApply(() => {
+      let next = resolveConflicts(db, rows, conflict);
+      const updatedLocs = new Set();
+      const found = [];
+      for (const row of rows) {
+        const q = read(next, 'stock.quant', row.id);
+        const difference = q.inventory_quantity - q.quantity;
+        const accounted = accountedOn(q);
+        if (difference) {
+          const reference = String(name ?? '').trim() || (accounted ? `${QUANTITY_UPDATED} [Accounted on ${accounted}]` : QUANTITY_UPDATED);
+          let adjustment = inventoryAdjustmentLocation(next, q.company_id);
+          if (!adjustment) {
+            const loc = create(next, 'stock.location', { name: 'Inventory Adjustment', usage: 'inventory', company_id: q.company_id });
+            next = loc.db;
+            adjustment = read(next, 'stock.location', loc.id);
+          }
+          const lot = read(next, 'stock.lot', q.lot_id);
+          const move = create(next, 'stock.picking', { picking_type: difference > 0 ? 'incoming' : 'outgoing', state: 'done', date_done: date,
+            // syncStockValuation.js recognises a count's own transfer by this origin; the reason goes on the valuation.
+            origin: 'Physical Inventory', company_id: q.company_id,
+            location_id: difference > 0 ? adjustment.id : q.location_id, location_dest_id: difference > 0 ? q.location_id : adjustment.id,
+            move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '', ...(difference > 0 ? { result_package_id: q.package_id || null } : { package_id: q.package_id || null }) }] });
+          next = applyLots(move.db, read(move.db, 'stock.picking', move.id), Math.sign(difference));
+          // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
+          const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
+          const p = read(count.db, 'product', q.product_id);
+          const number = read(count.db, 'stock.inventory.count', count.id).name;
+          next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
+          next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, package_id: q.package_id || null, company_id: q.company_id }, pickingId: move.id, movedOn: date });
+          next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
         }
-        const lot = read(next, 'stock.lot', q.lot_id);
-        const move = create(next, 'stock.picking', { picking_type: difference > 0 ? 'incoming' : 'outgoing', state: 'done', date_done: date,
-          // syncStockValuation.js recognises a count's own transfer by this origin; the reason goes on the valuation.
-          origin: 'Physical Inventory', company_id: q.company_id,
-          location_id: difference > 0 ? adjustment.id : q.location_id, location_dest_id: difference > 0 ? q.location_id : adjustment.id,
-          move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '', ...(difference > 0 ? { result_package_id: q.package_id || null } : { package_id: q.package_id || null }) }] });
-        next = applyLots(move.db, read(move.db, 'stock.picking', move.id), Math.sign(difference));
-        // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
-        const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
-        const p = read(count.db, 'product', q.product_id);
-        const number = read(count.db, 'stock.inventory.count', count.id).name;
-        next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
-        next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, package_id: q.package_id || null, company_id: q.company_id }, pickingId: move.id, movedOn: date });
-        next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
+        if (q.location_id && !updatedLocs.has(q.location_id)) {
+          const loc = read(next, 'stock.location', q.location_id);
+          if (loc && ['internal', 'transit'].includes(loc.usage) && loc.last_inventory_date !== date) {
+            next = write(next, 'stock.location', q.location_id, { last_inventory_date: date });
+          }
+          updatedLocs.add(q.location_id);
+        }
+        next = clearInventory(next, [q.id]);
+        next = write(next, 'stock.quant', q.id, { last_count_date: date, inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
+        if (difference > 0) found.push(q);
       }
-      next = clearInventory(next, [q.id]);
-      next = write(next, 'stock.quant', q.id, { inventory_date: null });
-      if (difference > 0) found.push(q);
-    }
-    return found.length ? reserveArrivals(next, companyOf(db), found) : next;
+      return found.length ? reserveArrivals(next, companyOf(db), found) : next;
+    });
   } finally { setActiveCompany(previousCompany); }
 }
 
@@ -377,8 +390,16 @@ export const quantModels = {
       name: { type: 'char', label: 'Product', compute: (q, db) => read(db, 'product', q.product_id)?.name || '' },
       product_id: { ...relation('product', 'Product'), required: true },
       location_id: { ...relation('stock.location', 'Location'), required: true },
-      lot_id: relation('stock.lot', 'Lot/Serial Number'),
-      package_id: relation('stock.quant.package', 'Package'),
+      lot_id: {
+        ...relation('stock.lot', 'Lot/Serial Number'),
+        hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_id,
+        hideColumnWhen: (db, recs) => !inventoryFeature(db, 'group_stock_production_lot') && !(recs ?? []).some((r) => r?.lot_id),
+      },
+      package_id: {
+        ...relation('stock.quant.package', 'Package'),
+        hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id,
+        hideColumnWhen: (db, recs) => !inventoryFeature(db, 'group_stock_tracking_lot') && !(recs ?? []).some((r) => r?.package_id),
+      },
       quantity: { type: 'float', label: 'On Hand', readonly: true },
       reserved_quantity: { type: 'float', label: 'Reserved Quantity', readonly: true, compute: (q, db) => reserved(db, q) },
       available_quantity: { type: 'float', label: 'Available Quantity', compute: (q, db) => q.quantity - reserved(db, q) },
@@ -395,6 +416,7 @@ export const quantModels = {
       is_outdated: { type: 'boolean', label: 'Quantity has been moved since last count', hidden: true, compute: (q) => isOutdated(q) },
       accounting_date: { type: 'date', label: 'Accounting Date', optional: 'hide', help: ACCOUNTING_DATE_HELP },
       inventory_date: { type: 'date', label: 'Scheduled Count Date' },
+      last_count_date: { type: 'date', label: 'Last Count Date', readonly: true },
       user_id: relation('hr.employee', 'Counter'),
       inventory_quantity_set: { type: 'boolean', label: 'Count Set', readonly: true },
       stock_revision: { type: 'integer', label: 'On Hand', readonly: true, hidden: true },
@@ -402,6 +424,10 @@ export const quantModels = {
       inventory_revision: { type: 'integer', label: 'Count Set', readonly: true, hidden: true },
     },
     defaults: () => ({ package_id: null, quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null }),
+    prepareCreate: (db, vals) => {
+      if (vals?.inventory_date !== undefined || !vals?.location_id) return undefined;
+      return { db, vals: { ...vals, inventory_date: nextQuantInventoryDate(db, vals.location_id, vals.company_id ?? companyOf(db)) } };
+    },
     onchange: (r, key) => {
       if (key === 'quantity') return { stock_revision: (r.stock_revision ?? 0) + 1 };
       if (key !== 'inventory_quantity') return {};
@@ -432,6 +458,7 @@ export const quantModels = {
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';
       if (q.inventory_quantity != null && (typeof q.inventory_quantity !== 'number' || !Number.isFinite(q.inventory_quantity) || q.inventory_quantity < 0)) return 'Counted quantity must be a nonnegative number';
       if (q.inventory_date && !validDate(q.inventory_date)) return 'Enter a valid count date';
+      if (q.last_count_date && !validDate(q.last_count_date)) return 'Enter a valid count date';
       if (q.accounting_date && !validDate(q.accounting_date)) return 'Enter a valid accounting date';
       if (q.inventory_quantity_set) {
         if (q.inventory_quantity == null) return 'Enter a counted quantity';
@@ -478,7 +505,7 @@ export const quantModels = {
       { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date']], buttons: [
+    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
       // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
       { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
         run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },

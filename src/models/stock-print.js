@@ -1,5 +1,6 @@
 // What the printed inventory documents show: delivery slip, picking operations, return slip, package contents, batch.
 import { read } from '../orm.js';
+import { inventoryFeature } from './inventory-features.js';
 import { lineDestination } from './putaway.js';
 import { locationCompleteName } from './location-fields.js';
 import { transferWarehouse } from './stock-location.js';
@@ -70,12 +71,13 @@ function transferContact(db, picking) {
 
 /**
  * Delivery slip: one row per product (per package when goods leave in packages, and per lot). Ordered includes what moved on to
- * backorders, and a delivery lists what is still to come from them.
+ * backorders, and a delivery lists what is still to come from them. Lots show when the delivery slip setting asks for them.
  */
 export function deliverySlip(db, picking) {
+  const withLots = inventoryFeature(db, 'group_lot_on_delivery_slip');
   const later = picking.state === 'done' ? backordersOf(db, picking) : [];
   const lines = (picking.move_ids ?? []).filter((l) => l.product_id);
-  const rows = sumBy(lines.map((l) => ({ ...about(db, l.product_id), package: packageName(db, l.result_package_id), lot: l.lot_name ?? '', ordered: demand(l), delivered: processed(picking, l) })),
+  const rows = sumBy(lines.map((l) => ({ ...about(db, l.product_id), package: packageName(db, l.result_package_id), lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) })),
     (r) => `${r.product_id}|${r.package}|${r.lot}`, ['ordered', 'delivered']);
   const postponed = new Map();
   for (const l of later.flatMap((p) => p.move_ids ?? [])) postponed.set(l.product_id, (postponed.get(l.product_id) ?? 0) + demand(l));

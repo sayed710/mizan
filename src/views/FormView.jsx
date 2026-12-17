@@ -231,7 +231,7 @@ function renderGroups(groups, opts) {
         const onlyProperties = items.length > 0 && items.every((item) => typeof item === 'string' && opts.def.fields[item]?.type === 'properties');
         const fullWidth = (!Array.isArray(g) && g.fullWidth) || onlyProperties;
         const rendered = items.map((item) => renderGroupItem(item, { ...opts, titled: Boolean(title), multiCompany }));
-        if (onlyProperties && rendered.every((node) => node === null)) return null;
+        if ((onlyProperties || title) && rendered.every((node) => node === null)) return null;
         return (
           <div key={title ?? i} className={fullWidth ? 'group group-full' : 'group'}>
             {title && <h3 className="group-title">{t(title)}</h3>}

@@ -1,3 +1,4 @@
+import { ANNUAL_MONTH_OPTIONS } from './inventory-schedule.js';
 import { accountCode, accountCompanyIds, accountInCompany, codeForUniqueness } from './account-company.js';
 import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, installChartTemplate, installCompanyChartTemplate, isValidChartTemplate, templateCurrency } from './chart-template.js';
 import { create, read, updateSettings, write } from '../orm.js';
@@ -345,7 +346,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -453,6 +454,12 @@ function companyGuard(db, before, r, ctx) {
   const isDays = (value) => value == null || value === '' || (Number.isInteger(value) && value >= 0);
   if (!isDays(r.horizon_days)) return 'Replenishment horizon days must be a nonnegative integer';
   if (!isDays(r.days_to_purchase)) return 'Days to purchase must be a nonnegative integer';
+  if (r.annual_inventory_month != null && r.annual_inventory_month !== '' && !ANNUAL_MONTH_OPTIONS.some(([key]) => key === r.annual_inventory_month)) {
+    return 'Select a valid annual inventory month';
+  }
+  if (r.annual_inventory_day != null && r.annual_inventory_day !== '' && (!Number.isInteger(r.annual_inventory_day) || r.annual_inventory_day < 0 || r.annual_inventory_day > 31)) {
+    return 'Annual inventory day must be between 0 and 31';
+  }
   if (r.inventory_period != null && r.inventory_period !== '' && !INVENTORY_PERIOD_OPTIONS.some(([key]) => key === r.inventory_period)) return 'Select a valid inventory period';
   if (r.po_lock != null && !PO_LOCK_OPTIONS.some(([key]) => key === r.po_lock)) return 'Select a valid purchase order modification setting';
   if (r.po_double_validation != null && !PO_DOUBLE_VALIDATION_OPTIONS.some(([key]) => key === r.po_double_validation)) return 'Select a valid level of approvals';
@@ -1099,6 +1106,8 @@ export const companyModels = {
       account_stock_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Stock Journal' },
       horizon_days: { type: 'integer', label: 'Replenishment Horizon (Days)' }, // unset: 365
       days_to_purchase: { type: 'integer', label: 'Days to Purchase' },
+      annual_inventory_month: { type: 'selection', label: 'Annual Inventory Month', options: ANNUAL_MONTH_OPTIONS },
+      annual_inventory_day: { type: 'integer', label: 'Annual Inventory Day' },
       stock_move_email_validation: { type: 'boolean', label: 'Confirmation Email', default: false },
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, default: 'direct' },
       scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => scrapLocationId(db, c.id) },
@@ -1293,6 +1302,8 @@ export const companyModels = {
       inventory_valuation: 'real_time',
       anglo_saxon_accounting: false,
       inventory_period: 'manual',
+      annual_inventory_month: '12',
+      annual_inventory_day: 31,
     }),
     prepareWrite: prepareCompanyWrite,
     guard: companyGuard,
@@ -1310,7 +1321,7 @@ export const companyModels = {
         if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) throw new Error('Set a valid period end date');
         return { db: postCompanyDeferrals(db, r.id, date) };
       } }],
-      title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase'], ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
+      title: 'name', groups: [['partner_id', 'parent_id', 'currency_id', 'default_sale_journal_id', 'default_purchase_journal_id', 'default_general_journal_id', 'currency_exchange_journal_id', 'default_payroll_structure_id', 'current_year_earnings_account_id', 'opening_equity_account_id', 'account_opening_date', 'account_opening_move_id', 'account_default_receivable_id', 'account_default_payable_id', 'transfer_account_id', 'resource_calendar_id', 'down_payment_account_id', 'income_currency_exchange_account_id', 'expense_currency_exchange_account_id', 'expense_early_payment_discount_account_id', 'income_early_payment_discount_account_id', 'active'], Object.keys(STOCK_CHART_ROLES), ['inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day'], ['deferred_revenue_journal_id', 'deferred_revenue_account_id', 'generate_deferred_revenue_entries_method', 'deferred_revenue_amount_computation_method', 'deferred_revenue_periodicity', 'deferred_expense_journal_id', 'deferred_expense_account_id', 'generate_deferred_expense_entries_method', 'deferred_expense_amount_computation_method', 'deferred_expense_periodicity'], ['email', 'phone', 'vat', 'company_iban', 'invoice_qr', 'quick_edit_mode', 'tax_periodicity', 'tax_start_date', 'tax_return_template', 'account_sale_tax_id', 'account_purchase_tax_id', 'tax_cash_basis_journal_id', 'domestic_fiscal_position_id'], ['street', 'city', 'country', 'report_footer']],
       tabs: [{ label: 'Inter-Company', fields: ['intercompany_rule', 'intercompany_journal_id'] }, { label: 'UAE Tax', when: (r) => !notUaeCompany(r), fields: ['name_ar', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan'] }, { label: 'UAE E-Invoicing', when: (r) => r?.chart_template === 'ae' || r?.tax_return_template === 'ae_vat', fields: ['company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority', 'pint_ae_tin'] }, { label: 'Egypt E-Invoicing', when: (r) => !notEgyptCompany(r), fields: ['eta_activity_code', 'eta_branch_id', 'eta_governate', 'eta_building_number', 'eta_person_threshold'] }, { label: 'Logo', fields: ['logo'] }],
       smart: [{ label: 'Branches', model: 'res.company', field: 'parent_id' }], chatter: true,
     },

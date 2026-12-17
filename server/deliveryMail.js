@@ -21,25 +21,26 @@ function trackingUrl(db, picking) {
 }
 
 /** The delivery slip as a PDF table, in the customer's language. */
-function slipSpec(db, picking, company, lang) {
+export function slipSpec(db, picking, company, lang) {
   const tr = (label) => translate(label, lang);
   const slip = deliverySlip(db, picking);
   const qty = (value, uom) => `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 3 })} ${uom ? tr(uom) : ''}`.trim();
   const byPackage = slip.packages.some(Boolean);
   const rows = slip.packages.flatMap((name) => [
     ...(byPackage ? [{ kind: 'section', cells: [name || tr('Products with no package assigned'), '', ''] }] : []),
-    ...slip.rows.filter((r) => r.package === name).map((r) => ({ cells: [r.product, qty(r.ordered, r.uom), qty(r.delivered, r.uom)] })),
+    ...slip.rows.filter((r) => r.package === name).map((r) => ({ cells: [r.product, slip.showLot ? r.lot : qty(r.ordered, r.uom), qty(r.delivered, r.uom)] })),
   ]);
   const remaining = slip.remaining.length ? [
     { kind: 'section', cells: [tr('Remaining quantities not yet delivered:'), '', ''] },
-    ...slip.remaining.map((r) => ({ cells: [r.product, qty(r.qty, r.uom), ''] })),
+    // The other columns are headed Ordered (or Lot) and Delivered, so what is left stands beside the product.
+    ...slip.remaining.map((r) => ({ cells: [`${r.product}: ${qty(r.qty, r.uom)}`, '', ''] })),
   ] : [];
   const contact = slip.contact?.partner;
   return {
     title: slip.title, subtitle: picking.name, company, lang,
     filters: [picking.origin && `${tr('Order')}: ${picking.origin}`, `${tr('Shipping Date')}: ${slip.date}`,
       contact && `${tr(slip.contact.label)}: ${[contact.name, ...addressLines(contact)].join(', ')}`],
-    columns: [{ label: 'Product' }, { label: 'Ordered' }, { label: 'Delivered' }],
+    columns: [{ label: 'Product' }, { label: slip.showLot ? 'Lot/Serial Number' : 'Ordered' }, { label: 'Delivered' }],
     rows: [...rows, ...remaining],
   };
 }

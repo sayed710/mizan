@@ -89,6 +89,8 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 inventory_valuation: _iv,
                 anglo_saxon_accounting: _as,
                 inventory_period: _ip,
+                annual_inventory_month: _am,
+                annual_inventory_day: _ad,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
               : db.records[key],
@@ -224,7 +226,7 @@ test('migration 87 backfills color and show_on_dashboard on existing journals', 
     },
   };
   const migrated = migrate(legacy, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 114);
+  assert.equal(migrated.schema_version, 115);
   for (const j of migrated.records['account.journal']) {
     assert.equal(j.color, 0);
     assert.equal(j.show_on_dashboard, true);
