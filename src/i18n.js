@@ -1844,7 +1844,7 @@ const ar = {
   'Select an existing counter': 'اختر مسؤول جرد موجوداً',
   'Enter a valid count date': 'أدخل تاريخ جرد صالحاً',
   'The accounting period is locked': 'الفترة المحاسبية مقفلة',
-  'Relocate': 'نقل الموقع',
+  'Relocate': 'نقل المخزون',
   'To Location': 'إلى الموقع',
   'To Package': 'إلى الطرد',
   'Move now': 'انقل الآن',
