@@ -233,7 +233,7 @@ export function extendPickingForPackages(pickingDef) {
         compute: (r, db) => pickingShippingWeight(db, r),
       },
       shipping_volume: {
-        type: 'float', label: 'Shipping Volume', readonly: true,
+        type: 'float', label: 'Shipping Volume (m³)', readonly: true,
         hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.shipping_volume,
         compute: (r, db) => pickingShippingVolume(db, r),
       },

@@ -149,8 +149,8 @@ export const packageModels = {
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true, compute: (r, db) => packageCompanyId(db, r) },
       shipping_weight: { type: 'float', label: 'Shipping Weight (kg)' },
       weight: { type: 'float', label: 'Weight (kg)', readonly: true, compute: (r, db) => packageWeight(db, r) },
-      shipping_volume: { type: 'float', label: 'Shipping Volume' },
-      volume: { type: 'float', label: 'Volume', readonly: true, compute: (r, db) => packageVolumeTree(db, r) },
+      shipping_volume: { type: 'float', label: 'Shipping Volume (m³)' },
+      volume: { type: 'float', label: 'Volume (m³)', readonly: true, compute: (r, db) => packageVolumeTree(db, r) },
       weight_warning: { type: 'char', label: 'Weight Warning', readonly: true, compute: (r, db) => packageWeightWarning(db, r) },
       content_description: { type: 'char', label: 'Contents', readonly: true, compute: (r, db) => packageContentDescription(db, r) },
       quant_ids: {
