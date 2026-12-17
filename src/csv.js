@@ -274,9 +274,9 @@ export function tableRows(table) {
   return rows;
 }
 
-/** The TH/TD cells of a row, in order. */
+/** The TH/TD cells of a row, in order, without its no-export ones. */
 export function rowCells(tr) {
-  return Array.from(tr?.childNodes ?? tr?.children ?? []).filter((c) => ['TH', 'TD'].includes(c.tagName?.toUpperCase()));
+  return Array.from(tr?.childNodes ?? tr?.children ?? []).filter((c) => ['TH', 'TD'].includes(c.tagName?.toUpperCase()) && !isNoExport(c));
 }
 
 /** Extracts 2D array of string cells from a table element or tree. */

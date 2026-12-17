@@ -1,9 +1,9 @@
 // What the Forecasted page shows around its lines: the warehouses to choose from, the summary and the footer.
-import { search } from '../orm.js';
+import { read, search } from '../orm.js';
 import { today } from './common.js';
 import { currentCompany } from './company.js';
 import { computeLeadDays } from './orderpoint-forecast.js';
-import { mainWarehouseId } from './stock-forecast-flows.js';
+import { forecastScope, mainWarehouseId } from './stock-forecast-flows.js';
 import { lineToStockQty } from './uom.js';
 import { unpricedUnitCost } from './valuation.js';
 
@@ -41,6 +41,16 @@ function replenishDays(db, product, warehouse, company, at) {
   return computeLeadDays(db, own ?? rule, at);
 }
 
+/** What the stock is worth: each lot at its own cost when lots are valued, else at the cost of the company's stock. */
+function valueOnHand(db, product, onHand, company, warehouseId) {
+  const unitCost = unpricedUnitCost(db, product, company);
+  const quants = product.lot_valuated ? (db.records['stock.quant'] ?? []).filter((q) => q.product_id === product.id) : [];
+  if (!quants.length) return onHand * unitCost;
+  const { places } = forecastScope(db, company, warehouseId);
+  return quants.filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id))
+    .reduce((sum, q) => sum + (Number(q.quantity) || 0) * (q.lot_id ? Number(read(db, 'stock.lot', q.lot_id)?.cost) || 0 : unitCost), 0);
+}
+
 /** The page's own numbers, from the report header of the same product and warehouse. */
 export function forecastSummary(db, header, { warehouse = null, asOf = today() } = {}) {
   const { product } = header;
@@ -49,7 +59,7 @@ export function forecastSummary(db, header, { warehouse = null, asOf = today() }
   const quoted = quotedQty(db, 'sale.order', QUOTATION_STATES, product, company, warehouse?.id);
   const pending = header.forecasted + header.draftIncoming - header.draftOutgoing + rfq - quoted;
   return {
-    value: header.onHand * unpricedUnitCost(db, product, company),
+    value: valueOnHand(db, product, header.onHand, company, warehouse?.id),
     leadDays: warehouse ? replenishDays(db, product, warehouse, company, asOf) : null,
     footer: [
       { label: 'Forecasted Inventory', qty: header.forecasted, total: true },

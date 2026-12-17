@@ -1,8 +1,9 @@
 // Reserve and Unreserve one product of a transfer (the Forecasted page's row buttons); its other products keep what they hold.
 import { read, write } from '../orm.js';
-import { applyPackageReservation, clearTransferPlannedLinks } from './package-ops.js';
+import { applyPackageReservation, clearTransferPlannedLinks, isReusablePackage } from './package-ops.js';
+import { defaultStockLocationId } from './stock-location.js';
 import { releasedLine, unreservePicking } from './picking-actions.js';
-import { autoQuantity, heldQty, isGoods, joinHeld, partlyHeld, releasePlaces, reservePicking, reserveMoveLines, shippingPolicy, typedDone } from './picking.js';
+import { autoQuantity, heldQty, isGoods, joinHeld, partlyHeld, releasePlaces, reservePicking, reserveMoveLines, shippingPolicy, typedDone, wholePackages } from './picking.js';
 
 const EPS = 1e-8;
 const OPEN = ['waiting', 'ready'];
@@ -30,6 +31,18 @@ const unmarked = (line) => {
   return rest;
 };
 
+/** The packages that all the lines together take whole, and the lines with those going out in their own package and no others. */
+function packaged(db, r, marked) {
+  const company = r.company_id ?? 1;
+  const whole = wholePackages(db, marked.map((l) => ({ ...l, qty: heldQty({ state: 'ready' }, l) })), r.location_id ?? defaultStockLocationId(db, company), company);
+  const lines = marked.map((l) => {
+    if (!l.package_id || isReusablePackage(db, l.package_id)) return l;
+    if (whole.has(l.package_id)) return l.result_package_id ? l : { ...l, result_package_id: l.package_id };
+    return l.result_package_id === l.package_id ? { ...l, result_package_id: null } : l;
+  });
+  return { whole, lines };
+}
+
 /** The state and lines of a transfer from lines that each say what they hold. */
 function settled(db, picking, marked) {
   const goods = marked.filter((l) => isGoods(db, l) && Number(l.qty) > 0);
@@ -48,9 +61,8 @@ export function reserveProduct(db, pickingId, productId) {
   const now = found.move_ids.map((l) => withHeld(db, l, Number(l.qty) || 0));
   const first = lines.findIndex((l) => l.product_id === productId);
   const marked = lines.flatMap((l, i) => (i === first ? now : l.product_id === productId ? [] : [withHeld(db, l, heldQty(r, l))]));
-  // The packages the other products already take whole keep their place in the transfer.
-  const whole = new Set([...found.whole, ...lines.filter((l) => l.product_id !== productId && l.result_package_id).map((l) => l.result_package_id)]);
-  return applyPackageReservation(write(db, 'stock.picking', r.id, settled(db, r, marked)), r.id, lines, whole);
+  const { whole, lines: kept } = packaged(db, r, marked);
+  return applyPackageReservation(write(db, 'stock.picking', r.id, settled(db, r, kept)), r.id, lines, whole);
 }
 
 /** Give back what one product of a transfer holds. */
@@ -60,7 +72,7 @@ export function unreserveProduct(db, pickingId, productId) {
   if (!lines.some((l) => l.product_id !== productId && isGoods(db, l) && heldQty(r, l) > EPS)) return unreservePicking(db, r);
   const released = joinHeld(releasePlaces(lines.filter((l) => l.product_id === productId).map(releasedLine))).map((l) => withHeld(db, l, 0));
   const first = lines.findIndex((l) => l.product_id === productId);
-  const move_ids = lines.flatMap((l, i) => (i === first ? released : l.product_id === productId ? [] : [withHeld(db, l, heldQty(r, l))]));
+  const { lines: move_ids } = packaged(db, r, lines.flatMap((l, i) => (i === first ? released : l.product_id === productId ? [] : [withHeld(db, l, heldQty(r, l))])));
   const next = write(db, 'stock.picking', r.id, { state: shippingPolicy(db, r) === 'one' ? 'waiting' : 'ready', move_ids });
   return clearTransferPlannedLinks(next, r, move_ids);
 }

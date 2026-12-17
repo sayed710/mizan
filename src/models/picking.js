@@ -278,7 +278,7 @@ export function releasePlaces(lines) {
 }
 
 /** Packages whose whole content at `source` the lines take. */
-function wholePackages(db, lines, source, company) {
+export function wholePackages(db, lines, source, company) {
   const places = childLocationIds(db, source);
   const taken = new Map();
   for (const l of lines) if (l.package_id) taken.set(l.package_id, (taken.get(l.package_id) ?? 0) + (Number(l.qty) || 0));

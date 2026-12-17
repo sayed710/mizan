@@ -24,7 +24,9 @@ function addEntry(map, id, field, qty) {
   row[field] += qty;
 }
 
-function unquantedReserved(db, productId, company) {
+/** What is reserved of a product without quants: it counts as stock of the main place, so only a scope that holds that has any. */
+function unquantedReserved(db, productId, company, scope) {
+  if (!scope.holdsMain) return 0;
   const location = defaultStockLocationId(db, company);
   let total = 0;
   for (const p of db.records['stock.picking'] ?? []) {
@@ -33,7 +35,7 @@ function unquantedReserved(db, productId, company) {
     for (const m of p.move_ids ?? []) if (m.product_id === productId) total += heldQty(p, m);
   }
   for (const mo of db.records['mrp.production'] ?? []) {
-    if ((mo.company_id ?? 1) !== company || !OPEN_MO.has(mo.state) || mo.components_availability !== 'available') continue;
+    if ((mo.company_id ?? 1) !== company || !OPEN_MO.has(mo.state) || mo.components_availability !== 'available' || !scope.makesHere(mo)) continue;
     for (const m of mo.move_raw ?? []) if (m.product_id === productId) total += Number(m.to_consume) || 0;
   }
   return total;
@@ -103,7 +105,7 @@ function buildQuantities(db, company, refDate, warehouseId) {
   }
   accumulatePickingQuantities(db, company, scope, products, stats, reservingProds);
   accumulateMoQuantities(db, company, scope, products, stats, reservingProds);
-  return { stats, hasAnyQuants, usableQuantsByProd, reservingProds, products, results: new Map() };
+  return { scope, stats, hasAnyQuants, usableQuantsByProd, reservingProds, products, results: new Map() };
 }
 
 const BUILDING = new WeakMap();
@@ -145,7 +147,7 @@ export function productQuantities(db, productId, options = {}) {
   let reserved = 0;
   if (cache.reservingProds.has(productId)) {
     reserved = withBuilding(db?.records, key, () => {
-      if (!cache.hasAnyQuants.has(productId)) return unquantedReserved(db, productId, company);
+      if (!cache.hasAnyQuants.has(productId)) return unquantedReserved(db, productId, company, cache.scope);
       const allocation = quantReservationMap(db, productId, company);
       return (cache.usableQuantsByProd.get(productId) ?? []).reduce((s, q) => s + (allocation.get(q.id) || 0), 0);
     });

@@ -40,7 +40,10 @@ function plannedMoves(db, productId, company, scope, asOf, first) {
   return byDay;
 }
 
-/** One { date, qty } per day, from three months before `asOf` to three months after, for the company or one warehouse. */
+/**
+ * One { date, qty } per day, from three months before `asOf` to three months after, for the company or one warehouse.
+ * `asOf` is the day the caller calls today; like the report's numbers, the stock on that day is the stock on hand now.
+ */
 export function forecastSeries(db, productId, { warehouseId = null, companyId, asOf = today() } = {}) {
   if (read(db, 'product', productId)?.type !== 'goods') return [];
   const company = companyId ?? getActiveCompany() ?? db.settings?.current_company_id ?? 1;

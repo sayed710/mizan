@@ -222,6 +222,54 @@ test('a transfer that ships everything at once stays waiting until all its produ
   assert.deepEqual([read(db, 'stock.picking', out.id).state, productQuantities(db, a.id).free, productQuantities(db, b.id).free], ['waiting', 6, 10]);
 });
 
+test('reserving one product looks at what every product takes of a package', () => {
+  const { db: base, w1 } = twoWarehouses();
+  const a = goods(base, { name: 'A' });
+  const b = goods(a.db, { name: 'B' });
+  const pallet = create(b.db, 'stock.quant.package', { name: 'PALLET' });
+  const box = create(pallet.db, 'stock.quant.package', { name: 'BOX', parent_package_id: pallet.id });
+  const quant = (db, product_id, quantity, package_id) => create(db, 'stock.quant', { product_id, quantity, package_id, location_id: w1.lot_stock_id, company_id: 1 }).db;
+  const stocked = quant(quant(box.db, a.id, 10, box.id), b.id, 5, box.id);
+  const ask = (qtyA) => transfer(stocked, w1, 'outgoing', [{ product_id: a.id, qty: qtyA }, { product_id: b.id, qty: 5 }]);
+  const boxOf = (db, id) => [read(db, 'stock.quant.package', box.id).package_dest_id ?? null, ...read(db, 'stock.picking', id).move_ids.map((l) => l.result_package_id ?? null)];
+  // All of both products: the box goes whole with the second one, and its pallet with it.
+  const all = ask(10);
+  const one = reserveProduct(all.db, all.id, b.id);
+  assert.deepEqual(boxOf(one, all.id), [null, null, null]);
+  const both = reserveProduct(one, all.id, a.id);
+  assert.deepEqual(boxOf(both, all.id), boxOf(reservePicking(all.db, read(all.db, 'stock.picking', all.id)), all.id));
+  assert.deepEqual(boxOf(both, all.id), [pallet.id, box.id, box.id]);
+  assert.deepEqual(boxOf(unreserveProduct(both, all.id, a.id), all.id), [null, null, null]);
+  // Only a part of A: the box stays, even when a line says its goods leave in it.
+  const part = ask(4);
+  const named = write(part.db, 'stock.picking', part.id, { move_ids: [{ product_id: a.id, qty: 4, package_id: box.id, result_package_id: box.id }, { product_id: b.id, qty: 5 }] });
+  const held = reserveProduct(reserveProduct(named, part.id, a.id), part.id, b.id);
+  assert.equal(boxOf(held, part.id)[0], null);
+});
+
+test('Value On Hand counts each lot at its own cost, in the warehouse shown', () => {
+  const { db: base, w1, w2 } = twoWarehouses();
+  const p = goods(base, { tracking: 'lot', lot_valuated: true });
+  const lot = (db, w, name, unit_cost) => {
+    const made = create(db, 'stock.lot', { name, product_id: p.id, company_id: 1 });
+    const priced = { ...made.db, records: { ...made.db.records, 'stock.lot': made.db.records['stock.lot'].map((l) => (l.id === made.id ? { ...l, cost: unit_cost } : l)) } };
+    return create(priced, 'stock.quant', { product_id: p.id, lot_id: made.id, quantity: 5, location_id: w.lot_stock_id, company_id: 1 }).db;
+  };
+  const db = lot(lot(p.db, w1, 'CHEAP', 10), w2, 'DEAR', 30);
+  const value = (warehouse) => forecastSummary(db, forecastReport(db, p.id, { warehouseId: warehouse?.id }).header, { warehouse }).value;
+  assert.deepEqual([value(w1), value(w2), value(null)], [50, 150, 200]);
+});
+
+test('reservations of a product without quants count in the main warehouse only', () => {
+  const { db: base, w1, w2 } = twoWarehouses();
+  const p = goods(base, { qty_available: 10 });
+  const loose = { ...p.db, records: { ...p.db.records, 'stock.quant': p.db.records['stock.quant'].filter((q) => q.product_id !== p.id) } };
+  const out = transfer(loose, w1, 'outgoing', [{ product_id: p.id, qty: 4 }], { state: 'ready' });
+  const coming = transfer(out.db, w2, 'incoming', [{ product_id: p.id, qty: 3 }], { state: 'ready' });
+  const free = (w) => productQuantities(coming.db, p.id, { warehouseId: w.id }).free;
+  assert.deepEqual([free(w1), free(w2)], [6, 0]);
+});
+
 test('the rule opens the page on its warehouse, the product on the first one', () => {
   const { db, w2, id } = measured();
   const rule = create(db, 'stock.warehouse.orderpoint', { product_id: id, warehouse_id: w2.id, location_id: w2.lot_stock_id, product_min_qty: 1, product_max_qty: 2 });
@@ -285,6 +333,7 @@ test('the page shows the warehouse of its address, reserves from a row, and expo
     const rows = tableToRows(find(container, (n) => n.tagName === 'TABLE'));
     assert.ok(rows.some((r) => r[0] === 'Forecasted with Pending' && r[2] === '-8'));
     assert.ok(!rows.flat().some((c) => /★|eserve$/.test(c)));
+    assert.ok(rows.every((r) => r.length === 5), 'the actions column is not exported');
     await go(forecastHref(id, w2.id));
     assert.ok(await waitFor(React, () => container.textContent.includes('Free Stock in Transit')));
     const chooser = find(container, (n) => n.tagName === 'SELECT' && props(n)?.['aria-label'] === 'Warehouse');
