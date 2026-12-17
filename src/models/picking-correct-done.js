@@ -6,7 +6,7 @@ import { today } from './common.js';
 import { findLotByName, lotStockQuantity, resolveLotId } from './lot-valuation.js';
 import { doneQty } from './picking.js';
 import {
-  CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, updateNextSteps, updateOrderQuantities,
+  CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
 } from './picking-correct-done-checks.js';
 import { productProperty } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -27,11 +27,6 @@ const stable = (v) => JSON.stringify(v ?? null, (_, x) => (x && typeof x === 'ob
   ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
 const validDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d;
 const currentUserId = (db) => (db ? employeeFor(db, currentActor()?.login)?.id ?? null : null);
-
-function lotLabel(db, move) {
-  if (move.lot_name) return move.lot_name;
-  return move.lot_id ? (read(db, 'stock.lot', move.lot_id)?.name ?? '') : '';
-}
 
 function parseTargetQuantities(lines, quantities) {
   const rows = quantities && !Array.isArray(quantities) && Array.isArray(quantities.lines) ? quantities.lines : quantities;
@@ -70,12 +65,13 @@ function validateLineQuantities(db, lines, quantities) {
 }
 
 function updateLotQuantity(db, p, move, compId, signedDelta) {
-  if (!p?.tracking || p.tracking === 'none' || !move.lot_name) return db;
-  const lot = move.lot_id ? read(db, 'stock.lot', move.lot_id) : findLotByName(db, p.id, move.lot_name, compId);
+  const name = lotNameOf(db, move);
+  if (!p?.tracking || p.tracking === 'none' || !name) return db;
+  const lot = move.lot_id ? read(db, 'stock.lot', move.lot_id) : findLotByName(db, p.id, name, compId);
   if (!lot) return db;
   const qty = (Number(lot.qty) || 0) + signedDelta;
-  if (qty < -EPS) throw new Error(`Lot ${move.lot_name} has only ${lot.qty} units`);
-  if (p.tracking === 'serial' && qty > 1 + EPS) throw new Error(`Serial ${move.lot_name} is already in stock`);
+  if (qty < -EPS) throw new Error(`Lot ${name} has only ${lot.qty} units`);
+  if (p.tracking === 'serial' && qty > 1 + EPS) throw new Error(`Serial ${name} is already in stock`);
   return write(db, 'stock.lot', lot.id, { qty: Math.max(0, qty) });
 }
 
@@ -237,7 +233,7 @@ export function correctDoneWizard(db, picking) {
         new_qty: { type: 'float', label: 'New Quantity' },
       },
       default: (r.move_ids ?? []).map((m, index) => ({
-        index, product_id: m.product_id ?? null, lot_name: lotLabel(db, m), done_qty: doneQty(m), new_qty: doneQty(m),
+        index, product_id: m.product_id ?? null, lot_name: lotNameOf(db, m), done_qty: doneQty(m), new_qty: doneQty(m),
       })),
     }],
   };

@@ -57,17 +57,22 @@ function checkLandedCosts(db, picking, changes) {
 
 const addQty = (map, key, qty) => map.set(key, (map.get(key) ?? 0) + qty);
 
-function checkGroupTotals(newLines, existingLines, qtyOfNew, qtyOfOld, message) {
+/** A line's lot by name, also when the line only carries the lot's id. */
+export const lotNameOf = (db, line) => line.lot_name || (line.lot_id ? read(db, 'stock.lot', line.lot_id)?.name ?? '' : '');
+
+function checkGroupTotals(db, newLines, existingLines, qtyOfNew, qtyOfOld, message) {
   const prodNew = new Map(), prodOld = new Map(), lotNew = new Map(), lotOld = new Map();
   for (const [i, m] of newLines.entries()) {
     const q = qtyOfNew(m, i);
     addQty(prodNew, m.product_id, q);
-    if (m.lot_name) addQty(lotNew, `${m.product_id}|${m.lot_name}`, q);
+    const lot = lotNameOf(db, m);
+    if (lot) addQty(lotNew, `${m.product_id}|${lot}`, q);
   }
   for (const l of existingLines) {
     const q = qtyOfOld(l);
     addQty(prodOld, l.product_id, q);
-    if (l.lot_name) addQty(lotOld, `${l.product_id}|${l.lot_name}`, q);
+    const lot = lotNameOf(db, l);
+    if (lot) addQty(lotOld, `${l.product_id}|${lot}`, q);
   }
   for (const [k, q] of lotOld) if ((lotNew.get(k) ?? 0) < q - EPS) throw new Error(message);
   for (const [k, q] of prodOld) if ((prodNew.get(k) ?? 0) < q - EPS) throw new Error(message);
@@ -79,7 +84,7 @@ function checkAlreadyReturned(db, picking, lines, changes) {
   if (!doneReturns.length) return;
   const byIdx = new Map(changes.map((c) => [c.idx, c.newQty]));
   const retLines = doneReturns.flatMap((p) => p.move_ids ?? []);
-  checkGroupTotals(lines, retLines, (m, i) => byIdx.get(i) ?? doneQty(m), (l) => doneQty(l), 'Cannot go below the quantity already returned');
+  checkGroupTotals(db, lines, retLines, (m, i) => byIdx.get(i) ?? doneQty(m), (l) => doneQty(l), 'Cannot go below the quantity already returned');
 }
 
 function checkOrderOverDelivery(db, picking, changes) {
@@ -118,7 +123,7 @@ function checkDoneNextSteps(db, picking, lines, changes) {
   if (!doneNext.length) return;
   const byIdx = new Map(changes.map((c) => [c.idx, c.newQty]));
   const nextLines = doneNext.flatMap((p) => p.move_ids ?? []);
-  checkGroupTotals(lines, nextLines, (m, i) => byIdx.get(i) ?? doneQty(m), (l) => doneQty(l), 'The next transfer already took this quantity');
+  checkGroupTotals(db, lines, nextLines, (m, i) => byIdx.get(i) ?? doneQty(m), (l) => doneQty(l), 'The next transfer already took this quantity');
 }
 
 /** Run all business refusals for the requested quantity changes before mutating state. */
@@ -190,52 +195,63 @@ export function updateOrderQuantities(db, picking, changes) {
   return next;
 }
 
-function adjustStepMoves(moves, changes) {
-  let out = moves.map((m) => ({ ...m }));
-  const match = (m, c) => m.product_id === c.move.product_id
-    && (c.move.so_line == null || m.so_line == null || m.so_line === c.move.so_line)
-    && (c.move.po_line == null || m.po_line == null || m.po_line === c.move.po_line);
-  for (const c of changes) {
-    const cands = out.filter((m) => match(m, c));
-    const lotCands = c.move.lot_name ? cands.filter((m) => m.lot_name === c.move.lot_name) : [];
-    const pool = lotCands.length ? lotCands : cands;
-    if (c.delta > 0) {
-      if (pool.length) pool[0].qty = (Number(pool[0].qty) || 0) + c.delta;
-      else out.push({
-        product_id: c.move.product_id, qty: c.delta,
-        ...(c.move.lot_name ? { lot_name: c.move.lot_name } : {}),
-        ...(Number.isInteger(c.move.so_line) ? { so_line: c.move.so_line } : {}),
-        ...(Number.isInteger(c.move.po_line) ? { po_line: c.move.po_line } : {}),
-      });
+const sameLine = (m, move) => m.product_id === move.product_id
+  && (move.so_line == null || m.so_line == null || m.so_line === move.so_line)
+  && (move.po_line == null || m.po_line == null || m.po_line === move.po_line);
+const demandOf = (m) => Number(m.qty) || 0;
+
+/**
+ * Spread each corrected difference once over the open steps after a transfer. A line with a lot changes the same lot
+ * first, then lines without a lot, never another lot. Returns every step with its new lines and its own differences.
+ */
+function spreadOverSteps(db, steps, changes) {
+  const plans = steps.map((step) => ({ step, moves: (step.move_ids ?? []).map((m) => ({ ...m })), changes: [] }));
+  for (const { move, delta } of changes) {
+    const lot = lotNameOf(db, move);
+    const matches = plans.flatMap((plan) => plan.moves.filter((m) => sameLine(m, move)).map((m) => ({ plan, m })));
+    const pool = lot
+      ? [...matches.filter(({ m }) => lotNameOf(db, m) === lot), ...matches.filter(({ m }) => !lotNameOf(db, m))]
+      : matches;
+    let left = Math.abs(delta);
+    if (delta > 0) {
+      const { plan, m } = pool[0] ?? { plan: plans[0] };
+      if (m) m.qty = demandOf(m) + delta;
+      else {
+        plan.moves.push({
+          product_id: move.product_id, qty: delta, ...(lot ? { lot_name: lot } : {}),
+          ...(Number.isInteger(move.so_line) ? { so_line: move.so_line } : {}),
+          ...(Number.isInteger(move.po_line) ? { po_line: move.po_line } : {}),
+        });
+      }
+      plan.changes.push({ move, delta });
       continue;
     }
-    let left = Math.abs(c.delta);
-    for (const m of pool) {
-      const take = Math.min(left, Number(m.qty) || 0);
-      m.qty = (Number(m.qty) || 0) - take;
+    for (const { plan, m } of pool) {
+      const take = Math.min(left, demandOf(m));
+      if (take <= EPS) continue;
+      m.qty = demandOf(m) - take;
       left -= take;
-      if (left <= EPS) break;
+      plan.changes.push({ move, delta: -take });
     }
-    out = out.filter((m) => (Number(m.qty) || 0) > EPS);
   }
-  return withHoldsInDemand({ move_ids: out }).move_ids;
+  return plans.filter((plan) => plan.changes.length)
+    .map((plan) => ({ ...plan, moves: withHoldsInDemand({ move_ids: plan.moves.filter((m) => demandOf(m) > EPS) }).move_ids }));
 }
 
 /** Keep waiting or ready later route steps aligned with the corrected quantities. */
 export function updateNextSteps(db, picking, changes) {
+  const open = search(db, 'stock.picking').filter((p) => p.move_orig_picking_id === picking.id && ['waiting', 'ready'].includes(p.state));
+  if (!open.length) return db;
   let next = db;
-  const openNext = search(next, 'stock.picking').filter((p) => p.move_orig_picking_id === picking.id && ['waiting', 'ready'].includes(p.state));
-  for (const step of openNext) {
-    const move_ids = adjustStepMoves(step.move_ids ?? [], changes);
-    if (!move_ids.length) {
+  for (const { step, moves, changes: own } of spreadOverSteps(db, open, changes)) {
+    if (!moves.length) {
       next = write(next, 'stock.picking', step.id, { state: 'cancel', move_ids: [] });
-      next = updateNextSteps(next, step, changes);
-      continue;
+    } else {
+      next = write(next, 'stock.picking', step.id, { move_ids: moves });
+      const updated = read(next, 'stock.picking', step.id);
+      if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
     }
-    next = write(next, 'stock.picking', step.id, { move_ids });
-    const updated = read(next, 'stock.picking', step.id);
-    if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
-    next = updateNextSteps(next, updated, changes);
+    next = updateNextSteps(next, step, own);
   }
   return next;
 }

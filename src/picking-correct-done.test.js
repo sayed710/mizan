@@ -724,3 +724,29 @@ test('a correction taken back before the sync is repeated by the server, and res
   assert.equal(quants.reduce((s, q) => s + q.quantity, 0), 5);
   assert.ok(quants.every((q) => (q.reserved_quantity ?? 0) <= q.quantity), JSON.stringify(quants));
 });
+
+test('a correction is spread once over the branches of a route and never changes another lot', () => {
+  const branches = (tracking, moves, corrected) => {
+    let db = seed();
+    const prod = makeProduct(db, { name: 'Branch Item', tracking });
+    const first = doTransfer(prod.db, 'incoming', corrected.lines.map((l) => ({ product_id: prod.id, ...l })));
+    db = first.db;
+    const ids = moves.map((m) => {
+      const step = create(db, 'stock.picking', { picking_type: 'internal', state: 'waiting', move_orig_picking_id: first.id, move_ids: [{ product_id: prod.id, ...m }] });
+      db = step.db;
+      return step.id;
+    });
+    db = correctDoneQuantities(db, read(db, 'stock.picking', first.id), corrected.to);
+    return ids.map((id) => [read(db, 'stock.picking', id).state === 'cancel', read(db, 'stock.picking', id).move_ids.map((m) => [m.qty, m.lot_name ?? ''])]);
+  };
+  const five = (to) => ({ lines: [{ qty: 5 }], to: [to] });
+  assert.deepEqual(branches('none', [{ qty: 2 }, { qty: 3 }], five(4)), [[false, [[1, '']]], [false, [[3, '']]]]);
+  assert.deepEqual(branches('none', [{ qty: 2 }, { qty: 3 }], five(1)), [[true, []], [false, [[1, '']]]]);
+  assert.deepEqual(branches('none', [{ qty: 2 }, { qty: 3 }], five(7)), [[false, [[4, '']]], [false, [[3, '']]]]);
+
+  const lots = (to) => ({ lines: [{ qty: 4, lot_name: 'LOT-A' }, { qty: 3, lot_name: 'LOT-B' }], to });
+  assert.deepEqual(branches('lot', [{ qty: 3, lot_name: 'LOT-B' }, { qty: 4, lot_name: 'LOT-A' }], lots([2, 3])),
+    [[false, [[3, 'LOT-B']]], [false, [[2, 'LOT-A']]]]);
+  assert.deepEqual(branches('lot', [{ qty: 3, lot_name: 'LOT-B' }], lots([6, 3])), [[false, [[3, 'LOT-B'], [2, 'LOT-A']]]]);
+  assert.deepEqual(branches('lot', [{ qty: 3, lot_name: 'LOT-B' }], lots([2, 3])), [[false, [[3, 'LOT-B']]]]);
+});
