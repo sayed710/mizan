@@ -26,6 +26,7 @@ import {
   LEGACY_MIN_MAX_BASED_ON,
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
+import { forecastHref } from './forecast-pool.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
 import { defaultOrderpointRoute, effectiveResupplyRoute, orderpointResupplyError, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings, orderWithNotice } from './orderpoint-auto.js';
@@ -525,7 +526,7 @@ export const orderpointModels = {
         label: 'Forecast Report',
         run: (db, ids) => {
           const first = ids?.length === 1 ? read(db, 'stock.warehouse.orderpoint', ids[0]) : null;
-          return { db, go: first ? `#/inventory/forecast?product_id=${first.product_id}` : '#/inventory/forecast' };
+          return { db, go: first ? forecastHref(first.product_id, first.warehouse_id) : '#/inventory/forecast' };
         },
       },
     ],
@@ -559,7 +560,7 @@ export const orderpointModels = {
           when: (r) => Boolean(r?.id),
           run: (db, r) => ({ infoRuleId: r.id }),
         },
-        { label: 'Forecast Report', run: (db, r) => ({ db, go: `#/inventory/forecast?product_id=${r.product_id}` }) },
+        { label: 'Forecast Report', run: (db, r) => ({ db, go: forecastHref(r.product_id, r.warehouse_id) }) },
       ],
       chatter: true,
     },

@@ -1,45 +1,41 @@
 import { Fragment, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { viewRecords } from '../companyView.js';
 import { downloadCsv, tableToRows } from '../csv.js';
 import { t } from '../i18n.js';
 import { currentCompany, documentCompany } from '../models/company.js';
-import { today } from '../models/common.js';
 import { groupMovesHistory, groupStockByLocation, movesHistory, stockByLocation } from '../models/inventory-moves.js';
 import { inventoryFeature } from '../models/inventory-features.js';
 import { inventoryOverview } from '../models/inventory-overview.js';
-import { forecastReport } from '../models/stock-forecast-report.js';
-import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { formatDate } from '../ui.jsx';
 import { downloadXlsx } from '../xlsx.js';
 import { ReportPrintView } from './FinancialReportPrint.jsx';
 import { companyNegativeFormat } from './reportCompany.jsx';
 
-const fmtQty = (n) => Number((Number(n) || 0).toPrecision(12));
-const paramNum = (params, key) => {
+export const fmtQty = (n) => Number((Number(n) || 0).toPrecision(12));
+export const paramNum = (params, key) => {
   const v = typeof params?.get === 'function' ? params.get(key) : params?.[key];
   return v ? Number(v) : null;
 };
 
-function printCtx(db, active) {
+export function printCtx(db, active) {
   if (!active) return { company: null, companies: null };
   const co = documentCompany(db, { company_id: currentCompany(db) });
   return { company: co, companies: co ? [co] : [] };
 }
 
-function exportCsvFile(tableEl, name, colCount) {
+export function exportCsvFile(tableEl, name, colCount) {
   if (!tableEl) return;
   const rows = tableToRows(tableEl).map((r) => (r.length < colCount ? [...r, ...Array(colCount - r.length).fill('')] : r));
   downloadCsv(`${name}.csv`, rows);
 }
 
-function exportXlsxFile(tableEl, name, sheetName, columnTypes, db) {
+export function exportXlsxFile(tableEl, name, sheetName, columnTypes, db) {
   if (!tableEl) return;
   downloadXlsx(`${name}.xlsx`, tableEl, { sheetName: t(sheetName), columnTypes, negativeFormat: companyNegativeFormat(db, currentCompany(db)) });
 }
 
-const day = (date) => (date ? formatDate(date) : '');
+export const day = (date) => (date ? formatDate(date) : '');
 const ROW_STEP = 500;
 /**
  * Long reports show their first rows and a "Load more..." row. Printing shows them all, and so does `whole` while an
@@ -319,89 +315,6 @@ export function StockByLocationReport({ leaf }) {
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
       <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} limit={limit} more={more} />
-    </ReportPrintView>
-  );
-}
-
-function ForecastKpis({ header }) {
-  const items = [
-    ['On Hand', header.onHand],
-    ['Incoming', header.incoming],
-    ['Outgoing', header.outgoing],
-    ['Forecasted', header.forecasted],
-    ['Free to Use', header.free],
-  ];
-  return (
-    <>
-      <div className="kpis">
-        {items.map(([label, val]) => (
-          <div key={label} className="kpi">
-            <div className="kpi-label">{t(label)}</div>
-            <div className="kpi-val">{`${fmtQty(val)}${header.uomName ? ` ${header.uomName}` : ''}`}</div>
-          </div>
-        ))}
-      </div>
-      {(header.draftIncoming > 0 || header.draftOutgoing > 0) && (
-        <div className="muted" style={{ margin: '0 16px 12px' }}>
-          {`${t('Draft Incoming')}: ${fmtQty(header.draftIncoming)} · ${t('Draft Outgoing')}: ${fmtQty(header.draftOutgoing)}`}
-        </div>
-      )}
-    </>
-  );
-}
-
-function ForecastRow({ line, idx }) {
-  const repNode = line.replenishmentHref ? <a href={line.replenishmentHref}>{line.replenishment}</a> : t(line.replenishment);
-  const usedNode = line.usedByHref ? <a href={line.usedByHref}>{line.usedBy}</a> : (line.usedBy || '');
-  return (
-    <tr key={idx}>
-      <td>{repNode}{line.late && <> <span className="pill">{t('Late')}</span></>}</td>
-      <td>{day(line.receiptDate)}</td>
-      <td className="num qty">{fmtQty(line.qty)}</td>
-      <td>{usedNode}</td>
-      <td>{day(line.deliveryDate)}</td>
-    </tr>
-  );
-}
-
-export function ForecastReport({ leaf, params }) {
-  const db = useDb();
-  const tableRef = useRef(null);
-  const [isPrinting, setIsPrinting] = useState(false);
-  const goods = useMemo(() => viewRecords(db, 'product').filter((p) => p.type === 'goods'), [db]);
-  const paramId = paramNum(params, 'product_id');
-  const activeId = (paramId && read(db, 'product', paramId)?.type === 'goods') ? paramId : (goods[0]?.id ?? null);
-  const report = useMemo(() => (activeId ? forecastReport(db, activeId, { asOf: today() }) : null), [db, activeId]);
-  const { company, companies } = printCtx(db, isPrinting);
-  const colTypes = ['text', 'date', 'quantity', 'text', 'date'];
-
-  const controls = (
-    <div className="control-panel">
-      <h1 className="cp-title">{t(leaf?.label || 'Forecasted')}</h1>
-      <label className="inline-select">
-        {t('Product')}
-        <select aria-label={t('Product')} value={activeId ?? ''} onChange={(e) => { window.location.hash = `#/inventory/forecast?product_id=${e.target.value}`; }}>
-          {goods.map((p) => <option key={p.id} value={p.id}>{p.default_code ? `[${p.default_code}] ${p.name}` : p.name}</option>)}
-        </select>
-      </label>
-      {activeId && <a className="btn sm" href={`#/inventory/products/${activeId}`}>{report?.header?.product?.name || t('Product')}</a>}
-      <span className="spacer" />
-      <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
-      <button type="button" className="btn sm" onClick={() => exportCsvFile(tableRef.current, 'forecast_report', 5)}>{t('Download CSV')}</button>
-      <button type="button" className="btn sm" onClick={() => exportXlsxFile(tableRef.current, 'forecast_report', 'Forecasted', colTypes, db)}>{t('Export XLSX')}</button>
-    </div>
-  );
-
-  return (
-    <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Forecasted')} subtitle={report?.header?.product?.name || ''} controls={controls} onBack={() => setIsPrinting(false)}>
-      {report && <ForecastKpis header={report.header} />}
-      <div className="list-wrap"><table className="list report" ref={tableRef}>
-        <thead><tr>{['Replenishment', 'Receipt Date', 'Quantity', 'Used by', 'Delivery Date'].map((h, i) => <th key={h} className={i === 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
-        <tbody>
-          {(report?.lines ?? []).map((line, idx) => <ForecastRow key={idx} line={line} idx={idx} />)}
-          {!report?.lines?.length && <tr><td colSpan={5} className="muted">{t('No records found.')}</td></tr>}
-        </tbody>
-      </table></div>
     </ReportPrintView>
   );
 }
