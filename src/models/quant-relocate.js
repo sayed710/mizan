@@ -5,6 +5,7 @@ import { inventoryFeature } from './inventory-features.js';
 import { packageSubtreeQuants } from './package-tree.js';
 import { holdsStock, unreservePicking } from './picking-actions.js';
 import { heldQty, pickingAvailability, quantReservationMap, reservePicking } from './picking.js';
+import { availability } from './more.js';
 import { isLocationDescendantOrSelf } from './putaway.js';
 import { clearInventory } from './quant.js';
 import { defaultStockLocationId } from './stock-location.js';
@@ -20,7 +21,7 @@ function selectedRows(db, ids) {
   return rows;
 }
 
-function checkDestination(db, { location_id, package_id }) {
+function checkDestination(db, rows, { location_id, package_id }) {
   if (!location_id && !package_id) throw new Error('Select a location or a package');
   const company = companyOf(db);
   if (location_id) {
@@ -31,6 +32,23 @@ function checkDestination(db, { location_id, package_id }) {
   const pack = read(db, 'stock.quant.package', package_id);
   if (!pack) throw new Error('The package does not exist');
   if ((pack.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
+  // A package is in one place: its stock, and what goes in, must all end up in the same location.
+  const places = new Set([
+    ...search(db, 'stock.quant').filter((q) => q.package_id === pack.id && Number(q.quantity) > EPS).map((q) => q.location_id),
+    ...rows.map((q) => location_id || q.location_id),
+  ]);
+  if (places.size > 1) throw new Error(`Package ${pack.name || `#${pack.id}`} cannot have stock in two locations at once`);
+}
+
+/** Packages inside a container that moves whole keep their container: validation puts them back in it. */
+function keepContainers(db, moves, package_id) {
+  if (package_id) return db;
+  const chosen = new Set(moves.map(({ row }) => row.id));
+  const whole = (id) => packageSubtreeQuants(db, id).every((q) => chosen.has(q.id));
+  return [...new Set(moves.map(({ pack }) => pack).filter(Boolean))].reduce((acc, id) => {
+    const parent = read(acc, 'stock.quant.package', id)?.parent_package_id;
+    return parent && whole(parent) ? write(acc, 'stock.quant.package', id, { package_dest_id: parent }) : acc;
+  }, db);
 }
 
 /** What each row becomes: its new place and package, without the rows that are already there. */
@@ -90,17 +108,16 @@ const stillHeld = (db, picking) => pickingAvailability(db, { ...picking, move_id
  */
 export function relocateQuants(db, ids, { location_id = null, package_id = null, message = '' } = {}) {
   const rows = selectedRows(db, ids);
-  checkDestination(db, { location_id, package_id });
+  checkDestination(db, rows, { location_id, package_id });
   const moves = plannedMoves(db, rows, { location_id, package_id });
   const products = productsOf(moves);
   const company = companyOf(db);
   const holders = (db.records['stock.picking'] ?? []).filter((p) => (p.company_id ?? 1) === company && holdsStock(p) && (p.move_ids ?? []).some((l) => products.has(l.product_id)));
   const set = new Set(holders.map((p) => p.id));
   const productions = db.records['mrp.production'] ?? [];
-  let next = rows.some((q) => q.inventory_quantity_set) ? clearInventory(db, rows.filter((q) => q.inventory_quantity_set).map((q) => q.id)) : db;
+  let next = keepContainers(rows.some((q) => q.inventory_quantity_set) ? clearInventory(db, rows.filter((q) => q.inventory_quantity_set).map((q) => q.id)) : db, moves, package_id);
   const made = createTransfers(next, moves, { origin: String(message ?? '').trim() || 'Quantity Relocated' });
   // Reservations do not stop a relocation: they are set aside while the goods move and come back afterwards.
-  // ponytail: a manufacturing order keeps "available" when its components leave the main stock; producing it then says what is missing.
   next = { ...made.db, records: { ...made.db.records, 'mrp.production': [], 'stock.picking': made.db.records['stock.picking'].filter((p) => !set.has(p.id)) } };
   next = made.ids.reduce((acc, id) => {
     const ready = reservePicking(acc, read(acc, 'stock.picking', id));
@@ -111,6 +128,12 @@ export function relocateQuants(db, ids, { location_id = null, package_id = null,
     const move_ids = followGoods(next, holder, moves);
     if (JSON.stringify(move_ids) !== JSON.stringify(holder.move_ids)) next = write(next, 'stock.picking', holder.id, { move_ids });
   }
+  // Manufacturing orders that counted on the moved goods look again at what is free in the main stock.
+  for (const mo of productions) {
+    if (!['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available' || !(mo.move_raw ?? []).some((m) => products.has(m.product_id))) continue;
+    const now = availability(next, mo.move_raw, mo.id);
+    if (now !== mo.components_availability) next = write(next, 'mrp.production', mo.id, { components_availability: now });
+  }
   const lost = holders.map((p) => p.id).filter((id) => !stillHeld(next, read(next, 'stock.picking', id)));
   next = lost.reduce((acc, id) => unreservePicking(acc, read(acc, 'stock.picking', id)), next);
   return lost.reduce((acc, id) => reservePicking(acc, read(acc, 'stock.picking', id)), next);
@@ -119,7 +142,7 @@ export function relocateQuants(db, ids, { location_id = null, package_id = null,
 /** Ask for the move instead: a reserved internal transfer per source location, for what no other transfer holds. */
 export function requestRelocation(db, ids, { location_id = null, package_id = null, message = '' } = {}) {
   const rows = selectedRows(db, ids);
-  checkDestination(db, { location_id, package_id });
+  checkDestination(db, rows, { location_id, package_id });
   const free = (row) => row.quantity - (quantReservationMap(db, row.product_id, companyOf(db)).get(row.id) || 0);
   const moves = plannedMoves(db, rows, { location_id, package_id }).map((move) => {
     const qty = free(move.row);
@@ -127,7 +150,7 @@ export function requestRelocation(db, ids, { location_id = null, package_id = nu
   }).filter((move) => move.qty > EPS);
   if (!moves.length) throw new Error('The selected stock is reserved by other transfers');
   const reason = String(message ?? '').trim();
-  const made = createTransfers(db, moves, {
+  const made = createTransfers(keepContainers(db, moves, package_id), moves, {
     origin: reason ? `Relocation Request: ${reason}` : 'Relocation Request', user_id: employeeFor(db, currentActor()?.login)?.id ?? null,
   });
   return made.ids.reduce((acc, id) => reservePicking(acc, read(acc, 'stock.picking', id)), made.db);

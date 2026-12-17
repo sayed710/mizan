@@ -163,3 +163,25 @@ test('the Relocate window offers now or a request, on the list and the row', () 
   assert.deepEqual(at(action.run(base, [id], { mode: 'now', location_id: e.b }), e.p), { B: 10 });
   assert.deepEqual(at(button.run(base, read(base, 'stock.quant', id), { mode: 'request', location_id: e.b }).db, e.p), { A: 10 });
 });
+
+test('review: a container moved whole keeps its inner boxes; a request into a box elsewhere is refused; orders look again', () => {
+  const e = env();
+  const crate = create(e.db, 'stock.quant.package', { name: 'CRATE' });
+  const inner = create(crate.db, 'stock.quant.package', { name: 'INNER', parent_package_id: crate.id });
+  let db = receive(e, inner.db, [{ qty: 4, result_package_id: inner.id }]).db;
+  db = write(db, 'stock.quant.package', inner.id, { parent_package_id: crate.id });
+  const moved = relocateQuants(db, [row(db, e.p, e.stock).id], { location_id: e.a });
+  assert.deepEqual([row(moved, e.p, e.a)?.package_id, read(moved, 'stock.quant.package', inner.id).parent_package_id], [inner.id, crate.id]);
+
+  const box = create(moved, 'stock.quant.package', { name: 'ELSEWHERE' });
+  const more = receive(e, box.db, [{ qty: 2 }]).db;
+  const loose = rowsOf(more, e.p).find((q) => q.location_id === e.stock && !q.package_id).id;
+  assert.throws(() => requestRelocation(more, [loose], { package_id: inner.id }), /two locations/);
+
+  const bom = create(more, 'mrp.bom', { name: 'Kit', product_id: create(more, 'product', { name: 'Kit', type: 'goods', qty_available: 0 }).id, product_qty: 1, components: [{ product_id: e.p, qty: 2 }] });
+  const order = create(bom.db, 'mrp.production', { product_id: read(bom.db, 'mrp.bom', bom.id).product_id, bom_id: bom.id, product_qty: 1 });
+  const confirmed = models['mrp.production'].form.buttons.find((b) => b.label === 'Confirm').run(order.db, read(order.db, 'mrp.production', order.id)).db;
+  assert.equal(read(confirmed, 'mrp.production', order.id).components_availability, 'available');
+  const away = relocateQuants(confirmed, rowsOf(confirmed, e.p).filter((q) => q.location_id !== e.yard).map((q) => q.id), { location_id: e.yard });
+  assert.equal(read(away, 'mrp.production', order.id).components_availability, 'waiting');
+});

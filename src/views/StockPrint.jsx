@@ -206,7 +206,7 @@ function BatchTransfer({ db, batch, company }) {
                 <tr className="paper-group"><td colSpan={columns}><div>{t('From')}: <b><bdi>{g.from}</bdi></b></div><div>{t('To')}: <b><bdi>{g.to}</bdi></b></div></td></tr>
                 {g.lines.map((l, i) => (
                   <tr key={i}>
-                    <td>{l.product}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
+                    <td>{l.product}{l.note && <div className="paper-note">{l.note}</div>}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
                     {data.showLot && <td>{l.lot && <Barcode value={l.lot} height={32} text />}</td>}
                     {data.showBarcode && <td>{l.barcode && <Barcode value={l.barcode} height={32} text />}</td>}
                     {data.showPackage && <td><bdi>{[l.fromPackage, l.toPackage].filter(Boolean).join(' → ')}</bdi></td>}
