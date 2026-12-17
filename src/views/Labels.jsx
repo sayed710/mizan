@@ -17,13 +17,14 @@ import {
   lotLabels,
   pickingLabels,
   productLabels,
+  packageLabels,
   sheets,
   shortCode,
 } from '../models/labels.js';
 import { labelsToZpl, zplNeedsUnicodeFont } from '../models/zpl.js';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 
-const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking']);
+const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking', 'stock.quant.package']);
 
 const readStorage = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const writeStorage = (key, val) => { try { localStorage.setItem(key, val); } catch { /* storage blocked */ } };
@@ -217,6 +218,7 @@ export function buildLabelsData(db, model, ids, state) {
     if (model === 'product') labels = productLabels(db, { ids, copies, ...common });
     else if (model === 'stock.lot') labels = lotLabels(db, { ids, copies });
     else if (model === 'stock.location') labels = locationLabels(db, { ids, copies });
+    else if (model === 'stock.quant.package') labels = packageLabels(db, { ids, copies });
     else labels = pickingLabels(db, ids, { kind: state.kind, quantity: state.quantity, copies, perUnit: state.perUnit, ...common });
     if (state.format === 'zpl') {
       return { pages: [], zpl: labelsToZpl(labels, state.zplSize, state.type), needsUnicodeFont: zplNeedsUnicodeFont(labels, state.zplSize, state.type), qrCache: null, error: null };

@@ -8,6 +8,7 @@ import { lineToStockQty } from './uom.js';
 import { checkLotPermission, checkTrackedLine } from './logistics.js';
 import { transferQuants } from './quant.js';
 import { effectivePickingType, externalLocationId, mainWarehouse, nextPickingName } from './stock-location.js';
+import { applyPackageReservation } from './package-ops.js';
 
 export { mainWarehouse };
 
@@ -247,6 +248,8 @@ export function validateWarehousePicking(db, picking, options = {}) {
     const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';
     next = write(next, 'stock.picking', step.id, { state: stepState, move_ids,
       ...(due && due !== step.scheduled_date ? { scheduled_date: due, manual_scheduled_date: step.manual_scheduled_date ?? null } : {}) });
+    const wholeStep = new Set(move_ids.map((m) => m.result_package_id).filter(Boolean));
+    next = applyPackageReservation(next, step.id, step.move_ids ?? [], wholeStep);
   }
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
