@@ -13,7 +13,7 @@ import { Avatar, display, FieldInput, isLabelable, money, PagerButtons, Simulate
 import { currencyCode } from '../models/money.js';
 import { companyCurrencyRecord } from '../money.js';
 import { activeDbCompanyId, explicitAccountCode } from '../models/account-company.js';
-import { actionRecords, parseRel } from './ActionView.jsx';
+import { actionRecords, NoticeBanner, parseRel, setPendingNotice } from './ActionView.jsx';
 import { viewRecords } from '../companyView.js';
 import { duplicateValues } from '../duplicate.js';
 import { saveFormRecord } from './formSave.js';
@@ -22,6 +22,7 @@ import { RecordAnalysis } from './Analysis.jsx';
 
 import { classifySendError, confirmUnconfiguredSend, postUnsentNote, sendTarget, shouldSendEmail } from './documentSend.js';
 import { Wizard } from './Wizard.jsx';
+import { ReplenishmentInfo } from './ReplenishmentInfo.jsx';
 import { TaxReportTable } from './Reports.jsx';
 import { CHECK_REVIEW_STATUSES, defaultCheckReviewStatus, formatCheckMessage, isAuditReturnForm, setReturnCheckReviewStatus } from '../models/taxreturn.js';
 import { isAccountingManager } from '../models/lockexception.js';
@@ -518,9 +519,12 @@ export function FormView({ leaf, id, base, params }) {
   });
   const [changes, setChanges] = useState(() => restored?.values ?? {});
   const [error, setError] = useState(() => restored?.error ?? null);
+  const [notice, setNotice] = useState(null);
   const [wizard, setWizard] = useState(null);
+  const [infoRuleId, setInfoRuleId] = useState(null);
   const [tab, setTab] = useState(0);
   const [initial] = useState(() => (isNew ? newDefaults(db, model, leaf, params, parseRel(db, model, params.get('rel'))) : null));
+  useEffect(() => { setNotice(null); }, [model, id]);
   const stageExplicit = useRef(!isNew || Object.hasOwn(restored?.values ?? {}, 'stage_id') || Object.hasOwn(leaf.defaults ?? {}, 'stage_id') || params.has('default_stage_id'));
   const editedFields = useRef(new Set([
     ...(restored ? Object.keys(restored.values ?? {}) : []),
@@ -618,6 +622,7 @@ export function FormView({ leaf, id, base, params }) {
   const leave = (hash) => { if (!dirty || save() != null) location.hash = hash; };
 
   const runButton = async (b) => {
+    setNotice(null);
     // Buttons that need input open an in-app dialog; the button runs with what was entered.
     if (!b.prompt) {
       const spec = b.wizard?.(getDb(), current, { defaults: leaf?.defaults ?? {} });
@@ -704,18 +709,28 @@ export function FormView({ leaf, id, base, params }) {
         return;
       }
       const res = b.run(getDb(), finalRec, answers);
-      commit(res.db);
-      noteUnsent(finalId);
-      if (res.message) alert(res.message);
-      if (res.downloads) triggerFileDownload(res.downloads);
-      else if (res.download) triggerFileDownload(res.download);
-      if (res.go) location.hash = res.go;
+      const deleted = Boolean(res?.db && !read(res.db, model, finalId));
+      if (deleted && res?.notice && !res?.go) setPendingNotice(base, res.notice);
+      if (res?.db) {
+        const saving = commit(res.db);
+        // The list must not announce an order that the server refused.
+        if (deleted) saving.then((r) => { if (!r.ok) setPendingNotice(base, null); });
+      }
+      if (!deleted) noteUnsent(finalId);
+      if (res?.infoRuleId != null) { setInfoRuleId(res.infoRuleId); return; }
+      if (res?.message) alert(res.message);
+      if (res?.downloads) triggerFileDownload(res.downloads);
+      else if (res?.download) triggerFileDownload(res.download);
+      if (res?.go) { location.hash = res.go; return; }
+      if (deleted) { location.hash = backHash; return; }
+      if (res?.notice) setNotice(res.notice);
     } catch (e) {
       fail(e);
     }
   };
   const confirmWizard = async (values) => {
     if (wizard.live) { setWizard(null); wizard.live(values); return; }
+    setNotice(null);
     try {
       const b = wizard.b;
       const shouldEmail = shouldSendEmail(b, wizard.spec, values);
@@ -731,10 +746,12 @@ export function FormView({ leaf, id, base, params }) {
         shouldEmail && live ? { ...values, live: true } : values,
         { defaults: leaf?.defaults ?? {} },
       );
+      const deleted = Boolean(res?.db && !read(res.db, model, savedId));
       const saved = await commit(res.db, { quiet: true });
       if (!saved.ok) throw new Error(saved.error || 'Could not save changes');
+      if (deleted && res?.notice && !res?.go) setPendingNotice(base, res.notice);
 
-      if (shouldEmail && (!res?.emailIds || res.emailIds.includes(savedId))) {
+      if (!deleted && shouldEmail && (!res?.emailIds || res.emailIds.includes(savedId))) {
         if (live) {
           try {
             const emailPayload = res?.emailPayloads?.[savedId];
@@ -764,7 +781,9 @@ export function FormView({ leaf, id, base, params }) {
       if (res.message) alert(res.message);
       if (res.downloads) triggerFileDownload(res.downloads);
       else if (res.download) triggerFileDownload(res.download);
-      if (res.go) location.hash = res.go;
+      if (res.go) { location.hash = res.go; return; }
+      if (res?.db && !read(res.db, model, savedId)) { location.hash = backHash; return; }
+      if (res?.notice) setNotice(res.notice);
     } catch (e) {
       setWizard((w) => ({ ...w, error: t(e.message) }));
     }
@@ -867,6 +886,7 @@ export function FormView({ leaf, id, base, params }) {
           )}
 
           {error && <div className="alert" role="alert">{error}</div>}
+          <NoticeBanner notice={notice} onClose={() => setNotice(null)} />
           {!canWrite && def.adminOnly && <div className="alert" role="status">{t(def.adminOnlyMessage ?? 'Only administrators can change these records')}</div>}
           {warning && <div className="alert alert-warning" role="status">{warning}</div>}
           {warnings.map((w, i) => {
@@ -883,6 +903,7 @@ export function FormView({ leaf, id, base, params }) {
           {banner && <div className="alert alert-info" role="status">{t(banner)}</div>}
           <SimulatedNote text={def.simulated} />
           {wizard && <Wizard db={db} spec={wizard.spec} error={wizard.error} onConfirm={confirmWizard} onCancel={() => setWizard(null)} />}
+          {infoRuleId != null && <ReplenishmentInfo db={db} ruleId={infoRuleId} commit={commit} onClose={() => setInfoRuleId(null)} />}
 
           <section className="sheet">
             {ribbon && <div className={`ribbon ribbon-${ribbon.toLowerCase()}`}>{t(ribbon)}</div>}
