@@ -189,38 +189,44 @@ export function applyLandedCost(db, lc) {
   });
 }
 
+const costLineFields = {
+  product_id: {
+    type: 'many2one', relation: 'product', label: 'Product',
+    domain: (p, r) => Boolean(p.landed_cost_ok) && (!p.company_id || !r?.company_id || p.company_id === r.company_id),
+  },
+  name: { type: 'char', label: 'Description' },
+  account_id: { type: 'many2one', relation: 'account.account', label: 'Account' },
+  apply_on_product_ids: {
+    type: 'many2many', relation: 'product', label: 'Apply On', widget: 'many2many_tags',
+    domain: (p, row, db) => transferProductIds(db, row).has(p.id),
+  },
+  split_method: { type: 'selection', label: 'Split Method', options: LANDED_SPLIT_METHODS },
+  amount: { type: 'monetary', label: 'Cost' },
+  source_bill_line: { type: 'integer', label: 'Bill Line Index (starting at 0)' },
+  source_bill_amount: { type: 'monetary', label: 'Bill Line Amount', readonly: true, hidden: true },
+  source_bill_account_id: { type: 'many2one', relation: 'account.account', label: 'Bill Line Account', readonly: true, hidden: true },
+};
+
 export const landedCostModels = {
   'stock.landed.cost': {
     label: 'Landed Costs',
     fields: {
       name: { type: 'char', label: 'Reference', required: true },
-      picking_id: { type: 'many2one', relation: 'stock.picking', label: 'Receipt' },
-      picking_ids: { type: 'many2many', relation: 'stock.picking', label: 'Receipts' },
+      picking_id: { type: 'many2one', relation: 'stock.picking', label: 'Receipt', hideWhen: (r) => !r?.picking_id }, // older records; new ones use Transfers
+      picking_ids: {
+        type: 'many2many', relation: 'stock.picking', label: 'Transfers', widget: 'many2many_tags',
+        domain: (p, r) => p.state === 'done' && p.picking_type === 'incoming' && (p.company_id ?? 1) === (r?.company_id ?? 1),
+      },
       bill_id: { type: 'many2one', relation: 'account.move', label: 'Vendor Bill', readonly: true, hideWhen: (r) => !r?.bill_id },
       account_move_ids: { type: 'many2many', relation: 'account.move', label: 'Journal Entries', widget: 'many2many_tags', readonly: true, hideWhen: (r) => !(r?.account_move_ids?.length) },
-      source_warning: { type: 'text', label: 'Bill Source Warning', readonly: true },
+      source_warning: { type: 'text', label: 'Bill Source Warning', readonly: true, hideWhen: (r) => !r?.source_warning },
       date: { type: 'date', label: 'Date' },
       journal_id: { type: 'many2one', relation: 'account.journal', label: 'Journal' },
       cost_lines: {
         type: 'one2many',
         label: 'Additional Costs',
-        fields: {
-          product_id: {
-            type: 'many2one', relation: 'product', label: 'Product',
-            domain: (p, r) => Boolean(p.landed_cost_ok) && (!p.company_id || !r?.company_id || p.company_id === r.company_id),
-          },
-          name: { type: 'char', label: 'Description' },
-          account_id: { type: 'many2one', relation: 'account.account', label: 'Account' },
-          apply_on_product_ids: {
-            type: 'many2many', relation: 'product', label: 'Apply On', widget: 'many2many_tags',
-            domain: (p, row, db) => transferProductIds(db, row).has(p.id),
-          },
-          split_method: { type: 'selection', label: 'Split Method', options: LANDED_SPLIT_METHODS },
-          amount: { type: 'monetary', label: 'Cost' },
-          source_bill_line: { type: 'integer', label: 'Bill Line Index (starting at 0)' },
-          source_bill_amount: { type: 'monetary', label: 'Bill Line Amount', readonly: true, hidden: true },
-          source_bill_account_id: { type: 'many2one', relation: 'account.account', label: 'Bill Line Account', readonly: true, hidden: true },
-        },
+        columnsFor: (record) => Object.entries(costLineFields).filter(([key]) => key !== 'source_bill_line' || record?.bill_id),
+        fields: costLineFields,
         newLine: () => ({ product_id: null, name: 'Freight', amount: 0, split_method: 'equal', apply_on_product_ids: [] }),
         onchange: onchangeCostLine,
       },
@@ -276,8 +282,8 @@ export const landedCostModels = {
     }),
     guard: landedCostGuard,
     protectDelete: (db, r) => (r.state === 'done' ? 'Posted landed costs cannot be deleted' : null),
-    kanban: { title: 'name', lines: ['picking_id', 'amount_total'], badge: 'state' },
-    list: ['date', 'name', 'picking_id', 'amount_total', 'state'],
+    kanban: { title: 'name', lines: ['picking_ids', 'amount_total'], badge: 'state' },
+    list: ['date', 'name', 'picking_ids', 'amount_total', 'state'],
     form: {
       statusbar: 'state',
       lockedWhen: (r) => r.state === 'done' || r.state === 'cancel',
