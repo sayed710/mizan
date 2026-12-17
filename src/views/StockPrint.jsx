@@ -68,7 +68,7 @@ function DeliverySlip({ db, picking, company }) {
   const byPackage = slip.packages.some(Boolean);
   const row = (r, i) => (
     <tr key={`${r.product_id}-${i}`}>
-      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}</td>
+      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}{r.note && <div className="paper-note">{r.note}</div>}</td>
       {slip.showLot ? <td><bdi>{r.lot}</bdi></td> : <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>}
       <td className="num"><Qty db={db} value={r.delivered} uom={r.uom} /></td>
     </tr>
@@ -135,7 +135,7 @@ function Operations({ db, picking, company }) {
           <tbody>
             {ops.products.map((p) => (
               <Fragment key={p.product_id}>
-                <tr><td><b>{p.product}</b></td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
+                <tr><td><b>{p.product}</b>{p.note && <div className="paper-note">{p.note}</div>}</td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
                 {p.details.map((l, i) => (
                   <tr key={i} className="paper-detail"><td><bdi>{l.lot}</bdi></td>{cells(l, false)}{ops.showBarcode && <td>{l.lot && <Barcode value={l.lot} height={32} />}</td>}</tr>
                 ))}

@@ -167,7 +167,7 @@ export function returnSourceLayers(db, layer, sourceDb = db) {
  */
 function locationCounterpart(db, layer, picking, company) {
   const locations = picking ? [picking.location_id, picking.location_dest_id].map((id) => id && read(db, 'stock.location', id))
-    : layer.kind === 'adjustment' ? [inventoryAdjustmentLocation(db, company)] : [];
+    : layer.kind === 'adjustment' ? [inventoryAdjustmentLocation(db, company, read(db, 'product', layer.product_id))] : [];
   for (const location of locations) {
     if (location?.usage === 'inventory' && location.valuation_account_id) return configuredAccount(db, location.valuation_account_id, company, 'stock valuation', location.name || 'the location');
   }

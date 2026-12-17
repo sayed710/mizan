@@ -100,6 +100,7 @@ export function relocateQuants(db, ids, { location_id = null, package_id = null,
   let next = rows.some((q) => q.inventory_quantity_set) ? clearInventory(db, rows.filter((q) => q.inventory_quantity_set).map((q) => q.id)) : db;
   const made = createTransfers(next, moves, { origin: String(message ?? '').trim() || 'Quantity Relocated' });
   // Reservations do not stop a relocation: they are set aside while the goods move and come back afterwards.
+  // ponytail: a manufacturing order keeps "available" when its components leave the main stock; producing it then says what is missing.
   next = { ...made.db, records: { ...made.db.records, 'mrp.production': [], 'stock.picking': made.db.records['stock.picking'].filter((p) => !set.has(p.id)) } };
   next = made.ids.reduce((acc, id) => {
     const ready = reservePicking(acc, read(acc, 'stock.picking', id));
