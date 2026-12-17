@@ -9,7 +9,8 @@ import { checkLotPermission, checkTrackedLine } from './logistics.js';
 import { transferQuants } from './quant.js';
 import { effectivePickingType, externalLocationId, mainWarehouse, nextPickingName } from './stock-location.js';
 import { resupplyChain, resupplyWarehouseError, syncWarehouseResupplyRoutes } from './resupply.js';
-import { applyPackageReservation } from './package-ops.js';
+import { applyPackageReservation, clearTransferPlannedLinks } from './package-ops.js';
+import { splitNextSteps, splitStepMoves } from './picking-corrections.js';
 
 export { mainWarehouse };
 
@@ -187,6 +188,24 @@ function successors(db, id) {
   }
 }
 
+/** The transfers waiting directly for `id`: more than one once a later step was split. */
+const waitingFor = (db, id) => search(db, 'stock.picking').filter((p) => p.move_orig_picking_id === id && p.state === 'waiting').sort((a, b) => a.id - b.id);
+
+/** A waiting step that gets nothing is cancelled with the steps after it (Odoo cancels a move whose origin brings nothing). */
+const cancelStep = (db, step) => waitingFor(db, step.id).reduce(cancelStep, clearTransferPlannedLinks(write(db, 'stock.picking', step.id, { state: 'cancel' }), step));
+
+/** What each of `steps` gets of the `done` lines, up to its demand; what no step asked for goes with the first one served. */
+function shareDone(done, steps) {
+  let rest = done;
+  const shares = steps.map((step) => {
+    const { stepMoved, stepKept } = splitStepMoves(rest, step.move_ids ?? []);
+    rest = stepKept;
+    return stepMoved;
+  });
+  const first = Math.max(0, shares.findIndex((lines) => lines.length));
+  return shares.map((lines, i) => (i === first ? [...lines, ...rest] : lines));
+}
+
 /** Validate a routed step, release only its done quantities, and route any backorder separately. */
 export function validateWarehousePicking(db, picking, options = {}) {
   const r = read(db, 'stock.picking', picking.id);
@@ -240,47 +259,59 @@ export function validateWarehousePicking(db, picking, options = {}) {
     const { date: _previous, ...move } = l;
     return own[0].date && own.every((m) => m.date === own[0].date) ? { ...move, date: own[0].date } : move;
   };
-  if (suffix.length) {
+  const releaseStep = (current, step, doneLines, sharedPacks = new Set()) => {
     // The released step is then due on its earliest move (Odoo's _compute_scheduled_date), an undated move on the step's
     // own date. Naming manual_scheduled_date marks this as that rollup, not a reschedule, so the moves keep their dates.
-    const step = suffix[0];
     // The next step has not happened yet: it takes the forwarded demand, without this step's done quantity.
     // It takes the goods from where this step put them: a shelf below its source when the line has one.
     const carryPackage = ({ location_dest_id: shelf, result_package_id: resPkg, ...l }) => ({
       ...l,
       ...(shelf && shelf !== step.location_id ? { location_id: shelf } : {}),
-      ...(resPkg ? { package_id: resPkg, result_package_id: resPkg } : {}),
+      // A package whose content goes to several transfers is opened: each takes its part out of it.
+      ...(resPkg ? { package_id: resPkg, ...(sharedPacks.has(resPkg) ? {} : { result_package_id: resPkg }) } : {}),
     });
-    const move_ids = releasePlaces(done.map(({ quantity: _done, package_id: _pkg, ...l }) => l)).map((l) => ownDate(step, carryPackage(l)));
+    const move_ids = releasePlaces(doneLines.map(({ quantity: _done, package_id: _pkg, ...l }) => l)).map((l) => ownDate(step, carryPackage(l)));
     const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
-    const stepMethod = effectivePickingType(next, step)?.reservation_method ?? 'at_confirm';
+    const stepMethod = effectivePickingType(current, step)?.reservation_method ?? 'at_confirm';
     const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';
-    next = write(next, 'stock.picking', step.id, { state: stepState, move_ids,
+    const released = write(current, 'stock.picking', step.id, { state: stepState, move_ids,
       ...(due && due !== step.scheduled_date ? { scheduled_date: due, manual_scheduled_date: step.manual_scheduled_date ?? null } : {}) });
     const wholeStep = new Set(move_ids.map((m) => m.result_package_id).filter(Boolean));
-    next = applyPackageReservation(next, step.id, step.move_ids ?? [], wholeStep);
-  }
+    return applyPackageReservation(released, step.id, step.move_ids ?? [], wholeStep);
+  };
+  const branches = waitingFor(db, r.id);
+  if (branches.length === 1) next = releaseStep(next, suffix[0], done);
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
   if (bo) {
     next = write(next, 'stock.picking', bo.id, { warehouse_id: r.warehouse_id, warehouse_route: r.warehouse_route,
       move_orig_picking_id: r.move_orig_picking_id ?? null, ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) });
-    // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
-    // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
-    // date it had: its step's Scheduled Date when that step holds it, else the backorder's date. A step staff rescheduled
-    // as a whole passes that marker on (never inferred from a computed date), so a lot changed on the remaining receipt
-    // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
-    const fallback = bo.scheduled_date ?? r.scheduled_date;
-    const specs = suffix.map((p) => {
-      const move_ids = releasePlaces(bo.move_ids).map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
-      const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
-      return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
-        picking_type: p.picking_type, ...(p.picking_type_id ? { picking_type_id: p.picking_type_id } : {}),
-        move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
-        ...(p.manual_scheduled_date ? { manual_scheduled_date: p.manual_scheduled_date } : {}) };
-    });
-    next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
-      carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1,
-      ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) }, bo.id);
+    if (branches.length > 1) next = splitNextSteps(next, r.id, bo.id, bo.move_ids);
+    else {
+      // The backorder's later steps stand for the same later steps: their moves keep those steps' own dates, and each is
+      // scheduled on its earliest move left (Odoo's _compute_scheduled_date). A move without its own date is due on the
+      // date it had: its step's Scheduled Date when that step holds it, else the backorder's date. A step staff rescheduled
+      // as a whole passes that marker on (never inferred from a computed date), so a lot changed on the remaining receipt
+      // is still due on the date staff set: in Odoo that later move is the same one, whose date the reschedule wrote.
+      const fallback = bo.scheduled_date ?? r.scheduled_date;
+      const specs = suffix.map((p) => {
+        const move_ids = releasePlaces(bo.move_ids).map(({ location_dest_id: _ld, ...l }) => ownDate(p, l));
+        const scheduled = move_ids.map((l) => l.date ?? (ownMoves(p, l).length ? p.scheduled_date ?? fallback : fallback)).filter(Boolean).sort()[0];
+        return { warehouse_id: p.warehouse_id, location_id: p.location_id, location_dest_id: p.location_dest_id,
+          picking_type: p.picking_type, ...(p.picking_type_id ? { picking_type_id: p.picking_type_id } : {}),
+          move_ids, ...(scheduled ? { scheduled_date: scheduled } : {}),
+          ...(p.manual_scheduled_date ? { manual_scheduled_date: p.manual_scheduled_date } : {}) };
+      });
+      next = createChain(next, specs, { partner_id: r.partner_id, origin: r.origin, sale_id: r.sale_id, purchase_id: r.purchase_id,
+        carrier_id: r.carrier_id, scheduled_date: bo.scheduled_date ?? r.scheduled_date, company_id: r.company_id ?? 1,
+        ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) }, bo.id);
+    }
+  }
+  if (branches.length > 1) {
+    const steps = waitingFor(next, r.id);
+    const shares = shareDone(done, steps);
+    const packs = shares.flatMap((lines) => [...new Set(lines.map((l) => l.result_package_id).filter(Boolean))]);
+    const sharedPacks = new Set(packs.filter((id, i) => packs.indexOf(id) !== i));
+    for (const [i, step] of steps.entries()) next = shares[i].length ? releaseStep(next, step, shares[i], sharedPacks) : cancelStep(next, step);
   }
   return ['incoming', 'internal'].includes(r.picking_type) ? reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, done)) : next;
 }

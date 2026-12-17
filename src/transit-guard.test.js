@@ -86,3 +86,18 @@ test('the information window lists the source chosen on the rule even when the p
   const op = create(e.db, 'stock.warehouse.orderpoint', { product_id: e.p, warehouse_id: e.w, location_id: read(e.db, 'stock.warehouse', e.w).lot_stock_id, product_min_qty: 40, product_max_qty: 40, route_id: 'resupply', resupply_route_id: e.route.id });
   assert.deepEqual(resupplyOptions(op.db, op.id).map((o) => o.route_id), [e.route.id]);
 });
+
+test('goods sent to transit by any transfer stay there: only a linked receipt takes them out', () => {
+  const e = inTransit(5);
+  const stock = read(e.db, 'stock.warehouse', e.s).lot_stock_id;
+  // Any user who may validate transfers may send goods to transit, so a synced done transfer does nothing more.
+  const made = create(e.db, 'stock.picking', { picking_type: 'internal', state: 'ready', company_id: 1, location_id: stock, location_dest_id: e.transit, move_ids: [{ product_id: e.p, qty: 3 }] });
+  const db = sync(e.db, run(made.db, made.id, 'Validate'));
+  assert.equal(quantAt(db, e.p, e.transit).quantity, 8);
+  const line = read(db, 'stock.picking', e.receipt).move_ids[0];
+  assert.throws(() => write(db, 'stock.picking', e.receipt, { move_ids: [{ ...line, qty: 8 }] }), /more than its delivery sent/);
+  // Declaring less than what left the shelf is refused.
+  const short = write(e.db, 'stock.quant', quantAt(e.db, e.p, e.transit).id, { quantity: 9 });
+  const forged = create(short, 'stock.picking', { picking_type: 'internal', state: 'done', date_done: today(), company_id: 1, location_id: stock, location_dest_id: e.transit, move_ids: [{ product_id: e.p, qty: 3 }] });
+  assert.throws(() => sync(e.db, forged.db), /only move through its receipt/);
+});

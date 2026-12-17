@@ -146,6 +146,8 @@ test('dropship validation supports partial delivery, invoicing and returns witho
   assert.equal(search(db, 'account.move').find((m) => m.sale_id === sale).invoice_line_ids[0].qty, 1);
   db = run(db, 'stock.picking', picking.id, 'Return');
   const ret = search(db, 'stock.picking').find((p) => p.return_of === picking.id);
+  db = run(db, 'stock.picking', ret.id, 'Return All');
+  db = run(db, 'stock.picking', ret.id, 'Mark as Todo');
   db = run(db, 'stock.picking', ret.id, 'Validate');
   assert.equal(read(db, 'sale.order', sale).order_line[0].qty_delivered, 0);
   assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered, 0);
@@ -719,9 +721,12 @@ test('tracked dropship shipment and return resolve or create company-scoped lot 
 
   db = run(db, 'stock.picking', picking.id, 'Return');
   const ret = search(db, 'stock.picking').find((p) => p.return_of === picking.id);
+  db = run(db, 'stock.picking', ret.id, 'Return All');
+  db = run(db, 'stock.picking', ret.id, 'Mark as Todo');
   assert.ok(ret);
-  assert.equal(ret.move_ids[0].lot_name, 'DROP-LOT-1');
-  assert.equal(ret.move_ids[0].lot_id, lot.id);
+  const retFilled = read(db, 'stock.picking', ret.id);
+  assert.equal(retFilled.move_ids[0].lot_name, 'DROP-LOT-1');
+  assert.equal(retFilled.move_ids[0].lot_id, lot.id);
 
   db = run(db, 'stock.picking', ret.id, 'Validate');
   const doneRet = read(db, 'stock.picking', ret.id);
