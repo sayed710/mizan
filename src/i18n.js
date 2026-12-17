@@ -5976,6 +5976,18 @@ const ar = {
   'Remaining quantities not yet delivered:': 'الكميات المتبقية التي لم تُسلَّم بعد:', 'No quantity is reserved for this transfer yet.': 'لم تُحجز أي كمية لهذا التحويل بعد.',
   'Please put this document inside your return parcel.': 'يرجى وضع هذا المستند داخل طرد المرتجع.', 'Your parcel must be sent to this address:': 'يجب إرسال الطرد إلى هذا العنوان:',
   'Summary:': 'ملخص:', 'Print Operations': 'طباعة العمليات', 'Print Delivery Slip': 'طباعة إذن التسليم', 'Print Return Slip': 'طباعة إذن المرتجع',
+  // Product, lot, location and transfer labels (Labels.jsx, labels.js).
+  'Print Labels': 'طباعة الملصقات', Dymo: 'دايمو', '2 x 7': '2 × 7', '4 x 7': '4 × 7', '4 x 12': '4 × 12', 'ZPL Labels': 'ملصقات ZPL',
+  'Barcode 1D': 'باركود أحادي البعد', 'QR Code': 'رمز QR', 'ZPL Size': 'مقاس ZPL',
+  'Normal (2.25" x 1.25")': 'عادي (2.25" × 1.25")', 'Small (1.25" x 1.00")': 'صغير (1.25" × 1.00")',
+  'Alternative (2.00" x 1.00")': 'بديل (2.00" × 1.00")', 'Jewelry (2.20" x 0.50")': 'مجوهرات (2.20" × 0.50")',
+  Copies: 'النسخ', 'Show Price': 'إظهار السعر', Default: 'افتراضي', 'Extra Content': 'محتوى إضافي', Labels: 'الملصقات',
+  'Operation Quantities': 'كميات العملية', 'One per lot/SN': 'ملصق لكل دفعة/رقم تسلسلي', 'One per unit': 'ملصق لكل وحدة',
+  'Download ZPL': 'تنزيل ZPL', 'No labels to print.': 'لا توجد ملصقات للطباعة.',
+  'You need to set a positive quantity.': 'يجب تحديد كمية موجبة.',
+  'No product to print, if the product is archived please unarchive it before printing its label.': 'لا يوجد منتج للطباعة، إذا كان المنتج مؤرشفاً يرجى إلغاء أرشفته قبل طباعة ملصقه.',
+  'Too many labels to print (maximum 5000).': 'عدد الملصقات كبير جداً للطباعة (الحد الأقصى 5000).',
+  'Names that are not in Latin letters need a Zebra printer with the Swiss 721 Unicode font.': 'الأسماء غير المكتوبة بالحروف اللاتينية تتطلب طابعة Zebra مزودة بخط Swiss 721 Unicode.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
