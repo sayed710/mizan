@@ -1,108 +1,39 @@
-import { create, getActiveCompany, read } from '../orm.js';
-import { pad } from './common.js';
-import { moveQuantStock, transferQuants } from './quant.js';
-import { arrivalOrder } from './location-strategy.js';
-import { arrivedWith, heldQty, reserveArrivals, validatePicking } from './picking.js';
+import { getActiveCompany, read } from '../orm.js';
+import { pad, today } from './common.js';
+import { arrivedWith, reserveArrivals, validatePicking } from './picking.js';
+import {
+  isEmptyPackageTree, packageCompanyId as packageCompanyIdTree, packageCompleteName,
+  packageContentDescriptionTree, packageContentsTree, packageDirectChildren,
+  packageLocationId as packageLocationIdTree, packageQuantLinesTree, packageSubtreeQuants,
+  packageTreeGuard, packageVolumeTree, packageWeightTree, packageWeightWarningTree,
+} from './package-tree.js';
+import {
+  movePackageTree, packagePickingIdsTree, reservedTransferForPackageTree, unpackPackageTree,
+} from './package-move.js';
 
-const roundQty = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
+/** Active (positive-quantity) quants sitting in `packageId` or any nested child package. */
+export const packageQuants = (db, packageId) => packageSubtreeQuants(db, packageId);
 
-/** Active (positive-quantity) quants sitting in `packageId`. */
-export function packageQuants(db, packageId) {
-  if (!packageId) return [];
-  return (db.records['stock.quant'] ?? []).filter(
-    (q) => q.package_id === packageId && (Number(q.quantity) || 0) > 1e-8,
-  );
-}
+/** Whether a package may receive new goods: no stock anywhere in subtree, no children, and no legacy contents. */
+export const isEmptyPackage = (db, pkg) => isEmptyPackageTree(db, pkg);
 
-/** Whether a package may receive new goods: no stock, and no old free-text contents that stock would hide. */
-export const isEmptyPackage = (db, pkg) => !packageQuants(db, pkg.id).length && !(pkg.content ?? []).some((l) => l.product_id);
+/** Current internal location of a stocked package (whole subtree), or null when empty. */
+export const packageLocationId = (db, pkg) => packageLocationIdTree(db, pkg);
 
-/** Current internal location of a stocked package, or null when empty. */
-export function packageLocationId(db, pkg) {
-  const qs = packageQuants(db, pkg?.id);
-  return qs.length ? (qs[0].location_id ?? null) : null;
-}
+/** Owning company of a package, derived from subtree quants or package type when set. */
+export const packageCompanyId = (db, pkg) => packageCompanyIdTree(db, pkg);
 
-/** Owning company of a package, derived from its quants or package type when set. */
-export function packageCompanyId(db, pkg) {
-  const qs = packageQuants(db, pkg?.id);
-  if (qs.length) return qs[0].company_id ?? pkg?.company_id ?? 1;
-  if (pkg?.package_type_id) {
-    const ptype = read(db, 'stock.package.type', pkg.package_type_id);
-    if (ptype) return ptype.company_id ?? pkg?.company_id ?? 1;
-  }
-  return pkg?.company_id ?? 1;
-}
+/** Return merged [{ product_id, qty }] contents across `packageId` and any nested packages. */
+export const packageContents = (db, packageId) => packageContentsTree(db, packageId);
 
-/** Return merged [{ product_id, qty }] contents for a package. */
-export function packageContents(db, packageId) {
-  const pkg = read(db, 'stock.quant.package', packageId);
-  if (!pkg) throw new Error(`Package ${packageId} not found`);
-  const qs = packageQuants(db, packageId);
-  const totals = new Map();
-  if (qs.length) {
-    for (const q of qs) {
-      if (!q.product_id) continue;
-      totals.set(q.product_id, (totals.get(q.product_id) || 0) + (Number(q.quantity) || 0));
-    }
-  } else {
-    for (const line of pkg.content || []) {
-      if (!line.product_id) continue;
-      totals.set(line.product_id, (totals.get(line.product_id) || 0) + (Number(line.qty) || 0));
-    }
-  }
-  return Array.from(totals, ([product_id, qty]) => ({ product_id, qty }));
-}
+const packageQuantLines = (db, pkg) => packageQuantLinesTree(db, pkg);
 
-function packageQuantLines(db, pkg) {
-  return packageQuants(db, pkg?.id).map((q) => ({
-    product_id: q.product_id,
-    lot_id: q.lot_id || null,
-    quantity: roundQty(q.quantity),
-  }));
-}
+const packageContentDescription = (db, pkg) => packageContentDescriptionTree(db, pkg);
 
-function packageContentDescription(db, pkg) {
-  const qs = packageQuants(db, pkg?.id);
-  if (qs.length) {
-    return qs.map((q) => {
-      const prod = read(db, 'product', q.product_id)?.name ?? `#${q.product_id}`;
-      const lot = q.lot_id ? read(db, 'stock.lot', q.lot_id)?.name : null;
-      return `${prod}${lot ? ` [${lot}]` : ''} (${roundQty(q.quantity)})`;
-    }).join(', ');
-  }
-  if (pkg?.content?.length) {
-    return pkg.content
-      .filter((l) => l.product_id)
-      .map((l) => `${read(db, 'product', l.product_id)?.name ?? `#${l.product_id}`} (${roundQty(l.qty)})`)
-      .join(', ');
-  }
-  return '';
-}
+/** Weight computed from contained subtree quant product weights plus all subtree package type base_weight values. */
+export const packageWeight = (db, pkg) => packageWeightTree(db, pkg);
 
-function packageBaseWeight(db, pkg) {
-  const ptype = pkg?.package_type_id ? read(db, 'stock.package.type', pkg.package_type_id) : null;
-  return Number(ptype?.base_weight) || 0;
-}
-
-/** Weight computed from contained quant product weights plus package type base_weight. */
-export function packageWeight(db, pkg) {
-  const qs = packageQuants(db, pkg?.id);
-  if (!qs.length && !pkg?.package_type_id && Number(pkg?.weight) > 0) return roundQty(pkg.weight);
-  const contentWeight = qs.reduce((s, q) => {
-    const pw = Number(read(db, 'product', q.product_id)?.weight) || 0;
-    return s + (Number(q.quantity) || 0) * pw;
-  }, 0);
-  return roundQty(contentWeight + packageBaseWeight(db, pkg));
-}
-
-function packageWeightWarning(db, pkg) {
-  const ptype = pkg?.package_type_id ? read(db, 'stock.package.type', pkg.package_type_id) : null;
-  const max = Number(ptype?.max_weight) || 0;
-  if (max <= 0) return '';
-  const w = packageWeight(db, pkg);
-  return w > max + 1e-8 ? `Overweight: ${w} kg exceeds max weight ${max} kg` : '';
-}
+const packageWeightWarning = (db, pkg) => packageWeightWarningTree(db, pkg);
 
 /** Generate the next unused package reference in `companyId` (PACK0000001 or `<sequence_code>0000001`). */
 export function nextPackageName(db, companyId, packageTypeId = null) {
@@ -126,96 +57,24 @@ export function nextPackageName(db, companyId, packageTypeId = null) {
   return `${prefix}${pad(n, 7)}`;
 }
 
-/** Transfers in the same company that used `pkg` (as source, destination, or legacy picking_id). */
-export function packagePickingIds(db, pkg) {
-  if (!pkg?.id) return [];
-  const company = pkg.company_id ?? 1;
-  const ids = (db.records['stock.picking'] ?? [])
-    .filter((p) => (p.company_id ?? 1) === company && (
-      p.id === pkg.picking_id
-      || (p.move_ids ?? []).some((m) => m.package_id === pkg.id || m.result_package_id === pkg.id)
-    ))
-    .map((p) => p.id);
-  return [...new Set(ids)];
-}
+/** Transfers in the same company that used `pkg` or its contained packages. */
+export const packagePickingIds = (db, pkg) => packagePickingIdsTree(db, pkg);
 
-/** First ready outgoing/internal transfer reserving content in `pkg`, if any. */
-export function reservedTransferForPackage(db, pkg) {
-  if (!pkg?.id) return null;
-  const company = pkg.company_id ?? 1;
-  return (db.records['stock.picking'] ?? []).find((p) => (
-    (p.company_id ?? 1) === company
-    && ['outgoing', 'internal'].includes(p.picking_type)
-    && ['waiting', 'ready'].includes(p.state)
-    && (p.move_ids ?? []).some((m) => m.package_id === pkg.id && heldQty(p, m) > 0)
-  )) ?? null;
-}
+/** First ready outgoing/internal transfer reserving content in `pkg` or its contained packages. */
+export const reservedTransferForPackage = (db, pkg) => reservedTransferForPackageTree(db, pkg);
 
 function assertPackageCompanyAccess(pkg) {
   const active = getActiveCompany();
   if (active && active !== (pkg.company_id ?? 1)) throw new Error('Package is not accessible in this company');
 }
 
-/** Unpack all contents of `pkg` into loose stock at the same location. */
-export function unpackPackage(db, pkg) {
-  assertPackageCompanyAccess(pkg);
-  const qs = packageQuants(db, pkg.id);
-  const blocker = reservedTransferForPackage(db, pkg);
-  if (blocker) throw new Error(`Package ${pkg.name} has reserved stock for transfer ${blocker.name}`);
-  if (!qs.length) return db;
-  const company = pkg.company_id ?? 1;
-  let next = db;
-  for (const q of qs) {
-    const locId = q.location_id;
-    const lotId = q.lot_id || null;
-    const qty = Number(q.quantity) || 0;
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: locId, lot_id: lotId, package_id: pkg.id, company_id: q.company_id ?? company, qty }], -1);
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: locId, lot_id: lotId, package_id: null, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q) }], 1);
-  }
-  return next;
-}
+/** Unpack container (frees inner packages) or inner package (makes loose goods loose). */
+export const unpackPackage = (db, pkg) => unpackPackageTree(db, pkg, assertPackageCompanyAccess);
 
-/** Create and validate an internal transfer moving the whole `pkg` to `locationDestId`. */
-export function movePackage(db, pkg, locationDestId) {
-  assertPackageCompanyAccess(pkg);
-  const qs = packageQuants(db, pkg.id);
-  if (!qs.length) throw new Error('Cannot move an empty package');
-  const blocker = reservedTransferForPackage(db, pkg);
-  if (blocker) throw new Error(`Package ${pkg.name} has reserved stock for transfer ${blocker.name}`);
-  const company = pkg.company_id ?? 1;
-  const dest = read(db, 'stock.location', locationDestId);
-  if (!dest || dest.usage !== 'internal' || (dest.company_id ?? 1) !== company) {
-    throw new Error('Select an internal location in the same company');
-  }
-  const srcLocId = qs[0].location_id;
-  if (srcLocId === dest.id) throw new Error('The package is already in this location');
-  const move_ids = qs.map((q) => {
-    const lot = q.lot_id ? read(db, 'stock.lot', q.lot_id) : null;
-    return {
-      product_id: q.product_id,
-      qty: q.quantity,
-      quantity: q.quantity,
-      lot_id: q.lot_id || null,
-      lot_name: lot?.name || '',
-      package_id: pkg.id,
-      result_package_id: pkg.id,
-    };
-  });
-  const created = create(db, 'stock.picking', {
-    company_id: company,
-    picking_type: 'internal',
-    location_id: srcLocId,
-    location_dest_id: dest.id,
-    origin: `Move ${pkg.name}`,
-    state: 'ready',
-    move_ids,
-  });
-  const picking = read(created.db, 'stock.picking', created.id);
-  const { db: moved } = validatePicking(created.db, picking, {
-    apply: (d, p) => transferQuants(d, p),
-  });
-  return reserveArrivals(moved, company, arrivedWith(picking, move_ids));
-}
+/** Create and validate an internal transfer moving the whole `pkg` (and its inner packages) to `locationDestId`. */
+export const movePackage = (db, pkg, locationDestId) => movePackageTree(
+  db, pkg, locationDestId, assertPackageCompanyAccess, validatePicking, reserveArrivals, arrivedWith,
+);
 
 const movePackageWizard = (db, pkg) => {
   const company = pkg.company_id ?? 1;
@@ -247,6 +106,11 @@ export const packageModels = {
       packaging_length: { type: 'float', label: 'Length (cm)' },
       base_weight: { type: 'float', label: 'Weight (kg)' },
       max_weight: { type: 'float', label: 'Max Weight (kg)' },
+      package_use: {
+        type: 'selection',
+        label: 'Package Use',
+        options: [['disposable', 'Disposable Box'], ['reusable', 'Reusable Box']],
+      },
       barcode: { type: 'char', label: 'Barcode' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
     },
@@ -254,6 +118,7 @@ export const packageModels = {
       name: '',
       sequence: 10,
       sequence_code: '',
+      package_use: 'disposable',
       height: 0,
       width: 0,
       packaging_length: 0,
@@ -261,11 +126,11 @@ export const packageModels = {
       max_weight: 0,
       barcode: '',
     }),
-    list: ['sequence', 'name', 'sequence_code', 'base_weight', 'max_weight', 'barcode'],
+    list: ['sequence', 'name', 'sequence_code', 'package_use', 'base_weight', 'max_weight', 'barcode'],
     form: {
       title: 'name',
       groups: [
-        ['name', 'sequence', 'sequence_code', 'barcode', 'company_id'],
+        ['name', 'sequence', 'sequence_code', 'package_use', 'barcode', 'company_id'],
         ['height', 'width', 'packaging_length', 'base_weight', 'max_weight'],
       ],
     },
@@ -274,12 +139,18 @@ export const packageModels = {
     label: 'Packages',
     fields: {
       name: { type: 'char', label: 'Package Reference', required: true },
+      complete_name: { type: 'char', label: 'Full Reference', readonly: true, compute: (r, db) => packageCompleteName(db, r) },
+      parent_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Container' },
+      package_dest_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Container', readonly: true },
       package_type_id: { type: 'many2one', relation: 'stock.package.type', label: 'Package Type' },
       route_id: { type: 'many2one', relation: 'stock.route', label: 'Route' },
+      pack_date: { type: 'date', label: 'Pack Date' },
       location_id: { type: 'many2one', relation: 'stock.location', label: 'Location', readonly: true, compute: (r, db) => packageLocationId(db, r) },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true, compute: (r, db) => packageCompanyId(db, r) },
       shipping_weight: { type: 'float', label: 'Shipping Weight (kg)' },
       weight: { type: 'float', label: 'Weight (kg)', readonly: true, compute: (r, db) => packageWeight(db, r) },
+      shipping_volume: { type: 'float', label: 'Shipping Volume (m³)' },
+      volume: { type: 'float', label: 'Volume (m³)', readonly: true, compute: (r, db) => packageVolumeTree(db, r) },
       weight_warning: { type: 'char', label: 'Weight Warning', readonly: true, compute: (r, db) => packageWeightWarning(db, r) },
       content_description: { type: 'char', label: 'Contents', readonly: true, compute: (r, db) => packageContentDescription(db, r) },
       quant_ids: {
@@ -288,6 +159,7 @@ export const packageModels = {
         readonly: true,
         compute: (r, db) => packageQuantLines(db, r),
         fields: {
+          package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' },
           product_id: { type: 'many2one', relation: 'product', label: 'Product' },
           lot_id: { type: 'many2one', relation: 'stock.lot', label: 'Lot/Serial Number' },
           quantity: { type: 'float', label: 'Quantity' },
@@ -316,9 +188,13 @@ export const packageModels = {
     },
     defaults: () => ({
       name: '',
+      parent_package_id: null,
+      package_dest_id: null,
       package_type_id: null,
       route_id: null,
+      pack_date: today(),
       shipping_weight: null,
+      shipping_volume: null,
       content: [],
       picking_id: null,
     }),
@@ -326,16 +202,17 @@ export const packageModels = {
       const company = vals.company_id ?? getActiveCompany() ?? 1;
       return {
         company_id: company,
+        pack_date: vals.pack_date ?? today(),
         name: vals.name || nextPackageName(db, company, vals.package_type_id ?? null),
         ...(vals.weight != null ? { weight: vals.weight } : {}),
       };
     },
     prepareCreate: (db, vals) => {
-      const { quant_ids: _q, location_id: _l, content_description: _cd, weight_warning: _ww, ...rest } = vals;
+      const { quant_ids: _q, location_id: _l, content_description: _cd, weight_warning: _ww, complete_name: _cn, volume: _vol, ...rest } = vals;
       return { db, vals: rest };
     },
     prepareWrite: (db, vals) => {
-      const { quant_ids: _q, location_id: _l, content_description: _cd, weight_warning: _ww, ...rest } = vals;
+      const { quant_ids: _q, location_id: _l, content_description: _cd, weight_warning: _ww, complete_name: _cn, volume: _vol, ...rest } = vals;
       return { db, vals: rest };
     },
     guard: (db, before, after) => {
@@ -346,6 +223,8 @@ export const packageModels = {
           return 'Package type must belong to the same company';
         }
       }
+      const treeErr = packageTreeGuard(db, after);
+      if (treeErr) return treeErr;
       const dup = (db.records['stock.quant.package'] ?? []).some(
         (p) => p.id !== after.id && (p.company_id ?? 1) === company && p.name === after.name,
       );
@@ -357,15 +236,20 @@ export const packageModels = {
       return null;
     },
     protectDelete: (db, r) => (
-      packageQuants(db, r.id).length ? 'Cannot delete a package that contains stock' : null
+      packageSubtreeQuants(db, r.id).length
+        ? 'Cannot delete a package that contains stock'
+        : packageDirectChildren(db, r.id).length
+          ? 'Cannot delete a package that contains other packages'
+          : null
     ),
+    filters: [[{ id: 'main_packages', label: 'Main Packages', fn: (r) => !r.parent_package_id }]],
     kanban: { title: 'name', lines: ['package_type_id', 'location_id', 'weight'], badge: 'package_type_id' },
-    list: ['name', 'package_type_id', 'location_id', 'content_description', 'weight', 'shipping_weight', 'company_id'],
+    list: ['name', 'parent_package_id', 'package_type_id', 'location_id', 'content_description', 'weight', 'company_id'],
     form: {
       title: 'name',
       groups: [
-        ['package_type_id', 'location_id', 'company_id', 'route_id'],
-        ['weight', 'shipping_weight', 'weight_warning'],
+        ['package_type_id', 'parent_package_id', 'package_dest_id', 'location_id', 'company_id', 'route_id', 'pack_date'],
+        ['weight', 'shipping_weight', 'weight_warning', 'volume', 'shipping_volume'],
       ],
       tabs: [{ label: 'Contents', fields: ['quant_ids'] }],
       smart: [
@@ -380,7 +264,7 @@ export const packageModels = {
       buttons: [
         {
           label: 'Unpack',
-          when: (r, db) => packageQuants(db, r?.id).length > 0,
+          when: (r, db) => packageSubtreeQuants(db, r?.id).length > 0 || packageDirectChildren(db, r?.id).length > 0,
           run: (db, r) => ({ db: unpackPackage(db, r) }),
         },
         {

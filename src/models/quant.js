@@ -13,6 +13,7 @@ import { quantReservationMap, reserveArrivals } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
+import { quantContainerGuard } from './package-tree.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
@@ -434,7 +435,7 @@ export const quantModels = {
       const set = r.inventory_quantity != null && r.inventory_quantity !== '';
       return { inventory_quantity_set: set, inventory_revision: set ? (r.stock_revision ?? 0) : null, inventory_count_diff: set ? Number(r.inventory_quantity) - Number(r.quantity ?? 0) : null };
     },
-    guard: (db, before, q) => {
+    guard: (db, before, q, ctx) => {
       const loc = read(db, 'stock.location', q.location_id);
       if (!loc || loc.usage !== 'internal' || (loc.company_id ?? 1) !== q.company_id) return 'Select an internal location in the same company';
       if (read(db, 'product', q.product_id)?.type !== 'goods') return 'Select a stockable product';
@@ -453,6 +454,10 @@ export const quantModels = {
             (r) => r.id !== q.id && r.package_id === q.package_id && r.location_id !== q.location_id && (Number(r.quantity) || 0) > EPS,
           );
           if (conflict) return `Package ${pkg?.name ?? `#${q.package_id}`} cannot have stock in two locations at once`;
+        }
+        if (ctx?.originalDb) {
+          const contErr = quantContainerGuard(db, q);
+          if (contErr) return contErr;
         }
       }
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';

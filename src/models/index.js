@@ -171,8 +171,12 @@ export const models = registerModels(withLocks(withCompany(composeModels(MODEL_M
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
 models['account.move'].form.buttons.push(linkBillButton);
-for (const m of ['product', 'stock.lot', 'stock.location', 'stock.picking']) {
-  const extra = m === 'stock.picking' ? { when: (r) => (r.move_ids ?? []).length > 0 } : {};
+for (const m of ['product', 'stock.lot', 'stock.location', 'stock.picking', 'stock.quant.package']) {
+  const extra = m === 'stock.picking'
+    ? { when: (r) => (r.move_ids ?? []).length > 0 }
+    : m === 'stock.quant.package'
+      ? { when: (_r, db) => inventoryFeature(db, 'group_stock_tracking_lot') }
+      : {};
   models[m].form = { ...models[m].form, buttons: [...(models[m].form?.buttons ?? []), printLabelsButton(m, extra)] };
   models[m].listActions = [...(models[m].listActions ?? []), printLabelsListAction(m)];
 }

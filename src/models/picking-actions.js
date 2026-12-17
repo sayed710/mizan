@@ -4,6 +4,7 @@ import { read, search, write } from '../orm.js';
 import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchase-receipts.js';
 import { autoQuantity, joinHeld, partlyHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
+import { clearTransferPlannedLinks } from './package-ops.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
 // Only deliveries and internal transfers hold stock while ready (picking.js quantReservationMap); a receipt reserves nothing.
@@ -37,6 +38,7 @@ export function cancelPicking(db, picking) {
     for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id && OPEN.includes(x.state))) cancel(later.id);
   };
   cancel(start.id);
+  for (const p of cancelled) next = clearTransferPlannedLinks(next, p);
   // Purchase lines bought for a sale: the cancelled receipts no longer supply it. The order itself still counts as a
   // supplier through its other transfers (a done receipt, an open backorder), so it is judged as one of the "other" orders.
   const orders = new Set(cancelled.map((p) => p.purchase_id).filter((id) => id != null));
@@ -90,7 +92,8 @@ export function unreservePicking(db, picking) {
     if ('result_package_id' in nextLine) nextLine.result_package_id = null;
     return nextLine;
   }));
-  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
+  const next = write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
+  return clearTransferPlannedLinks(next, r, move_ids);
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;

@@ -231,6 +231,22 @@ export function lotLabels(db, { ids, copies } = {}) {
   });
 }
 
+/** Label entries for packages (`stock.quant.package`), printing the package's own name. */
+export function packageLabels(db, { ids, copies } = {}) {
+  const qty = parseCopies(copies);
+  const idList = Array.isArray(ids) ? ids : (ids != null ? [ids] : []);
+  return idList.map((id) => read(db, 'stock.quant.package', Number(id))).filter(Boolean).map((pkg) => ({
+    name: pkg.name ?? '',
+    barcode: pkg.name ?? '',
+    text: pkg.name ?? '',
+    reference: '',
+    packaging: '',
+    price: '',
+    extra: '',
+    copies: qty,
+  }));
+}
+
 /** Label entries for stock locations (`stock.location`). */
 export function locationLabels(db, { ids, copies } = {}) {
   const qty = parseCopies(copies);
