@@ -135,6 +135,7 @@ import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
 import { extendPickingForValueAdjustment, valuationAdjustmentsMenu } from './valuation-adjustments.js';
+import { extendPickingForCorrectDone } from './picking-correct-done.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -172,7 +173,7 @@ MODEL_MODULES.pickingExtensionModels = {
   get 'stock.picking'() { return extendPickingForPutaway(extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))))); },
 };
 MODEL_MODULES.pickingCorrectionModels = {
-  get 'stock.picking'() { return extendPickingForValueAdjustment(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking'])); },
+  get 'stock.picking'() { return extendPickingForValueAdjustment(extendPickingForCorrectDone(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking']))); },
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };

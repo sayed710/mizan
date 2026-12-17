@@ -328,6 +328,7 @@ const HISTORY_KINDS = {
   out: 'Delivery',
   adjustment: 'Inventory Adjustment',
   revaluation: 'Revaluation',
+  value_adjustment: 'Receipt Value Adjustment',
   landed: 'Landed Cost',
 };
 

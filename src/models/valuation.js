@@ -147,9 +147,13 @@ function valuationAccounts(db, p, company) {
 export function returnSourceLayers(db, layer, sourceDb = db) {
   const picking = layer?.picking_id && read(db, 'stock.picking', layer.picking_id);
   const original = picking?.return_of && read(sourceDb, 'stock.picking', picking.return_of);
-  if (layer?.kind !== 'in' || original?.picking_type !== 'outgoing' || !original.sale_id) return [];
+  const sourcePicking = original?.picking_type === 'outgoing' && original.sale_id
+    ? original
+    : (!picking?.return_of && picking?.picking_type === 'outgoing' && picking.sale_id ? picking : null);
+  if (layer?.kind !== 'in' || !sourcePicking) return [];
   const company = layer.company_id ?? 1;
-  return (sourceDb.records['stock.valuation.layer'] ?? []).filter((source) => source.picking_id === original.id
+  return (sourceDb.records['stock.valuation.layer'] ?? []).filter((source) => source.picking_id === sourcePicking.id
+    && source.kind === 'out'
     && source.product_id === layer.product_id && (source.company_id ?? 1) === company && source.move_id
     && !(layer.so_line != null && source.so_line != null && layer.so_line !== source.so_line)
     && !(layer.lot_id != null && source.lot_id != null && layer.lot_id !== source.lot_id));
@@ -182,7 +186,7 @@ export function postValuation(db, layerId, counterpartRole) {
   const defaultOutRole = productProperty(db, p, 'property_stock_account_output_categ_id', compId) ? 'output' : 'cogs';
   const picking = l.picking_id && read(db, 'stock.picking', l.picking_id);
   const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
-  const customerFlow = (l.kind === 'out' && picking?.picking_type === 'outgoing' && !picking.return_of && picking.sale_id)
+  const customerFlow = (picking?.picking_type === 'outgoing' && !picking.return_of && picking.sale_id)
     || (l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id);
   const angloSaxon = customerFlow && read(db, 'res.company', compId)?.anglo_saxon_accounting;
   if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
@@ -1246,7 +1250,7 @@ const lotOps = {
   costChange, prepare, addLayer, costMethod, methodPlan, writeCost, layers, ownedQuantity, valuedCompanyIds, history, revalue, valueOf,
   averageValue: (ls) => round(replayAverage(ls)),
 };
-export { layers, prepare, settleCost };
+export { addLayer, consume, layers, prepare, product as valuedProduct, settleCost, valueOf };
 export const revalueLotCostChange = (db, before, after, options) => revalueLotCost(db, before, after, options, lotOps);
 export const switchLotValuated = (db, before, after, options) => switchLotVal(db, before, after, options, lotOps);
 export const lotValuatedSwitchGuard = (db, before, after) => lotSwitchGuard(db, before, after, valuedCompanyIds);

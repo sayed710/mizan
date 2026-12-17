@@ -6118,6 +6118,7 @@ const ar = {
   'Deadline cannot be changed manually': 'لا يمكن تغيير الموعد النهائي يدوياً',
   'Unit Cost History': 'سجل تكلفة الوحدة',
   'Adjust Valuation': 'تعديل القيمة',
+  'Receipts with an adjusted value cannot be corrected; use a return or a new receipt instead': 'لا يمكن تصحيح عمليات الاستلام التي عُدّلت قيمتها؛ استخدم مرتجعاً أو استلاماً جديداً',
   'Old Unit Cost': 'تكلفة الوحدة القديمة',
   'New Unit Cost': 'تكلفة الوحدة الجديدة',
   'Done By': 'نفّذه',
@@ -6131,6 +6132,22 @@ const ar = {
   'Added Quantity': 'الكمية المضافة',
   'Added Value': 'القيمة المضافة',
   'Total Quantity': 'إجمالي الكمية',
+  // Done quantity corrections (picking-correct-done.js).
+  'Correct Quantities': 'تصحيح الكميات',
+  'New Quantity': 'الكمية الجديدة',
+  'Change at least one quantity': 'غيّر كمية واحدة على الأقل',
+  'Quantity must be a valid number': 'يجب أن تكون الكمية رقماً صالحاً',
+  'Serial-tracked products only accept quantity 0 or 1': 'المنتجات المتتبَّعة بالرقم التسلسلي تقبل الكمية 0 أو 1 فقط',
+  'Only done transfers can be corrected': 'يمكن تصحيح التحويلات المنفَّذة فقط',
+  'This transfer type cannot be corrected': 'لا يمكن تصحيح هذا النوع من التحويلات',
+  'Transit transfers cannot be corrected': 'لا يمكن تصحيح تحويلات العبور',
+  'Inter-company transfers cannot be corrected': 'لا يمكن تصحيح التحويلات بين الشركات',
+  'Quantity Corrections': 'تصحيحات الكميات',
+  'Manufacturing transfers cannot be corrected': 'لا يمكن تصحيح تحويلات التصنيع',
+  'Scrap and inventory adjustment transfers cannot be corrected': 'لا يمكن تصحيح تحويلات التالف أو تسوية المخزون',
+  'Transfers with validated landed costs cannot be corrected; use a return or a new receipt instead': 'لا يمكن تصحيح التحويلات التي لها تكاليف إضافية معتمدة؛ استخدم مرتجعاً أو استلاماً جديداً بدلاً من ذلك',
+  'Cannot go below the quantity already returned': 'لا يمكن النزول عن الكمية المرتجعة بالفعل',
+  'The next transfer already took this quantity': 'أخذ التحويل التالي هذه الكمية بالفعل',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

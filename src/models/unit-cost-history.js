@@ -27,7 +27,7 @@ export function unitCostHistory(db, productId, { companyId, lotId = null } = {})
       layerId: l.id,
       reference: l.reference || l.description || '',
       date: l.date || '',
-      kind: l.kind || '',
+      kind: l.value_adjustment ? 'value_adjustment' : l.kind || '',
       lotId: l.lot_id ?? null,
       lotName: lot?.name || '',
       addedQty,

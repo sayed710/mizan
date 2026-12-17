@@ -7,6 +7,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { accountBalance } from './models/ledger.js';
 import { createCompany } from './models/company.js';
 import { returnPicking } from './models/picking.js';
+import { correctDoneQuantities } from './models/picking-correct-done.js';
 import { applyLandedCost } from './models/landed-costs.js';
 import { stockAccount, valuationReport } from './models/valuation.js';
 import { adjustReceiptValue, adjustableLines, receiptValue, valuationAdjustmentsMenu } from './models/valuation-adjustments.js';
@@ -175,6 +176,22 @@ test('the server repeats adjustments and cost changes, names the user itself and
   assert.throws(() => sync(next, { ...clerk, allowed: writableModelsForApps(['sales']) }));
   const edited = { ...synced, records: { ...synced.records, 'stock.valuation.layer': synced.records['stock.valuation.layer'].map((l) => (l.value_adjustment ? { ...l, done_by: 'Other' } : l)) } };
   assert.throws(() => applyDiff(synced, diffDb(synced, edited), clerk), /cannot be changed/);
+});
+
+test('a corrected receipt can be adjusted, in one sync too; an adjusted one cannot be corrected', () => {
+  const p = product(seed());
+  const r = receipt(p.db, p.id, 10);
+  const correct = (db, qty) => correctDoneQuantities(db, read(db, 'stock.picking', r.id), [qty]);
+  for (const [qty, at10] of [[12, 120], [6, 60]]) {
+    const corrected = correct(r.db, qty);
+    assert.deepEqual(stock(corrected, p.id), [qty, at10]);
+    const next = adjust(corrected, r.id, p.id, 240);
+    assert.deepEqual(stock(next, p.id), [qty, 240]);
+    assert.deepEqual([lastLayer(next).adjusted_qty, lastLayer(next).new_unit_cost], [qty, 240 / qty]);
+    const synced = applyDiff(r.db, diffDb(r.db, next), { isAdmin: false, author: 'A', allowed: writableModelsForApps(['inventory']), companies: new Set([1]) });
+    assert.deepEqual(stock(synced, p.id), [qty, 240]);
+    assert.throws(() => correct(next, 10), /adjusted value/);
+  }
 });
 
 test('a user of one company cannot adjust a receipt of another', () => {
