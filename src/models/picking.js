@@ -18,7 +18,7 @@ export const partlyHeld = (l) => l.auto_qty != null;
 /** Whether the line's quantity is still the one the reservation wrote; the user's own edit makes it differ from `auto_qty`. */
 export const autoQuantity = (l) => partlyHeld(l) && entered(l) && Number(l.quantity) === Number(l.auto_qty);
 /** A quantity the reservation wrote never ships more than the demand, which may have been lowered since. */
-const doneQty = (l) => (!entered(l) ? Number(l.qty) || 0 : autoQuantity(l) ? Math.min(Number(l.quantity), Number(l.qty) || 0) : Number(l.quantity) || 0);
+export const doneQty = (l) => (!entered(l) ? Number(l.qty) || 0 : autoQuantity(l) ? Math.min(Number(l.quantity), Number(l.qty) || 0) : Number(l.quantity) || 0);
 /** What an open line holds of the stock: all its demand once the transfer is ready, or the part a partial reservation found. */
 export const heldQty = (picking, l) => {
   if (!partlyHeld(l)) return picking.state === 'ready' ? Number(l.qty) || 0 : 0;
@@ -529,7 +529,7 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
       ...(picking.move_type ? { move_type: picking.move_type } : {}),
       partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: scheduled ?? date,
       sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, carrier_id: picking.carrier_id ?? null,
-      location_id: picking.location_id ?? null, location_dest_id: picking.location_dest_id ?? null, backorder_id: picking.id, return_of: picking.return_of ?? null, move_ids: rest, state: 'draft',
+      location_id: picking.location_id ?? null, location_dest_id: picking.location_dest_id ?? null, backorder_id: picking.id, return_of: picking.return_of ?? null, user_id: null, ...(picking.date_deadline ? { date_deadline: picking.date_deadline } : {}), move_ids: rest, state: 'draft',
     });
     const createdBo = read(res.db, 'stock.picking', res.id);
     const boMethod = effectivePickingType(res.db, createdBo)?.reservation_method ?? 'at_confirm';
@@ -542,66 +542,69 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
 }
 
 const lotKey = (l) => `${l.product_id}|${l.lot_name ?? ''}`;
+const returnsOf = (db, picking, excludePickingId = null) => search(db, 'stock.picking')
+  .filter((p) => p.return_of === picking.id && p.state !== 'cancel' && p.id !== excludePickingId);
 
 /** Per product, what a done transfer still has to return: its quantities minus those of its other returns. */
-export function returnableQty(db, picking) {
+export function returnableQty(db, picking, excludePickingId = null) {
   const left = new Map();
   for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
-  for (const l of returnsOf(db, picking).flatMap((p) => p.move_ids ?? [])) left.set(l.product_id, (left.get(l.product_id) ?? 0) - (Number(l.qty) || 0));
+  for (const l of returnsOf(db, picking, excludePickingId).flatMap((p) => p.move_ids ?? [])) left.set(l.product_id, (left.get(l.product_id) ?? 0) - (Number(l.qty) || 0));
   return left;
 }
-const returnsOf = (db, picking) => search(db, 'stock.picking').filter((p) => p.return_of === picking.id && p.state !== 'cancel');
+
+/** Build the return operation type and returnable move lines for a done transfer. */
+export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmpty = false } = {}) {
+  if (picking.state !== 'done') throw new Error('Only done transfers can be returned');
+  if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
+  const left = returnableQty(db, picking, excludePickingId);
+  const byLot = new Map();
+  for (const l of returnsOf(db, picking, excludePickingId).flatMap((p) => p.move_ids ?? [])) {
+    byLot.set(lotKey(l), (byLot.get(lotKey(l)) ?? 0) + (Number(l.qty) || 0));
+  }
+  const company = picking.company_id ?? 1;
+  const lotNameOf = lotNameLookup(db);
+  const move_ids = (picking.move_ids ?? []).map((l) => {
+    const moved = Number(l.qty) || 0;
+    const free = Math.max(0, moved - (byLot.get(lotKey(l)) ?? 0));
+    byLot.set(lotKey(l), Math.max(0, (byLot.get(lotKey(l)) ?? 0) - moved));
+    const qty = Math.max(0, Math.min(free, left.get(l.product_id) ?? 0));
+    left.set(l.product_id, (left.get(l.product_id) ?? 0) - qty);
+    const lineSource = lineDestination(picking, l) ?? picking.location_dest_id ?? null;
+    const destInternal = lineSource ? read(db, 'stock.location', lineSource)?.usage === 'internal' : false;
+    const held = destInternal && l.result_package_id && qty > 0 && (db.records['stock.quant'] ?? []).some((q) => (
+      (q.company_id ?? 1) === company && q.location_id === lineSource && q.product_id === l.product_id
+      && q.package_id === l.result_package_id && (!l.lot_name || lotNameOf(q.lot_id) === l.lot_name) && (Number(q.quantity) || 0) >= qty - 1e-8
+    ));
+    return {
+      product_id: l.product_id, qty, lot_name: l.lot_name ?? '', lot_id: l.lot_id ?? null,
+      ...(held ? { package_id: l.result_package_id } : {}),
+      ...(destInternal && lineSource !== picking.location_dest_id ? { location_id: lineSource } : {}),
+      ...(Number.isInteger(l.so_line) ? { so_line: l.so_line } : {}),
+      ...(Number.isInteger(l.po_line) ? { po_line: l.po_line } : {}),
+    };
+  }).filter((l) => l.qty > 0);
+  if (!move_ids.length && !allowEmpty) throw new Error('Everything in this transfer has already been returned');
+  const type = picking.picking_type === 'dropship' ? 'dropship' : picking.picking_type === 'outgoing' ? 'incoming' : picking.picking_type === 'incoming' ? 'outgoing' : 'internal';
+  return { type, move_ids };
+}
+
+/** Create a draft return transfer from a done transfer, filled or at demand 0 for the UI Return button. */
+export function createReturnDraft(db, picking, { zero = false } = {}) {
+  const { type, move_ids } = buildReturnSpec(db, picking);
+  const lines = zero ? move_ids.map((m) => ({ ...m, qty: 0 })) : move_ids;
+  return create(db, 'stock.picking', {
+    company_id: picking.company_id ?? 1, picking_type: type, partner_id: picking.partner_id ?? null, origin: `Return of ${picking.name}`, scheduled_date: today(),
+    location_id: picking.location_dest_id ?? null, location_dest_id: picking.location_id ?? null, return_of: picking.id, user_id: null,
+    sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, move_ids: lines, state: 'draft',
+  });
+}
 
 /**
  * Reverse a done transfer: what is not returned yet, the other way, ready to process. It stays linked to the
  * order, so validating it takes the quantities back off the order's delivered quantities.
  */
 export function returnPicking(db, picking) {
-  if (picking.state !== 'done') throw new Error('Only done transfers can be returned');
-  if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
-  const left = returnableQty(db, picking);
-  // What earlier returns took, by product and lot, so a lot that was returned is not offered again.
-  const byLot = new Map();
-  for (const l of returnsOf(db, picking).flatMap((p) => p.move_ids ?? [])) byLot.set(lotKey(l), (byLot.get(lotKey(l)) ?? 0) + (Number(l.qty) || 0));
-  const company = picking.company_id ?? 1;
-  const lotNameOf = lotNameLookup(db);
-  const move_ids = (picking.move_ids ?? []).map((l) => {
-    const free = Math.max(0, (Number(l.qty) || 0) - (byLot.get(lotKey(l)) ?? 0));
-    byLot.set(lotKey(l), Math.max(0, (byLot.get(lotKey(l)) ?? 0) - (Number(l.qty) || 0)));
-    const qty = Math.max(0, Math.min(free, left.get(l.product_id) ?? 0));
-    left.set(l.product_id, (left.get(l.product_id) ?? 0) - qty);
-    const lineSource = lineDestination(picking, l) ?? picking.location_dest_id ?? null;
-    const destInternal = lineSource ? read(db, 'stock.location', lineSource)?.usage === 'internal' : false;
-    let package_id = null;
-    if (destInternal && l.result_package_id && qty > 0) {
-      const held = (db.records['stock.quant'] ?? []).some((q) => (
-        (q.company_id ?? 1) === company
-        && q.location_id === lineSource
-        && q.product_id === l.product_id
-        && q.package_id === l.result_package_id
-        && (!l.lot_name || lotNameOf(q.lot_id) === l.lot_name)
-        && (Number(q.quantity) || 0) >= qty - 1e-8
-      ));
-      if (held) package_id = l.result_package_id;
-    }
-    return {
-      product_id: l.product_id,
-      qty,
-      lot_name: l.lot_name ?? '',
-      lot_id: l.lot_id ?? null,
-      ...(package_id ? { package_id } : {}),
-      // The goods come back from where this transfer put them, not from other stock of the same location.
-      ...(destInternal && lineSource !== picking.location_dest_id ? { location_id: lineSource } : {}),
-      ...(Number.isInteger(l.so_line) ? { so_line: l.so_line } : {}),
-      ...(Number.isInteger(l.po_line) ? { po_line: l.po_line } : {}),
-    };
-  }).filter((l) => l.qty > 0);
-  if (!move_ids.length) throw new Error('Everything in this transfer has already been returned');
-  const type = picking.picking_type === 'dropship' ? 'dropship' : picking.picking_type === 'outgoing' ? 'incoming' : picking.picking_type === 'incoming' ? 'outgoing' : 'internal';
-  const res = create(db, 'stock.picking', {
-    company_id: picking.company_id ?? 1, picking_type: type, partner_id: picking.partner_id ?? null, origin: `Return of ${picking.name}`, scheduled_date: today(),
-    location_id: picking.location_dest_id ?? null, location_dest_id: picking.location_id ?? null, return_of: picking.id,
-    sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, move_ids, state: 'draft',
-  });
+  const res = createReturnDraft(db, picking);
   return { db: reservePicking(res.db, read(res.db, 'stock.picking', res.id)), id: res.id };
 }

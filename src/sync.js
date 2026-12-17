@@ -31,6 +31,7 @@ import { bankStatementRewriteAllowed, ensureFollowUpLevels, freezeLegacyClosingR
 import { authorizeSyncCashDifferenceLines, syncStatementLines } from './models/bankstatement.js';
 import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
+import { propagatePurchaseDeadlines, propagateSaleDeadlines } from './models/picking-corrections.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
 import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
@@ -1704,6 +1705,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       const nextDb = propagateShippingPolicy({ ...db, records, seq: stagedSeq }, rec, before, sent);
       if (nextDb.records !== records) {
         growth += json(nextDb.records['stock.picking.type']) - json(records['stock.picking.type']);
+        records = nextDb.records;
+        seen.records = records;
+      }
+    }
+    if ((model === 'sale.order' || model === 'purchase.order') && before) {
+      const sent = new Set((d.upserts?.['stock.picking'] ?? []).map((p) => p?.id));
+      const curDb = { ...db, records, seq: stagedSeq };
+      const nextDb = model === 'sale.order'
+        ? propagateSaleDeadlines(curDb, rec, before, sent)
+        : propagatePurchaseDeadlines(curDb, rec, before, sent, { moveScheduled: true });
+      if (nextDb.records !== records) {
+        growth += json(nextDb.records['stock.picking']) - json(records['stock.picking']);
         records = nextDb.records;
         seen.records = records;
       }

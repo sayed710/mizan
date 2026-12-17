@@ -1,4 +1,4 @@
-import { create, read, search, write } from '../orm.js';
+import { create, read, write } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { today } from './common.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
@@ -6,6 +6,7 @@ import { autoBatchPicking, batchCountsFit, confirmBatch, destGroupKey, pickingTy
 import { countryIdFor } from './country.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { locationCompleteName } from './location-fields.js';
+import { splitNextSteps } from './picking-corrections.js';
 
 let suppressAutoBatchDepth = 0;
 
@@ -36,58 +37,12 @@ function openNormalBatchForPicking(db, picking) {
   ) ?? null;
 }
 
-function waitingSuccessors(db, pickingId) {
-  const specs = [];
-  let previous = pickingId;
-  const seen = new Set([pickingId]);
-  for (;;) {
-    const p = search(db, 'stock.picking').find((r) => r.move_orig_picking_id === previous && r.state === 'waiting');
-    if (!p || seen.has(p.id)) return specs;
-    seen.add(p.id);
-    specs.push(p);
-    previous = p.id;
-  }
-}
-
-const lineKey = (m) => `${m.product_id}|${m.so_line ?? ''}|${m.po_line ?? ''}`;
-
-/** Share a waiting step's moves between the split and the remaining transfer. */
-function splitSuccessorMoves(stepMoves, origMoves, chosenIndices, chosenLines) {
-  if (stepMoves.length === origMoves.length && stepMoves.every((m, i) => lineKey(m) === lineKey(origMoves[i]) && Number(m.qty) === Number(origMoves[i].qty))) {
-    const chosenSet = new Set(chosenIndices);
-    return {
-      stepChosen: stepMoves.filter((_, i) => chosenSet.has(i)).map((m) => ({ ...m })),
-      stepRemaining: stepMoves.filter((_, i) => !chosenSet.has(i)).map((m) => ({ ...m })),
-    };
-  }
-  // The first step can be reserved by lot while the next one still has the original line without a lot.
-  const needed = chosenLines.map((m) => ({ key: lineKey(m), lot: m.lot_name || '', qty: Number(m.qty) || 0 }));
-  const taken = stepMoves.map(() => 0);
-  for (const sameLot of [true, false]) {
-    for (const want of needed) {
-      for (const [i, m] of stepMoves.entries()) {
-        const free = (Number(m.qty) || 0) - taken[i];
-        if (want.qty <= 1e-8 || free <= 1e-8 || lineKey(m) !== want.key) continue;
-        if (sameLot ? (m.lot_name || '') !== want.lot : m.lot_name) continue;
-        const part = Math.min(free, want.qty);
-        taken[i] += part;
-        want.qty -= part;
-      }
-    }
-  }
-  return {
-    stepChosen: stepMoves.flatMap((m, i) => (taken[i] > 1e-8 ? [{ ...m, qty: taken[i] }] : [])),
-    stepRemaining: stepMoves.flatMap((m, i) => ((Number(m.qty) || 0) - taken[i] > 1e-8 ? [{ ...m, qty: (Number(m.qty) || 0) - taken[i] }] : [])),
-  };
-}
-
 /** Move `chosenIndices` of `picking.move_ids` to a new ready transfer (no origin, no backorder_id), splitting any waiting route chain. */
 function splitPickingLines(db, picking, chosenIndices) {
   const moves = picking.move_ids ?? [];
   const chosenSet = new Set(chosenIndices);
   const chosenLines = moves.filter((_, i) => chosenSet.has(i)).map((m) => ({ ...m }));
   const remainingLines = moves.filter((_, i) => !chosenSet.has(i)).map((m) => ({ ...m }));
-  const suffix = waitingSuccessors(db, picking.id);
   const typeId = picking.picking_type_id ?? resolvePickingTypeId(db, picking) ?? null;
 
   const created = withSuppressAutoBatch(() => create(db, 'stock.picking', {
@@ -114,37 +69,8 @@ function splitPickingLines(db, picking, chosenIndices) {
     move_ids: chosenLines,
   }));
 
-  let nextDb = write(created.db, 'stock.picking', picking.id, { move_ids: remainingLines });
-  let prevId = created.id;
-  for (const step of suffix) {
-    const { stepChosen, stepRemaining } = splitSuccessorMoves(step.move_ids ?? [], moves, chosenIndices, chosenLines);
-    nextDb = write(nextDb, 'stock.picking', step.id, { move_ids: stepRemaining });
-    const stepRes = withSuppressAutoBatch(() => create(nextDb, 'stock.picking', {
-      company_id: step.company_id ?? picking.company_id ?? 1,
-      picking_type: step.picking_type,
-      picking_type_id: step.picking_type_id ?? resolvePickingTypeId(nextDb, step) ?? null,
-      partner_id: step.partner_id ?? picking.partner_id ?? null,
-      location_id: step.location_id ?? null,
-      location_dest_id: step.location_dest_id ?? null,
-      scheduled_date: step.scheduled_date ?? picking.scheduled_date ?? today(),
-      ...(step.manual_scheduled_date ? { manual_scheduled_date: step.manual_scheduled_date } : {}),
-      origin: '',
-      backorder_id: null,
-      return_of: step.return_of ?? null,
-      sale_id: step.sale_id ?? picking.sale_id ?? null,
-      purchase_id: step.purchase_id ?? picking.purchase_id ?? null,
-      ...(step.repair_id != null ? { repair_id: step.repair_id } : {}),
-      carrier_id: step.carrier_id ?? picking.carrier_id ?? null,
-      ...(step.warehouse_id != null ? { warehouse_id: step.warehouse_id } : {}),
-      ...(step.warehouse_route ? { warehouse_route: true } : {}),
-      move_orig_picking_id: prevId,
-      state: 'waiting',
-      move_ids: stepChosen,
-    }));
-    nextDb = stepRes.db;
-    prevId = stepRes.id;
-  }
-  return { db: nextDb, pickingId: created.id };
+  const nextDb = write(created.db, 'stock.picking', picking.id, { move_ids: remainingLines });
+  return { db: withSuppressAutoBatch(() => splitNextSteps(nextDb, picking.id, created.id, chosenLines)), pickingId: created.id };
 }
 
 /** Remove `pickingId` from its open normal batch, cancelling the batch if it was automatic and left empty. */

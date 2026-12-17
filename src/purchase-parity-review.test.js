@@ -65,7 +65,9 @@ test('an order whose goods arrived cannot be reopened before they are returned',
     assert.throws(() => sync(received, forged, ADMIN), /Return the received goods/);
   }
   const returning = transfer(received, pickings(received)[0].id, 'Return');
-  const returned = transfer(returning, pickings(returning).find((p) => p.return_of).id, 'Validate');
+  const retId = pickings(returning).find((p) => p.return_of).id;
+  const ready = transfer(transfer(returning, retId, 'Return All'), retId, 'Mark as Todo');
+  const returned = transfer(ready, retId, 'Validate');
   assert.equal(order(sync(received, run(returned, po, 'Cancel'), ADMIN), po).state, 'cancel');
 });
 
@@ -79,7 +81,8 @@ test('a two-step receipt returned to the vendor frees its order, a partly return
   const returnQty = (qty) => {
     const next = transfer(db, transfersOf(db, po).find((p) => p.picking_type === 'incoming').id, 'Return');
     const back = transfersOf(next, po).find((p) => p.return_of);
-    return transfer(write(next, 'stock.picking', back.id, { location_id: wh.lot_stock_id, move_ids: back.move_ids.map((m) => ({ ...m, qty, quantity: qty })) }), back.id, 'Validate');
+    const ready = transfer(transfer(next, back.id, 'Return All'), back.id, 'Mark as Todo');
+    return transfer(write(ready, 'stock.picking', back.id, { location_id: wh.lot_stock_id, move_ids: read(ready, 'stock.picking', back.id).move_ids.map((m) => ({ ...m, qty, quantity: qty })) }), back.id, 'Validate');
   };
   const reopened = (next) => patch(next, 'purchase.order', po, { state: 'cancel', order_line: order(next, po).order_line.map((l) => ({ ...l, qty_delivered: 0 })) });
   assert.throws(() => sync(returnQty(4), reopened(returnQty(4)), ADMIN), /Return the received goods/);
