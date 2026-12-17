@@ -1,6 +1,6 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
-import { pad, today } from './common.js';
+import { isFieldEdited, pad, today } from './common.js';
 import { stockUomId, unitsCompatible } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
@@ -26,7 +26,7 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
-import { effectiveResupplyRoute, orderpointResupplyError, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { defaultOrderpointRoute, effectiveResupplyRoute, orderpointResupplyError, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings, orderWithNotice } from './orderpoint-auto.js';
 import {
   computeSnoozeInfo,
@@ -367,40 +367,40 @@ export const orderpointModels = {
     onRead: (r, db) => (
       effectiveBasedOn(r.min_max_based_on) !== 'custom' ? { ...r, daily_demand: computeDailyDemand(db, r) } : r
     ),
-    onchange: (r, key, db) => {
+    onchange: (r, key, db, context) => {
+      const keepRoute = isFieldEdited('route_id', context);
       if (key === 'product_id' && r.product_id) {
         const p = read(db, 'product', r.product_id);
-        const bom = search(db, 'mrp.bom').find((b) => b.product_id === r.product_id);
-        const route = p?.route === 'mto_make' || bom ? 'manufacture' : 'buy';
+        const route = keepRoute ? r.route_id : defaultOrderpointRoute(db, r, p);
         const nextRec = { ...r, route_id: route, supplier_id: null };
         return {
-          route_id: route,
+          ...(keepRoute ? {} : { route_id: route, ...(route !== 'resupply' ? { resupply_route_id: null } : {}) }),
           supplier_id: null,
           ...(effectiveBasedOn(r.min_max_based_on) !== 'custom' ? { daily_demand: computeDailyDemand(db, nextRec) } : {}),
         };
       }
-      if (key === 'route_id' && (!r.route_id || r.route_id === 'manufacture')) {
-        return { supplier_id: null, resupply_route_id: null };
+      if (key === 'route_id' && (!r.route_id || r.route_id === 'manufacture')) return { supplier_id: null, resupply_route_id: null };
+      if (key === 'route_id' && r.route_id === 'resupply') return { supplier_id: null };
+      if (key === 'route_id' && r.route_id === 'buy') return { resupply_route_id: null };
+      if (key === 'warehouse_id') {
+        const out = {};
+        if (r.resupply_route_id && read(db, 'stock.route', r.resupply_route_id)?.supplied_wh_id !== r.warehouse_id) out.resupply_route_id = null;
+        if (!r.id && r.product_id && !keepRoute) {
+          const route = defaultOrderpointRoute(db, r, read(db, 'product', r.product_id));
+          out.route_id = route;
+          if (route !== 'resupply') out.resupply_route_id = null;
+        }
+        if (effectiveBasedOn(r.min_max_based_on) !== 'custom') out.daily_demand = computeDailyDemand(db, { ...r, ...out });
+        return out;
       }
-      if (key === 'route_id' && r.route_id === 'resupply') {
-        return { supplier_id: null };
-      }
-      if (key === 'route_id' && r.route_id === 'buy') {
-        return { resupply_route_id: null };
-      }
-      if (key === 'warehouse_id' && r.resupply_route_id && read(db, 'stock.route', r.resupply_route_id)?.supplied_wh_id !== r.warehouse_id) {
-        return { resupply_route_id: null };
-      }
-      if (key === 'trigger' && r.trigger === 'auto') {
-        return { qty_to_order_manual: null };
-      }
+      if (key === 'trigger' && r.trigger === 'auto') return { qty_to_order_manual: null };
       if (key === 'product_min_qty') {
         const min = Number(r.product_min_qty);
         if (Number.isFinite(min) && (r.product_max_qty == null || r.product_max_qty === '' || Number(r.product_max_qty) < min)) {
           return { product_max_qty: r.product_min_qty };
         }
       }
-      if (['min_max_based_on', 'min_max_based_on_factor', 'warehouse_id', 'location_id'].includes(key) && effectiveBasedOn(r.min_max_based_on) !== 'custom') {
+      if (['min_max_based_on', 'min_max_based_on_factor', 'location_id'].includes(key) && effectiveBasedOn(r.min_max_based_on) !== 'custom') {
         return { daily_demand: computeDailyDemand(db, r) };
       }
       return {};
@@ -465,6 +465,10 @@ export const orderpointModels = {
         next = write(next, 'purchase.order', po.id, {
           order_line: po.order_line.map((l) => (l.orderpoint_id === deleted.id ? { ...l, orderpoint_id: null } : l)),
         });
+      }
+      for (const pk of db.records['stock.picking'] ?? []) {
+        if (pk.orderpoint_id !== deleted.id) continue;
+        next = write(next, 'stock.picking', pk.id, { orderpoint_id: null });
       }
       return next;
     },

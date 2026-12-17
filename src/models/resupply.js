@@ -77,9 +77,10 @@ export function syncWarehouseResupplyRoutes(db, wh, _before = null, sentRoutes =
       const supplied = read(next, 'stock.warehouse', r.supplied_wh_id);
       if (!supplied) continue;
       const desiredName = resupplyRouteName(supplied.name, wh.name);
+      const shouldBeActive = whActive && supplied.active !== false && (supplied.resupply_wh_ids ?? []).includes(wh.id);
       const patch = {};
       if (r.name !== desiredName) patch.name = desiredName;
-      if (!whActive && r.active !== false) patch.active = false;
+      if ((r.active !== false) !== shouldBeActive) patch.active = shouldBeActive;
       if (Object.keys(patch).length) next = write(next, 'stock.route', r.id, patch);
     }
   }

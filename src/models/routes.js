@@ -218,7 +218,7 @@ export function blanketCanServe(db, requisitionId, productId, qty, { uomId = nul
  * Reordering rules: order active auto-triggered rules whose forecast quantity
  * falls below the rule's minimum, bringing forecast up to the maximum.
  */
-export function replenish(db, at = today()) {
+export function replenish(db, at = today(), tolerant = (step) => step) {
   const orderpoints = search(db, 'stock.warehouse.orderpoint').filter(
     (op) => op.active !== false && op.trigger === 'auto' && (!op.snoozed_until || op.snoozed_until <= at),
   );
@@ -228,7 +228,10 @@ export function replenish(db, at = today()) {
   );
   if (!toOrder.length) return db;
 
-  return orderOrderpoints(db, toOrder.map((op) => op.id), at);
+  const orderOne = tolerant(function replenishOrderpoint(acc, id) {
+    return orderOrderpoints(acc, [id], at);
+  });
+  return toOrder.reduce((acc, op) => orderOne(acc, op.id), db);
 }
 
 /** Cost reclassification, difference and capitalization lines shared across periodic and perpetual landed costs. */

@@ -10,6 +10,7 @@ import {
   saveOrderpointInfo,
 } from '../models/orderpoint-info.js';
 import { write } from '../orm.js';
+import { chooseResupply } from '../models/orderpoint-resupply.js';
 import { models } from '../models/index.js';
 import { display, formatDate } from '../ui.jsx';
 
@@ -19,11 +20,10 @@ function LeadTimeline({ db, info, draft, onChangeMinMax }) {
   const opFields = models['stock.warehouse.orderpoint'].fields;
   return (
     <div>
-      {info.isManufacture
-        ? <Line label="Manufacturing Lead Time">+ {info.leadDays} {t('days')}</Line>
-        : <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
-      <Line label="Order Deadline">{formatDate(info.orderDeadline)}</Line>
-      {!info.isManufacture && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
+      {info.isManufacture && <Line label="Manufacturing Lead Time">+ {info.leadDays} {t('days')}</Line>}
+      {!info.isManufacture && !info.isResupply && <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
+      {!info.isResupply && <Line label="Order Deadline">{formatDate(info.orderDeadline)}</Line>}
+      {!info.isManufacture && !info.isResupply && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
       <Line label="Receipt Date">{formatDate(info.receiptDate)}</Line>
       <Line label="Time Horizon">+ {info.horizonDays} {t('days')}</Line>
       <Line label="Forecast at horizon date"><span dir="ltr">{display(db, opFields.qty_forecast, info.forecastAtHorizon, info.rule)}</span></Line>
@@ -153,6 +153,57 @@ function VendorsTab({ db, info, onSelectVendor }) {
   );
 }
 
+function WarehousesTab({ db, info, pending, onSelectWarehouse, onConfirmWarehouse }) {
+  const opFields = models['stock.warehouse.orderpoint'].fields;
+  return (
+    <div className="list-wrap">
+      {pending && (
+        <div className="alert alert-warning" role="alert">
+          <div>{t(pending.warning)}</div>
+          <div className="row">
+            {pending.free_qty > 0 && (
+              <button type="button" className="btn primary" onClick={() => onConfirmWarehouse(pending.route_id, true)}>
+                {t('Order available quantity')}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => onConfirmWarehouse(pending.route_id, false)}>
+              {t('Order full quantity')}
+            </button>
+          </div>
+        </div>
+      )}
+      <table className="list">
+        <thead>
+          <tr>
+            <th>{t('Warehouse')}</th>
+            <th>{t('Warehouse Location')}</th>
+            <th className="num">{t('Available Quantity')}</th>
+            <th className="num">{t('Lead Time')}</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {info.warehouses.map((w) => (
+            <tr key={w.route_id} className={w.selected ? 'bold' : ''}>
+              <td>{w.warehouse}</td>
+              <td>{w.location}</td>
+              <td className={['num', w.warning ? 'text-danger' : ''].filter(Boolean).join(' ')}>
+                {display(db, opFields.qty_to_order, w.free_qty, info.rule)}
+              </td>
+              <td className="num">{w.lead_days} {t('days')}</td>
+              <td>
+                <button type="button" className="btn sm" onClick={() => onSelectWarehouse(w)}>
+                  {t('Select')}
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 const initialDraft = (info) => ({
   min: info?.min ?? 0,
   max: info?.max ?? 0,
@@ -163,28 +214,47 @@ const initialDraft = (info) => ({
   frequency: info?.frequency ?? 0,
 });
 
-function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, onSelectVendor }) {
-  if (tab === 0 || info.isManufacture) {
+function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, pending, onSelectVendor, onSelectWarehouse, onConfirmWarehouse }) {
+  if (tab === 'vendors') return <VendorsTab db={db} info={info} onSelectVendor={onSelectVendor} />;
+  if (tab === 'warehouses') {
     return (
-      <div className="rep-info">
-        <LeadTimeline
-          db={db}
-          info={info}
-          draft={draft}
-          onChangeMinMax={(patch) => setDraft((prev) => applySuggestionChange({ ...prev, ...patch }, {}, { recalcDaysOnly: true }))}
-        />
-        <SuggestionPanel db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} at={at} />
-      </div>
+      <WarehousesTab
+        db={db}
+        info={info}
+        pending={pending}
+        onSelectWarehouse={onSelectWarehouse}
+        onConfirmWarehouse={onConfirmWarehouse}
+      />
     );
   }
-  return <VendorsTab db={db} info={info} onSelectVendor={onSelectVendor} />;
+  return (
+    <div className="rep-info">
+      <LeadTimeline
+        db={db}
+        info={info}
+        draft={draft}
+        onChangeMinMax={(patch) => setDraft((prev) => applySuggestionChange({ ...prev, ...patch }, {}, { recalcDaysOnly: true }))}
+      />
+      <SuggestionPanel db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} at={at} />
+    </div>
+  );
+}
+
+async function runQuiet(commit, fn, setError, onDone = null) {
+  setError(null);
+  try {
+    const res = await commit(fn(), { quiet: true });
+    if (res?.ok === false) setError(res.error);
+    else onDone?.();
+  } catch (e) { setError(t(e.message)); }
 }
 
 export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() }) {
   const initial = computeOrderpointInfo(db, ruleId, { at });
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useState('info');
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [pendingResupply, setPendingResupply] = useState(null);
   const [draft, setDraft] = useState(() => initialDraft(initial));
 
   useEffect(() => {
@@ -195,40 +265,36 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
 
   if (!initial) return null;
   const info = computeOrderpointInfo(db, ruleId, { at, draft }) ?? initial;
-
+  const showVendors = !info.isManufacture && !info.isResupply;
+  const showWarehouses = info.warehouses.length > 0;
+  const activeTab = (tab === 'vendors' && showVendors) || (tab === 'warehouses' && showWarehouses) ? tab : 'info';
+  const switchTab = (next) => { setPendingResupply(null); setTab(next); };
   const save = async () => {
     if (saving) return;
     setSaving(true);
-    setError(null);
-    try {
-      const res = await commit(saveOrderpointInfo(db, ruleId, draft), { quiet: true });
-      if (res?.ok === false) setError(res.error);
-      else onClose();
-    } catch (e) { setError(t(e.message)); }
-    finally { setSaving(false); }
+    try { await runQuiet(commit, () => saveOrderpointInfo(db, ruleId, draft), setError, onClose); } finally { setSaving(false); }
   };
-
-  const selectVendor = async (supplierId) => {
-    setError(null);
-    try {
-      const res = await commit(write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }), { quiet: true });
-      if (res?.ok === false) setError(res.error);
-    } catch (e) { setError(t(e.message)); }
-  };
+  const selectVendor = (supplierId) => runQuiet(commit, () => write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }), setError);
+  const confirmWarehouse = (routeId, available) => runQuiet(commit, () => chooseResupply(db, ruleId, routeId, { available }), setError, () => setPendingResupply(null));
+  const selectWarehouse = (w) => (w.warning ? setPendingResupply(w) : confirmWarehouse(w.route_id, false));
 
   return (
     <div className="wizard-backdrop" onClick={onClose}>
       <div className="wizard wizard-wide" role="dialog" aria-modal="true" aria-labelledby="rep-info-title" onClick={(e) => e.stopPropagation()}>
         <h2 id="rep-info-title">{t('Replenishment Information for {product} in {company}', { product: info.productName, company: info.companyName })}</h2>
         {error && <div className="alert" role="alert">{error}</div>}
-        {!info.isManufacture && (
+        {(showVendors || showWarehouses) && (
           <div className="tabs" role="tablist">
-            <button type="button" role="tab" aria-selected={tab === 0} onClick={() => setTab(0)}>{t('Information')}</button>
-            <button type="button" role="tab" aria-selected={tab === 1} onClick={() => setTab(1)}>{t('Vendors')}</button>
+            <button type="button" role="tab" aria-selected={activeTab === 'info'} onClick={() => switchTab('info')}>{t('Information')}</button>
+            {showVendors && <button type="button" role="tab" aria-selected={activeTab === 'vendors'} onClick={() => switchTab('vendors')}>{t('Vendors')}</button>}
+            {showWarehouses && <button type="button" role="tab" aria-selected={activeTab === 'warehouses'} onClick={() => switchTab('warehouses')}>{t('Warehouses')}</button>}
           </div>
         )}
         <div className="tab-panel">
-          <InfoBody db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} tab={tab} at={at} onSelectVendor={selectVendor} />
+          <InfoBody
+            db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} tab={activeTab} at={at}
+            pending={pendingResupply} onSelectVendor={selectVendor} onSelectWarehouse={selectWarehouse} onConfirmWarehouse={confirmWarehouse}
+          />
         </div>
         <div className="row">
           <button type="button" className="btn primary" disabled={saving} onClick={save}>{t('Save')}</button>

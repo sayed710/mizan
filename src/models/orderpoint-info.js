@@ -4,10 +4,10 @@ import { addDays, today } from './common.js';
 import {
   companyDaysToPurchase,
   computeQtyToOrder,
-  orderpointRoute,
   resolvedRulePlan,
 } from './orderpoint-forecast.js';
 import { computeDailyDemand, effectiveBasedOn } from './orderpoint-demand.js';
+import { effectiveResupplyRoute, resupplyOptions } from './orderpoint-resupply.js';
 import { usableSuppliers } from './routes.js';
 
 export function roundHalfUp(x) {
@@ -39,6 +39,18 @@ function vendorRows(db, op, prod, companyId, at) {
     }));
 }
 
+function warehouseRows(db, op, prod, at) {
+  const currentRouteId = op.route_id === 'resupply'
+    ? op.resupply_route_id
+    : effectiveResupplyRoute(db, op, prod)?.id ?? null;
+  return resupplyOptions(db, op, { at }).map((opt) => ({
+    ...opt,
+    warehouse: read(db, 'stock.warehouse', opt.warehouse_id)?.name ?? '',
+    location: read(db, 'stock.location', opt.location_id)?.name ?? '',
+    selected: opt.route_id === currentRouteId,
+  }));
+}
+
 function applyInfoDraft(op, draft) {
   if (!draft) return op;
   return {
@@ -59,11 +71,12 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
   const prod = read(db, 'product', eff.product_id);
   const companyId = eff.company_id ?? 1;
   const company = read(db, 'res.company', companyId);
-  const route = prod ? orderpointRoute(eff, prod) : eff.route_id;
-  const isManufacture = route === 'manufacture';
   const plan = resolvedRulePlan(db, eff, at);
-  const daysToPurchase = isManufacture ? 0 : companyDaysToPurchase(db, companyId);
-  const vendorLeadTime = isManufacture ? 0 : Number(plan.chosen?.seller?.delay ?? 0);
+  const isResupply = plan.route === 'resupply';
+  const isManufacture = !isResupply && plan.route === 'manufacture';
+  const noVendor = isManufacture || isResupply;
+  const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);
+  const vendorLeadTime = noVendor ? 0 : Number(plan.chosen?.seller?.delay ?? 0);
   const basedOn = effectiveBasedOn(eff.min_max_based_on);
   const factor = eff.min_max_based_on_factor == null || eff.min_max_based_on_factor === '' ? 100 : Number(eff.min_max_based_on_factor);
   const demand = computeDailyDemand(db, eff, at);
@@ -77,7 +90,8 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
     productName: prod?.name ?? '',
     companyName: company?.name ?? '',
     isManufacture,
-    route,
+    isResupply,
+    route: plan.route,
     daysToPurchase,
     orderDeadline: addDays(at, daysToPurchase),
     vendorLeadTime,
@@ -94,7 +108,8 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
     coverage: demand > 0 ? roundHalfUp(min / demand) : 0,
     frequency: demand > 0 ? roundHalfUp((max - min) / demand) : 0,
     uomName: read(db, 'uom.uom', prod?.uom_id)?.name ?? 'Units',
-    vendors: isManufacture ? [] : vendorRows(db, eff, prod, companyId, at),
+    vendors: noVendor ? [] : vendorRows(db, eff, prod, companyId, at),
+    warehouses: warehouseRows(db, eff, prod, at),
   };
 }
 

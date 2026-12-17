@@ -351,10 +351,9 @@ export function getQtyInProgress(db, op) {
   return total;
 }
 
-const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
-  const prod = read(db, 'product', op.product_id);
+const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'product', op.product_id), resupplyRoute = effectiveResupplyRoute(db, op, prod) } = {}) => {
   const companyId = op.company_id ?? 1;
-  const isResupply = op.route_id === 'resupply' || Boolean(effectiveResupplyRoute(db, op, prod));
+  const isResupply = op.route_id === 'resupply' || Boolean(resupplyRoute);
   const route = isResupply ? 'resupply' : (prod ? orderpointRoute(op, prod) : op.route_id);
   const noVendor = route === 'manufacture' || route === 'resupply';
   const horizonDays = companyHorizonDays(db, companyId);
@@ -390,15 +389,17 @@ const computeRulePlan = (db, op, at, { ignoreMin = false } = {}) => {
 };
 
 export const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
-  if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin });
+  const prod = read(db, 'product', op.product_id);
+  const resupplyRoute = effectiveResupplyRoute(db, op, prod);
+  if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin, prod, resupplyRoute });
   let perDb = PLAN_CACHE.get(db.records);
   if (!perDb) {
     perDb = new Map();
     PLAN_CACHE.set(db.records, perDb);
   }
-  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.resupply_route_id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
+  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.resupply_route_id ?? ''}|${resupplyRoute?.id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
   if (perDb.has(key)) return perDb.get(key);
-  const plan = computeRulePlan(db, op, at, { ignoreMin });
+  const plan = computeRulePlan(db, op, at, { ignoreMin, prod, resupplyRoute });
   perDb.set(key, plan);
   return plan;
 };

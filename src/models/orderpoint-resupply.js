@@ -1,5 +1,6 @@
 // Reordering rule inter-warehouse resupply resolution, ordering, and info-window options.
-import { read, write } from '../orm.js';
+import { read, search, write } from '../orm.js';
+import { today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
 import { computeQtyToOrder } from './orderpoint-forecast.js';
 import { quantReservationMap } from './picking.js';
@@ -42,6 +43,14 @@ export function effectiveResupplyRoute(db, op, prod) {
   if (!firstCatRouteId) return null;
   const cr = read(db, 'stock.route', firstCatRouteId);
   return isResupplyRouteFor(db, cr, op.warehouse_id) ? cr : null;
+}
+
+/** Default rule route: empty when product/category has a resupply route for `r.warehouse_id`, else manufacture/buy. */
+export function defaultOrderpointRoute(db, r, prod) {
+  if (!prod) return r?.route_id ?? 'buy';
+  if (effectiveResupplyRoute(db, { ...r, route_id: null }, prod)) return null;
+  const bom = search(db, 'mrp.bom').find((b) => b.product_id === prod.id);
+  return prod.route === 'mto_make' || bom ? 'manufacture' : 'buy';
 }
 
 /** Validate `op.resupply_route_id` against warehouse ownership and active status on change. */
@@ -93,14 +102,14 @@ export function supplierFreeQty(db, op, supplier, prod) {
 const formatQty = (n) => (Number.isInteger(Number(n)) ? Number(n).toFixed(1) : String(Math.round(Number(n) * 1e6) / 1e6));
 
 /** Resupply options for the orderpoint info window across active warehouse routes on the product or its category. */
-export function resupplyOptions(db, orderpoint) {
+export function resupplyOptions(db, orderpoint, { at = today() } = {}) {
   const op = typeof orderpoint === 'number' ? read(db, 'stock.warehouse.orderpoint', orderpoint) : orderpoint;
   const prod = op?.product_id ? read(db, 'product', op.product_id) : null;
   if (!op || !prod || !op.warehouse_id) return [];
   const routeIds = [...new Set([prod.route_id, ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
   const toOrder = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
     ? Number(op.qty_to_order_manual)
-    : computeQtyToOrder(db, op);
+    : computeQtyToOrder(db, op, at);
   const uomName = (prod.uom_id ? read(db, 'uom.uom', prod.uom_id)?.name : uomForLegacy(db, prod.uom || 'unit')?.name) ?? 'Units';
   return routeIds.flatMap((id) => {
     const route = read(db, 'stock.route', id);
