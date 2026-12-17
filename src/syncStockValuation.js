@@ -4,9 +4,11 @@ import { addDays, today } from './models/common.js';
 import { purchaseLineId } from './models/purchase-links.js';
 import { cleanRecord } from './validate.js';
 import { COSTING_KEYS } from './models/valuation-changes.js';
+import { COST_CHANGE_KEYS } from './models/valuation.js';
 import { appliedCounts, isCountAdjustment, replayCount } from './syncStockCounts.js';
 import { isScrapLayer, replayScrap, validatedScraps } from './syncStockScraps.js';
 import { landedOutcome, replayLandedCost, validatedLandedCosts } from './syncLandedCosts.js';
+import { replayValueAdjustment, valueAdjustments } from './syncValuationAdjustments.js';
 import { costingEdits, editPosition, newLayersByProduct, replayCostingEdit } from './syncCostingEdits.js';
 
 const MISMATCH = 'Stock valuation of transfer {1} does not match the server computation';
@@ -46,7 +48,7 @@ function entryOf(db, moveId, full) {
 
 /** One valuation layer without record ids (a count or a scrap creates its own transfer), with the entry it posted. */
 const layerOutcome = (db, layer, full) => [layer.kind === 'adjustment' || isScrapLayer(db, layer) ? null : layer.picking_id ?? null, layer.product_id, lotKey(db, layer), layer.kind ?? null, Boolean(layer.opening), layer.date, layer.company_id ?? 1,
-  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...remaining(layer), entryOf(db, layer.move_id, full)];
+  round(layer.quantity, 4), round(layer.value, 2), layer.switched_qty ?? null, layer.switched_value ?? null, ...COST_CHANGE_KEYS.map((key) => (typeof layer[key] === 'number' ? round(layer[key], 6) : layer[key] ?? null)), ...remaining(layer), entryOf(db, layer.move_id, full)];
 
 /**
  * Everything the validated transfers and costing edits changed in valuation, compared without record ids (the client
@@ -76,7 +78,7 @@ function valuationOutcome(db, base, scope) {
 }
 
 /** Whether a new layer belongs to the operations the server repeats. */
-const inScope = (db, layer, { pickings, products, costed, counted, scrapped, landed }) => (layer.kind === 'landed' ? landed.size > 0 && products.has(layer.product_id) : pickings.has(layer.picking_id)) || (layer.opening && products.has(layer.product_id))
+const inScope = (db, layer, { pickings, products, costed, counted, scrapped, landed, adjusted }) => (layer.kind === 'landed' ? (layer.value_adjustment ? adjusted.has(layer.product_id) : landed.size > 0 && products.has(layer.product_id)) : pickings.has(layer.picking_id)) || (layer.opening && products.has(layer.product_id))
   || (layer.kind === 'revaluation' && costed.has(layer.product_id))
   || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id))
   || (scrapped.has(layer.product_id) && isScrapLayer(db, layer));
@@ -218,6 +220,7 @@ function replayAll(start, original, staged, { pickings, edits, bills, layers }, 
     for (const { edit } of due) {
       if (edit.count) db = replayCount(db, edit);
       else if (edit.landed) db = replayLandedCost(db, edit, staged);
+      else if (edit.adjusted) db = replayValueAdjustment(db, edit, staged);
       else db = edit.scrap ? replayScrap(db, edit, staged) : replayCostingEdit(db, edit, edit.layer?.date ?? today(), staged);
     }
   };
@@ -254,26 +257,27 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const verified = new Set();
   const layers = [...layersOf.values()].flat();
   const landedCosts = validatedLandedCosts(original, staged, changed, layers);
-  const moved = new Set([...costed, ...landedCosts.flatMap((item) => [...item.products]), ...done.flatMap((rec) => (rec.move_ids ?? []).map((line) => line.product_id))]);
+  const valueEdits = valueAdjustments(layers);
+  const moved = new Set([...costed, ...valueEdits.flatMap((item) => item.products), ...landedCosts.flatMap((item) => [...item.products]), ...done.flatMap((rec) => (rec.move_ids ?? []).map((line) => line.product_id))]);
   const repeated = ({ layer }) => moved.has(layer.product_id) || (!postsEntries && layer.move_id);
   const counts = appliedCounts(original, staged, changed, layers).filter(repeated);
   const scraps = validatedScraps(original, changed, layers).filter(repeated);
-  if (!done.length && !costed.size && !landedCosts.length && !counts.length && !scraps.length) return { error: null, verified };
+  if (!done.length && !costed.size && !landedCosts.length && !valueEdits.length && !counts.length && !scraps.length) return { error: null, verified };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
   const mismatch = pickings.length ? MISMATCH.replace('{1}', name(pickings[0])) : COST_MISMATCH.replace('{1}', name(read(staged, 'product', [...costed][0] ?? [...counts, ...scraps][0]?.layer.product_id ?? [...moved][0])));
   const late = pickings.find((rec) => rec.date_done && !nearToday(rec.date_done));
   if (late) return { error: MISMATCH.replace('{1}', name(late)), verified };
-  if ([...edits, ...scraps].some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
+  if ([...edits, ...scraps, ...valueEdits].some((edit) => edit.layer && !nearToday(edit.layer.date))) return { error: mismatch, verified };
   const ids = new Set(pickings.map((rec) => rec.id));
   const counted = new Set(counts.map(({ layer }) => layer.product_id));
   const scrapped = new Set(scraps.map(({ layer }) => layer.product_id));
-  const scope = { fullEntries: !postsEntries, pickings: ids, costed, counted, scrapped, landed: new Set(landedCosts.map(({ landed }) => landed.id)), products: new Set([...moved, ...counted, ...scrapped]) };
+  const scope = { fullEntries: !postsEntries, pickings: ids, costed, counted, scrapped, landed: new Set(landedCosts.map(({ landed }) => landed.id)), adjusted: new Set(valueEdits.flatMap((item) => item.products)), products: new Set([...moved, ...counted, ...scrapped]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
   const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);
   const replays = ([...edits, ...landedCosts].some((edit) => !edit.layer) && pickings.length ? [false, true] : [false])
-    .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps, ...landedCosts], bills, layers }, placedLate));
+    .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps, ...landedCosts, ...valueEdits], bills, layers }, placedLate));
   if (!replays.some((replay) => replay && valuationOutcome(replay, original, scope) === expected)) {
     const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };

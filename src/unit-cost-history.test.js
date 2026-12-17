@@ -20,7 +20,7 @@ test('unitCostHistory returns rows oldest first with running totals matching sto
 
   const rows = unitCostHistory(db, id, { companyId: 1 });
   assert.equal(rows.length, 4);
-  assert.deepEqual(rows.map((r) => r.reference), ['WH/IN/0001', 'WH/IN/0002', 'WH/OUT/0001', 'Stock revaluation']);
+  assert.deepEqual(rows.map((r) => r.reference), ['WH/IN/0001', 'WH/IN/0002', 'WH/OUT/0001', 'Cost update from 15 to 18']);
   assert.deepEqual(rows.map((r) => [r.addedQty, r.addedValue, r.totalQty, r.totalValue, r.unitCost]), [
     [10, 100, 10, 100, 10],
     [10, 200, 20, 300, 15],
