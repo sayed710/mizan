@@ -1,6 +1,8 @@
 import { analyticPlanField } from '../analytic_distribution.js';
 import { useMoveUpload, UploadButton } from './MoveUpload.jsx';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { refreshReplenishment } from '../models/orderpoint-auto.js';
+import { ReplenishmentInfo } from './ReplenishmentInfo.jsx';
 import { canWriteModel, models, readOnlyForApps, viewsOf, writableModelsForApps } from '../models/index.js';
 import { applyFilters, matches, read, search as searchRecords, unlink } from '../orm.js';
 import { PagerButtons, readOptionalCols, SimulatedNote, triggerFileDownload } from '../ui.jsx';
@@ -116,6 +118,7 @@ export function ActionView({ leaf, base, params }) {
   const [selected, setSelected] = useState(() => new Set());
   const [selectedImportJournalId, setSelectedImportJournalId] = useState('');
   const [wizard, setWizard] = useState(null);
+  const [infoRuleId, setInfoRuleId] = useState(null);
   const [batchReport, setBatchReport] = useState(null);
   const [error, setError] = useState(null);
   const [isPrinting, setIsPrinting] = useState(false);
@@ -172,6 +175,23 @@ export function ActionView({ leaf, base, params }) {
   const canWrite = canWriteModel(user, model, { server: isServer() }) && !def.readonly;
   const canCreate = canWrite && (!isServer() || !user || user.isAdmin || !user.apps?.length
     || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
+  const replenishDone = useRef(null);
+  const canAutoReplenish = leaf.key === 'replenishment' && canCreate && !def.noDelete;
+  useEffect(() => {
+    if (!canAutoReplenish) return;
+    const runKey = `${leaf.key}:${companyScope}`;
+    if (replenishDone.current === runKey) return;
+    replenishDone.current = runKey;
+    const current = getDb();
+    const next = refreshReplenishment(current);
+    if (next === current) return;
+    Promise.resolve(commit(next, { quiet: true })).then((res) => {
+      const duplicateErr = t('A reordering rule already exists for this product and location');
+      if (res?.ok === false && res.error && res.error !== duplicateErr) {
+        setError(res.error);
+      }
+    });
+  }, [canAutoReplenish, leaf.key, companyScope]);
   const newHref = canCreate ? `${base}/new?view=${view}${relQ}${filterQ}` : null;
   const canUpload = Boolean(uploadType && view === 'list' && newHref && !ambiguousJournalRel);
   const defaults = { ...leaf.defaults, ...(search.rel && models[model].fields[search.rel.field] ? { [search.rel.field]: search.rel.id } : {}) };
@@ -210,11 +230,16 @@ export function ActionView({ leaf, base, params }) {
       <PagerButtons prevLabel={t('Previous page')} nextLabel={t('Next page')} prevDisabled={win.prev == null} nextDisabled={win.next == null} onPrev={() => goTo(win.prev)} onNext={() => goTo(win.next)} />
     </span>
   );
+  const selectedRecords = records.filter((r) => selected.has(r.id));
   const listActions = (leaf?.listActions ?? def.listActions ?? [])
-    .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)));
+    .filter((a) => (!a.admin || !isServer() || user?.isAdmin) && (!a.app || appOpen(db, user, a.app)) && (!a.when || a.when(db, user)) && (!a.whenSelected || a.whenSelected(selectedRecords)));
   const applyActionResult = (res) => {
     if (res?.downloads) triggerFileDownload(res.downloads);
     else if (res?.download) triggerFileDownload(res.download);
+    if (res?.infoRuleId != null) {
+      setInfoRuleId(res.infoRuleId);
+      return;
+    }
     if (res?.go) {
       if (res.db) commit(res.db);
       setSelected(new Set());
@@ -351,10 +376,6 @@ export function ActionView({ leaf, base, params }) {
             if (name && users.length !== 1) throw new Error(t(users.length ? 'Enter a unique counter name' : 'Select an existing counter'));
             const user = users[0] ?? null;
             options = { date, user_id: user?.id ?? null };
-          } else if (action.label === 'Snooze') {
-            const duration = prompt(t('Snooze for (1 day, 1 week, 1 month, or YYYY-MM-DD)'), '1 day');
-            if (duration == null) return;
-            options = duration;
           }
           const res = action.run(getDb(), ids, options, { defaults: leaf?.defaults ?? {}, user });
           if (res && typeof res.then === 'function') {
@@ -453,6 +474,7 @@ export function ActionView({ leaf, base, params }) {
         columns={visibleListColumns(def, db, readOptionalCols(leaf.key ? `mizan-list-cols:${leaf.key}` : `mizan-list-cols:${model}`), { list: listCols, optionalList, listFields }).cols}
         labels={listLabels} listFields={listFields} title={leaf.label || def.label || model} onClose={() => setExporting(false)} />}
       {wizard && <Wizard db={db} spec={wizard.spec} error={wizard.error} onConfirm={confirmWizard} onCancel={() => setWizard(null)} />}
+      {infoRuleId != null && <ReplenishmentInfo db={db} ruleId={infoRuleId} commit={commit} onClose={() => setInfoRuleId(null)} />}
       {batchReport && <FollowUpBatchResultModal report={batchReport} onClose={() => setBatchReport(null)} />}
     </main>
   );

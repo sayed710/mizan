@@ -198,22 +198,45 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
           && Object.keys(r.code_by_company ?? {}).length > 0
           && r.placeholder_code
           && r.placeholder_code !== r.code;
+        const rowWarnings = colIdx === 0 ? (def.listWarnings?.(r, db) ?? []) : [];
         const text = editable || isTags ? null : display(db, field, cellVal, r);
         const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);
         const showAvatar = !editable && !isTags && Boolean(field.avatar) && Boolean(text);
-        // Odoo's relative-date widget shows a past date in red.
-        const pastDue = field.widget === 'remaining_days' && text && r[f] && r[f] < today();
+        // Odoo's relative-date and deadline columns show past dates in red.
+        const pastDue = (field.widget === 'remaining_days' || field.dangerPast) && text && cellVal && cellVal < today();
         const indentStyle = colIdx === 0 && hierarchyDepth > 0 ? { paddingInlineStart: `${8 + hierarchyDepth * 20}px` } : undefined;
+        const undoControl = field.undo && field.undoWhen?.(r) ? (
+          <button
+            type="button"
+            className="btn sm"
+            aria-label={t(field.undoLabel)}
+            title={t(field.undoLabel)}
+            onClick={() => { try { commit(field.undo(getDb(), r)); } catch (e) { alert(t(e.message)); } }}
+          >
+            ✕
+          </button>
+        ) : null;
         return (
           <td key={f} className={[isNumeric(field) ? 'num' : '', field.bold ? 'bold' : '', pastDue ? 'text-danger' : ''].filter(Boolean).join(' ')}
             style={indentStyle}
             onClick={editable ? (e) => e.stopPropagation() : undefined}>
-            {hiddenByRule ? null : editable ? <FieldInput db={db} field={field} value={r[f]} label={colLabel(fields, f, listLabels)}
-              onChange={(value) => { try { commit(write(getDb(), model, r.id, { [f]: value })); } catch (e) { alert(t(e.message)); } }} />
+            {hiddenByRule ? null : editable ? (undoControl ? (
+              <span className="row" style={{ flexWrap: 'nowrap', alignItems: 'center' }}>
+                <FieldInput db={db} field={field} value={r[f]} label={colLabel(fields, f, listLabels)}
+                  onChange={(value) => { try { commit(write(getDb(), model, r.id, { [f]: value })); } catch (e) { alert(t(e.message)); } }} />
+                {undoControl}
+              </span>
+            ) : <FieldInput db={db} field={field} value={r[f]} label={colLabel(fields, f, listLabels)}
+              onChange={(value) => { try { commit(write(getDb(), model, r.id, { [f]: value })); } catch (e) { alert(t(e.message)); } }} />)
               : isTags ? (<span className="many2many-tags">{(Array.isArray(cellVal) ? cellVal : []).map((id) => { const target = read(db, field.relation, Number(id)); return target ? <Tag key={target.id} name={target.display_name ?? target.name} /> : null; })}</span>)
               : showAvatar ? <span className="list-avatar-cell"><Avatar name={r.name || text} size={24} /><span>{text}</span></span>
               : showPlaceholderCode ? <span className="muted" style={{ opacity: 0.6 }}>{r.placeholder_code}</span>
               : badge && text ? <span className={badge}>{text}</span> : text}
+            {rowWarnings.map((w, i) => (
+              <div key={w.key ?? i} style={{ marginTop: 4 }}>
+                <span className="badge badge-warning" role="note" title={t(w.message)}>⚠ {t(w.message)}</span>
+              </div>
+            ))}
           </td>
         );
       })}

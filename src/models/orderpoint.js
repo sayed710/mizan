@@ -1,6 +1,6 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
-import { addDays, pad, today } from './common.js';
+import { today } from './common.js';
 import { stockUomId, unitsCompatible } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
@@ -11,6 +11,7 @@ import {
   computeLeadHorizonDate,
   computeOrderpointVendorId,
   computeQtyToOrder,
+  effectiveSupplierForRule,
   getForecast,
   getForecastAtHorizon,
   getOnHand,
@@ -26,6 +27,15 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
+import { deleteUnusedAutoOrderpoints, hasManualQty } from './orderpoint-auto.js';
+import {
+  computeSnoozeInfo,
+  guardSnoozeOrderpoint,
+  isSnoozed,
+  snoozeOrderpoint,
+  snoozeWizardSpec,
+  unsnoozeOrderpoint,
+} from './orderpoint-snooze.js';
 
 export {
   childLocationIds,
@@ -43,6 +53,9 @@ export {
   qtyToOrderMax,
   computeDailyDemand,
   computeMinMaxFromDemand,
+  snoozeOrderpoint,
+  unsnoozeOrderpoint,
+  hasManualQty,
 };
 
 function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
@@ -50,7 +63,7 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
   for (const id of ids) {
     const op = read(next, 'stock.warehouse.orderpoint', id);
     if (!op || op.active === false) continue;
-    const manual = !toMax && op.qty_to_order_manual != null && op.qty_to_order_manual !== '';
+    const manual = !toMax && hasManualQty(op);
     const qty = toMax
       ? qtyToOrderMax(next, op, at)
       : manual
@@ -81,35 +94,54 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
       next = write(next, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: null });
     }
   }
-  return next;
+  return deleteUnusedAutoOrderpoints(next, ids, at);
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
 export const orderOrderpoints = (db, ids, at = today()) => executeOrderpoints(db, ids, { at });
 
 /** Order up to Max - (forecast at horizon + in progress) rounded to Multiple even when above min. */
-export const orderToMax = (db, ids) => executeOrderpoints(db, ids, { toMax: true });
+export const orderToMax = (db, ids, at = today()) => executeOrderpoints(db, ids, { toMax: true, at });
 
-/** Snooze orderpoints until a specific duration or date. */
-export function snoozeOrderpoint(db, ids, duration = '1_day', at = today()) {
-  let until;
-  if (duration === '1_day' || duration === '1 day' || duration === 1) {
-    until = addDays(at, 1);
-  } else if (duration === '1_week' || duration === '1 week' || duration === 7) {
-    until = addDays(at, 7);
-  } else if (duration === '1_month' || duration === '1 month' || duration === 30) {
-    until = addDays(at, 30);
-  } else if (typeof duration === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(duration)) {
-    until = duration;
-  } else {
-    until = addDays(at, 1);
-  }
-  return ids.reduce((d, id) => write(d, 'stock.warehouse.orderpoint', id, { snoozed_until: until }), db);
+/** Clear manually typed quantities on orderpoints. */
+export const removeManualQty = (db, ids) => ids.reduce(
+  (d, id) => write(d, 'stock.warehouse.orderpoint', id, { qty_to_order_manual: null }),
+  db,
+);
+
+/** Switch manual orderpoints to auto, clear snooze and manual qty override, and order them. */
+export function automateOrderpoint(db, ids, at = today()) {
+  const next = ids.reduce(
+    (d, id) => write(d, 'stock.warehouse.orderpoint', id, {
+      snoozed_until: null,
+      snooze_reason: '',
+      trigger: 'auto',
+      qty_to_order_manual: null,
+    }),
+    db,
+  );
+  return orderOrderpoints(next, ids, at);
 }
 
-/** Switch manual orderpoints to auto and clear any manual quantity override. */
-export function automateOrderpoint(db, ids) {
-  return ids.reduce((d, id) => write(d, 'stock.warehouse.orderpoint', id, { trigger: 'auto', qty_to_order_manual: null }), db);
+/** Row warnings shown in the replenishment list. */
+export function orderpointWarnings(r, db, at = today()) {
+  const prod = read(db, 'product', r.product_id);
+  if (!prod) return [];
+  const warnings = [];
+  const companyId = r.company_id ?? 1;
+  const route = orderpointRoute(r, prod);
+  const toOrder = hasManualQty(r) ? Number(r.qty_to_order_manual) : computeQtyToOrder(db, r, at);
+  const hasWay = route === 'manufacture'
+    ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
+    : Boolean(r.supplier_id) || Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
+  if (!hasWay) {
+    warnings.push({ key: 'missing_way', message: 'Your product is missing a way to be replenished (Route, Vendor, Bill of Materials).' });
+  }
+  const max = Number(r.product_max_qty ?? 0);
+  if (toOrder !== 0 && max >= 0 && getForecast(db, r) + toOrder > max) {
+    warnings.push({ key: 'excessive_stock', message: 'Due to receipts scheduled in the future, you might end up with excessive stock. Check the Forecast Report before reordering.' });
+  }
+  return warnings;
 }
 
 /** Ensure an orderpoint exists for a product with legacy reorder_min/max on the main warehouse stock location. */
@@ -247,6 +279,21 @@ export const orderpointModels = {
       },
       active: { type: 'boolean', label: 'Active' },
       snoozed_until: { type: 'date', label: 'Snoozed Until' },
+      snooze_reason: { type: 'char', label: 'Snooze Reason' },
+      snooze_info: {
+        type: 'char',
+        label: 'Snooze Info',
+        readonly: true,
+        compute: (r) => computeSnoozeInfo(r),
+      },
+      auto_created: { type: 'boolean', label: 'Created by Replenishment', readonly: true },
+      product_categ_id: {
+        type: 'many2one',
+        relation: 'product.category',
+        label: 'Category',
+        readonly: true,
+        compute: (r, db) => read(db, 'product', r.product_id)?.categ_id ?? null,
+      },
       lead_days: {
         type: 'integer',
         label: 'Lead Days',
@@ -265,6 +312,7 @@ export const orderpointModels = {
         label: 'Deadline',
         optional: 'show',
         readonly: true,
+        dangerPast: true,
         compute: (r, db) => computeDeadlineDate(db, r),
       },
       qty_in_progress: {
@@ -279,15 +327,19 @@ export const orderpointModels = {
         readonly: true,
         compute: (r, db) => computeQtyToOrder(db, r),
       },
-      qty_to_order_manual: { type: 'float', label: 'To Order (Manual)', optional: 'show' },
+      qty_to_order_manual: {
+        type: 'float',
+        label: 'To Order (Manual)',
+        optional: 'show',
+        undoLabel: 'Remove manual quantity',
+        undoWhen: (r) => hasManualQty(r),
+        undo: (db, r) => removeManualQty(db, [r.id]),
+      },
       qty_to_order: {
         type: 'float',
         label: 'To Order',
         readonly: true,
-        compute: (r, db) =>
-          r.qty_to_order_manual != null && r.qty_to_order_manual !== ''
-            ? Number(r.qty_to_order_manual)
-            : computeQtyToOrder(db, r),
+        compute: (r, db) => (hasManualQty(r) ? Number(r.qty_to_order_manual) : computeQtyToOrder(db, r)),
       },
       qty_on_hand: {
         type: 'float',
@@ -383,6 +435,14 @@ export const orderpointModels = {
           return 'Select a vendor pricelist for this product and company';
         }
       }
+      if (!before && r.auto_created && (r.trigger !== 'manual' || Number(r.product_min_qty) !== 0 || Number(r.product_max_qty) !== 0)) {
+        return 'Created by Replenishment is only allowed for manual rules with min and max equal to zero.';
+      }
+      if (before && !before.auto_created && r.auto_created) {
+        return 'Created by Replenishment cannot be enabled on an existing rule.';
+      }
+      const snoozeErr = guardSnoozeOrderpoint(before, r);
+      if (snoozeErr) return snoozeErr;
       const duplicate = (db.records['stock.warehouse.orderpoint'] ?? []).find(
         (op) =>
           op.id !== r.id
@@ -397,9 +457,20 @@ export const orderpointModels = {
       'product_id', 'location_id', 'qty_on_hand', 'qty_forecast', 'route_id', 'vendor_id', 'trigger', 'product_min_qty', 'product_max_qty',
       'replenishment_uom_id', 'lead_days', 'deadline_date', 'qty_to_order', 'qty_to_order_manual',
     ],
-    optionalList: ['warehouse_id', 'qty_in_progress', 'supplier_id'],
+    onUnlink: (db, deleted) => {
+      let next = db;
+      for (const po of db.records['purchase.order'] ?? []) {
+        if (!(po.order_line ?? []).some((l) => l.orderpoint_id === deleted.id)) continue;
+        next = write(next, 'purchase.order', po.id, {
+          order_line: po.order_line.map((l) => (l.orderpoint_id === deleted.id ? { ...l, orderpoint_id: null } : l)),
+        });
+      }
+      return next;
+    },
+    listWarnings: (r, db) => orderpointWarnings(r, db),
+    optionalList: ['warehouse_id', 'qty_in_progress', 'supplier_id', 'snooze_info'],
     editableList: ['qty_to_order_manual', 'product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'route_id', 'trigger'],
-    groupBys: ['warehouse_id', 'location_id', 'product_id', 'trigger'],
+    groupBys: ['warehouse_id', 'location_id', 'product_id', 'product_categ_id', 'trigger'],
     filters: [
       [
         { id: 'manual', label: 'Trigger: Manual', fn: (r) => r.trigger === 'manual' },
@@ -409,15 +480,12 @@ export const orderpointModels = {
         {
           id: 'to_reorder',
           label: 'To Reorder',
-          fn: (r) =>
-            r.qty_to_order_manual != null && r.qty_to_order_manual !== ''
-              ? Number(r.qty_to_order_manual) > 0
-              : r.qty_to_order_computed > 0 || r.qty_forecast < r.product_min_qty,
+          fn: (r) => (hasManualQty(r) ? Number(r.qty_to_order_manual) > 0 : r.qty_to_order_computed > 0 || r.qty_forecast < r.product_min_qty),
         },
       ],
       [
-        { id: 'snoozed', label: 'Snoozed', fn: (r) => Boolean(r.snoozed_until && r.snoozed_until > today()) },
-        { id: 'not_snoozed', label: 'Not Snoozed', fn: (r) => !r.snoozed_until || r.snoozed_until <= today() },
+        { id: 'snoozed', label: 'Snoozed', fn: (r) => isSnoozed(r) },
+        { id: 'not_snoozed', label: 'Not Snoozed', fn: (r) => !isSnoozed(r) },
       ],
     ],
     defaultFilters: ['not_snoozed'],
@@ -426,7 +494,27 @@ export const orderpointModels = {
       { label: 'Order To Max', run: (db, ids) => orderToMax(db, ids) },
       { label: 'Automate', run: (db, ids) => automateOrderpoint(db, ids) },
       { label: 'Compute Min/Max from Demand', run: (db, ids) => computeMinMaxFromDemand(db, ids) },
-      { label: 'Snooze', run: (db, ids, duration) => snoozeOrderpoint(db, ids, duration) },
+      {
+        label: 'Snooze',
+        requiresSelection: true,
+        whenSelected: (recs) => !recs.length || recs.some((r) => !isSnoozed(r)),
+        wizard: (db, ids) => snoozeWizardSpec(db, ids),
+        run: (db, ids, vals) => snoozeOrderpoint(db, ids, vals),
+      },
+      {
+        label: 'Unsnooze',
+        requiresSelection: true,
+        whenSelected: (recs) => recs.some((r) => isSnoozed(r)),
+        run: (db, ids) => unsnoozeOrderpoint(db, ids),
+      },
+      {
+        label: 'Replenishment Info',
+        requiresSelection: true,
+        run: (db, ids) => {
+          if (ids?.length !== 1) throw new Error('Select a single rule to view replenishment information.');
+          return { infoRuleId: ids[0] };
+        },
+      },
       {
         label: 'Forecast Report',
         run: (db, ids) => {
@@ -439,8 +527,8 @@ export const orderpointModels = {
       title: 'name',
       prepare: (r, db) => (effectiveBasedOn(r?.min_max_based_on) !== 'custom' && r?.product_id ? { ...r, daily_demand: computeDailyDemand(db, r) } : r),
       groups: [
-        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'supplier_id', 'vendor_id', 'trigger', 'active'],
-        ['product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'qty_to_order_manual', 'deadline_date', 'snoozed_until'],
+        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'supplier_id', 'vendor_id', 'trigger', 'active', 'auto_created'],
+        ['product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'qty_to_order_manual', 'deadline_date', 'snoozed_until', 'snooze_reason'],
         ['qty_on_hand', 'qty_forecast', 'qty_in_progress', 'qty_to_order_computed', 'qty_to_order', 'lead_days', 'lead_horizon_date'],
         ['min_max_based_on', 'min_max_based_on_factor', 'daily_demand'],
       ],
@@ -451,8 +539,19 @@ export const orderpointModels = {
         { label: 'Compute Min/Max from Demand', run: (db, r) => ({ db: computeMinMaxFromDemand(db, [r.id]) }) },
         {
           label: 'Snooze',
-          ask: [{ label: 'Snooze for (1 day, 1 week, 1 month, or YYYY-MM-DD)', default: () => '1 day' }],
-          run: (db, r, [duration]) => ({ db: snoozeOrderpoint(db, [r.id], duration || '1 day') }),
+          when: (r) => r?.id && r.trigger === 'manual' && !isSnoozed(r),
+          wizard: (db, r) => snoozeWizardSpec(db, [r.id]),
+          run: (db, r, vals) => ({ db: snoozeOrderpoint(db, [r.id], vals) }),
+        },
+        {
+          label: 'Unsnooze',
+          when: (r) => r?.id && r.trigger === 'manual' && isSnoozed(r),
+          run: (db, r) => ({ db: unsnoozeOrderpoint(db, [r.id]) }),
+        },
+        {
+          label: 'Replenishment Info',
+          when: (r) => Boolean(r?.id),
+          run: (db, r) => ({ db, infoRuleId: r.id }),
         },
         { label: 'Forecast Report', run: (db, r) => ({ db, go: `#/inventory/forecast?product_id=${r.product_id}` }) },
       ],
