@@ -181,14 +181,14 @@ test('Forecasted Report: priority, linked MTO purchase/production, late flag, le
   const saleDel = search(db, 'stock.picking').find((p) => p.sale_id === so.id);
   const extraName = read(db, 'stock.picking', extraReceipt.id).name;
   const report = forecastReport(db, prod.id, { asOf: '2026-12-16' });
-  // urgentDel has higher priority (1 > 0) so it runs first and takes 4 from Inventory On Hand
-  // saleDel (qty 6) takes remaining 1 from Inventory On Hand, then 5 from its linkedReceipt (late: 12-15 > 12-10)
+  // urgentDel has higher priority (1 > 0) so it runs first and takes 4 from Stock To Reserve
+  // saleDel (qty 6) takes remaining 1 from Stock To Reserve, then 5 from its linkedReceipt (late: 12-15 > 12-10)
   // leftover extraReceipt (5) and unused 1 of linkedReceipt appear as unused receipt lines (sorted by date)
   assert.deepEqual(
     report.lines.map((l) => [l.usedById, l.replenishment, l.qty, l.late]),
     [
-      [urgentDel.id, 'Inventory On Hand', 4, false],
-      [saleDel.id, 'Inventory On Hand', 1, false],
+      [urgentDel.id, 'Stock To Reserve', 4, false],
+      [saleDel.id, 'Stock To Reserve', 1, false],
       [saleDel.id, linkedReceipt.name, 5, true],
       [null, extraName, 5, false],
       [null, linkedReceipt.name, 1, false],

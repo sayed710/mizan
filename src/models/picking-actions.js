@@ -71,6 +71,19 @@ function settleBatches(before, db) {
 /** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
 const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
 
+/** A line without what its reservation put on it: the quantity, the lot and the packages, unless its done quantity was entered. */
+export function releasedLine(line) {
+  const { auto_qty: _part, ...kept } = line;
+  const { quantity: _held, ...released } = kept;
+  const l = autoQuantity(line) ? released : kept;
+  if ((l.quantity != null && l.quantity !== '') || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
+  const nextLine = { ...l };
+  if (nextLine.lot_name) nextLine.lot_name = '';
+  if ('package_id' in nextLine) nextLine.package_id = null;
+  if ('result_package_id' in nextLine) nextLine.result_package_id = null;
+  return nextLine;
+}
+
 /**
  * Odoo's do_unreserve: the reserved stock goes back to free stock and the transfer waits for availability again
  * ("Waiting"), until Check Availability reserves it anew. The lots it held are released with it, so the next reservation
@@ -81,18 +94,7 @@ export function unreservePicking(db, picking) {
   if (!r) throw new Error('Transfer not found');
   if (r.state === 'done') throw new Error("You cannot unreserve a stock move that has been set to 'Done'.");
   if (!holdsStock(r)) return db;
-  const picked = (l) => l.quantity != null && l.quantity !== '';
-  const move_ids = releasePlaces((r.move_ids ?? []).map((line) => {
-    const { auto_qty: _part, ...kept } = line;
-    const { quantity: _held, ...released } = kept;
-    const l = autoQuantity(line) ? released : kept;
-    if (picked(l) || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
-    const nextLine = { ...l };
-    if (nextLine.lot_name) nextLine.lot_name = '';
-    if ('package_id' in nextLine) nextLine.package_id = null;
-    if ('result_package_id' in nextLine) nextLine.result_package_id = null;
-    return nextLine;
-  }));
+  const move_ids = releasePlaces((r.move_ids ?? []).map(releasedLine));
   const next = write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
   return clearTransferPlannedLinks(next, r, move_ids);
 }

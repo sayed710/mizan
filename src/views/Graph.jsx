@@ -5,7 +5,7 @@ import { t } from '../i18n.js';
 import { money } from '../ui.jsx';
 
 // Categorical slots in fixed order (validated reference palette). Series 1 = single-series color.
-const SERIES = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#8a63d2', '#6b7280'];
+export const SERIES = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#8a63d2', '#6b7280'];
 const MAX_SLICES = SERIES.length - 1;
 
 export const measuresOf = (model) => [
