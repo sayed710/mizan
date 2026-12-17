@@ -11,6 +11,7 @@ import {
   computeLeadHorizonDate,
   computeOrderpointVendorId,
   computeQtyToOrder,
+  defaultRuleRoute,
   getForecast,
   getForecastAtHorizon,
   getOnHand,
@@ -164,7 +165,7 @@ export function syncProductOrderpoint(db, prod) {
   );
 
   const bom = search(next, 'mrp.bom').find((b) => b.product_id === prod.id);
-  const route = prod.route === 'mto_make' || bom ? 'manufacture' : 'buy';
+  const route = defaultRuleRoute(prod, Boolean(bom));
 
   if (!existing) {
     const seq = (next.seq?.['stock.warehouse.orderpoint'] ?? 0) + 1;

@@ -2,7 +2,7 @@
 import { read, search, write } from '../orm.js';
 import { today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
-import { computeQtyToOrder } from './orderpoint-forecast.js';
+import { computeQtyToOrder, defaultRuleRoute } from './orderpoint-forecast.js';
 import { quantReservationMap } from './picking.js';
 import { resupplyChain } from './resupply.js';
 import { defaultStockLocationId } from './stock-location.js';
@@ -50,7 +50,7 @@ export function defaultOrderpointRoute(db, r, prod) {
   if (!prod) return r?.route_id ?? 'buy';
   if (effectiveResupplyRoute(db, { ...r, route_id: null }, prod)) return null;
   const bom = search(db, 'mrp.bom').find((b) => b.product_id === prod.id);
-  return prod.route === 'mto_make' || bom ? 'manufacture' : 'buy';
+  return defaultRuleRoute(prod, Boolean(bom));
 }
 
 /** Validate `op.resupply_route_id` against warehouse ownership and active status on change. */

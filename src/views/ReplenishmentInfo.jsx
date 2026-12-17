@@ -8,8 +8,8 @@ import {
   computeOrderpointInfo,
   coverageTone,
   saveOrderpointInfo,
+  selectOrderpointVendor,
 } from '../models/orderpoint-info.js';
-import { write } from '../orm.js';
 import { chooseResupply } from '../models/orderpoint-resupply.js';
 import { models } from '../models/index.js';
 import { display, formatDate } from '../ui.jsx';
@@ -274,7 +274,7 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
     setSaving(true);
     try { await runQuiet(commit, () => saveOrderpointInfo(db, ruleId, draft), setError, onClose); } finally { setSaving(false); }
   };
-  const selectVendor = (supplierId) => runQuiet(commit, () => write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }), setError);
+  const selectVendor = (supplierId) => runQuiet(commit, () => selectOrderpointVendor(db, ruleId, supplierId, at), setError);
   const confirmWarehouse = (routeId, available) => runQuiet(commit, () => chooseResupply(db, ruleId, routeId, { available }), setError, () => setPendingResupply(null));
   const selectWarehouse = (w) => (w.warning ? setPendingResupply(w) : confirmWarehouse(w.route_id, false));
 

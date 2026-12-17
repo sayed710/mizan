@@ -3,6 +3,7 @@ import { create, read, unlink } from '../orm.js';
 import { today } from './common.js';
 import {
   computeQtyToOrder,
+  defaultRuleRoute,
   effectiveSupplierForRule,
   getForecast,
   getForecastIndex,
@@ -24,10 +25,12 @@ export function effectiveToOrder(db, op, at = today()) {
 }
 
 export function deleteUnusedAutoOrderpoints(db, ids, at = today()) {
-  const toDelete = ids.filter((id) => {
-    const r = read(db, 'stock.warehouse.orderpoint', id);
-    return r && r.auto_created && r.trigger === 'manual' && effectiveToOrder(db, r, at) <= 0;
-  });
+  // Stored rows first: reading a rule computes its whole plan, which only the report's own rules need here.
+  const wanted = new Set(ids);
+  const toDelete = (db.records['stock.warehouse.orderpoint'] ?? [])
+    .filter((r) => wanted.has(r.id) && r.auto_created && r.trigger === 'manual')
+    .filter((r) => effectiveToOrder(db, read(db, 'stock.warehouse.orderpoint', r.id), at) <= 0)
+    .map((r) => r.id);
   return toDelete.length ? unlink(db, 'stock.warehouse.orderpoint', toDelete) : db;
 }
 
@@ -101,7 +104,7 @@ function findMissingAutoRules(db, companyId, at) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
       const route = effectiveResupplyRoute(db, { warehouse_id: wh.id, route_id: null }, p)
         ? null
-        : (p.route === 'mto_make' || bomProducts.has(p.id) ? 'manufacture' : 'buy');
+        : defaultRuleRoute(p, bomProducts.has(p.id));
       const cand = autoRuleCandidate(p, locId, wh, companyId, route);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);

@@ -12,7 +12,7 @@ import { ensureMainWarehouse } from './models/warehouse.js';
 import { setActor } from './models/actor.js';
 import { refreshReplenishment } from './models/orderpoint-auto.js';
 import { computeSnoozeEndDate, computeSnoozeInfo, snoozeWizardSpec, snoozeOrderpoint, unsnoozeOrderpoint } from './models/orderpoint-snooze.js';
-import { computeOrderpointInfo, applySuggestionChange, saveOrderpointInfo, coverageTone } from './models/orderpoint-info.js';
+import { computeOrderpointInfo, applySuggestionChange, saveOrderpointInfo, selectOrderpointVendor, coverageTone } from './models/orderpoint-info.js';
 import { automateOrderpoint, orderOrderpoints, orderToMax, removeManualQty, hasManualQty, orderpointWarnings } from './models/orderpoint.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -583,4 +583,46 @@ test('Item 7: computeSnoozeInfo formats month name in current language', async (
     if (prevStorage === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevStorage;
   }
+});
+
+test('choosing a vendor raises a manual rule to that vendor minimum, and leaves an automatic rule alone (observed on Odoo 20)', () => {
+  const { db: base, wh, vendor, prod } = makeScenario();
+  const made = create(base, 'product.supplierinfo', { product_id: prod.id, partner_id: vendor.id, min_qty: 40, price: 3, company_id: 1 });
+  const big = made.db.records['product.supplierinfo'].at(-1);
+  const small = made.db.records['product.supplierinfo'].at(-2);
+  const rule = { product_id: prod.id, location_id: wh.lot_stock_id, warehouse_id: wh.id, company_id: 1, product_min_qty: 10, product_max_qty: 20 };
+  const manual = create(made.db, 'stock.warehouse.orderpoint', { ...rule, trigger: 'manual' }).db;
+  const id = manual.records['stock.warehouse.orderpoint'].at(-1).id;
+  const state = (d) => { const r = read(d, 'stock.warehouse.orderpoint', id); return [r.supplier_id, r.qty_to_order, r.qty_to_order_manual ?? null]; };
+  assert.deepEqual(state(selectOrderpointVendor(manual, id, small.id)), [small.id, 20, null]);
+  const raised = selectOrderpointVendor(manual, id, big.id);
+  assert.deepEqual(state(raised), [big.id, 40, 40]);
+  assert.deepEqual(state(selectOrderpointVendor(raised, id, small.id)), [small.id, 40, 40]);
+  const auto = write(manual, 'stock.warehouse.orderpoint', id, { trigger: 'auto' });
+  assert.equal(state(selectOrderpointVendor(auto, id, big.id))[2], null);
+  assert.equal(state(applyDiff(manual, diffDb(manual, raised), invOpts))[2], 40);
+});
+
+test('a custom snooze must end after today', () => {
+  const { db: base, wh, prod } = makeScenario();
+  const db = create(base, 'stock.warehouse.orderpoint', { product_id: prod.id, location_id: wh.lot_stock_id, warehouse_id: wh.id, company_id: 1, trigger: 'manual', product_min_qty: 0, product_max_qty: 0 }).db;
+  const id = db.records['stock.warehouse.orderpoint'].at(-1).id;
+  for (const end of ['2026-12-15', '2026-12-16']) {
+    assert.throws(() => snoozeOrderpoint(db, [id], { duration: 'custom', snoozed_until: end }, '2026-12-16'), /must be after today/);
+  }
+  assert.equal(read(snoozeOrderpoint(db, [id], { duration: 'custom', snoozed_until: '2026-12-17' }, '2026-12-16'), 'stock.warehouse.orderpoint', id).snoozed_until, '2026-12-17');
+});
+
+test('a buy-on-order product with a bill of materials gets a buy rule and is bought', () => {
+  const { db: base, wh, prod, cust } = makeScenario();
+  let db = write(base, 'product', prod.id, { route: 'mto_buy' });
+  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, bom_line_ids: [{ product_id: db.records.product[0].id, product_qty: 1 }] }).db;
+  db = addPick(db, 'outgoing', wh, cust, prod, 7, today());
+  db = refreshReplenishment(db);
+  const rule = db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id);
+  assert.equal(rule.route_id, 'buy');
+  const made = (d) => [d.records['mrp.production']?.length ?? 0, d.records['purchase.order'].length];
+  const [mos, pos] = made(db);
+  assert.deepEqual(made(orderOrderpoints(db, [rule.id])), [mos, pos + 1]);
+  assert.equal(models['stock.warehouse.orderpoint'].onchange({ product_id: prod.id }, 'product_id', db).route_id, 'buy');
 });
