@@ -488,7 +488,7 @@ test('signed bill costs reject a negative receipt allocation and periodic costs 
   const lines = landed.cost_lines.map((line) => ({ ...line, account_id: selected }));
   db = write(db, 'stock.landed.cost', landed.id, { picking_id: receipt, cost_lines: lines });
   const negative = write(db, 'stock.landed.cost', landed.id, { cost_lines: [{ ...lines[0], amount: 20 }, lines[1]] });
-  assert.throws(() => run(negative, 'stock.landed.cost', landed.id, 'Validate'), /net for each receipt must be nonnegative/i);
+  assert.throws(() => run(negative, 'stock.landed.cost', landed.id, 'Validate'), /Landed cost would make stock value negative/i);
   db = run(db, 'stock.landed.cost', landed.id, 'Validate');
   const entry = search(db, 'account.move').find((m) => m.ref === `Landed costs ${read(db, 'stock.picking', receipt).name}`);
   const net = (code) => entry.line_ids.filter((l) => read(db, 'account.account', l.account_id)?.code === code).reduce((s, l) => s + l.debit - l.credit, 0);

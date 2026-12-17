@@ -582,9 +582,13 @@ function refuseDuplicateKeys(keyOf, rows, prior, where) {
   }
 }
 /** Models whose `name` is a legal document number from `nextName`. */
-const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet'];
+const SEQUENCED = ['account.move', 'account.payment', 'account.batch.payment', 'pos.session', 'stock.picking', 'stock.inventory.count', 'stock.picking.batch', 'hr.expense.sheet', 'stock.landed.cost'];
 const SEQUENCE_NAME = /^(.*\D)(\d+)$/;
-const sequencedName = (model, name) => model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null : SEQUENCE_NAME.exec(name ?? '');
+const sequencedName = (model, name) => (
+  model === 'hr.expense.sheet' && !/^EXP\/\d+$/.test(name ?? '') ? null
+    : model === 'stock.landed.cost' && !/^LC\/\d{4}\/\d+$/.test(name ?? '') ? null
+      : SEQUENCE_NAME.exec(name ?? '')
+);
 // Serialized size per db snapshot, measured once and then carried forward by what each diff adds or removes.
 const sizes = new WeakMap();
 const json = (v) => (v === undefined ? 0 : JSON.stringify(v).length);
@@ -608,7 +612,7 @@ function highWater(numbering = {}, records) {
     for (const r of candidates) {
       const m = sequencedName(model, r.name);
       if (m && Number.isSafeInteger(Number(m[2]))) {
-        const key = model === 'account.batch.payment' ? `${r.company_id ?? 1}:${m[1]}` : m[1];
+        const key = (model === 'account.batch.payment' || model === 'stock.landed.cost') ? `${r.company_id ?? 1}:${m[1]}` : m[1];
         marks[key] = Math.max(marks[key] ?? 0, Number(m[2]));
       }
     }

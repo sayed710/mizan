@@ -275,7 +275,7 @@ export function validateCompanySettingWrite(db, company, vals) {
   }
   if (vals.inventory_valuation !== undefined && !INVENTORY_VALUATION_OPTIONS.some(([key]) => key === vals.inventory_valuation)) return 'Select a valid inventory valuation';
   if (vals.inventory_period !== undefined && !INVENTORY_PERIOD_OPTIONS.some(([key]) => key === vals.inventory_period)) return 'Select a valid inventory period';
-  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id', 'account_tax_return_journal_id', 'automatic_entry_default_journal_id', 'account_stock_journal_id']) {
+  for (const field of ['deferred_revenue_journal_id', 'deferred_expense_journal_id', 'tax_cash_basis_journal_id', 'account_revaluation_journal_id', 'account_tax_return_journal_id', 'automatic_entry_default_journal_id', 'account_stock_journal_id', 'lc_journal_id']) {
     if (vals[field] === undefined || vals[field] === null) continue;
     const journal = (db.records['account.journal'] ?? []).find((x) => x.id === vals[field]);
     if (!journal || journal.active === false || journal.type !== 'general' || (journal.company_id && journal.company_id !== company.id)) {

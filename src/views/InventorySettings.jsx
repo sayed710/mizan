@@ -16,6 +16,8 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
     }
   };
   const lotsOn = inventoryFeature(db, 'group_stock_production_lot');
+  const hasLandedProduct = (db.records?.product ?? []).some((p) => p.landed_cost_ok && p.active !== false && (!p.company_id || p.company_id === company?.id));
+  const generalJournals = (db.records?.['account.journal'] ?? []).filter((j) => j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === company?.id));
   const monthVal = company?.annual_inventory_month === undefined ? '12' : (company.annual_inventory_month ?? '');
   return (
     <section className="settings-inventory" aria-label={t('Inventory')}>
@@ -98,6 +100,18 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
             onChange={(e) => onWriteCompany({ days_to_purchase: e.target.value === '' ? null : Number(e.target.value) })} />
         </SettingRow>
       </div>
+      {hasLandedProduct && (
+        <div className="settings-block" data-block="inventory_valuation_landed">
+          <h3>{t('Valuation')}</h3>
+          <SettingRow id="lc_journal_id" label="Default Landed Cost Journal" description="Default journal used for landed cost entries.">
+            <select id="lc_journal_id" disabled={readOnly || !company} value={company?.lc_journal_id ?? ''}
+              onChange={(e) => onWriteCompany({ lc_journal_id: e.target.value ? Number(e.target.value) : null })}>
+              <option value="">{t('Stock Journal')}</option>
+              {generalJournals.map((j) => <option key={j.id} value={j.id}>{j.name || j.code}</option>)}
+            </select>
+          </SettingRow>
+        </div>
+      )}
     </section>
   );
 }
