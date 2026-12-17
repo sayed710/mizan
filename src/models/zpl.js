@@ -1,5 +1,7 @@
 // ZPL II label generation with ^CI28 UTF-8 encoding and ^FH hex escaping.
-import { ZPL_SIZES } from './labels.js';
+import { code128 } from '../code128.js';
+import { ZPL_SIZES, shortCode } from './labels.js';
+import { qrMatrix } from './qr.js';
 
 const encoder = new TextEncoder();
 const HEX_BYTES = new Set([0x5E, 0x7E, 0x5F, 0x5C]); // ^ ~ _ \
@@ -18,7 +20,19 @@ export function zplEscape(text) {
 }
 
 // The printer's default font has Latin letters only; its Swiss 721 Unicode font (on Link-OS printers) has Arabic too.
-const fontFor = (text, height) => (/[^\u0000-\u024F\u20A0-\u20CF]/.test(String(text)) ? `^A@N,${height},${height},E:TT0003M_.FNT` : `^A0N,${height},${height}`);
+const NON_LATIN_RE = /[^\u0000-\u024F\u20A0-\u20CF]/;
+const fontFor = (text, height) => (NON_LATIN_RE.test(String(text)) ? `^A@N,${height},${height},E:TT0003M_.FNT` : `^A0N,${height},${height}`);
+
+/** Whether any printed text field in `labels` needs the Zebra Swiss 721 Unicode font. */
+export function zplNeedsUnicodeFont(labels, size = 'normal', type = 'barcode') {
+  const showText = size !== 'jewelry' && type !== 'qr';
+  return (labels ?? []).some((l) => {
+    if (!l) return false;
+    const fields = [l.name, l.reference, l.packaging, l.price];
+    if (showText && l.barcode) fields.push(l.text);
+    return fields.some((v) => v && NON_LATIN_RE.test(String(v)));
+  });
+}
 
 const fieldLine = (x, y, width, height, text, maxLines = 1, align = 'L') => (
   `^FO${x},${y}${fontFor(text, height)}^FB${width},${maxLines},0,${align}^FH^FD${zplEscape(text)}^FS`
@@ -39,17 +53,39 @@ function distinctLabels(labels) {
 /** Barcode data: `>` starts a Code 128 control sequence on these printers, and `>0` is the character itself. */
 const barcodeData = (code) => zplEscape(code).replaceAll('>', '>0');
 
+function qrCommand(code, x, yPos, width, height) {
+  let modules;
+  try {
+    modules = qrMatrix(code).length;
+  } catch {
+    throw new Error(`The QR code of ${shortCode(code)} is too large for this label size.`);
+  }
+  const maxMag = height <= 120 ? 2 : height <= 210 ? 3 : 4;
+  const avail = Math.min(width - 24, height - yPos);
+  let mag = maxMag;
+  while (mag > 1 && modules * mag > avail) mag -= 1;
+  if (modules * mag > avail) {
+    throw new Error(`The QR code of ${shortCode(code)} is too large for this label size.`);
+  }
+  return [`^FO${x},${yPos}^BQN,2,${mag}^FH^FDMA,${zplEscape(code)}^FS`];
+}
+
 function barcodeCommands(label, type, width, height, yPos) {
   const code = String(label.barcode ?? '');
   if (!code) return [];
   const x = 12;
-  if (type === 'qr') {
-    const mag = height <= 120 ? 2 : height <= 210 ? 3 : 4;
-    return [`^FO${x},${yPos}^BQN,2,${mag}^FH^FDMA,${zplEscape(code)}^FS`];
+  if (type === 'qr') return qrCommand(code, x, yPos, width, height);
+  const widths = code128(code);
+  if (!widths) {
+    throw new Error(`The barcode ${shortCode(code)} has characters a barcode cannot hold. Choose QR code.`);
+  }
+  const modules = widths.reduce((sum, w) => sum + w, 0) + 20;
+  const availWidth = width - 24;
+  const moduleWidth = modules * 2 <= availWidth ? 2 : modules <= availWidth ? 1 : 0;
+  if (!moduleWidth) {
+    throw new Error(`The barcode ${shortCode(code)} is too long for this label size. Choose a larger label or QR code.`);
   }
   const barHeight = Math.max(28, Math.min(70, Math.floor(height * 0.32)));
-  const modules = code.length * 11 + 35;
-  const moduleWidth = modules * 2 <= width - 24 ? 2 : 1;
   const cmds = [`^FO${x},${yPos}^BY${moduleWidth},2,${barHeight}^BCN,${barHeight},N,N,N^FH^FD${barcodeData(code)}^FS`];
   if (label.text) {
     cmds.push(fieldLine(x, yPos + barHeight + 4, width - 24, 18, label.text, 1, 'C'));

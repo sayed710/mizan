@@ -6014,6 +6014,7 @@ const ar = {
   'The following replenishment order has been generated': 'تم إنشاء أمر إعادة التوريد التالي',
   'The following replenishment orders have been generated': 'تم إنشاء أوامر إعادة التوريد التالية',
   'Nothing to order.': 'لا يوجد ما يُطلب.',
+  'Names that are not in Latin letters need a Zebra printer with the Swiss 721 Unicode font.': 'الأسماء غير المكتوبة بالحروف اللاتينية تتطلب طابعة Zebra مزودة بخط Swiss 721 Unicode.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
