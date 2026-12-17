@@ -30,7 +30,7 @@ test('A1: landed-costs module exports applyLandedCost (re-exported by routes.js)
 
   let db = seed();
   const expAcc = db.records['account.account'].find((a) => a.code === '610000');
-  let goodA, goodB, goodC, serviceDefault, serviceWeight, notLcService;
+  let goodA, goodB, goodC, serviceDefault, notLcService;
   ({ db, id: goodA } = create(db, 'product', { name: 'Good A', type: 'goods', cost: 10, qty_available: 0 }));
   ({ db, id: goodB } = create(db, 'product', { name: 'Good B', type: 'goods', cost: 20, qty_available: 0 }));
   ({ db, id: goodC } = create(db, 'product', { name: 'Good C', type: 'goods', cost: 30, qty_available: 0 }));
@@ -284,6 +284,8 @@ test('A5: Negative costs reverse validated landed costs; refuses negative layer/
   db = run(db, 'stock.picking', r2, 'Validate');
   db = run(db, 'stock.picking', r2, 'Return');
   const ret = search(db, 'stock.picking').find((p) => p.return_of === r2);
+  db = run(db, 'stock.picking', ret.id, 'Return All');
+  db = run(db, 'stock.picking', ret.id, 'Mark as Todo');
   db = run(db, 'stock.picking', ret.id, 'Validate');
   let lcRet;
   ({ db, id: lcRet } = create(db, 'stock.landed.cost', { name: 'LC Returned', picking_id: r2, cost_lines: [{ name: 'Freight', amount: 20 }] }));
