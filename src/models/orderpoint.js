@@ -1,6 +1,6 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
-import { today } from './common.js';
+import { pad, today } from './common.js';
 import { stockUomId, unitsCompatible } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
@@ -11,7 +11,6 @@ import {
   computeLeadHorizonDate,
   computeOrderpointVendorId,
   computeQtyToOrder,
-  effectiveSupplierForRule,
   getForecast,
   getForecastAtHorizon,
   getOnHand,
@@ -27,7 +26,7 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { buyOrderpoint } from './orderpoint-buy.js';
-import { deleteUnusedAutoOrderpoints, hasManualQty } from './orderpoint-auto.js';
+import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings } from './orderpoint-auto.js';
 import {
   computeSnoozeInfo,
   guardSnoozeOrderpoint,
@@ -56,10 +55,12 @@ export {
   snoozeOrderpoint,
   unsnoozeOrderpoint,
   hasManualQty,
+  orderpointWarnings,
 };
 
 function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
   let next = db;
+  const orderedIds = [];
   for (const id of ids) {
     const op = read(next, 'stock.warehouse.orderpoint', id);
     if (!op || op.active === false) continue;
@@ -89,12 +90,13 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
       if (bought === next) continue;
       next = bought;
     }
+    orderedIds.push(op.id);
 
     if (op.qty_to_order_manual != null) {
       next = write(next, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: null });
     }
   }
-  return deleteUnusedAutoOrderpoints(next, ids, at);
+  return deleteUnusedAutoOrderpoints(next, orderedIds, at);
 }
 
 /** Execute ordering for a set of orderpoint IDs (Buy or Manufacture). */
@@ -121,27 +123,6 @@ export function automateOrderpoint(db, ids, at = today()) {
     db,
   );
   return orderOrderpoints(next, ids, at);
-}
-
-/** Row warnings shown in the replenishment list. */
-export function orderpointWarnings(r, db, at = today()) {
-  const prod = read(db, 'product', r.product_id);
-  if (!prod) return [];
-  const warnings = [];
-  const companyId = r.company_id ?? 1;
-  const route = orderpointRoute(r, prod);
-  const toOrder = hasManualQty(r) ? Number(r.qty_to_order_manual) : computeQtyToOrder(db, r, at);
-  const hasWay = route === 'manufacture'
-    ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
-    : Boolean(r.supplier_id) || Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
-  if (!hasWay) {
-    warnings.push({ key: 'missing_way', message: 'Your product is missing a way to be replenished (Route, Vendor, Bill of Materials).' });
-  }
-  const max = Number(r.product_max_qty ?? 0);
-  if (toOrder !== 0 && max >= 0 && getForecast(db, r) + toOrder > max) {
-    warnings.push({ key: 'excessive_stock', message: 'Due to receipts scheduled in the future, you might end up with excessive stock. Check the Forecast Report before reordering.' });
-  }
-  return warnings;
 }
 
 /** Ensure an orderpoint exists for a product with legacy reorder_min/max on the main warehouse stock location. */
@@ -551,7 +532,7 @@ export const orderpointModels = {
         {
           label: 'Replenishment Info',
           when: (r) => Boolean(r?.id),
-          run: (db, r) => ({ db, infoRuleId: r.id }),
+          run: (db, r) => ({ infoRuleId: r.id }),
         },
         { label: 'Forecast Report', run: (db, r) => ({ db, go: `#/inventory/forecast?product_id=${r.product_id}` }) },
       ],

@@ -3,6 +3,7 @@ import { create, read, unlink, validate } from '../orm.js';
 import { today } from './common.js';
 import {
   computeQtyToOrder,
+  effectiveSupplierForRule,
   getForecast,
   getForecastIndex,
   orderpointRoute,
@@ -11,6 +12,7 @@ import {
 
 export const hasManualQty = (op) => op?.qty_to_order_manual != null
   && op.qty_to_order_manual !== ''
+  && Number.isFinite(Number(op.qty_to_order_manual))
   && Number(op.qty_to_order_manual) !== 0;
 
 const currentCompanyId = (db) => db?.settings?.current_company_id ?? 1;
@@ -54,12 +56,13 @@ function batchCreateOrderpoints(db, items) {
     const rec = {
       name: `OP/${String(seq).padStart(4, '0')}`,
       trigger: 'auto',
+      route_id: 'buy',
       product_min_qty: 0,
       product_max_qty: 0,
-      qty_multiple: 1,
       min_max_based_on: 'thirty_days',
       min_max_based_on_factor: 100,
       daily_demand: 0,
+      qty_to_order_manual: null,
       active: true,
       ...vals,
       id: seq,
@@ -82,7 +85,7 @@ function batchCreateOrderpoints(db, items) {
     ...db,
     records: { ...db.records, 'stock.warehouse.orderpoint': [...existing, ...created] },
     seq: { ...db.seq, 'stock.warehouse.orderpoint': seq },
-    messages: [...db.messages, ...msgs],
+    messages: [...(db.messages ?? []), ...msgs],
   };
 }
 
@@ -92,6 +95,11 @@ function findMissingAutoRules(db, companyId, at) {
   const existingKeys = new Set(
     (db.records['stock.warehouse.orderpoint'] ?? []).map((r) => ruleKey(r.product_id, r.location_id, r.company_id)),
   );
+  const bomProducts = new Set(
+    (db.records['mrp.bom'] ?? [])
+      .filter((b) => b.active !== false && (!b.company_id || b.company_id === companyId))
+      .map((b) => b.product_id),
+  );
   const storableProducts = (db.records.product ?? []).filter(
     (p) => p.active !== false && p.type === 'goods' && p.is_storable !== false && (!p.company_id || p.company_id === companyId),
   );
@@ -100,6 +108,7 @@ function findMissingAutoRules(db, companyId, at) {
   for (const [locId, wh] of locWh) {
     for (const p of storableProducts) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
+      const route = p.route === 'mto_make' || bomProducts.has(p.id) ? 'manufacture' : 'buy';
       const cand = {
         id: null,
         product_id: p.id,
@@ -109,7 +118,7 @@ function findMissingAutoRules(db, companyId, at) {
         trigger: 'manual',
         product_min_qty: 0,
         product_max_qty: 0,
-        route_id: orderpointRoute({}, p),
+        route_id: route,
         replenishment_uom_id: null,
         supplier_id: null,
       };
@@ -123,6 +132,7 @@ function findMissingAutoRules(db, companyId, at) {
         warehouse_id: wh.id,
         company_id: companyId,
         trigger: 'manual',
+        route_id: route,
         product_min_qty: 0,
         product_max_qty: 0,
         auto_created: true,
@@ -132,12 +142,33 @@ function findMissingAutoRules(db, companyId, at) {
   return toCreate;
 }
 
+/** Row warnings shown in the replenishment list. */
+export function orderpointWarnings(r, db, at = today()) {
+  const prod = read(db, 'product', r.product_id);
+  if (!prod) return [];
+  const warnings = [];
+  const companyId = r.company_id ?? 1;
+  const route = orderpointRoute(r, prod);
+  const toOrder = effectiveToOrder(db, r, at);
+  const hasWay = route === 'manufacture'
+    ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
+    : Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
+  if (!hasWay) {
+    warnings.push({ key: 'missing_way', message: 'Your product is missing a way to be replenished (Route, Vendor, Bill of Materials).' });
+  }
+  const max = Number(r.product_max_qty ?? 0);
+  if (toOrder !== 0 && max >= 0 && getForecast(db, r) + toOrder > max) {
+    warnings.push({ key: 'excessive_stock', message: 'Due to receipts scheduled in the future, you might end up with excessive stock. Check the Forecast Report before reordering.' });
+  }
+  return warnings;
+}
+
 export function refreshReplenishment(db, { at = today() } = {}) {
   const companyId = currentCompanyId(db);
   if (!companyId) return db;
   let next = db;
   const deleteIds = (db.records['stock.warehouse.orderpoint'] ?? [])
-    .filter((r) => r.auto_created && r.trigger === 'manual' && (!r.company_id || r.company_id === companyId))
+    .filter((r) => r.auto_created && r.trigger === 'manual' && (r.company_id ?? 1) === companyId)
     .filter((r) => effectiveToOrder(db, r, at) <= 0)
     .map((r) => r.id);
   if (deleteIds.length) next = unlink(next, 'stock.warehouse.orderpoint', deleteIds);

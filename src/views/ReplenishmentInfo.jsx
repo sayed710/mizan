@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { t } from '../i18n.js';
 import { today } from '../models/common.js';
-import { MIN_MAX_BASED_ON_OPTIONS } from '../models/orderpoint-demand.js';
+import { LEGACY_MIN_MAX_BASED_ON, MIN_MAX_BASED_ON_OPTIONS } from '../models/orderpoint-demand.js';
 import {
   applySuggestionChange,
   computeOrderpointInfo,
@@ -54,11 +54,48 @@ function LeadTimeline({ info, draft, onChangeMinMax }) {
   );
 }
 
-function SuggestionPanel({ db, ruleId, info, draft, setDraft, at }) {
-  const showDays = Number(draft.demand) > 0;
-  const covNum = Number(draft.coverage) || 0;
-  const tone = coverageTone(covNum, info.leadDays);
+const BASED_ON_CHOICES = MIN_MAX_BASED_ON_OPTIONS.filter(([k]) => !LEGACY_MIN_MAX_BASED_ON.includes(k));
 
+function SuggestionDays({ draft, leadDays, setDraft }) {
+  if (!(Number(draft.demand) > 0)) return null;
+  const tone = coverageTone(Number(draft.coverage) || 0, leadDays);
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="rep-info-coverage">{t('Min')}</label>
+        <div className="row" style={{ alignItems: 'center' }}>
+          <input
+            id="rep-info-coverage"
+            type="number"
+            step="any"
+            aria-label={t('Coverage Days')}
+            value={draft.coverage}
+            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { coverage: e.target.value }))}
+            style={{ width: 72 }}
+          />
+          <span className={`badge badge-${tone}`}>{t('days')}</span>
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor="rep-info-frequency">{t('Max')}</label>
+        <div className="row" style={{ alignItems: 'center' }}>
+          <input
+            id="rep-info-frequency"
+            type="number"
+            step="any"
+            aria-label={t('Frequency Days')}
+            value={draft.frequency}
+            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { frequency: e.target.value }))}
+            style={{ width: 72 }}
+          />
+          <span>{t('days')}</span>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function SuggestionPanel({ db, ruleId, info, draft, setDraft, at }) {
   const onPeriodOrFactor = (nextBasedOn, nextFactor) => {
     const preview = computeOrderpointInfo(db, ruleId, {
       at,
@@ -77,73 +114,24 @@ function SuggestionPanel({ db, ruleId, info, draft, setDraft, at }) {
       <div className="field">
         <label htmlFor="rep-info-based">{t('Based on')}</label>
         <div className="row" style={{ alignItems: 'center' }}>
-          <select
-            id="rep-info-based"
-            value={draft.basedOn}
-            onChange={(e) => onPeriodOrFactor(e.target.value, draft.factor)}
-          >
-            {MIN_MAX_BASED_ON_OPTIONS.map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
+          <select id="rep-info-based" value={draft.basedOn} onChange={(e) => onPeriodOrFactor(e.target.value, draft.factor)}>
+            {BASED_ON_CHOICES.map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
           </select>
           <span>×</span>
-          <input
-            type="number"
-            step="any"
-            aria-label={t('Factor %')}
-            value={draft.factor}
-            onChange={(e) => onPeriodOrFactor(draft.basedOn, e.target.value)}
-            style={{ width: 72 }}
-          />
+          <input type="number" step="any" aria-label={t('Factor %')} value={draft.factor}
+            onChange={(e) => onPeriodOrFactor(draft.basedOn, e.target.value)} style={{ width: 72 }} />
           <span>%</span>
         </div>
       </div>
       <div className="field">
         <label htmlFor="rep-info-demand">{t('Demand is')}</label>
         <div className="row" style={{ alignItems: 'center' }}>
-          <input
-            id="rep-info-demand"
-            type="number"
-            step="any"
-            value={draft.demand}
-            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { demand: e.target.value }, { switchedDemand: true }))}
-            style={{ width: 90 }}
-          />
+          <input id="rep-info-demand" type="number" step="any" value={draft.demand}
+            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { demand: e.target.value }, { switchedDemand: true }))} style={{ width: 90 }} />
           <span>{info.uomName}/{t('day')}</span>
         </div>
       </div>
-      {showDays && (
-        <>
-          <div className="field">
-            <label htmlFor="rep-info-coverage">{t('Min')}</label>
-            <div className="row" style={{ alignItems: 'center' }}>
-              <input
-                id="rep-info-coverage"
-                type="number"
-                step="any"
-                aria-label={t('Coverage Days')}
-                value={draft.coverage}
-                onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { coverage: e.target.value }))}
-                style={{ width: 72 }}
-              />
-              <span className={`badge badge-${tone}`}>{t('days')}</span>
-            </div>
-          </div>
-          <div className="field">
-            <label htmlFor="rep-info-frequency">{t('Max')}</label>
-            <div className="row" style={{ alignItems: 'center' }}>
-              <input
-                id="rep-info-frequency"
-                type="number"
-                step="any"
-                aria-label={t('Frequency Days')}
-                value={draft.frequency}
-                onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { frequency: e.target.value }))}
-                style={{ width: 72 }}
-              />
-              <span>{t('days')}</span>
-            </div>
-          </div>
-        </>
-      )}
+      <SuggestionDays draft={draft} leadDays={info.leadDays} setDraft={setDraft} />
     </div>
   );
 }
@@ -182,20 +170,38 @@ function VendorsTab({ info, onSelectVendor }) {
   );
 }
 
+const initialDraft = (info) => ({
+  min: info?.min ?? 0,
+  max: info?.max ?? 0,
+  basedOn: info?.basedOn ?? 'thirty_days',
+  factor: info?.factor ?? 100,
+  demand: info?.demand ?? 0,
+  coverage: info?.coverage ?? 0,
+  frequency: info?.frequency ?? 0,
+});
+
+function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, onSelectVendor }) {
+  if (tab === 0 || info.isManufacture) {
+    return (
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+        <LeadTimeline
+          info={info}
+          draft={draft}
+          onChangeMinMax={(patch) => setDraft((prev) => applySuggestionChange({ ...prev, ...patch }, {}, { recalcDaysOnly: true }))}
+        />
+        <SuggestionPanel db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} at={at} />
+      </div>
+    );
+  }
+  return <VendorsTab info={info} onSelectVendor={onSelectVendor} />;
+}
+
 export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() }) {
   const initial = computeOrderpointInfo(db, ruleId, { at });
   const [tab, setTab] = useState(0);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState(() => ({
-    min: initial?.min ?? 0,
-    max: initial?.max ?? 0,
-    basedOn: initial?.basedOn ?? 'thirty_days',
-    factor: initial?.factor ?? 100,
-    demand: initial?.demand ?? 0,
-    coverage: initial?.coverage ?? 0,
-    frequency: initial?.frequency ?? 0,
-  }));
+  const [draft, setDraft] = useState(() => initialDraft(initial));
 
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -211,37 +217,25 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
     setSaving(true);
     setError(null);
     try {
-      const next = saveOrderpointInfo(db, ruleId, draft);
-      const res = await commit(next);
-      if (res?.ok === false) { setError(res.error); return; }
-      onClose();
-    } catch (e) {
-      setError(t(e.message));
-    } finally {
-      setSaving(false);
-    }
+      const res = await commit(saveOrderpointInfo(db, ruleId, draft), { quiet: true });
+      if (res?.ok === false) setError(res.error);
+      else onClose();
+    } catch (e) { setError(t(e.message)); }
+    finally { setSaving(false); }
   };
 
   const selectVendor = async (supplierId) => {
     setError(null);
     try {
-      const res = await commit(write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }));
+      const res = await commit(write(db, 'stock.warehouse.orderpoint', ruleId, { supplier_id: supplierId }), { quiet: true });
       if (res?.ok === false) setError(res.error);
-    } catch (e) {
-      setError(t(e.message));
-    }
+    } catch (e) { setError(t(e.message)); }
   };
 
   return (
     <div className="wizard-backdrop" onClick={onClose}>
-      <div
-        className="wizard"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="rep-info-title"
-        style={{ maxWidth: 'min(760px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="wizard" role="dialog" aria-modal="true" aria-labelledby="rep-info-title"
+        style={{ maxWidth: 'min(760px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
         <h2 id="rep-info-title">{t('Replenishment Information for {product} in {company}', { product: info.productName, company: info.companyName })}</h2>
         {error && <div className="alert" role="alert">{error}</div>}
         {!info.isManufacture && (
@@ -251,18 +245,7 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
           </div>
         )}
         <div className="tab-panel">
-          {(tab === 0 || info.isManufacture) ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-              <LeadTimeline
-                info={info}
-                draft={draft}
-                onChangeMinMax={(patch) => setDraft((prev) => applySuggestionChange({ ...prev, ...patch }, {}, { recalcDaysOnly: true }))}
-              />
-              <SuggestionPanel db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} at={at} />
-            </div>
-          ) : (
-            <VendorsTab info={info} onSelectVendor={selectVendor} />
-          )}
+          <InfoBody db={db} ruleId={ruleId} info={info} draft={draft} setDraft={setDraft} tab={tab} at={at} onSelectVendor={selectVendor} />
         </div>
         <div className="row">
           <button type="button" className="btn primary" disabled={saving} onClick={save}>{t('Save')}</button>

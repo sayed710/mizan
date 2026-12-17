@@ -22,7 +22,7 @@ function addCalendarMonth(iso) {
   const ny = m === 12 ? y + 1 : y;
   const nm = m === 12 ? 1 : m + 1;
   const maxDay = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
-  return `${ny}-${pad(nm)}-${pad(Math.min(d, maxDay))}`;
+  return `${ny}-${pad(nm, 2)}-${pad(Math.min(d, maxDay), 2)}`;
 }
 
 export function computeSnoozeEndDate(duration = '1_day', at = today()) {
@@ -57,7 +57,8 @@ export function guardSnoozeOrderpoint(before, r) {
 
 function assertAllManual(db, ids) {
   for (const id of ids) {
-    if (read(db, 'stock.warehouse.orderpoint', id)?.trigger === 'auto') {
+    const op = read(db, 'stock.warehouse.orderpoint', id);
+    if (op && op.trigger !== 'manual') {
       throw new Error(SNOOZE_WRITE_AUTO_ERROR);
     }
   }
@@ -65,24 +66,21 @@ function assertAllManual(db, ids) {
 
 export function snoozeWizardSpec(db, ids, at = today()) {
   assertAllManual(db, ids);
+  const defaultEnd = computeSnoozeEndDate('1_day', at);
   return {
     title: 'Snooze',
-    submitLabel: 'Snooze',
-    defaults: {
-      duration: '1_day',
-      snoozed_until: computeSnoozeEndDate('1_day', at),
-      reason: '',
-    },
+    confirmLabel: 'Snooze',
     fields: [
-      { name: 'duration', type: 'selection', label: 'Snooze for', options: SNOOZE_CHOICES, required: true },
+      { name: 'duration', type: 'selection', label: 'Snooze for', options: SNOOZE_CHOICES, required: true, default: '1_day' },
       {
         name: 'snoozed_until',
         type: 'date',
         label: 'End Date',
         required: true,
+        default: defaultEnd,
         readonly: (v) => v.duration !== 'custom',
       },
-      { name: 'reason', type: 'char', label: 'Reason' },
+      { name: 'reason', type: 'char', label: 'Reason', default: '' },
     ],
     onchange: (vals, changed) => {
       if (changed === 'duration' && vals.duration !== 'custom') {

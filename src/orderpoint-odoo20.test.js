@@ -612,12 +612,9 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
   assert.equal(rfq.order_line[0].price_unit, 0);
   assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual ?? null, null);
 
-  // trigger -> auto clears qty_to_order_manual via write/onchange and via automateOrderpoint
+  // trigger -> auto clears qty_to_order_manual via write/onchange
   db = write(db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 4 });
   db = write(db, 'stock.warehouse.orderpoint', op.id, { trigger: 'auto' });
-  assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual ?? null, null);
-  db = write(db, 'stock.warehouse.orderpoint', op.id, { trigger: 'manual', qty_to_order_manual: 4 });
-  db = automateOrderpoint(db, [op.id]);
   assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual ?? null, null);
 
   // Order To Max: on hand 15 (>= min 10, so normal Order = 0, To Order = 0; in progress 7 already -> max 20 - (15 + 7) <= 0 -> does nothing)
@@ -632,6 +629,14 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
   db = orderToMax(db, [op.id]);
   assert.equal(search(db, 'purchase.order').find((p) => p.id === rfq.id).order_line[0].qty, 10);
 
+  // automateOrderpoint switches manual -> auto, clears manual qty, and orders
+  db = write(db, 'stock.quant', q.id, { quantity: 2 });
+  db = write(db, 'stock.warehouse.orderpoint', op.id, { trigger: 'manual', product_min_qty: 15, qty_to_order_manual: 4 });
+  db = automateOrderpoint(db, [op.id]);
+  assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).trigger, 'auto');
+  assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual ?? null, null);
+  assert.equal(search(db, 'purchase.order').find((p) => p.id === rfq.id).order_line[0].qty, 18);
+
   // Check list shows To Order, Vendor, Deadline, Lead days & button exists
   const listCols = models['stock.warehouse.orderpoint'].list.map((c) => (typeof c === 'string' ? c : c.field));
   for (const col of ['qty_to_order', 'vendor_id', 'deadline_date', 'lead_days']) {
@@ -641,8 +646,6 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
   assert.ok(opListAction('Order To Max'));
 
   // replenish() twice does not order twice
-  db = write(db, 'stock.quant', q.id, { quantity: 2 });
-  db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 15 });
   db = replenish(db);
   const qtyAfterFirst = search(db, 'purchase.order').find((p) => p.id === rfq.id).order_line[0].qty;
   assert.equal(qtyAfterFirst, 18);

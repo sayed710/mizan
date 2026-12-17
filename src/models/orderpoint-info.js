@@ -37,10 +37,9 @@ function vendorRows(db, op, prod, companyId, at) {
     }));
 }
 
-export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null } = {}) {
-  const op = read(db, 'stock.warehouse.orderpoint', ruleId);
-  if (!op) return null;
-  const eff = draft ? {
+function applyInfoDraft(op, draft) {
+  if (!draft) return op;
+  return {
     ...op,
     product_min_qty: draft.min ?? op.product_min_qty,
     product_max_qty: draft.max ?? op.product_max_qty,
@@ -48,7 +47,13 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
     min_max_based_on_factor: draft.factor ?? op.min_max_based_on_factor,
     daily_demand: draft.demand ?? op.daily_demand,
     supplier_id: draft.supplierId !== undefined ? draft.supplierId : op.supplier_id,
-  } : op;
+  };
+}
+
+export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null } = {}) {
+  const op = read(db, 'stock.warehouse.orderpoint', ruleId);
+  if (!op) return null;
+  const eff = applyInfoDraft(op, draft);
   const prod = read(db, 'product', eff.product_id);
   const companyId = eff.company_id ?? 1;
   const company = read(db, 'res.company', companyId);
@@ -99,7 +104,6 @@ export function applySuggestionChange(state, patch = {}, { switchedDemand = fals
     const max = Number(next.max) || 0;
     return {
       ...next,
-      demand: d,
       coverage: d > 0 ? roundHalfUp(min / d) : 0,
       frequency: d > 0 ? roundHalfUp((max - min) / d) : 0,
     };
@@ -109,7 +113,7 @@ export function applySuggestionChange(state, patch = {}, { switchedDemand = fals
     const freq = Math.max(0, Number(next.frequency) || 0);
     const min = roundHalfUp(d * cov);
     const max = min + roundHalfUp(d * freq);
-    return { ...next, demand: d, basedOn: 'custom', min, max };
+    return { ...next, basedOn: 'custom', min, max };
   }
   if ('coverage' in patch) {
     const cov = Math.max(0, Number(patch.coverage) || 0);
