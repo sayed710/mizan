@@ -318,7 +318,7 @@ function stockUnitCost(db, productId, company) {
 }
 
 /** The cost of units that arrive without a price. Companies share the product's stored cost, so each reads its own stock first. */
-const unpricedUnitCost = (db, p, company) => (costMethod(db, p.id) === 'standard' || p.lot_valuated ? null : stockUnitCost(db, p.id, company)) ?? (Number(p.cost) || 0);
+export const unpricedUnitCost = (db, p, company) => (costMethod(db, p.id) === 'standard' || p.lot_valuated ? null : stockUnitCost(db, p.id, company)) ?? (Number(p.cost) || 0);
 
 /**
  * The unit costs a movement leaves behind. A FIFO product costs what its stock is worth per unit, and with nothing on

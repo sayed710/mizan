@@ -1,5 +1,6 @@
 // Pure putaway placing engine (Odoo stock.putaway.rule & stock.storage.category placement).
 import { getActiveCompany, read } from '../orm.js';
+import { outermostPlannedPackageId } from './package-tree.js';
 
 const EPS = 1e-8;
 const OPEN_STATES = new Set(['draft', 'waiting', 'ready']);
@@ -46,6 +47,7 @@ function locationPath(db, loc) {
 }
 
 const packageTypeOf = (db, pkgId) => (pkgId ? read(db, 'stock.quant.package', pkgId)?.package_type_id ?? null : null);
+const outerPkgId = (db, m) => outermostPlannedPackageId(db, m.result_package_id || m.package_id || null);
 
 function matchingRules(db, company, destId, product, packageTypeId) {
   const chain = categoryChain(db, product?.categ_id);
@@ -93,7 +95,7 @@ function stockIndex(db, company, pickingId) {
       if (!m.product_id) continue;
       if (p.state !== 'draft') pushTo(index.outgoing, m.location_id ?? p.location_id, m);
       if (p.id === pickingId) continue;
-      const pkgId = m.result_package_id || m.package_id || null;
+      const pkgId = outerPkgId(db, m);
       pushTo(index.incoming, lineDestination(p, m), { product_id: m.product_id, qty: Number(m.qty) || 0, pkgId, pkgTypeId: packageTypeOf(db, pkgId) });
     }
   }
@@ -117,7 +119,8 @@ function locationState(db, index, locId, placedHere) {
     state.weightThere += qty * productWeight(db, index, q.product_id);
     state.products.add(q.product_id);
     addUsage(state.qtyByProduct, q.product_id, qty);
-    addPkgUsage(state.pkgIdsByType, packageTypeOf(db, q.package_id), q.package_id);
+    const qOuter = outermostPlannedPackageId(db, q.package_id);
+    addPkgUsage(state.pkgIdsByType, packageTypeOf(db, qOuter), qOuter);
   }
   for (const m of index.outgoing.get(locId) ?? []) state.outgoingWeight += (Number(m.qty) || 0) * productWeight(db, index, m.product_id);
   for (const m of [...(index.incoming.get(locId) ?? []), ...placedHere]) {
@@ -245,15 +248,15 @@ export function placePickingLines(db, picking, { onlyIndices = null } = {}) {
   const placedMap = new Map();
   moves.forEach((m, i) => {
     if (targetSet.has(i) || !m.product_id) return;
-    const pkgId = m.result_package_id || m.package_id || null;
+    const pkgId = outerPkgId(db, m);
     commitPlaced(placedMap, lineDestination(picking, m), [m], pkgId, packageTypeOf(db, pkgId));
   });
   const result = moves.map((m) => ({ ...m }));
   const doneIdx = new Set();
   for (let i = 0; i < moves.length; i += 1) {
     if (!targetSet.has(i) || doneIdx.has(i)) continue;
-    const pkgId = moves[i].result_package_id || moves[i].package_id || null;
-    const groupIdx = pkgId ? moves.map((_, j) => j).filter((j) => targetSet.has(j) && (moves[j].result_package_id || moves[j].package_id || null) === pkgId) : [i];
+    const pkgId = outerPkgId(db, moves[i]);
+    const groupIdx = pkgId ? moves.map((_, j) => j).filter((j) => targetSet.has(j) && outerPkgId(db, moves[j]) === pkgId) : [i];
     for (const j of groupIdx) doneIdx.add(j);
     const groupLines = groupIdx.map((j) => moves[j]);
     const chosen = chooseGroupDest(db, company, destId, groupLines, pkgId, placedMap, index);

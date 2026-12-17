@@ -61,7 +61,7 @@ export function checkLotPermission(db, picking, lot, sign) {
     if (sign >= 0 && !type.use_create_lots) throw new Error('This operation type does not allow creating new lots/serial numbers');
     return;
   }
-  const mayCreate = type.use_create_lots && ['incoming', 'dropship'].includes(picking.picking_type);
+  const mayCreate = type.use_create_lots && ['incoming', 'dropship'].includes(type.code ?? picking.picking_type);
   if (!type.use_existing_lots && !mayCreate && !picking.return_of) throw new Error('This operation type does not allow using existing lots/serial numbers');
 }
 

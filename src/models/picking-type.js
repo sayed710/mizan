@@ -6,7 +6,8 @@ import { create, getActiveCompany, read, write } from '../orm.js';
 import { SHIPPING_POLICIES, today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
-import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, warehouseTypeField } from './stock-location.js';
+import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, transitEdgeCode, warehouseTypeField } from './stock-location.js';
+import { transitTransferError } from './resupply.js';
 import { autoBatchOrWave } from './wave.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
@@ -115,7 +116,8 @@ export function resolvePickingType(db, vals, { ensure = false, activeOnly = fals
   }
   const wh = transferWarehouse(db, vals, company, { activeOnly });
   if (!wh?.lot_stock_id) return { db, id: null };
-  const field = warehouseTypeField(wh, code, vals.location_id ?? null, vals.location_dest_id ?? null);
+  const expectedCode = transitEdgeCode(db, vals) ?? code;
+  const field = warehouseTypeField(wh, expectedCode, vals.location_id ?? null, vals.location_dest_id ?? null);
   if (wh[field]) return { db, id: null };
   const next = ensureWarehousePickingTypes(db, wh.id, { update: false });
   const ensuredId = read(next, 'stock.warehouse', wh.id)?.[field] ?? null;
@@ -391,6 +393,8 @@ export const pickingTypeModels = {
       guard: (db, before, r, ctx, vals) => {
         const error = base.guard?.(db, before, r, ctx, vals);
         if (error) return error;
+        const transitErr = transitTransferError(db, r);
+        if (transitErr) return transitErr;
         if (before?.state === 'done' && (before.picking_type_id ?? null) !== (r.picking_type_id ?? null)) {
           return 'Completed transfers cannot be changed; create a return instead';
         }
@@ -398,11 +402,26 @@ export const pickingTypeModels = {
         const type = read(db, 'stock.picking.type', r.picking_type_id);
         if (!type) return 'Select an existing operation type';
         if ((type.company_id ?? 1) !== (r.company_id ?? 1)) return 'Select an operation type of the transfer company';
-        if (type.code !== r.picking_type) return 'The operation type does not match the type of operation of the transfer';
+        const expectedCode = transitEdgeCode(db, r) ?? r.picking_type;
+        if (type.code !== expectedCode) return 'The operation type does not match the type of operation of the transfer';
         const typeChanged = !before || (before.picking_type_id ?? null) !== (r.picking_type_id ?? null);
         const wh = type.warehouse_id && read(db, 'stock.warehouse', type.warehouse_id);
-        const backorderFromOriginal = !before && r.backorder_id && read(db, 'stock.picking', r.backorder_id)?.picking_type_id === r.picking_type_id;
-        if (typeChanged && !backorderFromOriginal && (type.active === false || wh?.active === false)) {
+        const hasBackorderOrigin = (origId) => {
+          const seen = new Set();
+          for (let cur = origId; cur && !seen.has(cur);) {
+            seen.add(cur);
+            const orig = read(db, 'stock.picking', cur);
+            if (!orig) return false;
+            if (orig.backorder_id) return true;
+            cur = orig.move_orig_picking_id;
+          }
+          return false;
+        };
+        const backorderChain = !before && (
+          (r.backorder_id && read(db, 'stock.picking', r.backorder_id)?.picking_type_id === r.picking_type_id)
+          || (r.move_orig_picking_id && hasBackorderOrigin(r.move_orig_picking_id))
+        );
+        if (typeChanged && !backorderChain && (type.active === false || wh?.active === false)) {
           return 'Select an active operation type';
         }
         return null;

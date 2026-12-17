@@ -238,9 +238,15 @@ test('resupply validation moves per-location stock between warehouses without va
   const db = receipt(configured());
   const added = create(db, 'stock.warehouse', { name: 'Branch', code: 'BR' });
   const start = resupplyTransfer(added.db, whId(db), added.id, line(3));
-  const p = search(start, 'stock.picking').find((r) => r.origin === 'Inter-warehouse resupply');
-  assert.match(p.name, /^WH\/INT\//);
-  const done = validate(start, p.id);
+  const [deliv, rcpt] = search(start, 'stock.picking').filter((r) => r.origin === 'Inter-warehouse resupply').sort((a, b) => a.id - b.id);
+  assert.equal(deliv.picking_type, 'internal');
+  assert.equal(rcpt.picking_type, 'internal');
+  assert.equal(rcpt.move_orig_picking_id, deliv.id);
+  assert.equal(deliv.location_dest_id, rcpt.location_id);
+  const inTransit = validate(start, deliv.id);
+  assert.equal(warehouseQty(inTransit, 7, whId(db)), 7);
+  assert.equal(warehouseQty(inTransit, 7, added.id), 0);
+  const done = validate(inTransit, rcpt.id);
   assert.equal(warehouseQty(done, 7, whId(db)), 7);
   assert.equal(warehouseQty(done, 7, added.id), 3);
   assert.equal(read(done, 'product', 7).qty_available, read(db, 'product', 7).qty_available);

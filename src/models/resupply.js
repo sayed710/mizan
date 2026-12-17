@@ -1,0 +1,187 @@
+import { create, read, search, write } from '../orm.js';
+import { transitLocationId } from './stock-location.js';
+import { createChain, ensureWarehouseLocations, warehouseStepPath } from './warehouse.js';
+
+export { transitLocationId };
+
+/** Ensure the company's single active inter-warehouse transit location exists and return `{ db, id }`. */
+export function ensureTransitLocation(db, company = 1) {
+  const id = transitLocationId(db, company);
+  if (id) return { db, id };
+  return create(db, 'stock.location', {
+    name: 'Inter-warehouse transit',
+    usage: 'transit',
+    company_id: company,
+    active: true,
+  });
+}
+
+/** Standard Odoo name for a warehouse resupply route. */
+export const resupplyRouteName = (suppliedName, supplierName) => `${suppliedName}: Supply Product from ${supplierName}`;
+
+/** Validate `wh.resupply_wh_ids` against company, self-resupply, existence and active state on add. */
+export function resupplyWarehouseError(db, wh, before = null) {
+  const prev = new Set(before?.resupply_wh_ids ?? []);
+  for (const id of wh.resupply_wh_ids ?? []) {
+    if (!Number.isInteger(id)) return 'Select an existing warehouse';
+    if (id === wh.id) return 'A warehouse cannot resupply itself';
+    const supplier = read(db, 'stock.warehouse', id);
+    if (!supplier) return 'Select an existing warehouse';
+    if ((supplier.company_id ?? 1) !== (wh.company_id ?? 1)) return 'Resupply warehouses must belong to the same company';
+    if (!prev.has(id) && supplier.active === false) return 'Select an active warehouse';
+  }
+  return null;
+}
+
+const findResupplyRoute = (db, suppliedId, supplierId) => search(db, 'stock.route', { includeArchived: true })
+  .find((r) => r.supplied_wh_id === suppliedId && r.supplier_wh_id === supplierId);
+
+function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
+  const name = resupplyRouteName(supplied.name, supplier.name);
+  const existing = findResupplyRoute(db, supplied.id, supplier.id);
+  if (existing) {
+    const patch = {};
+    if (existing.name !== name) patch.name = name;
+    if ((existing.active !== false) !== active) patch.active = active;
+    return Object.keys(patch).length ? write(db, 'stock.route', existing.id, patch) : db;
+  }
+  if (!active) return db;
+  if (sentRoutes.some((r) => r?.supplied_wh_id === supplied.id && r?.supplier_wh_id === supplier.id && !read(db, 'stock.route', r.id))) {
+    return db;
+  }
+  return create(db, 'stock.route', {
+    name,
+    active: true,
+    company_id: supplied.company_id ?? 1,
+    supplied_wh_id: supplied.id,
+    supplier_wh_id: supplier.id,
+    rule_ids: [{ sequence: 10, action: 'stock' }],
+  }).db;
+}
+
+/** Keep auto-managed resupply `stock.route` records synchronized when warehouse `wh` changes. */
+export function syncWarehouseResupplyRoutes(db, wh, _before = null, sentRoutes = []) {
+  let next = db;
+  const selected = new Set(wh.resupply_wh_ids ?? []);
+  const whActive = wh.active !== false;
+  for (const supplierId of selected) {
+    const supplier = read(next, 'stock.warehouse', supplierId);
+    if (!supplier) continue;
+    next = upsertResupplyRoute(next, wh, supplier, whActive && supplier.active !== false, sentRoutes);
+  }
+  const allRoutes = search(next, 'stock.route', { includeArchived: true });
+  for (const r of allRoutes) {
+    if (r.supplied_wh_id === wh.id && !selected.has(r.supplier_wh_id) && r.active !== false) {
+      next = write(next, 'stock.route', r.id, { active: false });
+    } else if (r.supplier_wh_id === wh.id && r.supplied_wh_id) {
+      const supplied = read(next, 'stock.warehouse', r.supplied_wh_id);
+      if (!supplied) continue;
+      const desiredName = resupplyRouteName(supplied.name, wh.name);
+      const shouldBeActive = whActive && supplied.active !== false && (supplied.resupply_wh_ids ?? []).includes(wh.id);
+      const patch = {};
+      if (r.name !== desiredName) patch.name = desiredName;
+      if ((r.active !== false) !== shouldBeActive) patch.active = shouldBeActive;
+      if (Object.keys(patch).length) next = write(next, 'stock.route', r.id, patch);
+    }
+  }
+  return next;
+}
+
+const stepSpecs = (wh, path, lines, isOutgoing) => path.slice(1).map((location_dest_id, i) => ({
+  warehouse_id: wh.id,
+  location_id: path[i],
+  location_dest_id,
+  picking_type: 'internal',
+  ...(isOutgoing && i === path.length - 2 && wh.out_type_id ? { picking_type_id: wh.out_type_id } : {}),
+  ...(!isOutgoing && i === 0 && wh.in_type_id ? { picking_type_id: wh.in_type_id } : {}),
+  move_ids: lines.map((l) => ({ ...l })),
+}));
+
+/** Create a linked `S -> transit -> W` resupply transfer chain reusing warehouse step paths and `createChain`. */
+export function resupplyChain(db, opts = {}) {
+  const routeRec = typeof opts.route === 'number' ? read(db, 'stock.route', opts.route) : opts.route;
+  if (opts.route && (!routeRec?.supplied_wh_id || !routeRec?.supplier_wh_id)) throw new Error('Select a resupply route');
+  const supplierId = routeRec?.supplier_wh_id ?? opts.fromWarehouseId;
+  const suppliedId = routeRec?.supplied_wh_id ?? opts.toWarehouseId;
+  let next = db;
+  let s = read(next, 'stock.warehouse', supplierId);
+  let w = read(next, 'stock.warehouse', suppliedId);
+  if (!s || !w) throw new Error('Select existing warehouses');
+  if (s.id === w.id) throw new Error('Select two different warehouses');
+  if ((s.company_id ?? 1) !== (w.company_id ?? 1)) throw new Error('Resupply warehouses must belong to the same company');
+  const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty) }] : [];
+  if (!lines.length) throw new Error('Add at least one move line');
+  if (!s.lot_stock_id || !w.lot_stock_id) {
+    next = ensureWarehouseLocations(ensureWarehouseLocations(next, s.id), w.id);
+    s = read(next, 'stock.warehouse', s.id);
+    w = read(next, 'stock.warehouse', w.id);
+  }
+  const company = w.company_id ?? 1;
+  const ensured = ensureTransitLocation(next, company);
+  next = ensured.db;
+  const sPath = warehouseStepPath(next, s, 'outgoing', ensured.id);
+  const wPath = warehouseStepPath(next, w, 'incoming', ensured.id);
+  const specs = [...stepSpecs(s, sPath, lines, true), ...stepSpecs(w, wPath, lines, false)];
+  const vals = {
+    company_id: company,
+    origin: opts.origin ?? routeRec?.name ?? '',
+    ...(opts.date ? { scheduled_date: opts.date } : {}),
+    ...(opts.orderpoint_id ? { orderpoint_id: opts.orderpoint_id } : {}),
+  };
+  return createChain(next, specs, vals);
+}
+
+const isTransit = (db, id) => Boolean(id && read(db, 'stock.location', id)?.usage === 'transit');
+
+function transitSourceAllowed(db, p, src, dest) {
+  if (p.picking_type !== 'internal' || !dest || dest.usage !== 'internal') return false;
+  if ((dest.company_id ?? 1) !== (src.company_id ?? 1)) return false;
+  if (p.backorder_id) {
+    const parent = read(db, 'stock.picking', p.backorder_id);
+    if (!parent || parent.picking_type !== 'internal' || parent.location_id !== src.id || parent.state !== 'done') return false;
+    const dup = (db.records['stock.picking'] ?? []).some(
+      (x) => x.id !== p.id && x.backorder_id === parent.id && x.state !== 'cancel',
+    );
+    return p.state === 'cancel' || !dup;
+  }
+  if (p.move_orig_picking_id) {
+    const orig = read(db, 'stock.picking', p.move_orig_picking_id);
+    const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id);
+    if (!orig || !origDest) return false;
+    const dup = (db.records['stock.picking'] ?? []).some(
+      (x) => x.id !== p.id && !x.backorder_id && x.move_orig_picking_id === orig.id && x.state !== 'cancel',
+    );
+    return p.state === 'cancel' || !dup;
+  }
+  if (p.return_of) {
+    const orig = read(db, 'stock.picking', p.return_of);
+    return Boolean(orig && orig.state === 'done' && orig.location_dest_id === src.id && orig.location_id === dest.id);
+  }
+  return false;
+}
+
+const moved = (p) => (p.move_ids ?? []).map((l) => [l.product_id, l.lot_name || '', Number(p.state === 'done' ? l.qty : l.quantity ?? l.qty) || 0]);
+
+/** A receipt and its backorders take no more of a product (or of a named lot) out of transit than their delivery put there. */
+function exceedsDelivery(db, p) {
+  const orig = p.move_orig_picking_id && p.state !== 'cancel' ? read(db, 'stock.picking', p.move_orig_picking_id) : null;
+  if (orig?.state !== 'done') return false;
+  const taken = [p, ...(db.records['stock.picking'] ?? []).filter((x) => x.id !== p.id && x.move_orig_picking_id === orig.id && x.state === 'done')].flatMap(moved);
+  const delivered = moved(orig);
+  const sum = (rows, productId, lot) => rows.reduce((total, [id, name, qty]) => total + (id === productId && (!lot || name === lot) ? qty : 0), 0);
+  return moved(p).some(([productId, lot]) => sum(taken, productId) > sum(delivered, productId) + 1e-6
+    || (lot && sum(taken, productId, lot) > sum(delivered, productId, lot) + 1e-6));
+}
+
+/** Reject any transfer moving stock out of a transit location except its valid chain receipt, backorder, or return. */
+export function transitTransferError(db, picking) {
+  const dest = picking.location_dest_id ? read(db, 'stock.location', picking.location_dest_id) : null;
+  if (picking.state === 'done' && picking.origin === 'Physical Inventory' && dest?.usage === 'inventory'
+    && ['incoming', 'outgoing'].includes(picking.picking_type)) return null;
+  const lineTransit = (picking.move_ids ?? []).some((l) => l.location_id && isTransit(db, l.location_id) && l.location_id !== picking.location_id);
+  if (lineTransit) return 'Transit stock can only move through its receipt';
+  if (!isTransit(db, picking.location_id)) return null;
+  const src = read(db, 'stock.location', picking.location_id);
+  if (!transitSourceAllowed(db, picking, src, dest)) return 'Transit stock can only move through its receipt';
+  return exceedsDelivery(db, picking) ? 'A receipt cannot take more than its delivery sent' : null;
+}

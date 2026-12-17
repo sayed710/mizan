@@ -13,6 +13,7 @@ import { quantReservationMap, reserveArrivals } from './picking.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
+import { quantContainerGuard } from './package-tree.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
@@ -48,7 +49,7 @@ export function ensureQuants(db, productIds) {
       const company = picking.company_id ?? 1;
       const lot = companyRows(next, 'stock.lot', company).find((l) => l.product_id === p.id && l.name === line.lot_name);
       for (const [loc, sign] of [[line.location_id ?? picking.location_id, -1], [lineDestination(picking, line), 1]]) {
-        if (read(next, 'stock.location', loc)?.usage === 'internal') next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null);
+        if (['internal', 'transit'].includes(read(next, 'stock.location', loc)?.usage)) next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null);
       }
     }
     const located = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
@@ -83,7 +84,8 @@ export function moveQuantStock(db, lines, sign) {
     const company = l.company_id ?? companyOf(next);
     const loc = l.location_id ? { db: next, id: l.location_id } : defaultLocation(next, company);
     const location = read(loc.db, 'stock.location', loc.id);
-    if (location?.usage !== 'internal' || (location.company_id ?? 1) !== company) throw new Error('Select an internal location in the same company');
+    const validUsage = location?.usage === 'internal' || (Boolean(l.location_id) && location?.usage === 'transit');
+    if (!validUsage || (location.company_id ?? 1) !== company) throw new Error('Select an internal location in the same company');
     next = loc.db;
     const lot = l.lot_id || (['lot', 'serial'].includes(p.tracking) && l.lot_name ? companyRows(next, 'stock.lot', company).find((r) => r.product_id === p.id && r.name === l.lot_name)?.id : null);
     const selectedLot = lot && read(next, 'stock.lot', lot);
@@ -96,7 +98,9 @@ export function moveQuantStock(db, lines, sign) {
       if ((pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
     }
     const delta = sign * Number(l.qty || 0);
-    const places = delta < 0 ? childLocationIds(next, loc.id) : new Set([loc.id]);
+    const places = delta < 0
+      ? new Set([...childLocationIds(next, loc.id)].filter((id) => id === loc.id || read(next, 'stock.location', id)?.usage !== 'transit'))
+      : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
       if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
@@ -434,9 +438,9 @@ export const quantModels = {
       const set = r.inventory_quantity != null && r.inventory_quantity !== '';
       return { inventory_quantity_set: set, inventory_revision: set ? (r.stock_revision ?? 0) : null, inventory_count_diff: set ? Number(r.inventory_quantity) - Number(r.quantity ?? 0) : null };
     },
-    guard: (db, before, q) => {
+    guard: (db, before, q, ctx) => {
       const loc = read(db, 'stock.location', q.location_id);
-      if (!loc || loc.usage !== 'internal' || (loc.company_id ?? 1) !== q.company_id) return 'Select an internal location in the same company';
+      if (!loc || !['internal', 'transit'].includes(loc.usage) || (loc.company_id ?? 1) !== q.company_id) return 'Select an internal location in the same company';
       if (read(db, 'product', q.product_id)?.type !== 'goods') return 'Select a stockable product';
       const lot = read(db, 'stock.lot', q.lot_id);
       if (q.lot_id && (!lot || lot.product_id !== q.product_id || (lot.company_id ?? 1) !== q.company_id)) return 'Select a lot for this product and company';
@@ -453,6 +457,10 @@ export const quantModels = {
             (r) => r.id !== q.id && r.package_id === q.package_id && r.location_id !== q.location_id && (Number(r.quantity) || 0) > EPS,
           );
           if (conflict) return `Package ${pkg?.name ?? `#${q.package_id}`} cannot have stock in two locations at once`;
+        }
+        if (ctx?.originalDb) {
+          const contErr = quantContainerGuard(db, q);
+          if (contErr) return contErr;
         }
       }
       if (!Number.isFinite(q.quantity)) return 'On-hand quantity must be finite';

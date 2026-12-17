@@ -213,7 +213,7 @@ export function blanketCanServe(db, requisitionId, productId, qty, { uomId = nul
  * Reordering rules: order active auto-triggered rules whose forecast quantity
  * falls below the rule's minimum, bringing forecast up to the maximum.
  */
-export function replenish(db, at = today()) {
+export function replenish(db, at = today(), tolerant = (step) => step) {
   const orderpoints = search(db, 'stock.warehouse.orderpoint').filter(
     (op) => op.active !== false && op.trigger === 'auto' && (!op.snoozed_until || op.snoozed_until <= at),
   );
@@ -223,7 +223,10 @@ export function replenish(db, at = today()) {
   );
   if (!toOrder.length) return db;
 
-  return orderOrderpoints(db, toOrder.map((op) => op.id), at);
+  const orderOne = tolerant(function replenishOrderpoint(acc, id) {
+    return orderOrderpoints(acc, [id], at);
+  });
+  return toOrder.reduce((acc, op) => orderOne(acc, op.id), db);
 }
 
 /** On-hand per location from validated transfers that carry locations (incoming adds to dest, outgoing removes from source). */
@@ -244,12 +247,36 @@ export const routeModels = {
   'stock.route': {
     label: 'Routes', fields: {
       name: { type: 'char', label: 'Name', required: true }, active: { type: 'boolean', label: 'Active' },
+      supplied_wh_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Supplied Warehouse', readonly: true },
+      supplier_wh_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Supplier Warehouse', readonly: true },
       rule_ids: { type: 'one2many', label: 'Rules', fields: {
         sequence: { type: 'integer', label: 'Sequence' }, product_id: { type: 'many2one', relation: 'product', label: 'Product' },
         categ_id: { type: 'many2one', relation: 'product.category', label: 'Product Category' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' },
         action: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       }, newLine: () => ({ sequence: 10, action: 'stock' }) },
-    }, defaults: () => ({ active: true, rule_ids: [] }), list: ['name', 'active'], form: { title: 'name', groups: [['active']], tabs: [{ label: 'Rules', fields: ['rule_ids'] }] },
+    },
+    defaults: () => ({ active: true, rule_ids: [] }),
+    guard: (db, before, r) => {
+      if (before && ((before.supplied_wh_id ?? null) !== (r.supplied_wh_id ?? null) || (before.supplier_wh_id ?? null) !== (r.supplier_wh_id ?? null))) {
+        return 'Supplied and supplier warehouses cannot be changed after creation';
+      }
+      if (!r.supplied_wh_id && !r.supplier_wh_id) return null;
+      if (!r.supplied_wh_id || !r.supplier_wh_id) return 'Select both supplied and supplier warehouses';
+      if (r.supplied_wh_id === r.supplier_wh_id) return 'Supplied and supplier warehouses must be different';
+      const w = read(db, 'stock.warehouse', r.supplied_wh_id);
+      const s = read(db, 'stock.warehouse', r.supplier_wh_id);
+      if (!w || !s) return 'Select existing warehouses';
+      if ((w.company_id ?? 1) !== (s.company_id ?? 1) || (r.company_id != null && (w.company_id ?? 1) !== r.company_id)) {
+        return 'Resupply warehouses must belong to the same company';
+      }
+      if ((db.records['stock.route'] ?? []).some((x) => x.id !== r.id && x.supplied_wh_id === r.supplied_wh_id && x.supplier_wh_id === r.supplier_wh_id)) {
+        return 'A resupply route already exists for these warehouses';
+      }
+      if (r.active !== false && !(w.resupply_wh_ids ?? []).includes(s.id)) return 'Select this supplier under Resupply From on the warehouse first';
+      return null;
+    },
+    list: ['name', 'active'],
+    form: { title: 'name', groups: [['active'], ['supplied_wh_id', 'supplier_wh_id']], tabs: [{ label: 'Rules', fields: ['rule_ids'] }] },
   },
   'stock.location': {
     label: 'Locations',

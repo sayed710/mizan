@@ -156,9 +156,9 @@ test('warehouses create an internal resupply from another warehouse', () => {
   const product = search(second.db, 'product').find((p) => p.type === 'goods');
   const before = search(second.db, 'stock.picking').length;
   const out = press(second.db, 'stock.warehouse', second.id, 'Resupply From Warehouse', ['wh', product.name, 3]).db;
-  const picking = search(out, 'stock.picking').at(-1);
-  assert.equal(search(out, 'stock.picking').length, before + 1);
-  assert.deepEqual([picking.picking_type, picking.move_ids[0].qty], ['internal', 3]);
+  const created = search(out, 'stock.picking').slice(before);
+  assert.equal(created.length, 2);
+  assert.deepEqual([created[0].picking_type, created[0].move_ids[0].qty, created[1].picking_type, created[1].move_orig_picking_id], ['internal', 3, 'internal', created[0].id]);
 });
 
 test('signature templates create a request with one signer per role', () => {

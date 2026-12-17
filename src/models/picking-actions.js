@@ -4,6 +4,7 @@ import { read, search, write } from '../orm.js';
 import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchase-receipts.js';
 import { autoQuantity, joinHeld, partlyHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
+import { clearTransferPlannedLinks } from './package-ops.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
 // Only deliveries and internal transfers hold stock while ready (picking.js quantReservationMap); a receipt reserves nothing.
@@ -34,9 +35,11 @@ export function cancelPicking(db, picking) {
     seen.add(p.id);
     next = write(next, 'stock.picking', p.id, { state: 'cancel' });
     cancelled.push(p);
-    for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id && OPEN.includes(x.state))) cancel(later.id);
+    for (const later of search(next, 'stock.picking').filter((x) => x.move_orig_picking_id === p.id
+      && OPEN.includes(x.state) && read(next, 'stock.location', x.location_id)?.usage !== 'transit')) cancel(later.id);
   };
   cancel(start.id);
+  for (const p of cancelled) next = clearTransferPlannedLinks(next, p);
   // Purchase lines bought for a sale: the cancelled receipts no longer supply it. The order itself still counts as a
   // supplier through its other transfers (a done receipt, an open backorder), so it is judged as one of the "other" orders.
   const orders = new Set(cancelled.map((p) => p.purchase_id).filter((id) => id != null));
@@ -68,6 +71,19 @@ function settleBatches(before, db) {
 /** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
 const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
 
+/** A line without what its reservation put on it: the quantity, the lot and the packages, unless its done quantity was entered. */
+export function releasedLine(line) {
+  const { auto_qty: _part, ...kept } = line;
+  const { quantity: _held, ...released } = kept;
+  const l = autoQuantity(line) ? released : kept;
+  if ((l.quantity != null && l.quantity !== '') || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
+  const nextLine = { ...l };
+  if (nextLine.lot_name) nextLine.lot_name = '';
+  if ('package_id' in nextLine) nextLine.package_id = null;
+  if ('result_package_id' in nextLine) nextLine.result_package_id = null;
+  return nextLine;
+}
+
 /**
  * Odoo's do_unreserve: the reserved stock goes back to free stock and the transfer waits for availability again
  * ("Waiting"), until Check Availability reserves it anew. The lots it held are released with it, so the next reservation
@@ -78,19 +94,9 @@ export function unreservePicking(db, picking) {
   if (!r) throw new Error('Transfer not found');
   if (r.state === 'done') throw new Error("You cannot unreserve a stock move that has been set to 'Done'.");
   if (!holdsStock(r)) return db;
-  const picked = (l) => l.quantity != null && l.quantity !== '';
-  const move_ids = releasePlaces((r.move_ids ?? []).map((line) => {
-    const { auto_qty: _part, ...kept } = line;
-    const { quantity: _held, ...released } = kept;
-    const l = autoQuantity(line) ? released : kept;
-    if (picked(l) || (!l.lot_name && !l.package_id && !l.result_package_id)) return l;
-    const nextLine = { ...l };
-    if (nextLine.lot_name) nextLine.lot_name = '';
-    if ('package_id' in nextLine) nextLine.package_id = null;
-    if ('result_package_id' in nextLine) nextLine.result_package_id = null;
-    return nextLine;
-  }));
-  return write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
+  const move_ids = releasePlaces((r.move_ids ?? []).map(releasedLine));
+  const next = write(db, 'stock.picking', r.id, { state: 'waiting', move_ids: r.move_ids?.some(partlyHeld) ? joinHeld(move_ids) : move_ids });
+  return clearTransferPlannedLinks(next, r, move_ids);
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;

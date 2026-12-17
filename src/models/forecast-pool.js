@@ -6,6 +6,9 @@ import { locationWarehouseId } from './stock-location.js';
 const sameOrUnknown = (a, b) => a == null || b == null || a === b;
 export const warehouseOfLocation = (db, locationId) => (locationId ? locationWarehouseId(db, read(db, 'stock.location', locationId)) : null);
 
+/** The address of a product's Forecasted page; without a warehouse it opens on the first one. */
+export const forecastHref = (productId, warehouseId = null) => `#/inventory/forecast?product_id=${productId}${warehouseId ? `&warehouse_id=${warehouseId}` : ''}`;
+
 /** The product's quants in the company's internal locations, or its loose quantity when it has none. */
 function pieces(db, product, company, refDate) {
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === product.id);
@@ -28,9 +31,10 @@ function pieces(db, product, company, refDate) {
  * A pool with `take(demand, want, how)` and `left()`. A demand names its place, lot and package; `how` is 'place' for
  * goods it can be reserved from and 'transit' for goods of its warehouse waiting outside the main stock. A negative
  * quantity lowers what its warehouse can give, and a lot past its removal date goes only to a demand that names it.
+ * `scope` (forecastScope) keeps the pool to one warehouse. `left()` tells the goods outside the main stock apart.
  */
-export function forecastPool(db, product, company, refDate) {
-  const list = pieces(db, product, company, refDate);
+export function forecastPool(db, product, company, refDate, scope = null) {
+  const list = pieces(db, product, company, refDate).filter((p) => !scope?.warehouseId || (p.loose ? scope.holdsMain : scope.places.has(p.location)));
   const tracked = ['lot', 'serial'].includes(product.tracking);
   const totals = new Map();
   for (const p of list) if (!p.expired) totals.set(p.warehouse, (totals.get(p.warehouse) ?? 0) + p.free);
@@ -62,5 +66,15 @@ export function forecastPool(db, product, company, refDate) {
     }
     return qty - rest;
   };
-  return { take, left: () => [...totals.values()].reduce((sum, n) => sum + Math.max(0, n), 0) };
+  const left = () => {
+    const free = { stock: 0, transit: 0 };
+    for (const [warehouse, total] of totals) {
+      const outside = list.reduce((sum, p) => sum + (p.warehouse === warehouse && !p.expired && !p.loose && !inMainStock(p) ? Math.max(0, p.free) : 0), 0);
+      const transit = Math.min(Math.max(0, total), outside);
+      free.transit += transit;
+      free.stock += Math.max(0, total) - transit;
+    }
+    return free;
+  };
+  return { take, left };
 }

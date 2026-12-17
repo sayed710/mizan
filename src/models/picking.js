@@ -6,6 +6,10 @@ import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
 import { childLocationIds, pastRemoval, removalOrder } from './location-strategy.js';
 import { lineDestination } from './putaway.js';
+import {
+  applyPackageReservation, applyPackageValidationUpdates, isReusablePackage,
+  prepareValidationPackageData, validatePackagesBeforeMove,
+} from './package-ops.js';
 
 const EPS = 1e-8;
 const entered = (l) => l.quantity != null && l.quantity !== '';
@@ -27,7 +31,7 @@ export const withHoldsInDemand = (vals) => (vals.move_ids?.some((l) => autoQuant
   : vals);
 const RESERVING = ['outgoing', 'internal'];
 /** A transfer's shipping policy; one made before the policy existed follows its operation type. */
-const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
+export const shippingPolicy = (db, picking) => picking.move_type || effectivePickingType(db, picking)?.move_type || 'direct';
 /** Whether Check Availability may still find stock for a transfer: it waits, or it holds only part of its demand. */
 export const isShort = (picking) => picking.state === 'waiting' || (picking.state === 'ready' && (picking.move_ids ?? []).some(partlyHeld));
 /** Changing the policy of a transfer that holds part of its goods moves it between Waiting and Ready at once. */
@@ -39,7 +43,7 @@ export function withPolicyState(db, vals, before) {
   const state = shippingPolicy(db, next) === 'one' ? 'waiting' : 'ready';
   return state === next.state ? vals : { ...vals, state };
 }
-const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
+export const isGoods = (db, l) => read(db, 'product', l.product_id)?.type === 'goods';
 /** How many of lot, package and location a demand fixes: the tighter ones choose their stock first. */
 const constraints = (...values) => values.filter(Boolean).length;
 /** The location itself before the shelves below it: goods on a shelf are left for the lines that name it. */
@@ -274,7 +278,7 @@ export function releasePlaces(lines) {
 }
 
 /** Packages whose whole content at `source` the lines take. */
-function wholePackages(db, lines, source, company) {
+export function wholePackages(db, lines, source, company) {
   const places = childLocationIds(db, source);
   const taken = new Map();
   for (const l of lines) if (l.package_id) taken.set(l.package_id, (taken.get(l.package_id) ?? 0) + (Number(l.qty) || 0));
@@ -328,7 +332,7 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
 }
 
 const placed = (chunks) => chunks.length > 1 || chunks.some((c) => c.lotName || c.packageId || c.locationId);
-const typedDone = (l) => entered(l) && !autoQuantity(l);
+export const typedDone = (l) => entered(l) && !autoQuantity(l);
 const unmarked = ({ auto_qty: _held, ...l }) => l;
 
 /** A line the stock covers in part: what was found, held by quantity, and the rest of its demand still to come. */
@@ -366,7 +370,7 @@ export function joinHeld(lines) {
  * something, or only when it holds everything if its shipping policy is "When all products are ready". Either way it
  * keeps what it found.
  */
-function reserveMoveLines(db, picking) {
+export function reserveMoveLines(db, picking) {
   const given = picking.move_ids ?? [];
   if (!RESERVING.includes(picking.picking_type)) return { state: 'ready', move_ids: given };
   // A later step takes only what the step before it brings (Odoo's "Waiting Another Operation").
@@ -418,18 +422,18 @@ function reserveMoveLines(db, picking) {
   });
   if (again) move_ids = joinHeld(move_ids);
   const whole = wholePackages(db, complete ? move_ids : move_ids.map((l) => ({ ...l, qty: heldQty({ state: 'ready' }, l) })), source, company);
-  if (whole.size) move_ids = move_ids.map((l) => (whole.has(l.package_id) && !l.result_package_id ? { ...l, result_package_id: l.package_id } : l));
-  return { state: complete || shippingPolicy(db, picking) !== 'one' ? 'ready' : 'waiting', move_ids };
+  if (whole.size) move_ids = move_ids.map((l) => (whole.has(l.package_id) && !l.result_package_id && !isReusablePackage(db, l.package_id) ? { ...l, result_package_id: l.package_id } : l));
+  return { state: complete || shippingPolicy(db, picking) !== 'one' ? 'ready' : 'waiting', move_ids, whole };
 }
 
 /** Mark as To Do / Check Availability: hold the stock there is, with its places and lots; ready when there is enough to ship. */
 export function reservePicking(db, picking) {
   if (!['draft', 'waiting', 'ready'].includes(picking.state)) throw new Error('Only open transfers can be reserved');
   if (!(picking.move_ids ?? []).length) throw new Error('Add at least one product to the transfer');
-  const { state, move_ids } = reserveMoveLines(db, picking);
+  const { state, move_ids, whole } = reserveMoveLines(db, picking);
   const movesChanged = JSON.stringify(move_ids) !== JSON.stringify(picking.move_ids ?? []);
-  if (picking.state === state && !movesChanged) return db;
-  return write(db, 'stock.picking', picking.id, { state, ...(movesChanged ? { move_ids } : {}) });
+  const next = picking.state === state && !movesChanged ? db : write(db, 'stock.picking', picking.id, { state, ...(movesChanged ? { move_ids } : {}) });
+  return whole ? applyPackageReservation(next, picking.id, picking.move_ids ?? [], whole) : next;
 }
 
 /** Whether `picking` should auto-reserve on `at` according to its operation type's reservation policy. */
@@ -505,11 +509,15 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const moved = whole ? done.map((l) => (l.package_id && l.result_package_id === l.package_id && !whole.has(l.package_id) ? { ...l, result_package_id: null } : l)) : done;
   // Goods leave the named shelves first, so a line on the location above them takes what is left.
   const leaving = whole && moved.some((l) => l.location_id) ? [...moved].sort(deepestFirst(db, (l) => l.location_id)) : moved;
+  validatePackagesBeforeMove(db, picking, leaving);
+  const pkgPrep = prepareValidationPackageData(db, picking, leaving);
   const applied = apply(db, { ...picking, move_ids: leaving }, sign);
   const appliedDone = applied.move_ids ?? leaving;
   let next = write(applied.db ?? applied, 'stock.picking', picking.id, {
-    state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, auto_qty, ...l }) => l), ...queuedDeliveryMail(db, picking),
+    state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, auto_qty, ...l }) => l),
+    package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking),
   });
+  next = applyPackageValidationUpdates(next, pkgPrep, picking.id);
   let backorderId = null;
   if (rest.length && createBackorder) {
     // Odoo's _compute_scheduled_date: the earliest date of the moves left (a move without its own date has the transfer's).

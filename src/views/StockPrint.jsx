@@ -68,7 +68,7 @@ function DeliverySlip({ db, picking, company }) {
   const byPackage = slip.packages.some(Boolean);
   const row = (r, i) => (
     <tr key={`${r.product_id}-${i}`}>
-      <td>{r.product}</td>
+      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}</td>
       {slip.showLot ? <td><bdi>{r.lot}</bdi></td> : <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>}
       <td className="num"><Qty db={db} value={r.delivered} uom={r.uom} /></td>
     </tr>
@@ -100,7 +100,13 @@ function DeliverySlip({ db, picking, company }) {
   );
 }
 
-const Place = ({ name, pack }) => <td><bdi>{name}</bdi>{pack && <div className="muted">{pack}</div>}</td>;
+const Place = ({ name, pack, innerPack }) => (
+  <td>
+    <bdi>{name}</bdi>
+    {pack && <div className="muted">{pack}</div>}
+    {innerPack && <div className="muted">{innerPack}</div>}
+  </td>
+);
 
 function Operations({ db, picking, company }) {
   const ops = pickingOperations(db, picking);
@@ -109,7 +115,7 @@ function Operations({ db, picking, company }) {
     <>
       <td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td>
       {ops.showFrom && (summary ? <td /> : <Place name={l.from} pack={l.fromPackage} />)}
-      {ops.showTo && (summary ? <td /> : <Place name={l.to} pack={l.toPackage} />)}
+      {ops.showTo && (summary ? <td /> : <Place name={l.to} pack={l.toPackage} innerPack={l.toInnerPackage} />)}
     </>
   );
   return (
