@@ -60,7 +60,7 @@
 .paper-detail td:first-child { padding-inline-start: 24px; }
 .paper > address { text-align: start; }
 .paper-title { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
-.paper-group td { background: #f3f4f6; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.paper-group td { background: var(--bg); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .paper-barcode { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; direction: ltr; align-self: flex-start; }
 .paper-barcode svg { display: block; max-width: 100%; }
 .paper-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; text-align: center; }

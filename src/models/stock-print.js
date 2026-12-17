@@ -5,6 +5,8 @@ import { lineDestination } from './putaway.js';
 import { locationCompleteName } from './location-fields.js';
 import { transferWarehouse } from './stock-location.js';
 import { stockUomId } from './uom.js';
+import { resolvePrintPackageNames } from './package-move.js';
+import { packageSubtreeQuants } from './package-tree.js';
 
 const EPS = 1e-8;
 const TITLES = { outgoing: 'Delivery Note', incoming: 'Goods Receipt Note', internal: 'Internal Move' };
@@ -77,8 +79,10 @@ export function deliverySlip(db, picking) {
   const withLots = inventoryFeature(db, 'group_lot_on_delivery_slip');
   const later = picking.state === 'done' ? backordersOf(db, picking) : [];
   const lines = (picking.move_ids ?? []).filter((l) => l.product_id);
-  const rows = sumBy(lines.map((l) => ({ ...about(db, l.product_id), package: packageName(db, l.result_package_id), lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) })),
-    (r) => `${r.product_id}|${r.package}|${r.lot}`, ['ordered', 'delivered']);
+  const rows = sumBy(lines.map((l) => {
+    const { outerName, innerName } = resolvePrintPackageNames(db, picking, l);
+    return { ...about(db, l.product_id), package: outerName, innerPackage: innerName, lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) };
+  }), (r) => `${r.product_id}|${r.package}|${r.innerPackage}|${r.lot}`, ['ordered', 'delivered']);
   const postponed = new Map();
   for (const l of later.flatMap((p) => p.move_ids ?? [])) postponed.set(l.product_id, (postponed.get(l.product_id) ?? 0) + demand(l));
   const ordered = rows.map((row, i) => {
@@ -101,11 +105,14 @@ const byPlace = (a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.t
 
 /** A transfer's lines with the place, lot and package each one uses. */
 function operationLines(db, picking) {
-  return (picking.move_ids ?? []).filter((l) => l.product_id && processed(picking, l) > EPS).map((l) => ({
-    ...about(db, l.product_id), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
-    from: placeName(db, l.location_id ?? picking.location_id), to: placeName(db, lineDestination(picking, l)),
-    fromPackage: packageName(db, l.package_id), toPackage: packageName(db, l.result_package_id),
-  }));
+  return (picking.move_ids ?? []).filter((l) => l.product_id && processed(picking, l) > EPS).map((l) => {
+    const toNames = resolvePrintPackageNames(db, picking, { result_package_id: l.result_package_id });
+    return {
+      ...about(db, l.product_id), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
+      from: placeName(db, l.location_id ?? picking.location_id), to: placeName(db, lineDestination(picking, l)),
+      fromPackage: packageName(db, l.package_id), toPackage: toNames.outerName, toInnerPackage: toNames.innerName,
+    };
+  });
 }
 
 /** Picking operations: one row per product with its total, and one row per place or lot when there is more than one to show. */
@@ -136,7 +143,7 @@ export function returnSlip(db, picking) {
 
 /** What a package holds, by product and lot; an old package without stock has its typed contents. */
 export function packageContents(db, pkg) {
-  const stock = (db.records['stock.quant'] ?? []).filter((q) => q.package_id === pkg.id && Number(q.quantity) > EPS)
+  const stock = packageSubtreeQuants(db, pkg.id)
     .map((q) => ({ ...about(db, q.product_id), qty: Number(q.quantity), lot: q.lot_id ? read(db, 'stock.lot', q.lot_id)?.name ?? '' : '' }));
   if (stock.length) return stock;
   return (pkg.content ?? []).filter((l) => l.product_id && Number(l.qty) > EPS).map((l) => ({ ...about(db, l.product_id), qty: Number(l.qty), lot: '' }));
