@@ -162,6 +162,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
     refund_repartition_line_ids: refRepart,
     ...(invoiceLabel ? { tax_invoice_label: invoiceLabel } : {}),
     ...(tax.uae_tax_category ? { tax_uae_category: tax.uae_tax_category } : {}),
+    ...(tax.tax_exemption_reason_code ? { tax_exemption_reason_code: tax.tax_exemption_reason_code } : {}),
     ...(tax.eta_tax_type ? { tax_eta_type: tax.eta_tax_type } : {}),
     ...(tax.eta_sub_type ? { tax_eta_subtype: tax.eta_sub_type } : {}),
     ...(tax.tax_group_id != null ? { tax_group_id: tax.tax_group_id } : {}),

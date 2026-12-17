@@ -746,10 +746,14 @@ test('PINT AE 1.0.4 rules: seller registration, exemption reason, exempt lines, 
   const exemptSub = children(child(root, 'cac:TaxTotal'), 'cac:TaxSubtotal').find((s) => textOf(s, 'cac:TaxCategory', 'cbc:ID') === 'E');
   assert.equal(textOf(exemptSub, 'cac:TaxCategory', 'cbc:TaxExemptionReasonCode'), 'DL8.46.2');
 
+  // A posted line keeps its exemption code when the tax changes afterwards.
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('0% EXT'), { tax_exemption_reason_code: 'DL8.46.3' });
+  assert.equal(textOf(children(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:TaxTotal'), 'cac:TaxSubtotal').find((s) => textOf(s, 'cac:TaxCategory', 'cbc:ID') === 'E'), 'cac:TaxCategory', 'cbc:TaxExemptionReasonCode'), 'DL8.46.2');
   // IBR-167-AE: an exempt tax without its reason code is refused; IBR-150-AE: so is a seller without registration.
   ctx.db = write(ctx.db, 'account.tax', ctx.tax('0% EXT'), { tax_exemption_reason_code: null });
   ctx.db = write(ctx.db, 'res.company', ctx.co, { company_registry: '' });
-  const errors = validatePintAeDocument(ctx.db, invId);
+  const laterId = createAndPostInvoice(ctx, { lines: [makeInvoiceLine(ctx.db, ctx.co, { name: 'Residential Lease', price_unit: 400, taxId: ctx.tax('0% EXT') })] });
+  const errors = validatePintAeDocument(ctx.db, laterId);
   assert.ok(errors.includes('Set the VAT exemption reason code of the tax on line "Residential Lease"'));
   assert.ok(errors.includes('Seller legal registration is missing'));
   assert.ok(errors.every((e) => translate(e, 'ar') !== e));
@@ -790,4 +794,10 @@ test('PINT AE 1.0.4 rules: exempt-only documents are 480/81 and carry the buyer 
   assert.equal(textOf(rate, 'cbc:TargetCurrencyCode'), 'AED');
   assert.equal(Number(textOf(rate, 'cbc:CalculationRate')), 4);
   assert.ok(usd.children.indexOf(rate) < usd.children.indexOf(child(usd, 'cac:TaxTotal')));
+
+  // The contact tab follows the same UAE test as the export: an AE country is enough.
+  const tab = models['res.partner'].form.tabs.find((tb) => tb.label === 'UAE E-Invoicing');
+  const companies = ctx.db.records['res.company'].map((c) => (c.id === ctx.co ? { ...c, chart_template: 'generic_coa', tax_return_template: null } : c));
+  const db = { ...ctx.db, records: { ...ctx.db.records, 'res.company': companies }, settings: { ...ctx.db.settings, current_company_id: ctx.co } };
+  assert.equal(tab.when({}, db), true);
 });

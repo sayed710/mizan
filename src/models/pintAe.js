@@ -858,7 +858,8 @@ export function buildPintAeXml(db, moveOrId) {
       '  <cac:TaxExchangeRate>',
       `    <cbc:SourceCurrencyCode>${escapeXml(docCurrencyCode)}</cbc:SourceCurrencyCode>`,
       '    <cbc:TargetCurrencyCode>AED</cbc:TargetCurrencyCode>',
-      `    <cbc:CalculationRate>${round(aedContext.rateToAed, 6)}</cbc:CalculationRate>`,
+      // The rate the AED amounts were computed with, to 12 significant digits: never rounded to zero.
+      `    <cbc:CalculationRate>${Number(Number(aedContext.rateToAed).toPrecision(12))}</cbc:CalculationRate>`,
       `    <cbc:Date>${escapeXml(issueDate)}</cbc:Date>`,
       '  </cac:TaxExchangeRate>',
     );

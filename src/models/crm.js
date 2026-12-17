@@ -1220,9 +1220,13 @@ export const crmModels = {
         },
         {
           label: 'UAE E-Invoicing',
+          // Same test as pintAe isUaeCompany (imported there would be circular): UAE template or AE country.
           when: (r, db) => {
             const co = db ? read(db, 'res.company', db.settings?.current_company_id ?? getActiveCompany() ?? 1) : null;
-            return co?.chart_template === 'ae' || co?.tax_return_template === 'ae_vat';
+            if (!co) return false;
+            if (co.chart_template === 'ae' || co.tax_return_template === 'ae_vat') return true;
+            const country = co.country_id ?? (co.partner_id ? read(db, 'res.partner', co.partner_id)?.country_id : null);
+            return country != null && country === countryIdFor(db, 'AE');
           },
           fields: ['pint_ae_endpoint', 'company_registry', 'pint_ae_legal_id_type', 'pint_ae_legal_authority'],
         },
