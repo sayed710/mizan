@@ -23,10 +23,12 @@ export function effectiveToOrder(db, op, at = today()) {
 }
 
 export function deleteUnusedAutoOrderpoints(db, ids, at = today()) {
-  const toDelete = ids.filter((id) => {
-    const r = read(db, 'stock.warehouse.orderpoint', id);
-    return r && r.auto_created && r.trigger === 'manual' && effectiveToOrder(db, r, at) <= 0;
-  });
+  // Stored rows first: reading a rule computes its whole plan, which only the report's own rules need here.
+  const wanted = new Set(ids);
+  const toDelete = (db.records['stock.warehouse.orderpoint'] ?? [])
+    .filter((r) => wanted.has(r.id) && r.auto_created && r.trigger === 'manual')
+    .filter((r) => effectiveToOrder(db, read(db, 'stock.warehouse.orderpoint', r.id), at) <= 0)
+    .map((r) => r.id);
   return toDelete.length ? unlink(db, 'stock.warehouse.orderpoint', toDelete) : db;
 }
 
