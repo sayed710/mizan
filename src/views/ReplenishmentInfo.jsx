@@ -12,44 +12,26 @@ import {
 import { write } from '../orm.js';
 import { formatDate } from '../ui.jsx';
 
+const Line = ({ label, children }) => <div className="field"><span className="field-label">{t(label)}</span><span>{children}</span></div>;
+
 function LeadTimeline({ info, draft, onChangeMinMax }) {
   return (
     <div>
-      <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px 16px', margin: 0 }}>
-        {info.isManufacture ? (
-          <><dt className="muted">{t('Manufacturing Lead Time')}</dt><dd style={{ margin: 0 }}>+ {info.leadDays} {t('days')}</dd></>
-        ) : (
-          <><dt className="muted">{t('Days to Purchase')}</dt><dd style={{ margin: 0 }}>+ {info.daysToPurchase} {t('days')}</dd></>
-        )}
-        <dt className="muted">{t('Order Deadline')}</dt><dd style={{ margin: 0 }}>{formatDate(info.orderDeadline)}</dd>
-        {!info.isManufacture && (
-          <><dt className="muted">{t('Vendor Lead Time')}</dt><dd style={{ margin: 0 }}>+ {info.vendorLeadTime} {t('days')}</dd></>
-        )}
-        <dt className="muted">{t('Receipt Date')}</dt><dd style={{ margin: 0 }}>{formatDate(info.receiptDate)}</dd>
-        <dt className="muted">{t('Time Horizon')}</dt><dd style={{ margin: 0 }}>+ {info.horizonDays} {t('days')}</dd>
-        <dt className="muted">{t('Forecast at horizon date')}</dt><dd style={{ margin: 0 }}>{info.forecastAtHorizon}</dd>
-        <dt className="muted"><label htmlFor="rep-info-min">{t('Min')}</label></dt>
-        <dd style={{ margin: 0 }}>
-          <input
-            id="rep-info-min"
-            type="number"
-            step="any"
-            value={draft.min}
-            onChange={(e) => onChangeMinMax({ min: e.target.value })}
-          />
-        </dd>
-        <dt className="muted"><label htmlFor="rep-info-max">{t('Max')}</label></dt>
-        <dd style={{ margin: 0 }}>
-          <input
-            id="rep-info-max"
-            type="number"
-            step="any"
-            value={draft.max}
-            onChange={(e) => onChangeMinMax({ max: e.target.value })}
-          />
-        </dd>
-        <dt className="muted">{t('To Order')}</dt><dd style={{ margin: 0 }}>{info.toOrder}</dd>
-      </dl>
+      {info.isManufacture
+        ? <Line label="Manufacturing Lead Time">+ {info.leadDays} {t('days')}</Line>
+        : <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
+      <Line label="Order Deadline">{formatDate(info.orderDeadline)}</Line>
+      {!info.isManufacture && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
+      <Line label="Receipt Date">{formatDate(info.receiptDate)}</Line>
+      <Line label="Time Horizon">+ {info.horizonDays} {t('days')}</Line>
+      <Line label="Forecast at horizon date">{info.forecastAtHorizon}</Line>
+      {[['min', 'Min'], ['max', 'Max']].map(([key, label]) => (
+        <div className="field" key={key}>
+          <label htmlFor={`rep-info-${key}`}>{t(label)}</label>
+          <input id={`rep-info-${key}`} type="number" step="any" value={draft[key]} onChange={(e) => onChangeMinMax({ [key]: e.target.value })} />
+        </div>
+      ))}
+      <Line label="To Order"><strong>{info.toOrder}</strong></Line>
     </div>
   );
 }
@@ -63,7 +45,7 @@ function SuggestionDays({ draft, leadDays, setDraft }) {
     <>
       <div className="field">
         <label htmlFor="rep-info-coverage">{t('Min')}</label>
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div className="field-inline rep-info-inline">
           <input
             id="rep-info-coverage"
             type="number"
@@ -71,14 +53,13 @@ function SuggestionDays({ draft, leadDays, setDraft }) {
             aria-label={t('Coverage Days')}
             value={draft.coverage}
             onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { coverage: e.target.value }))}
-            style={{ width: 72 }}
           />
           <span className={`badge badge-${tone}`}>{t('days')}</span>
         </div>
       </div>
       <div className="field">
         <label htmlFor="rep-info-frequency">{t('Max')}</label>
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div className="field-inline rep-info-inline">
           <input
             id="rep-info-frequency"
             type="number"
@@ -86,7 +67,6 @@ function SuggestionDays({ draft, leadDays, setDraft }) {
             aria-label={t('Frequency Days')}
             value={draft.frequency}
             onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { frequency: e.target.value }))}
-            style={{ width: 72 }}
           />
           <span>{t('days')}</span>
         </div>
@@ -113,21 +93,21 @@ function SuggestionPanel({ db, ruleId, info, draft, setDraft, at }) {
       <h3>{t('Min - Max Suggestion')}</h3>
       <div className="field">
         <label htmlFor="rep-info-based">{t('Based on')}</label>
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div className="field-inline rep-info-inline">
           <select id="rep-info-based" value={draft.basedOn} onChange={(e) => onPeriodOrFactor(e.target.value, draft.factor)}>
             {BASED_ON_CHOICES.map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}
           </select>
           <span>×</span>
           <input type="number" step="any" aria-label={t('Factor %')} value={draft.factor}
-            onChange={(e) => onPeriodOrFactor(draft.basedOn, e.target.value)} style={{ width: 72 }} />
+            onChange={(e) => onPeriodOrFactor(draft.basedOn, e.target.value)} />
           <span>%</span>
         </div>
       </div>
       <div className="field">
         <label htmlFor="rep-info-demand">{t('Demand is')}</label>
-        <div className="row" style={{ alignItems: 'center' }}>
-          <input id="rep-info-demand" type="number" step="any" value={draft.demand}
-            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { demand: e.target.value }, { switchedDemand: true }))} style={{ width: 90 }} />
+        <div className="field-inline rep-info-inline">
+          <input id="rep-info-demand" type="number" step="any" value={typeof draft.demand === 'string' ? draft.demand : Math.round(draft.demand * 100) / 100}
+            onChange={(e) => setDraft((prev) => applySuggestionChange(prev, { demand: e.target.value }, { switchedDemand: true }))} />
           <span>{info.uomName}/{t('day')}</span>
         </div>
       </div>
@@ -183,7 +163,7 @@ const initialDraft = (info) => ({
 function InfoBody({ db, ruleId, info, draft, setDraft, tab, at, onSelectVendor }) {
   if (tab === 0 || info.isManufacture) {
     return (
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+      <div className="rep-info">
         <LeadTimeline
           info={info}
           draft={draft}
@@ -234,8 +214,7 @@ export function ReplenishmentInfo({ db, ruleId, commit, onClose, at = today() })
 
   return (
     <div className="wizard-backdrop" onClick={onClose}>
-      <div className="wizard" role="dialog" aria-modal="true" aria-labelledby="rep-info-title"
-        style={{ maxWidth: 'min(760px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+      <div className="wizard wizard-wide" role="dialog" aria-modal="true" aria-labelledby="rep-info-title" onClick={(e) => e.stopPropagation()}>
         <h2 id="rep-info-title">{t('Replenishment Information for {product} in {company}', { product: info.productName, company: info.companyName })}</h2>
         {error && <div className="alert" role="alert">{error}</div>}
         {!info.isManufacture && (

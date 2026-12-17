@@ -232,11 +232,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
               : showAvatar ? <span className="list-avatar-cell"><Avatar name={r.name || text} size={24} /><span>{text}</span></span>
               : showPlaceholderCode ? <span className="muted" style={{ opacity: 0.6 }}>{r.placeholder_code}</span>
               : badge && text ? <span className={badge}>{text}</span> : text}
-            {rowWarnings.map((w, i) => (
-              <div key={w.key ?? i} style={{ marginTop: 4 }}>
-                <span className="badge badge-warning" role="note" title={t(w.message)}>⚠ {t(w.message)}</span>
-              </div>
-            ))}
+            {rowWarnings.map((w) => <span key={w.key} className="badge badge-warning" role="img" aria-label={t(w.message)} title={t(w.message)} style={{ marginInlineStart: 6 }}>⚠</span>)}
           </td>
         );
       })}
