@@ -1,7 +1,6 @@
 // Done-transfer quantity corrections inside a synced diff: recognised by appended `corrections` rows and replayed on the server.
 import { getActiveCompany, read, setActiveCompany } from './orm.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
-import { doneQty } from './models/picking.js';
 
 const EPS = 1e-8;
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
@@ -43,11 +42,7 @@ export function pickingCorrections(original, _staged, changed, layers) {
     const oldCorr = before.corrections ?? [];
     const newCorr = rec.corrections ?? [];
     if (newCorr.length <= oldCorr.length) continue;
-    const oldMoves = before.move_ids ?? [];
     const newMoves = rec.move_ids ?? [];
-    const qtyChanged = oldMoves.length === newMoves.length
-      && oldMoves.some((m, i) => Math.abs(doneQty(newMoves[i]) - doneQty(m)) > EPS);
-    if (!qtyChanged) continue;
     for (const round of splitRounds(newCorr.slice(oldCorr.length))) {
       const products = [...new Set(round.map((c) => newMoves[c.line_index]?.product_id).filter(Boolean))];
       const claimed = claimRoundLayers(rec, round, layers, usedIds);

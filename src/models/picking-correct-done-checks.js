@@ -50,7 +50,7 @@ function checkLandedCosts(db, picking, changes) {
       l.picking_id === picking.id && l.product_id === p.id && l.kind === 'landed'
     ));
     if (hasLayer || (p.type === 'goods' && activeLc)) {
-      throw new Error('Cancel or reverse its landed costs first');
+      throw new Error('Transfers with validated landed costs cannot be corrected; use a return or a new receipt instead');
     }
   }
 }

@@ -1279,8 +1279,9 @@ export const valuationModels = {
     },
     defaults: () => ({ date: today(), remaining_qty: 0, remaining_value: 0 }),
     onCreate: (db, rec) => {
-      if (rec.kind !== 'landed' || read(db, 'product', rec.product_id)?.lot_valuated) return splitLandedLayerOnCreate(db, rec, lotOps);
-      return settleCost(db, rec.product_id, null, rec.company_id ?? 1, costMethod(db, rec.product_id));
+      if (rec.kind !== 'landed') return db;
+      if (rec.lot_id == null && read(db, 'product', rec.product_id)?.lot_valuated) return splitLandedLayerOnCreate(db, rec, lotOps);
+      return settleCost(db, rec.product_id, rec.lot_id ?? null, rec.company_id ?? 1, costMethod(db, rec.product_id));
     },
     guard: (db, before, layer) => {
       if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'location_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {

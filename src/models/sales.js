@@ -22,7 +22,7 @@ import { dueDate } from './terms.js';
 import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
-import { SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
+import { LANDED_SPLIT_METHODS, SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
 import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
 import { documentCurrency, roundCurrency } from '../money.js';
@@ -922,6 +922,15 @@ export const salesModels = {
       weight: { type: 'float', label: 'Weight (kg)' },
       volume: { type: 'float', label: 'Volume' },
       landed_cost_ok: { type: 'boolean', label: 'Landed Cost' },
+      split_method_landed_cost: {
+        type: 'selection', label: 'Default Split Method', options: LANDED_SPLIT_METHODS,
+        hideWhen: (r) => !r?.landed_cost_ok,
+      },
+      landed_cost_on_product_ids: {
+        type: 'many2many', relation: 'product', label: 'Apply Landed Cost On', widget: 'many2many_tags',
+        domain: (p, r) => p.type === 'goods' && (!p.company_id || !r?.company_id || p.company_id === r.company_id),
+        hideWhen: (r) => !r?.landed_cost_ok,
+      },
       route: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor' },
       tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']], hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !(r?.tracking && r.tracking !== 'none') },
@@ -954,6 +963,9 @@ export const salesModels = {
       if (['tracking', 'type'].includes(key) && (r.type !== 'goods' || !['lot', 'serial'].includes(r.tracking))) {
         return { lot_valuated: false };
       }
+      if (key === 'landed_cost_ok' && r.landed_cost_ok && !r.split_method_landed_cost) {
+        return { split_method_landed_cost: 'equal' };
+      }
       if (key === 'taxes_id') return { tax_id: r.taxes_id?.[0] ?? null };
       if (key === 'tax_id') return { taxes_id: r.tax_id != null ? [r.tax_id] : [] };
       if (key === 'supplier_taxes_id') return { supplier_tax_id: r.supplier_taxes_id?.[0] ?? null };
@@ -982,6 +994,11 @@ export const salesModels = {
       }
       if (r.lot_valuated && (r.type !== 'goods' || !['lot', 'serial'].includes(r.tracking))) {
         return 'Only goods tracked by lot or serial number can be valued by lot';
+      }
+      for (const id of r.landed_cost_on_product_ids ?? []) {
+        const target = read(db, 'product', id);
+        if (!target || target.type !== 'goods') return 'Apply Landed Cost On only accepts goods';
+        if (r.company_id && target.company_id && target.company_id !== r.company_id) return 'Apply Landed Cost On product belongs to another company';
       }
       if (!r.uom_po_id) return null;
       const stock = r.uom_id ? read(db, 'uom.uom', r.uom_id) : uomForLegacy(db, r.uom ?? 'unit');
@@ -1027,7 +1044,7 @@ export const salesModels = {
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'product_id', target: 'inventory/putaway-rules' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },

@@ -7689,7 +7689,17 @@ export const accountingModels = {
             const posted = postedBillLine(r, index);
             if (!posted) throw new Error('Bill line has no identifiable posted journal amount');
             const { amount, account } = posted;
-            return [{ name: product.name || 'Freight', amount, account_id: account, split_method: 'quantity', source_bill_line: index, source_bill_amount: amount, source_bill_account_id: account }];
+            return [{
+              product_id: product.id,
+              name: product.name || 'Freight',
+              amount,
+              account_id: account,
+              split_method: product.split_method_landed_cost || 'equal',
+              apply_on_product_ids: [...(product.landed_cost_on_product_ids ?? [])],
+              source_bill_line: index,
+              source_bill_amount: amount,
+              source_bill_account_id: account,
+            }];
           });
           if (!lines.length) {
             if (warnings.length) throw new Error(warnings.join('\n'));

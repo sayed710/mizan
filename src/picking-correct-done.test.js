@@ -359,7 +359,7 @@ test('Part 3b: Quants (place/lot/package), PO/SO lines, returns, and refusals', 
   const expAcc = search(db, 'account.account').find((a) => a.account_type === 'expense') ?? search(db, 'account.account')[0];
   const lc = create(db, 'stock.landed.cost', { name: 'LC-1', picking_id: poPickId, company_id: 1, cost_lines: [{ name: 'Freight', amount: 14, account_id: expAcc.id, split_method: 'quantity' }] });
   const lcDb = applyLandedCost(lc.db, read(lc.db, 'stock.landed.cost', lc.id));
-  assert.throws(() => correctDoneQuantities(lcDb, read(lcDb, 'stock.picking', poPickId), [8]), /Cancel or reverse its landed costs first/);
+  assert.throws(() => correctDoneQuantities(lcDb, read(lcDb, 'stock.picking', poPickId), [8]), /validated landed costs/);
 
   const scr = create(db, 'stock.scrap', { product_id: stdProd.id, scrap_qty: 1, location_id: stockLoc.id, company_id: 1 });
   const scrDb = validateScrap(scr.db, read(scr.db, 'stock.scrap', scr.id));
@@ -702,4 +702,25 @@ test('Part 5b: Lifecycle cases with applyDiff and valuation invariant at every s
   c2Db = sync(c2Db, correctDoneQuantities(c2Db, read(c2Db, 'stock.picking', c2P.id), [5]), { isAdmin: true, companies: new Set([1, 2]) });
   assert.equal(valuationReport(c2Db, { companyId: c2.id })[avgProd.id].qty, 5);
   assertReportMatchesAccount(c2Db, avgProd.id, c2.id);
+});
+
+test('a correction taken back before the sync is repeated by the server, and reserved goods leave the open delivery short', () => {
+  let db = seed();
+  const prod = makeProduct(db, { name: 'Round Trip Item', cost: 10, cost_method: 'average' });
+  const tr = doTransfer(prod.db, 'incoming', [{ product_id: prod.id, qty: 10 }]);
+  db = tr.db;
+  let next = correctDoneQuantities(db, read(db, 'stock.picking', tr.id), [12]);
+  next = correctDoneQuantities(next, read(next, 'stock.picking', tr.id), [10]);
+  const synced = sync(db, next, { isAdmin: false, companies: new Set([1]) });
+  assert.equal(read(synced, 'stock.picking', tr.id).corrections.length, 2);
+  const inflated = { ...next, records: { ...next.records, 'stock.quant': next.records['stock.quant'].map((q) => (q.product_id === prod.id ? { ...q, quantity: 99 } : q)) } };
+  assert.throws(() => sync(db, inflated, { isAdmin: false, companies: new Set([1]) }), /valuation|stock|match/i);
+
+  const out = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: prod.id, qty: 8 }] });
+  db = run(out.db, 'stock.picking', out.id, 'Mark as Todo');
+  assert.equal(read(db, 'stock.picking', out.id).state, 'ready');
+  db = correctDoneQuantities(db, read(db, 'stock.picking', tr.id), [5]);
+  const quants = search(db, 'stock.quant').filter((q) => q.product_id === prod.id);
+  assert.equal(quants.reduce((s, q) => s + q.quantity, 0), 5);
+  assert.ok(quants.every((q) => (q.reserved_quantity ?? 0) <= q.quantity), JSON.stringify(quants));
 });

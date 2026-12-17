@@ -1,17 +1,13 @@
-// Procurement routes (make-to-order buy/manufacture, dropship), storage locations and landed costs.
-import { create, read, search, write } from '../orm.js';
+// Procurement routes (make-to-order buy/manufacture, dropship) and storage locations.
+import { create, read, search } from '../orm.js';
 import { today } from './common.js';
-import { invoiceCounterpartAccount, partnerAccount, postEntry, postedBillLine } from './ledger.js';
-import { costMethod, ownedQuantity, stockAccount, writeCost } from './valuation.js';
-import { isPeriodicValuation, productProperty } from './productconfig-helpers.js';
-import { allocateCents, companyCurrencyRecord, round } from '../money.js';
+import { companyCurrencyRecord } from '../money.js';
 import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
-
-const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
-
+import { doneQty } from './picking.js';
+export { applyLandedCost } from './landed-costs.js';
 
 /** Select a route by sale line, package, product, then nearest product category. */
 export function routeAction(db, product, line = {}) {
@@ -234,148 +230,15 @@ export function replenish(db, at = today(), tolerant = (step) => step) {
   return toOrder.reduce((acc, op) => orderOne(acc, op.id), db);
 }
 
-/** Cost reclassification, difference and capitalization lines shared across periodic and perpetual landed costs. */
-function landedCostEntryLines(db, lc, group, { stock, expense, capitalized, expensed, isPeriodic }) {
-  const entryLines = [];
-  const payable = () => lc.bill_id ? invoiceCounterpartAccount(db, read(db, 'account.move', lc.bill_id)) : partnerAccount(db, null, lc.company_id, 'payable');
-  for (const c of group.costs) {
-    if (!isPeriodic && !lc.bill_id && !c.recognized_account_id) continue;
-    const costAccount = read(db, 'account.account', c.account_id);
-    const costId = costAccount?.id;
-    const isExpense = ['expense', 'expense_direct_cost', 'expense_other'].includes(costAccount?.account_type);
-    // Bill-linked costs reclassify the posted amount to the selected account,
-    // regardless of its type. Manual costs retain their existing expense treatment.
-    const debitAccount = c.recognized_account_id ? costId : (isPeriodic ? (isExpense ? costId : expense) : (costId || expense));
-    const originalAccount = c.recognized_account_id;
-    if (c.recognized && originalAccount && originalAccount !== debitAccount) {
-      entryLines.push({ account: originalAccount, credit: c.recognized }, { account: debitAccount, debit: c.recognized });
-    }
-    const difference = round(c.amount - c.recognized);
-    if (!difference) continue;
-    const creditAccount = !lc.bill_id && !c.recognized_account_id && !isExpense && costId && costId !== stockAccount(db, group.product, 'input', lc.company_id ?? 1) ? costId : payable();
-    const value = Math.abs(difference);
-    entryLines.push(
-      difference > 0 ? { account: debitAccount, debit: value } : { account: debitAccount, credit: value },
-      difference > 0 ? { account: creditAccount, credit: value } : { account: creditAccount, debit: value },
-    );
-  }
-  if (!isPeriodic) {
-    const credits = group.costs.filter((c) => c.amount).map((c) => ({
-      account: c.account_id || (lc.bill_id ? expense : payable()),
-      credit: c.amount,
-    }));
-    entryLines.push(
-      ...(capitalized ? [{ account: stock, debit: capitalized }] : []),
-      ...(expensed ? [{ account: expense, debit: expensed }] : []),
-      ...credits,
-    );
-  }
-  return entryLines;
-}
-
-/** Allocate each cost line to receipt-specific layers, recognizing the consumed share as expense. */
-export function applyLandedCost(db, lc) {
-  if (lc.state === 'done') throw new Error('These landed costs are already posted');
-  const ids = [...new Set([...(lc.picking_ids ?? []), lc.picking_id].filter(Boolean))];
-  const pickings = ids.map((id) => read(db, 'stock.picking', id));
-  if (!pickings.length || pickings.some((p) => !p || p.state !== 'done' || p.picking_type !== 'incoming' || (p.company_id ?? 1) !== (lc.company_id ?? 1))) throw new Error('Select validated receipts in the same company');
-  const groups = new Map();
-  for (const picking of pickings) for (const move of picking.move_ids ?? []) {
-    const product = read(db, 'product', move.product_id);
-    if (!product || product.type !== 'goods') continue;
-    const key = `${picking.id}:${product.id}`;
-    const group = groups.get(key) ?? { picking, product, qty: 0, amount: 0, costs: [] };
-    group.qty += Number(move.qty) || 0; groups.set(key, group);
-  }
-  const targets = [...groups.values()];
-  if (!targets.length || !(lc.cost_lines ?? []).length) throw new Error('Nothing to allocate');
-  for (const group of targets) {
-    const isPeriodic = isPeriodicValuation(db, group.product, group.picking.company_id ?? lc.company_id ?? 1);
-    group.isPeriodic = isPeriodic;
-    group.layers = isPeriodic ? [] : (db.records['stock.valuation.layer'] ?? []).filter((l) => l.picking_id === group.picking.id && l.product_id === group.product.id && l.kind === 'in' && l.quantity > 0);
-    if (!isPeriodic && !group.layers.length) throw new Error('The selected receipt has no valuation history');
-  }
-  let total = 0;
-  const bill = lc.bill_id && read(db, 'account.move', lc.bill_id);
-  const sources = new Set();
-  for (const cost of lc.cost_lines) {
-    let recognized = 0;
-    let recognizedAccount = null;
-    if (cost.source_bill_line != null) {
-      const index = cost.source_bill_line;
-      const line = Number.isInteger(index) && index >= 0 ? bill?.invoice_line_ids?.[index] : null;
-      const posted = line && postedBillLine(bill, index);
-      if (!posted || cost.source_bill_amount !== posted.amount || cost.source_bill_account_id !== posted.account) throw new Error('Invalid landed cost bill-line source');
-      const { account, amount: original } = posted;
-      if (bill?.state !== 'posted' || bill.move_type !== 'in_invoice' || (bill.company_id ?? 1) !== (lc.company_id ?? 1) || !line || sources.has(index)) throw new Error('Invalid or duplicate landed cost bill-line source');
-      const alreadyUsed = (db.records['stock.landed.cost'] ?? []).some((other) => other.id !== lc.id && other.state === 'done' && other.bill_id === lc.bill_id && (other.cost_lines ?? []).some((item) => item.source_bill_line === index));
-      if (alreadyUsed) throw new Error('Bill-line source already recognized by another landed cost');
-      sources.add(index);
-      if (!cost.account_id || !read(db, 'account.account', cost.account_id)) throw new Error('Select an account for each bill-linked cost line');
-      recognized = original;
-      recognizedAccount = account;
-    }
-    const amount = Number(cost.amount);
-    if (!Number.isFinite(amount) || (amount < 0 && cost.source_bill_line == null)) throw new Error('Enter a nonnegative cost unless it is linked to a bill line');
-    total = round(total + amount);
-    const method = cost.split_method || 'quantity';
-    const weights = targets.map(({ product, qty, layers, isPeriodic }) => method === 'equal' ? 1 : method === 'quantity' ? qty
-      : method === 'value' ? (isPeriodic ? qty * (Number(product.cost) || 0) : layers.reduce((sum, layer) => sum + layer.value, 0))
-        : method === 'weight' ? qty * (Number(product.weight) || 0) : method === 'volume' ? qty * (Number(product.volume) || 0) : NaN);
-    const shares = allocateCents(amount, weights);
-    const recognizedShares = allocateCents(recognized, weights);
-    for (const [i, group] of targets.entries()) {
-      group.amount = round(group.amount + shares[i]);
-      group.costs.push({ amount: shares[i], recognized: recognizedShares[i], recognized_account_id: recognizedAccount, account_id: cost.account_id });
-    }
-  }
-  const receiptTotals = new Map();
-  for (const group of targets) receiptTotals.set(group.picking.id, round((receiptTotals.get(group.picking.id) ?? 0) + group.amount));
-  if ([...receiptTotals.values()].some((amount) => amount < 0)) throw new Error('Landed cost net for each receipt must be nonnegative');
-  if (!total && !targets.some((g) => g.costs.some((c) => c.amount || c.recognized))) throw new Error('Nothing to allocate');
-  let next = db;
-  for (const group of targets) {
-    const { picking, product: p, amount, layers, isPeriodic } = group;
-    const method = costMethod(next, p.id);
-    const received = isPeriodic ? group.qty : layers.reduce((sum, l) => sum + l.quantity, 0);
-    const remaining = isPeriodic ? 0 : layers.reduce((sum, l) => sum + l.remaining_qty, 0);
-    const capitalized = isPeriodic || method === 'standard' ? 0 : round(amount * remaining / received);
-    const expensed = round(amount - capitalized);
-    const active = layers.filter((l) => l.remaining_qty > 0);
-    const layerShares = active.length ? allocateCents(capitalized, active.map((l) => l.remaining_qty)) : [];
-    if (active.some((layer, index) => round(layer.remaining_value + layerShares[index]) < 0)) throw new Error('Landed cost would make a valuation layer negative');
-    const qty = ownedQuantity(next, read(next, 'product', p.id), lc.company_id ?? 1);
-    if (!isPeriodic && method === 'average' && capitalized && qty > 0 && round((Number(p.cost) || 0) + capitalized / qty) < 0) throw new Error('Landed cost would make inventory value negative');
-    for (const [index, layer] of active.entries()) {
-      const share = layerShares[index];
-      if (share) next = write(next, 'stock.valuation.layer', layer.id, { remaining_value: round(layer.remaining_value + share) });
-    }
-    if (!isPeriodic && method === 'average' && capitalized && qty > 0) next = writeCost(next, p.id, round((Number(p.cost) || 0) + capitalized / qty));
-    let entryId = null;
-    if (group.costs.some((c) => c.amount || c.recognized)) {
-      const stock = isPeriodic ? null : stockAccount(next, p, 'valuation', lc.company_id ?? 1);
-      const expense = stockAccount(next, p, 'cogs', lc.company_id ?? 1);
-      const journal = read(next, 'account.journal', lc.journal_id || productProperty(next, p, 'property_stock_journal'))?.code || 'MISC';
-      const entryLines = landedCostEntryLines(next, lc, group, { stock, expense, capitalized, expensed, isPeriodic });
-      if (entryLines.length) {
-        const entry = postEntry(next, { journal, date: lc.date || today(), company: lc.company_id ?? 1, ref: `Landed costs ${picking.name}`, lines: entryLines });
-        next = entry.db; entryId = entry.id;
-      }
-    }
-    if (!isPeriodic && capitalized) next = create(next, 'stock.valuation.layer', { company_id: lc.company_id ?? 1, product_id: p.id, date: lc.date || today(), reference: `Landed costs ${picking.name}`, description: `Landed costs ${picking.name}`, quantity: 0, value: capitalized, unit_cost: 0, kind: 'landed', picking_id: picking.id, move_id: entryId }).db;
-  }
-  return write(next, 'stock.landed.cost', lc.id, { state: 'done', amount_total: total });
-}
-
 /** On-hand per location from validated transfers that carry locations (incoming adds to dest, outgoing removes from source). */
 export function locationStock(db, productId) {
   const by = new Map();
   for (const p of search(db, 'stock.picking').filter((x) => x.state === 'done')) {
     for (const m of (p.move_ids ?? []).filter((x) => x.product_id === productId)) {
       const dest = lineDestination(p, m);
-      if (dest) by.set(dest, (by.get(dest) ?? 0) + Number(m.qty));
+      if (dest) by.set(dest, (by.get(dest) ?? 0) + doneQty(m));
       const source = m.location_id ?? p.location_id;
-      if (source) by.set(source, (by.get(source) ?? 0) - Number(m.qty));
+      if (source) by.set(source, (by.get(source) ?? 0) - doneQty(m));
     }
   }
   return [...by].filter(([, q]) => q !== 0).map(([location_id, qty]) => ({ location_id, qty }));
@@ -428,40 +291,5 @@ export const routeModels = {
     kanban: { title: 'name', lines: ['parent_id', 'usage'] },
     list: ['name', 'parent_id', 'usage', 'barcode'],
     form: { title: 'name', groups: [['parent_id', 'usage'], ['barcode']], chatter: true },
-  },
-
-  'stock.landed.cost': {
-    label: 'Landed Costs',
-    fields: {
-      name: { type: 'char', label: 'Reference', required: true },
-      picking_id: { type: 'many2one', relation: 'stock.picking', label: 'Receipt' },
-      picking_ids: { type: 'many2many', relation: 'stock.picking', label: 'Receipts' },
-      bill_id: { type: 'many2one', relation: 'account.move', label: 'Vendor Bill', readonly: true },
-      source_warning: { type: 'text', label: 'Bill Source Warning', readonly: true },
-      date: { type: 'date', label: 'Date' },
-      journal_id: { type: 'many2one', relation: 'account.journal', label: 'Journal' },
-      cost_lines: {
-        type: 'one2many',
-        label: 'Additional Costs',
-        fields: { name: { type: 'char', label: 'Description' }, amount: { type: 'monetary', label: 'Cost' }, account_id: { type: 'many2one', relation: 'account.account', label: 'Account' }, source_bill_line: { type: 'integer', label: 'Bill Line Index (starting at 0)' }, source_bill_amount: { type: 'monetary', label: 'Bill Line Amount', readonly: true, hidden: true }, source_bill_account_id: { type: 'many2one', relation: 'account.account', label: 'Bill Line Account', readonly: true, hidden: true }, split_method: { type: 'selection', label: 'Split Method', options: [['quantity', 'By Quantity'], ['equal', 'Equal'], ['value', 'By Value'], ['weight', 'By Weight'], ['volume', 'By Volume']] } },
-        newLine: () => ({ name: 'Freight', amount: 0, split_method: 'quantity' }),
-      },
-      amount_total: { type: 'monetary', label: 'Total', readonly: true },
-      state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['done', 'Posted']] },
-    },
-    defaults: () => ({ date: today(), state: 'draft', cost_lines: [] }),
-    guard: (db, before, after) => before?.state === 'done' && ['state', 'company_id', 'picking_id', 'picking_ids', 'bill_id', 'date', 'journal_id', 'cost_lines', 'amount_total'].some((key) => stableValue(before[key]) !== stableValue(after[key])) ? 'Posted landed costs cannot be changed' : null,
-    protectDelete: (db, r) => r.state === 'done' ? 'Posted landed costs cannot be deleted' : null,
-    kanban: { title: 'name', lines: ['picking_id', 'amount_total'], badge: 'state' },
-    list: ['date', 'name', 'picking_id', 'amount_total', 'state'],
-    form: {
-      statusbar: 'state',
-      lockedWhen: (r) => r.state === 'done',
-      buttons: [{ label: 'Validate', primary: true, when: (r) => r.state === 'draft', run: (db, r) => ({ db: applyLandedCost(db, r) }) }],
-      title: 'name',
-      groups: [['picking_id', 'picking_ids', 'journal_id'], ['date', 'amount_total'], ['source_warning']],
-      tabs: [{ label: 'Additional Costs', fields: ['cost_lines'] }],
-      chatter: true,
-    },
   },
 };
