@@ -2,6 +2,8 @@
 import { getActiveCompany, read, setActiveCompany } from './orm.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
 const EPS = 1e-8;
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
@@ -56,11 +58,14 @@ export function pickingCorrections(original, _staged, changed, layers) {
 export function replayCorrection(db, { picking, round, date }) {
   const serverPicking = read(db, 'stock.picking', picking.id);
   if (!serverPicking) throw new Error('Transfer not found');
-  const quantities = Object.fromEntries(round.map((c) => [c.line_index, c.to_qty]));
+  // Client values become plain numbers and a strict ISO date before they reach the replay.
+  const quantities = Object.fromEntries(round.map((c) => [Number(c.line_index), Number(c.to_qty)]));
+  if (!ISO_DATE.test(String(date))) throw new Error('Invalid correction date');
+  const day = String(date).slice(0, 10);
   const prevCo = getActiveCompany();
   setActiveCompany(serverPicking.company_id ?? 1);
   try {
-    return correctDoneQuantities(db, serverPicking, quantities, { date });
+    return correctDoneQuantities(db, serverPicking, quantities, { date: day });
   } finally {
     setActiveCompany(prevCo);
   }
