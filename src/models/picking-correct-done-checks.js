@@ -249,7 +249,6 @@ export function updateNextSteps(db, picking, changes) {
     } else {
       next = write(next, 'stock.picking', step.id, { move_ids: moves });
       const updated = read(next, 'stock.picking', step.id);
-      if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
     }
     next = updateNextSteps(next, step, own);
   }
