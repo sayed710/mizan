@@ -328,14 +328,14 @@ test('Part 3b: Quants (place/lot/package), PO/SO lines, returns, and refusals', 
   assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered, 7);
   assert.equal(read(db, 'purchase.order', po.id).receipt_done, false);
 
-  // 3. SO delivery corrected up/down updates qty_delivered; over-delivery refused
+  // 3. SO delivery corrected up/down updates qty_delivered; more than ordered counts too
   const so = create(db, 'sale.order', { partner_id: cust.id, order_line: [{ product_id: stdProd.id, qty: 6, price_unit: 25 }] });
   db = run(so.db, 'sale.order', so.id, 'Confirm');
   const soPickId = search(db, 'stock.picking').find((p) => p.sale_id === so.id).id;
   db = write(db, 'stock.picking', soPickId, { move_ids: read(db, 'stock.picking', soPickId).move_ids.map((m) => ({ ...m, quantity: 4 })) });
   db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', soPickId), undefined, { backorder: false }).db;
   assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 4);
-  assert.throws(() => correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [7]), /still has to deliver/);
+  assert.equal(read(correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [7]), 'sale.order', so.id).order_line[0].qty_delivered, 7);
   db = correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [6]);
   assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 6);
   db = correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [5]);

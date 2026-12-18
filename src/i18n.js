@@ -87,6 +87,13 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'The quantity to replenish must be greater than zero': 'يجب أن تكون الكمية المطلوب تزويدها أكبر من صفر',
+  'Choose a warehouse of the current company': 'اختر مستودعًا تابعًا للشركة الحالية',
+  'Only goods can be replenished': 'يمكن تزويد البضائع فقط',
+  'Product Replenish': 'تزويد المنتج',
+  'Lot Properties': 'خصائص الدفعات',
+  'Manual Replenishment': 'تزويد يدوي',
+  'Preferred Route': 'المسار المفضل',
   'Seller TIN must be 10 digits starting with 1': 'يجب أن يتكون الرقم التعريفي الضريبي للبائع من 10 أرقام ويبدأ بالرقم 1',
   'Seller registration type is missing': 'نوع تسجيل البائع مفقود',
   'Seller trade license authority is missing': 'جهة إصدار الرخصة التجارية للبائع مفقودة',
@@ -1354,7 +1361,7 @@ const ar = {
   'Select a warehouse in the order company': 'اختر مستودعاً في شركة الطلب',
   'Transfer not found': 'التحويل غير موجود',
   'Validate the preceding transfer first': 'اعتمد التحويل السابق أولاً',
-  'Done quantities must be finite and cannot exceed demand': 'يجب أن تكون الكميات المنفَّذة محددة وألا تتجاوز المطلوب',
+  'Done quantities must be valid numbers and cannot be negative': 'يجب أن تكون الكميات المنفَّذة أرقامًا صحيحة وغير سالبة',
   'Select two different warehouses': 'اختر مستودعين مختلفين',
   'No warehouse with that name or code': 'لا يوجد مستودع بهذا الاسم أو الرمز',
   'No product with that name or reference': 'لا يوجد منتج بهذا الاسم أو المرجع',

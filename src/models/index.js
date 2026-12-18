@@ -131,6 +131,8 @@ import { purchaseReportModels } from './purchaseReport.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
 import { printLabelsButton, printLabelsListAction } from './labels.js';
 import { productQuantityModels } from './stock-forecast-report.js';
+import { extendProductForReplenish } from './product-replenish.js';
+import { extendLotForProperties, extendProductForLotProperties } from './lot-properties.js';
 import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
@@ -161,7 +163,7 @@ MODEL_MODULES.lotExpiryModels = lotExpiryModels;
 MODEL_MODULES.packageModels = packageModels;
 MODEL_MODULES.lotTraceModels = lotTraceModels;
 MODEL_MODULES.lotValuationModels = {
-  get 'stock.lot'() { return extendLotForValuation(lotTraceModels['stock.lot']); },
+  get 'stock.lot'() { return extendLotForProperties(extendLotForValuation(lotTraceModels['stock.lot'])); },
 };
 MODEL_MODULES.scrapModels = scrapModels;
 MODEL_MODULES.batchExtensionModels = {
@@ -176,7 +178,9 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };
-MODEL_MODULES.productQuantityModels = productQuantityModels;
+MODEL_MODULES.productQuantityModels = {
+  get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },
+};
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
