@@ -2,9 +2,9 @@
 import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
 import { monthFilters, shiftMonth, today } from './common.js';
-import { accountCurrencyFields, bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
+import { accountCurrencyFields, bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, pendingNoEntryPayments, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
-import { appendDocumentSettlement, markAsReviewed, residual, settleWriteoff } from './accounting.js';
+import { appendDocumentSettlement, invoiceCurrencyAmount, markAsReviewed, residual, settleWriteoff } from './accounting.js';
 import { settlementCompanyAmount } from './settlement.js';
 import { applyRule, counterpartTaxLines, findPartnerByName, mapStatementPartner, sameCommercialPartner, suggestRule } from './reconcile.js';
 import { importStatement } from './statements.js';
@@ -135,11 +135,35 @@ export function bookBankMovement(db, line, company, { date, openAmount }) {
   return { db: updatedDb, bankMoveId: booked.id, suspense: suspenseId };
 }
 
+/** What a payment without an entry claims of its document, in the document currency. */
+export function noEntryClaim(db, invoice, payment) {
+  const docCurrId = invoice.currency_id ?? companyCurrencyRecord(db, invoice.company_id)?.id;
+  const payCurrId = payment.currency_id ?? docCurrId;
+  return payCurrId === docCurrId
+    ? roundCurrency(Number(payment.amount), documentCurrency(db, invoice))
+    : invoiceCurrencyAmount(db, invoice, Number(payment.amount), payment.date ?? today(), payCurrId);
+}
+
+/** Ids of the waiting payments (oldest first, optionally only `only`) that `value` of the document currency settles in full. */
+function noEntryCoverage(db, invoice, value, only = null) {
+  const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));
+  let budget = docRound(value);
+  const ids = [];
+  for (const payment of pendingNoEntryPayments(db, invoice)) {
+    if (only && !only.includes(payment.id)) continue;
+    const claim = noEntryClaim(db, invoice, payment);
+    if (docRound(claim - budget) > 0) break;
+    budget = docRound(budget - claim);
+    ids.push(payment.id);
+  }
+  return ids;
+}
+
 /** Apply the available statement balance to an invoice; an excess is held in bank suspense. */
 const WRITEOFF_FIELDS = ['writeoff_account_id', 'writeoff_label', 'writeoff_amount', 'writeoff_analytic_distribution'];
 const writeoffFieldsOf = (line) => Object.fromEntries(WRITEOFF_FIELDS.map((key) => [key, line?.[key] ?? null]));
 
-export function reconcileWith(db, line, moveId) {
+export function reconcileWith(db, line, moveId, { limit = null, paymentIds = null } = {}) {
   if (Array.isArray(moveId)) {
     const ids = [...new Set(moveId.map(Number).filter(Boolean))];
     if (!ids.length) throw new Error('Select an invoice or bill to match');
@@ -205,7 +229,7 @@ export function reconcileWith(db, line, moveId) {
   const foreignOpen = docRound(txAmount * available / total);
   const sameCurrency = txCurrId === (move.currency_id ?? companyCurrencyRecord(db, company)?.id);
   const rate = sameCurrency ? 1 : rateAt(db, move.currency_id, date, company);
-  const value = Math.min(docRound(move.amount_residual), sameCurrency ? foreignOpen : Number((Math.floor(available * rate / step + 1e-9) * step).toPrecision(15)));
+  const value = Math.min(docRound(move.amount_residual), limit != null ? docRound(limit) : Infinity, sameCurrency ? foreignOpen : Number((Math.floor(available * rate / step + 1e-9) * step).toPrecision(15)));
   const used = sameCurrency && value === foreignOpen ? available : sameCurrency && line.bank_move_id ? round(total * value / txAmount) : toCompany(db, move.currency_id, value, date, company);
   if (!(value > 0) || !(used > 0) || used > available) throw new Error('The open statement amount is too small to settle this invoice');
   const remaining = round(available - used);
@@ -300,6 +324,7 @@ export function reconcileWith(db, line, moveId) {
   });
   current = settled.db;
 
+  const covered = noEntryCoverage(db, move, value, paymentIds);
   const writeoff = hasWriteoff ? settleWriteoff(current, moveId, writeoffValue, writeoffCompanyAmount, date, { accountId: line.writeoff_account_id, label: line.writeoff_label, journalId: line.journal_id, analyticDistribution: line.writeoff_analytic_distribution ?? null, acceptBookedRatio: sameCurrency && line.foreign_currency_id }) : null;
   current = writeoff?.db ?? current;
 
@@ -310,7 +335,7 @@ export function reconcileWith(db, line, moveId) {
     writeoff_move_id: writeoff?.id ?? line.writeoff_move_id ?? null,
     bank_move_id: bankMoveId,
     open_amount: remaining,
-    allocations: [...(line.allocations ?? []), { invoice_id: moveId, payment_move_id: bankMoveId, amount: used, ...(writeoff ? { writeoff_move_id: writeoff.id } : {}) }],
+    allocations: [...(line.allocations ?? []), { invoice_id: moveId, payment_move_id: bankMoveId, amount: used, ...(covered.length ? { no_entry_payment_ids: covered } : {}), ...(writeoff ? { writeoff_move_id: writeoff.id } : {}) }],
     partner_id: line.partner_id ?? move.partner_id,
     ...(hasWriteoff ? writeoffFieldsOf(line) : {}),
   });
@@ -366,6 +391,21 @@ export function paymentLiquidityLine(db, entry, incoming, targetAccountId = null
 const allocatedPaymentIds = (line) => new Set((line?.allocations ?? []).flatMap((a) => a.payment_ids ?? []));
 const allocatedBatchIds = (line) => new Set((line?.allocations ?? []).map((a) => a.batch_payment_id).filter(Boolean));
 
+/** A payment without an entry is matched through its document; the bank line must be on the payment's journal. */
+function noEntryMatchError(db, line, payment, { allowMatched, allowLinePayments }) {
+  if ((payment.company_id ?? 1) !== (line?.company_id ?? 1)) return 'The payment belongs to another company';
+  if (!allowMatched && (isPaymentMatched(db, payment, line?.id) || (!allowLinePayments && allocatedPaymentIds(line).has(payment.id)))) return 'Payment is already matched';
+  if (payment.journal_id && line?.journal_id && payment.journal_id !== line.journal_id) {
+    const journal = read(db, 'account.journal', payment.journal_id);
+    return `This payment was booked directly on journal ${journal?.name || journal?.code || payment.journal_id}; match it from that journal's statement`;
+  }
+  // This very line settled the payment's document; noEntryAllocationError checks that allocation.
+  if ((line?.allocations ?? []).some((a) => (a.no_entry_payment_ids ?? []).includes(payment.id))) return null;
+  const invoice = read(db, 'account.move', payment.invoice_id);
+  if (allowMatched) return invoice?.state === 'posted' ? null : 'Select a posted payment';
+  return matchError(db, line, invoice);
+}
+
 /** Why this payment cannot be matched to the statement line (or null when eligible). */
 export function paymentMatchError(db, line, payment, { journal = null, companyCurrency = null, allowMatched = false, allowLinePayments = false } = {}) {
   const company = line?.company_id ?? 1;
@@ -374,6 +414,7 @@ export function paymentMatchError(db, line, payment, { journal = null, companyCu
   if (!(amount > 0 || amount < 0) || !payment || (payment.payment_type === 'inbound') !== incoming) {
     return 'Statement amount and direction must match the payment';
   }
+  if (isNoEntryPayment(payment)) return noEntryMatchError(db, line, payment, { allowMatched, allowLinePayments });
   if (payment.state !== 'posted' || !payment.move_id) return 'Select a posted payment';
   if ((payment.company_id ?? 1) !== company) return 'The payment belongs to another company';
   if (!allowMatched && (isPaymentMatched(db, payment, line?.id) || (!allowLinePayments && allocatedPaymentIds(line).has(payment.id)))) return 'Payment is already matched';
@@ -488,7 +529,7 @@ function resolveAndValidatePayments(db, line) {
     throw new Error('Statement amount and direction must match the payment');
   }
   if (new Set(payments.map((payment) => payment.id)).size !== payments.length) throw new Error('A payment can only be selected once');
-  if (new Set(payments.map((payment) => payment.move_id)).size !== payments.length) throw new Error('A payment can only be selected once');
+  if (new Set(payments.map((payment) => payment.move_id ?? `payment:${payment.id}`)).size !== payments.length) throw new Error('A payment can only be selected once');
 
   const via = paymentJournal(db, line.journal_id ?? payments[0].journal_id, company);
   const journal = read(db, 'account.journal', via.id);
@@ -542,11 +583,27 @@ function paymentClearingCurrencyFields(db, item, fxAmount, { companyCurrId, stat
   return foreign ? { currency_id: statementCurrencyId, amount_currency: incoming ? -fxAmount : fxAmount } : {};
 }
 
+/** Settle the document of each payment without an entry with the statement line, one payment after the other. */
+function matchNoEntryPayments(db, line, payments) {
+  let current = db;
+  payments.forEach((payment, i) => {
+    const invoice = read(current, 'account.move', payment.invoice_id);
+    const running = read(current, 'account.bank.statement.line', line.id);
+    const request = i === payments.length - 1 ? running : { ...running, ...writeoffFieldsOf(null) };
+    current = reconcileWith(current, request, invoice.id, { limit: noEntryClaim(current, invoice, payment), paymentIds: [payment.id] });
+  });
+  return current;
+}
+
 export function matchPayment(db, line) {
   if (line.state !== 'to_check') throw new Error('This bank transaction is already reconciled');
   const company = line.company_id ?? 1;
   const round = (n) => roundCurrency(n, companyCurrencyRecord(db, company));
   const { payments, via, journal, usedBatchId } = resolveAndValidatePayments(db, line);
+  if (payments.some(isNoEntryPayment)) {
+    if (!payments.every(isNoEntryPayment) || usedBatchId) throw new Error('Payments without a journal entry cannot be matched together with booked payments');
+    return { db: matchNoEntryPayments(db, line, payments) };
+  }
   const outstandingItems = payments.map((p) => paymentOutstandingItem(db, p, line, via));
   const bookedTotal = line.bank_move_id ? bookedStatementAmount(db, line) : statementCompanyAmount(db, line);
   const amount = line.bank_move_id ? round(line.open_amount) : bookedTotal;
@@ -1155,7 +1212,8 @@ function bankEntryGuardError(db, after, { before, company, round, referenceAmoun
 
   const companyCurrId = companyCurrencyRecord(db, company)?.id;
   const linkedPayments = statementPaymentIds(db, after).map((id) => read(db, 'account.payment', id));
-  const directPayments = linkedPayments.filter((p) => p && !paymentOutstandingAccountId(db, p));
+  // Payments without an entry have no move to clear; their documents' allocations carry the settlement.
+  const directPayments = linkedPayments.filter((p) => p && !isNoEntryPayment(p) && !paymentOutstandingAccountId(db, p));
   const directMoveIds = new Set(directPayments.map((p) => p.move_id).filter(Boolean));
   const isDirectMatch = !isBookedToSuspense(db, after)
     && directPayments.length > 0
@@ -1627,6 +1685,30 @@ function partnerIdentifiedByReconciliation(db, before, after) {
 }
 
 /** A reconciled line must point at a posted entry, and is frozen afterwards (amount, sign, date, partner, label, link). */
+/** Payments without an entry named by an allocation must be waiting payments of that very document, settled by that bank entry. */
+function noEntryAllocationError(db, after, company) {
+  const others = (db.records['account.bank.statement.line'] ?? []).filter((l) => l.id !== after.id);
+  for (const allocation of after.allocations ?? []) {
+    const ids = allocation.no_entry_payment_ids;
+    if (ids === undefined) continue;
+    if (!Array.isArray(ids) || !ids.length || !allocation.invoice_id || new Set(ids).size !== ids.length) return 'A payment can only be selected once';
+    const invoice = read(db, 'account.move', allocation.invoice_id);
+    const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));
+    let claims = 0;
+    for (const id of ids) {
+      const payment = read(db, 'account.payment', id);
+      if (!isNoEntryPayment(payment) || payment.invoice_id !== allocation.invoice_id || (payment.company_id ?? 1) !== company || (payment.payment_type === 'inbound') !== (Number(after.amount) > 0)) {
+        return 'The matched payment must be a payment without a journal entry of the matched document';
+      }
+      if (others.some((l) => (l.allocations ?? []).some((a) => (a.no_entry_payment_ids ?? []).includes(id)))) return 'Payment is already matched';
+      claims += noEntryClaim(db, invoice, payment);
+    }
+    const settled = (invoice?.payments ?? []).filter((row) => row.move_id === allocation.payment_move_id && !row.reversed).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    if (!(settled > 0) || docRound(claims - settled) > 0) return 'The matched payments exceed what the bank transaction settled';
+  }
+  return null;
+}
+
 function lineGuard(db, before, after, ctx = null) {
   const clearingToZero = before?.bank_move_id
     && !after.bank_move_id
@@ -1862,6 +1944,8 @@ function lineGuard(db, before, after, ctx = null) {
       const err = paymentMatchError(db, after, payment, { journal, allowLinePayments: true });
       if (err) return err;
     }
+    const noEntryError = noEntryAllocationError(db, after, company);
+    if (noEntryError) return noEntryError;
     const via = paymentJournal(db, after.journal_id, company);
     const bankError = bankEntryGuardError(db, after, { before, company, round, referenceAmount, via, bankAccount: via.accountId, allocations, ctx });
     if (bankError) return bankError;
@@ -1996,6 +2080,7 @@ export const bankModels = {
         invoice_id: { type: 'many2one', relation: 'account.move', label: 'Invoice' },
         payment_move_id: { type: 'many2one', relation: 'account.move', label: 'Journal Entry' },
         payment_ids: { type: 'many2many', relation: 'account.payment', label: 'Existing Payments' },
+        no_entry_payment_ids: { type: 'many2many', relation: 'account.payment', label: 'Payments Without Journal Entry' },
         batch_payment_id: { type: 'many2one', relation: 'account.batch.payment', label: 'Batch Payment' },
         writeoff_move_id: { type: 'many2one', relation: 'account.move', label: 'Write-off Entry' },
         reconcile_model_id: { type: 'many2one', relation: 'account.reconcile.model', label: 'Reconciliation Model' },

@@ -11,7 +11,7 @@ import { addDays, commercialPartnerId, isCashRoundingLine, isDocumentNumberLine,
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, noEntryPaymentAllowed, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, postedCashBasis, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
@@ -1295,6 +1295,34 @@ export function paymentInvoiceError(db, after, before = null) {
   return null;
 }
 
+/**
+ * A posted invoice payment may have no journal entry only when the company allows it, no outstanding account resolves
+ * for it and it carries nothing an entry would have to book (withholding, credit or a direct destination account).
+ */
+export function noEntryPaymentError(db, after, before = null) {
+  const company = after.company_id ?? 1;
+  const journal = after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+  if (!after.partner_id || !Number.isFinite(Number(after.amount)) || !(Number(after.amount) > 0)) return 'A posted payment needs a partner and a positive amount';
+  if (!journal || (journal.company_id && journal.company_id !== company)) return 'The payment journal belongs to another company or does not exist';
+  let allowed;
+  try {
+    allowed = noEntryPaymentAllowed(db, journal, company, after.payment_type === 'inbound', after.payment_method_line_id);
+  } catch (error) {
+    return error.message;
+  }
+  if (!allowed) return 'A posted payment needs its posted journal entry';
+  if ((after.withhold ?? 'payment') !== 'payment' || (after.withholding_line_ids ?? []).length || after.destination_account_id || after.destination_account_code || Number(after.unapplied) > 0 || after.outstanding_account_id) {
+    return 'A payment without a journal entry cannot withhold, keep a credit or name an account';
+  }
+  const invError = paymentInvoiceError(db, after, before);
+  if (invError) return invError;
+  const invoice = read(db, 'account.move', after.invoice_id);
+  const sameCurrency = (after.currency_id ?? invoice.currency_id ?? null) === (invoice.currency_id ?? null);
+  const open = roundCurrency(total(invoice, db) - (Number(invoice.amount_paid) || 0), documentCurrency(db, invoice));
+  if (sameCurrency && before?.state !== 'posted' && Number(after.amount) > open + 1e-9) return 'A payment without a journal entry cannot exceed the amount due';
+  return null;
+}
+
 /** A posted payment must have its own posted journal entry, booked for its partner. */
 export function paymentInvariant(db, after, before = null) {
   if (after.check_number != null) {
@@ -1309,6 +1337,7 @@ export function paymentInvariant(db, after, before = null) {
     return 'Check number must be unique within its journal';
   }
   if (after.state !== 'posted') return null;
+  if (!after.move_id && after.invoice_id != null && !after.is_internal_transfer && !after.is_tax_payment && !after.return_id) return noEntryPaymentError(db, after, before);
   const entry = (db.records['account.move'] ?? []).find((m) => m.id === after.move_id);
   if (entry?.state !== 'posted' || entry.move_type !== 'entry') return 'A posted payment needs its posted journal entry';
   if (after.is_tax_payment || after.return_id) {
