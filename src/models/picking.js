@@ -548,10 +548,8 @@ const returnsOf = (db, picking, excludePickingId = null) => search(db, 'stock.pi
 /** Per product, what a done transfer still has to return: its quantities minus those of its other returns. */
 export function returnableQty(db, picking, excludePickingId = null) {
   const left = new Map();
-  for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + doneQty(l));
-  for (const p of returnsOf(db, picking, excludePickingId)) {
-    for (const l of p.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) - (p.state === 'done' ? doneQty(l) : (Number(l.qty) || 0)));
-  }
+  for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
+  for (const l of returnsOf(db, picking, excludePickingId).flatMap((p) => p.move_ids ?? [])) left.set(l.product_id, (left.get(l.product_id) ?? 0) - (Number(l.qty) || 0));
   return left;
 }
 
@@ -561,15 +559,13 @@ export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmp
   if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
   const left = returnableQty(db, picking, excludePickingId);
   const byLot = new Map();
-  for (const p of returnsOf(db, picking, excludePickingId)) {
-    for (const l of p.move_ids ?? []) {
-      byLot.set(lotKey(l), (byLot.get(lotKey(l)) ?? 0) + (p.state === 'done' ? doneQty(l) : (Number(l.qty) || 0)));
-    }
+  for (const l of returnsOf(db, picking, excludePickingId).flatMap((p) => p.move_ids ?? [])) {
+    byLot.set(lotKey(l), (byLot.get(lotKey(l)) ?? 0) + (Number(l.qty) || 0));
   }
   const company = picking.company_id ?? 1;
   const lotNameOf = lotNameLookup(db);
   const move_ids = (picking.move_ids ?? []).map((l) => {
-    const moved = doneQty(l);
+    const moved = Number(l.qty) || 0;
     const free = Math.max(0, moved - (byLot.get(lotKey(l)) ?? 0));
     byLot.set(lotKey(l), Math.max(0, (byLot.get(lotKey(l)) ?? 0) - moved));
     const qty = Math.max(0, Math.min(free, left.get(l.product_id) ?? 0));
