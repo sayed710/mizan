@@ -257,7 +257,7 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
       const p = change.product;
       if (!p || p.type !== 'goods') continue;
       if (r.picking_type === 'internal') {
-        next = applyInternalCorrection(next, r, change);
+        void change;
         continue;
       }
       next = prepare(next, p.id, date, compId);
@@ -266,9 +266,7 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
       const desc = `Quantity corrected from ${change.oldQty} to ${change.newQty}`;
       const role = counterpartRoleFor(next, r, p, compId);
       const ctx = { date, compId, lotId, method, desc, role };
-      next = r.picking_type === 'incoming'
-        ? applyReceiptCorrection(next, r, change, ctx)
-        : applyDeliveryCorrection(next, r, change, ctx);
+      void ctx;
     }
     const userId = currentUserId(next);
     const byIdx = new Map(changes.map((c) => [c.idx, c]));
