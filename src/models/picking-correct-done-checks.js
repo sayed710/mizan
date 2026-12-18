@@ -1,4 +1,5 @@
 // Eligibility checks, order updates, and route-step propagation for done-quantity corrections.
+import { applyPackageReservation } from './package-ops.js';
 import { read, search, write } from '../orm.js';
 import { doneQty, reserveMoveLines, returnableQty, shouldAutoReserve, withHoldsInDemand } from './picking.js';
 import { lineDestination } from './putaway.js';
@@ -249,7 +250,7 @@ export function updateNextSteps(db, picking, changes) {
     } else {
       next = write(next, 'stock.picking', step.id, { move_ids: moves });
       const updated = read(next, 'stock.picking', step.id);
-      if (step.state === 'ready' || shouldAutoReserve(next, updated)) { const held = reserveMoveLines(next, updated); next = write(next, 'stock.picking', step.id, { state: held.state, move_ids: held.move_ids }); }
+      if (step.state === 'ready' || shouldAutoReserve(next, updated)) { const held = reserveMoveLines(next, updated); next = write(next, 'stock.picking', step.id, { state: held.state, move_ids: held.move_ids }); if (held.whole) next = applyPackageReservation(next, step.id, moves, held.whole); }
     }
     next = updateNextSteps(next, step, own);
   }
