@@ -1,6 +1,6 @@
 // Eligibility checks, order updates, and route-step propagation for done-quantity corrections.
 import { read, search, write } from '../orm.js';
-import { doneQty, reservePicking, returnableQty, shouldAutoReserve, withHoldsInDemand } from './picking.js';
+import { doneQty, reserveMoveLines, returnableQty, shouldAutoReserve, withHoldsInDemand } from './picking.js';
 import { lineDestination } from './putaway.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { linesWithAddedQty, linesWithRemovedQty, toStock } from './sales.js';
@@ -249,7 +249,7 @@ export function updateNextSteps(db, picking, changes) {
     } else {
       next = write(next, 'stock.picking', step.id, { move_ids: moves });
       const updated = read(next, 'stock.picking', step.id);
-      if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
+      if (step.state === 'ready' || shouldAutoReserve(next, updated)) { const held = reserveMoveLines(next, updated); next = write(next, 'stock.picking', step.id, { state: held.state, move_ids: held.move_ids }); }
     }
     next = updateNextSteps(next, step, own);
   }
