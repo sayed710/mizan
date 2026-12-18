@@ -116,6 +116,9 @@ jobs:
         with:
           languages: javascript-typescript
           build-mode: none
+          # ponytail: CodeQL 2.27.7 never finishes the Xss and UnvalidatedDynamicMethodCall queries on this
+          # repository (40+ min; 2.27.6 took under 2). Drop the pin once a later bundle analyses main in time.
+          tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.gz
       - uses: github/codeql-action/analyze@v4
         with:
           category: /language:javascript-typescript
