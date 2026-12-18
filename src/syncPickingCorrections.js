@@ -1,6 +1,9 @@
 // Done-transfer quantity corrections inside a synced diff: recognised by appended `corrections` rows and replayed on the server.
 import { getActiveCompany, read, setActiveCompany } from './orm.js';
-import { correctDoneQuantities } from './models/picking-correct-done.js';
+
+// The model registers its correction at load, so sync replays it without importing the inventory model graph.
+let replayDoneCorrection = null;
+export const setDoneCorrectionReplay = (fn) => { replayDoneCorrection = fn; };
 
 const EPS = 1e-8;
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
@@ -60,7 +63,8 @@ export function replayCorrection(db, { picking, round, date }) {
   const prevCo = getActiveCompany();
   setActiveCompany(serverPicking.company_id ?? 1);
   try {
-    return correctDoneQuantities(db, serverPicking, quantities, { date });
+    if (typeof replayDoneCorrection !== 'function') throw new Error('Done quantity correction is not available');
+    return replayDoneCorrection(db, serverPicking, quantities, { date });
   } finally {
     setActiveCompany(prevCo);
   }

@@ -1,6 +1,7 @@
 // Correct done quantities on a completed transfer (Odoo 20 done-quantity correction).
 import { getActiveCompany, postNote, read, setActiveCompany, write } from '../orm.js';
 import { round } from '../money.js';
+import { setDoneCorrectionReplay } from '../syncPickingCorrections.js';
 import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
 import { findLotByName, lotStockQuantity, resolveLotId } from './lot-valuation.js';
@@ -377,3 +378,5 @@ export function extendPickingForCorrectDone(base) {
     form: { ...base.form, buttons: nextButtons },
   };
 }
+
+setDoneCorrectionReplay(correctDoneQuantities);
