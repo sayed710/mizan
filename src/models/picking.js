@@ -433,7 +433,7 @@ export function reservePicking(db, picking) {
   const { state, move_ids, whole } = reserveMoveLines(db, picking);
   const movesChanged = JSON.stringify(move_ids) !== JSON.stringify(picking.move_ids ?? []);
   const next = picking.state === state && !movesChanged ? db : write(db, 'stock.picking', picking.id, { state, ...(movesChanged ? { move_ids } : {}) });
-  return whole ? applyPackageReservation(next, picking.id, picking.move_ids ?? [], whole) : next;
+  return next;
 }
 
 /** Whether `picking` should auto-reserve on `at` according to its operation type's reservation policy. */
