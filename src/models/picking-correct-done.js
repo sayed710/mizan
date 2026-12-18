@@ -278,7 +278,6 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
     }))];
     next = write(next, 'stock.picking', r.id, { move_ids, corrections });
     next = updateOrderQuantities(next, r, changes);
-    next = updateNextSteps(next, r, changes);
     const body = changes.map((c) => `${c.product?.name ?? `#${c.move.product_id}`}: ${c.oldQty} -> ${c.newQty}`).join('\n');
     const noted = postNote(next, 'stock.picking', r.id, body);
     const actorName = currentActor()?.name;
