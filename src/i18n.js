@@ -87,6 +87,12 @@ export function translateDialogs(page = globalThis) {
 }
 
 const ar = {
+  'The quantity to replenish must be greater than zero': 'يجب أن تكون الكمية المطلوب تزويدها أكبر من صفر',
+  'Choose a warehouse of the current company': 'اختر مستودعًا تابعًا للشركة الحالية',
+  'Only goods can be replenished': 'يمكن تزويد البضائع فقط',
+  'Product Replenish': 'تزويد المنتج',
+  'Manual Replenishment': 'تزويد يدوي',
+  'Preferred Route': 'المسار المفضل',
   'Seller TIN must be 10 digits starting with 1': 'يجب أن يتكون الرقم التعريفي الضريبي للبائع من 10 أرقام ويبدأ بالرقم 1',
   'Seller registration type is missing': 'نوع تسجيل البائع مفقود',
   'Seller trade license authority is missing': 'جهة إصدار الرخصة التجارية للبائع مفقودة',

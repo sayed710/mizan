@@ -117,7 +117,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
   const out = create(next, 'purchase.order', {
     partner_id: vendor,
     order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
-    origin: 'Replenishment',
+    origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),

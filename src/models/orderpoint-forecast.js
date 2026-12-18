@@ -223,10 +223,10 @@ export const defaultRuleRoute = (product, hasBom) =>
 
 export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
 
-export const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+export const ownLineOf = (op) => (l) => (l.orderpoint_id ?? null) === (op.id ?? null) && l.product_id === op.product_id;
 
 export const isReplenishment = (op, states = ['draft']) => (po) =>
-  states.includes(po.state) && po.origin === 'Replenishment' && (po.company_id ?? 1) === (op.company_id ?? 1);
+  states.includes(po.state) && po.origin === (op.origin ?? 'Replenishment') && (po.company_id ?? 1) === (op.company_id ?? 1);
 
 /**
  * A blanket order competes while it can serve the new demand plus all lines of this product already on active
