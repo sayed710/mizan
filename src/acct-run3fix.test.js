@@ -1191,3 +1191,19 @@ test('MEASURED Odoo 20: No Prorata disposal depreciates the period up to the dis
   assert.ok(disposal.line_ids.some((l) => l.account_id === lossAcc && l.debit === 8182.8));
   assert.equal(read(applyDiff(db, diffDb(db, disposed), { isAdmin: false }), 'account.asset', made.id).state, 'close');
 });
+
+test('No Prorata: a resume that moves the first board line into the next month keeps the period start for a disposal', () => {
+  // Monthly, acquired 2026-01-10 (No Prorata start 2026-01-01). Paused 01-15, resumed 01-20: the January line moves to 02-05.
+  const baseDb = seed();
+  const made = create(baseDb, 'account.asset', {
+    name: 'Shifted No Prorata', company_id: 1, acquisition_date: '2026-01-10', prorata_computation_type: 'none',
+    original_value: 1200, salvage_value: 0, method: 'linear', method_number: 12, method_period: '1', state: 'draft', ...assetAccounts(baseDb, 1),
+  });
+  let db = confirmAsset(made.db, read(made.db, 'account.asset', made.id));
+  db = pauseAsset(db, read(db, 'account.asset', made.id), '2026-01-15');
+  db = resumeAsset(db, read(db, 'account.asset', made.id), '2026-01-20');
+  const resumed = read(db, 'account.asset', made.id);
+  assert.equal(resumed.depreciation_ids[0].date, '2026-02-05');
+  // Days earned in January count: the period still starts on 2026-01-01, not 2026-02-01.
+  assert.ok(partialDepreciationCents(resumed, '2026-01-30') > 0);
+});

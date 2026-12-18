@@ -1747,9 +1747,9 @@ export function partialDepreciationCents(asset, date, stepCents = 1) {
   if (!(remaining > 0)) return 0;
   const posted = (asset.depreciation_ids ?? []).filter((l) => l.posted);
   const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
-  // Board lines fall on period ends, so the period starts on the 1st of its first month.
-  const periodStart = nextLine && `${addMonthsClamped(nextLine.date, String(asset.method_period) === '12' ? -11 : 0).slice(0, 8)}01`;
-  const start = posted.length ? addDays(posted.at(-1).date, 1) : noProrata ? periodStart : (asset.prorata_date || asset.acquisition_date);
+  // A No Prorata schedule starts on its period start (Odoo's prorata date); a resume may shift board dates, not that start.
+  const firstStart = asset.prorata_date || (noProrata ? defaultProrataDate(asset.acquisition_date, asset.method_period, 'none') : asset.acquisition_date);
+  const start = posted.length ? addDays(posted.at(-1).date, 1) : firstStart;
   if (!start || cutoff < start) return 0;
   if (!nextLine || cutoff >= nextLine.date) return 0;
   const earnEnd = dailyEarningEnd(asset);
