@@ -240,18 +240,24 @@ function spreadOverSteps(db, steps, changes) {
 
 /** Keep waiting or ready later route steps aligned with the corrected quantities. */
 export function updateNextSteps(db, picking, changes) {
-  const open = search(db, 'stock.picking').filter((p) => p.move_orig_picking_id === picking.id && ['waiting', 'ready'].includes(p.state));
-  if (!open.length) return db;
   let next = db;
-  for (const { step, moves, changes: own } of spreadOverSteps(db, open, changes)) {
-    if (!moves.length) {
-      next = write(next, 'stock.picking', step.id, { state: 'cancel', move_ids: [] });
-    } else {
-      next = write(next, 'stock.picking', step.id, { move_ids: moves });
-      const updated = read(next, 'stock.picking', step.id);
-      if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
+  // Depth-first over later route steps, kept as a loop rather than recursion.
+  const pending = [{ from: picking, changes }];
+  while (pending.length) {
+    const { from, changes: fromChanges } = pending.pop();
+    const open = search(next, 'stock.picking').filter((p) => p.move_orig_picking_id === from.id && ['waiting', 'ready'].includes(p.state));
+    const children = [];
+    for (const { step, moves, changes: own } of open.length ? spreadOverSteps(next, open, fromChanges) : []) {
+      if (!moves.length) {
+        next = write(next, 'stock.picking', step.id, { state: 'cancel', move_ids: [] });
+      } else {
+        next = write(next, 'stock.picking', step.id, { move_ids: moves });
+        const updated = read(next, 'stock.picking', step.id);
+        if (step.state === 'ready' || shouldAutoReserve(next, updated)) next = reservePicking(next, updated);
+      }
+      children.push({ from: step, changes: own });
     }
-    next = updateNextSteps(next, step, own);
+    pending.push(...children.reverse());
   }
   return next;
 }
