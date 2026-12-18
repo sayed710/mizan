@@ -513,3 +513,67 @@ test('payments through postPayment of a draft record and the wizard share the sa
   assert.ok(read(standalone, 'account.payment', unrelated.id).move_id, 'a payment without a document is booked as before');
   assert.ok(payMove);
 });
+
+// --- Review findings: every route into a payment without entry is limited the same way -----------------------------
+
+const forgePosted = (db, id, patch = {}) => forge(db, 'account.payment', id, { state: 'posted', move_id: null, name: 'PBNK1/2026/00099', ...patch });
+const draftPayment = (db, inv, extra = {}) => create(db, 'account.payment', { invoice_id: inv, partner_id: 3, payment_type: 'inbound', partner_type: 'customer', amount: 1000, date: '2026-01-02', journal_id: BANK, ...extra });
+const syncAdmin = (base, next) => { const r = applyDiff(base, diffDb(base, next), { isAdmin: true }); return r.db ?? r; };
+
+test('sync limits a payment without entry in another currency to the amount due', () => {
+  const ctx = foreignSetup();
+  const inv = document(ctx.db, { company: ctx.co, partner: ctx.partner, currency: ctx.usd, amount: 1000, date: '2026-01-16' });
+  // 1000 USD is 50 000 EGP at the January rate of 50.
+  const draft = (amount) => draftPayment(inv.db, inv.id, { partner_id: ctx.partner, company_id: ctx.co, currency_id: ctx.egp, journal_id: ctx.bank.id, amount, date: '2026-01-20' });
+  const over = draft(50100);
+  assert.throws(() => syncAdmin(over.db, forgePosted(over.db, over.id)), /cannot exceed the amount due/);
+  const exact = draft(50000);
+  assert.equal(read(syncAdmin(exact.db, forgePosted(exact.db, exact.id)), 'account.payment', exact.id).state, 'posted');
+});
+
+test('sync freezes a matched payment without entry, and re-checks a changed waiting one', () => {
+  const base = enable(seed());
+  const inv = document(base);
+  const paid = pay(inv.db, inv.id, { amount: 600 });
+  assert.throws(() => syncAdmin(paid.db, forge(paid.db, 'account.payment', paid.id, { amount: 5000 })), /cannot exceed the amount due/);
+  assert.equal(read(syncAdmin(paid.db, forge(paid.db, 'account.payment', paid.id, { amount: 700 })), 'account.payment', paid.id).amount, 700, 'reset to draft, edited and confirmed offline');
+  const line = statementLine(paid.db, { amount: 600 });
+  const matched = reconcileWith(line.db, lineOf(line.db, line.id), inv.id);
+  for (const patch of [{ amount: 500 }, { date: '2026-01-01' }, { partner_id: 4 }, { payment_method_line_id: 999 }]) {
+    assert.throws(() => syncAdmin(matched, forge(matched, 'account.payment', paid.id, patch)), /matched with the bank cannot be changed/, JSON.stringify(patch));
+  }
+});
+
+test('sync refuses a reconciled line that links a payment without entry no allocation settled', () => {
+  const base = enable(seed());
+  const inv = document(base);
+  const paid = pay(inv.db, inv.id, { amount: 1000 });
+  const other = document(paid.db, { amount: 1000 });
+  const line = statementLine(other.db, { amount: 1000 });
+  const matched = reconcileWith(line.db, lineOf(line.db, line.id), other.id);
+  assert.equal(lineOf(matched, line.id).state, 'reconciled');
+  assert.doesNotThrow(() => syncAdmin(line.db, matched));
+  for (const patch of [{ payment_id: paid.id }, { payment_ids: [paid.id] }]) {
+    assert.throws(() => syncAdmin(line.db, forge(matched, LINE, line.id, patch)), /without a journal entry of the matched document/, JSON.stringify(patch));
+  }
+});
+
+test('sync keeps one waiting payment per document, and accepts pay, match and pay again in one diff', () => {
+  const base = enable(seed());
+  const inv = document(base);
+  const first = draftPayment(inv.db, inv.id, { amount: 300 });
+  const second = draftPayment(first.db, inv.id, { amount: 200 });
+  const both = forgePosted(forgePosted(second.db, first.id), second.id, { name: 'PBNK1/2026/00100' });
+  assert.throws(() => syncAdmin(second.db, both), /before registering another/);
+
+  let offline = pay(inv.db, inv.id, { amount: 400 });
+  const line = statementLine(offline.db, { amount: 400 });
+  offline = pay(reconcileWith(line.db, lineOf(line.db, line.id), inv.id), inv.id, { amount: 600 });
+  const server = syncAdmin(inv.db, offline.db);
+  assert.equal(read(server, 'account.move', inv.id).amount_residual, 600);
+  assert.equal(read(server, 'account.payment', offline.id).state, 'posted');
+
+  const whole = pay(inv.db, inv.id, { amount: 1000 });
+  const wholeLine = statementLine(whole.db, { amount: 1000 });
+  assert.equal(read(syncAdmin(inv.db, reconcileWith(wholeLine.db, lineOf(wholeLine.db, wholeLine.id), inv.id)), 'account.move', inv.id).payment_state, 'paid');
+});

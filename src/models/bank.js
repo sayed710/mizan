@@ -1,15 +1,15 @@
 // Bank reconciliation: statement lines matched to open invoices/bills, or booked directly to an account.
 import { accountInCompany } from './account-company.js';
 import { read, search, write } from '../orm.js';
-import { monthFilters, shiftMonth, today } from './common.js';
-import { accountCurrencyFields, bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, outstandingAccount, paymentJournal, partnerAccount, pendingNoEntryPayments, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
+import { monthFilters, shiftMonth, today, total } from './common.js';
+import { accountCurrencyFields, bookedBankSuspenseAccountId, bookedStatementAmount, ensureBankSuspense, invoiceCounterpartAccount, isBookedToSuspense, isLiquidityAccount, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, noEntryPaymentAllowed, outstandingAccount, paymentJournal, partnerAccount, pendingNoEntryPayments, postEntry, resolveEntryAnalytics, statementCompanyAmount, statementPaymentIds } from './ledger.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { appendDocumentSettlement, invoiceCurrencyAmount, markAsReviewed, residual, settleWriteoff } from './accounting.js';
 import { settlementCompanyAmount } from './settlement.js';
 import { applyRule, counterpartTaxLines, findPartnerByName, mapStatementPartner, sameCommercialPartner, suggestRule } from './reconcile.js';
 import { importStatement } from './statements.js';
 import { isCashDifferenceCloseContext, statementHasReconciledLines, statementLineOrder, validateCashDifferenceLine } from './bankstatement.js';
-import { datedLockDelete, datedLockGuard, moveDate, recordLockDate, writeBankStatementMove } from './finance.js';
+import { datedLockDelete, datedLockGuard, moveDate, paymentInvoiceError, recordLockDate, writeBankStatementMove } from './finance.js';
 import { exchangeAccount } from './exchange-account.js';
 import { companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { shouldBePaid } from './billcontrol.js';
@@ -142,6 +142,49 @@ export function noEntryClaim(db, invoice, payment) {
   return payCurrId === docCurrId
     ? roundCurrency(Number(payment.amount), documentCurrency(db, invoice))
     : invoiceCurrencyAmount(db, invoice, Number(payment.amount), payment.date ?? today(), payCurrId);
+}
+
+/** What a payment without a journal entry settles; it has no entry of its own to pin these values. */
+const NO_ENTRY_PAYMENT_FIELDS = ['amount', 'currency_id', 'journal_id', 'date', 'invoice_id', 'partner_id', 'payment_type', 'partner_type', 'company_id', 'payment_method_line_id'];
+export const noEntryPaymentChanged = (before, after) => NO_ENTRY_PAYMENT_FIELDS.some((key) => (key === 'amount'
+  ? Number(before[key]) !== Number(after[key])
+  : (before[key] ?? null) !== (after[key] ?? null)));
+
+/**
+ * A posted invoice payment may have no journal entry only when the company allows it, no outstanding account resolves
+ * for it and it carries nothing an entry would have to book (withholding, credit or a direct destination account).
+ */
+export function noEntryPaymentError(db, after, before = null) {
+  const company = after.company_id ?? 1;
+  const journal = after.journal_id ? read(db, 'account.journal', after.journal_id) : null;
+  if (!after.partner_id || !Number.isFinite(Number(after.amount)) || !(Number(after.amount) > 0)) return 'A posted payment needs a partner and a positive amount';
+  if (!journal || (journal.company_id && journal.company_id !== company)) return 'The payment journal belongs to another company or does not exist';
+  let allowed;
+  try {
+    allowed = noEntryPaymentAllowed(db, journal, company, after.payment_type === 'inbound', after.payment_method_line_id);
+  } catch (error) {
+    return error.message;
+  }
+  if (!allowed) return 'A posted payment needs its posted journal entry';
+  if ((after.withhold ?? 'payment') !== 'payment' || (after.withholding_line_ids ?? []).length || after.destination_account_id || after.destination_account_code || Number(after.unapplied) > 0 || after.outstanding_account_id) {
+    return 'A payment without a journal entry cannot withhold, keep a credit or name an account';
+  }
+  const invError = paymentInvoiceError(db, after, before);
+  if (invError) return invError;
+  const invoice = read(db, 'account.move', after.invoice_id);
+  // A matched payment is already part of the amount paid; noEntryAllocationError checks it against its bank entry.
+  const registered = before?.state === 'posted' && !before.move_id && !noEntryPaymentChanged(before, after);
+  if (registered || isPaymentMatched(db, after)) return null;
+  if (pendingNoEntryPayments(db, invoice).some((p) => p.id !== after.id)) return 'Match the payments of this document with the bank, or cancel them, before registering another';
+  let claim;
+  try {
+    claim = noEntryClaim(db, invoice, after);
+  } catch (error) {
+    return error.message;
+  }
+  const open = roundCurrency(total(invoice, db) - (Number(invoice.amount_paid) || 0), documentCurrency(db, invoice));
+  if (claim > open + 1e-9) return 'A payment without a journal entry cannot exceed the amount due';
+  return null;
 }
 
 /** Ids of the waiting payments (oldest first, optionally only `only`) that `value` of the document currency settles in full. */
@@ -1684,7 +1727,6 @@ function partnerIdentifiedByReconciliation(db, before, after) {
   return false;
 }
 
-/** A reconciled line must point at a posted entry, and is frozen afterwards (amount, sign, date, partner, label, link). */
 /** Payments without an entry named by an allocation must be waiting payments of that very document, settled by that bank entry. */
 function noEntryAllocationError(db, after, company) {
   const others = (db.records['account.bank.statement.line'] ?? []).filter((l) => l.id !== after.id);
@@ -1706,9 +1748,17 @@ function noEntryAllocationError(db, after, company) {
     const settled = (invoice?.payments ?? []).filter((row) => row.move_id === allocation.payment_move_id && !row.reversed).reduce((sum, row) => sum + Number(row.amount || 0), 0);
     if (!(settled > 0) || docRound(claims - settled) > 0) return 'The matched payments exceed what the bank transaction settled';
   }
+  // The links of a reconciled line count as a match, so each must be a payment that one of the allocations settled.
+  const batch = after.batch_payment_id ? read(db, 'account.batch.payment', after.batch_payment_id) : null;
+  const linked = [after.payment_id, ...(after.payment_ids ?? []), ...(batch?.lines ?? []).filter((l) => !l.cancelled).map((l) => l.payment_id)].filter(Boolean);
+  const settledIds = new Set((after.allocations ?? []).flatMap((a) => a.no_entry_payment_ids ?? []));
+  if (after.state === 'reconciled' && linked.some((id) => !settledIds.has(id) && isNoEntryPayment(read(db, 'account.payment', id)))) {
+    return 'The matched payment must be a payment without a journal entry of the matched document';
+  }
   return null;
 }
 
+/** A reconciled line must point at a posted entry, and is frozen afterwards (amount, sign, date, partner, label, link). */
 function lineGuard(db, before, after, ctx = null) {
   const clearingToZero = before?.bank_move_id
     && !after.bank_move_id

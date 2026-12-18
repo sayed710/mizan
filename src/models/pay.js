@@ -12,7 +12,7 @@ import { conversionRate, rateAt, toCompany } from './currency.js';
 import { paymentCompanyAmount, settlementCompanyAmount } from './settlement.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
-import { isLegacyPaymentRelease, isPaymentMatched, unreconcile } from './bank.js';
+import { isLegacyPaymentRelease, isPaymentMatched, noEntryPaymentChanged, noEntryPaymentError, unreconcile } from './bank.js';
 import { createDocumentPartialLinks, deactivateSettlementPartials, reconcileLedgerItems, unreconcilePartialReconcile } from './glReconcile.js';
 import { shouldBePaid } from './billcontrol.js';
 import { companyFilter, currentCompany, recipientBankCompanyError } from './company.js';
@@ -1037,7 +1037,12 @@ export function registerPayments(db, ids, values = {}) {
 
     const [leadSpec, ...restSpecs] = invSpecs;
     const lead = read(next, 'account.move', leadSpec.id);
-    const noEntryJournal = restSpecs.length && values.journal_id ? read(next, 'account.journal', values.journal_id) : null;
+    const leadCurr = documentCurrency(next, lead);
+    const groupDocs = group.map((d) => read(next, 'account.move', d.id));
+    const whRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
+    const netRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
+    const groupWithhold = values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment');
+    const noEntryJournal = groupWithhold === 'payment' && restSpecs.length && values.journal_id ? read(next, 'account.journal', values.journal_id) : null;
     if (noEntryJournal && noEntryPaymentAllowed(next, noEntryJournal, lead.company_id ?? 1, isInbound(lead), values.payment_method_line_id ?? defaultPaymentMethodLineId(next, noEntryJournal.id, isInbound(lead) ? 'inbound' : 'outbound'))) {
       // Without an outstanding account one payment cannot be split over documents: each document gets its own.
       if (amountMismatch(requestedAmount ?? totalCashAmount, totalCashAmount)) throw new Error('Register a partial payment without a journal entry one document at a time');
@@ -1052,11 +1057,6 @@ export function registerPayments(db, ids, values = {}) {
       }
       continue;
     }
-    const leadCurr = documentCurrency(next, lead);
-    const groupDocs = group.map((d) => read(next, 'account.move', d.id));
-    const whRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
-    const netRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
-    const groupWithhold = values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment');
     const defaultWithholdAmt = groupWithhold === 'withhold' ? whRes : null;
     const amount = requestedAmount ?? (defaultWithholdAmt > 0 ? defaultWithholdAmt : totalCashAmount);
     const partial = amount < totalCashAmount;
@@ -2424,6 +2424,9 @@ export const payModels = {
           return 'Accounting-defining fields of a posted transfer cannot be modified';
         }
       }
+      if (isNoEntryPayment(before) && after.state === 'posted' && noEntryPaymentChanged(before, after) && isPaymentMatched(db, before)) {
+        return 'A payment matched with the bank cannot be changed';
+      }
       const lockErr = datedLockGuard([
         'name', 'amount', 'currency_id', 'date', 'state', 'partner_id', 'partner_bank_id',
         'partner_type', 'journal_id', 'payment_method_line_id', 'move_id', 'destination_move_id', 'destination_journal_id',
@@ -2450,7 +2453,7 @@ export const payModels = {
     },
     invariant: (db, after, before, stored) => after.is_internal_transfer
       ? internalTransferInvariant(db, after)
-      : paymentInvariant(db, after, before, stored),
+      : paymentInvariant(db, after, before, stored) ?? (isNoEntryPayment(after) ? noEntryPaymentError(db, after, before) : null),
     fields: {
       name: { type: 'char', label: 'Number', readonly: true, tracking: true },
       payment_type: { type: 'selection', label: 'Payment Type', tracking: true, widget: 'radio', options: [['outbound', 'Send'], ['inbound', 'Receive']] },
