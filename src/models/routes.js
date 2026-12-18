@@ -6,7 +6,6 @@ import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
-import { doneQty } from './picking.js';
 export { applyLandedCost } from './landed-costs.js';
 
 /** Select a route by sale line, package, product, then nearest product category. */
@@ -236,9 +235,9 @@ export function locationStock(db, productId) {
   for (const p of search(db, 'stock.picking').filter((x) => x.state === 'done')) {
     for (const m of (p.move_ids ?? []).filter((x) => x.product_id === productId)) {
       const dest = lineDestination(p, m);
-      if (dest) by.set(dest, (by.get(dest) ?? 0) + doneQty(m));
+      if (dest) by.set(dest, (by.get(dest) ?? 0) + Number(m.qty));
       const source = m.location_id ?? p.location_id;
-      if (source) by.set(source, (by.get(source) ?? 0) - doneQty(m));
+      if (source) by.set(source, (by.get(source) ?? 0) - Number(m.qty));
     }
   }
   return [...by].filter(([, q]) => q !== 0).map(([location_id, qty]) => ({ location_id, qty }));

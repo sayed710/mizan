@@ -21,7 +21,7 @@ export function reconcileSaleInterim(db, saleId) {
       const original = pick?.return_of && read(next, 'stock.picking', pick.return_of);
       return layer.move_id && layer.product_id === source.product_id && (layer.company_id ?? 1) === (invoice.company_id ?? 1)
         && pick?.state === 'done' && (pick.sale_id ?? original?.sale_id) === saleId
-        && ((pick.picking_type === 'outgoing' && !pick.return_of && (layer.kind === 'out' || layer.kind === 'in')) || (original?.picking_type === 'outgoing' && layer.kind === 'in'))
+        && ((pick.picking_type === 'outgoing' && !pick.return_of && layer.kind === 'out') || (original?.picking_type === 'outgoing' && layer.kind === 'in'))
         && (orderIndex < 0 || layer.so_line == null || layer.so_line === orderIndex);
     });
     for (const layer of layers) {

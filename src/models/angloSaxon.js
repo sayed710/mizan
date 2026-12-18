@@ -27,7 +27,7 @@ function layerTotals(db, line, move, link) {
     const picking = read(db, 'stock.picking', layer.picking_id);
     const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
     if (picking?.state !== 'done' || (picking.sale_id ?? original?.sale_id) !== link.order.id) continue;
-    const isDelivery = !picking.return_of && picking.picking_type === 'outgoing' && (layer.kind === 'out' || layer.kind === 'in');
+    const isDelivery = !picking.return_of && picking.picking_type === 'outgoing' && layer.kind === 'out';
     const isReturn = Boolean(picking.return_of && original?.picking_type === 'outgoing' && layer.kind === 'in');
     if (!isDelivery && !isReturn) continue;
     // Older layers lack an order-line index; their only available attribution is the product on the order.
@@ -47,7 +47,7 @@ function layerTotals(db, line, move, link) {
     pool.value -= number(layer.value);
     accounts.set(accountId, pool);
     chunks.push({ qty: -number(layer.quantity), value: -number(layer.value), account: accountId,
-      picking: picking.id, source: picking.return_of ?? (layer.kind === 'in' && !picking.return_of ? picking.id : null), shared: layer.so_line == null });
+      picking: picking.id, source: picking.return_of ?? null, shared: layer.so_line == null });
     qty -= number(layer.quantity);
     if (layer.so_line == null) legacyQty -= number(layer.quantity);
     else indexedQty -= number(layer.quantity);

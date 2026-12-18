@@ -4,7 +4,6 @@
 import { isVerifiedReopenBoard } from './assets.js';
 import { isCompanylessBudget } from './analyticplus.js';
 import { linesAddedByBill } from './purchase-links.js';
-import { isDoneCorrection } from './picking-correct-done.js';
 
 const groupFields = (items = []) => items.flatMap((item) => {
   if (typeof item === 'string') return [item];
@@ -97,7 +96,6 @@ export function withLocks(models) {
           && (ctx?.originalDb?.records?.['purchase.requisition'] ?? []).some((x) => x.id === before.requisition_id);
         const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f) && !unlocked.includes(f)
           && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset))
-          && !(name === 'stock.picking' && f === 'move_ids' && isDoneCorrection(db, before, r, ctx))
           && !(isAgreementUnlink && f === 'requisition_id'));
         // A vendor bill added to an unlocked confirmed order appends its lines (purchase-bill-link.js): the approved ones
         // before them still may not change.
