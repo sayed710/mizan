@@ -43,7 +43,7 @@ test('MEASURED R1-R4: Buy 5 makes a draft order at the vendor price and lead, ag
   assert.equal(out.go, `#/purchase/rfq/${po.id}`);
   assert.equal(po.state, 'draft');
   assert.equal(po.partner_id, 2);
-  assert.deepEqual(po.order_line.map((l) => [l.product_id, l.qty, l.price_unit]), [[s.p, 5, 7]]);
+  assert.deepEqual(po.order_line.map((l) => [l.product_id, l.qty, l.price_unit, l.date_planned]), [[s.p, 5, 7, addDays(today(), 3)]]);
   out = replenish(out.db, s.p, { quantity: 2, route: 'buy' });
   out = replenish(out.db, s.p, { quantity: 3, route: '' });
   assert.equal(manualOrders(out.db).length, 1);

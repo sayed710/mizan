@@ -80,6 +80,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
 
   const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
   const existingRfq = draftFor(next, op, vendor, requisitionId);
+  const lineDate = op.line_date ? { date_planned: op.line_date } : {};
 
   if (existingRfq) {
     const lines = [...(existingRfq.order_line ?? [])];
@@ -102,7 +103,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
       };
     } else {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
-      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax });
+      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
     }
     return write(next, 'purchase.order', existingRfq.id, { order_line: lines });
   }
@@ -116,7 +117,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
 
   const out = create(next, 'purchase.order', {
     partner_id: vendor,
-    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax }],
+    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate }],
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),

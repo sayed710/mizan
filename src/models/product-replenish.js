@@ -112,7 +112,7 @@ export function runReplenish(db, prod, vals) {
   }
   const vendor = effectiveSupplierForRule(db, op, prod, qty).partnerId;
   if (!vendor) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
-  const next = buyOrderpoint(db, op, prod, qty);
+  const next = buyOrderpoint(db, { ...op, line_date: vals.date_planned || null }, prod, qty);
   const order = draftFor(next, op, vendor, null) ?? search(next, 'purchase.order').find((po) => newIds(db, next, 'purchase.order').includes(po.id));
   return { db: next, go: `#/purchase/rfq/${order?.id}` };
 }
