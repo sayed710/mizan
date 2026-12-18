@@ -91,6 +91,7 @@ const ar = {
   'Choose a warehouse of the current company': 'اختر مستودعًا تابعًا للشركة الحالية',
   'Only goods can be replenished': 'يمكن تزويد البضائع فقط',
   'Product Replenish': 'تزويد المنتج',
+  'Lot Properties': 'خصائص الدفعات',
   'Manual Replenishment': 'تزويد يدوي',
   'Preferred Route': 'المسار المفضل',
   'Seller TIN must be 10 digits starting with 1': 'يجب أن يتكون الرقم التعريفي الضريبي للبائع من 10 أرقام ويبدأ بالرقم 1',
