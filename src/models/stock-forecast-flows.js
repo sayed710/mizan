@@ -25,6 +25,12 @@ export function forecastScope(db, company, warehouseId = null, locationIds = nul
   const internal = (db.records['stock.location'] ?? []).filter((l) => l.usage === 'internal');
   const main = defaultStockLocationId(db, company);
   if (locationIds) {
+    // Odoo 20 parity: a selected location counts itself and every location below it WHATEVER
+    // their usage (transit included); only the no-location scopes below keep to internal ones.
+    // stock `product.product._get_domain_locations_new` (saas-20.1) builds the child-location
+    // domain (`location_id.parent_path =like ...`) with no usage filter, and
+    // `_compute_quantities_dict` reads quants (On Hand, Free to Use) through it. So
+    // `internal` is deliberately not applied here. Pinned in src/product-stock-figures.test.js.
     const places = new Set();
     for (const id of locationIds) for (const child of childLocationIds(db, id)) places.add(child);
     const mainWarehouse = mainWarehouseId(db, company);

@@ -86,6 +86,8 @@ function buildQuantities(db, company, refDate, warehouseId, locationIds) {
 
   for (const q of db.records['stock.quant'] ?? []) {
     hasAnyQuants.add(q.product_id);
+    // scope.places is internal-only unless a location was selected; then, as in Odoo 20's
+    // `_get_domain_locations_new`, it is that location and all below it of any usage (see forecastScope).
     if ((q.company_id ?? 1) !== company || !scope.places.has(q.location_id)) continue;
     const p = products.get(q.product_id);
     if (!p || p.type !== 'goods') continue;
