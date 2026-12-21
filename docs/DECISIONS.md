@@ -48,3 +48,17 @@ ETA submission needs:
 - a signing certificate (a USB token or an HSM).
 
 The document format, validation and submission client can be built first. Live submission waits for those credentials.
+
+## D5. UAE e-invoices (ACC-019): send through Flick Network
+
+UAE invoices and credit notes go to the Peppol network through Flick Network, a UAE-accredited Peppol service provider (Ministry of Finance accreditation 138271). Mizan already builds the PINT AE UBL XML (`src/models/pintAe.js`); `server/flickAe.js` sends that XML to Flick's UAE API (`POST /v3/{participant}/documents`, `X-Flick-Auth-Key`) and reads the status back (`GET /v3/{participant}/documents/{id}`). The design follows the ETA sender (D4).
+
+Why:
+- Flick takes raw UBL XML, so the PINT AE builder stays the one source of the document; there is no second JSON mapping to keep in step.
+- Flick's `Idempotency-Key` makes a resend safe. A send whose answer is lost (timeout, outage, cut connection) is kept as "Not Confirmed" with its key and the exact XML. The refresh button, and the hourly scheduler, replay it with the same key: Flick returns the original document (`is_duplicate: true`) instead of filing a second one. ETA has no such key, which is why its reconciliation searches by invoice number.
+- A validation refusal (HTTP 400) stores nothing at Flick, so the document is marked Rejected with Flick's error lines and can be corrected (reset to draft) and sent again under a new key. A 401, 403 or 404 means the configuration is wrong: nothing is recorded and the error is shown.
+- Once Flick holds a document (Sending, Not Confirmed, Processing, Completed) it cannot be reset to draft; a correction is a credit note, as for ETA.
+
+Flick's docs leave some points open (the 401 answer, error details on a failed document, how long a key is kept, the production URL). Each assumption is listed in one comment at the top of the adapter in `server/flickAe.js`, so a change after the first sandbox run touches one place.
+
+Live use needs, from the owner: a Flick account, an API key, the seller onboarded at Flick as an active participant (its UUID), and Flick's production address. Set them in the `MIZAN_FLICK_*` variables (docs/CONFIGURATION.md). The default address is Flick's sandbox.
