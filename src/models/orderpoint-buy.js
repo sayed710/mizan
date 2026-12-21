@@ -83,7 +83,13 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
 
   const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
   const existingRfq = draftFor(next, op, vendor, requisitionId);
-  const lineDate = op.line_date ? { date_planned: op.line_date } : {};
+  // A reordering rule's buy step date (orderpoint.js datedBuyRule): the line is due then, unless that is what this
+  // vendor line gives by itself (an order today, due its lead time later); a new RFQ is ordered the lead time earlier.
+  const delay = Number(seller?.delay) || 0;
+  const lineDay = op.line_date ?? (op.supply_date && op.supply_date !== addDays(at, delay) ? op.supply_date : null);
+  const supplyOrderDate = op.supply_date ? addDays(op.supply_date, -delay) : null;
+  const orderDay = op.order_date ?? (supplyOrderDate && supplyOrderDate > at ? supplyOrderDate : null);
+  const lineDate = lineDay ? { date_planned: lineDay } : {};
 
   if (existingRfq) {
     const lines = [...(existingRfq.order_line ?? [])];
@@ -109,14 +115,13 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
       lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
       // Odoo _run_buy: a new line moves the RFQ's order date earlier when the order's receipt date (its earliest line's,
       // else the new line's) less this vendor's lead time comes before it.
-      const delay = Number(seller?.delay) || 0;
       const planned = existingRfq.date_planned
         || (existingRfq.order_line ?? []).map((l) => l.date_planned).filter(Boolean).sort()[0]
-        || op.line_date || addDays(at, delay);
+        || lineDay || addDays(at, delay);
       const orderDate = addDays(String(planned).slice(0, 10), -delay);
       if (existingRfq.date_order && orderDate < String(existingRfq.date_order).slice(0, 10)) {
         // An undated line is due the vendor's lead time from today (datedBuyRule), not from the moved order date.
-        if (!op.line_date) lines[lines.length - 1] = { ...lines[lines.length - 1], date_planned: addDays(at, delay) };
+        if (!lineDay) lines[lines.length - 1] = { ...lines[lines.length - 1], date_planned: addDays(at, delay) };
         return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines, date_order: orderDate }), orderId: existingRfq.id };
       }
     }
@@ -138,7 +143,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     // Odoo _prepare_purchase_order: the order date is the line's date less the vendor's lead time.
-    ...(op.order_date ? { date_order: op.order_date } : {}),
+    ...(orderDay ? { date_order: orderDay } : {}),
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),
   });

@@ -149,9 +149,10 @@ test('the RFQ\'s order date follows the vendor of the quantity ordered; a new li
   const made = opAt(db, { product_id: 9, route_id: companyRouteId(db, 'buy'), product_min_qty: 0, product_max_qty: 1, qty_to_order_manual: 200 });
   db = made.db;
   const op = read(db, OP, made.id);
-  // Lead days from the rule's vendor for its own plan (vendor 2: 4 + 2 days to purchase), order date from vendor 3.
+  // Lead days are counted with the rule's vendor for its own plan (vendor 2: 4 + 2 days to purchase); the RFQ for 200
+  // goes to vendor 3 and is ordered its 10 days before the line's date (Odoo _pick_supplier, _prepare_purchase_order).
   assert.equal(op.lead_days, 6);
-  assert.deepEqual(orderpointDates(db, op, today(), { qty: 200 }), { need: addDays(today(), 6), supply: addDays(today(), 6), orderDate: addDays(today(), -4), vendorDelay: 10 });
+  assert.deepEqual(orderpointDates(db, op), { need: addDays(today(), 6), supply: addDays(today(), 6), orderDate: addDays(today(), 2), vendorDelay: 4 });
   const [po] = newIds(db, orderOrderpoints(db, [made.id]), 'purchase.order');
   assert.equal(po.partner_id, 3);
   assert.deepEqual([po.date_order, po.order_line[0].date_planned], [today(), addDays(today(), 6)], 'never before today, not vendor 2\'s today + 2');
