@@ -91,7 +91,7 @@ function findMissingAutoRules(db, companyId, at) {
   );
   const bomProducts = new Set(
     (db.records['mrp.bom'] ?? [])
-      .filter((b) => b.active !== false && b.type !== 'phantom' && b.type !== 'kit' && (!b.company_id || b.company_id === companyId))
+      .filter((b) => b.active !== false && (!b.company_id || b.company_id === companyId))
       .map((b) => b.product_id),
   );
   const storableProducts = (db.records.product ?? []).filter(

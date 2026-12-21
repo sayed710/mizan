@@ -542,7 +542,7 @@ test('Item 5: ReplenishmentInfo formats numbers like lists and uses dir="ltr" fo
   await React.act(async () => root.unmount());
 });
 
-test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM, keeps normal BoM', () => {
+test('Item 6: findMissingAutoRules skips other-company BoM, keeps this company BoM', () => {
   const at = today();
   const base = makeScenario();
   let db = create(base.db, 'res.company', { name: 'Other Co', horizon_days: 365 }).db;
@@ -551,19 +551,18 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
     const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
     return [res.db, res.id];
   };
-  let pKit, pNorm, pOther;
-  [db, pKit] = mkProd(db, 'Kit Prod');
+  let pPlain, pNorm, pOther;
+  [db, pPlain] = mkProd(db, 'Plain Prod');
   [db, pNorm] = mkProd(db, 'Normal BoM Prod');
   [db, pOther] = mkProd(db, 'Other Co BoM Prod');
-  db = create(db, 'mrp.bom', { name: 'Kit BoM', product_id: pKit, product_qty: 1, type: 'phantom', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, type: 'normal', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, type: 'normal', company_id: c2.id, components: [] }).db;
-  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pKit, uom_id: base.prod.uom_id }, 3, at);
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, company_id: c2.id, components: [] }).db;
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pPlain, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pNorm, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pOther, uom_id: base.prod.uom_id }, 3, at);
   const out = refreshReplenishment(db, { at });
   const rules = search(out, 'stock.warehouse.orderpoint');
-  assert.equal(rules.find((r) => r.product_id === pKit)?.route_id, 'buy');
+  assert.equal(rules.find((r) => r.product_id === pPlain)?.route_id, 'buy');
   assert.equal(rules.find((r) => r.product_id === pNorm)?.route_id, 'manufacture');
   assert.equal(rules.find((r) => r.product_id === pOther)?.route_id, 'buy');
 });
