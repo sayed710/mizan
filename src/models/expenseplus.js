@@ -234,6 +234,8 @@ export const expensePlusModels = {
       sale_order_id: { type: 'many2one', relation: 'sale.order', label: 'Re-invoice Customer Order' },
       reinvoice: { type: 'selection', label: 'Re-invoice', options: [['no', 'No'], ['cost', 'At Cost'], ['sales_price', 'At Sales Price']] },
       analytic_account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account' },
+      // Read when posting (expense-accounts.js) and preferred over analytic_account_id, as in Odoo.
+      analytic_distribution: { type: 'distribution', label: 'Analytic Distribution' },
       duplicate_warning: { type: 'char', label: 'Duplicate Warning', readonly: true },
       reinvoiced: { type: 'boolean', label: 'Re-invoiced', readonly: true },
     },

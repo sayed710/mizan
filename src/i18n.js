@@ -2311,7 +2311,7 @@ const ar = {
   'Recurring Cost': 'التكلفة المتكررة', 'Recurring Cost Frequency': 'تكرار التكلفة',
   'Expiring in 30 days': 'ينتهي خلال 30 يومًا',
   'Late Fee Invoiced': 'غرامة التأخير المفوترة', 'Invoice Late Fee': 'فوترة غرامة التأخير',
-  'Legacy Billing Needs Review': 'فوترة الإيجار القديمة بحاجة إلى مراجعة', 'Legacy Billing Review Note': 'ملاحظة مراجعة الفوترة القديمة',
+  'Legacy Billing Needs Review': 'فوترة الإيجار القديمة بحاجة إلى مراجعة', 'Legacy Billing Review Note': 'ملاحظة مراجعة الفوترة القديمة', 'Billing Before Review': 'الفوترة قبل المراجعة',
   'Reconcile Legacy Billing': 'تسوية الفوترة القديمة', 'Billing Needs Review': 'الفوترة بحاجة إلى مراجعة',
   'Was the rental invoiced?': 'هل تمت فوترة الإيجار؟', 'Legacy late fee invoiced (excluding linked charges)': 'غرامة التأخير القديمة المفوترة (باستثناء الرسوم المرتبطة)',
   'Evidence or explanation': 'الدليل أو التوضيح',
