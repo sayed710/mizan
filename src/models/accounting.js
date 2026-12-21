@@ -30,7 +30,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, retiredLineAccountError, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
@@ -371,20 +371,19 @@ function archivedLineAccountGuard(db, before, after, ctx = {}) {
     ? historicalOriginAccounts(db, ctx.archivedOriginIds, { includeCashBasisTargets: Boolean(ctx.includeCashBasisTargets) })
     : null;
   const isAllowedArchived = (accId) => Boolean(allowedArchived?.has(accId));
+  const newlySelectedError = (accId) => (isAllowedArchived(accId) ? null : retiredLineAccountError(read(db, 'account.account', accId)));
   const invCounts = accountLineCounts(before?.invoice_line_ids);
   for (const [accId, count] of accountLineCounts(after.invoice_line_ids)) {
-    if (count > (invCounts.get(accId) ?? 0) && read(db, 'account.account', accId)?.active === false && !isAllowedArchived(accId)) {
-      return 'Archived accounts cannot be selected on journal items or invoice lines';
-    }
+    const err = count > (invCounts.get(accId) ?? 0) ? newlySelectedError(accId) : null;
+    if (err) return err;
   }
   // Posting a draft invoice materializes its journal items from invoice_line_ids.
   const postingDraftInvoice = isInvoice(after) && before?.state === 'draft' && after.state === 'posted';
   const beforeLineCounts = accountLineCounts(before?.line_ids);
   for (const [accId, count] of accountLineCounts(after.line_ids)) {
     const allowed = postingDraftInvoice ? Math.max(beforeLineCounts.get(accId) ?? 0, invCounts.get(accId) ?? 0) : (beforeLineCounts.get(accId) ?? 0);
-    if (count > allowed && read(db, 'account.account', accId)?.active === false && !isAllowedArchived(accId)) {
-      return 'Archived accounts cannot be selected on journal items or invoice lines';
-    }
+    const err = count > allowed ? newlySelectedError(accId) : null;
+    if (err) return err;
   }
   return null;
 }
@@ -2045,7 +2044,8 @@ export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { acc
   const account = read(db, 'account.account', writeoffAccount);
   if (!eligibleCounterpart(account, invoice.company_id ?? 1)) {
     if (!account || !accountInCompany(account, invoice.company_id ?? 1)) throw new Error('Write-off account belongs to another company or does not exist');
-    if (account.active === false) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
+    const retired = retiredLineAccountError(account);
+    if (retired) throw new Error(retired);
     throw new Error('Select a valid counterpart account for this company');
   }
   if (!String(label ?? '').trim()) throw new Error('Set a write-off label');
@@ -2885,7 +2885,7 @@ const invoiceLineField = {
       relation: 'account.account',
       label: 'Account',
       optional: 'hide',
-      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+      domain: (candidate, line, db) => candidate.active !== false && !candidate.deprecated && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
     },
     analytic_account_id: { ...invoiceLineAnalytic, hidden: true },
     analytic_distribution: { ...invoiceLineAnalyticDist, label: 'Analytic', hidden: false, optional: 'hide' },
@@ -3441,7 +3441,7 @@ const lineItem = {
       type: 'many2one',
       relation: 'account.account',
       label: 'Account',
-      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+      domain: (candidate, line, db) => candidate.active !== false && !candidate.deprecated && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
     },
     partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner' },
     cogs_origin_id: { type: 'many2one', relation: 'account.move.line', label: 'COGS Origin', readonly: true, hidden: true, identityReference: true },
