@@ -1,6 +1,6 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
-import { pad, today } from './common.js';
+import { addDays, pad, today } from './common.js';
 import { stockUomId, unitsCompatible } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
@@ -17,6 +17,7 @@ import {
   getQtyInProgress,
   orderpointRoute,
   qtyToOrderMax,
+  resolvedRulePlan,
 } from './orderpoint-forecast.js';
 import {
   computeDailyDemand,
@@ -62,9 +63,10 @@ export {
 };
 
 /**
- * A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). With `date` (the Replenish
- * window's Scheduled Date) it starts and is due then, as Odoo's _prepare_mo_vals sets date_start and date_deadline from
- * the procurement date (no manufacturing lead time here).
+ * A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). With `date` (when the goods
+ * are needed: the Replenish window's Scheduled Date, or a reordering rule's procurement date) it is due then and starts
+ * the bill of materials' manufacturing lead time earlier, as Odoo's _prepare_mo_vals sets date_deadline and date_start
+ * (_get_date_planned) from the procurement date.
  */
 export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
   const bom = search(db, 'mrp.bom').find((b) => b.product_id === op.product_id);
@@ -77,8 +79,35 @@ export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
     origin: op.origin ?? 'Replenishment',
     company_id: op.company_id ?? 1,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
-    ...(date ? { date_start: date, date_deadline: date } : {}),
+    ...(date ? { date_start: addDays(date, -(Number(bom.produce_delay) || 0)), date_deadline: date } : {}),
   });
+}
+
+/**
+ * The dates a reordering rule's ordering gives what it creates (Odoo _procure_orderpoint_confirm: the procurement is
+ * due its lead days from today, the lead horizon less the company's horizon; each pull rule's move is due its delay
+ * earlier, so the buy or manufacture step is due the pull rules' delays before the need). `need`: the need's date,
+ * `supply`: the buy or manufacture step's date, `orderDate`: the RFQ's order date (Odoo date_order: the supply date
+ * less the vendor's lead time).
+ */
+export function orderpointDates(db, op, at = today()) {
+  const plan = resolvedRulePlan(db, op, at);
+  const need = addDays(at, plan.leadDays);
+  const supply = addDays(need, -(plan.lead?.pull ?? 0));
+  const vendorDelay = Number(plan.chosen?.seller?.delay) || 0;
+  return { need, supply, orderDate: addDays(supply, -vendorDelay), vendorDelay };
+}
+
+/**
+ * A reordering rule (or the Replenish window's rule-like object) with the dates its RFQ line and a new RFQ take,
+ * when they differ from what the vendor line gives by itself (an order today, its line due the vendor's lead time
+ * later): `line_date` and `order_date`.
+ */
+export function datedBuyRule(op, { supply, orderDate, vendorDelay }, at = today()) {
+  const out = { ...op };
+  if (supply !== addDays(at, vendorDelay)) out.line_date = op.line_date ?? supply;
+  if (orderDate > at) out.order_date = orderDate;
+  return out;
 }
 
 function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
@@ -98,14 +127,15 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     const prod = read(next, 'product', op.product_id);
     // Odoo _procure_orderpoint_confirm: the rule found for the location (the rule's own route first) is run.
     const supply = orderpointSupply(next, op, prod);
+    const dates = orderpointDates(next, op, at);
     if (supply.kind === 'resupply') {
-      next = resupplyOrderpoint(next, op, supply.route, qty, at);
+      next = resupplyOrderpoint(next, op, supply.route, qty, dates.need);
     } else if (supply.kind === 'pull') {
-      next = pullOrderpoint(next, op, supply.chain, qty, at);
+      next = pullOrderpoint(next, op, supply.chain, qty, dates.need);
     } else if (supply.kind === 'manufacture') {
-      next = manufactureOrderpoint(next, op, prod, qty).db;
+      next = manufactureOrderpoint(next, op, prod, qty, { date: dates.supply }).db;
     } else {
-      const bought = buyOrderpoint(next, op, prod, qty, at);
+      const bought = buyOrderpoint(next, datedBuyRule(op, dates, at), prod, qty, at);
       if (bought === next) continue;
       next = bought;
     }

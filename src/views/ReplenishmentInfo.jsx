@@ -20,7 +20,8 @@ function LeadTimeline({ db, info, draft, onChangeMinMax }) {
   const opFields = models['stock.warehouse.orderpoint'].fields;
   return (
     <div>
-      {info.isManufacture && <Line label="Manufacturing Lead Time">+ {info.leadDays} {t('days')}</Line>}
+      {(info.ruleDelays ?? []).map((r, i) => <Line key={`delay-${i}`} label={`Delay on ${r.name}`}>+ {r.delay} {t('days')}</Line>)}
+      {info.isManufacture && <Line label="Manufacturing Lead Time">+ {info.manufactureLeadTime ?? info.leadDays} {t('days')}</Line>}
       {!info.isManufacture && !info.isResupply && <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
       {!info.isResupply && <Line label="Order Deadline">{formatDate(info.orderDeadline)}</Line>}
       {!info.isManufacture && !info.isResupply && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}

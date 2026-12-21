@@ -15,7 +15,8 @@ import {
 import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
 import { mainWarehouse } from './warehouse.js';
 import { lineDestination } from './putaway.js';
-import { orderpointKind, orderpointSupply } from './orderpoint-route.js';
+import { orderpointKind, orderpointSupply, rulesFromLocation } from './orderpoint-route.js';
+import { manufactureBom, ruleLeadDays } from './rule-lead-days.js';
 
 export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
 const PLAN_CACHE = new WeakMap();
@@ -380,15 +381,44 @@ export function getQtyInProgress(db, op) {
   return total;
 }
 
+/**
+ * The rules a reordering rule's need goes through, for its lead days (Odoo rule_ids, _get_rules_from_location with the
+ * rule's own route): the pull rules found from its location, then the buy or manufacture rule its ordering runs (one
+ * standing in for it when no rule serves the location and ordering falls back on the product's buy or manufacture).
+ */
+function leadRules(db, op, prod, kind) {
+  const companyId = op.company_id ?? 1;
+  const rules = prod && op.location_id ? rulesFromLocation(db, prod, op.location_id, { routeIds: op.route_id ? [op.route_id] : [], companyId }) : [];
+  const pulls = rules.filter((r) => ['pull', 'pull_push'].includes(r.action));
+  if (kind !== 'buy' && kind !== 'manufacture') return pulls;
+  return [...pulls, rules.find((r) => r.action === kind) ?? { action: kind, company_id: companyId, fallback: true }];
+}
+
+/**
+ * Odoo _get_lead_days for a reordering rule ordering from `chosen` (its vendor line, or Mizan's product vendor). A
+ * stand-in rule without a vendor or a bill of materials adds nothing: Odoo would have found no such rule (its
+ * warehouse Buy and Manufacture routes leave those products out).
+ */
+function ruleLead(db, op, prod, kind, rules, chosen) {
+  const vendor = chosen?.seller ? { delay: chosen.seller.delay } : chosen?.partnerId ? { delay: 0 } : null;
+  const fallbackOk = kind === 'buy' ? Boolean(vendor) : Boolean(manufactureBom(db, prod, op.company_id ?? 1));
+  return ruleLeadDays(db, rules.filter((r) => !r.fallback || fallbackOk), prod, {
+    companyId: op.company_id ?? 1,
+    vendor,
+    // Odoo purchase_stock _compute_days_to_order: a reordering rule passes its days to purchase when it buys, else 0.
+    daysToOrder: kind === 'buy' ? companyDaysToPurchase(db, op.company_id ?? 1) : 0,
+  });
+}
+
 const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'product', op.product_id) } = {}) => {
   const companyId = op.company_id ?? 1;
   const route = orderpointRoute(db, op, prod);
   const noVendor = route !== 'buy';
   const horizonDays = companyHorizonDays(db, companyId);
-  const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);
   const min = Number(op.product_min_qty) || 0;
   const max = Math.max(Number(op.product_max_qty) || 0, min);
   const inProgress = getQtyInProgress(db, op);
+  const rules = leadRules(db, op, prod, route);
 
   // Two-pass convergence: vendor choice can depend on qty, and horizon date can depend on vendor lead time.
   // The minimum is checked against what the horizon will hold, open quotations included, as Odoo's qty_forecast.
@@ -397,14 +427,16 @@ const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'produ
   const supplierFor = (qty) => effectiveSupplierForRule(db, op, prod, qty || max || 1, at);
   const probeQty = needed(getForecast(db, op));
   let chosen = noVendor ? { seller: null, partnerId: null, qualified: false } : supplierFor(probeQty);
-  let leadDays = noVendor ? 0 : (Number(chosen.seller?.delay ?? 0) + daysToPurchase);
+  let lead = ruleLead(db, op, prod, route, rules, chosen);
+  let leadDays = lead.total;
   let leadHorizonDate = addDays(at, leadDays + horizonDays);
   let forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
   let rawQty = needed(forecastAtHorizon);
 
   if (!noVendor && !chosen.explicit && Math.abs(rawQty - probeQty) > 1e-9) {
     chosen = supplierFor(rawQty);
-    leadDays = Number(chosen.seller?.delay ?? 0) + daysToPurchase;
+    lead = ruleLead(db, op, prod, route, rules, chosen);
+    leadDays = lead.total;
     leadHorizonDate = addDays(at, leadDays + horizonDays);
     forecastAtHorizon = getForecastAtHorizon(db, op, leadHorizonDate);
     rawQty = needed(forecastAtHorizon);
@@ -413,7 +445,7 @@ const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'produ
   const multipleUnit = op.replenishment_uom_id
     ?? (!noVendor && chosen.seller ? supplierUomId(db, prod, chosen.seller) : null);
   const qty = rawQty > 0 ? roundUpToMultiple(db, prod, rawQty, multipleUnit) : 0;
-  return { qty, leadDays, leadHorizonDate, horizonDays, forecastAtHorizon, inProgress, chosen, prod, route, multipleUnit };
+  return { qty, leadDays, lead, leadHorizonDate, horizonDays, forecastAtHorizon, inProgress, chosen, prod, route, multipleUnit };
 };
 
 export const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {

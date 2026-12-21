@@ -11,6 +11,7 @@ import { effectiveResupplyRoute, resupplyOptions } from './orderpoint-resupply.j
 import { effectiveToOrder } from './orderpoint-auto.js';
 import { supplierMinQty, usableSuppliers } from './routes.js';
 import { stockUomId } from './uom.js';
+import { rulesFromLocation } from './orderpoint-route.js';
 
 export function roundHalfUp(x) {
   if (!Number.isFinite(x)) return 0;
@@ -64,6 +65,14 @@ function applyInfoDraft(op, draft) {
   };
 }
 
+/** The pull rules with a delay a reordering rule's need goes through: { name, delay } (Odoo "Delay on <rule>"). */
+function ruleDelays(db, op, prod, plan) {
+  if (!plan.lead?.pull || !prod || !op.location_id) return [];
+  return rulesFromLocation(db, prod, op.location_id, { routeIds: op.route_id ? [op.route_id] : [], companyId: op.company_id ?? 1 })
+    .filter((r) => ['pull', 'pull_push'].includes(r.action) && Number(r.delay))
+    .map((r) => ({ name: r.name ?? '', delay: Number(r.delay) }));
+}
+
 export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null } = {}) {
   const op = read(db, 'stock.warehouse.orderpoint', ruleId);
   if (!op) return null;
@@ -97,6 +106,10 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
     orderDeadline: addDays(at, daysToPurchase),
     vendorLeadTime,
     leadDays: plan.leadDays,
+    // Odoo's lead days popover (_get_lead_days delay_description): each pull rule's delay, the bill of materials'
+    // manufacturing lead time.
+    ruleDelays: ruleDelays(db, eff, prod, plan),
+    manufactureLeadTime: plan.lead?.manufacture ?? 0,
     receiptDate: addDays(at, plan.leadDays),
     horizonDays: plan.horizonDays,
     forecastAtHorizon: plan.forecastAtHorizon + plan.inProgress,

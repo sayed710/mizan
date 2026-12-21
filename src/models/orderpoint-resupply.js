@@ -4,7 +4,8 @@ import { categoryRouteIds, productRouteIds } from './product-routes.js';
 import { addDays, today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
 import { computeQtyToOrder } from './orderpoint-forecast.js';
-import { isResupplyRouteFor, orderpointSupply } from './orderpoint-route.js';
+import { isResupplyRouteFor, orderpointSupply, rulesFromLocation } from './orderpoint-route.js';
+import { ruleLeadDays } from './rule-lead-days.js';
 import { quantReservationMap } from './picking.js';
 import { resupplyChain } from './resupply.js';
 import { createChain } from './warehouse.js';
@@ -117,7 +118,8 @@ export function resupplyOptions(db, orderpoint, { at = today() } = {}) {
       warehouse_id: supplier.id,
       location_id: supplier.lot_stock_id,
       free_qty,
-      lead_days: 0,
+      // Odoo stock.replenishment.option _compute_lead_time: the lead days of the rules found with this route.
+      lead_days: ruleLeadDays(db, rulesFromLocation(db, prod, op.location_id, { routeIds: [route.id], companyId: op.company_id ?? 1 }), prod, { daysToOrder: 0 }).total,
       warning,
     }];
   });

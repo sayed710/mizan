@@ -235,6 +235,9 @@ export const moreModels = {
       name: { type: 'char', label: 'Reference', required: true },
       product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true },
       product_qty: { type: 'float', label: 'Quantity' },
+      // Odoo mrp.bom: the lead days a manufacture rule adds to reordering and the Replenish window's date.
+      produce_delay: { type: 'integer', label: 'Manufacturing Lead Time', help: 'Average lead time in days to manufacture this product.' },
+      days_to_prepare_mo: { type: 'integer', label: 'Days to prepare', help: 'Create and confirm Manufacturing Orders this many days in advance, to have enough time to replenish components or manufacture semi-finished products.' },
       components,
       operations: {
         type: 'one2many', label: 'Operations',
@@ -246,7 +249,7 @@ export const moreModels = {
     kanban: { title: 'name', lines: ['product_id'] },
     list: ['name', 'product_id', 'product_qty'],
     views: ['list', 'kanban'],
-    form: { title: 'name', groups: [['product_id', 'product_qty'], []], tabs: [{ label: 'Components', fields: ['components'] }, { label: 'Operations', fields: ['operations'] }], chatter: true },
+    form: { title: 'name', groups: [['product_id', 'product_qty'], ['produce_delay', 'days_to_prepare_mo']], tabs: [{ label: 'Components', fields: ['components'] }, { label: 'Operations', fields: ['operations'] }], chatter: true },
   },
 
   'mrp.workcenter': {

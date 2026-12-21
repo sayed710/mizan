@@ -123,6 +123,8 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
     order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate }],
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
+    // Odoo _prepare_purchase_order: the order date is the line's date less the vendor's lead time.
+    ...(op.order_date ? { date_order: op.order_date } : {}),
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),
   });
