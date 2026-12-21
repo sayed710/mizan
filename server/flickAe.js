@@ -60,7 +60,8 @@ export function flickConfig(env = process.env) {
  *   A5. A failed document's details are in data.errors or data.validation.errors, shaped like the 400 errors
  *       (the docs show only validation.result and validation.error_count); data.message is used when present.
  *   A6. Lifecycle "failed" or exchange "failed" means the document failed; lifecycle "completed" means done.
- *   A7. Any other 4xx (409, 415, 422 ...) on a first send means Flick refused the request without storing it.
+ *   A7. Any other 4xx (409, 415, 422 ...) on a first send means Flick refused the request without storing it. A
+ *       redirect is not followed (the key header must not go to another address) and counts the same way.
  *   A8. The production base URL is not published: it must be set in MIZAN_FLICK_API_URL.
  * ---------------------------------------------------------------------------------------------------------------- */
 
@@ -143,7 +144,8 @@ const warningText = (doc) => doc.warnings.map(formatIssue).filter(Boolean).join(
 async function callFlick(cfg, { url, init }) {
   let res;
   try {
-    res = await globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(cfg.timeoutMs) });
+    // Redirects are not followed: the API key header must never be replayed to another address.
+    res = await globalThis.fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(cfg.timeoutMs) });
   } catch (e) {
     const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
     return { reached: false, error: timedOut ? `no answer within ${Math.round(cfg.timeoutMs / 1000)} s` : sanitize(e?.cause?.code || e?.message || 'network error', cfg) };

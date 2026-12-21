@@ -337,8 +337,16 @@ test('Flick: a wrong API key (401) or an inactive participant (403) sends nothin
   await assert.rejects(submitFlickDocument(env({ MIZAN_FLICK_PARTICIPANT_ID: 'b1f8b3c2-0000-4000-8000-000000000000' }), makeStore(ctx), { id }), /does not know this participant \(HTTP 404\)/);
   assert.equal(fake.docs.size, 0);
 
+  // Other refusals and redirects (never followed, so the key header stays with Flick) change nothing either.
+  fake.onIssue = () => ({ status: 422, body: { code: 'request_error', message: 'Unprocessable' } });
+  await assert.rejects(submitFlickDocument(env(), makeStore(ctx), { id }), /refused the request \(HTTP 422\): request_error: Unprocessable/);
+  fake.onIssue = () => ({ status: 302, body: {} });
+  await assert.rejects(submitFlickDocument(env(), makeStore(ctx), { id }), /HTTP 302/);
+  assert.equal(read(ctx.db, 'account.move', id).flick_state ?? null, null);
+  fake.onIssue = null;
+
   // A 401 during the replay of a lost send keeps it pending for the next try.
-  fake.onIssue = (_r, n) => (n === 4 ? 'drop' : null);
+  fake.onIssue = (_r, n) => (n === 6 ? 'drop' : null);
   await submitFlickDocument(env(), makeStore(ctx), { id });
   await assert.rejects(refreshFlickStatus(env({ MIZAN_FLICK_API_KEY: 'wrong-key' }), makeStore(ctx), { id }), /HTTP 401/);
   move = read(ctx.db, 'account.move', id);
