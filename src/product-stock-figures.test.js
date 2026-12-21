@@ -55,6 +55,7 @@ function scenario() {
 }
 
 const inContext = (db, context) => ({ ...db, context });
+const filtersOf = (fid) => models.product.filters.flat().find((f) => f.id === fid);
 const figures = (db, id, context) => {
   const r = read(inContext(db, context), 'product', id);
   return [r.free_qty, r.incoming_qty, r.outgoing_qty, r.virtual_available];
@@ -141,6 +142,62 @@ test('the Forecasted smart button opens the forecast page, on the warehouse of t
   assert.equal(button.when({ ...product, is_storable: false }, db), false);
   assert.equal(button.when({ ...product, type: 'service' }, db), false);
   assert.equal(button.when({ type: 'goods' }, db), false);
+});
+
+test('the Forecasted smart button opens the warehouse of a location context, which Odoo\'s report is always about', () => {
+  const { db, w1, w2, id } = scenario();
+  const [button] = models.product.form.smart.filter((s) => s.label === 'Forecasted');
+  const target = (context) => `#/${button.target({ id }, inContext(db, context))}`;
+  // A location alone: the warehouse that holds it, so the page covers the number on the button.
+  assert.equal(target({ location: w2.wh_input_stock_loc_id }), forecastHref(id, w2.id));
+  assert.equal(target({ search_location: [w1.lot_stock_id] }), forecastHref(id, w1.id));
+  // A warehouse named in the context wins, as Odoo's report reads only `warehouse_id`.
+  assert.equal(target({ warehouse_id: w1.id, location: w2.wh_input_stock_loc_id }), forecastHref(id, w1.id));
+  // Locations of two warehouses, several warehouses or a place of none: the page's own default warehouse.
+  assert.equal(target({ location: [w1.lot_stock_id, w2.lot_stock_id] }), forecastHref(id));
+  assert.equal(target({ warehouse_id: [w1.id, w2.id] }), forecastHref(id));
+  assert.equal(target({ location: 'no such place' }), forecastHref(id));
+});
+
+test('Available Products and the Stock list On Hand read the context, the stored quantity stays', () => {
+  const { db: base, w1, w2, id } = scenario();
+  const other = goods(base, { name: 'Only First' });
+  const db = receive(other.db, w1, other.id, 5);
+  const available = filtersOf('real_stock_available');
+  const negative = filtersOf('real_stock_negative');
+  const pick = (filter, context) => {
+    const scoped = inContext(db, context);
+    return search(scoped, 'product').filter((r) => filter.fn(r, scoped)).map((r) => r.id);
+  };
+  assert.ok(pick(available, {}).includes(other.id));
+  assert.ok(pick(available, { warehouse_id: w2.id }).includes(id));
+  assert.ok(!pick(available, { warehouse_id: w2.id }).includes(other.id));
+  assert.ok(!pick(available, { location: w2.lot_stock_id }).includes(id));
+  assert.ok(pick(available, { location: w2.wh_input_stock_loc_id }).includes(id));
+  assert.ok(pick(negative, { warehouse_id: w1.id }).includes(id));
+  assert.ok(!pick(negative, { warehouse_id: w2.id }).includes(id));
+
+  const leaf = findLeaf(apps.find((a) => a.id === 'inventory'), 'stock');
+  const onHand = { ...models.product.fields.qty_available, ...leaf.listFields.qty_available };
+  const stored = read(db, 'product', id).qty_available;
+  assert.equal(onHand.compute(read(db, 'product', id), db), 13);
+  assert.equal(onHand.compute(read(db, 'product', id), inContext(db, { warehouse_id: w2.id })), 3);
+  assert.equal(onHand.compute(read(db, 'product', id), inContext(db, { warehouse_id: w1.id })), 10);
+  assert.equal(onHand.compute(read(db, 'product', other.id), inContext(db, { location: w2.lot_stock_id })), 0);
+  // The product's own field, which stock moves and reservations read, is the stored number in every context.
+  assert.equal(read(inContext(db, { warehouse_id: w2.id }), 'product', id).qty_available, stored);
+  assert.equal(models.product.fields.qty_available.compute, undefined);
+});
+
+test('a location context counts every place below it, transit ones too, as Odoo _get_domain_locations_new does', () => {
+  const { db: base, w2, id } = scenario();
+  const transit = create(base, 'stock.location', { name: 'Between Sites', usage: 'transit', parent_id: null });
+  const quant = create(transit.db, 'stock.quant', { product_id: id, location_id: transit.id, quantity: 7, company_id: 1 });
+  const db = quant.db;
+  assert.equal(productStockFigures(db, id, { location: transit.id }).qty_available, 7);
+  // Without a location only internal places count, so the transit stock stays out of the company and warehouse figures.
+  assert.equal(productStockFigures(db, id).qty_available, 13);
+  assert.equal(productStockFigures(db, id, { warehouse_id: w2.id }).qty_available, 3);
 });
 
 test('the product search has the Available Products and Negative Forecasted Quantity filters', () => {

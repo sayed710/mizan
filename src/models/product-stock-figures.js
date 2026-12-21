@@ -52,8 +52,26 @@ export function productStockFigures(db, productId, context = db?.context) {
   return { qty_available: q.onHand, free_qty: q.free, incoming_qty: q.incoming, outgoing_qty: q.outgoing, virtual_available: q.forecasted };
 }
 
-/** The single warehouse a context names, which the Forecasted page then opens on. */
-const contextWarehouse = (db) => stockFigureScope(db)?.warehouseId ?? null;
+/**
+ * The warehouse the Forecasted page opens on. Odoo's report (stock_forecasted.py `_get_warehouse`) is always about one
+ * warehouse, taken from the context's `warehouse_id`, so a single warehouse named in the context wins, with or without a
+ * location. A location context alone opens the warehouse holding those locations when they all sit in one; otherwise
+ * the page picks its default warehouse, as Odoo does.
+ */
+function contextWarehouse(db) {
+  const context = db?.context;
+  const warehouses = asList(context?.warehouse_id || context?.search_warehouse);
+  if (warehouses.length) {
+    const ids = searchIds(db, 'stock.warehouse', warehouses, ['name', 'code']);
+    return ids.size === 1 ? [...ids][0] : null;
+  }
+  const locationIds = stockFigureScope(db, context)?.locationIds ?? [];
+  const owners = new Set(locationIds.map((id) => warehouseOfLocation(db, id) ?? null));
+  return owners.size === 1 ? [...owners][0] : null;
+}
+
+/** On Hand in the current context (Odoo's qty_available read with `warehouse_id` / `location`); the stored quantity stays as it is. */
+const onHandInContext = (r, db) => (db ? productStockFigures(db, r.id).qty_available : Number(r.qty_available) || 0);
 
 /** Odoo show_forecasted_qty_status_button: a goods product that tracks its inventory. */
 const tracksInventory = (r) => Boolean(r?.id) && r.type === 'goods' && r.is_storable !== false;
@@ -76,8 +94,9 @@ export function extendProductForStockFigures(product) {
     filters: [
       ...(product.filters ?? []),
       [
-        { id: 'real_stock_available', label: 'Available Products', fn: (r) => Number(r.qty_available) > 0 },
-        { id: 'real_stock_negative', label: 'Negative Forecasted Quantity', fn: (r) => Number(r.virtual_available) < 0 },
+        // Odoo searches qty_available in the context (product.py _search_qty_available), not the stored number.
+        { id: 'real_stock_available', label: 'Available Products', fn: (r, db) => onHandInContext(r, db) > 0 },
+        { id: 'real_stock_negative', label: 'Negative Forecasted Quantity', fn: (r, db) => (db ? productStockFigures(db, r.id).virtual_available : Number(r.virtual_available)) < 0 },
       ],
     ],
     form: {
@@ -100,7 +119,8 @@ export const stockReportView = {
   list: ['name', 'categ', 'qty_available', 'free_qty', 'incoming_qty', 'outgoing_qty', 'virtual_available', 'uom_id'],
   listFields: {
     categ: { optional: 'hide' },
-    qty_available: { optional: undefined },
+    // The column reads On Hand in the context like its companions; product.qty_available itself stays the stored quantity.
+    qty_available: { optional: undefined, compute: onHandInContext },
     free_qty: { optional: undefined },
     incoming_qty: { optional: 'show' },
     outgoing_qty: { optional: 'show' },
