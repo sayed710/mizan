@@ -6022,6 +6022,8 @@ const ar = {
   'Negative Stock': 'المخزون السالب',
   'Expired Lots': 'الدفعات المنتهية الصلاحية',
   'Free to Use': 'متاح للاستخدام',
+  'Available Products': 'المنتجات المتوفرة', 'Negative Forecasted Quantity': 'الكمية المتوقعة السالبة',
+  'No stock to show': 'لا يوجد مخزون لعرضه', 'Create some storable products to see their stock info in this view.': 'أنشئ بعض المنتجات المخزنية لترى معلومات مخزونها هنا.',
   Forecasted: 'المتوقع',
   'Incoming Draft Transfer': 'تحويل وارد مسودة', 'Outgoing Draft Transfer': 'تحويل صادر مسودة',
   'Incoming Draft RFQ': 'طلب عرض سعر وارد مسودة', 'Outgoing Draft Sales Orders': 'أوامر بيع صادرة مسودة',

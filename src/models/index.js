@@ -131,6 +131,7 @@ import { purchaseReportModels } from './purchaseReport.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
 import { printLabelsButton, printLabelsListAction } from './labels.js';
 import { productQuantityModels } from './stock-forecast-report.js';
+import { productStockFigureModels, stockReportView } from './product-stock-figures.js';
 import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
@@ -177,6 +178,7 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };
 MODEL_MODULES.productQuantityModels = productQuantityModels;
+MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.productQuantityModels);
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -604,7 +606,7 @@ const allApps = [
         { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count', domain: (r) => !r.sheet_id },
       ] },
       { key: 'products', label: 'Products', model: 'product' },
-      { key: 'stock', label: 'Stock', model: 'product', view: 'list', domain: (r) => r.type === 'goods' },
+      { key: 'stock', label: 'Stock', model: 'product', view: 'list', ...stockReportView },
       { key: 'lots', label: 'Lots/Serial Numbers', model: 'stock.lot', feature: 'group_stock_production_lot' },
       { key: 'batches', label: 'Batch Transfers', model: 'stock.picking.batch', feature: 'group_stock_picking_batch', domain: (r) => !r.is_wave, defaults: { is_wave: false } },
       { key: 'waves', label: 'Wave Transfers', model: 'stock.picking.batch', feature: 'group_stock_picking_batch', domain: (r) => Boolean(r.is_wave), defaults: { is_wave: true } },
