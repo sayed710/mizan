@@ -132,3 +132,76 @@ test('a purchase user who is not an admin syncs a manual replenishment', () => {
   const synced = applyDiff(s.db, diffDb(s.db, out.db), user);
   assert.deepEqual(manualOrders(synced)[0].order_line.map((l) => [l.qty, l.price_unit]), [[5, 7]]);
 });
+
+test('below the chosen vendor\'s minimum the order still goes to that vendor, with its lead time and no price (as Odoo)', () => {
+  const s = setup();
+  const info = search(s.db, 'product.supplierinfo').find((i) => i.product_id === s.p);
+  const db = write(s.db, 'product.supplierinfo', info.id, { min_qty: 10 });
+  // Odoo's wizard finds the vendor line without its minimum (stock.rule _pick_supplier) for the lead time.
+  const vals = defaults(open(db, s.p));
+  assert.deepEqual([vals.vendor_id, vals.date_planned], [2, addDays(today(), 3)]);
+  const out = replenish(db, s.p, { quantity: 4, vendor_id: 2 });
+  const [po] = manualOrders(out.db);
+  assert.equal(po.partner_id, 2);
+  // _prepare_purchase_order_line prices only a line _select_seller accepts for the quantity, else 0.
+  assert.deepEqual(po.order_line.map((l) => [l.qty, l.price_unit, l.date_planned]), [[4, 0, addDays(today(), 3)]]);
+});
+
+test('the chosen vendor gets the order: the product\'s own vendor without a price list, or a vendor whose prices expired', () => {
+  const s = setup();
+  const own = create(s.db, 'res.partner', { name: 'Own Vendor' });
+  let db = write(own.db, 'product', s.p, { vendor_id: own.id });
+  const spec = open(db, s.p);
+  assert.ok(spec.fields.find((f) => f.name === 'vendor_id').domain({ id: own.id }));
+  let out = replenish(db, s.p, { quantity: 2, vendor_id: own.id });
+  let [po] = manualOrders(out.db);
+  assert.equal(out.go, `#/purchase/rfq/${po.id}`);
+  assert.deepEqual([po.partner_id, po.order_line.map((l) => [l.qty, l.price_unit])], [own.id, [[2, 5]]]);
+  const late = create(db, 'res.partner', { name: 'Expired Vendor' });
+  db = create(late.db, 'product.supplierinfo', { partner_id: late.id, product_id: s.p, price: 4, delay: 6, min_qty: 0, date_end: addDays(today(), -1) }).db;
+  out = replenish(db, s.p, { quantity: 2, vendor_id: late.id });
+  [po] = manualOrders(out.db);
+  assert.deepEqual([po.partner_id, po.order_line.map((l) => [l.qty, l.price_unit])], [late.id, [[2, 0]]]);
+});
+
+test('repeat runs for a blanket order vendor open the order they filled', () => {
+  const s = setup();
+  const req = create(s.db, 'purchase.requisition', { name: 'BO-R', type: 'blanket', vendor_id: 2, company_id: 1, line_ids: [{ product_id: s.p, product_qty: 50, price_unit: 6 }] });
+  const db = models['purchase.requisition'].form.buttons.find((b) => b.label === 'Confirm').run(req.db, read(req.db, 'purchase.requisition', req.id)).db;
+  let out = replenish(db, s.p, { quantity: 2 });
+  const [po] = manualOrders(out.db);
+  assert.equal(po.requisition_id, req.id);
+  assert.equal(out.go, `#/purchase/rfq/${po.id}`);
+  out = replenish(out.db, s.p, { quantity: 3 });
+  assert.equal(out.go, `#/purchase/rfq/${po.id}`);
+  assert.deepEqual(manualOrders(out.db).map((o) => o.order_line.map((l) => [l.qty, l.price_unit])), [[[5, 6]]]);
+});
+
+test('a repeat run adds to the draft line and keeps its date, as Odoo\'s _update_purchase_order_line does', () => {
+  const s = setup();
+  let out = replenish(s.db, s.p, { quantity: 1, date_planned: addDays(today(), 5) });
+  out = replenish(out.db, s.p, { quantity: 1, date_planned: addDays(today(), 9) });
+  assert.deepEqual(manualOrders(out.db)[0].order_line.map((l) => [l.qty, l.date_planned]), [[2, addDays(today(), 5)]]);
+});
+
+test('a manufacturing replenishment starts on the Scheduled Date', () => {
+  const s = setup();
+  const part = create(s.db, 'product', { name: 'Part', type: 'goods' });
+  const bom = create(part.db, 'mrp.bom', { name: 'Widget BoM', product_id: s.p, product_qty: 1, components: [{ product_id: part.id, qty: 2 }] });
+  const out = replenish(bom.db, s.p, { quantity: 2, route: 'manufacture', date_planned: addDays(today(), 4) });
+  const mo = search(out.db, 'mrp.production').find((m) => m.origin === MANUAL_ORIGIN);
+  assert.deepEqual([mo.date_start, mo.date_deadline], [addDays(today(), 4), addDays(today(), 4)]);
+});
+
+test('a resupply route from a deactivated warehouse is not offered', () => {
+  const s = setup();
+  const wh2 = create(s.db, 'stock.warehouse', { name: 'Branch', code: 'BR', company_id: 1 });
+  let db = ensureWarehouseLocations(wh2.db, wh2.id);
+  db = write(db, 'stock.warehouse', wh2.id, { resupply_wh_ids: [mainWh(db).id] });
+  const options = (d) => open(d, s.p).fields.find((f) => f.name === 'route').options(d, { warehouse_id: wh2.id }).map(([k]) => k);
+  const route = options(db).find((k) => k.startsWith('resupply:'));
+  assert.ok(route);
+  const supplier = read(db, 'stock.route', Number(route.split(':')[1])).supplier_wh_id;
+  db = { ...db, records: { ...db.records, 'stock.warehouse': db.records['stock.warehouse'].map((w) => (w.id === supplier ? { ...w, active: false } : w)) } };
+  assert.equal(options(db).some((k) => k.startsWith('resupply:')), false);
+});

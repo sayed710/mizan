@@ -2,10 +2,9 @@
 // code paths. Measured on Odoo 20 in rea_tmp/odoo-ref/replenish-window.md (R1-R5).
 import { read, search } from '../orm.js';
 import { addDays, today } from './common.js';
-import { vendorLine } from './routes.js';
-import { buyOrderpoint, draftFor } from './orderpoint-buy.js';
+import { buyOrderpointOrder } from './orderpoint-buy.js';
 import { effectiveSupplierForRule } from './orderpoint-forecast.js';
-import { defaultOrderpointRoute, effectiveResupplyRoute, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { defaultOrderpointRoute, effectiveResupplyRoute, isResupplyRouteFor, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { manufactureOrderpoint } from './orderpoint.js';
 import { productQuantities } from './stock-forecast-report.js';
 
@@ -15,9 +14,9 @@ const companyOf = (db) => db.settings?.current_company_id ?? 1;
 const companyWarehouses = (db, companyId) => search(db, 'stock.warehouse').filter((w) => (w.company_id ?? 1) === companyId);
 const hasBom = (db, prod) => search(db, 'mrp.bom').some((b) => b.product_id === prod.id);
 
-/** Resupply routes that bring `prod` into warehouse `whId`, as `resupply:<route id>` choices. */
+/** Resupply routes that bring `prod` into warehouse `whId`, as `resupply:<route id>` choices: the ones confirming can use. */
 const resupplyChoices = (db, whId) => search(db, 'stock.route')
-  .filter((r) => r.active !== false && r.supplied_wh_id === whId && r.supplier_wh_id)
+  .filter((r) => isResupplyRouteFor(db, r, whId))
   .map((r) => [`resupply:${r.id}`, r.name]);
 
 /** Route choices: empty (the warehouse's rules decide), Buy, Manufacture with a bill of materials, resupply routes. */
@@ -25,14 +24,13 @@ export function replenishRouteOptions(db, prod, whId) {
   return [['', ''], ['buy', 'Buy'], ...(hasBom(db, prod) ? [['manufacture', 'Manufacture']] : []), ...resupplyChoices(db, whId)];
 }
 
-/** The rule-like object the reordering-rule code orders from. */
+/** The rule-like object the reordering-rule code orders from; a chosen vendor gets the order (procurement_partner). */
 function ruleFor(db, prod, vals) {
   const companyId = companyOf(db);
   const [kind, routeId] = String(vals.route || '').split(':');
   const base = { id: null, name: MANUAL_ORIGIN, origin: MANUAL_ORIGIN, product_id: prod.id, company_id: companyId, warehouse_id: vals.warehouse_id ?? null };
   const route_id = kind === 'resupply' ? 'resupply' : kind || defaultOrderpointRoute(db, base, prod);
-  const supplier = vals.vendor_id ? search(db, 'product.supplierinfo').find((s) => s.product_id === prod.id && s.partner_id === vals.vendor_id) : null;
-  return { ...base, route_id, resupply_route_id: kind === 'resupply' ? Number(routeId) : null, supplier_id: supplier?.id ?? null };
+  return { ...base, route_id, resupply_route_id: kind === 'resupply' ? Number(routeId) : null, supplier_id: null, procurement_partner_id: vals.vendor_id || null };
 }
 
 /** What the chosen route does: 'buy', 'manufacture' or 'resupply'. */
@@ -40,12 +38,16 @@ const routeKind = (db, op, prod) => (op.route_id === 'resupply' || effectiveResu
 
 const forecastOf = (db, prod, whId) => productQuantities(db, prod.id, { companyId: companyOf(db), warehouseId: whId }).forecasted;
 
-/** Scheduled date: today plus the vendor's lead time for a purchase, else today. */
+/**
+ * Scheduled date: for a purchase, today plus the vendor line's lead time and the company's days to purchase (Odoo's
+ * purchase_stock product.replenish _get_date_planned; the line is found as the order finds it, below its minimum too),
+ * else today.
+ */
 function plannedDate(db, prod, op, qty) {
   if (routeKind(db, op, prod) !== 'buy') return today();
-  const vendor = effectiveSupplierForRule(db, op, prod, qty).partnerId;
-  const line = vendor ? vendorLine(db, prod.id, { partnerId: vendor, qty, companyId: op.company_id }) : null;
-  return addDays(today(), Number(line?.delay) || 0);
+  const { seller } = effectiveSupplierForRule(db, op, prod, qty);
+  if (!seller) return today();
+  return addDays(today(), (Number(seller.delay) || 0) + (Number(read(db, 'res.company', op.company_id)?.days_to_purchase) || 0));
 }
 
 /** Values that follow the warehouse and the route: forecast, default quantity, vendor and date. */
@@ -107,14 +109,12 @@ export function runReplenish(db, prod, vals) {
     return { db: next, go: `#/inventory/transfers/${newIds(db, next, 'stock.picking')[0]}` };
   }
   if (kind === 'manufacture') {
-    const made = manufactureOrderpoint(db, op, prod, qty);
+    const made = manufactureOrderpoint(db, op, prod, qty, { date: vals.date_planned || null });
     return { db: made.db, go: `#/manufacturing/orders/${made.id}` };
   }
-  const vendor = effectiveSupplierForRule(db, op, prod, qty).partnerId;
-  if (!vendor) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
-  const next = buyOrderpoint(db, { ...op, line_date: vals.date_planned || null }, prod, qty);
-  const order = draftFor(next, op, vendor, null) ?? search(next, 'purchase.order').find((po) => newIds(db, next, 'purchase.order').includes(po.id));
-  return { db: next, go: `#/purchase/rfq/${order?.id}` };
+  const { db: next, orderId } = buyOrderpointOrder(db, { ...op, line_date: vals.date_planned || null }, prod, qty);
+  if (!orderId) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
+  return { db: next, go: `#/purchase/rfq/${orderId}` };
 }
 
 /** Adds the Replenish button to the product form. */

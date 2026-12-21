@@ -36,7 +36,10 @@ function priceFromInfo(db, product, info, orderUnit, currencyId, date, companyId
 }
 
 /** Creates or extends the vendor's draft replenishment RFQ with a Buy rule's incremental quantity (in stock units). */
-export function buyOrderpoint(db, op, prod, qty, at = today()) {
+export const buyOrderpoint = (db, op, prod, qty, at = today()) => buyOrderpointOrder(db, op, prod, qty, at).db;
+
+/** buyOrderpoint, also saying which purchase order it made or extended (`orderId`; null when there is no vendor). */
+export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
   let next = db;
   const companyId = op.company_id ?? 1;
   const stockUnit = stockUomId(next, prod);
@@ -46,7 +49,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
   const servesTotal = servesDemand(next, op, stockUnit, { includeOwn: false });
 
   const { seller, partnerId: vendor, qualified, explicit, offAgreement } = effectiveSupplierForRule(next, op, prod, qty, at);
-  if (!vendor) return next;
+  if (!vendor) return { db: next, orderId: null };
 
   const requisitionId = offAgreement ? null : seller?.requisition_id ?? seller?.purchase_requisition_id ?? null;
   const requisition = read(next, 'purchase.requisition', requisitionId) ?? null;
@@ -105,7 +108,7 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
       lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
     }
-    return write(next, 'purchase.order', existingRfq.id, { order_line: lines });
+    return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines }), orderId: existingRfq.id };
   }
 
   const companyPrice = offAgreement ? priceForQty(qty, stockUnit, null, at) ?? 0 : qualified && seller
@@ -123,7 +126,8 @@ export function buyOrderpoint(db, op, prod, qty, at = today()) {
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(requisition ? { requisition_id: requisitionId, currency_id: requisition.currency_id ?? null } : {}),
   });
-  return requisition
-    ? write(out.db, 'purchase.requisition', requisitionId, { purchase_ids: [...(requisition.purchase_ids ?? []), { purchase_id: out.id }] })
-    : out.db;
+  return {
+    db: requisition ? write(out.db, 'purchase.requisition', requisitionId, { purchase_ids: [...(requisition.purchase_ids ?? []), { purchase_id: out.id }] }) : out.db,
+    orderId: out.id,
+  };
 }

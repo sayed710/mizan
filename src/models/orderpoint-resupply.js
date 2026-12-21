@@ -8,7 +8,8 @@ import { resupplyChain } from './resupply.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { uomForLegacy } from './uom.js';
 
-const isResupplyRouteFor = (db, route, warehouseId) => Boolean(
+/** Whether `route` is an active resupply route into `warehouseId` from a supplier warehouse that is still active. */
+export const isResupplyRouteFor = (db, route, warehouseId) => Boolean(
   route
   && route.active !== false
   && warehouseId

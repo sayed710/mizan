@@ -57,8 +57,9 @@ const fromStock = (db, l, qty) => (l.uom_id ? convert(db, qty, stockUnitOf(db, l
 const sourceLine = (order, m) => (Number.isInteger(m.so_line) && order.order_line[m.so_line]?.product_id === m.product_id ? m.so_line : null);
 
 /**
- * Add per-product quantities to the order lines' `field` (qty_delivered / qty_invoiced). A delivered move goes to the
- * line it came from; everything else fills the matching lines in order.
+ * Add per-product quantities to the order lines' `field` (qty_delivered / qty_invoiced). A delivered move goes whole to
+ * the line it came from, more than that line ordered included (Odoo counts a line's own moves); everything else fills
+ * the matching lines in order, and what is left goes on the product's last line.
  */
 export function linesWithAddedQty(db, order, field, moves) {
   const left = new Map();
@@ -69,20 +70,17 @@ export function linesWithAddedQty(db, order, field, moves) {
     const qty = Number(m.qty) || 0;
     const ix = field === 'qty_delivered' ? sourceLine(order, m) : null;
     if (ix == null) { left.set(m.product_id, (left.get(m.product_id) ?? 0) + (field === 'qty_invoiced' ? toStock(db, m, qty) : qty)); continue; }
-    const take = Math.max(0, Math.min(room(lines[ix]), qty));
-    if (take) put(lines[ix], take);
-    if (qty - take > 1e-9) left.set(m.product_id, (left.get(m.product_id) ?? 0) + qty - take);
+    if (qty) put(lines[ix], qty);
   }
   for (const l of lines) {
     const take = Math.max(0, Math.min(room(l), left.get(l.product_id) ?? 0));
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - take);
     if (take) put(l, take);
   }
-  // More than was ordered still counts: on the line the goods came from, else on the product's last line.
-  const linked = field === 'qty_delivered' ? new Map(moves.map((m) => [m.product_id, sourceLine(order, m)])) : new Map();
+  // More than was ordered still counts, on the product's last line.
   for (const [productId, over] of left) {
     if (!(over > 1e-9)) continue;
-    const line = lines[linked.get(productId)] ?? lines.findLast((l) => l.product_id === productId && !l.is_downpayment);
+    const line = lines.findLast((l) => l.product_id === productId && !l.is_downpayment);
     if (line) put(line, over);
     left.set(productId, 0);
   }

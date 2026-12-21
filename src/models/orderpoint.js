@@ -61,8 +61,12 @@ export {
   orderpointWarnings,
 };
 
-/** A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). */
-export function manufactureOrderpoint(db, op, prod, qty) {
+/**
+ * A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). With `date` (the Replenish
+ * window's Scheduled Date) it starts and is due then, as Odoo's _prepare_mo_vals sets date_start and date_deadline from
+ * the procurement date (no manufacturing lead time here).
+ */
+export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
   const bom = search(db, 'mrp.bom').find((b) => b.product_id === op.product_id);
   if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
   return create(db, 'mrp.production', {
@@ -73,6 +77,7 @@ export function manufactureOrderpoint(db, op, prod, qty) {
     origin: op.origin ?? 'Replenishment',
     company_id: op.company_id ?? 1,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
+    ...(date ? { date_start: date, date_deadline: date } : {}),
   });
 }
 
