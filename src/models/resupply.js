@@ -1,6 +1,8 @@
 import { create, read, search, write } from '../orm.js';
-import { transitLocationId } from './stock-location.js';
+import { locationWarehouseId, transitLocationId } from './stock-location.js';
 import { createChain, ensureWarehouseLocations, warehouseStepPath } from './warehouse.js';
+import { ruleChain } from './rule-steps.js';
+import { addDays, today } from './common.js';
 
 export { transitLocationId };
 
@@ -121,14 +123,44 @@ export function resupplyChain(db, opts = {}) {
   next = ensured.db;
   const sPath = warehouseStepPath(next, s, 'outgoing', ensured.id);
   const wPath = warehouseStepPath(next, w, 'incoming', ensured.id);
-  const specs = [...stepSpecs(s, sPath, lines, true), ...stepSpecs(w, wPath, lines, false)];
+  const fixed = [...stepSpecs(s, sPath, [], true), ...stepSpecs(w, wPath, [], false)];
+  const route = routeRec ?? search(next, 'stock.route').find((r) => r.supplied_wh_id === w.id && r.supplier_wh_id === s.id);
+  const groups = new Map();
+  for (const line of lines) {
+    const specs = (route && resupplyRuleSpecs(next, route, w, line.product_id, opts.date)) || fixed.map(({ move_ids: _none, ...spec }) => spec);
+    const key = JSON.stringify(specs);
+    if (!groups.has(key)) groups.set(key, { specs, lines: [] });
+    groups.get(key).lines.push(line);
+  }
   const vals = {
     company_id: company,
     origin: opts.origin ?? routeRec?.name ?? '',
     ...(opts.date ? { scheduled_date: opts.date } : {}),
     ...(opts.orderpoint_id ? { orderpoint_id: opts.orderpoint_id } : {}),
   };
-  return createChain(next, specs, vals);
+  return [...groups.values()].reduce((acc, group) => createChain(acc, group.specs.map(({ date_offset: offset, ...spec }) => ({
+    ...spec, move_ids: group.lines.map((l) => ({ ...l, ...(offset && l.date ? { date: addDays(l.date, offset) } : {}) })),
+  })), vals), next);
+}
+
+/**
+ * The steps of a resupply read from the route's rules (Odoo create_resupply_routes): the need in the supplied
+ * warehouse's stock pulls from transit, which pulls from the supplier warehouse's stock; each side's push rules add
+ * its other steps. Every step is an internal transfer (transit stock is no company stock). Null when the rules do
+ * not lead from the supplier's stock through transit.
+ */
+function resupplyRuleSpecs(db, route, w, productId, date) {
+  const chain = ruleChain(db, productId, w.lot_stock_id, { route_ids: [route.id], warehouse_id: w.id, company_id: w.company_id ?? 1 });
+  if (!chain?.steps.length || chain.supply || !chain.reached || !chain.steps.some((step) => read(db, 'stock.location', step.location_id)?.usage === 'transit')) return null;
+  const shifted = chain.steps.some((step) => step.offset);
+  return chain.steps.map((step) => {
+    const wh = step.warehouse_id ?? locationWarehouseId(db, read(db, 'stock.location', step.location_id)) ?? w.id;
+    return {
+      warehouse_id: wh, location_id: step.location_id, location_dest_id: step.location_dest_id, picking_type: 'internal',
+      ...(step.picking_type_id ? { picking_type_id: step.picking_type_id } : {}),
+      ...(shifted ? { scheduled_date: addDays(date ?? today(), step.offset), date_offset: step.offset } : {}),
+    };
+  });
 }
 
 const isTransit = (db, id) => Boolean(id && read(db, 'stock.location', id)?.usage === 'transit');

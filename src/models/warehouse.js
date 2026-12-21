@@ -11,6 +11,8 @@ import { effectivePickingType, externalLocationId, mainWarehouse, nextPickingNam
 import { resupplyChain, resupplyWarehouseError, syncWarehouseResupplyRoutes } from './resupply.js';
 import { applyPackageReservation, clearTransferPlannedLinks } from './package-ops.js';
 import { splitNextSteps, splitStepMoves } from './picking-corrections.js';
+import { receiptChain, ruleChain } from './rule-steps.js';
+import { addDays, today } from './common.js';
 
 export { mainWarehouse };
 
@@ -99,17 +101,71 @@ export function warehouseStepPath(db, wh, type, endpointId = null) {
   return path;
 }
 
-/** Ordered location-to-location picking specs for an initialized warehouse. */
-export function planTransfers(db, warehouseId, type, lines) {
-  const wh = warehouse(db, warehouseId);
-  if (wh.active === false) throw new Error('This warehouse is archived');
-  checkLines(db, lines);
-  const path = warehouseStepPath(db, wh, type);
+/** The fixed step path of a warehouse's settings, as picking specs (used when no rule serves a line). */
+function pathSpecs(wh, type, path) {
   return path.slice(1).map((location_dest_id, i) => ({
     warehouse_id: wh.id, location_id: path[i], location_dest_id,
     picking_type: type === 'incoming' && i === 0 ? 'incoming' : type === 'outgoing' && i === path.length - 2 ? 'outgoing' : 'internal',
-    move_ids: lines.map((l) => ({ ...l })),
   }));
+}
+
+const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
+
+/**
+ * The step specs (without moves) the rules give one line: a delivery is a need in the customer location (the line's
+ * own route and its package's route searched first, as Odoo's sale line procurement does), a receipt the order's
+ * receipt pushed on to stock. Dates move by the rules' lead times. Null when no rule serves the line.
+ */
+function ruleSpecs(db, wh, type, line, { scheduled_date } = {}, { route_id = null, package_id = null } = {}) {
+  const company = wh.company_id ?? 1;
+  let chain;
+  if (type === 'outgoing') {
+    const pkgRoute = package_id ? read(db, 'stock.quant.package', package_id)?.route_id : null;
+    chain = ruleChain(db, line.product_id, warehouseStepPath(db, wh, 'outgoing').at(-1), {
+      route_ids: route_id ? [route_id] : [], package_route_ids: pkgRoute ? [pkgRoute] : [], warehouse_id: wh.id, company_id: company,
+      // The goods leave from stock: what buys, manufactures or dropships the line is the order's procurement (routes.js).
+      upstream: false, accept: (r) => ['pull', 'pull_push'].includes(r.action),
+    });
+  } else chain = receiptChain(db, wh, line.product_id);
+  // A chain the rules leave short of its destination (a missing or archived step rule) takes the fixed path instead.
+  if (!chain?.steps.length || !chain.reached || chain.steps.some((s) => !s.location_id || !s.location_dest_id)) return null;
+  const shifted = chain.steps.some((s) => s.offset);
+  return chain.steps.map((s) => ({
+    warehouse_id: wh.id, location_id: s.location_id, location_dest_id: s.location_dest_id,
+    picking_type: CODE_KIND[read(db, 'stock.picking.type', s.picking_type_id)?.code] ?? 'internal',
+    ...(s.picking_type_id ? { picking_type_id: s.picking_type_id } : {}),
+    ...(shifted ? { scheduled_date: addDays(scheduled_date ?? today(), s.offset) } : {}),
+    ...(shifted ? { date_offset: s.offset } : {}),
+  }));
+}
+
+/**
+ * The chains of picking specs an order's lines need in an initialized warehouse, as its rules give them (lines that
+ * take the same steps share one chain, in the order of their first line). A line no rule serves takes the
+ * warehouse's fixed step path. `values.scheduled_date` dates a chain the rules' lead times move; `values.lineValues`
+ * gives each line's order-line route and package ({ route_id, package_id }, by position).
+ */
+export function planTransferChains(db, warehouseId, type, lines, values = {}) {
+  const wh = warehouse(db, warehouseId);
+  if (wh.active === false) throw new Error('This warehouse is archived');
+  checkLines(db, lines);
+  const fallback = pathSpecs(wh, type, warehouseStepPath(db, wh, type));
+  const groups = new Map();
+  for (const [i, line] of lines.entries()) {
+    const specs = ruleSpecs(db, wh, type, line, values, values.lineValues?.[i]) ?? fallback;
+    const key = JSON.stringify(specs);
+    if (!groups.has(key)) groups.set(key, { specs, lines: [] });
+    groups.get(key).lines.push(line);
+  }
+  return [...groups.values()].map(({ specs, lines: group }) => specs.map(({ date_offset: offset, ...spec }) => ({
+    ...spec,
+    move_ids: group.map((l) => ({ ...l, ...(offset && l.date ? { date: addDays(l.date, offset) } : {}) })),
+  })));
+}
+
+/** Ordered location-to-location picking specs for an initialized warehouse (every chain planTransferChains gives, in turn). */
+export function planTransfers(db, warehouseId, type, lines, values = {}) {
+  return planTransferChains(db, warehouseId, type, lines, values).flat();
 }
 
 function ensureExternalLocations(db, company) {
@@ -150,7 +206,8 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
     if (ix >= 0) taken.add(ix);
     return ix >= 0 ? { so_line: ix } : {};
   };
-  const moves = (lines ?? []).filter((l) => read(db, 'product', l.product_id)?.type === 'goods')
+  const goods = (lines ?? []).filter((l) => read(db, 'product', l.product_id)?.type === 'goods');
+  const moves = goods
     .map((l) => {
       const product = read(db, 'product', l.product_id);
       const route = type === 'outgoing' && order ? routeAction(db, product, l) : 'stock';
@@ -172,7 +229,8 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
     return type === 'outgoing' && method === 'at_confirm' ? reservePicking(res.db, created) : res.db;
   }
   const next = ensureWarehouseLocations(db, id);
-  return createChain(next, planTransfers(next, id, type, moves), vals);
+  const lineValues = goods.map((l) => ({ route_id: l.route_id ?? null, package_id: l.package_id ?? null }));
+  return planTransferChains(next, id, type, moves, { scheduled_date, lineValues }).reduce((acc, specs) => createChain(acc, specs, vals), next);
 }
 
 function successors(db, id) {
