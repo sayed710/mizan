@@ -146,6 +146,8 @@ export function noEntryClaim(db, invoice, payment) {
 
 /** What a payment without a journal entry settles; it has no entry of its own to pin these values. */
 const NO_ENTRY_PAYMENT_FIELDS = ['amount', 'currency_id', 'journal_id', 'date', 'invoice_id', 'partner_id', 'payment_type', 'partner_type', 'company_id', 'payment_method_line_id'];
+
+/** Whether an edit changes any of NO_ENTRY_PAYMENT_FIELDS (amounts compared as numbers). */
 export const noEntryPaymentChanged = (before, after) => NO_ENTRY_PAYMENT_FIELDS.some((key) => (key === 'amount'
   ? Number(before[key]) !== Number(after[key])
   : (before[key] ?? null) !== (after[key] ?? null)));
