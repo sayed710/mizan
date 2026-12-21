@@ -665,8 +665,9 @@ export const salesModels = {
       delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
       // Odoo's two waiting states: the stored `waiting` reads as "Waiting Another Operation" while an earlier step or the
-      // order's procurement must bring the goods first (picking.js waitsAnotherOperation).
-      display_state: { type: 'selection', label: 'Status', readonly: true, options: PICKING_DISPLAY_STATES, compute: (r, db) => pickingDisplayState(db, r) },
+      // order's procurement must bring the goods first (picking.js waitsAnotherOperation). Lazy: it checks the lines (and
+      // the order's purchases or manufacturing), so lookups that only validate, return or reserve never compute it.
+      display_state: { type: 'selection', label: 'Status', readonly: true, lazy: true, options: PICKING_DISPLAY_STATES, compute: (r, db) => pickingDisplayState(db, r) },
       priority: { type: 'priority', label: 'Priority' },
       move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once', hideWhen: (r) => r.picking_type === 'incoming' },
       backorder_id: { type: 'many2one', relation: 'stock.picking', label: 'Back Order of', readonly: true },

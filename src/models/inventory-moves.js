@@ -131,7 +131,9 @@ function buildMoveRow(p, line, lineIndex, ctx) {
   const toId = lineDestination(p, line);
   const lot = line.lot_id ? lotById.get(line.lot_id) : (line.lot_name ? lotByName.get(`${product.id}|${line.lot_name}`) : null);
   // A waiting line shows Odoo's "Waiting Another Move" while an earlier operation must bring its goods.
-  const status = pickingDisplayState(db, p);
+  // Once per transfer: every line of it shares the transfer's status.
+  let status = ctx.statusOf.get(p.id);
+  if (status === undefined) ctx.statusOf.set(p.id, (status = pickingDisplayState(db, p)));
   return {
     id: `${p.id}:${lineIndex}`,
     pickingId: p.id,
@@ -164,7 +166,7 @@ export function movesHistory(db, options = {}) {
   const company = activeCompany(db, options.companyId);
   const { byId: locById, labelOf: locLabel } = buildLocationLabelMap(db);
   const scrapIds = buildScrapPickingIds(db, company, locById);
-  const ctx = { db, locById, locLabel, scrapIds, ...buildLookups(db, company) };
+  const ctx = { db, locById, locLabel, scrapIds, statusOf: new Map(), ...buildLookups(db, company) };
   const rows = [];
 
   for (const p of db.records['stock.picking'] ?? []) {

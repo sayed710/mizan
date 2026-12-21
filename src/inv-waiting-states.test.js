@@ -162,3 +162,36 @@ test('Moves History labels a line waiting for another operation and keeps it und
   assert.equal(rowsOf(['waiting']).length, 1);
   assert.equal(rowsOf(['done']).length, 0);
 });
+
+test('the waiting check runs only where the status is shown: lazy on lookups, once per group and per transfer in Moves History', () => {
+  let db = seed();
+  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  const so = sale(db, [[7, 2], [8, 1]]);
+  db = so.db;
+  const [, pack] = bySale(db, so.id);
+  // Validate, returns, corrections and reservation search transfers: the status is a getter they never call.
+  const found = search(db, 'stock.picking').find((p) => p.id === pack.id);
+  assert.equal(typeof Object.getOwnPropertyDescriptor(found, 'display_state').get, 'function');
+  assert.ok(!Object.keys(found).includes('display_state') && !('display_state' in { ...found }), 'spreads and writes skip it');
+  assert.equal(found.display_state, 'waiting_another');
+  // Grouping reuses the value a record read through the ORM already carries.
+  const shownAs = read(db, 'stock.picking', pack.id);
+  Object.defineProperty(shownAs, 'display_state', { configurable: true, get: () => 'ready' });
+  assert.deepEqual(groupRecords(db, 'stock.picking', [shownAs], 'display_state').filter((g) => g.records.length).map((g) => g.key), ['ready']);
+  // Moves History: one status per transfer, whatever its number of lines.
+  const lines = db.records['stock.picking'].find((p) => p.id === pack.id);
+  assert.ok(lines.move_ids.length >= 2);
+  let checks = 0;
+  const counted = { ...lines };
+  delete counted.move_orig_picking_id;
+  Object.defineProperty(counted, 'move_orig_picking_id', { enumerable: true, get: () => { checks += 1; return lines.move_orig_picking_id; } });
+  const spied = { ...db, records: { ...db.records, 'stock.picking': db.records['stock.picking'].map((p) => (p.id === pack.id ? counted : p)) } };
+  pickingDisplayState(spied, counted);
+  const perCheck = checks;
+  checks = 0;
+  const rows = movesHistory(spied, {}).filter((r) => r.pickingId === pack.id);
+  assert.equal(rows.length, lines.move_ids.length);
+  assert.ok(rows.every((r) => r.status === 'waiting_another'));
+  assert.ok(perCheck > 0);
+  assert.equal(checks, perCheck, 'one status check for the whole transfer');
+});
