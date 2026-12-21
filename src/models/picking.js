@@ -4,7 +4,7 @@ import { productSupplyKind } from './product-routes.js';
 import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
-import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
+import { defaultStockLocationId, effectivePickingType, mainWarehouse } from './stock-location.js';
 import { childLocationIds, pastRemoval, removalOrder } from './location-strategy.js';
 import { lineDestination } from './putaway.js';
 import {
@@ -164,6 +164,19 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   return reserved;
 }
 
+/**
+ * What the sale's own resupply chain brought into its warehouse's stock for an order line: the done steps of that
+ * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock.
+ */
+function resuppliedQty(db, order, line) {
+  const wh = read(db, 'stock.warehouse', order.warehouse_id) ?? mainWarehouse(db, order.company_id ?? 1);
+  if (!wh?.lot_stock_id) return 0;
+  const stock = childLocationIds(db, wh.lot_stock_id);
+  return (db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id && p.state === 'done' && !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
+    .flatMap((p) => p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && m.procurement_route === 'stock')
+    .reduce((sum, m) => sum + (Number(m.qty) || 0), 0);
+}
+
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
 function procurementAvailable(db, picking, line) {
   if (!picking.sale_id || picking.return_of || !['outgoing', 'internal'].includes(picking.picking_type) || !Number.isInteger(line.so_line)) return Infinity;
@@ -171,8 +184,9 @@ function procurementAvailable(db, picking, line) {
   const saleLine = order?.order_line?.[line.so_line];
   const product = read(db, 'product', line.product_id);
   const route = line.procurement_route ?? (product ? productSupplyKind(db, product) : undefined);
-  if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
-  const supplied = route === 'mto_buy'
+  if (!saleLine || !['mto_buy', 'mto_make', 'mto_resupply'].includes(route)) return Infinity;
+  const supplied = route === 'mto_resupply' ? resuppliedQty(db, order, line)
+    : route === 'mto_buy'
     ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)

@@ -130,7 +130,10 @@ export function procure(db, order) {
       // Odoo: the make-to-order delivery rule's source is supplied by the resupply route's transit rules.
       const { route: resupplyRoute } = routeSupply(next, p, { ...line, procurement_route: undefined }, { company_id: order.company_id, warehouse_id: order.warehouse_id });
       if (!resupplyRoute) throw new Error('The selected route has no applicable rule');
-      next = resupplyChain(next, { route: resupplyRoute, product_id: p.id, qty: lineToStockQty(next, line, p), origin: order.name });
+      // The chain belongs to the sale (Odoo: its moves carry the sale's reference), so cancelling the sale cancels it
+      // and the delivery waits for what it brings; its own moves take the supplier warehouse's stock.
+      next = resupplyChain(next, { route: resupplyRoute, product_id: p.id, qty: lineToStockQty(next, line, p), origin: order.name,
+        link: { sale_id: order.id }, move: { so_line: lineIndex, procurement_route: 'stock' } });
     } else if (route === 'mto_make') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === p.id);
       if (!bom) throw new Error(`${p.name}: create a bill of materials to manufacture on order`);

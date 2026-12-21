@@ -354,7 +354,10 @@ export function getQtyInProgress(db, op) {
     for (const l of po.order_line ?? []) {
       if (l.display_type || l.product_id !== op.product_id) continue;
       let matches;
-      if (l.orderpoint_id) {
+      // Odoo purchase_stock _get_lines_domain: a rule's line feeding a transfer (move_dest_ids) is counted by that
+      // transfer, not as the rule's quantity in progress.
+      if (l.orderpoint_id && l.move_dest_picking_id) matches = false;
+      else if (l.orderpoint_id) {
         if (l.orderpoint_id === op.id) matches = true;
         else {
           const lineOp = idx ? idx.opById.get(l.orderpoint_id) : (db.records['stock.warehouse.orderpoint'] ?? []).find((x) => x.id === l.orderpoint_id);

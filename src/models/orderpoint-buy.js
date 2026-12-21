@@ -90,11 +90,14 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
   const supplyOrderDate = op.supply_date ? addDays(op.supply_date, -delay) : null;
   const orderDay = op.order_date ?? (supplyOrderDate && supplyOrderDate > at ? supplyOrderDate : null);
   const lineDate = lineDay ? { date_planned: lineDay } : {};
+  // A line feeding a transfer (Odoo move_dest_ids: the buy rule reached through a make-to-order pull) is its own line:
+  // that transfer, not the line, counts the goods for the reordering rule.
+  const dest = op.move_dest_picking_id ? { move_dest_picking_id: op.move_dest_picking_id } : {};
 
   if (existingRfq) {
     const lines = [...(existingRfq.order_line ?? [])];
     const onDate = existingRfq.date_order || at;
-    const lineIdx = lines.findIndex(ownLine);
+    const lineIdx = dest.move_dest_picking_id ? -1 : lines.findIndex((l) => ownLine(l) && !l.move_dest_picking_id);
     if (lineIdx >= 0) {
       const line = lines[lineIdx];
       const lineUom = line.uom_id ?? stockUnit;
@@ -112,7 +115,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
       };
     } else {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
-      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
+      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate, ...dest });
       // Odoo _run_buy: a new line moves the RFQ's order date earlier when the order's receipt date (its earliest line's,
       // else the new line's) less this vendor's lead time comes before it.
       const planned = existingRfq.date_planned
@@ -139,7 +142,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
 
   const out = create(next, 'purchase.order', {
     partner_id: vendor,
-    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate }],
+    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate, ...dest }],
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     // Odoo _prepare_purchase_order: the order date is the line's date less the vendor's lead time.

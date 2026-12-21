@@ -5,9 +5,10 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { ensureWarehouseLocations } from './models/warehouse.js';
 import { migrate, MIGRATIONS } from './migrations.js';
-import { orderOrderpoints } from './models/orderpoint.js';
+import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
 import { companyRouteId, defaultOrderpointRouteId, orderpointKind, orderpointRouteFits } from './models/orderpoint-route.js';
-import { replenishRoutes } from './models/product-replenish.js';
+import { replenishRoutes, runReplenish } from './models/product-replenish.js';
+import { billLineOf } from './models/purchase-links.js';
 import { applyDiff, diffDb } from './sync.js';
 import { translate } from './i18n.js';
 
@@ -209,4 +210,87 @@ test('the Replenish window lists the routes the warehouse can use and starts fro
   assert.equal(changed.route_id, undefined);
   const back = spec.onchange({ quantity: 1, warehouse_id: mainWh(db).id, route_id: route.id }, 'warehouse_id', op.db);
   assert.equal(back.route_id, companyRouteId(db, 'manufacture'));
+});
+
+/** A shelf below the main stock refilled by a make-to-order pull from the stock (Qodo #461: the rule found there buys or manufactures). */
+function mtoShelf(base, wh) {
+  const made = create(base, 'stock.location', { name: 'Shelf B', usage: 'internal', parent_id: wh.lot_stock_id, company_id: 1 });
+  const custom = create(made.db, 'stock.route', { name: 'Shelf on order', product_selectable: true, company_id: 1, warehouse_ids: [] });
+  const internal = search(custom.db, 'stock.picking.type').find((t) => t.code === 'internal' && t.warehouse_id === wh.id);
+  const pull = create(custom.db, 'stock.rule', { name: 'Stock → Shelf B', route_id: custom.id, action: 'pull', location_src_id: wh.lot_stock_id, location_dest_id: made.id,
+    picking_type_id: internal.id, procure_method: 'make_to_order', company_id: 1, warehouse_id: wh.id, location_dest_from_rule: true });
+  return { db: pull.db, shelf: made.id, route: custom.id };
+}
+
+test('a make-to-order shelf pull fed by a buy or manufacture rule makes the order and the transfer into the shelf', () => {
+  const { db: base, wh } = setup();
+  const { db, shelf, route } = mtoShelf(base, wh);
+  const stockOf9 = search(db, 'stock.quant').find((q) => q.product_id === 9 && q.location_id === wh.lot_stock_id);
+  // Stock already in WH/Stock is not taken: the transfer waits for the order (Odoo's make-to-order move).
+  const stocked = stockOf9 ? write(db, 'stock.quant', stockOf9.id, { quantity: 50 }) : create(db, 'stock.quant', { product_id: 9, location_id: wh.lot_stock_id, quantity: 50, company_id: 1 }).db;
+  const op = rule(stocked, { product_id: 9, location_id: shelf, route_id: route });
+  assert.equal(orderpointKind(op.db, read(op.db, OP, op.id)), 'buy');
+  const next = orderOrderpoints(op.db, [op.id]);
+  assert.deepEqual(newPickings(op.db, next), [['WH/Stock', 'Shelf B', 'OP/00001', [[9, 10]]]]);
+  const transfer = search(next, 'stock.picking').at(-1);
+  assert.equal(transfer.state, 'waiting');
+  assert.ok((transfer.move_ids ?? []).every((m) => !(Number(m.quantity) > 0)), 'nothing reserved from the stock');
+  const po = search(next, 'purchase.order').at(-1);
+  assert.equal(count(next, 'purchase.order'), count(op.db, 'purchase.order') + 1);
+  assert.deepEqual(po.order_line.map((l) => [l.product_id, l.qty, l.orderpoint_id, l.move_dest_picking_id]), [[9, 10, op.id, transfer.id]]);
+  // The transfer counts the goods for the rule, the line does not count them again (Odoo _get_lines_domain).
+  assert.equal(computeQtyToOrder(next, read(next, OP, op.id)), 0);
+  assert.equal(orderOrderpoints(next, [op.id]), next, 'ordering again orders nothing');
+  // The link stays on the order: a bill line drops it.
+  assert.equal('move_dest_picking_id' in billLineOf(po.order_line[0]), false);
+
+  // Product 2 has a bill of materials: the shelf transfer and a manufacturing order.
+  const op2 = rule(db, { product_id: 2, location_id: shelf, route_id: route });
+  assert.equal(orderpointKind(op2.db, read(op2.db, OP, op2.id)), 'manufacture');
+  const made = orderOrderpoints(op2.db, [op2.id]);
+  assert.deepEqual(newPickings(op2.db, made), [['WH/Stock', 'Shelf B', 'OP/00001', [[2, 10]]]]);
+  assert.deepEqual([count(made, 'mrp.production') - count(op2.db, 'mrp.production'), count(made, 'purchase.order') - count(op2.db, 'purchase.order')], [1, 0]);
+});
+
+test('the Replenish window runs a make-to-order pull into the stock fed by a buy rule: the order and the transfer', () => {
+  const { db: base, wh } = setup();
+  const reserve = create(base, 'stock.location', { name: 'Reserve', usage: 'internal', parent_id: read(base, 'stock.location', wh.lot_stock_id).parent_id ?? null, company_id: 1 });
+  const custom = create(reserve.db, 'stock.route', { name: 'Through reserve', product_selectable: true, company_id: 1, warehouse_ids: [] });
+  const internal = search(custom.db, 'stock.picking.type').find((t) => t.code === 'internal' && t.warehouse_id === wh.id);
+  let db = create(custom.db, 'stock.rule', { name: 'Reserve → Stock', route_id: custom.id, action: 'pull', location_src_id: reserve.id, location_dest_id: wh.lot_stock_id,
+    picking_type_id: internal.id, procure_method: 'make_to_order', company_id: 1, warehouse_id: wh.id, location_dest_from_rule: true }).db;
+  db = create(db, 'stock.rule', { name: 'Buy into Reserve', route_id: custom.id, action: 'buy', location_dest_id: reserve.id, picking_type_id: wh.in_type_id, company_id: 1, warehouse_id: wh.id }).db;
+  const product = read(db, 'product', 9);
+  const out = runReplenish(db, product, { quantity: 4, warehouse_id: wh.id, route_id: custom.id });
+  assert.match(out.go, /^#\/purchase\/rfq\/\d+$/);
+  assert.deepEqual(newPickings(db, out.db), [['Reserve', 'WH/Stock', 'Manual Replenishment', [[9, 4]]]]);
+  const po = read(out.db, 'purchase.order', Number(out.go.split('/').at(-1)));
+  assert.deepEqual(po.order_line.map((l) => [l.product_id, l.qty, l.move_dest_picking_id]), [[9, 4, search(out.db, 'stock.picking').at(-1).id]]);
+});
+
+test('a make-to-order resupply belongs to the sale: the delivery waits for it, cancelling the sale cancels it', () => {
+  const { db, route, depot } = setup();
+  const routed = write(db, 'product', 7, { route_ids: [companyRouteId(db, 'mto'), route.id] });
+  const so = create(routed, 'sale.order', { partner_id: 1, warehouse_id: depot.id, order_line: [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }] });
+  const confirmed = run(so.db, 'sale.order', so.id, 'Confirm');
+  const chain = search(confirmed, 'stock.picking').filter((p) => p.sale_id === so.id).sort((a, b) => a.id - b.id);
+  assert.equal(chain.length, 3, 'the resupply transfers and the delivery carry the sale');
+  assert.deepEqual(chain.slice(0, 2).map((p) => p.move_ids.map((m) => [m.so_line, m.procurement_route])), [[[0, 'stock']], [[0, 'stock']]]);
+  const delivery = chain[2];
+  assert.equal(delivery.move_ids[0].procurement_route, 'mto_resupply');
+  // Stock already in the depot is not taken for this sale before its resupply arrives.
+  const depotStock = create(confirmed, 'stock.quant', { product_id: 7, location_id: depot.lot_stock_id, quantity: 10, company_id: 1 }).db;
+  const withQty = write(depotStock, 'stock.picking', delivery.id, { move_ids: delivery.move_ids.map((m) => ({ ...m, quantity: 3 })) });
+  assert.throws(() => run(withQty, 'stock.picking', delivery.id, 'Validate'), /replenishment must be received/);
+  // The resupply steps are not held back; once they are done the delivery ships.
+  let done = confirmed;
+  for (const step of chain.slice(0, 2)) done = run(done, 'stock.picking', step.id, 'Validate');
+  const ready = read(done, 'stock.picking', delivery.id);
+  assert.equal(ready.state, 'ready', 'the arrival is reserved for the delivery');
+  done = run(write(done, 'stock.picking', ready.id, { move_ids: ready.move_ids.map((m) => ({ ...m, quantity: 3 })) }), 'stock.picking', delivery.id, 'Validate');
+  assert.equal(read(done, 'stock.picking', delivery.id).state, 'done');
+  assert.equal(read(done, 'sale.order', so.id).order_line[0].qty_delivered, 3);
+  // Cancelled before anything moved: every transfer of the chain is cancelled.
+  const cancelled = run(confirmed, 'sale.order', so.id, 'Cancel');
+  assert.deepEqual(search(cancelled, 'stock.picking').filter((p) => p.sale_id === so.id).map((p) => p.state), ['cancel', 'cancel', 'cancel']);
 });

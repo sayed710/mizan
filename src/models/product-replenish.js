@@ -9,7 +9,7 @@ import { pullOrderpoint, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { isResupplyRouteFor, orderpointSupply, productBoms, productHasSeller } from './orderpoint-route.js';
 import { categoryRouteIds, productRouteIds, routeRules } from './stock-rule-search.js';
 import { locationWarehouseId } from './stock-location.js';
-import { manufactureOrderpoint } from './orderpoint.js';
+import { manufactureOrderpoint, supplyThroughPulls } from './orderpoint.js';
 import { productQuantities } from './stock-forecast-report.js';
 
 export const MANUAL_ORIGIN = 'Manual Replenishment';
@@ -167,22 +167,28 @@ export function runReplenish(db, prod, vals) {
   const qty = Number(vals.quantity);
   const op = ruleFor(db, prod, vals);
   const supply = orderpointSupply(db, op, prod);
+  // The buy or manufacture step is due the pull rules' delays before the need (Odoo _run_pull moves' dates); the RFQ is
+  // ordered the vendor's lead time before its line's date (Odoo _prepare_purchase_order).
+  const pullDelay = resolvedRulePlan(db, op).lead?.pull ?? 0;
+  const supplyDate = vals.date_planned ? addDays(vals.date_planned, -pullDelay) : null;
+  const vendorDelay = supply.kind === 'buy' ? Number(effectiveSupplierForRule(db, op, prod, qty).seller?.delay) || 0 : 0;
+  const orderDate = supplyDate ? addDays(supplyDate, -vendorDelay) : null;
+  const buyRule = { ...op, line_date: supplyDate, ...(orderDate && orderDate > today() ? { order_date: orderDate } : {}) };
+  const throughPulls = supplyThroughPulls(db, buyRule, prod, supply, qty, vals.date_planned || today(), { date: supplyDate, buyAt: today() });
+  if (throughPulls) {
+    if (!throughPulls.id) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
+    return { db: throughPulls.db, go: supply.kind === 'manufacture' ? `#/manufacturing/orders/${throughPulls.id}` : `#/purchase/rfq/${throughPulls.id}` };
+  }
   if (supply.kind === 'resupply' || supply.kind === 'pull') {
     const date = vals.date_planned || today();
     const next = supply.kind === 'resupply' ? resupplyOrderpoint(db, op, supply.route, qty, date) : pullOrderpoint(db, op, supply.chain, qty, date);
     return { db: next, go: `#/inventory/transfers/${newIds(db, next, 'stock.picking')[0]}` };
   }
-  // The buy or manufacture step is due the pull rules' delays before the need (Odoo _run_pull moves' dates).
-  const pullDelay = resolvedRulePlan(db, op).lead?.pull ?? 0;
-  const supplyDate = vals.date_planned ? addDays(vals.date_planned, -pullDelay) : null;
   if (supply.kind === 'manufacture') {
     const made = manufactureOrderpoint(db, op, prod, qty, { date: supplyDate });
     return { db: made.db, go: `#/manufacturing/orders/${made.id}` };
   }
-  // Odoo _prepare_purchase_order: the RFQ's order date is the line's date less the vendor's lead time.
-  const vendorDelay = Number(effectiveSupplierForRule(db, op, prod, qty).seller?.delay) || 0;
-  const orderDate = supplyDate ? addDays(supplyDate, -vendorDelay) : null;
-  const { db: next, orderId } = buyOrderpointOrder(db, { ...op, line_date: supplyDate, ...(orderDate && orderDate > today() ? { order_date: orderDate } : {}) }, prod, qty);
+  const { db: next, orderId } = buyOrderpointOrder(db, buyRule, prod, qty);
   if (!orderId) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
   return { db: next, go: `#/purchase/rfq/${orderId}` };
 }
