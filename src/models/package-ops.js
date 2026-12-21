@@ -123,25 +123,23 @@ function computeReservedContainers(db, picking, wholeSet) {
 
 /** Apply container `package_dest_id` level by level when all packages of a container are taken whole and disposable. */
 export function applyPackageReservation(db, pickingId, beforeMoves, wholeSet) {
-  let next = db;
-  const picking = read(next, 'stock.picking', pickingId);
-  if (!picking) return next;
-  const beforePlanned = plannedPackagesFromMoves(next, beforeMoves);
-  const usedElsewhere = openTransfersUsedPackages(next, pickingId);
-  const { idx, nextDest } = computeReservedContainers(next, picking, wholeSet);
-  const stillPlanned = new Set(plannedPackagesFromMoves(next, picking.move_ids ?? []));
+  const picking = read(db, 'stock.picking', pickingId);
+  if (!picking) return db;
+  const beforePlanned = plannedPackagesFromMoves(db, beforeMoves);
+  const usedElsewhere = openTransfersUsedPackages(db, pickingId);
+  const { idx, nextDest } = computeReservedContainers(db, picking, wholeSet);
+  const stillPlanned = new Set(plannedPackagesFromMoves(db, picking.move_ids ?? []));
   // A container put around packages by hand stays: only the links a reservation made (to the container they are in) follow it.
   const byHand = (pkg) => Boolean(pkg?.package_dest_id) && stillPlanned.has(pkg.id) && pkg.package_dest_id !== pkg.parent_package_id;
-  for (const id of beforePlanned) {
+  const released = [...beforePlanned].filter((id) => {
     const pkg = idx.byId.get(id);
-    if (!pkg?.package_dest_id || nextDest.has(id) || usedElsewhere.has(id) || byHand(pkg)) continue;
-    next = write(next, 'stock.quant.package', id, { package_dest_id: null });
-  }
-  for (const [id, destId] of nextDest.entries()) {
+    return pkg?.package_dest_id && !nextDest.has(id) && !usedElsewhere.has(id) && !byHand(pkg);
+  }).map((id) => [id, null]);
+  const placedInto = [...nextDest.entries()].filter(([id, destId]) => {
     const pkg = idx.byId.get(id);
-    if (pkg?.package_dest_id !== destId && !byHand(pkg)) next = write(next, 'stock.quant.package', id, { package_dest_id: destId });
-  }
-  return next;
+    return pkg?.package_dest_id !== destId && !byHand(pkg);
+  });
+  return [...released, ...placedInto].reduce((next, [id, destId]) => write(next, 'stock.quant.package', id, { package_dest_id: destId }), db);
 }
 
 function collectContainerDests(picking, movedLines, movedPkgIds, idx) {
