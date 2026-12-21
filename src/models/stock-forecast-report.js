@@ -75,8 +75,8 @@ function accumulateMoQuantities(db, company, scope, products, stats, reservingPr
   }
 }
 
-function buildQuantities(db, company, refDate, warehouseId) {
-  const scope = forecastScope(db, company, warehouseId);
+function buildQuantities(db, company, refDate, warehouseId, locationIds) {
+  const scope = forecastScope(db, company, warehouseId, locationIds);
   const products = new Map((db.records.product ?? []).map((p) => [p.id, p]));
   const lotById = new Map((db.records['stock.lot'] ?? []).map((l) => [l.id, l]));
   const hasAnyQuants = new Set();
@@ -122,23 +122,27 @@ function withBuilding(records, key, fn) {
   try { return fn(); } finally { set.delete(key); }
 }
 
-function getCache(db, company, refDate, warehouseId, key) {
-  if (!db?.records) return buildQuantities(db, company, refDate, warehouseId);
+function getCache(db, company, refDate, warehouseId, locationIds, key) {
+  if (!db?.records) return buildQuantities(db, company, refDate, warehouseId, locationIds);
   let byKey = QTY_CACHE.get(db.records);
   if (!byKey) { byKey = new Map(); QTY_CACHE.set(db.records, byKey); }
-  if (!byKey.has(key)) byKey.set(key, withBuilding(db.records, key, () => buildQuantities(db, company, refDate, warehouseId)));
+  if (!byKey.has(key)) byKey.set(key, withBuilding(db.records, key, () => buildQuantities(db, company, refDate, warehouseId, locationIds)));
   return byKey.get(key);
 }
 
-/** Forecast quantities for a goods product in the active company, or in one warehouse of it (cached per db.records). */
+/**
+ * Forecast quantities for a goods product in the active company, in one warehouse of it (`warehouseId`), or in some
+ * locations and everything below them (`locationIds`, which wins over `warehouseId`); cached per db.records.
+ */
 export function productQuantities(db, productId, options = {}) {
   const zero = { onHand: 0, incoming: 0, outgoing: 0, forecasted: 0, free: 0, draftIncoming: 0, draftOutgoing: 0 };
   const company = activeCompany(db, options.companyId);
   const refDate = options.asOf || today();
-  const warehouseId = options.warehouseId ?? null;
-  const key = `${company}:${refDate}:${warehouseId ?? ''}`;
+  const locationIds = options.locationIds ? [...new Set(options.locationIds)].sort((a, b) => a - b) : null;
+  const warehouseId = locationIds ? null : options.warehouseId ?? null;
+  const key = `${company}:${refDate}:${warehouseId ?? ''}${locationIds ? `:L${locationIds.join(',')}` : ''}`;
   if (isBuilding(db?.records, key)) return zero;
-  const cache = getCache(db, company, refDate, warehouseId, key);
+  const cache = getCache(db, company, refDate, warehouseId, locationIds, key);
   if (cache.results.has(productId)) return cache.results.get(productId);
   const product = cache.products.get(productId);
   const entry = product?.type === 'goods' ? cache.stats.get(productId) : null;

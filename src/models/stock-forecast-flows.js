@@ -1,5 +1,7 @@
 // What will take a product out of a company's stock, or of one warehouse, and what will bring it in.
+import { read } from '../orm.js';
 import { warehouseOfLocation } from './forecast-pool.js';
+import { childLocationIds } from './location-strategy.js';
 import { componentMoves } from './orderpoint-forecast.js';
 import { heldQty } from './picking.js';
 import { lineDestination } from './putaway.js';
@@ -15,12 +17,24 @@ const compareDate = (a, b) => (a || '9999-12-31').localeCompare(b || '9999-12-31
 export const mainWarehouseId = (db, company) => warehouseOfLocation(db, defaultStockLocationId(db, company));
 
 /**
- * The places a forecast is about: every internal location of the company database, or those of one warehouse. A line
- * without a place uses the company's main stock.
+ * The places a forecast is about: every internal location of the company database, or those of one warehouse, or the
+ * given locations with everything below them (`locationIds`, Odoo's `location` context). A line without a place uses
+ * the company's main stock.
  */
-export function forecastScope(db, company, warehouseId = null) {
+export function forecastScope(db, company, warehouseId = null, locationIds = null) {
   const internal = (db.records['stock.location'] ?? []).filter((l) => l.usage === 'internal');
   const main = defaultStockLocationId(db, company);
+  if (locationIds) {
+    const places = new Set();
+    for (const id of locationIds) for (const child of childLocationIds(db, id)) places.add(child);
+    const mainWarehouse = mainWarehouseId(db, company);
+    // A manufacturing order makes and consumes in the main stock of its warehouse.
+    const stockOf = (mo) => {
+      const warehouse = mo.warehouse_id ?? mainWarehouse;
+      return (warehouse ? read(db, 'stock.warehouse', warehouse)?.lot_stock_id : null) ?? main;
+    };
+    return { warehouseId: null, main, places, holdsMain: places.has(main), makesHere: (mo) => places.has(stockOf(mo)) };
+  }
   if (!warehouseId) return { warehouseId: null, main, places: new Set(internal.map((l) => l.id)), holdsMain: true, makesHere: () => true };
   const places = new Set(internal.filter((l) => warehouseOfLocation(db, l.id) === warehouseId).map((l) => l.id));
   const mainWarehouse = mainWarehouseId(db, company);
