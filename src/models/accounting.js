@@ -82,6 +82,7 @@ import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion }
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
 import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
 import { canRefreshEta, canSubmitToEta, downloadEtaJson, etaResetPatch, isEgyptCompany, recordEtaAcceptance } from './etaEg.js';
+import { canRefreshFlick, canSubmitToFlick, flickResetPatch } from './flickAe.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -903,6 +904,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
   'pint_ae_uuid', 'eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
+  'flick_state', 'flick_document_id', 'flick_exchange_status', 'flick_reporting_status', 'flick_message_id', 'flick_error', 'flick_env', 'flick_attempt_id', 'flick_attempt_meta',
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -3871,6 +3873,7 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
     signing_user_name: null,
     signing_signature: null,
     ...etaResetPatch(fresh),
+    ...flickResetPatch(fresh),
     ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
     ...(isInvoice(fresh) ? { line_ids: [] } : {}),
   });
@@ -7242,6 +7245,29 @@ export const accountingModels = {
       eta_exported_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       eta_attempt_id: { type: 'char', hidden: true, readonly: true, copy: false },
       eta_attempt_meta: { type: 'text', hidden: true, readonly: true, copy: false },
+      // UAE e-invoice exchange through Flick Network (server/flickAe.js); written by the server only.
+      flick_state: {
+        type: 'selection', label: 'Flick Status', readonly: true, copy: false,
+        options: [
+          ['submitting', 'Sending'],
+          ['unknown', 'Not Confirmed'],
+          ['processing', 'Processing'],
+          ['completed', 'Completed'],
+          ['failed', 'Delivery Failed'],
+          ['rejected', 'Rejected'],
+        ],
+        badge: { submitting: 'info', unknown: 'warning', processing: 'info', completed: 'success', failed: 'danger', rejected: 'danger' },
+        help: 'Status of the UAE e-invoice sent through Flick Network',
+        hideWhen: (r, db) => !r?.flick_state || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r),
+      },
+      flick_document_id: { type: 'char', label: 'Flick Document ID', readonly: true, copy: false, help: 'Document ID Flick Network returned for this e-invoice', hideWhen: (r, db) => !r?.flick_document_id || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_exchange_status: { type: 'char', label: 'Peppol Exchange Status', readonly: true, copy: false, help: 'Delivery status of the e-invoice over the Peppol network, as Flick reports it', hideWhen: (r, db) => !r?.flick_exchange_status || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_reporting_status: { type: 'char', label: 'Tax Reporting Status', readonly: true, copy: false, help: 'Reporting status of the e-invoice to the UAE tax authority, as Flick reports it', hideWhen: (r, db) => !r?.flick_reporting_status || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_message_id: { type: 'char', label: 'Peppol Message ID', readonly: true, copy: false, hideWhen: (r, db) => !r?.flick_message_id || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_env: { type: 'char', label: 'Flick Environment', readonly: true, copy: false, help: 'Flick API address and participant this document was sent to', hideWhen: (r, db) => !r?.flick_env || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_error: { type: 'text', label: 'Flick Error', readonly: true, copy: false, help: 'Errors Flick Network returned for this e-invoice', hideWhen: (r, db) => !r?.flick_error || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_attempt_id: { type: 'char', hidden: true, readonly: true, copy: false },
+      flick_attempt_meta: { type: 'text', hidden: true, readonly: true, copy: false },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -8058,6 +8084,28 @@ export const accountingModels = {
         { label: 'Correct Credit Note', when: (r) => r.state === 'posted' && isRefund(r), run: correctCreditNote },
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
         { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
+        {
+          label: 'Send to Flick',
+          server: '/api/integrations/flick-submit',
+          requires: 'flick',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.flick && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isUaeCompany(db, r)
+            && canSubmitToFlick(r, user?.integrations?.flick_env).ok
+          ),
+        },
+        {
+          label: 'Refresh Flick Status',
+          server: '/api/integrations/flick-status',
+          requires: 'flick',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.flick && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isUaeCompany(db, r)
+            && canRefreshFlick(r, user?.integrations?.flick_env).ok
+          ),
+        },
         { label: 'Download ETA JSON', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)), run: downloadEtaJson },
         {
           label: 'Send to ETA',
@@ -8155,6 +8203,13 @@ export const accountingModels = {
                   'eta_submission_uuid',
                   'eta_env',
                   'eta_error',
+                  'flick_state',
+                  'flick_document_id',
+                  'flick_exchange_status',
+                  'flick_reporting_status',
+                  'flick_message_id',
+                  'flick_env',
+                  'flick_error',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),
