@@ -18,6 +18,22 @@ export const FLICK_LOCKED_STATES = new Set(['submitting', 'unknown', 'processing
 export const FLICK_REOPEN_STATES = new Set(['failed', 'rejected']);
 const FLICK_ATTEMPT_STATES = new Set(['submitting', 'unknown']);
 const FLICK_DOCUMENT_STATES = new Set(['processing', 'completed', 'failed']);
+// States in which Flick holds, or may hold, the document as it was sent: the move's e-invoice content is frozen.
+// Only "rejected" (nothing stored at Flick) and no state at all leave it editable.
+const FLICK_FROZEN_STATES = new Set(['submitting', 'unknown', 'processing', 'completed', 'failed']);
+/**
+ * account.move fields the PINT AE XML is built from (src/models/pintAe.js buildPintAeXml and the helpers it calls:
+ * documentCompany, documentCurrency, invoiceConversionDate, total, invoiceTaxDisplayGroups). Once a send is claimed
+ * they cannot change, so the stored invoice keeps matching the XML Flick filed. amount_paid (PrepaidAmount) is left
+ * out: payments are registered after filing. Linked records (partner, products, company, bank account) are not
+ * covered here.
+ */
+export const FLICK_FILED_FIELDS = [
+  'name', 'move_type', 'partner_id', 'company_id', 'currency_id', 'invoice_date', 'date', 'taxable_supply_date',
+  'invoice_date_due', 'delivery_date', 'invoice_currency_rate', 'invoice_line_ids', 'line_ids', 'invoice_payment_term_id',
+  'invoice_cash_rounding_id', 'narration', 'ref', 'payment_reference', 'invoice_origin', 'partner_bank_id', 'reversed_entry_id',
+  'pint_ae_credit_reason', 'pint_ae_uuid',
+];
 export const FLICK_FIELDS = [
   'flick_state', 'flick_document_id', 'flick_exchange_status', 'flick_reporting_status', 'flick_message_id',
   'flick_error', 'flick_env', 'flick_attempt_id', 'flick_attempt_meta',
@@ -35,6 +51,16 @@ const ALLOWED_FLICK_TRANSITIONS = {
 
 const clean = (v) => String(v ?? '').trim();
 const empty = (v) => v == null || v === '';
+/** Whether Flick reports the document reported to the UAE tax authority: it can then only be corrected by a credit note. */
+export const isFlickReported = (move) => clean(move?.flick_reporting_status).toLowerCase() === 'reported';
+
+// The dispute flag on journal items may toggle on posted entries and is not part of the e-invoice.
+const stripBlocked = (lines) => (Array.isArray(lines) ? lines : []).map((l) => Object.fromEntries(Object.entries(l ?? {}).filter(([k]) => k !== 'blocked')));
+const filedValue = (rec, f) => {
+  const v = rec?.[f];
+  if (f === 'line_ids' || f === 'invoice_line_ids') return JSON.stringify(stripBlocked(v));
+  return JSON.stringify(empty(v) ? null : v);
+};
 
 function priorSnapshot(raw) {
   if (!raw) return null;
@@ -48,19 +74,35 @@ function priorSnapshot(raw) {
 
 /**
  * account.move guard for the Flick filing fields (wired into moveGuard):
- * - nobody resets a document Flick holds (submitting/unknown/processing/completed) to draft;
+ * - nobody resets a document Flick holds (submitting/unknown/processing/completed) or reports as reported to the tax
+ *   authority to draft;
+ * - once a send is claimed (any state but rejected), nobody changes the fields the PINT AE XML is built from;
+ * - a document reported to the tax authority keeps a document state and its "reported" status (credit note instead);
  * - only the server (or an accounting manager) writes the fields, and only along ALLOWED_FLICK_TRANSITIONS,
  *   plus a move to another Flick environment (sandbox -> production) and the restore of an attempt that never sent.
  */
 export function flickFilingRule(before, after, ctx) {
   const wasState = clean(before?.flick_state);
   const nowState = clean(after.flick_state);
-  if (before?.state === 'posted' && after.state !== 'posted' && FLICK_LOCKED_STATES.has(wasState)) {
+  const wasReported = isFlickReported(before);
+  if (before?.state === 'posted' && after.state !== 'posted' && (FLICK_LOCKED_STATES.has(wasState) || wasReported)) {
     return 'Documents sent to Flick cannot be reset to draft; issue a credit note instead';
+  }
+  // Once a send is claimed, the fields the XML is built from stay as sent, for everyone (server and managers too).
+  if (before?.state === 'posted' && after.state === 'posted' && (FLICK_FROZEN_STATES.has(wasState) || wasReported)
+    && FLICK_FILED_FIELDS.some((f) => filedValue(before, f) !== filedValue(after, f))) {
+    return 'Documents sent to Flick cannot be edited; issue a credit note instead';
   }
   const changed = FLICK_FIELDS.some((f) => (before?.[f] ?? null) !== (after[f] ?? null));
   if (!changed) return null;
   if (nowState && !FLICK_STATES.has(nowState)) return 'Invalid Flick e-invoice status';
+  if (wasReported) {
+    // Reported to the tax authority: the document stays held at Flick; only a send to another Flick environment starts over.
+    const envChange = nowState === 'submitting' && !empty(before?.flick_env) && clean(after.flick_env) !== clean(before.flick_env);
+    if (!envChange && (!isFlickReported(after) || !FLICK_DOCUMENT_STATES.has(nowState))) {
+      return 'The UAE tax authority already has this e-invoice; issue a credit note instead';
+    }
+  }
   const hasAny = FLICK_FIELDS.some((f) => !empty(after[f]));
   // Resetting a refused or failed document clears every Flick field at once.
   if (!hasAny && before?.state === 'posted' && after.state === 'draft' && (!wasState || FLICK_REOPEN_STATES.has(wasState))) return null;
@@ -93,6 +135,7 @@ export function canSubmitToFlick(move, flickEnv = null) {
     }
     if (move.flick_state === 'processing') return { ok: false, reason: 'This document was sent to Flick and is being processed' };
     if (move.flick_state === 'completed') return { ok: false, reason: 'This document was already delivered through Flick' };
+    if (isFlickReported(move)) return { ok: false, reason: 'The UAE tax authority already has this e-invoice; issue a credit note instead' };
   }
   return { ok: true, reason: null };
 }
@@ -109,9 +152,9 @@ export function canRefreshFlick(move, flickEnv = null) {
   return { ok: true, reason: null };
 }
 
-/** Fields cleared when a refused or failed document goes back to draft; documents Flick holds keep theirs. */
+/** Fields cleared when a refused or failed document goes back to draft; documents Flick holds (or reported) keep theirs. */
 export function flickResetPatch(move) {
-  if (!move || FLICK_LOCKED_STATES.has(move.flick_state)) return {};
+  if (!move || FLICK_LOCKED_STATES.has(move.flick_state) || isFlickReported(move)) return {};
   if (!FLICK_FIELDS.some((f) => !empty(move[f]))) return {};
   return Object.fromEntries(FLICK_FIELDS.map((f) => [f, null]));
 }
