@@ -87,7 +87,10 @@ export function applyLots(db, picking, sign) {
       if (qty < 0) throw new Error(`Lot ${m.lot_name} has only ${lot.qty} units`);
       if (product.tracking === 'serial' && qty > 1) throw new Error(`Serial ${m.lot_name} is already in stock`);
       checkLotPermission(next, picking, lot, sign);
-      next = write(next, 'stock.lot', lot.id, { qty });
+      // Odoo stock.move.line._action_done: a lot leaving on a delivery records the delivery's partner as a customer.
+      const partner = sign < 0 && picking.picking_type === 'outgoing' ? picking.partner_id : null;
+      const partners = lot.partner_ids ?? [];
+      next = write(next, 'stock.lot', lot.id, { qty, ...(partner && !partners.includes(partner) ? { partner_ids: [...partners, partner] } : {}) });
     }
   }
   return next;
@@ -147,8 +150,9 @@ export const logisticsModels = {
       total_value: { type: 'monetary', label: 'Total Value', readonly: true, hideWhen: notLotValuated, compute: (r, db) => lotTotalValue(db, r) },
       expiration_date: { type: 'date', label: 'Expiration Date' },
       expired: { type: 'boolean', label: 'Expired', compute: (r) => !!r.expiration_date && r.expiration_date < today() },
+      partner_ids: { type: 'many2many', relation: 'res.partner', label: 'Customers', help: 'Customers this lot/serial number was delivered to' },
     },
-    defaults: () => ({ qty: 0, cost: 0 }),
+    defaults: () => ({ qty: 0, cost: 0, partner_ids: [] }),
     createDefaults: (db, vals = {}) => {
       const p = vals.product_id ? read(db, 'product', vals.product_id) : null;
       return p?.lot_valuated ? { cost: Number(p.cost) || 0 } : {};
@@ -169,6 +173,15 @@ export const logisticsModels = {
       if (key !== 'product_id' || (r.name && String(r.name).trim())) return {};
       const seq = productLotSequence(db, r.product_id ? read(db, 'product', r.product_id) : null);
       return seq ? { name: peekSequence(seq) } : {};
+    },
+    onWrite: (db, after, before) => {
+      // Odoo stock.lot.write: moving a lot to another company drops the customers that belong to a different company.
+      if (!before || (before.company_id ?? 1) === (after.company_id ?? 1) || !(after.partner_ids ?? []).length) return db;
+      const keep = after.partner_ids.filter((id) => {
+        const partner = read(db, 'res.partner', id);
+        return !partner?.company_id || partner.company_id === (after.company_id ?? 1);
+      });
+      return keep.length === after.partner_ids.length ? db : write(db, 'stock.lot', after.id, { partner_ids: keep });
     },
     guard: (db, before, lot) => {
       const company = lot.company_id ?? 1;

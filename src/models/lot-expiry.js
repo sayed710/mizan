@@ -8,6 +8,7 @@ import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logist
 import { physicalInventoryModels } from './physical-inventory.js';
 import { pickingTypeModels } from './picking-type.js';
 import { advanceAfterGenerate, applySerialPrefixFormat, generateLotNames, peekSequence, productLotSequence } from './lot-sequence.js';
+import { lineDestination } from './putaway.js';
 
 export { pastRemoval };
 
@@ -45,6 +46,46 @@ function lastDeliveryPartnerId(db, lot) {
     .filter((p) => (p.move_ids ?? []).some((m) => lotMatchesLine(lot, m)))
     .sort((a, b) => (a.date_done ?? '').localeCompare(b.date_done ?? '') || a.id - b.id);
   return deliveries.at(-1)?.partner_id ?? null;
+}
+
+const isAppliedCount = (p) => p.origin === 'Physical Inventory' && p.state === 'done';
+const findLot = (db, productId, company, item) => {
+  const lots = db.records['stock.lot'] ?? [];
+  if (item.lot_id) return lots.find((l) => l.id === item.lot_id) ?? null;
+  if (!item.lot_name) return null;
+  return lots.find((l) => l.product_id === productId && (l.company_id ?? 1) === company && l.name === item.lot_name) ?? null;
+};
+
+/**
+ * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): done outgoing transfers, or done transfers
+ * to a customer or transit location, that moved the lot; and, through done manufacturing orders that consumed the lot,
+ * the deliveries of the lots they produced.
+ */
+export function lotDeliveryIds(db, lot) {
+  if (!lot?.id) return [];
+  const company = lot.company_id ?? 1;
+  const usage = (id) => (id ? read(db, 'stock.location', id)?.usage : null);
+  const pickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done' && (p.company_id ?? 1) === company && !isAppliedCount(p));
+  const productions = (db.records['mrp.production'] ?? []).filter((mo) => mo.state === 'done' && (mo.company_id ?? 1) === company);
+  const out = new Set();
+  const seen = new Set([lot.id]);
+  const queue = [lot];
+  while (queue.length) {
+    const current = queue.shift();
+    for (const p of pickings) {
+      const lines = (p.move_ids ?? []).filter((m) => lotMatchesLine(current, m) && doneQty(m) > 0);
+      if (lines.some((m) => p.picking_type === 'outgoing' || ['customer', 'transit'].includes(usage(lineDestination(p, m))))) out.add(p.id);
+    }
+    for (const mo of productions) {
+      if (!(mo.move_raw ?? []).some((raw) => lotMatchesLine(current, raw))) continue;
+      const produced = findLot(db, mo.product_id, company, { lot_id: mo.lot_id, lot_name: mo.lot_name });
+      if (produced && !seen.has(produced.id)) {
+        seen.add(produced.id);
+        queue.push(produced);
+      }
+    }
+  }
+  return [...out].sort((a, b) => a - b);
 }
 
 /** IDs of all transfers in the lot's company that reference this lot. */
@@ -288,6 +329,8 @@ export const lotExpiryModels = {
         alert_date: { type: 'date', label: 'Alert Date' },
         product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert },
         last_delivery_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Last Delivery Partner', readonly: true, compute: (r, db) => lastDeliveryPartnerId(db, r) },
+        delivery_ids: { type: 'many2many', relation: 'stock.picking', label: 'Deliveries', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r) },
+        delivery_count: { type: 'integer', label: 'Delivery Count', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r).length },
       },
       prepareCreate: (db, vals) => {
         const prepared = base.prepareCreate?.(db, vals);
@@ -353,9 +396,13 @@ export const lotExpiryModels = {
       ]],
       form: {
         ...base.form,
-        smart: [...(base.form.smart ?? []), { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' }],
+        smart: [
+          ...(base.form.smart ?? []),
+          { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' },
+          { label: 'Deliveries', model: 'stock.picking', field: 'id', ids: (db, rec) => lotDeliveryIds(db, rec), target: 'inventory/transfers', when: (rec, db) => lotDeliveryIds(db, rec).length > 0 },
+        ],
         groups: [
-          ['product_id', 'qty', 'cost', 'avg_cost', 'total_value', 'ref', 'last_delivery_partner_id'],
+          ['product_id', 'qty', 'cost', 'avg_cost', 'total_value', 'ref', 'partner_ids', 'last_delivery_partner_id'],
           ['expiration_date', 'use_date', 'removal_date', 'alert_date', 'product_expiry_alert'],
         ],
         tabs: [...(base.form.tabs ?? []), { label: 'Description', fields: ['note'] }],
