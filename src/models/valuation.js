@@ -544,10 +544,29 @@ export const COST_CHANGE_KEYS = ['value_adjustment', 'adjusted_qty', 'old_unit_c
 /** What a cost change did: the quantity it priced, the unit cost and value before and after, and who did it. */
 export const costChange = (qty, oldValue, newValue, newUnitCost = null) => ({
   adjusted_qty: qty,
-  old_unit_cost: qty > 1e-8 ? round(oldValue) / qty : 0,
-  new_unit_cost: newUnitCost ?? (qty > 1e-8 ? round(newValue) / qty : 0),
+  // Negative stock has a unit cost too: its value and quantity are both below zero.
+  old_unit_cost: Math.abs(qty) > 1e-8 ? round(oldValue) / qty : 0,
+  new_unit_cost: newUnitCost ?? (Math.abs(qty) > 1e-8 ? round(newValue) / qty : 0),
   old_value: round(oldValue), new_value: round(newValue), done_by: currentAuthor(),
 });
+
+/**
+ * Every open unit takes `unitCost`, whatever it came in or left at: FIFO then issues each one at it. Layers keep their
+ * sign: those on hand are worth their quantity at the new cost, those short of stock owe theirs, and together they come
+ * to `target` (the stock quantity at the new cost), to the cent.
+ */
+function priceOpenLayers(db, open, target, unitCost) {
+  const onHand = open.filter((l) => l.remaining_qty > 0);
+  const owing = open.filter((l) => l.remaining_qty < 0);
+  const owed = !onHand.length ? target : owing.length ? round(owing.reduce((s, l) => s + l.remaining_qty, 0) * unitCost) : 0;
+  let next = db;
+  for (const [group, amount] of [[onHand, round(target - owed)], [owing, owed]]) {
+    if (!group.length) continue;
+    const shares = allocateCents(amount, group.map((l) => Math.abs(l.remaining_qty)));
+    for (const [i, l] of group.entries()) next = write(next, 'stock.valuation.layer', l.id, { remaining_value: shares[i] });
+  }
+  return next;
+}
 
 /** Set on-hand value to quantity times the new cost without rewriting historical layer values. */
 export function revalue(db, productId, newUnitCost, { date = today(), company_id, lot_id = null, description = 'Stock revaluation' } = {}) {
@@ -559,15 +578,13 @@ export function revalue(db, productId, newUnitCost, { date = today(), company_id
   let next = prepare(db, productId, date, company);
   const p = product(next, productId);
   const ls = layers(next, productId, company, lot_id);
-  // Negative stock is priced again too (Odoo's product.value keeps the quantity, below zero or not): its open layers take the new cost.
-  const short = (lot_id != null ? ls.reduce((s, l) => s + l.remaining_qty, 0) : ownedQuantity(next, p, company)) < -1e-8;
-  const remaining = ls.filter((l) => (short ? l.remaining_qty < -1e-8 : l.remaining_qty > 0));
+  // Negative stock is priced again too (Odoo's product.value keeps the quantity, below zero or not): every open layer,
+  // on hand or short, takes the new cost.
+  const remaining = ls.filter((l) => Math.abs(l.remaining_qty) > 1e-8);
   const qty = lot_id != null ? remaining.reduce((s, l) => s + l.remaining_qty, 0) : ownedQuantity(next, p, company);
   const target = round(qty * newUnitCost);
   const oldValue = remaining.reduce((s, l) => s + l.remaining_value, 0);
-  // Every unit on hand takes the new cost, whatever its receipt cost: FIFO then issues each one at it.
-  const shares = remaining.length ? allocateCents(target, remaining.map((l) => Math.abs(l.remaining_qty))) : [];
-  for (const [i, l] of remaining.entries()) next = write(next, 'stock.valuation.layer', l.id, { remaining_value: shares[i] });
+  next = priceOpenLayers(next, remaining, target, newUnitCost);
   next = lot_id != null ? setLotCost(next, lot_id, newUnitCost) : writeCost(next, productId, newUnitCost);
   return addLayer(next, { product_id: productId, ...(lot_id != null ? { lot_id } : {}), date, quantity: 0, unit_cost: newUnitCost,
     value: round(target - (lot_id != null ? oldValue : valueOf(ls))), description, kind: 'revaluation', company_id: company,

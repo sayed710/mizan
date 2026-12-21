@@ -12,6 +12,7 @@ import { postMove } from './models/accounting.js';
 import { deliver, receive, stockAccount, valuationReport } from './models/valuation.js';
 import { applyInventory, moveQuantStock } from './models/quant.js';
 import { validateScrap } from './models/scrap.js';
+import { confirmMo, produce } from './models/more.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
 import { applyDiff, diffDb } from './sync.js';
 import { createCompany } from './models/company.js';
@@ -319,4 +320,111 @@ test('anglo-saxon: a sale delivered beyond stock settles on the delivered interi
   assert.equal(read(db, 'account.move', invoice.id).line_ids.find((line) => line.cogs_role === 'expense').debit, 68);
   assert.equal(interim(db, [delivered, settled.move_id, invoice.id]), 0);
   assertBooksAgree(db, p.id);
+});
+
+test('a cost change prices every open layer at the new cost, short or on hand, and records the old unit cost of negative stock', () => {
+  // Qodo's case: one lot short (-5), another on hand (+2), on a product not valued by lot.
+  const p = goods('average', { tracking: 'lot' });
+  let db = received(p.db, p.id, 2, { line: { lot_name: 'A' } }).db;
+  db = received(db, p.id, 2, { line: { lot_name: 'B' } }).db;
+  db = shipped(db, p.id, 7, { move_ids: [{ product_id: p.id, qty: 7, lot_name: 'A' }] }).db;
+  assert.deepEqual(quantsOf(db, p.id).map((q) => q.quantity).filter(Boolean).sort((a, b) => a - b), [-5, 2]);
+  db = write(db, 'product', p.id, { cost: 11 });
+  assert.deepEqual(assertBooksAgree(db, p.id), { qty: -3, value: -33, unitCost: 11 });
+  const change = layersOf(db, p.id).find((l) => l.kind === 'revaluation');
+  assert.deepEqual([change.adjusted_qty, change.old_unit_cost, change.new_unit_cost, change.old_value, change.new_value], [-3, 10, 11, -30, -33]);
+
+  // Open layers of both signs (a layer brought in without settling the shortfall): each keeps its sign at the new cost.
+  const q = goods('fifo');
+  let mixed = deliver(q.db, q.id, 5, { date, reference: 'OUT' }).db;
+  mixed = moveQuantStock(mixed, [{ product_id: q.id, qty: 2 }], 1);
+  mixed = create(mixed, 'stock.valuation.layer', { product_id: q.id, company_id: 1, date, quantity: 2, unit_cost: 10, value: 20, remaining_qty: 2, remaining_value: 20, kind: 'in', description: 'Stray' }).db;
+  mixed = write(mixed, 'product', q.id, { cost: 11 });
+  const open = layersOf(mixed, q.id).filter((l) => l.remaining_qty).map((l) => [l.remaining_qty, l.remaining_value]);
+  assert.deepEqual(open, [[-5, -55], [2, 22]]);
+  assert.equal(layersOf(mixed, q.id).find((l) => l.kind === 'revaluation').value, -3);
+});
+
+test('a lot valued by itself is revalued while short, by a product cost change and by a lot cost change', () => {
+  const p = goods('standard', { tracking: 'lot', lot_valuated: true });
+  let db = received(p.db, p.id, 2, { line: { lot_name: 'L1' } }).db;
+  db = shipped(db, p.id, 3, { move_ids: [{ product_id: p.id, qty: 3, lot_name: 'L1' }] }).db;
+  const lot = search(db, 'stock.lot').find((l) => l.product_id === p.id && l.name === 'L1');
+  assert.equal(read(db, 'stock.lot', lot.id).qty, -1);
+  const lotOpen = (state) => sum(layersOf(state, p.id).filter((l) => l.lot_id === lot.id), 'remaining_value');
+  assert.equal(lotOpen(db), -10);
+  db = write(db, 'product', p.id, { cost: 12 });
+  assert.equal(lotOpen(db), -12);
+  assertBooksAgree(db, p.id);
+  db = write(db, 'stock.lot', lot.id, { cost: 13 });
+  assert.equal(lotOpen(db), -13);
+  const change = layersOf(db, p.id).filter((l) => l.kind === 'revaluation').at(-1);
+  assert.deepEqual([change.lot_id, change.value, change.old_unit_cost, change.new_unit_cost], [lot.id, -1, 12, 13]);
+  assertBooksAgree(db, p.id);
+});
+
+test('a serial number is short by one unit at most per location, whatever packages its lines name', () => {
+  const p = goods('fifo', { tracking: 'serial' });
+  let db = received(p.db, p.id, 1, { line: { lot_name: 'S1' } }).db;
+  db = shipped(db, p.id, 1, { move_ids: [{ product_id: p.id, qty: 1, lot_name: 'S1' }] }).db;
+  const from = quantsOf(db, p.id)[0].location_id;
+  const shelf = create(db, 'stock.location', { name: 'Shelf S', usage: 'internal' });
+  const p1 = create(shelf.db, 'stock.quant.package', { name: 'P1' });
+  const p2 = create(p1.db, 'stock.quant.package', { name: 'P2' });
+  const line = (pkg) => ({ product_id: p.id, qty: 1, quantity: 1, lot_name: 'S1', package_id: pkg });
+  const move = create(p2.db, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: from, location_dest_id: shelf.id, move_ids: [line(p1.id), line(p2.id)] });
+  assert.throws(() => run(move.db, 'stock.picking', move.id, 'Validate', [], { date }), /Serial S1 is already out of stock/);
+});
+
+test('validation: reserved stock stays refused beyond the stock on hand, and a line left at its demand is weighed by itself', () => {
+  const p = goods('fifo');
+  let db = received(p.db, p.id, 5).db;
+  const held = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: p.id, qty: 1 }] });
+  db = run(held.db, 'stock.picking', held.id, 'Mark as Todo');
+  // Eight of five, one of them held for another delivery: shipping it would leave that reservation without stock.
+  assert.throws(() => shipped(db, p.id, 8), /reserved for other operations/);
+  assert.equal(read(shipped(db, p.id, 4).db, 'product', p.id).qty_available, 1);
+
+  // Nothing reserved, nothing on hand: a line left at its demand is told to set its quantity, not that stock is reserved.
+  const q = goods('fifo');
+  const waiting = create(q.db, 'stock.picking', { picking_type: 'outgoing', state: 'ready', move_ids: [{ product_id: q.id, qty: 2 }] });
+  assert.throws(() => run(waiting.db, 'stock.picking', waiting.id, 'Validate', [], { backorder: false, date }), /Not enough stock for Negative fifo: set the quantity to ship beyond the stock on hand/);
+  // A quantity the user set goes beyond the stock, while a sibling left at its demand fits in what is on hand.
+  const r = goods('fifo');
+  const stocked = received(r.db, r.id, 3).db;
+  const both = create(stocked, 'stock.picking', { picking_type: 'outgoing', state: 'ready', move_ids: [{ product_id: r.id, qty: 5, quantity: 5 }, { product_id: r.id, qty: 1 }] });
+  const done = run(both.db, 'stock.picking', both.id, 'Validate', [], { backorder: false, date });
+  assert.equal(read(done, 'product', r.id).qty_available, -3);
+  assertBooksAgree(done, r.id);
+});
+
+test('scraps, rentals and manufacturing that cannot ask or cannot go negative keep refusing a shortage', () => {
+  // No browser prompt and no explicit answer: the warning cannot be answered, so the scrap is refused.
+  const p = goods('average');
+  const scrap = create(p.db, 'stock.scrap', { product_id: p.id, scrap_qty: 2 });
+  assert.throws(() => validateScrap(scrap.db, read(scrap.db, 'stock.scrap', scrap.id), date), /Only 0 Negative average in stock at/);
+
+  // A rental pickup hands over units on the shelf only.
+  const rented = goods('fifo');
+  const stocked = received(rented.db, rented.id, 1).db;
+  const rental = create(stocked, 'sale.rental', { partner_id: 1, product_id: rented.id, qty: 2, pickup_date: '2035-01-10', return_date: '2035-01-15', state: 'reserved' });
+  assert.throws(() => run(rental.db, 'sale.rental', rental.id, 'Pickup'), /Not enough stock at the source location/);
+  const one = create(stocked, 'sale.rental', { partner_id: 1, product_id: rented.id, qty: 1, pickup_date: '2035-01-10', return_date: '2035-01-15', state: 'reserved' });
+  assert.equal(read(run(one.db, 'sale.rental', one.id, 'Pickup'), 'product', rented.id).qty_available, 0);
+
+
+  // An MO naming a lot needs that lot in stock, even when the product's other lots would cover it.
+  const comp = goods('fifo', { tracking: 'lot' });
+  let db = received(comp.db, comp.id, 1, { line: { lot_name: 'C1' } }).db;
+  db = received(db, comp.id, 5, { line: { lot_name: 'C2' } }).db;
+  const fin = create(db, 'product', { name: 'Negative finished', type: 'goods', cost: 0, qty_available: 0 });
+  const bom = create(fin.db, 'mrp.bom', { name: 'Neg BoM', product_id: fin.id, product_qty: 1, components: [{ product_id: comp.id, qty: 2 }] });
+  const mo = create(bom.db, 'mrp.production', { product_id: fin.id, bom_id: bom.id, product_qty: 1 });
+  db = confirmMo(mo.db, read(mo.db, 'mrp.production', mo.id));
+  const withLot = (lotName) => write(db, 'mrp.production', mo.id, { move_raw: read(db, 'mrp.production', mo.id).move_raw.map((m) => ({ ...m, lot_name: lotName })) });
+  const shortLot = withLot('C1');
+  assert.throws(() => produce(shortLot, read(shortLot, 'mrp.production', mo.id)), /Not enough C1 of Negative fifo in stock/);
+  const enough = withLot('C2');
+  const made = produce(enough, read(enough, 'mrp.production', mo.id)).db;
+  assert.equal(search(made, 'stock.lot').find((l) => l.product_id === comp.id && l.name === 'C2').qty, 3);
 });

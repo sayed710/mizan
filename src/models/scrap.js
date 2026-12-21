@@ -65,7 +65,8 @@ function availableAtLocation(db, product, source, lot, company) {
  * Write off a quantity at a location (and lot), book loss valuation, and create a draft replenishment if requested.
  * Scrapping more than the location holds asks first, as Odoo's Insufficient Quantity warning
  * (`stock.warn.insufficient.qty.scrap`); scrapped anyway, the stock goes negative. `confirmInsufficient` answers it
- * (true: scrap anyway, false: keep the draft); without it the user is asked.
+ * (true: scrap anyway, false: keep the draft); without it the user is asked, and where no one can be asked
+ * (no browser prompt) the scrap is refused.
  */
 export function validateScrap(db, scrap, date = today(), { confirmInsufficient } = {}) {
   if (scrap.state === 'done') throw new Error('This scrap is already done');
@@ -92,9 +93,11 @@ export function validateScrap(db, scrap, date = today(), { confirmInsufficient }
     if (product.type === 'goods') {
       const available = availableAtLocation(db, product, source, lot, company);
       if (available < qty - 1e-8) {
-        const ok = confirmInsufficient !== undefined
-          ? confirmInsufficient
-          : typeof confirm !== 'function' || confirm(insufficientScrapMessage(product, qty, available, location));
+        // Without the browser's prompt nobody can answer the warning, so only an explicit answer scraps anyway.
+        if (confirmInsufficient === undefined && typeof confirm !== 'function') {
+          throw new Error(`Only ${available} ${product.name} in stock at ${location.complete_name || location.name}`);
+        }
+        const ok = confirmInsufficient ?? confirm(insufficientScrapMessage(product, qty, available, location));
         if (!ok) return db;
       }
     }

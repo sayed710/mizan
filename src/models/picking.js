@@ -160,8 +160,9 @@ function procurementAvailable(db, picking, line) {
 
 /**
  * Allocate constrained lines (lot, package, location) first, then unrestricted demand from non-past-removal stock.
- * `short` is the first line its free stock cannot cover; `blocked` the first that would need stock reserved for
- * other operations to be covered (more than everything on hand is not blocked: it leaves the stock negative).
+ * `short` is the first line its free stock cannot cover; `blocked` the first of those whose stock is partly reserved
+ * for other operations, so that covering it would take that reservation. A line short where nothing is reserved is not
+ * blocked: what it takes beyond the stock on hand leaves it negative.
  */
 function pickingShortage(db, picking, moveLines) {
   const company = picking.company_id ?? getActiveCompany() ?? 1;
@@ -511,16 +512,20 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
   if (sign < 0 || picking.picking_type === 'internal') {
     // A quantity the user set beyond the stock on hand leaves it negative (Odoo 20). Taking what other operations
-    // reserved is refused, and so is a line left at its demand, which ships only what is reserved (Odoo's move
-    // quantity is the reserved one until the user sets it).
+    // reserved is refused, even when the line also asks for more than is on hand: shipping it would leave their
+    // reservation without stock. A line left at its demand ships only what is reserved (Odoo's move quantity is the
+    // reserved one until the user sets it), so it is refused when short.
     const { short: lacking, blocked } = pickingShortage(db, picking, done);
-    const set = (l) => entered(l) && !autoQuantity(l);
-    const unset = lacking && lines.some((l) => !set(l) && l.product_id === lacking.product_id && (l.location_id || null) === lacking.location_id
-      && (l.package_id || null) === lacking.package_id && (!lacking.lot_name || l.lot_name === lacking.lot_name));
-    const short = blocked ?? (unset ? lacking : null);
     if (lacking && lacking.lot_name && ['lot', 'serial'].includes(read(db, 'product', lacking.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === lacking.lot_name && lot.product_id === lacking.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${lacking.lot_name} is not in stock`);
-    if (short?.location_id) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'} in ${read(db, 'stock.location', short.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
-    if (short) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'}: the rest is reserved for other operations`);
+    const nameOf = (line) => read(db, 'product', line.product_id)?.name ?? 'a product';
+    if (blocked?.location_id) throw new Error(`Not enough free stock for ${nameOf(blocked)} in ${read(db, 'stock.location', blocked.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
+    if (blocked) throw new Error(`Not enough free stock for ${nameOf(blocked)}: the rest is reserved for other operations`);
+    // The lines left at their demand are weighed by themselves: a short one is refused, while the quantities the user
+    // set take what is left and may go beyond it.
+    const set = (l) => entered(l) && !autoQuantity(l);
+    const unset = lacking && done.some((l) => !set(l)) ? pickingShortage(db, picking, done.filter((l) => !set(l))).short : null;
+    if (unset?.location_id) throw new Error(`Not enough stock for ${nameOf(unset)} in ${read(db, 'stock.location', unset.location_id)?.name ?? 'its location'}: set the quantity to ship beyond the stock on hand, or use Unreserve and Check Availability to take it from other locations`);
+    if (unset) throw new Error(`Not enough stock for ${nameOf(unset)}: set the quantity to ship beyond the stock on hand`);
   }
   // A package keeps its name only when all of it leaves; a part of it arrives loose.
   const whole = sign > 0 ? null : wholePackages(db, done, picking.location_id ?? defaultStockLocationId(db, picking.company_id ?? 1), picking.company_id ?? 1);

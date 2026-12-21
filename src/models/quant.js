@@ -75,9 +75,10 @@ export function ensureQuants(db, productIds) {
 /**
  * Quantity primitive for valuation, manufacturing, rentals and legacy callers. Goods leave the location itself first, then
  * the shelves below it. What they cannot cover leaves the location itself, whose quant goes negative (Odoo's
- * `stock.quant._update_available_quantity` has no floor); a serial number cannot go below -1 (`check_quantity`).
+ * `stock.quant._update_available_quantity` has no floor), unless `refuseShort` keeps the old refusal for a flow that
+ * cannot take what is not there. A serial number cannot go below -1 in a location (`check_quantity`).
  */
-export function moveQuantStock(db, lines, sign) {
+export function moveQuantStock(db, lines, sign, { refuseShort = false } = {}) {
   let next = ensureQuants(db, lines.map((l) => l.product_id));
   for (const l of lines) {
     const p = read(next, 'product', l.product_id);
@@ -104,6 +105,7 @@ export function moveQuantStock(db, lines, sign) {
       : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
+      if (refuseShort && delta < 0 && (Number(q?.quantity) || 0) + delta < -EPS) throw new Error('Not enough stock at the source location');
       next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null);
     } else {
       const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
@@ -119,15 +121,29 @@ export function moveQuantStock(db, lines, sign) {
         left -= take;
         if (left <= EPS) break;
       }
+      if (left > EPS && refuseShort) throw new Error('Not enough stock at the source location');
       if (left > EPS) next = change(next, p.id, loc.id, lot, company, -left);
     }
-    if (lot && p.tracking === 'serial' && delta < 0 && companyRows(next, 'stock.quant', company).some((r) => r.product_id === p.id && r.lot_id === lot && r.quantity < -1 - EPS)) {
+    if (lot && p.tracking === 'serial' && delta < 0 && serialShortBeyondOne(next, p.id, lot, company)) {
       throw new Error(`Serial ${read(next, 'stock.lot', lot)?.name ?? ''} is already out of stock`);
     }
     const total = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
     next = write(next, 'product', p.id, { qty_available: total });
   }
   return next;
+}
+
+/**
+ * Whether a serial number is short by more than its one unit in some location: Odoo's `stock.quant.check_quantity`
+ * sums the serial's quants per location, whatever package holds them.
+ */
+function serialShortBeyondOne(db, productId, lotId, company) {
+  const perPlace = new Map();
+  for (const q of companyRows(db, 'stock.quant', company)) {
+    if (q.product_id !== productId || q.lot_id !== lotId) continue;
+    perPlace.set(q.location_id, (perPlace.get(q.location_id) ?? 0) + (Number(q.quantity) || 0));
+  }
+  return [...perPlace.values()].some((qty) => qty < -1 - EPS);
 }
 
 /** The oldest arrival among the goods that left between two states of a product's quants. */

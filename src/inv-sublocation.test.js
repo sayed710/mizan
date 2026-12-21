@@ -105,8 +105,8 @@ test('a line holds only the stock of its own source location', () => {
   const d = transfer(e, db, 3, {}, { location_id: e.a });
   assert.deepEqual(places(d.db, d.id), [['A1', 3]]);
   const over = write(d.db, 'stock.picking', d.id, { move_ids: [{ ...pick(d.db, d.id).move_ids[0], qty: 5 }] });
-  // Left at its demand, the line ships only what is reserved.
-  assert.throws(() => validate(over, d.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  // Left at its demand, the line ships only what is reserved: nothing is reserved elsewhere, so it is told to set its quantity.
+  assert.throws(() => validate(over, d.id), (err) => /Not enough stock for Shelved in A1: set the quantity to ship beyond the stock on hand/.test(err.message) && translate(err.message, 'ar') !== err.message);
   // Set to more than A1 holds, none of it reserved by another transfer: A1 goes negative, as in Odoo 20.
   const forcedOver = write(over, 'stock.picking', d.id, { move_ids: [{ ...pick(over, d.id).move_ids[0], quantity: 5 }] });
   assert.deepEqual(at(validate(forcedOver, d.id), e.p), { B: 4, A1: -2 });
