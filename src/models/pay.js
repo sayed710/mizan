@@ -1115,6 +1115,9 @@ export function reconcileReversalLines(db, sourceId, reversalId, date) {
   }, db);
 }
 
+/** Marks the one trusted creator of a flagged unreconciliation reversal; callers and synced diffs cannot supply it. */
+export const reconciliationReversalToken = Symbol('unreconciliation reversal');
+
 /** Post a linked mirror of an existing entry (optionally in a chosen journal/date, or reverse-and-create a new draft). */
 export function reverseEntry(db, source, dateOrOptions = today(), extraOptions = {}) {
   const opts = typeof dateOrOptions === 'object' && dateOrOptions !== null && !Array.isArray(dateOrOptions)
@@ -1177,7 +1180,7 @@ export function reverseEntry(db, source, dateOrOptions = today(), extraOptions =
       ...(l.tax_zero || l.tax_base_signed ? { tax_base: -(Number(l.tax_base) || 0) } : {}),
       name: `Reversal: ${l.name ?? ''}`.trim(),
     }, Boolean(read(db, 'res.company', companyId)?.account_storno))),
-  }, { archivedOriginIds: [source.id] });
+  }, { archivedOriginIds: [source.id], ...(opts.scheduled && opts.reconciliation_reversal ? { reconciliationReversalToken } : {}) });
   let next = opts.scheduled ? created.db : postAnalytic(created.db, created.id);
   const currentSource = read(next, 'account.move', source.id);
   if (currentSource && !currentSource.inalterable_hash) {

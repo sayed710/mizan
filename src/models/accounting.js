@@ -34,7 +34,7 @@ import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENC
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
-import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
+import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, reconciliationReversalToken, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
@@ -1423,7 +1423,9 @@ export function reverseDepreciation(db, move, options = {}) {
 }
 
 /** Reverse one posted journal entry: the action behind the form button and the list action. */
-function reverseOneEntry(db, r, values = {}) {
+function reverseOneEntry(db, r, wizardValues = {}) {
+  // The unreconciliation flag belongs to reconciliation flows only, never to the Reverse Entry wizard.
+  const { reconciliation_reversal: _internal, ...values } = wizardValues ?? {};
   // A reversed entry is reconciled with its reversal, so report the reversal before the settlement.
   if (r && search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === r.id)) throw new Error('This entry has already been reversed');
   if (settlingEntries(db).has(r.id)) throw new Error('A settlement entry cannot be reversed directly');
@@ -6715,6 +6717,10 @@ export const accountingModels = {
       const signerChanged = signerFields.some((field) => JSON.stringify(after[field] ?? null) !== JSON.stringify(before?.[field] ?? null));
       if (before?.state === 'posted' && signerChanged && !(after.state === 'draft' && signerFields.every((field) => after[field] == null))) return 'Signing User cannot be changed after posting';
       if (after.state === 'draft' && before?.state !== 'posted' && signerChanged) return 'Signing User is managed automatically';
+      // Only a scheduled unreconciliation reversal made by reverseEntry carries this flag; it skips matching on posting,
+      // so no caller may set it on a new entry or set/clear it later (API, form or synced diff).
+      if (before ? Boolean(before.reconciliation_reversal) !== Boolean(after.reconciliation_reversal)
+        : (after.reconciliation_reversal && ctx?.reconciliationReversalToken !== reconciliationReversalToken)) return 'Unreconciliation reversal is set automatically';
       if (customerMove && after.state === 'posted' && before?.state !== 'posted') {
         const expected = postingSigner(ctx?.originalDb ?? db, after, ctx ?? currentActor());
         const person = expected ? read(ctx?.originalDb ?? db, 'hr.employee', expected) : null;
