@@ -2641,6 +2641,8 @@ const ar = {
   'Warehouse': 'المستودع',
   'Short Name': 'الاسم المختصر',
   'Incoming Date': 'تاريخ الورود',
+  'Incoming This Month': 'ورد هذا الشهر',
+  'Incoming This Year': 'ورد هذا العام',
   'Incoming Shipments': 'الشحنات الواردة',
   'Outgoing Shipments': 'الشحنات الصادرة',
   'Receive in one step': 'استلام بخطوة واحدة',

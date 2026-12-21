@@ -3,14 +3,14 @@ import { annualInventoryDate, locationNextInventoryDate, nextQuantInventoryDate,
 import { inventoryFeature } from './inventory-features.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 export { annualInventoryDate, locationNextInventoryDate, nextQuantInventoryDate };
-import { today } from './common.js';
+import { dayOf, today } from './common.js';
 import { applyCount, startCount, valuationModels } from './valuation.js';
 import { applyLots, checkTrackedLine } from './logistics.js';
 import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
 import { quantReservationMap, reserveArrivals } from './picking.js';
-import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
+import { defaultStockLocationId, inventoryAdjustmentLocation, locationWarehouseId } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { quantContainerGuard } from './package-tree.js';
@@ -18,6 +18,9 @@ import { quantContainerGuard } from './package-tree.js';
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
 const companyRows = (db, model, company) => records(db, model).filter((r) => (r.company_id ?? 1) === company);
+
+/** The earliest of ISO datetimes (Odoo takes min() of the incoming dates). */
+const oldestDate = (dates) => dates.reduce((min, d) => (min == null || Date.parse(d) < Date.parse(min) ? d : min), null);
 
 function defaultLocation(db, company) {
   const id = defaultStockLocationId(db, company, { requireExisting: true });
@@ -27,14 +30,18 @@ function defaultLocation(db, company) {
 
 /**
  * Add `delta` to the quant of a product, place, lot and package. Goods coming in date it as Odoo's _update_available_quantity:
- * the oldest of what is there and what comes (`arrival`, for goods moved from another place), else a new arrival.
+ * the oldest of what is there and what comes (`arrival` and `arrivalDate`, for goods moved from another place), else a new
+ * arrival. `arrival_order` keeps removal strategies the same on every replay; `in_date` is the Incoming Date users see.
  */
-function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null) {
+function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null, arrivalDate = null) {
   const pkgId = package_id || null;
   const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null) && (r.package_id || null) === pkgId);
-  const known = [...(q && q.quantity > EPS ? [arrivalOrder(q)] : []), ...(arrival != null ? [arrival] : [])];
+  const stocked = q && q.quantity > EPS;
+  const known = [...(stocked ? [arrivalOrder(q)] : []), ...(arrival != null ? [arrival] : [])];
+  const dates = [...(stocked && q.in_date ? [q.in_date] : []), ...(arrivalDate ? [arrivalDate] : [])];
   const dated = delta > 0 ? { arrival_order: known.length ? Math.min(...known)
-    : records(db, 'stock.quant').reduce((last, r) => (r.product_id === product_id ? Math.max(last, arrivalOrder(r)) : last), 0) + 1 } : {};
+    : records(db, 'stock.quant').reduce((last, r) => (r.product_id === product_id ? Math.max(last, arrivalOrder(r)) : last), 0) + 1,
+  in_date: oldestDate(dates) ?? new Date().toISOString() } : {};
   return q ? write(db, 'stock.quant', q.id, { quantity: q.quantity + delta, ...dated })
     : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, package_id: pkgId, company_id, quantity: delta, ...dated }).db;
 }
@@ -104,7 +111,7 @@ export function moveQuantStock(db, lines, sign) {
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
       if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
-      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null);
+      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null, l.arrival_in_date ?? null);
     } else {
       const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
       const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
@@ -128,11 +135,14 @@ export function moveQuantStock(db, lines, sign) {
   return next;
 }
 
-/** The oldest arrival among the goods that left between two states of a product's quants. */
+/** The oldest arrival (order and Incoming Date) among the goods that left between two states of a product's quants. */
 function takenArrival(before, after, productId) {
-  const orders = records(before, 'stock.quant')
-    .filter((q) => q.product_id === productId && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS).map(arrivalOrder);
-  return orders.length ? Math.min(...orders) : null;
+  const taken = records(before, 'stock.quant')
+    .filter((q) => q.product_id === productId && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS);
+  return {
+    arrival_order: taken.length ? Math.min(...taken.map(arrivalOrder)) : null,
+    arrival_in_date: oldestDate(taken.map((q) => q.in_date).filter(Boolean)),
+  };
 }
 
 /** Internal transfers have no boundary valuation or lot-total change. */
@@ -144,7 +154,7 @@ export function transferQuants(db, picking) {
     checkTrackedLine(product, line);
     const before = ensureQuants(next, [line.product_id]);
     next = moveQuantStock(before, [{ ...line, package_id: line.package_id || null, location_id: line.location_id ?? picking.location_id, company_id: picking.company_id }], -1);
-    moves.push({ ...line, arrival_order: takenArrival(before, next, line.product_id) });
+    moves.push({ ...line, ...takenArrival(before, next, line.product_id) });
   }
   for (const line of moves) {
     next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: lineDestination(picking, line), company_id: picking.company_id }], 1);
@@ -386,6 +396,8 @@ const resetWarning = () => ({ title: 'Quantities To Reset', confirmLabel: 'Conti
 function reserved(db, q) {
   return quantReservationMap(db, q.product_id, q.company_id ?? 1).get(q.id) || 0;
 }
+/** Whether the user works with several warehouses (Odoo stock.group_stock_multi_warehouses). */
+const multiWarehouse = (db) => records(db, 'stock.warehouse').filter((w) => w.active !== false).length > 1;
 const relation = (relation, label, readonly = false) => ({ type: 'many2one', relation, label, readonly });
 export const quantModels = {
   'stock.quant': {
@@ -425,6 +437,10 @@ export const quantModels = {
       inventory_quantity_set: { type: 'boolean', label: 'Count Set', readonly: true },
       stock_revision: { type: 'integer', label: 'On Hand', readonly: true, hidden: true },
       arrival_order: { type: 'integer', label: 'Incoming Date', readonly: true, hidden: true },
+      // Odoo in_date: when the goods came in (the oldest arrival when stock joins a quant); blank on quants saved before it.
+      in_date: { type: 'datetime', label: 'Incoming Date', readonly: true, optional: 'hide' },
+      // Odoo related location_id.warehouse_id; grouping by it shows only with several warehouses (stock.group_stock_multi_warehouses).
+      warehouse_id: { ...relation('stock.warehouse', 'Warehouse', true), compute: (q, db) => locationWarehouseId(db, read(db, 'stock.location', q.location_id)), optional: 'hide', groupByWhen: multiWarehouse },
       inventory_revision: { type: 'integer', label: 'Count Set', readonly: true, hidden: true },
     },
     defaults: () => ({ package_id: null, quantity: 0, stock_revision: 0, inventory_quantity: null, inventory_quantity_set: false, inventory_revision: null, inventory_count_diff: null, accounting_date: null }),
@@ -494,10 +510,15 @@ export const quantModels = {
     protectDelete: () => 'Quants are maintained by stock movements',
     invariant: (db, q) => Math.abs(records(db, 'stock.quant').filter((r) => r.product_id === q.product_id).reduce((s, r) => s + r.quantity, 0)
       - Number(read(db, 'product', q.product_id)?.qty_available || 0)) > 1e-8 ? 'Quants must match the product on-hand quantity' : null,
-    list: ['product_id', 'location_id', 'lot_id', 'package_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
+    list: ['product_id', 'location_id', 'warehouse_id', 'lot_id', 'package_id', 'in_date', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
     editableList: ['inventory_quantity', 'inventory_date', 'user_id', 'accounting_date'],
-    groupBys: ['location_id', 'product_id', 'package_id'],
-    filters: [[{ id: 'to_count', label: 'To Count', fn: (q) => !!q.inventory_date && q.inventory_date <= today() }], [{ id: 'to_apply', label: 'To Apply', fn: (q) => !!q.inventory_quantity_set }]],
+    groupBys: ['location_id', 'warehouse_id', 'product_id', 'package_id', 'in_date'],
+    filters: [
+      [{ id: 'to_count', label: 'To Count', fn: (q) => !!q.inventory_date && q.inventory_date <= today() }], [{ id: 'to_apply', label: 'To Apply', fn: (q) => !!q.inventory_quantity_set }],
+      // Odoo's Incoming Date filter (filter_in_date), by period of the user's calendar.
+      [{ id: 'in_date_month', label: 'Incoming This Month', fn: (q) => !!q.in_date && dayOf(q.in_date).slice(0, 7) === today().slice(0, 7) },
+        { id: 'in_date_year', label: 'Incoming This Year', fn: (q) => !!q.in_date && dayOf(q.in_date).slice(0, 4) === today().slice(0, 4) }],
+    ],
     listActions: [
       {
         label: 'Apply All', noSelection: true,
@@ -513,7 +534,7 @@ export const quantModels = {
       { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
+    form: { title: 'name', groups: [['product_id', 'location_id', 'warehouse_id', 'lot_id', 'package_id', 'in_date'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
       // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
       { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
         run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },
