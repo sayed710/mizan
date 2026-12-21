@@ -7,7 +7,7 @@ import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
 import { doneQty, freeQtyAt } from './picking.js';
-import { getRule, routeRules } from './stock-rule-search.js';
+import { getRule, packageRouteIds, routeRules } from './stock-rule-search.js';
 import { mainWarehouse } from './stock-location.js';
 import { resupplyChain } from './resupply.js';
 import { categoryRouteIds, customerLocationId, productRouteIds, productSupplyKind, ruleSupply } from './product-routes.js';
@@ -28,7 +28,7 @@ function supplyLineAction(db, product, route, line) {
 
 /**
  * How a sale line is supplied, as the rules say (Odoo sale_stock _action_launch_stock_rule, then stock.rule run): the
- * rule found for the need in the customer location (the line's route, its package's route, the product's and its
+ * rule found for the need in the customer location (the line's route, its package's routes, the product's and its
  * categories' routes, then the warehouse's routes; product-routes.js ruleSupply) dropships, buys or manufactures, or
  * takes from stock. A route holding Mizan supply lines (supply_rule_ids, rules by product, category or package with
  * no Odoo equivalent) decides by those lines when it is the first route set on the line, package, product or category.
@@ -43,7 +43,8 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
     if (!route || route.active === false) throw new Error('Select an active route');
   }
   const own = productRouteIds(product).filter((id) => !read(db, 'stock.route', id)?.global_route);
-  const first = [line.route_id, pkg?.route_id, ...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id)).find((r) => r && r.active !== false);
+  const pkgRoutes = packageRouteIds(db, pkg);
+  const first = [line.route_id, ...pkgRoutes, ...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id)).find((r) => r && r.active !== false);
   // A resupply route's generated From Stock line predates its transit rules (resupply.js): its rules decide.
   const ruled = first?.supplied_wh_id && routeRules(db, first.id).length > 0;
   if (first && !ruled && (first.supply_rule_ids ?? []).length) return { action: supplyLineAction(db, product, first, line), rule: null };
@@ -54,7 +55,7 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
   const warehouseId = ctx.warehouse_id ?? mainWarehouse(db, company)?.id ?? null;
   // Odoo compares the move's product_qty, the line's quantity in the product's unit.
   const qty = lineToStockQty(db, { ...line, qty: Number(line.qty) || 0 }, product);
-  const values = { route_ids: line.route_id ? [line.route_id] : [], package_route_ids: pkg?.route_id ? [pkg.route_id] : [], warehouse_id: warehouseId, company_id: company, qty, product };
+  const values = { route_ids: line.route_id ? [line.route_id] : [], package_route_ids: pkgRoutes, warehouse_id: warehouseId, company_id: company, qty, product };
   const rule = getRule(db, product.id, customers, values);
   // A database whose warehouses have no rules yet supplies as the product's own routes say.
   if (!rule) return { action: productSupplyKind(db, product), rule: null };

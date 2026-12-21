@@ -30,6 +30,17 @@ function locationChain(db, locationId) {
 /** A product's own routes (Odoo route_ids). */
 export const productRouteIds = (product) => (Array.isArray(product?.route_ids) ? product.route_ids : []);
 
+/**
+ * The routes searched for the goods of a package (Odoo 20 _get_rule's packaging group, packaging_uom_id.package_type_id
+ * .route_ids): its package type's routes, after the package's own route (a Mizan extension).
+ */
+export function packageRouteIds(db, pkgOrId) {
+  const pkg = typeof pkgOrId === 'number' ? read(db, 'stock.quant.package', pkgOrId) : pkgOrId;
+  if (!pkg) return [];
+  const type = pkg.package_type_id ? read(db, 'stock.package.type', pkg.package_type_id) : null;
+  return [...new Set([pkg.route_id, ...(Array.isArray(type?.route_ids) ? type.route_ids : [])].filter(Boolean))];
+}
+
 /** A category's routes and its parents' routes, nearest first (Odoo total_route_ids). */
 export function categoryRouteIds(db, categId) {
   const ids = [];
@@ -60,7 +71,7 @@ function warehouseRouteServes(db, product, route, company) {
  * The rule that meets a need of `productId` in `locationId` (Odoo stock.rule _get_rule): the location, then its parents,
  * are searched for an active pull, pull & push, buy or manufacture rule into them, in route groups tried in turn: the
  * explicit routes (`values.route_ids`, e.g. the sale line's route) with the company's warehouse-less Buy routes, the
- * package's route, the product's and its categories' routes, then the warehouse's routes. Inside a group, explicit
+ * package's routes (packageRouteIds), the product's and its categories' routes, then the warehouse's routes. Inside a group, explicit
  * routes come first, then the product's own, then route sequence; a rule of the warehouse beats one without a
  * warehouse. `values`: { route_ids, package_route_ids, warehouse_id, company_id, accept, product } (Mizan additions:
  * `accept` keeps only the rules it accepts, `product` is the product record to read routes from, e.g. one being
