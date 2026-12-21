@@ -56,12 +56,15 @@ const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
 
 /**
  * The transfers a pull rule creates for a reordering rule (Odoo stock.rule _run_pull for the rule's location): each
- * step of the chain the rules give, from the rule's source to its location, dated by the rules' lead times.
+ * step of the chain the rules give, from the rule's source to its location, dated by the rules' lead times. With
+ * `supplied` (the chain starts from a buy or manufacture rule) the first step waits for what that order brings, as
+ * Odoo's make-to-order move waits for its origin move, instead of taking stock already there.
  */
-export function pullOrderpoint(db, op, chain, qty, at) {
+export function pullOrderpoint(db, op, chain, qty, at, { supplied = false } = {}) {
   if (!chain?.steps.length) throw new Error('No rule has been found to replenish this product');
   const shifted = chain.steps.some((s) => s.offset);
-  const specs = chain.steps.map((s) => ({
+  const specs = chain.steps.map((s, i) => ({
+    ...(supplied && i === 0 ? { reserve: false } : {}),
     warehouse_id: s.warehouse_id ?? op.warehouse_id, location_id: s.location_id, location_dest_id: s.location_dest_id,
     picking_type: CODE_KIND[read(db, 'stock.picking.type', s.picking_type_id)?.code] ?? 'internal',
     ...(s.picking_type_id ? { picking_type_id: s.picking_type_id } : {}),

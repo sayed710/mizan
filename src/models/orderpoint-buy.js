@@ -84,11 +84,14 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
   const tax = productTax(next, prod, 'purchase', null, companyId) ?? { tax: 0 };
   const existingRfq = draftFor(next, op, vendor, requisitionId);
   const lineDate = op.line_date ? { date_planned: op.line_date } : {};
+  // A line feeding a transfer (Odoo move_dest_ids: the buy rule reached through a make-to-order pull) is its own line:
+  // that transfer, not the line, counts the goods for the reordering rule.
+  const dest = op.move_dest_picking_id ? { move_dest_picking_id: op.move_dest_picking_id } : {};
 
   if (existingRfq) {
     const lines = [...(existingRfq.order_line ?? [])];
     const onDate = existingRfq.date_order || at;
-    const lineIdx = lines.findIndex(ownLine);
+    const lineIdx = dest.move_dest_picking_id ? -1 : lines.findIndex((l) => ownLine(l) && !l.move_dest_picking_id);
     if (lineIdx >= 0) {
       const line = lines[lineIdx];
       const lineUom = line.uom_id ?? stockUnit;
@@ -106,7 +109,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
       };
     } else {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
-      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
+      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate, ...dest });
     }
     return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines }), orderId: existingRfq.id };
   }
@@ -120,7 +123,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
 
   const out = create(next, 'purchase.order', {
     partner_id: vendor,
-    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate }],
+    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...lineDate, ...dest }],
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),

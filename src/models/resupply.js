@@ -103,7 +103,10 @@ const stepSpecs = (wh, path, lines, isOutgoing) => path.slice(1).map((location_d
   move_ids: lines.map((l) => ({ ...l })),
 }));
 
-/** Create a linked `S -> transit -> W` resupply transfer chain reusing warehouse step paths and `createChain`. */
+/**
+ * Create a linked `S -> transit -> W` resupply transfer chain reusing warehouse step paths and `createChain`. `link`
+ * adds values to every transfer (e.g. the sale it serves), `move` to the move of `product_id` (e.g. its order line).
+ */
 export function resupplyChain(db, opts = {}) {
   const routeRec = typeof opts.route === 'number' ? read(db, 'stock.route', opts.route) : opts.route;
   if (opts.route && (!routeRec?.supplied_wh_id || !routeRec?.supplier_wh_id)) throw new Error('Select a resupply route');
@@ -115,7 +118,7 @@ export function resupplyChain(db, opts = {}) {
   if (!s || !w) throw new Error('Select existing warehouses');
   if (s.id === w.id) throw new Error('Select two different warehouses');
   if ((s.company_id ?? 1) !== (w.company_id ?? 1)) throw new Error('Resupply warehouses must belong to the same company');
-  const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty) }] : [];
+  const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty), ...(opts.move ?? {}) }] : [];
   if (!lines.length) throw new Error('Add at least one move line');
   if (!s.lot_stock_id || !w.lot_stock_id) {
     next = ensureWarehouseLocations(ensureWarehouseLocations(next, s.id), w.id);
@@ -141,6 +144,7 @@ export function resupplyChain(db, opts = {}) {
     origin: opts.origin ?? routeRec?.name ?? '',
     ...(opts.date ? { scheduled_date: opts.date } : {}),
     ...(opts.orderpoint_id ? { orderpoint_id: opts.orderpoint_id } : {}),
+    ...(opts.link ?? {}),
   };
   return [...groups.values()].reduce((acc, group) => createChain(acc, group.specs.map(({ date_offset: offset, ...spec }) => ({
     ...spec, move_ids: group.lines.map((l) => ({ ...l, ...(offset && l.date ? { date: addDays(l.date, offset) } : {}) })),

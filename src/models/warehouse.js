@@ -177,7 +177,7 @@ function ensureExternalLocations(db, company) {
 export function createChain(db, specs, vals, predecessor = null) {
   let next = db;
   let previous = predecessor;
-  for (const spec of specs) {
+  for (const { reserve = true, ...spec } of specs) {
     const type = effectivePickingType(next, { ...vals, ...spec });
     const fallbackPrefix = `${warehouse(next, spec.warehouse_id).code}/${spec.picking_type === 'internal' ? 'INT' : spec.picking_type === 'incoming' ? 'IN' : 'OUT'}/`;
     const prefix = type?.sequence_code?.trim() ? type.sequence_code : fallbackPrefix;
@@ -187,8 +187,9 @@ export function createChain(db, specs, vals, predecessor = null) {
     });
     const created = read(res.db, 'stock.picking', res.id);
     const method = effectivePickingType(res.db, created)?.reservation_method ?? 'at_confirm';
-    // A first-step delivery reserves at confirmation only when its operation type's policy is `at_confirm`.
-    next = !previous && ['outgoing', 'internal'].includes(spec.picking_type) && method === 'at_confirm'
+    // A first-step delivery reserves at confirmation only when its operation type's policy is `at_confirm`; a step that
+    // waits for goods an order brings (`reserve: false`, Odoo's make-to-order move) does not take stock.
+    next = reserve && !previous && ['outgoing', 'internal'].includes(spec.picking_type) && method === 'at_confirm'
       ? reservePicking(res.db, created)
       : res.db;
     previous = res.id;

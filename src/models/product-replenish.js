@@ -8,7 +8,7 @@ import { pullOrderpoint, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { isResupplyRouteFor, orderpointSupply, productBoms, productHasSeller } from './orderpoint-route.js';
 import { categoryRouteIds, productRouteIds, routeRules } from './stock-rule-search.js';
 import { locationWarehouseId } from './stock-location.js';
-import { manufactureOrderpoint } from './orderpoint.js';
+import { manufactureOrderpoint, supplyThroughPulls } from './orderpoint.js';
 import { productQuantities } from './stock-forecast-report.js';
 
 export const MANUAL_ORIGIN = 'Manual Replenishment';
@@ -156,6 +156,11 @@ export function runReplenish(db, prod, vals) {
   const qty = Number(vals.quantity);
   const op = ruleFor(db, prod, vals);
   const supply = orderpointSupply(db, op, prod);
+  const throughPulls = supplyThroughPulls(db, { ...op, line_date: vals.date_planned || null }, prod, supply, qty, vals.date_planned || today(), { date: vals.date_planned || null, buyAt: today() });
+  if (throughPulls) {
+    if (!throughPulls.id) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
+    return { db: throughPulls.db, go: supply.kind === 'manufacture' ? `#/manufacturing/orders/${throughPulls.id}` : `#/purchase/rfq/${throughPulls.id}` };
+  }
   if (supply.kind === 'resupply' || supply.kind === 'pull') {
     const date = vals.date_planned || today();
     const next = supply.kind === 'resupply' ? resupplyOrderpoint(db, op, supply.route, qty, date) : pullOrderpoint(db, op, supply.chain, qty, date);

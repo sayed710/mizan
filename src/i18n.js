@@ -2893,7 +2893,7 @@ const ar = {
   Absence: 'غياب', 'Working Time': 'وقت عمل', 'Public Holiday': 'عطلة رسمية',
   'Standard 40 hours/week': 'القياسي 40 ساعة/أسبوع',
   // Replenishment (stock.warehouse.orderpoint)
-  'Reordering Rules': 'قواعد إعادة الطلب', 'Reordering Rule': 'قاعدة إعادة الطلب', Orderpoint: 'نقطة الطلب',
+  'Reordering Rules': 'قواعد إعادة الطلب', 'Reordering Rule': 'قاعدة إعادة الطلب', 'Downstream Transfer': 'التحويل التالي', Orderpoint: 'نقطة الطلب',
   'Min Quantity': 'الحد الأدنى للكمية', 'Max Quantity': 'الحد الأقصى للكمية', 'Daily Demand': 'الطلب اليومي',
   'Based On': 'بناءً على', 'One Week': 'أسبوع واحد', 'One Month': 'شهر واحد', 'Three Months': 'ثلاثة أشهر',
   'One Year': 'سنة واحدة', Custom: 'مخصص', 'Based on Factor': 'معامل الأساس',
