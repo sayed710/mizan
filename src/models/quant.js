@@ -21,6 +21,13 @@ const companyRows = (db, model, company) => records(db, model).filter((r) => (r.
 
 /** The earliest of ISO datetimes (Odoo takes min() of the incoming dates). */
 const oldestDate = (dates) => dates.reduce((min, d) => (min == null || Date.parse(d) < Date.parse(min) ? d : min), null);
+/** When a done transfer's goods came in, as a datetime (a date alone is taken at the start of that local day); null if not recorded. */
+const doneDate = (picking) => {
+  const d = picking.date_done;
+  if (!d) return null;
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(`${d}T00:00`) : new Date(d);
+  return Number.isFinite(at.getTime()) ? at.toISOString() : null;
+};
 
 function defaultLocation(db, company) {
   const id = defaultStockLocationId(db, company, { requireExisting: true });
@@ -32,16 +39,19 @@ function defaultLocation(db, company) {
  * Add `delta` to the quant of a product, place, lot and package. Goods coming in date it as Odoo's _update_available_quantity:
  * the oldest of what is there and what comes (`arrival` and `arrivalDate`, for goods moved from another place), else a new
  * arrival. `arrival_order` keeps removal strategies the same on every replay; `in_date` is the Incoming Date users see.
+ * `arrivalDate`: undefined for goods new to the company (dated now, as Odoo); a datetime for goods that came in then; null
+ * for goods whose arrival is unknown (stock saved before the Incoming Date). Unknown stock is older than any dated arrival,
+ * so a quant holding any of it stays undated rather than taking today's date.
  */
-function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null, arrivalDate = null) {
+function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null, arrivalDate = undefined) {
   const pkgId = package_id || null;
   const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null) && (r.package_id || null) === pkgId);
   const stocked = q && q.quantity > EPS;
   const known = [...(stocked ? [arrivalOrder(q)] : []), ...(arrival != null ? [arrival] : [])];
-  const dates = [...(stocked && q.in_date ? [q.in_date] : []), ...(arrivalDate ? [arrivalDate] : [])];
+  const dates = [...(stocked ? [q.in_date || null] : []), ...(arrivalDate !== undefined ? [arrivalDate || null] : [])];
   const dated = delta > 0 ? { arrival_order: known.length ? Math.min(...known)
     : records(db, 'stock.quant').reduce((last, r) => (r.product_id === product_id ? Math.max(last, arrivalOrder(r)) : last), 0) + 1,
-  in_date: oldestDate(dates) ?? new Date().toISOString() } : {};
+  in_date: dates.includes(null) ? null : oldestDate(dates) ?? new Date().toISOString() } : {};
   return q ? write(db, 'stock.quant', q.id, { quantity: q.quantity + delta, ...dated })
     : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, package_id: pkgId, company_id, quantity: delta, ...dated }).db;
 }
@@ -55,8 +65,17 @@ export function ensureQuants(db, productIds) {
     for (const picking of done) for (const line of (picking.move_ids ?? []).filter((l) => l.product_id === p.id)) {
       const company = picking.company_id ?? 1;
       const lot = companyRows(next, 'stock.lot', company).find((l) => l.product_id === p.id && l.name === line.lot_name);
+      // Replayed history keeps its dates: goods from outside came in when the transfer was done, goods moved inside keep
+      // the date of the stock they were taken from; a transfer without a done date leaves them undated.
+      let arrivalDate = doneDate(picking);
       for (const [loc, sign] of [[line.location_id ?? picking.location_id, -1], [lineDestination(picking, line), 1]]) {
-        if (['internal', 'transit'].includes(read(next, 'stock.location', loc)?.usage)) next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null);
+        if (!['internal', 'transit'].includes(read(next, 'stock.location', loc)?.usage)) continue;
+        const before = next;
+        next = change(next, p.id, loc, lot?.id, company, sign * Number(line.qty), (sign < 0 ? line.package_id : line.result_package_id) || null, null, sign > 0 ? arrivalDate : undefined);
+        if (sign < 0) {
+          const taken = takenArrival(before, next, p.id).arrival_in_date;
+          if (taken !== undefined) arrivalDate = taken;
+        }
       }
     }
     const located = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
@@ -67,13 +86,14 @@ export function ensureQuants(db, productIds) {
       const missing = Math.min(Math.max(0, residual), Math.max(0, Number(lot.qty || 0) - assigned));
       if (!missing) continue;
       const loc = defaultLocation(next, lot.company_id ?? 1);
-      next = change(loc.db, p.id, loc.id, lot.id, lot.company_id ?? 1, missing);
+      // Opening balances saved before quants have no known arrival: they stay undated.
+      next = change(loc.db, p.id, loc.id, lot.id, lot.company_id ?? 1, missing, null, null, null);
       residual -= missing;
     }
     if (residual || !records(next, 'stock.quant').some((q) => q.product_id === p.id)) {
       const company = p.company_id || 1;
       const loc = defaultLocation(next, company);
-      next = change(loc.db, p.id, loc.id, null, company, residual);
+      next = change(loc.db, p.id, loc.id, null, company, residual, null, null, null);
     }
   }
   return next;
@@ -111,7 +131,8 @@ export function moveQuantStock(db, lines, sign) {
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
       if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
-      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null, l.arrival_in_date ?? null);
+      // `arrival_in_date` dates goods moved from elsewhere in stock (null: their arrival is unknown); without it they are new.
+      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null, l.arrival_in_date);
     } else {
       const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
       const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
@@ -135,13 +156,16 @@ export function moveQuantStock(db, lines, sign) {
   return next;
 }
 
-/** The oldest arrival (order and Incoming Date) among the goods that left between two states of a product's quants. */
+/**
+ * The oldest arrival (order and Incoming Date) among the goods that left between two states of a product's quants. The date
+ * is null when any of them has no known date (stock saved before the Incoming Date), undefined when nothing left.
+ */
 function takenArrival(before, after, productId) {
   const taken = records(before, 'stock.quant')
     .filter((q) => q.product_id === productId && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS);
   return {
     arrival_order: taken.length ? Math.min(...taken.map(arrivalOrder)) : null,
-    arrival_in_date: oldestDate(taken.map((q) => q.in_date).filter(Boolean)),
+    arrival_in_date: !taken.length ? undefined : taken.some((q) => !q.in_date) ? null : oldestDate(taken.map((q) => q.in_date)),
   };
 }
 

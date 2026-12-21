@@ -2,7 +2,7 @@ import { mock, test } from 'node:test';
 import { register } from 'node:module';
 import assert from 'node:assert/strict';
 import { find, setupDom } from './test-support/dom.js';
-import { create, read, search, write } from './orm.js';
+import { applyFilters, create, effectiveFilterIds, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { addDays, today } from './models/common.js';
@@ -133,6 +133,43 @@ test('with Expiration Dates off, new lots get no computed dates and validating a
   assert.equal(read(run(onPick.db, 'stock.picking', onPick.id, 'Validate', undefined, { confirmExpired: false }).db, 'stock.picking', onPick.id).state, 'ready');
   const offPick = out(hidden);
   assert.equal(read(run(offPick.db, 'stock.picking', offPick.id, 'Validate', undefined, { confirmExpired: false }).db, 'stock.picking', offPick.id).state, 'done');
+});
+
+test('a transfer line dated before Expiration Dates was switched off gives its new lot no date, even once switched back on', () => {
+  const { db, w, product } = stocked();
+  const dated = addDays(today(), 45);
+  const rec = create(db, 'stock.picking', { picking_type_id: w.in_type_id, state: 'ready', move_ids: [{ product_id: product, qty: 2, lot_name: 'LATE', expiration_date: dated }] });
+  const lotOf = (source) => search(source, 'stock.lot').find((l) => l.name === 'LATE');
+  // On, the line's date is the lot's.
+  const on = run(rec.db, 'stock.picking', rec.id, 'Validate', undefined, { confirmExpired: true }).db;
+  assert.equal(lotOf(on).expiration_date, dated);
+  // Off, validating the same line creates the lot without any date, and switching back on reveals none.
+  const done = run(off(rec.db), 'stock.picking', rec.id, 'Validate', undefined, { confirmExpired: true }).db;
+  const lot = lotOf(done);
+  for (const key of ['expiration_date', 'use_date', 'removal_date', 'alert_date']) assert.equal(lot[key] ?? null, null, key);
+  const back = applyInventoryFeatureSettings(done, { module_product_expiry: true });
+  assert.equal(lotOf(back).expiration_date ?? null, null);
+  assert.equal(models['stock.lot'].fields.product_expiry_alert.compute(lotOf(back), back), false);
+  // Any lot made while off (a dropship line, an import) keeps no date either.
+  const direct = create(off(db), 'stock.lot', { name: 'DIRECT', product_id: product, expiration_date: dated, alert_date: dated });
+  assert.deepEqual([read(direct.db, 'stock.lot', direct.id).expiration_date ?? null, read(direct.db, 'stock.lot', direct.id).alert_date ?? null], [null, null]);
+});
+
+test('a hidden expiry filter kept in the search or a favourite does not filter lots until Expiration Dates is back', () => {
+  const { db, old, fresh } = stocked();
+  const past = write(db, 'stock.lot', old.id, { expiration_date: addDays(today(), -1) });
+  const lots = (source) => search(source, 'stock.lot').filter((l) => [old.id, fresh.id].includes(l.id));
+  const ids = (source, active) => applyFilters('stock.lot', lots(source), active, source).map((l) => l.id).sort();
+  assert.deepEqual(ids(past, ['expired']), [old.id]);
+  const hidden = off(past);
+  assert.deepEqual(ids(hidden, ['expired']), [old.id, fresh.id].sort());
+  assert.deepEqual(ids(hidden, ['expiration_alerts']), [old.id, fresh.id].sort());
+  // Other filters still apply, and the hidden one shows no facet while it has no effect.
+  assert.deepEqual(ids(hidden, ['in_stock', 'expired']), [old.id, fresh.id].sort());
+  assert.deepEqual(effectiveFilterIds(models['stock.lot'].filters, ['in_stock', 'expired'], hidden), ['in_stock']);
+  assert.deepEqual(effectiveFilterIds(models['stock.lot'].filters, ['in_stock', 'expired'], past), ['in_stock', 'expired']);
+  const back = applyInventoryFeatureSettings(hidden, { module_product_expiry: true });
+  assert.deepEqual(ids(back, ['expired']), [old.id]);
 });
 
 test('Inventory Settings shows Expiration Dates under Traceability while lots are on', async () => {

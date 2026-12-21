@@ -290,8 +290,14 @@ export const lotExpiryModels = {
         const prepared = base.prepareCreate?.(db, vals);
         const nextDb = prepared?.db ?? db;
         const v = prepared?.vals ?? vals ?? {};
+        // Expiration Dates off: lots have no dates (Odoo has no such fields without product_expiry), so a date left on a
+        // transfer line from before the setting was switched off is not kept on the new lot.
+        if (!productExpiryOn(nextDb)) {
+          const { expiration_date: _e, use_date: _u, removal_date: _r, alert_date: _a, ...rest } = v;
+          return { db: nextDb, vals: rest };
+        }
         const product = v.product_id ? read(nextDb, 'product', v.product_id) : null;
-        if (!product?.use_expiration_date || !productExpiryOn(nextDb)) return prepared;
+        if (!product?.use_expiration_date) return prepared;
         const baseDate = getLotReceiptDate() ?? today();
         const exp = v.expiration_date || addDays(baseDate, Number(product.expiration_time) || 0);
         const computed = computeFromExpiration(product, exp);

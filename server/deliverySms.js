@@ -61,7 +61,8 @@ export async function sendDeliverySms(env, store, { send = sendSms, now = new Da
     try {
       const db = store.get();
       if (!deliverySmsPhone(db, picking)) throw new Error('The customer has no mobile or phone number.');
-      const made = create(db, 'sms.campaign', { name: `Delivery confirmation ${picking.name ?? ''}`.trim(), mailing_model: 'res.partner', body: deliverySmsText(db, picking), delivery_picking_id: picking.id });
+      // The campaign and its trace belong to the delivery's company, not to whichever company the scheduler runs as.
+      const made = create(db, 'sms.campaign', { name: `Delivery confirmation ${picking.name ?? ''}`.trim(), mailing_model: 'res.partner', body: deliverySmsText(db, picking), delivery_picking_id: picking.id, company_id: picking.company_id ?? 1 });
       const queued = queueSms(made.db, read(made.db, 'sms.campaign', made.id), { partnerId: picking.partner_id });
       store.commit(write(queued, MODEL, id, { delivery_sms: 'sending' }));
     } catch (error) {

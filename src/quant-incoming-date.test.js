@@ -5,7 +5,8 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
 import { arrivalOrder } from './models/location-strategy.js';
-import { today } from './models/common.js';
+import { dayOf, today } from './models/common.js';
+import { ensureQuants } from './models/quant.js';
 
 const wh = (db) => search(db, 'stock.warehouse').find((w) => w.code === 'WH');
 const validate = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', id)).db;
@@ -61,17 +62,77 @@ test('goods moved between places carry their Incoming Date; an emptied quant tak
   assert.ok(at(next, product, w.lot_stock_id).in_date > OLD);
 });
 
-test('a quant saved before the Incoming Date gets one when goods arrive; leaving stock keeps the date', () => {
-  const { db, w, product } = setup();
+/** The database as saved before the Incoming Date: the product's quants have none. */
+const undated = (db, product) => ({ ...db, records: { ...db.records, 'stock.quant': db.records['stock.quant'].map((r) => (r.product_id === product ? { ...r, in_date: undefined } : r)) } });
+
+test('stock saved before the Incoming Date stays undated when goods join it, move or are unpacked; leaving keeps a date', () => {
+  const { db, w, product, shelf } = setup();
   let next = receive(db, product, w.lot_stock_id, 3);
   const q = at(next, product, w.lot_stock_id);
-  const legacy = { ...next, records: { ...next.records, 'stock.quant': next.records['stock.quant'].map((r) => (r.id === q.id ? { ...r, in_date: undefined } : r)) } };
-  assert.equal(models['stock.quant'].filters.flat().find((f) => f.id === 'in_date_month').fn(read(legacy, 'stock.quant', q.id)), false);
+  const legacy = undated(next, product);
+  const monthly = models['stock.quant'].filters.flat().find((f) => f.id === 'in_date_month');
+  assert.equal(monthly.fn(read(legacy, 'stock.quant', q.id)), false);
+  // A receipt into it: the old goods' arrival is unknown and older than today, so the quant is not dated today.
   next = receive(legacy, product, w.lot_stock_id, 1);
-  assert.ok(at(next, product, w.lot_stock_id).in_date);
-  const dated = write(next, 'stock.quant', q.id, { in_date: OLD });
-  const out = create(dated, 'stock.picking', { picking_type: 'outgoing', state: 'ready', location_id: w.lot_stock_id, move_ids: [{ product_id: product, qty: 1 }] });
+  assert.equal(at(next, product, w.lot_stock_id).quantity, 4);
+  assert.equal(at(next, product, w.lot_stock_id).in_date ?? null, null);
+  assert.equal(monthly.fn(at(next, product, w.lot_stock_id)), false);
+  // Moved to a shelf: the goods keep their unknown arrival instead of arriving today.
+  const move = create(legacy, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: w.lot_stock_id, location_dest_id: shelf, move_ids: [{ product_id: product, qty: 2 }] });
+  next = validate(move.db, move.id);
+  assert.equal(at(next, product, shelf).quantity, 2);
+  assert.equal(at(next, product, shelf).in_date ?? null, null);
+  // Joining dated goods on the shelf, unknown goods leave the quant undated too (the oldest arrival is not known).
+  const onShelf = receive(legacy, product, shelf, 1);
+  const mixed = write(onShelf, 'stock.quant', at(onShelf, product, shelf).id, { in_date: OLD });
+  assert.equal(at(mixed, product, w.lot_stock_id).in_date ?? null, null);
+  const join = create(mixed, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: w.lot_stock_id, location_dest_id: shelf, move_ids: [{ product_id: product, qty: 1 }] });
+  assert.equal(at(validate(join.db, join.id), product, shelf).in_date ?? null, null);
+  // Goods leaving a dated quant keep its date.
+  const kept = write(next, 'stock.quant', q.id, { in_date: OLD });
+  const out = create(kept, 'stock.picking', { picking_type: 'outgoing', state: 'ready', location_id: w.lot_stock_id, move_ids: [{ product_id: product, qty: 1 }] });
   assert.equal(at(validate(out.db, out.id), product, w.lot_stock_id).in_date, OLD);
+});
+
+test('an undated package unpacks into undated loose goods', () => {
+  const { db, w, product } = setup();
+  const pkg = create(db, 'stock.quant.package', { name: 'PACK-LEGACY', company_id: 1 });
+  const receipt = create(pkg.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_dest_id: w.lot_stock_id, move_ids: [{ product_id: product, qty: 2, result_package_id: pkg.id }] });
+  const legacy = undated(validate(receipt.db, receipt.id), product);
+  const unpack = models['stock.quant.package'].form.buttons.find((b) => b.label === 'Unpack');
+  const next = unpack.run(legacy, read(legacy, 'stock.quant.package', pkg.id)).db;
+  const loose = quantsOf(next, product).find((q) => !q.package_id && q.quantity > 0);
+  assert.equal(loose.quantity, 2);
+  assert.equal(loose.in_date ?? null, null);
+});
+
+test('quants rebuilt from done transfers are dated when those transfers were done; opening stock stays undated', () => {
+  const { db, w, product, shelf } = setup();
+  let next = receive(db, product, w.lot_stock_id, 5);
+  const move = create(next, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: w.lot_stock_id, location_dest_id: shelf, move_ids: [{ product_id: product, qty: 2 }] });
+  next = validate(move.db, move.id);
+  // The history as an older database kept it: transfers done on past days, no quants yet.
+  const receiptId = search(next, 'stock.picking').find((p) => p.picking_type === 'incoming' && p.move_ids.some((m) => m.product_id === product)).id;
+  const history = {
+    ...next,
+    records: {
+      ...next.records,
+      'stock.quant': next.records['stock.quant'].filter((q) => q.product_id !== product),
+      'stock.picking': next.records['stock.picking'].map((p) => (p.id === receiptId ? { ...p, date_done: '2026-02-03' } : p.id === move.id ? { ...p, date_done: '2026-03-04' } : p)),
+    },
+  };
+  const rebuilt = ensureQuants(history, [product]);
+  const day = (q) => dayOf(q.in_date);
+  assert.equal(at(rebuilt, product, w.lot_stock_id).quantity, 3);
+  assert.equal(day(at(rebuilt, product, w.lot_stock_id)), '2026-02-03');
+  assert.equal(at(rebuilt, product, shelf).quantity, 2);
+  assert.equal(day(at(rebuilt, product, shelf)), '2026-02-03', 'moved goods keep the date they came in');
+  // Opening stock with no transfer behind it has no known arrival.
+  const opening = create(db, 'product', { name: 'Opening goods', type: 'goods', qty_available: 4, cost: 1 });
+  const seeded = ensureQuants(opening.db, [opening.id]);
+  const q = quantsOf(seeded, opening.id).find((r) => r.quantity > 0);
+  assert.equal(q.quantity, 4);
+  assert.equal(q.in_date ?? null, null);
 });
 
 test('unpacking a package keeps the Incoming Date of its goods', () => {

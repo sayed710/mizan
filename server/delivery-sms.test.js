@@ -11,6 +11,7 @@ import { today } from '../src/models/common.js';
 import { deliverySmsText, queuedDeliverySms } from '../src/models/delivery-sms.js';
 import { queueSms } from '../src/models/sms.js';
 import { hasDeliverySms, sendDeliverySms } from './deliverySms.js';
+import { ensureMainWarehouse } from '../src/models/warehouse.js';
 
 const pick = (db, id) => read(db, 'stock.picking', id);
 const validate = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, pick(db, id), undefined, { backorder: true }).db;
@@ -153,4 +154,23 @@ test('a client can neither queue a text on a finished delivery nor send one twic
   assert.throws(() => write(sent, 'stock.picking', on.id, { delivery_sms: 'pending' }), /only when a delivery is validated/);
   // Only administrators change the company setting over sync.
   assert.throws(() => applyDiff(on.db, diffDb(on.db, write(on.db, 'res.company', 1, { stock_text_confirmation: false })), opts));
+});
+
+test("a delivery of another company is texted under that company: its campaign and trace are not company 1's", async () => {
+  const e = env();
+  const second = add(validate(e.db, e.id), 'res.company', { name: 'Delta Trading' });
+  let db = ensureMainWarehouse(second.db, second.id);
+  // The validated delivery as it would be in the second company (its operation type and places).
+  const type = db.records['stock.picking.type'].find((t) => t.company_id === second.id && t.code === 'outgoing');
+  const wh = read(db, 'stock.warehouse', type.warehouse_id);
+  const patch = { company_id: second.id, picking_type_id: type.id, location_id: wh.lot_stock_id, location_dest_id: type.default_location_dest_id ?? null };
+  db = { ...db, records: { ...db.records, 'stock.picking': db.records['stock.picking'].map((p) => (p.id === e.id ? { ...p, ...patch } : p)) } };
+  const store = storeOf(db);
+  const gateway = recorder();
+  await sendDeliverySms(ENV, store, { send: gateway.send });
+  assert.equal(gateway.sent.length, 1);
+  assert.equal(pick(store.get(), e.id).delivery_sms, 'sent');
+  const campaign = store.get().records['sms.campaign'].find((c) => c.delivery_picking_id === e.id);
+  const trace = store.get().records['sms.trace'].find((t) => t.campaign_id === campaign.id);
+  assert.deepEqual([campaign.company_id, trace.company_id], [second.id, second.id]);
 });

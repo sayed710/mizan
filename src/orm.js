@@ -765,10 +765,22 @@ export function aggregate(records, measure, model = null) {
   return records.reduce((s, r) => s + (Number(r[measure]) || 0), 0);
 }
 
+/**
+ * The active filter ids that count: a filter hidden by a setting (`hiddenWhen`, e.g. Expired without Expiration Dates)
+ * stays in the search or a favourite but neither filters nor shows until the setting is back.
+ */
+export function effectiveFilterIds(filterGroups, activeIds, db = null) {
+  if (!db) return activeIds;
+  const hidden = new Set(filterGroups.flat().filter((f) => f.hiddenWhen?.(db)).map((f) => f.id));
+  return hidden.size ? activeIds.filter((id) => !hidden.has(id)) : activeIds;
+}
+
 /** Filters in the same group are OR-ed, groups are AND-ed (search-panel semantics). */
 export function applyFilters(model, records, activeIds, db = null, filterGroups = null) {
-  const groups = (filterGroups ?? models[model].filters ?? [])
-    .map((g) => g.filter((f) => activeIds.includes(f.id)))
+  const all = filterGroups ?? models[model].filters ?? [];
+  const active = effectiveFilterIds(all, activeIds, db);
+  const groups = all
+    .map((g) => g.filter((f) => active.includes(f.id)))
     .filter((g) => g.length);
   return records.filter((r) => groups.every((g) => g.some((f) => f.fn(r, db))));
 }
