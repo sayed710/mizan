@@ -178,6 +178,8 @@ export function generateSerialsOrLots(db, picking, values = {}) {
     if (rem > 1e-8) replacement.push({ ...baseLine, qty: rem, quantity: 0, lot_name: '' });
   }
   const move_ids = moves.flatMap((m, i) => (i === lineIndex ? replacement : [m]));
+  // Names count up by 1 and the sequence moves past them by the generated count, not by count * step,
+  // as Odoo 20's action_generate_lot_line_vals does (see advanceAfterGenerate).
   return advanceAfterGenerate(write(db, 'stock.picking', current.id, { move_ids }), sequence, firstLot, generated);
 }
 

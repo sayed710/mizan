@@ -114,12 +114,21 @@ export function generateLotNames(firstLot, count, seq = null) {
 /**
  * After generating `count` lots from `firstLot`, move the product's sequence past them when the first one is the
  * number the sequence offered (Odoo stock.move.action_generate_lot_line_vals).
+ *
+ * Odoo 20 parity (stock/models/stock_move.py, saas-20.1): generate_lot_names counts the names up by 1, and the
+ * sequence then moves to `first_number + len(lot_qties)` when the first name is first_number (the number the lot form
+ * already took), or `first_number + increment + len(lot_qties)` when it is the number still on offer. `number_increment`
+ * only locates the first name; it never multiplies the generated count, so no number is skipped. E.g. step 5, next 1,
+ * names 1, 2, 3: next becomes 4 (not 9); after the lot form took 4 (next 9), names 4, 5: next becomes 6. Pinned in
+ * src/lot-sequence-odoo20.test.js.
  */
 export function advanceAfterGenerate(db, seq, firstLot, count) {
   if (!seq || !firstLot || !(count > 0)) return db;
   const increment = step(seq);
+  // Odoo's first_number: one step back from the counter (the number the lot form took, when it took one).
   const firstNumber = nextNumber(seq) - increment;
   let finalNumber = firstNumber;
+  // The names count up by 1 from the first one (generateLotNames), so the next free number is the first one + count.
   if (firstLot === sequenceNextChar(seq, firstNumber)) finalNumber = firstNumber + count;
   else if (firstLot === sequenceNextChar(seq, firstNumber + increment)) finalNumber = firstNumber + increment + count;
   return finalNumber === firstNumber ? db : write(db, 'ir.sequence', seq.id, { number_next_actual: finalNumber });
