@@ -101,6 +101,7 @@ import { composeModels } from './compose.js';
 import { warehouseModels } from './warehouse.js';
 import { quantModels } from './quant.js';
 import { extendPickingForLineNotes, extendProductForInventoryInfo } from './product-inventory-info.js';
+import { extendProductForProductionLocation, extendProductionForLocation } from './production-location.js';
 import { extendQuantForRelocate } from './quant-relocate.js';
 import { consolidationModels } from './consolidation.js';
 import { documentsPlusModels } from './documentsplus.js';
@@ -182,6 +183,10 @@ MODEL_MODULES.productQuantityModels = productQuantityModels;
 MODEL_MODULES.inventoryInfoModels = {
   get product() { return extendProductForInventoryInfo(productQuantityModels.product); },
   get 'stock.picking'() { return extendPickingForLineNotes(MODEL_MODULES.pickingCorrectionModels['stock.picking']); },
+};
+MODEL_MODULES.productionLocationModels = {
+  get product() { return extendProductForProductionLocation(MODEL_MODULES.inventoryInfoModels.product); },
+  get 'mrp.production'() { return extendProductionForLocation(productionWarehouseModels['mrp.production']); },
 };
 MODEL_MODULES.quantRelocateModels = { get 'stock.quant'() { return extendQuantForRelocate(quantModels['stock.quant']); } };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));

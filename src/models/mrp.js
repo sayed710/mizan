@@ -5,6 +5,7 @@ import { moveValued } from './valuation.js';
 import { explode } from './more.js';
 import { round as round2 } from '../money.js';
 import { scrapModels, validateScrap } from './scrap.js';
+import { moProductionLocation, productionCounterpart, productionLocationFor } from './production-location.js';
 
 export { validateScrap };
 
@@ -17,8 +18,17 @@ export function unbuild(db, order, date = today()) {
   if (product?.type === 'goods' && (Number(product.qty_available) || 0) < qty) throw new Error(`Only ${Number(product.qty_available) || 0} ${product.name} in stock`);
   const { move_raw } = explode(db, { bom_id: order.bom_id, product_qty: qty });
   const back = move_raw.map((m) => ({ product_id: m.product_id, qty: round2(m.to_consume) }));
-  const options = { date, reference: order.name, counterpart_role: 'production', company_id: order.company_id ?? 1 };
-  const next = moveValued(moveValued(db, [{ product_id: order.product_id, qty }], -1, options), back, 1, options);
+  // Odoo mrp.unbuild: the product goes to its production location; components come back from the order's, or else
+  // from each component's own production location. Each is booked against its location's account.
+  const company = order.company_id ?? 1;
+  const options = { date, reference: order.name, company_id: company };
+  const mo = order.production_id ? read(db, 'mrp.production', order.production_id) : null;
+  const from = mo && moProductionLocation(db, mo);
+  const via = (location) => ({ valuation_options: productionCounterpart(db, location, company) });
+  const next = moveValued(
+    moveValued(db, [{ product_id: order.product_id, qty, ...via(productionLocationFor(db, product, company)) }], -1, options),
+    back.map((m) => ({ ...m, ...via(from || productionLocationFor(db, read(db, 'product', m.product_id), company)) })), 1, options,
+  );
   return write(next, 'mrp.unbuild', order.id, { state: 'done', date_done: date, components: back });
 }
 
