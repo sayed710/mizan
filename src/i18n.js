@@ -6097,6 +6097,7 @@ const ar = {
   'Effective Route': 'المسار الفعلي',
   'Either the route set directly or the one computed to be used by this replenishment': 'المسار المحدد مباشرةً أو المسار المحسوب الذي سيُستخدم في إعادة التوريد هذه',
   'Select a route of the same company': 'اختر مساراً من الشركة نفسها',
+  'Resupply on Order': 'إمداد عند الطلب',
   'No rule has been found to replenish this product': 'لم يتم العثور على قاعدة لإعادة توريد هذا المنتج',
   'Reordering rule not found': 'قاعدة إعادة الطلب غير موجودة',
   'The following replenishment order has been generated': 'تم إنشاء أمر إعادة التوريد التالي',

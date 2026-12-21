@@ -137,7 +137,8 @@ const usage = (db, id) => read(db, 'stock.location', id)?.usage;
  * What a rule found for a sale line's need supplies (Odoo stock.rule run): a buy rule to the customer dropships, a
  * buy or manufacture rule buys or manufactures, and a make-to-order pull serves the line from what the rule at its
  * source gives (Take From Stock, if unavailable, Trigger Another Rule: from stock while `available(src)` covers the
- * line). Returns { action: stock | mto_buy | mto_make | dropship, rule (the buy or manufacture rule, if any) }.
+ * line). Returns { action: stock | mto_buy | mto_make | mto_resupply | dropship, rule (the buy, manufacture or
+ * transit rule, if any), route (the resupply route of mto_resupply) }.
  */
 export function ruleSupply(db, productId, rule, values = {}, available = () => 0) {
   if (!rule) return { action: 'stock', rule: null };
@@ -147,7 +148,12 @@ export function ruleSupply(db, productId, rule, values = {}, available = () => 0
   if (rule.procure_method === 'mts_else_mto' && available(rule.location_src_id) >= Number(values.qty ?? 0)) return { action: 'stock', rule: null };
   const source = getRule(db, productId, rule.location_src_id, { ...values, warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? null });
   if (source && ['buy', 'manufacture'].includes(source.action)) return { action: source.action === 'buy' ? 'mto_buy' : 'mto_make', rule: source };
-  // Mizan does not chain a make-to-order need through another warehouse yet: such a line is served from stock.
+  // A make-to-order pull through transit on a resupply route into the warehouse (Odoo create_resupply_routes): the
+  // line is served through the resupply chain from the supplier warehouse.
+  if (source && ['pull', 'pull_push'].includes(source.action) && source.procure_method === 'make_to_order' && usage(db, source.location_src_id) === 'transit') {
+    const route = read(db, 'stock.route', source.route_id);
+    if (route?.active !== false && route?.supplier_wh_id && route.supplied_wh_id) return { action: 'mto_resupply', rule: source, route };
+  }
   if (source) return { action: 'stock', rule: null };
   throw new Error('The selected route has no applicable rule');
 }

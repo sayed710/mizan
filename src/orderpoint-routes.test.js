@@ -12,6 +12,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { translate } from './i18n.js';
 
 const OP = 'stock.warehouse.orderpoint';
+const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 const mainWh = (db) => search(db, 'stock.warehouse').find((w) => w.code === 'WH');
 const locName = (db, id) => read(db, 'stock.location', id)?.name ?? null;
 const newPickings = (before, after) => search(after, 'stock.picking').filter((p) => !search(before, 'stock.picking').some((x) => x.id === p.id))
@@ -145,7 +146,7 @@ test('route checks: another warehouse resupply route, an archived route, another
   op = rule(db, { product_id: 7, warehouse_id: depot.id, location_id: depot.lot_stock_id, route_id: route.id });
   unticked = write(op.db, 'stock.warehouse', depot.id, { resupply_wh_ids: [] });
   assert.throws(() => orderOrderpoints(unticked, [op.id]), /active resupply route/);
-  for (const message of ['Effective Route', 'Select an existing route', 'Select a route of the same company', 'No rule has been found to replenish this product',
+  for (const message of ['Effective Route', 'Select an existing route', 'Select a route of the same company', 'Resupply on Order', 'No rule has been found to replenish this product',
     'Either the route set directly or the one computed to be used by this replenishment']) {
     assert.notEqual(translate(message, 'ar'), message, message);
   }
@@ -174,6 +175,24 @@ test('an older client sending the old route selection is stored as stock.route r
   // The ORM takes the old selection too.
   const viaOrm = write(made.db, OP, made.id, { route_id: 'manufacture' });
   assert.equal(read(viaOrm, OP, made.id).route_id, companyRouteId(db, 'manufacture'));
+});
+
+test('a make-to-order sale in a warehouse resupplied from another is served through the resupply chain', () => {
+  const { db, route, depot } = setup();
+  const routed = write(db, 'product', 7, { route_ids: [companyRouteId(db, 'mto'), route.id] });
+  const so = create(routed, 'sale.order', { partner_id: 1, warehouse_id: depot.id, order_line: [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }] });
+  const next = run(so.db, 'sale.order', so.id, 'Confirm');
+  assert.equal(read(next, 'sale.order', so.id).order_line[0].procurement_route, 'mto_resupply');
+  assert.deepEqual(newPickings(so.db, next), [
+    ['WH/Stock', 'Inter-warehouse transit', read(next, 'sale.order', so.id).name, [[7, 3]]],
+    ['Inter-warehouse transit', 'DEP/Stock', read(next, 'sale.order', so.id).name, [[7, 3]]],
+    ['DEP/Stock', 'Customers', read(next, 'sale.order', so.id).name, [[7, 3]]],
+  ]);
+  // Without the make-to-order route the depot sells from its own stock.
+  const stockOnly = write(db, 'product', 7, { route_ids: [route.id] });
+  const so2 = create(stockOnly, 'sale.order', { partner_id: 1, warehouse_id: depot.id, order_line: [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }] });
+  const next2 = run(so2.db, 'sale.order', so2.id, 'Confirm');
+  assert.deepEqual(newPickings(so2.db, next2).map((p) => p.slice(0, 2)), [['DEP/Stock', 'Customers']]);
 });
 
 test('the Replenish window lists the routes the warehouse can use and starts from the reordering rule route', () => {
