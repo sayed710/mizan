@@ -178,13 +178,15 @@ const sortedValue = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Ob
 export function expenseAnalyticError(db, before, after, ctx) {
   if (!before || typeof ctx?.isAdmin !== 'boolean') return null;
   if (ANALYTIC_FIELDS.every((k) => JSON.stringify(sortedValue(before[k])) === JSON.stringify(sortedValue(after[k])))) return null;
-  if (before.state === 'draft') return null;
-  if (!ANALYTIC_OPEN_STATES.includes(before.state)) return 'The analytic distribution of a posted, paid or refused expense cannot change';
-  if (ctx.isAdmin) return null;
-  // Odoo: an approver may edit someone else's submitted expense (the employee's managers or the report's manager), never their own.
+  // Judged on the stored state and on the state this save leaves: Odoo books the entry from the distribution in place
+  // when posting, so a save that posts (or refuses) the expense cannot also change its allocation.
+  if (![before.state, after.state ?? before.state].every((s) => ANALYTIC_OPEN_STATES.includes(s))) return 'The analytic distribution of a posted, paid or refused expense cannot change';
+  if (before.state === 'draft' || ctx.isAdmin) return null;
+  // Odoo: an approver may edit someone else's submitted expense, never their own. Mizan's report manager_id can be
+  // edited on a draft report without Odoo's approver-only domain, so, as for approving the report (approvalError), the
+  // editor must manage the employee; naming yourself the report's manager is not enough.
   const me = employeeFor(db, ctx.login);
-  const report = before.sheet_id ? read(db, 'hr.expense.sheet', before.sheet_id) : null;
-  const approver = me && me.id !== before.employee_id && (manages(db, me.id, before.employee_id) || report?.manager_id === me.id);
+  const approver = me && me.id !== before.employee_id && manages(db, me.id, before.employee_id);
   return approver ? null : "Only the employee's manager can change the analytic distribution of a submitted expense";
 }
 

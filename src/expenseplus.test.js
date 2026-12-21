@@ -298,6 +298,21 @@ test('the analytic distribution follows Odoo 20 expense editability: approvers u
   assert.equal(read(inReport, 'hr.expense', made.id).state, 'submitted');
   assert.throws(() => save(inReport, allocate(inReport, made.id), as('youssef')), /Only the employee's manager/);
   assert.deepEqual(read(save(inReport, allocate(inReport, made.id), as('mona')), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+  // Naming yourself the manager of someone else's draft report does not make you their approver.
+  const hijacked = save(sheet.db, write(sheet.db, 'hr.expense.sheet', sheet.id, { manager_id: 4 }), as('hana'));
+  const hijackedSubmitted = submitSheet(hijacked, sheet.id);
+  assert.equal(read(hijackedSubmitted, 'hr.expense.sheet', sheet.id).manager_id, 4);
+  assert.throws(() => save(hijackedSubmitted, allocate(hijackedSubmitted, made.id), as('hana')), /Only the employee's manager/);
+
+  // A save that posts the report cannot also change the allocation the entry was booked from.
+  const approved = approveSheet(inReport, sheet.id, 2);
+  assert.equal(read(approved, 'hr.expense', made.id).state, 'approved');
+  assert.deepEqual(read(save(approved, allocate(approved, made.id), as('mona')), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+  const postedNow = postSheet(approved, sheet.id, date);
+  for (const who of [as('mona'), { isAdmin: true }]) {
+    assert.throws(() => save(approved, allocate(postedNow, made.id), who), /posted, paid or refused expense cannot change/);
+  }
+  assert.equal(read(save(approved, postedNow, as('mona')), 'hr.expense', made.id).state, 'posted');
 
   // Posted: nobody changes it, administrators included, so the expense keeps matching its journal entry.
   const posted = postSheet(approveSheet(inReport, sheet.id, 2), sheet.id, date);
