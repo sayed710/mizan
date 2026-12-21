@@ -900,7 +900,7 @@ test('9. Inter-company bill due date: draft without onchange and stale due date 
 
   const productRes = create(db, 'product', {
     name: 'IC Item',
-    sale_price: 100,
+    list_price: 100,
     cost: 60,
     supplier_tax_id: null,
     purchase_tax: null,

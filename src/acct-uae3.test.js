@@ -309,7 +309,7 @@ test('UAE-3: mixed lines (5%, zero-rated, exempt, out-of-scope), line discount, 
   assert.equal(textOf(paidMonetary, 'cbc:PayableAmount'), '1245.00');
 
   // Sales Order down payment & final invoice deduction.
-  const prod = create(paidDb, 'product', { name: 'Server Rack', type: 'service', price: 2000, taxes_id: [ctx.tax('5% DU')] });
+  const prod = create(paidDb, 'product', { name: 'Server Rack', type: 'service', list_price: 2000, taxes_id: [ctx.tax('5% DU')] });
   const orderLine = models['sale.order'].fields.order_line.onchange(
     { product_id: prod.id, name: 'Server Rack', qty: 1, price_unit: 2000, tax_ids: [ctx.tax('5% DU')] },
     'tax_ids',
