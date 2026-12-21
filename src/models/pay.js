@@ -12,7 +12,7 @@ import { conversionRate, rateAt, toCompany } from './currency.js';
 import { paymentCompanyAmount, settlementCompanyAmount } from './settlement.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
-import { isLegacyPaymentRelease, isPaymentMatched, noEntryPaymentChanged, noEntryPaymentError, unreconcile } from './bank.js';
+import { isLegacyPaymentRelease, isPaymentMatched, noEntryPaymentChanged, noEntryPaymentError, noEntryPaymentWriteError, unreconcile } from './bank.js';
 import { createDocumentPartialLinks, deactivateSettlementPartials, reconcileLedgerItems, unreconcilePartialReconcile } from './glReconcile.js';
 import { shouldBePaid } from './billcontrol.js';
 import { companyFilter, currentCompany, recipientBankCompanyError } from './company.js';
@@ -2427,6 +2427,8 @@ export const payModels = {
       if (isNoEntryPayment(before) && after.state === 'posted' && noEntryPaymentChanged(before, after) && isPaymentMatched(db, before)) {
         return 'A payment matched with the bank cannot be changed';
       }
+      const noEntryErr = noEntryPaymentWriteError(db, before, after);
+      if (noEntryErr) return noEntryErr;
       const lockErr = datedLockGuard([
         'name', 'amount', 'currency_id', 'date', 'state', 'partner_id', 'partner_bank_id',
         'partner_type', 'journal_id', 'payment_method_line_id', 'move_id', 'destination_move_id', 'destination_journal_id',

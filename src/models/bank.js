@@ -187,6 +187,17 @@ export function noEntryPaymentError(db, after, before = null) {
   return null;
 }
 
+/** What a payment without an entry may not carry, since it has no entry to book it. */
+const NO_ENTRY_BOOKING_FIELDS = ['withhold', 'withholding_line_ids', 'destination_account_id', 'destination_account_code', 'unapplied', 'outstanding_account_id'];
+
+/** noEntryPaymentError for ordinary ORM writes, which skip the sync invariant: run when a write makes or changes a payment without an entry. */
+export function noEntryPaymentWriteError(db, before, after) {
+  if (!isNoEntryPayment(after)) return null;
+  const changed = !isNoEntryPayment(before) || noEntryPaymentChanged(before, after)
+    || NO_ENTRY_BOOKING_FIELDS.some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null));
+  return changed ? noEntryPaymentError(db, after, before) : null;
+}
+
 /** Ids of the waiting payments (oldest first, optionally only `only`) that `value` of the document currency settles in full. */
 function noEntryCoverage(db, invoice, value, only = null) {
   const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));

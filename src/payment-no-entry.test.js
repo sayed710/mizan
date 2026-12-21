@@ -403,6 +403,23 @@ test('reports do not count a payment without entry as a ledger amount', () => {
   assert.notDeepEqual(agedBalance(db, 'receivable', '2026-03-01', 1), before.aged, 'the match closes the receivable');
 });
 
+test('direct writes cannot raise a waiting payment above the amount due or give it an account, under a lock date too', () => {
+  const base = enable(seed());
+  const inv = document(base);
+  const paid = pay(inv.db, inv.id, { amount: 600 });
+  const account = search(paid.db, 'account.account').find((a) => a.code === '101402');
+  assert.throws(() => write(paid.db, 'account.payment', paid.id, { amount: 5000 }), /cannot exceed the amount due/);
+  assert.throws(() => write(paid.db, 'account.payment', paid.id, { destination_account_id: account.id }), /cannot withhold, keep a credit or name an account/);
+  assert.equal(read(write(paid.db, 'account.payment', paid.id, { amount: 1000 }), 'account.payment', paid.id).amount, 1000, 'up to the amount due stays editable');
+  assert.equal(read(write(paid.db, 'account.payment', paid.id, { memo: 'note' }), 'account.payment', paid.id).memo, 'note');
+  const locked = write(paid.db, 'res.company', 1, { lock_date: '2026-01-31' });
+  assert.throws(() => write(locked, 'account.payment', paid.id, { destination_account_id: account.id }), /cannot withhold, keep a credit or name an account/);
+  const line = statementLine(paid.db, { amount: 600 });
+  const matched = reconcileWith(line.db, lineOf(line.db, line.id), inv.id);
+  assert.throws(() => write(matched, 'account.payment', paid.id, { destination_account_id: account.id }), /cannot withhold, keep a credit or name an account/);
+  assert.equal(read(matched, 'account.payment', paid.id).display_state, 'reconciled', 'posting and the bank match still go through the write guard');
+});
+
 // --- Sync: the server re-derives everything and never trusts the client -------------------------------------------
 
 test('sync accepts a genuine payment without entry and its bank match', () => {
