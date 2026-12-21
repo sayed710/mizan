@@ -1,5 +1,6 @@
 // Reordering rule inter-warehouse resupply resolution, ordering, and info-window options.
 import { read, search, write } from '../orm.js';
+import { categoryRouteIds, productRouteIds } from './product-routes.js';
 import { today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
 import { computeQtyToOrder, defaultRuleRoute } from './orderpoint-forecast.js';
@@ -18,16 +19,6 @@ export const isResupplyRouteFor = (db, route, warehouseId) => Boolean(
   && read(db, 'stock.warehouse', route.supplier_wh_id)?.active !== false,
 );
 
-const categoryRouteIds = (db, categoryId) => {
-  const ids = [];
-  const seen = new Set();
-  for (let c = categoryId ? read(db, 'product.category', categoryId) : null; c && !seen.has(c.id); c = c.parent_id ? read(db, 'product.category', c.parent_id) : null) {
-    seen.add(c.id);
-    if (c.route_id) ids.push(c.route_id);
-  }
-  return ids;
-};
-
 /** Resolve the active resupply route an orderpoint uses, keeping an empty `route_id` empty on the rule. */
 export function effectiveResupplyRoute(db, op, prod) {
   if (!op?.warehouse_id || op.route_id === 'buy' || op.route_id === 'manufacture') return null;
@@ -36,14 +27,12 @@ export function effectiveResupplyRoute(db, op, prod) {
     return isResupplyRouteFor(db, chosen, op.warehouse_id) ? chosen : null;
   }
   if (op.route_id && op.route_id !== 'resupply') return null;
-  if (prod?.route_id) {
-    const pr = read(db, 'stock.route', prod.route_id);
-    if (isResupplyRouteFor(db, pr, op.warehouse_id)) return pr;
+  // The product's routes, then its categories' (Odoo route_ids, total_route_ids): the first resupply route into the warehouse.
+  for (const id of [...productRouteIds(prod), ...categoryRouteIds(db, prod?.categ_id)]) {
+    const route = read(db, 'stock.route', id);
+    if (isResupplyRouteFor(db, route, op.warehouse_id)) return route;
   }
-  const firstCatRouteId = categoryRouteIds(db, prod?.categ_id)[0];
-  if (!firstCatRouteId) return null;
-  const cr = read(db, 'stock.route', firstCatRouteId);
-  return isResupplyRouteFor(db, cr, op.warehouse_id) ? cr : null;
+  return null;
 }
 
 /** Default rule route: empty when product/category has a resupply route for `r.warehouse_id`, else manufacture/buy. */
@@ -51,7 +40,7 @@ export function defaultOrderpointRoute(db, r, prod) {
   if (!prod) return r?.route_id ?? 'buy';
   if (effectiveResupplyRoute(db, { ...r, route_id: null }, prod)) return null;
   const bom = search(db, 'mrp.bom').find((b) => b.product_id === prod.id);
-  return defaultRuleRoute(prod, Boolean(bom));
+  return defaultRuleRoute(db, prod, Boolean(bom));
 }
 
 /** Validate `op.resupply_route_id` against warehouse ownership and active status on change. */
@@ -107,7 +96,7 @@ export function resupplyOptions(db, orderpoint, { at = today() } = {}) {
   const op = typeof orderpoint === 'number' ? read(db, 'stock.warehouse.orderpoint', orderpoint) : orderpoint;
   const prod = op?.product_id ? read(db, 'product', op.product_id) : null;
   if (!op || !prod || !op.warehouse_id) return [];
-  const routeIds = [...new Set([op.route_id === 'resupply' ? op.resupply_route_id : null, prod.route_id, ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
+  const routeIds = [...new Set([op.route_id === 'resupply' ? op.resupply_route_id : null, ...productRouteIds(prod), ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
   const toOrder = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
     ? Number(op.qty_to_order_manual)
     : computeQtyToOrder(db, op, at);

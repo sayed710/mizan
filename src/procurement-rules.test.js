@@ -4,7 +4,10 @@ import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { ensureWarehouseLocations, planTransferChains, resupplyTransfer } from './models/warehouse.js';
-import { routeRules } from './models/stock-rules.js';
+import { globalRoute, routeRules } from './models/stock-rules.js';
+import { migrate, MIGRATIONS } from './migrations.js';
+import { freeQty } from './models/picking.js';
+import { defaultRuleRoute } from './models/orderpoint-forecast.js';
 import { ruleChain } from './models/rule-steps.js';
 import { addDays, today } from './models/common.js';
 
@@ -127,4 +130,83 @@ test('a resupply follows its route rules: the supplier picks and ships to transi
   assert.deepEqual(made.map((p) => Boolean(p.move_orig_picking_id)), [false, true, true, true], 'one linked chain');
   // The receipt from transit is due a day before the need, and the supplier ships for that date.
   assert.deepEqual(made.map((p) => p.scheduled_date), Array(4).fill(addDays(today(), -1)));
+});
+
+const routeKeys = (db, ids) => (ids ?? []).map((id) => read(db, 'stock.route', id)).map((r) => r.global_route ?? r.name);
+
+test('product routes: the old supply selection and single route become route_ids, and the Replenish on Order route is restored', () => {
+  let db = seed();
+  assert.deepEqual(routeKeys(db, read(db, 'product', 4).route_ids), ['mto', 'buy'], 'seeded buy on order');
+  assert.deepEqual(routeKeys(db, read(db, 'product', 2).route_ids), ['mto', 'manufacture']);
+  db = write(db, 'stock.route', globalRoute(db, 1, 'mto').id, { active: false });
+  db = write(db, 'product', 3, { route: 'mto_make' });
+  assert.deepEqual(routeKeys(db, read(db, 'product', 3).route_ids), ['mto', 'manufacture']);
+  assert.equal(globalRoute(db, 1, 'mto').active, true, 'restored, as Odoo needs it active');
+  assert.equal('route' in read(db, 'product', 3), false, 'the old key is not stored');
+  const custom = create(db, 'stock.route', { name: 'Custom', product_selectable: true });
+  db = write(custom.db, 'product', 3, { route_id: custom.id });
+  assert.deepEqual(routeKeys(db, read(db, 'product', 3).route_ids), ['mto', 'manufacture', 'Custom']);
+  db = write(db, 'product', 3, { route: 'dropship' });
+  assert.deepEqual(routeKeys(db, read(db, 'product', 3).route_ids), ['Custom', 'dropship'], 'a new selection replaces the old supply routes');
+  db = write(db, 'product', 3, { route: 'stock', route_id: null });
+  assert.deepEqual(read(db, 'product', 3).route_ids, []);
+  const categ = create(db, 'product.category', { name: 'Routed', route_id: custom.id });
+  assert.deepEqual(read(categ.db, 'product.category', categ.id).route_ids, [custom.id]);
+  assert.equal('route_id' in read(categ.db, 'product.category', categ.id), false);
+  assert.deepEqual(models['product.category'].fields.total_route_ids.compute(read(categ.db, 'product.category', categ.id), categ.db), [custom.id]);
+});
+
+test('migration 117 moves product and category routes to route_ids, once', () => {
+  let db = seed();
+  const mto = globalRoute(db, 1, 'mto').id;
+  const buy = globalRoute(db, 1, 'buy').id;
+  const custom = create(db, 'stock.route', { name: 'Custom', product_selectable: true, product_categ_selectable: true });
+  db = custom.db;
+  const legacy = { ...db, schema_version: 116, records: { ...db.records,
+    'stock.route': db.records['stock.route'].map((r) => (r.id === mto ? { ...r, active: false } : r)),
+    product: db.records.product.map((p) => { const { route_ids: _ids, ...rest } = p; return p.id === 4 ? { ...rest, route: 'mto_buy', route_id: custom.id } : p.id === 5 ? { ...rest, route: 'stock' } : rest; }),
+    'product.category': db.records['product.category'].map((c, i) => { const { route_ids: _ids, ...rest } = c; return i === 0 ? { ...rest, route_id: custom.id } : rest; }) } };
+  const migrated = migrate(legacy);
+  assert.equal(migrated.schema_version, 117);
+  assert.deepEqual(read(migrated, 'product', 4).route_ids, [custom.id, mto, buy]);
+  assert.deepEqual(read(migrated, 'product', 5).route_ids, []);
+  assert.equal(read(migrated, 'stock.route', mto).active, true);
+  assert.deepEqual(migrated.records['product.category'][0].route_ids, [custom.id]);
+  assert.ok(migrated.records.product.every((p) => !('route' in p) && !('route_id' in p)));
+  assert.deepEqual(MIGRATIONS.find((m) => m.version === 117).up(migrated), migrated, 'running it again changes nothing');
+});
+
+test('sale lines are supplied as the rules say: Replenish on Order with Buy or Manufacture, Dropship, a sale line route, take from stock else order', () => {
+  let db = seed();
+  const mto = globalRoute(db, 1, 'mto').id;
+  db = write(db, 'product', 8, { vendor_id: 2, route_ids: [mto] });
+  // Replenish on Order alone: the warehouse Buy route serves a product with a vendor (Odoo _filter_warehouse_routes).
+  let sale = confirmSale(db, [{ product_id: 8, qty: 4, price_unit: 5, tax: 0 }]);
+  assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy');
+  assert.equal(search(sale.db, 'purchase.order').find((p) => p.sale_id === sale.id).order_line[0].qty, 4);
+  // A category's routes count as the product's.
+  const categ = create(db, 'product.category', { name: 'On order', route_ids: [mto] });
+  db = write(categ.db, 'product', 9, { categ_id: categ.id, vendor_id: 2, route_ids: [] });
+  sale = confirmSale(db, [{ product_id: 9, qty: 1, price_unit: 5, tax: 0 }]);
+  assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy');
+  // The Dropship route chosen on the sale line comes first.
+  sale = confirmSale(db, [{ product_id: 8, qty: 2, price_unit: 5, tax: 0, route_id: globalRoute(db, 1, 'dropship').id }]);
+  assert.equal(search(sale.db, 'purchase.order').find((p) => p.sale_id === sale.id).dropship_partner_id, 1);
+  // Take From Stock, if unavailable, Trigger Another Rule.
+  const wh = mainWh(db);
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'mts_else_mto' });
+  db = write(db, 'product', 7, { vendor_id: 2, route_ids: [mto] });
+  const free = freeQty(db, 7);
+  assert.ok(free > 1);
+  sale = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }]);
+  assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'stock', 'enough in stock');
+  sale = confirmSale(db, [{ product_id: 7, qty: free + 5, price_unit: 5, tax: 0 }]);
+  assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy', 'not enough: bought on order');
+});
+
+test('a new reordering rule manufactures or buys as the product routes say', () => {
+  const db = seed();
+  assert.equal(defaultRuleRoute(db, read(db, 'product', 2), true), 'manufacture');
+  assert.equal(defaultRuleRoute(db, read(db, 'product', 4), true), 'buy', 'Buy on the product wins over its bill of materials');
+  assert.equal(defaultRuleRoute(db, { ...read(db, 'product', 4), route_ids: [] }, true), 'manufacture');
 });

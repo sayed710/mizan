@@ -79,7 +79,8 @@ test('the MTO, Buy and Manufacture rules follow the warehouse steps and its resu
   let db = seed();
   const wh = () => mainWh(db);
   const rule = (field) => read(db, 'stock.rule', wh()[field]);
-  assert.equal(globalRoute(db, 1, 'mto').active, false, 'Replenish on Order is archived until used, as in Odoo');
+  // Archived until used, as in Odoo: the seeded products that buy or manufacture on order use it.
+  assert.equal(globalRoute(db, 1, 'mto').active, true, 'restored for the products that use it');
   assert.deepEqual([rule('mto_pull_id').action, rule('mto_pull_id').procure_method, locName(db, rule('mto_pull_id').location_src_id), locName(db, rule('mto_pull_id').location_dest_id), typeName(db, rule('mto_pull_id').picking_type_id)],
     ['pull', 'make_to_order', 'WH/Stock', 'Customers', 'Delivery Orders']);
   assert.deepEqual([rule('buy_pull_id').action, rule('buy_pull_id').name, locName(db, rule('buy_pull_id').location_dest_id), typeName(db, rule('buy_pull_id').picking_type_id), rule('buy_pull_id').propagate_cancel],
@@ -199,30 +200,35 @@ test('rule guards, onchanges, menus and forms follow Odoo', () => {
 
 test('a route without supply rules supplies as its stock rules say, and the generated routes keep stock flows', () => {
   let db = seed();
-  const lamp = read(db, 'product', 4);
-  const desk = read(db, 'product', 2);
+  const lamp = { ...read(db, 'product', 4), route_ids: [] };
+  const desk = { ...read(db, 'product', 2), route_ids: [] };
   const wh = mainWh(db);
   const drop = globalRoute(db, 1, 'dropship').id;
   const mto = globalRoute(db, 1, 'mto').id;
-  assert.equal(routeAction(db, { ...lamp, route_id: drop }), 'dropship');
-  assert.equal(routeAction(db, { ...lamp, route_id: globalRoute(db, 1, 'buy').id }), 'mto_buy');
-  assert.equal(routeAction(db, { ...desk, route_id: globalRoute(db, 1, 'manufacture').id }), 'mto_make');
-  assert.equal(routeAction(db, { ...lamp, route_id: wh.delivery_route_id }), 'stock');
+  assert.equal(routeAction(db, { ...lamp, route_ids: [drop] }), 'dropship');
+  // Odoo: Buy or Manufacture alone replenish the stock; without Replenish on Order the sale is delivered from stock.
+  assert.equal(routeAction(db, { ...lamp, route_ids: [globalRoute(db, 1, 'buy').id] }), 'stock');
+  assert.equal(routeAction(db, { ...desk, route_ids: [globalRoute(db, 1, 'manufacture').id] }), 'stock');
+  assert.equal(routeAction(db, { ...lamp, route_ids: [mto, globalRoute(db, 1, 'buy').id] }), 'mto_buy');
+  assert.equal(routeAction(db, { ...desk, route_ids: [mto, globalRoute(db, 1, 'manufacture').id] }), 'mto_make');
+  assert.equal(routeAction(db, { ...lamp, route_ids: [wh.delivery_route_id] }), 'stock');
   // MTO alone is served as Odoo's warehouse routes would: Manufacture (sequence 5) with a BoM, else Buy with a vendor.
-  db = write(db, 'stock.route', mto, { active: true });
-  assert.equal(routeAction(db, { ...desk, route_id: mto }), 'mto_make');
-  assert.equal(routeAction(db, { ...lamp, route_id: mto }), 'mto_buy');
-  assert.throws(() => routeAction(db, { ...read(db, 'product', 1), vendor_id: null, route_id: mto }), /no applicable rule/);
-  // A route with neither supply rules nor stock rules still has nothing to apply.
+  assert.equal(routeAction(db, { ...desk, route_ids: [mto] }), 'mto_make');
+  assert.equal(routeAction(db, { ...lamp, route_ids: [mto] }), 'mto_buy');
+  assert.throws(() => routeAction(db, { ...read(db, 'product', 1), vendor_id: null, route_ids: [mto] }), /no applicable rule/);
+  // An archived Replenish on Order route is not searched (Odoo): the line is delivered from stock.
+  assert.equal(routeAction(write(db, 'stock.route', mto, { active: false }), { ...lamp, route_ids: [mto] }), 'stock');
+  // A route with neither supply rules nor stock rules gives no rule: the search goes on to the warehouse routes.
   let empty;
   ({ db, id: empty } = create(db, 'stock.route', { name: 'Empty' }));
-  assert.throws(() => routeAction(db, { ...lamp, route_id: empty }), /no applicable rule/);
+  assert.equal(routeAction(db, { ...lamp, route_ids: [empty] }), 'stock');
+  assert.equal(routeAction(db, lamp, { route_id: empty }), 'stock');
   // Routes created with supply lines (the old rule_ids) keep them.
   let legacy;
   ({ db, id: legacy } = create(db, 'stock.route', { name: 'Legacy buy', rule_ids: [{ sequence: 10, action: 'mto_buy' }] }));
   assert.deepEqual(read(db, 'stock.route', legacy).supply_rule_ids.map((l) => l.action), ['mto_buy']);
   assert.deepEqual(read(db, 'stock.route', legacy).rule_ids, []);
-  assert.equal(routeAction(db, { ...lamp, route_id: legacy }), 'mto_buy');
+  assert.equal(routeAction(db, { ...lamp, route_ids: [legacy] }), 'mto_buy');
   // A sale line on the Dropship route creates the vendor-to-customer purchase.
   let sale;
   ({ db, id: sale } = create(db, 'sale.order', { partner_id: 6, order_line: [{ product_id: 4, qty: 2, price_unit: 35, tax: 0, route_id: drop }] }));
@@ -272,7 +278,7 @@ function legacyDatabase() {
 test('migration 116 generates rules for existing warehouses and keeps old route supply lines', () => {
   const legacy = legacyDatabase();
   const db = migrate(legacy);
-  assert.equal(db.schema_version, 116);
+  assert.equal(db.schema_version, 117);
   const wh = mainWh(db);
   assert.equal(read(db, 'stock.route', wh.reception_route_id).name, 'Main Warehouse: Receive in 3 steps (input + quality + stock)');
   assert.equal(shape(db, wh.delivery_route_id).length, 3);

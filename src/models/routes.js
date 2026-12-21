@@ -6,54 +6,57 @@ import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
-import { doneQty } from './picking.js';
+import { doneQty, freeQty } from './picking.js';
+import { getRule } from './stock-rule-search.js';
+import { mainWarehouse } from './stock-location.js';
+import { categoryRouteIds, customerLocationId, productRouteIds, productSupplyKind, ruleSupply } from './product-routes.js';
 export { applyLandedCost } from './landed-costs.js';
 
-/** Select a route by sale line, package, product, then nearest product category. */
-export function routeAction(db, product, line = {}) {
-  if (['stock', 'mto_buy', 'mto_make', 'dropship'].includes(line.procurement_route)) return line.procurement_route;
-  const pkg = line.package_id && read(db, 'stock.quant.package', line.package_id);
-  if (line.package_id && !pkg) throw new Error('Select an existing package');
-  let category = read(db, 'product.category', product.categ_id);
-  const seen = new Set();
-  let categoryRoute;
-  while (category && !seen.has(category.id)) {
-    seen.add(category.id);
-    if (category.route_id) { categoryRoute = category.route_id; break; }
-    category = read(db, 'product.category', category.parent_id);
-  }
-  const id = line.route_id || pkg?.route_id || product.route_id || categoryRoute;
-  if (!id) return product.route || 'stock';
-  const route = read(db, 'stock.route', id);
-  if (!route || route.active === false) throw new Error('Select an active route');
-  if (!(route.supply_rule_ids ?? []).length) return ruleAction(db, product, route);
+const SUPPLY_ACTIONS = ['stock', 'mto_buy', 'mto_make', 'dropship'];
+
+/** A Mizan supply line (route.supply_rule_ids) of `route` that applies to the product and package. */
+function supplyLineAction(db, product, route, line) {
   const categoryIds = new Set();
   for (let c = read(db, 'product.category', product.categ_id); c && !categoryIds.has(c.id); c = read(db, 'product.category', c.parent_id)) categoryIds.add(c.id);
   const rule = [...(route.supply_rule_ids ?? [])].filter((r) => (!r.product_id || r.product_id === product.id) && (!r.categ_id || categoryIds.has(r.categ_id)) && (!r.package_id || r.package_id === line.package_id)).sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10))[0];
-  if (!rule || !['stock', 'mto_buy', 'mto_make', 'dropship'].includes(rule.action)) throw new Error('The selected route has no applicable rule');
+  if (!rule || !SUPPLY_ACTIONS.includes(rule.action)) throw new Error('The selected route has no applicable rule');
   return rule.action;
 }
 
 /**
- * The supply a route without supply rules gives, read from its stock.rule records: a Buy rule to a customer location
- * dropships, a Buy or Manufacture rule buys or manufactures on order, and a make-to-order pull (the MTO route) is served
- * like Odoo's warehouse routes would serve it: Manufacture (sequence 5) when the product has a bill of materials, else
- * Buy (sequence 10) when it has a vendor. Any other route with rules (receipt, delivery, resupply) serves from stock.
+ * How a sale line is supplied, as the rules say (Odoo sale_stock _action_launch_stock_rule, then stock.rule run): the
+ * rule found for the need in the customer location (the line's route, its package's route, the product's and its
+ * categories' routes, then the warehouse's routes; product-routes.js ruleSupply) dropships, buys or manufactures, or
+ * takes from stock. A route holding Mizan supply lines (supply_rule_ids, rules by product, category or package with
+ * no Odoo equivalent) decides by those lines when it is the first route set on the line, package, product or category.
+ * `ctx`: { company_id, warehouse_id }. Returns { action, rule } (rule: the buy or manufacture rule, if any).
  */
-function ruleAction(db, product, route) {
-  const rules = (db.records['stock.rule'] ?? []).filter((r) => r.route_id === route.id && r.active !== false);
-  if (!rules.length) throw new Error('The selected route has no applicable rule');
-  const usage = (id) => read(db, 'stock.location', id)?.usage;
-  if (rules.some((r) => r.action === 'buy' && usage(r.location_dest_id) === 'customer')) return 'dropship';
-  if (rules.some((r) => r.action === 'buy')) return 'mto_buy';
-  if (rules.some((r) => r.action === 'manufacture')) return 'mto_make';
-  if (rules.some((r) => ['pull', 'pull_push'].includes(r.action) && r.procure_method === 'make_to_order' && usage(r.location_dest_id) === 'customer')) {
-    if (search(db, 'mrp.bom').some((b) => b.product_id === product.id)) return 'mto_make';
-    if (product.vendor_id) return 'mto_buy';
-    throw new Error('The selected route has no applicable rule');
+export function routeSupply(db, product, line = {}, ctx = {}) {
+  if (SUPPLY_ACTIONS.includes(line.procurement_route)) return { action: line.procurement_route, rule: null };
+  const pkg = line.package_id && read(db, 'stock.quant.package', line.package_id);
+  if (line.package_id && !pkg) throw new Error('Select an existing package');
+  for (const id of [line.route_id, pkg?.route_id].filter(Boolean)) {
+    const route = read(db, 'stock.route', id);
+    if (!route || route.active === false) throw new Error('Select an active route');
   }
-  return 'stock';
+  const own = productRouteIds(product).filter((id) => !read(db, 'stock.route', id)?.global_route);
+  const first = [line.route_id, pkg?.route_id, ...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id)).find((r) => r && r.active !== false);
+  if (first && (first.supply_rule_ids ?? []).length) return { action: supplyLineAction(db, product, first, line), rule: null };
+  const company = ctx.company_id ?? product.company_id ?? 1;
+  const customers = customerLocationId(db, company);
+  if (!customers) return { action: productSupplyKind(db, product), rule: null };
+  // Odoo: the order's warehouse (its company's default one when the order names none, as its delivery takes).
+  const warehouseId = ctx.warehouse_id ?? mainWarehouse(db, company)?.id ?? null;
+  const values = { route_ids: line.route_id ? [line.route_id] : [], package_route_ids: pkg?.route_id ? [pkg.route_id] : [], warehouse_id: warehouseId, company_id: company, qty: Number(line.qty) || 0, product };
+  const rule = getRule(db, product.id, customers, values);
+  // A database whose warehouses have no rules yet supplies as the product's own routes say.
+  if (!rule) return { action: productSupplyKind(db, product), rule: null };
+  // Take From Stock, if unavailable, Trigger Another Rule: what is free in the stock location (picking.js freeQty).
+  return ruleSupply(db, product.id, rule, values, () => freeQty(db, product.id));
 }
+
+/** The supply action of a sale line (routeSupply): stock, mto_buy, mto_make or dropship. */
+export const routeAction = (db, product, line = {}, ctx = {}) => routeSupply(db, product, line, ctx).action;
 
 /**
  * On sale confirmation, apply each product's route:
@@ -70,7 +73,7 @@ export function procure(db, order) {
   for (const [lineIndex, line] of (order.order_line ?? []).entries()) {
     const p = read(next, 'product', line.product_id);
     if (!p || p.type !== 'goods') { stockLines.push(line); continue; }
-    const route = routeAction(next, p, line);
+    const route = routeAction(next, p, line, { company_id: order.company_id, warehouse_id: order.warehouse_id });
     const demand = Number(line.qty) || 0;
     const stockUnit = p.uom_id ?? uomForLegacy(next, p.uom || 'unit')?.id;
     const purchasePrice = line.uom_id && stockUnit ? convertPrice(next, Number(p.cost) || 0, stockUnit, line.uom_id) : Number(p.cost) || 0;

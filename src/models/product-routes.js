@@ -1,0 +1,118 @@
+// Product and category routes (Odoo 20 product.template route_ids, product.category route_ids / total_route_ids) and
+// the supply a sale line gets from the rules (Odoo sale_stock _action_launch_stock_rule then stock.rule run): what
+// the customer location's rule does, and for a make-to-order rule what the rule at its source does.
+// Kept light (orm, locations and the rule search only) so the product and sale models can use it.
+import { create, read, write } from '../orm.js';
+import { GLOBAL_ROUTES, categoryRouteIds, getRule, productRouteIds } from './stock-rule-search.js';
+
+export { categoryRouteIds, productRouteIds };
+import { externalLocationId } from './stock-location.js';
+
+/** The supply a product's old route selection gave, and the global routes (stock-rules.js GLOBAL_ROUTES) that give it now. */
+export const LEGACY_SUPPLY_ROUTES = { stock: [], mto_buy: ['mto', 'buy'], mto_make: ['mto', 'manufacture'], dropship: ['dropship'] };
+const GLOBAL_KEYS = ['mto', 'buy', 'manufacture', 'dropship'];
+
+const allRoutes = (db) => db.records?.['stock.route'] ?? [];
+const routeById = (db, id) => allRoutes(db).find((r) => r.id === id) ?? null;
+
+/** The global routes of `key` for the companies a product belongs to (a shared product: every company's). */
+function globalRouteIds(db, key, company) {
+  return allRoutes(db).filter((r) => r.global_route === key && (company == null || (r.company_id ?? 1) === company)).map((r) => r.id);
+}
+
+/**
+ * The company's global route of `key`, created as Odoo ships it when the company has none yet (its warehouses add
+ * their rules to it; stock-rules.js ensureWarehouseRoutes finds it there).
+ */
+function ensureGlobalRoute(db, company, key) {
+  if (allRoutes(db).some((r) => r.global_route === key && (r.company_id ?? 1) === company)) return db;
+  return create(db, 'stock.route', { ...GLOBAL_ROUTES[key], global_route: key, company_id: company, warehouse_ids: [], supply_rule_ids: [] }).db;
+}
+
+/**
+ * Product routes for the old `route` selection and `route_id` (the migration and clients older than route_ids):
+ * the global routes that supply as the selection did (Replenish on Order with Buy or Manufacture, or Dropship) for
+ * the product's company (every company for a shared product), and the old single route. The other routes the product
+ * holds are kept, except the old global ones a new selection replaces. Archived Replenish on Order routes this needs
+ * are restored, as Odoo's MTO route must be active to be used. Returns { db, ids }.
+ */
+export function legacyRouteIds(db, { route, route_id: routeId, company = null, current = [] } = {}) {
+  let next = db;
+  const replaced = route !== undefined ? new Set(GLOBAL_KEYS.flatMap((key) => globalRouteIds(next, key, null))) : new Set();
+  const singles = routeId !== undefined ? new Set(current.filter((id) => !routeById(next, id)?.global_route)) : new Set();
+  const ids = current.filter((id) => !replaced.has(id) && !singles.has(id));
+  const add = (id) => { if (id && !ids.includes(id)) ids.push(id); };
+  if (routeId) add(routeId);
+  const companies = company != null ? [company] : (next.records?.['res.company'] ?? [{ id: 1 }]).map((c) => c.id);
+  for (const key of LEGACY_SUPPLY_ROUTES[route] ?? []) {
+    for (const c of companies) next = ensureGlobalRoute(next, c, key);
+    for (const id of globalRouteIds(next, key, company)) {
+      add(id);
+      if (routeById(next, id)?.active === false) next = write(next, 'stock.route', id, { active: true });
+    }
+  }
+  return { db: next, ids };
+}
+
+/** A product's supply as the old selection named it, read from its own routes (for code that still asks that). */
+export function productSupplyKind(db, product) {
+  const keys = new Set(productRouteIds(product).map((id) => routeById(db, id)).filter((r) => r && r.active !== false).map((r) => r.global_route));
+  if (keys.has('dropship')) return 'dropship';
+  if (!keys.has('mto')) return 'stock';
+  if (keys.has('manufacture')) return 'mto_make';
+  if (keys.has('buy')) return 'mto_buy';
+  return (db.records['mrp.bom'] ?? []).some((b) => b.product_id === product.id && b.active !== false) ? 'mto_make' : 'mto_buy';
+}
+
+const usage = (db, id) => read(db, 'stock.location', id)?.usage;
+
+/**
+ * What a rule found for a sale line's need supplies (Odoo stock.rule run): a buy rule to the customer dropships, a
+ * buy or manufacture rule buys or manufactures, and a make-to-order pull serves the line from what the rule at its
+ * source gives (Take From Stock, if unavailable, Trigger Another Rule: from stock while `available(src)` covers the
+ * line). Returns { action: stock | mto_buy | mto_make | dropship, rule (the buy or manufacture rule, if any) }.
+ */
+export function ruleSupply(db, productId, rule, values = {}, available = () => 0) {
+  if (!rule) return { action: 'stock', rule: null };
+  if (rule.action === 'buy') return { action: usage(db, rule.location_dest_id) === 'customer' ? 'dropship' : 'mto_buy', rule };
+  if (rule.action === 'manufacture') return { action: 'mto_make', rule };
+  if (!['pull', 'pull_push'].includes(rule.action) || rule.procure_method === 'make_to_stock') return { action: 'stock', rule: null };
+  if (rule.procure_method === 'mts_else_mto' && available(rule.location_src_id) >= Number(values.qty ?? 0)) return { action: 'stock', rule: null };
+  const source = getRule(db, productId, rule.location_src_id, { ...values, warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? null });
+  if (source && ['buy', 'manufacture'].includes(source.action)) return { action: source.action === 'buy' ? 'mto_buy' : 'mto_make', rule: source };
+  // Mizan does not chain a make-to-order need through another warehouse yet: such a line is served from stock.
+  if (source) return { action: 'stock', rule: null };
+  throw new Error('The selected route has no applicable rule');
+}
+
+/** The customer location a sale line's need is in. */
+export const customerLocationId = (db, company) => externalLocationId(db, 'customer', company) ?? null;
+
+/**
+ * Migration to product and category route_ids: a product's old `route` selection and single `route_id` become its
+ * routes (legacyRouteIds), a category's single `route_id` its routes; the old keys are dropped. Idempotent.
+ */
+export function migrateProductRoutes(db) {
+  let next = db;
+  const products = next.records?.product ?? [];
+  if (products.some((p) => 'route' in p || 'route_id' in p)) {
+    const rows = products.map((p) => {
+      if (!('route' in p || 'route_id' in p)) return p;
+      const { route, route_id: routeId, ...rest } = p;
+      const res = legacyRouteIds(next, { route: route ?? undefined, route_id: routeId ?? null, company: p.company_id ?? null, current: Array.isArray(rest.route_ids) ? rest.route_ids : [] });
+      next = res.db;
+      return { ...rest, route_ids: res.ids };
+    });
+    next = { ...next, records: { ...next.records, product: rows } };
+  }
+  const categories = next.records?.['product.category'] ?? [];
+  if (categories.some((c) => 'route_id' in c)) {
+    next = { ...next, records: { ...next.records, 'product.category': categories.map((c) => {
+      if (!('route_id' in c)) return c;
+      const { route_id: routeId, ...rest } = c;
+      const ids = Array.isArray(rest.route_ids) ? rest.route_ids : [];
+      return { ...rest, route_ids: routeId && !ids.includes(routeId) ? [...ids, routeId] : ids };
+    }) } };
+  }
+  return next;
+}

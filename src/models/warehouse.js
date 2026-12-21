@@ -12,6 +12,7 @@ import { resupplyChain, resupplyWarehouseError, syncWarehouseResupplyRoutes } fr
 import { applyPackageReservation, clearTransferPlannedLinks } from './package-ops.js';
 import { splitNextSteps, splitStepMoves } from './picking-corrections.js';
 import { receiptChain, ruleChain } from './rule-steps.js';
+import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
 
 export { mainWarehouse };
@@ -210,8 +211,8 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
   const moves = goods
     .map((l) => {
       const product = read(db, 'product', l.product_id);
-      const route = type === 'outgoing' && order ? routeAction(db, product, l) : 'stock';
-      return { product_id: l.product_id, qty: lineToStockQty(db, l, product), ...(route !== 'stock' || (product.route && product.route !== 'stock') ? { procurement_route: route } : {}), ...lineOf(l),
+      const route = type === 'outgoing' && order ? routeAction(db, product, l, { company_id: order.company_id, warehouse_id: order.warehouse_id }) : 'stock';
+      return { product_id: l.product_id, qty: lineToStockQty(db, l, product), ...(route !== 'stock' || productSupplyKind(db, product) !== 'stock' ? { procurement_route: route } : {}), ...lineOf(l),
         // A purchase move keeps its line's expected arrival (Odoo's move date), so a backorder is scheduled on its own lines.
         ...(link?.purchase_id && l.date_planned ? { date: l.date_planned } : {}) };
     });

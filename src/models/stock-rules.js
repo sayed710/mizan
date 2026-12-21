@@ -11,9 +11,9 @@ import { pickingTypeModels } from './picking-type.js';
 import { externalLocationId, transitLocationId } from './stock-location.js';
 import { ensureTransitLocation } from './resupply.js';
 import { t } from '../i18n.js';
-import { routeRules } from './stock-rule-search.js';
+import { GLOBAL_ROUTES, routeRules } from './stock-rule-search.js';
 
-export { getPushRule, getRule, locationChildOf, routeRules, searchRule } from './stock-rule-search.js';
+export { GLOBAL_ROUTES, getPushRule, getRule, locationChildOf, routeRules, searchRule } from './stock-rule-search.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
 
@@ -32,13 +32,6 @@ export const ROUTE_NAMES = {
   pick_pack_ship: 'Deliver in 3 steps (pick + pack + ship)',
 };
 
-/** The company-wide routes Odoo ships as data records, one set per company here (routes carry a company in Mizan). */
-export const GLOBAL_ROUTES = {
-  mto: { name: 'Replenish on Order (MTO)', sequence: 5, active: false, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: false },
-  buy: { name: 'Buy', sequence: 10, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
-  manufacture: { name: 'Manufacture', sequence: 5, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
-  dropship: { name: 'Dropship', sequence: 20, active: true, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: true },
-};
 
 const allRules = (db) => db.records['stock.rule'] ?? [];
 const allRoutes = (db) => db.records['stock.route'] ?? [];
@@ -246,8 +239,11 @@ export function ensureWarehouseRoutes(db, warehouseId) {
     const rule = wh[field] && allRules(next).find((r) => r.id === wh[field]);
     const update = on ? data.update : { ...data.update, active: false };
     if (rule) {
+      // The locations are written with any change: a new operation type alone would take its own default locations
+      // (the rule's picking type onchange), moving the MTO rule of a multi-step delivery off the customer location.
       const diff = changes(rule, update);
-      if (Object.keys(diff).length && complete({ ...rule, ...diff })) next = write(next, 'stock.rule', rule.id, diff);
+      const locations = Object.fromEntries(['location_src_id', 'location_dest_id'].filter((k) => k in update).map((k) => [k, update[k]]));
+      if (Object.keys(diff).length && complete({ ...rule, ...diff })) next = write(next, 'stock.rule', rule.id, { ...diff, ...locations });
     } else if (complete({ ...data.create, ...update })) {
       const res = create(next, 'stock.rule', { ...data.create, ...update, warehouse_id: wh.id });
       next = res.db;

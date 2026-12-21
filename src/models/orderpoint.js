@@ -99,7 +99,7 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     const resupplyRoute = effectiveResupplyRoute(next, op, prod);
     if (resupplyRoute || op.route_id === 'resupply') {
       next = resupplyOrderpoint(next, op, resupplyRoute, qty, at);
-    } else if (orderpointRoute(op, prod) === 'manufacture') {
+    } else if (orderpointRoute(db, op, prod) === 'manufacture') {
       next = manufactureOrderpoint(next, op, prod, qty).db;
     } else {
       const bought = buyOrderpoint(next, op, prod, qty, at);
@@ -176,7 +176,7 @@ export function syncProductOrderpoint(db, prod) {
   );
 
   const bom = search(next, 'mrp.bom').find((b) => b.product_id === prod.id);
-  const route = defaultRuleRoute(prod, Boolean(bom));
+  const route = defaultRuleRoute(db, prod, Boolean(bom));
 
   if (!existing) {
     const seq = (next.seq?.['stock.warehouse.orderpoint'] ?? 0) + 1;

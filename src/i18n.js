@@ -2277,7 +2277,7 @@ const ar = {
   'Pay to the order of': 'ادفعوا لأمر', Memo: 'البيان',
   'Digitize Document': 'رقمنة المستند', 'This needs the server with AI enabled': 'يتطلب الخادم مع تفعيل الذكاء الاصطناعي',
   'Split Method': 'طريقة التوزيع', 'By Quantity': 'حسب الكمية', Equal: 'بالتساوي', 'By Value': 'حسب القيمة', 'By Weight': 'حسب الوزن', 'By Volume': 'حسب الحجم', Volume: 'الحجم',
-  Routes: 'المسارات', Package: 'الطرد', 'Create Landed Costs': 'إنشاء تكاليف إضافية', Valuation: 'التقييم', 'Stock Valuation': 'تقييم المخزون', 'Unit Cost': 'تكلفة الوحدة', 'Total Value': 'القيمة الإجمالية',
+  Routes: 'المسارات', 'Total routes': 'كل المسارات', Package: 'الطرد', 'Create Landed Costs': 'إنشاء تكاليف إضافية', Valuation: 'التقييم', 'Stock Valuation': 'تقييم المخزون', 'Unit Cost': 'تكلفة الوحدة', 'Total Value': 'القيمة الإجمالية',
   'Helpdesk Teams': 'فرق الدعم', 'Helpdesk Team': 'فريق الدعم', 'Email Alias': 'البريد المستعار', Assignment: 'التوزيع', Manual: 'يدوي',
   'Balanced workload': 'توزيع متوازن', Randomly: 'عشوائي', 'SLA Policies': 'سياسات مستوى الخدمة', 'SLA Policy': 'سياسة مستوى الخدمة', 'Minimum Priority': 'أدنى أولوية',
   'Days to Solve': 'أيام الحل', 'SLA Deadline': 'موعد مستوى الخدمة', 'SLA Status': 'حالة مستوى الخدمة', 'On Track': 'في الموعد', Failed: 'متأخر',

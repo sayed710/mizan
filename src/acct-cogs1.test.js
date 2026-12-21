@@ -37,7 +37,7 @@ function fixture() {
 test('migration 105 sets the flag by category company and preserves existing values', () => {
   const db = { schema_version: 104, records: { 'res.company': [{ id: 1, account_stock_output_id: 11 }, { id: 2, account_stock_output_id: 12 }, { id: 3, anglo_saxon_accounting: false }], 'product.category': [{ company_id: 1, property_stock_account_output_categ_id: 9 }, { company_id: 3, property_stock_account_output_categ_id: 10 }], 'account.account': [9, 10, 11, 12].map((id) => ({ id, reconcile: false })) } };
   const result = migrate(db);
-  assert.equal(result.schema_version, 116);
+  assert.equal(result.schema_version, 117);
   assert.deepEqual(result.records['res.company'].map((company) => company.anglo_saxon_accounting), [true, false, false]);
   assert.deepEqual(result.records['account.account'].map((account) => account.reconcile), [true, false, true, false]);
   assert.equal(models['res.company'].fields.anglo_saxon_accounting.label, 'Use Anglo-Saxon accounting');

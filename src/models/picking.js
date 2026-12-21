@@ -1,5 +1,6 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { queuedDeliveryMail } from './delivery-mail.js';
+import { productSupplyKind } from './product-routes.js';
 import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
@@ -147,7 +148,7 @@ function procurementAvailable(db, picking, line) {
   const order = read(db, 'sale.order', picking.sale_id);
   const saleLine = order?.order_line?.[line.so_line];
   const product = read(db, 'product', line.product_id);
-  const route = line.procurement_route ?? product?.route;
+  const route = line.procurement_route ?? (product ? productSupplyKind(db, product) : undefined);
   if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
   const supplied = route === 'mto_buy'
     ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])

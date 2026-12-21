@@ -3,6 +3,14 @@
 import { read } from '../orm.js';
 import { locationWarehouseId } from './stock-location.js';
 
+/** The company-wide routes Odoo ships as data records, one set per company here (routes carry a company in Mizan). */
+export const GLOBAL_ROUTES = {
+  mto: { name: 'Replenish on Order (MTO)', sequence: 5, active: false, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: false },
+  buy: { name: 'Buy', sequence: 10, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
+  manufacture: { name: 'Manufacture', sequence: 5, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
+  dropship: { name: 'Dropship', sequence: 20, active: true, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: true },
+};
+
 const allRules = (db) => db.records['stock.rule'] ?? [];
 const allRoutes = (db) => db.records['stock.route'] ?? [];
 
@@ -19,13 +27,18 @@ function locationChain(db, locationId) {
   return chain;
 }
 
-/** A category's routes and its parents' routes (Odoo total_route_ids). Mizan keeps one route per category. */
-function categoryRoutes(db, categId) {
+/** A product's own routes (Odoo route_ids). */
+export const productRouteIds = (product) => (Array.isArray(product?.route_ids) ? product.route_ids : []);
+
+/** A category's routes and its parents' routes, nearest first (Odoo total_route_ids). */
+export function categoryRouteIds(db, categId) {
   const ids = [];
   const seen = new Set();
-  for (let c = categId && read(db, 'product.category', categId); c && !seen.has(c.id); c = c.parent_id && read(db, 'product.category', c.parent_id)) {
+  // Stored records, not read(): the category's own total_route_ids is computed from this.
+  const category = (id) => (id ? (db.records['product.category'] ?? []).find((c) => c.id === id) : null);
+  for (let c = category(categId); c && !seen.has(c.id); c = category(c.parent_id)) {
     seen.add(c.id);
-    if (c.route_id && !ids.includes(c.route_id)) ids.push(c.route_id);
+    for (const id of Array.isArray(c.route_ids) ? c.route_ids : []) if (!ids.includes(id)) ids.push(id);
   }
   return ids;
 }
@@ -48,11 +61,12 @@ function warehouseRouteServes(db, product, route, company) {
  * explicit routes (`values.route_ids`, e.g. the sale line's route) with the company's warehouse-less Buy routes, the
  * package's route, the product's and its categories' routes, then the warehouse's routes. Inside a group, explicit
  * routes come first, then the product's own, then route sequence; a rule of the warehouse beats one without a
- * warehouse. `values`: { route_ids, package_route_ids, warehouse_id, company_id, accept } (`accept`, a Mizan addition:
- * only rules it accepts are searched). Returns the rule or null.
+ * warehouse. `values`: { route_ids, package_route_ids, warehouse_id, company_id, accept, product } (Mizan additions:
+ * `accept` keeps only the rules it accepts, `product` is the product record to read routes from, e.g. one being
+ * edited). Returns the rule or null.
  */
 export function getRule(db, productId, locationId, values = {}) {
-  const product = read(db, 'product', productId);
+  const product = values.product?.id === productId ? values.product : read(db, 'product', productId);
   if (!product || !locationId) return null;
   const chain = locationChain(db, locationId);
   const company = values.company_id ?? read(db, 'stock.location', locationId)?.company_id ?? 1;
@@ -67,8 +81,8 @@ export function getRule(db, productId, locationId, values = {}) {
   const companyWarehouses = new Set((db.records['stock.warehouse'] ?? []).filter((w) => (w.company_id ?? 1) === company).map((w) => w.id));
   const noWarehouse = allRoutes(db).filter((r) => activeRoute(r.id) && r.warehouse_selectable && routeRules(db, r.id).some((x) => x.action === 'buy')
     && !(r.warehouse_ids ?? []).some((id) => companyWarehouses.has(id))).map((r) => r.id);
-  const own = product.route_id ? [product.route_id] : [];
-  const productRoutes = [...own, ...categoryRoutes(db, product.categ_id)].filter(activeRoute);
+  const own = productRouteIds(product);
+  const productRoutes = [...own, ...categoryRouteIds(db, product.categ_id)].filter(activeRoute);
   const wh = warehouseId && read(db, 'stock.warehouse', warehouseId);
   const whRoutes = wh ? allRoutes(db).filter((r) => activeRoute(r.id) && r.warehouse_selectable && (r.warehouse_ids ?? []).includes(wh.id) && warehouseRouteServes(db, product, r, company)).map((r) => r.id) : [];
   const groups = [[...new Set([...explicit, ...noWarehouse])], (values.package_route_ids ?? []).filter(activeRoute), [...new Set(productRoutes)], whRoutes];
@@ -100,7 +114,7 @@ export function getRule(db, productId, locationId, values = {}) {
  * and rules without a warehouse are searched.
  */
 export function searchRule(db, productId, values, filter) {
-  const product = read(db, 'product', productId);
+  const product = values.product?.id === productId ? values.product : read(db, 'product', productId);
   if (!product) return null;
   const warehouseId = values.warehouse_id ?? null;
   const company = values.company_id ?? null;
@@ -114,7 +128,7 @@ export function searchRule(db, productId, values, filter) {
     .sort((a, b) => Number(routeOf(a.route_id)?.sequence ?? 0) - Number(routeOf(b.route_id)?.sequence ?? 0)
       || Number(a.sequence ?? 20) - Number(b.sequence ?? 20) || a.id - b.id);
   const within = (ids) => (ids.length ? rules.find((r) => ids.includes(r.route_id)) ?? null : null);
-  const productRoutes = [...(product.route_id ? [product.route_id] : []), ...categoryRoutes(db, product.categ_id)];
+  const productRoutes = [...productRouteIds(product), ...categoryRouteIds(db, product.categ_id)];
   const wh = warehouseId && read(db, 'stock.warehouse', warehouseId);
   const warehouseRoutes = wh ? allRoutes(db).filter((r) => r.warehouse_selectable && (r.warehouse_ids ?? []).includes(wh.id)).map((r) => r.id) : [];
   return within(values.route_ids ?? []) ?? within(values.package_route_ids ?? []) ?? within(productRoutes)
