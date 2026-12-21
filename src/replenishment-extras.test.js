@@ -567,6 +567,32 @@ test('Item 6: findMissingAutoRules skips other-company BoM, keeps this company B
   assert.equal(rules.find((r) => r.product_id === pOther)?.route_id, 'buy');
 });
 
+test('Item 6b: findMissingAutoRules ignores an older stored BoM that still carries type phantom/kit', () => {
+  const at = today();
+  const base = makeScenario();
+  let db = base.db;
+  const mkProd = (d, name) => {
+    const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
+    return [res.db, res.id];
+  };
+  let pPhantom, pKit, pNorm;
+  [db, pPhantom] = mkProd(db, 'Legacy Phantom Prod');
+  [db, pKit] = mkProd(db, 'Legacy Kit Prod');
+  [db, pNorm] = mkProd(db, 'Normal BoM Prod');
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  // mrp.bom declares no `type`; older local or imported data may still hold one, so put those records in directly.
+  for (const [name, productId, type] of [['Legacy Phantom', pPhantom, 'phantom'], ['Legacy Kit', pKit, 'kit']]) {
+    const made = create(db, 'mrp.bom', { name, product_id: productId, product_qty: 1, company_id: 1, components: [] });
+    db = { ...made.db, records: { ...made.db.records, 'mrp.bom': made.db.records['mrp.bom'].map((b) => (b.id === made.id ? { ...b, type } : b)) } };
+  }
+  for (const id of [pPhantom, pKit, pNorm]) db = addPick(db, 'outgoing', base.wh, base.cust, { id, uom_id: base.prod.uom_id }, 3, at);
+  const out = refreshReplenishment(db, { at });
+  const rules = search(out, 'stock.warehouse.orderpoint');
+  assert.equal(rules.find((r) => r.product_id === pPhantom)?.route_id, 'buy');
+  assert.equal(rules.find((r) => r.product_id === pKit)?.route_id, 'buy');
+  assert.equal(rules.find((r) => r.product_id === pNorm)?.route_id, 'manufacture');
+});
+
 test('Item 7: computeSnoozeInfo formats month name in current language', async () => {
   const at = '2026-12-16';
   assert.equal(computeSnoozeInfo({ snoozed_until: '2026-12-20', snooze_reason: 'Waiting for price' }, at), 'Dec 20 - Waiting for price');

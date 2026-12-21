@@ -89,9 +89,12 @@ function findMissingAutoRules(db, companyId, at) {
   const existingKeys = new Set(
     (db.records['stock.warehouse.orderpoint'] ?? []).map((r) => ruleKey(r.product_id, r.location_id, r.company_id)),
   );
+  // mrp.bom declares no `type` (Mizan has no kit BoMs). Older local or imported records may still carry a stored
+  // type of 'phantom'/'kit'; such a BoM is not a manufacturing BoM, so its product keeps the 'buy' default.
+  const isKitBom = (b) => b.type === 'phantom' || b.type === 'kit';
   const bomProducts = new Set(
     (db.records['mrp.bom'] ?? [])
-      .filter((b) => b.active !== false && (!b.company_id || b.company_id === companyId))
+      .filter((b) => b.active !== false && !isKitBom(b) && (!b.company_id || b.company_id === companyId))
       .map((b) => b.product_id),
   );
   const storableProducts = (db.records.product ?? []).filter(
