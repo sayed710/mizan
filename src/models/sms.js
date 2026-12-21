@@ -76,6 +76,8 @@ export const smsModels = {
       followup_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Customer', hidden: true },
       followup_company_id: { type: 'many2one', relation: 'res.company', label: 'Company', hidden: true },
       followup_level_id: { type: 'many2one', relation: 'account.followup.level', label: 'Follow-up Level', hidden: true },
+      // The delivery whose confirmation this is (Inventory's Text Confirmation); such campaigns stay out of SMS Marketing.
+      delivery_picking_id: { type: 'many2one', relation: 'stock.picking', label: 'Transfer', readonly: true, hidden: true },
       followup_oldest: { type: 'date', label: 'Oldest Due Date', hidden: true },
       length: { type: 'integer', label: 'Characters', compute: (r) => smsSegments(r.body).length },
       segments: { type: 'integer', label: 'SMS Parts', compute: (r) => smsSegments(r.body).segments },
@@ -152,7 +154,7 @@ export const smsModels = {
         type: 'selection',
         label: 'Applies to',
         required: true,
-        options: [['res.partner', 'Contact'], ['account.move', 'Invoice'], ['sale.order', 'Sales Order']],
+        options: [['res.partner', 'Contact'], ['account.move', 'Invoice'], ['sale.order', 'Sales Order'], ['stock.picking', 'Transfer']],
       },
       body: { type: 'text', label: 'Body', required: true },
     },
