@@ -6,6 +6,7 @@ import { isBalanced } from './models/ledger.js';
 import { validatePicking } from './models/picking.js';
 import { round } from './money.js';
 import { seed } from './seed.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 
@@ -117,7 +118,7 @@ test('replenishment drafts one RFQ per vendor up to the maximum, counting what i
   const locId = q1?.location_id ?? wh.lot_stock_id;
   db0 = create(db0, 'stock.warehouse.orderpoint', {
     product_id: 1, warehouse_id: wh.id, location_id: locId,
-    product_min_qty: 20, product_max_qty: 50, trigger: 'auto', route_id: 'buy',
+    product_min_qty: 20, product_max_qty: 50, trigger: 'auto', route_id: companyRouteId(db0, 'buy'),
   }).db;
   const once = replenish(db0);
   const rfq = search(once, 'purchase.order').find((p) => p.origin === 'Replenishment');

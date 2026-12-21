@@ -4,7 +4,10 @@ import { read, search } from '../orm.js';
 import { addDays, today } from './common.js';
 import { buyOrderpointOrder } from './orderpoint-buy.js';
 import { effectiveSupplierForRule } from './orderpoint-forecast.js';
-import { defaultOrderpointRoute, effectiveResupplyRoute, isResupplyRouteFor, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { pullOrderpoint, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { isResupplyRouteFor, orderpointSupply, productBoms, productHasSeller } from './orderpoint-route.js';
+import { categoryRouteIds, productRouteIds, routeRules } from './stock-rule-search.js';
+import { locationWarehouseId } from './stock-location.js';
 import { manufactureOrderpoint } from './orderpoint.js';
 import { productQuantities } from './stock-forecast-report.js';
 
@@ -12,29 +15,74 @@ export const MANUAL_ORIGIN = 'Manual Replenishment';
 
 const companyOf = (db) => db.settings?.current_company_id ?? 1;
 const companyWarehouses = (db, companyId) => search(db, 'stock.warehouse').filter((w) => (w.company_id ?? 1) === companyId);
-const hasBom = (db, prod) => search(db, 'mrp.bom').some((b) => b.product_id === prod.id);
 
-/** Resupply routes that bring `prod` into warehouse `whId`, as `resupply:<route id>` choices: the ones confirming can use. */
-const resupplyChoices = (db, whId) => search(db, 'stock.route')
-  .filter((r) => isResupplyRouteFor(db, r, whId))
-  .map((r) => [`resupply:${r.id}`, r.name]);
+/** Odoo purchase_stock / mrp _is_valid_resupply_route_for_product: Buy needs vendors, Manufacture a bill of materials. */
+function validForProduct(db, route, prod, companyId) {
+  const rules = routeRules(db, route.id);
+  if (rules.some((r) => r.action === 'buy')) return productHasSeller(db, prod, companyId);
+  if (rules.some((r) => r.action === 'manufacture')) return productBoms(db, prod, companyId, { normal: true }).length > 0;
+  return true;
+}
 
-/** Route choices: empty (the warehouse's rules decide), Buy, Manufacture with a bill of materials, resupply routes. */
-export function replenishRouteOptions(db, prod, whId) {
-  return [['', ''], ['buy', 'Buy'], ...(hasBom(db, prod) ? [['manufacture', 'Manufacture']] : []), ...resupplyChoices(db, whId)];
+/**
+ * The routes the window offers (Odoo stock.replenish.mixin _get_allowed_route_domain, product.replenish
+ * _compute_allowed_route_ids): active routes of the company that are selectable on products, the warehouse's routes
+ * that can serve the product, and the product category's routes, with a rule into a warehouse location. Mizan also
+ * leaves out resupply routes into another warehouse, which cannot replenish the chosen one.
+ */
+export function replenishRoutes(db, prod, whId, { warehouseRoutes = true } = {}) {
+  const companyId = companyOf(db);
+  const wh = whId ? read(db, 'stock.warehouse', whId) : null;
+  const categRoutes = new Set(categoryRouteIds(db, prod?.categ_id));
+  return search(db, 'stock.route').filter((route) => {
+    if (route.active === false || (route.company_id != null && route.company_id !== companyId)) return false;
+    const warehouseRoute = warehouseRoutes && wh && route.warehouse_selectable && (route.warehouse_ids ?? []).includes(wh.id) && validForProduct(db, route, prod, companyId);
+    if (!route.product_selectable && !warehouseRoute && !categRoutes.has(route.id)) return false;
+    if ((route.supplied_wh_id || route.supplier_wh_id) && !isResupplyRouteFor(db, route, whId)) return false;
+    return routeRules(db, route.id).some((r) => r.location_dest_id && locationWarehouseId(db, read(db, 'stock.location', r.location_dest_id)));
+  }).sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0) || a.id - b.id);
+}
+
+/**
+ * The route the window starts with (Odoo product.replenish default_get with _get_route_domain, and purchase_stock's):
+ * the warehouse's reordering rule route for the product, else the first route by sequence that is one of the product's
+ * own routes (any route selectable on products when it has none), the Buy route when it has vendors or the Manufacture
+ * route when it has a bill of materials, else its first own route of the company.
+ */
+export function defaultReplenishRouteId(db, prod, whId) {
+  const companyId = companyOf(db);
+  const rule = search(db, 'stock.warehouse.orderpoint').find((op) => op.product_id === prod.id && op.warehouse_id === whId && op.route_id);
+  if (rule) return rule.route_id;
+  const own = productRouteIds(prod);
+  // Odoo searches the default before a warehouse is set: the warehouse's own routes are not in it.
+  const allowed = replenishRoutes(db, prod, whId, { warehouseRoutes: false });
+  const global = (key) => search(db, 'stock.route').filter((r) => r.global_route === key && (r.company_id == null || r.company_id === companyId)).map((r) => r.id);
+  const extra = new Set([
+    ...(productHasSeller(db, prod, companyId) ? global('buy') : []),
+    ...(productBoms(db, prod, companyId, { normal: true }).length ? global('manufacture') : []),
+  ]);
+  const candidates = [...allowed.filter((r) => !own.length || own.includes(r.id)), ...search(db, 'stock.route').filter((r) => extra.has(r.id) && r.active !== false)]
+    .sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0) || a.id - b.id);
+  if (candidates.length) return candidates[0].id;
+  return own.find((id) => {
+    const route = read(db, 'stock.route', id);
+    return route && route.active !== false && (route.company_id == null || route.company_id === companyId);
+  }) ?? null;
 }
 
 /** The rule-like object the reordering-rule code orders from; a chosen vendor gets the order (procurement_partner). */
 function ruleFor(db, prod, vals) {
   const companyId = companyOf(db);
-  const [kind, routeId] = String(vals.route || '').split(':');
-  const base = { id: null, name: MANUAL_ORIGIN, origin: MANUAL_ORIGIN, product_id: prod.id, company_id: companyId, warehouse_id: vals.warehouse_id ?? null };
-  const route_id = kind === 'resupply' ? 'resupply' : kind || defaultOrderpointRoute(db, base, prod);
-  return { ...base, route_id, resupply_route_id: kind === 'resupply' ? Number(routeId) : null, supplier_id: null, procurement_partner_id: vals.vendor_id || null };
+  const wh = vals.warehouse_id ? read(db, 'stock.warehouse', vals.warehouse_id) : null;
+  // Odoo launch_replenishment: a need in the warehouse's stock location, with the chosen route searched first.
+  return {
+    id: null, name: MANUAL_ORIGIN, origin: MANUAL_ORIGIN, product_id: prod.id, company_id: companyId, warehouse_id: vals.warehouse_id ?? null,
+    location_id: wh?.lot_stock_id ?? null, route_id: vals.route_id || null, supplier_id: null, procurement_partner_id: vals.vendor_id || null,
+  };
 }
 
-/** What the chosen route does: 'buy', 'manufacture' or 'resupply'. */
-const routeKind = (db, op, prod) => (op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) ? 'resupply' : op.route_id);
+/** What confirming does with the chosen route: 'buy', 'manufacture', 'resupply' or 'pull' (orderpoint-route.js). */
+const routeKind = (db, op, prod) => orderpointSupply(db, op, prod).kind;
 
 const forecastOf = (db, prod, whId) => productQuantities(db, prod.id, { companyId: companyOf(db), warehouseId: whId }).forecasted;
 
@@ -62,7 +110,8 @@ function derived(db, prod, vals, { keepQty = true } = {}) {
 
 export function replenishWizardSpec(db, prod) {
   const whs = companyWarehouses(db, companyOf(db));
-  const start = { warehouse_id: whs[0]?.id ?? null, route: '' };
+  const whId = whs[0]?.id ?? null;
+  const start = { warehouse_id: whId, route_id: defaultReplenishRouteId(db, prod, whId) };
   const first = { ...start, ...derived(db, prod, start, { keepQty: false }) };
   const vendorIds = new Set([prod.vendor_id, ...search(db, 'product.supplierinfo').filter((s) => s.product_id === prod.id).map((s) => s.partner_id)].filter(Boolean));
   return {
@@ -72,14 +121,17 @@ export function replenishWizardSpec(db, prod) {
       { name: 'quantity', type: 'float', label: 'Quantity', required: true, default: first.quantity },
       { name: 'date_planned', type: 'date', label: 'Scheduled Date', default: first.date_planned },
       { name: 'warehouse_id', type: 'many2one', relation: 'stock.warehouse', label: 'Warehouse', required: true, default: start.warehouse_id, domain: (w) => (w.company_id ?? 1) === companyOf(db), invisible: () => whs.length < 2 },
-      { name: 'route', type: 'selection', label: 'Preferred Route', default: '', options: (d, v) => replenishRouteOptions(d, prod, v?.warehouse_id ?? null) },
+      { name: 'route_id', type: 'many2one', relation: 'stock.route', label: 'Preferred Route', default: start.route_id, domain: (route, v) => replenishRoutes(db, prod, v?.warehouse_id ?? null).some((r) => r.id === route.id) },
       { name: 'vendor_id', type: 'many2one', relation: 'res.partner', label: 'Vendor', default: first.vendor_id, domain: (p) => vendorIds.has(p.id), invisible: (v) => routeKind(db, ruleFor(db, prod, v ?? {}), prod) !== 'buy' },
       { name: 'forecast', type: 'float', label: 'Forecasted Quantity', readonly: true, default: first.forecast },
     ],
     onchange: (vals, changed, d = db) => {
-      if (changed !== 'warehouse_id' && changed !== 'route' && changed !== 'vendor_id') return {};
-      const next = derived(d, prod, changed === 'vendor_id' ? vals : { ...vals, vendor_id: null });
-      return { forecast: next.forecast, vendor_id: next.vendor_id, date_planned: next.date_planned };
+      if (changed !== 'warehouse_id' && changed !== 'route_id' && changed !== 'vendor_id') return {};
+      // A route the new warehouse cannot use gives way to that warehouse's default one.
+      const keepRoute = changed !== 'warehouse_id' || !vals.route_id || replenishRoutes(d, prod, vals.warehouse_id ?? null).some((r) => r.id === vals.route_id);
+      const route = keepRoute ? {} : { route_id: defaultReplenishRouteId(d, prod, vals.warehouse_id ?? null) };
+      const next = derived(d, prod, changed === 'vendor_id' ? vals : { ...vals, ...route, vendor_id: null });
+      return { ...route, forecast: next.forecast, vendor_id: next.vendor_id, date_planned: next.date_planned };
     },
   };
 }
@@ -103,12 +155,13 @@ export function runReplenish(db, prod, vals) {
   if (error) throw new Error(error);
   const qty = Number(vals.quantity);
   const op = ruleFor(db, prod, vals);
-  const kind = routeKind(db, op, prod);
-  if (kind === 'resupply') {
-    const next = resupplyOrderpoint(db, op, effectiveResupplyRoute(db, op, prod), qty, vals.date_planned || today());
+  const supply = orderpointSupply(db, op, prod);
+  if (supply.kind === 'resupply' || supply.kind === 'pull') {
+    const date = vals.date_planned || today();
+    const next = supply.kind === 'resupply' ? resupplyOrderpoint(db, op, supply.route, qty, date) : pullOrderpoint(db, op, supply.chain, qty, date);
     return { db: next, go: `#/inventory/transfers/${newIds(db, next, 'stock.picking')[0]}` };
   }
-  if (kind === 'manufacture') {
+  if (supply.kind === 'manufacture') {
     const made = manufactureOrderpoint(db, op, prod, qty, { date: vals.date_planned || null });
     return { db: made.db, go: `#/manufacturing/orders/${made.id}` };
   }

@@ -6,6 +6,7 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { applyDiff, diffDb } from './sync.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const { display, FieldInput } = await import('./ui.jsx');
@@ -153,7 +154,7 @@ test('UINOTES2 migration 108: older purchase lines get their unit and done moves
     },
   };
   const upgraded = migrate(legacy);
-  assert.equal(upgraded.schema_version, 117);
+  assert.equal(upgraded.schema_version, 118);
   assert.ok(upgraded.records['purchase.order'].every((po) => po.order_line.every((l) => l.uom_id)));
   const done = upgraded.records['stock.picking'].filter((p) => p.state === 'done');
   assert.ok(done.length > 0);
@@ -193,7 +194,7 @@ test('a reordering rule orders its stock-unit quantity in the stock unit when th
   const units = unitId(db, 'Units');
   const dozens = unitId(db, 'Dozens');
   const product = create(db, 'product', { name: 'Caps', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens, vendor_id: 2 });
-  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 24, trigger: 'manual', route_id: 'buy' });
+  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 24, trigger: 'manual', route_id: companyRouteId(product.db, 'buy') });
   db = orderOrderpoints(rule.db, [rule.id]);
   const rfq = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.order_line.some((l) => l.product_id === product.id));
   const line = rfq.order_line.find((l) => l.product_id === product.id);
@@ -342,7 +343,7 @@ test('a reordering rule raises its quantity to a vendor minimum set in the vendo
   const product = create(db, 'product', { name: 'Bolts', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens });
   // The vendor sells at least one dozen, at 6 a dozen.
   const info = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 1, uom_id: dozens, price: 6 });
-  const rule = create(info.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const rule = create(info.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(info.db, 'buy') });
   assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 12);
   db = orderOrderpoints(rule.db, [rule.id]);
   const rfq = search(db, 'purchase.order').find((p) => p.origin === 'Replenishment' && p.order_line.some((l) => l.product_id === product.id));
@@ -362,7 +363,7 @@ test('a vendor minimum without its own unit counts in the product purchase unit'
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
   const product = create(db, 'product', { name: 'Nuts', type: 'goods', cost: 1, uom_id: unitId(db, 'Units'), uom_po_id: unitId(db, 'Dozens') });
   const info = create(product.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 2, price: 6 });
-  const rule = create(info.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const rule = create(info.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(info.db, 'buy') });
   // A2/A3: never raises to 24, blank Multiple uses the vendor line's Dozens (uom_po_id) -> 10 rounds up to 12.
   assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 12);
 });
@@ -376,7 +377,7 @@ test('updating a replenishment line kept in dozens takes the exact new quantity,
   const units = unitId(db, 'Units');
   const dozens = unitId(db, 'Dozens');
   const product = create(db, 'product', { name: 'Washers', type: 'goods', cost: 1, uom_id: units, uom_po_id: dozens, vendor_id: 2 });
-  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 20, product_max_qty: 22, trigger: 'manual', route_id: 'buy', replenishment_uom_id: units });
+  const rule = create(product.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 20, product_max_qty: 22, trigger: 'manual', route_id: companyRouteId(product.db, 'buy'), replenishment_uom_id: units });
   const rfq = create(rule.db, 'purchase.order', { partner_id: 2, company_id: 1, origin: 'Replenishment', order_line: [{ product_id: product.id, orderpoint_id: rule.id, qty: 1, uom_id: dozens, price_unit: 12, tax: 0 }] });
   db = orderOrderpoints(rfq.db, [rule.id]);
   const line = read(db, 'purchase.order', rfq.id).order_line.find((l) => l.product_id === product.id);
@@ -456,7 +457,7 @@ const ruleSetup = async () => {
   Object.assign(models, orderpoint.orderpointModels);
   const db = ensureMainWarehouse(seed());
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
-  const rule = (d, productId, vals = {}) => create(d, 'stock.warehouse.orderpoint', { product_id: productId, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: 'buy', ...vals });
+  const rule = (d, productId, vals = {}) => create(d, 'stock.warehouse.orderpoint', { product_id: productId, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 10, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(d, 'buy'), ...vals });
   return { ...orderpoint, db, rule };
 };
 
@@ -483,7 +484,7 @@ test('a manufacturing rule makes what it is short, whatever a vendor minimum is'
   const product = create(db, 'product', { name: 'Shelf', type: 'goods', cost: 1, uom_id: unitId(db, 'Units'), route: 'mto_make' });
   const bom = create(product.db, 'mrp.bom', { name: 'Shelf BoM', product_id: product.id, product_qty: 1, components: [] });
   const info = create(bom.db, 'product.supplierinfo', { partner_id: 2, product_id: product.id, min_qty: 2, uom_id: unitId(db, 'Dozens'), price: 6 });
-  for (const vals of [{ route_id: 'manufacture' }, { route_id: null }]) {
+  for (const vals of [{ route_id: companyRouteId(info.db, 'manufacture') }, { route_id: null }]) {
     const op = rule(info.db, product.id, vals);
     assert.equal(computeQtyToOrder(op.db, read(op.db, 'stock.warehouse.orderpoint', op.id)), 10);
     const next = orderOrderpoints(op.db, [op.id]);

@@ -5,6 +5,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { addDays, today } from './models/common.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -441,7 +442,7 @@ test('replenishment adding a product to its open quote plans the new line on its
   const fast = create(slow.db, 'product', { name: 'Fast part', type: 'goods', cost: 20, vendor_id: 2 });
   db = create(fast.db, 'product.supplierinfo', { partner_id: 2, product_id: slow.id, price: 9, delay: 10 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: fast.id, price: 19, delay: 2 }).db;
-  const rule = (base, product) => create(base, 'stock.warehouse.orderpoint', { product_id: product, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const rule = (base, product) => create(base, 'stock.warehouse.orderpoint', { product_id: product, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(base, 'buy') });
   const op1 = rule(db, slow.id);
   const op2 = rule(op1.db, fast.id);
   db = orderOrderpoints(op2.db, [op1.id]);
@@ -605,7 +606,7 @@ test('replenishment prices and plans a quote from the same company vendor line',
   const part = create(made.db, 'product', { name: 'Part', type: 'goods', cost: 20, vendor_id: 2 });
   let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 5, min_qty: 100, delay: 1, company_id: second }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
-  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: 1 });
+  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1 });
   assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 10, "the other company's minimum quantity does not apply");
   const base = rule.db;
   db = orderOrderpoints(base, [rule.id]);
@@ -796,7 +797,7 @@ test('a reordering rule without a company extends only a company-1 replenishment
   const part = create(made.db, 'product', { name: 'Part', type: 'goods', cost: 20, vendor_id: 2 });
   let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
   const other = create(db, 'purchase.order', { partner_id: 2, company_id: second, origin: 'Replenishment', order_line: [{ product_id: part.id, qty: 1, price_unit: 12, tax: 0 }] });
-  const rule = create(other.db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: null });
+  const rule = create(other.db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(other.db, 'buy', null), company_id: null });
   assert.equal(read(rule.db, 'stock.warehouse.orderpoint', rule.id).company_id, null);
   const base = rule.db;
   db = orderOrderpoints(base, [rule.id]);
@@ -820,7 +821,7 @@ test('a company-1 rule extending a legacy replenishment quote without a company 
   let db = create(bolt.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 5, delay: 1, company_id: second }).db;
   for (const existing of [false, true]) {
-    const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: 1 });
+    const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1 });
     const lines = [{ product_id: bolt.id, qty: 1, price_unit: 3, tax: 0 }, ...(existing ? [{ product_id: part.id, orderpoint_id: rule.id, qty: 1, price_unit: 7, tax: 0 }] : [])];
     const legacy = create(rule.db, 'purchase.order', { partner_id: 2, origin: 'Replenishment', order_line: lines });
     const base = write(legacy.db, 'purchase.order', legacy.id, { company_id: null });

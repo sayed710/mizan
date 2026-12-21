@@ -18,6 +18,7 @@ import { replenish } from './models/routes.js';
 import { applyDiff, diffDb } from './sync.js';
 import { migrate } from './migrations.js';
 import { demandPeriodRange } from './models/orderpoint-demand.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const poBtn = (label) => models['purchase.order'].form.buttons.find((b) => b.label === label);
 const pickBtn = (label) => models['stock.picking'].form.buttons.find((b) => b.label === label);
@@ -46,7 +47,7 @@ test('A1 + A4 + A5: order twice with no change stays at 0; demand grows adds onl
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 15, trigger: 'auto', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 15, trigger: 'auto', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -90,7 +91,7 @@ test('A4: RFQ sent / to approve / confirmed, partial receipt (with and without b
   let { db, wh, stockLocId, prodId } = setup();
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -146,11 +147,11 @@ test('A4 + B2 + C2: two warehouses of one company stay isolated on forecast, in-
 
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh2.id, location_id: loc2.id,
-    product_min_qty: 20, product_max_qty: 30, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 20, product_max_qty: 30, trigger: 'manual', route_id: companyRouteId(op1.db, 'buy'), company_id: 1,
   });
   db = op2.db;
 
@@ -211,11 +212,11 @@ test('Company isolation: same product in two companies has zero leakage on quant
 
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 15, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 15, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh2.id, location_id: loc2.id,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: c2Id,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(op1.db, 'buy', c2Id), company_id: c2Id,
   });
   db = op2.db;
 
@@ -258,7 +259,7 @@ test('A2: vendor minimum 12 with demand 5 is never raised (orders qty 5 at price
   db = create(prod.db, 'product.supplierinfo', { product_id: prod.id, partner_id: vendorId, min_qty: 12, price: 7 }).db;
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prod.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 5, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 5, product_max_qty: 5, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -281,7 +282,7 @@ test('A3: Multiple rounding (Dozen + demand 13 -> 24; blank Multiple on Buy -> v
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
     product_min_qty: 13, product_max_qty: 13, replenishment_uom_id: dozens.id,
-    trigger: 'manual', route_id: 'buy', company_id: 1,
+    trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op1.db;
   assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op1.id)), 24);
@@ -291,7 +292,7 @@ test('A3: Multiple rounding (Dozen + demand 13 -> 24; blank Multiple on Buy -> v
   db = create(prod2.db, 'product.supplierinfo', { product_id: prod2.id, partner_id: vendorId, min_qty: 0, uom_id: dozens.id, price: 60 }).db;
   const op2 = create(db, 'stock.warehouse.orderpoint', {
     product_id: prod2.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 13, product_max_qty: 13, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 13, product_max_qty: 13, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op2.db;
   const r2 = read(db, 'stock.warehouse.orderpoint', op2.id);
@@ -305,7 +306,7 @@ test('A3: Multiple rounding (Dozen + demand 13 -> 24; blank Multiple on Buy -> v
   const prod3 = create(db, 'product', { name: 'Manufacture Prod', type: 'goods', cost: 10 });
   const op3 = create(prod3.db, 'stock.warehouse.orderpoint', {
     product_id: prod3.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5.3, product_max_qty: 5.3, trigger: 'manual', route_id: 'manufacture', company_id: 1,
+    product_min_qty: 5.3, product_max_qty: 5.3, trigger: 'manual', route_id: companyRouteId(prod3.db, 'manufacture'), company_id: 1,
   });
   db = op3.db;
   assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op3.id)), 5.3);
@@ -323,7 +324,7 @@ test('A3: Multiple rounding (Dozen + demand 13 -> 24; blank Multiple on Buy -> v
   });
   const opPkg = create(prodPkg.db, 'stock.warehouse.orderpoint', {
     product_id: prodPkg.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 5, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 5, product_max_qty: 5, trigger: 'manual', route_id: companyRouteId(prodPkg.db, 'buy'), company_id: 1,
   });
   assert.equal(computeQtyToOrder(opPkg.db, read(opPkg.db, 'stock.warehouse.orderpoint', opPkg.id)), 5);
 });
@@ -343,7 +344,7 @@ test('B1 + B2 + B3: delivery dated after horizon with horizon 0; res.company def
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -373,7 +374,7 @@ test('B1 + B2 + B3: delivery dated after horizon with horizon 0; res.company def
   const prodMfg = create(db, 'product', { name: 'Mfg Lead Prod', type: 'goods', cost: 20 });
   const opMfg = create(prodMfg.db, 'stock.warehouse.orderpoint', {
     product_id: prodMfg.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'manufacture', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(prodMfg.db, 'manufacture'), company_id: 1,
   });
   assert.equal(read(opMfg.db, 'stock.warehouse.orderpoint', opMfg.id).lead_days, 0);
 });
@@ -386,7 +387,7 @@ test('B4: deadline_date with lead_days, late moves, on hand < min, and horizon c
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -448,7 +449,7 @@ test('C1 + C2 + C3: min_max_based_on options, factor 1->100 & custom %, custom &
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
     product_min_qty: 5, product_max_qty: 10, replenishment_uom_id: dozens.id,
-    trigger: 'manual', route_id: 'buy', company_id: 1,
+    trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
   assert.equal(read(db, 'stock.warehouse.orderpoint', op.id).min_max_based_on, 'thirty_days');
@@ -547,7 +548,7 @@ test('C4: max < min onchange on min and guard only when min or max changes', () 
   // Create valid rule then inject legacy max < min record
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
   const legacyDb = {
@@ -584,7 +585,7 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
     product_min_qty: 10, product_max_qty: 20, supplier_id: si2.id,
-    trigger: 'manual', route_id: 'buy', company_id: 1,
+    trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -597,7 +598,7 @@ test('C5 + C6 + A6 + A7: supplier_id, vendor_id column, manual qty, Order To Max
   assert.throws(() => write(db, 'stock.warehouse.orderpoint', op.id, { supplier_id: siC2.id }), /company|supplier|pricelist/i);
 
   // Switching to manufacture or clearing route clears supplier_id
-  let dbMfg = write(db, 'stock.warehouse.orderpoint', op.id, { route_id: 'manufacture' });
+  let dbMfg = write(db, 'stock.warehouse.orderpoint', op.id, { route_id: companyRouteId(db, 'manufacture') });
   assert.equal(read(dbMfg, 'stock.warehouse.orderpoint', op.id).supplier_id ?? null, null);
   let dbClr = write(db, 'stock.warehouse.orderpoint', op.id, { route_id: null });
   assert.equal(read(dbClr, 'stock.warehouse.orderpoint', op.id).supplier_id ?? null, null);
@@ -665,7 +666,7 @@ test('A5: blanket order with remaining quantity smaller than own line + new dema
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 6, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 5, product_max_qty: 6, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   db = op.db;
 
@@ -688,7 +689,7 @@ test('Sync: inventory-only user Order replays through applyDiff(base, diffDb(bas
   const { db: base0, wh, stockLocId, prodId } = setup();
   const op = create(base0, 'stock.warehouse.orderpoint', {
     product_id: prodId, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 12, trigger: 'manual', route_id: 'buy', company_id: 1,
+    product_min_qty: 5, product_max_qty: 12, trigger: 'manual', route_id: companyRouteId(base0, 'buy'), company_id: 1,
   });
   const base = write(op.db, 'stock.warehouse.orderpoint', op.id, { qty_to_order_manual: 7 });
   const next = orderOrderpoints(base, [op.id]);
@@ -741,7 +742,7 @@ test('components of confirmed manufacturing orders lower the forecast of their r
 });
 
 const addRule = (db, { wh, stockLocId, prodId }, values) => create(db, 'stock.warehouse.orderpoint', {
-  product_id: prodId, warehouse_id: wh.id, location_id: stockLocId, trigger: 'manual', route_id: 'buy', company_id: 1, ...values,
+  product_id: prodId, warehouse_id: wh.id, location_id: stockLocId, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1, ...values,
 });
 const replenishmentOrders = (db) => search(db, 'purchase.order').filter((p) => p.origin === 'Replenishment');
 

@@ -16,6 +16,7 @@ import { computeQtyToOrder, orderOrderpoints } from './models/orderpoint.js';
 import { agreementSupplierInfos, cancelRequisition, closeRequisition, confirmRequisition, newQuotationFromRequisition } from './models/purchaseplus.js';
 import { MIGRATIONS } from './migrations.js';
 import { addDays, today } from './models/common.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const REQ = 'purchase.requisition';
 const PO = 'purchase.order';
@@ -37,7 +38,7 @@ function replenishable(vals = {}) {
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
   const p = create(db, 'product', { name: 'Guarded part', type: 'goods', cost: 9, ...vals });
   db = create(p.db, INFO, { partner_id: 3, product_id: p.id, price: 40 }).db;
-  const op = create(db, OP, { product_id: p.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op = create(db, OP, { product_id: p.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(db, 'buy') });
   return { db: op.db, product: p.id, op: op.id };
 }
 const replenishFor = (db, op, qty) => orderOrderpoints(write(db, OP, op, { qty_to_order_manual: qty }), [op]);
@@ -131,7 +132,7 @@ test('replenishment prices a unitless stock-unit line per stock unit, for blanke
   const second = plain.id;
   plain = create(plain.db, INFO, { partner_id: 3, product_id: second, price: 60, uom_id: dozens }).db;
   const wh = search(plain, 'stock.warehouse').find((w) => w.code === 'WH');
-  const op2 = create(plain, OP, { product_id: second, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(plain, OP, { product_id: second, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(plain, 'buy') });
   const firstOp = search(op2.db, OP).find((o) => o.product_id !== second).id;
   plain = replenishFor(op2.db, firstOp, 6);
   plain = replenishFor(plain, op2.id, 12);
@@ -263,7 +264,7 @@ test("two rules on one product cannot together put more on a blanket order's RFQ
   const { db: base, product, op } = replenishable();
   // A second location with its own rule for the same product.
   const location = create(base, 'stock.location', { name: 'PKG6 second stock', usage: 'internal', company_id: 1 });
-  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(location.db, 'buy') });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   let db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op, 6);
@@ -315,7 +316,7 @@ test("a vendor price's unit must measure the product, and a stored row in anothe
   assert.deepEqual(draftsOf(bought, product).map((o) => [o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[3, [[2, 40]]]]);
   // An automatic manufacture rule for that product still makes its manufacturing order.
   const bom = create(db, 'mrp.bom', { name: 'Guarded BoM', product_id: product, product_qty: 1, components: [] });
-  const make = write(bom.db, OP, op, { route_id: 'manufacture', trigger: 'auto' });
+  const make = write(bom.db, OP, op, { route_id: companyRouteId(bom.db, 'manufacture'), trigger: 'auto' });
   const made = orderOrderpoints(make, [op]);
   assert.deepEqual(search(made, 'mrp.production').filter((m) => m.product_id === product).map((m) => [m.product_qty, m.state]), [[2, 'draft']]);
   // Editing such a row's other fields stays possible; changing its unit to one that fits is accepted.
@@ -326,7 +327,7 @@ test("a vendor price's unit must measure the product, and a stored row in anothe
 test("a rule rerun that no longer fits a shared blanket order moves its line: only the revised quantity stays open", () => {
   const { db: base, product, op } = replenishable();
   const location = create(base, 'stock.location', { name: 'PKG6 third stock', usage: 'internal', company_id: 1 });
-  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(location.db, 'buy') });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   let db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op, 4);
@@ -353,7 +354,7 @@ test("a blanket order that cannot serve the shared RFQ does not lower the retry 
   const plainRow = base.records[INFO].find((s) => s.product_id === product);
   let db = write(base, INFO, plainRow.id, { min_qty: 12 });
   const location = create(db, 'stock.location', { name: 'PKG6 fourth stock', usage: 'internal', company_id: 1 });
-  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const op2 = create(location.db, OP, { product_id: product, warehouse_id: read(location.db, OP, op).warehouse_id, location_id: location.id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(location.db, 'buy') });
   const req = blanket(op2.db, { line_ids: [{ product_id: product, product_qty: 10, price_unit: 2 }] });
   db = confirmRequisition(req.db, req.id);
   db = replenishFor(db, op2.id, 6);
@@ -449,7 +450,7 @@ test("only an eligible vendor row's pack minimum raises a buy rule's quantity, a
   assert.deepEqual(draftsOf(orderOrderpoints(expired, [op]), product).map((o) => [o.partner_id, o.order_line.map((l) => [l.qty, l.price_unit])]), [[2, [[6, 30]]]]);
   // A manufacture rule ignores vendor minimums and vendor units.
   const bom = create(pack({}), 'mrp.bom', { name: 'Pack BoM', product_id: product, product_qty: 1, components: [] });
-  const make = write(bom.db, OP, op, { route_id: 'manufacture' });
+  const make = write(bom.db, OP, op, { route_id: companyRouteId(bom.db, 'manufacture') });
   assert.equal(qty(make), 6);
   assert.deepEqual(search(orderOrderpoints(make, [op]), 'mrp.production').filter((m) => m.product_id === product).map((m) => m.product_qty), [6]);
   // A2: blanket minimum never raises demand 6 to 8 or 12.

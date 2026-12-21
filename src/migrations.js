@@ -21,6 +21,7 @@ import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
+import { migrateOrderpointRoutes } from './models/orderpoint-route.js';
 import { migrateSupplierinfoCompany } from './models/purchaseplus.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
@@ -3159,6 +3160,8 @@ MIGRATIONS.push({ version: 116, name: 'stock-rules', up: migrateStockRules });
 // Products and categories carry Odoo's route_ids: a product's old supply selection becomes the global routes that supply
 // that way (Replenish on Order with Buy or Manufacture, or Dropship) with its single route, a category's route its routes.
 MIGRATIONS.push({ version: 117, name: 'product-route-ids', up: migrateProductRoutes });
+// Reordering rule route_id becomes a stock.route: Buy and Manufacture to the company's routes, resupply to its route.
+MIGRATIONS.push({ version: 118, name: 'orderpoint-route-ids', up: migrateOrderpointRoutes });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

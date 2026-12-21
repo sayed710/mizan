@@ -8,8 +8,9 @@ import { ensureMainWarehouse, ensureWarehouseLocations } from './models/warehous
 import { createCompany } from './models/company.js';
 import { applyDiff, diffDb } from './sync.js';
 import { orderOrderpoints } from './models/orderpoint.js';
-import { MANUAL_ORIGIN, runReplenish } from './models/product-replenish.js';
+import { MANUAL_ORIGIN, replenishRoutes, runReplenish } from './models/product-replenish.js';
 import { translate } from './i18n.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 // MEASURED R1-R5 on Odoo 20 (rea_tmp/odoo-ref/replenish-window.md): vendor price 7, lead 3 days.
 const button = models.product.form.buttons.find((b) => b.label === 'Replenish');
@@ -36,23 +37,27 @@ test('MEASURED R1-R4: Buy 5 makes a draft order at the vendor price and lead, ag
   assert.equal(vals.date_planned, addDays(today(), 3));
   assert.equal(vals.forecast, 0);
   assert.equal(spec.fields.find((f) => f.name === 'warehouse_id').invisible(), true);
-  assert.deepEqual(spec.fields.find((f) => f.name === 'route').options(s.db, vals).map(([k]) => k), ['', 'buy']);
+  // Odoo default_get: the Buy route for a product with vendors, the only route the window offers here.
+  const buy = companyRouteId(s.db, 'buy');
+  assert.equal(vals.route_id, buy);
+  const routeField = spec.fields.find((f) => f.name === 'route_id');
+  assert.deepEqual(search(s.db, 'stock.route').filter((r) => routeField.domain(r, vals)).map((r) => r.id), [buy]);
 
-  let out = replenish(s.db, s.p, { quantity: 5, route: 'buy' });
+  let out = replenish(s.db, s.p, { quantity: 5, route_id: buy });
   const [po] = manualOrders(out.db);
   assert.equal(out.go, `#/purchase/rfq/${po.id}`);
   assert.equal(po.state, 'draft');
   assert.equal(po.partner_id, 2);
   assert.deepEqual(po.order_line.map((l) => [l.product_id, l.qty, l.price_unit, l.date_planned]), [[s.p, 5, 7, addDays(today(), 3)]]);
-  out = replenish(out.db, s.p, { quantity: 2, route: 'buy' });
-  out = replenish(out.db, s.p, { quantity: 3, route: '' });
+  out = replenish(out.db, s.p, { quantity: 2, route_id: buy });
+  out = replenish(out.db, s.p, { quantity: 3, route_id: null });
   assert.equal(manualOrders(out.db).length, 1);
   assert.deepEqual(manualOrders(out.db)[0].order_line.map((l) => l.qty), [10]);
 });
 
 test('a reordering rule order and a manual one stay apart', () => {
   const s = setup();
-  const rule = create(s.db, 'stock.warehouse.orderpoint', { product_id: s.p, warehouse_id: mainWh(s.db).id, location_id: mainWh(s.db).lot_stock_id, product_min_qty: 4, product_max_qty: 4, trigger: 'manual', route_id: 'buy' });
+  const rule = create(s.db, 'stock.warehouse.orderpoint', { product_id: s.p, warehouse_id: mainWh(s.db).id, location_id: mainWh(s.db).lot_stock_id, product_min_qty: 4, product_max_qty: 4, trigger: 'manual', route_id: companyRouteId(s.db, 'buy') });
   let db = orderOrderpoints(rule.db, [rule.id]);
   db = replenish(db, s.p, { quantity: 2 }).db;
   assert.deepEqual(search(db, 'purchase.order').map((po) => [po.origin, po.order_line.map((l) => l.qty)]).sort(), [[MANUAL_ORIGIN, [2]], ['Replenishment', [4]]]);
@@ -89,8 +94,12 @@ test('Manufacture with a bill of materials makes a draft manufacturing order', (
   const s = setup();
   const part = create(s.db, 'product', { name: 'Part', type: 'goods' });
   const bom = create(part.db, 'mrp.bom', { name: 'Widget BoM', product_id: s.p, product_qty: 1, components: [{ product_id: part.id, qty: 2 }] });
-  assert.ok(open(bom.db, s.p).fields.find((f) => f.name === 'route').options(bom.db, {}).some(([k]) => k === 'manufacture'));
-  const out = replenish(bom.db, s.p, { quantity: 4, route: 'manufacture' });
+  const manufacture = companyRouteId(bom.db, 'manufacture');
+  const spec = open(bom.db, s.p);
+  assert.ok(spec.fields.find((f) => f.name === 'route_id').domain(read(bom.db, 'stock.route', manufacture), { warehouse_id: mainWh(bom.db).id }));
+  // The Manufacture route comes first by sequence (Odoo default_get).
+  assert.equal(defaults(spec).route_id, manufacture);
+  const out = replenish(bom.db, s.p, { quantity: 4, route_id: manufacture });
   const mo = search(out.db, 'mrp.production').find((m) => m.origin === MANUAL_ORIGIN);
   assert.deepEqual([mo.product_qty, mo.state], [4, 'draft']);
   assert.equal(out.go, `#/manufacturing/orders/${mo.id}`);
@@ -104,10 +113,11 @@ test('a second warehouse resupplied from the first makes the transfer', () => {
   db = write(db, 'stock.warehouse', wh2.id, { resupply_wh_ids: [mainWh(db).id] });
   const spec = open(db, s.p);
   assert.equal(spec.fields.find((f) => f.name === 'warehouse_id').invisible(), false);
-  const route = spec.fields.find((f) => f.name === 'route').options(db, { warehouse_id: wh2.id }).find(([k]) => k.startsWith('resupply:'));
-  assert.ok(route);
-  assert.equal(spec.fields.find((f) => f.name === 'vendor_id').invisible({ warehouse_id: wh2.id, route: route[0] }), true);
-  const out = replenish(db, s.p, { quantity: 3, warehouse_id: wh2.id, route: route[0] });
+  const route = search(db, 'stock.route').find((r) => r.supplied_wh_id === wh2.id);
+  assert.ok(spec.fields.find((f) => f.name === 'route_id').domain(route, { warehouse_id: wh2.id }));
+  assert.equal(spec.fields.find((f) => f.name === 'route_id').domain(route, { warehouse_id: mainWh(db).id }), false);
+  assert.equal(spec.fields.find((f) => f.name === 'vendor_id').invisible({ warehouse_id: wh2.id, route_id: route.id }), true);
+  const out = replenish(db, s.p, { quantity: 3, warehouse_id: wh2.id, route_id: route.id });
   const made = search(out.db, 'stock.picking').filter((p) => p.origin === MANUAL_ORIGIN);
   assert.ok(made.length >= 1);
   assert.ok(made.every((p) => p.move_ids.some((l) => l.product_id === s.p && l.qty === 3)));
@@ -188,7 +198,7 @@ test('a manufacturing replenishment starts on the Scheduled Date', () => {
   const s = setup();
   const part = create(s.db, 'product', { name: 'Part', type: 'goods' });
   const bom = create(part.db, 'mrp.bom', { name: 'Widget BoM', product_id: s.p, product_qty: 1, components: [{ product_id: part.id, qty: 2 }] });
-  const out = replenish(bom.db, s.p, { quantity: 2, route: 'manufacture', date_planned: addDays(today(), 4) });
+  const out = replenish(bom.db, s.p, { quantity: 2, route_id: companyRouteId(bom.db, 'manufacture'), date_planned: addDays(today(), 4) });
   const mo = search(out.db, 'mrp.production').find((m) => m.origin === MANUAL_ORIGIN);
   assert.deepEqual([mo.date_start, mo.date_deadline], [addDays(today(), 4), addDays(today(), 4)]);
 });
@@ -198,10 +208,10 @@ test('a resupply route from a deactivated warehouse is not offered', () => {
   const wh2 = create(s.db, 'stock.warehouse', { name: 'Branch', code: 'BR', company_id: 1 });
   let db = ensureWarehouseLocations(wh2.db, wh2.id);
   db = write(db, 'stock.warehouse', wh2.id, { resupply_wh_ids: [mainWh(db).id] });
-  const options = (d) => open(d, s.p).fields.find((f) => f.name === 'route').options(d, { warehouse_id: wh2.id }).map(([k]) => k);
-  const route = options(db).find((k) => k.startsWith('resupply:'));
+  const resupply = (d) => replenishRoutes(d, read(d, 'product', s.p), wh2.id).filter((r) => r.supplied_wh_id);
+  const [route] = resupply(db);
   assert.ok(route);
-  const supplier = read(db, 'stock.route', Number(route.split(':')[1])).supplier_wh_id;
+  const supplier = route.supplier_wh_id;
   db = { ...db, records: { ...db.records, 'stock.warehouse': db.records['stock.warehouse'].map((w) => (w.id === supplier ? { ...w, active: false } : w)) } };
-  assert.equal(options(db).some((k) => k.startsWith('resupply:')), false);
+  assert.deepEqual(resupply(db), []);
 });

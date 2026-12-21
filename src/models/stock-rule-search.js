@@ -50,7 +50,8 @@ function warehouseRouteServes(db, product, route, company) {
     return Boolean(product.vendor_id) || (db.records['product.supplierinfo'] ?? []).some((s) => s.product_id === product.id && (!s.company_id || s.company_id === company));
   }
   if (rules.some((r) => r.action === 'manufacture')) {
-    return (db.records['mrp.bom'] ?? []).some((b) => b.product_id === product.id && b.active !== false && (!b.company_id || b.company_id === company));
+    // Odoo mrp: only a manufacturing (normal) bill of materials, not a kit.
+    return (db.records['mrp.bom'] ?? []).some((b) => b.product_id === product.id && b.active !== false && !['phantom', 'kit'].includes(b.type) && (!b.company_id || b.company_id === company));
   }
   return true;
 }

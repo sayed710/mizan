@@ -29,6 +29,12 @@ function ensureGlobalRoute(db, company, key) {
   return create(db, 'stock.route', { ...GLOBAL_ROUTES[key], global_route: key, company_id: company, warehouse_ids: [], supply_rule_ids: [] }).db;
 }
 
+/** The company's global route of `key` (buy, manufacture, mto, dropship), created when it has none yet. Returns { db, id }. */
+export function globalRouteId(db, company, key) {
+  const next = ensureGlobalRoute(db, company, key);
+  return { db: next, id: allRoutes(next).find((r) => r.global_route === key && (r.company_id ?? 1) === company)?.id ?? null };
+}
+
 /**
  * Product routes for the old `route` selection and `route_id` (the migration and clients older than route_ids):
  * the global routes that supply as the selection did (Replenish on Order with Buy or Manufacture, or Dropship) for
