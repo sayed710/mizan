@@ -6,9 +6,11 @@ import { seed } from './seed.js';
 import { ensureWarehouseLocations, planTransferChains, resupplyTransfer } from './models/warehouse.js';
 import { globalRoute, routeRules } from './models/stock-rules.js';
 import { migrate, MIGRATIONS } from './migrations.js';
-import { freeQty } from './models/picking.js';
+import { freeQty, freeQtyAt } from './models/picking.js';
+import { routeAction } from './models/routes.js';
 import { defaultRuleRoute } from './models/orderpoint-forecast.js';
 import { ruleChain } from './models/rule-steps.js';
+import { applyDiff } from './sync.js';
 import { addDays, today } from './models/common.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
@@ -102,6 +104,27 @@ test("a product's own route serves its lines while the rest of the order takes t
   ]);
 });
 
+test("a package's route serves the push steps too: its push rule beats the warehouse's (Odoo _get_push_rule, packaging routes)", () => {
+  let db = configured({ delivery_steps: 'pick_ship' });
+  const wh = mainWh(db);
+  const customers = search(db, 'stock.location').find((l) => l.usage === 'customer').id;
+  // A package route with only a push rule from Output to the customer, through the internal type.
+  const route = create(db, 'stock.route', { name: 'Package hand-over', company_id: 1 });
+  const push = create(route.db, 'stock.rule', { name: 'Package hand-over', action: 'push', route_id: route.id, location_src_id: wh.wh_output_stock_loc_id,
+    location_dest_id: customers, picking_type_id: wh.int_type_id, warehouse_id: wh.id, company_id: 1 });
+  db = push.db;
+  const plain = ruleChain(db, 7, customers, { warehouse_id: wh.id, upstream: false });
+  assert.deepEqual(plain.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick', 'Delivery Orders']);
+  const packed = ruleChain(db, 7, customers, { warehouse_id: wh.id, upstream: false, package_route_ids: [route.id] });
+  assert.deepEqual(packed.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick', typeName(db, wh.int_type_id)]);
+  assert.equal(packed.steps[1].rule_id, push.id);
+  // The delivery planner passes the line's package route to the whole chain.
+  const pkg = create(db, 'stock.quant.package', { name: 'PKG-ROUTE', route_id: route.id });
+  db = pkg.db;
+  const [chain] = planTransferChains(db, wh.id, 'outgoing', [{ product_id: 7, qty: 1 }], { lineValues: [{ package_id: pkg.id }] });
+  assert.deepEqual(chain.map((s) => s.picking_type_id), [wh.pick_type_id, wh.int_type_id]);
+});
+
 test('a chain the rules leave short of its destination takes the warehouse step path', () => {
   let db = configured({ reception_steps: 'two_steps' });
   const wh = mainWh(db);
@@ -156,6 +179,48 @@ test('product routes: the old supply selection and single route become route_ids
   assert.deepEqual(models['product.category'].fields.total_route_ids.compute(read(categ.db, 'product.category', categ.id), categ.db), [custom.id]);
 });
 
+test('an older client syncing route / route_id keeps its product and category routes, and its route lines (Qodo #460)', () => {
+  let db = seed();
+  const mto = globalRoute(db, 1, 'mto').id;
+  const manufacture = globalRoute(db, 1, 'manufacture').id;
+  const custom = create(db, 'stock.route', { name: 'Custom', product_selectable: true, product_categ_selectable: true, company_id: 1 });
+  db = custom.db;
+  db = write(db, 'stock.route', mto, { active: false });
+  const nextId = (model) => Math.max(0, ...db.records[model].map((r) => r.id)) + 1;
+  const oldView = (r) => { const { route_ids: _ids, ...rest } = r; return rest; };
+  // Creates: a product with the old selection and single route, a category with its single route, a route with its
+  // supply lines in rule_ids.
+  const [pid, cid, rid] = [nextId('product'), nextId('product.category'), nextId('stock.route')];
+  let server = applyDiff(db, { upserts: {
+    product: [{ ...oldView(read(db, 'product', 3)), id: pid, name: 'Old client table', route: 'mto_make', route_id: custom.id }],
+    'product.category': [{ ...oldView(db.records['product.category'][0]), id: cid, name: 'Old client category', route_id: custom.id }],
+    'stock.route': [{ id: rid, name: 'Old client buy', active: true, company_id: 1, rule_ids: [{ sequence: 10, action: 'mto_buy' }] }],
+  } });
+  const product = (id) => server.records.product.find((p) => p.id === id);
+  const category = (id) => server.records['product.category'].find((c) => c.id === id);
+  assert.deepEqual(product(pid).route_ids, [custom.id, mto, manufacture]);
+  assert.equal('route' in product(pid) || 'route_id' in product(pid), false, 'the old keys are not stored');
+  assert.equal(read(server, 'stock.route', mto).active, true, 'Replenish on Order restored, as a write does');
+  assert.deepEqual(category(cid).route_ids, [custom.id]);
+  assert.equal('route_id' in category(cid), false);
+  assert.deepEqual(server.records['stock.route'].find((r) => r.id === rid).supply_rule_ids.map((l) => l.action), ['mto_buy']);
+  // Edits: the base holds the old keys the client changed; the routes change as the old fields say.
+  const legacy = { ...oldView(product(pid)), route: 'stock', route_id: custom.id };
+  server = applyDiff(server, { upserts: { product: [legacy] }, bases: { product: { [pid]: { route: 'mto_make' } } } });
+  assert.deepEqual(product(pid).route_ids, [custom.id], 'From Stock drops the supply routes, the single route stays');
+  server = applyDiff(server, { upserts: { product: [{ ...legacy, route_id: null }] }, bases: { product: { [pid]: { route_id: custom.id } } } });
+  assert.deepEqual(product(pid).route_ids ?? [], []);
+  // An edit of another field leaves the routes alone, whatever its stale view of them says.
+  server = write(server, 'product', pid, { route_ids: [manufacture] });
+  server = applyDiff(server, { upserts: { product: [{ ...legacy, name: 'Renamed', route: 'stock', route_id: null }] }, bases: { product: { [pid]: { name: 'Old client table' } } } });
+  assert.equal(product(pid).name, 'Renamed');
+  assert.deepEqual(product(pid).route_ids, [manufacture]);
+  // A routes edit from a view someone else changed meanwhile conflicts instead of overwriting.
+  assert.throws(() => applyDiff(server, { upserts: { product: [{ ...legacy, route: 'dropship' }] }, bases: { product: { [pid]: { route: 'stock' } } } }), /changed by someone else/);
+  server = applyDiff(server, { upserts: { 'product.category': [{ ...oldView(category(cid)), route_id: null }] }, bases: { 'product.category': { [cid]: { route_id: custom.id } } } });
+  assert.deepEqual(category(cid).route_ids, []);
+});
+
 test('migration 117 moves product and category routes to route_ids, once', () => {
   let db = seed();
   const mto = globalRoute(db, 1, 'mto').id;
@@ -202,6 +267,32 @@ test('sale lines are supplied as the rules say: Replenish on Order with Buy or M
   assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'stock', 'enough in stock');
   sale = confirmSale(db, [{ product_id: 7, qty: free + 5, price_unit: 5, tax: 0 }]);
   assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy', 'not enough: bought on order');
+});
+
+test('Take From Stock, if unavailable, compares the line in the stock unit with what is free at the rule source, for the order company', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  const mto = globalRoute(db, 1, 'mto').id;
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'mts_else_mto' });
+  db = write(db, 'product', 7, { vendor_id: 2, route_ids: [mto] });
+  assert.equal(freeQty(db, 7), 40);
+  const dozens = search(db, 'uom.uom').find((u) => u.name === 'Dozens').id;
+  // Odoo compares the move's product_qty: 3 dozen (36) come from stock, 4 dozen (48) are bought.
+  assert.equal(routeAction(db, read(db, 'product', 7), { product_id: 7, qty: 3, uom_id: dozens }), 'stock');
+  assert.equal(routeAction(db, read(db, 'product', 7), { product_id: 7, qty: 4, uom_id: dozens }), 'mto_buy');
+  const sale = confirmSale(db, [{ product_id: 7, qty: 4, uom_id: dozens, price_unit: 5, tax: 0 }]);
+  assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy');
+  // The rule takes from a shelf: only what is free there counts, not the rest of the stock.
+  let shelf;
+  ({ db, id: shelf } = create(db, 'stock.location', { name: 'WH/Stock/Reserve', parent_id: wh.lot_stock_id, usage: 'internal', company_id: 1 }));
+  db = create(db, 'stock.quant', { product_id: 7, location_id: shelf, quantity: 5, company_id: 1 }).db;
+  db = write(db, 'stock.rule', wh.mto_pull_id, { location_src_id: shelf });
+  assert.equal(freeQtyAt(db, 7, { company: 1, locationId: shelf }), 5);
+  assert.equal(routeAction(db, read(db, 'product', 7), { product_id: 7, qty: 5 }), 'stock');
+  assert.equal(routeAction(db, read(db, 'product', 7), { product_id: 7, qty: 6 }), 'mto_buy', 'more than the shelf holds');
+  // Another company's stock is not this one's.
+  assert.equal(freeQtyAt(db, 7, { company: 2 }), 0);
+  assert.equal(freeQtyAt(db, 7, { company: 2, locationId: shelf }), 0);
 });
 
 test('a new reordering rule manufactures or buys as the product routes say', () => {

@@ -54,6 +54,67 @@ export function legacyRouteIds(db, { route, route_id: routeId, company = null, c
   return { db: next, ids };
 }
 
+/** The keys clients older than route_ids send for a product's or a category's routes. */
+const LEGACY_ROUTE_KEYS = { product: ['route', 'route_id'], 'product.category': ['route_id'] };
+const isRow = (r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r);
+const sentLegacy = (model, r) => isRow(r) && LEGACY_ROUTE_KEYS[model].some((k) => k in r);
+const withoutLegacy = (model, r) => Object.fromEntries(Object.entries(r).filter(([k]) => !LEGACY_ROUTE_KEYS[model].includes(k)));
+const sameIds = (a, b) => a.length === b.length && a.every((id) => b.includes(id));
+
+/**
+ * The routes `vals`' old keys give over `current`: a product's as its ORM write does (sales.js productRouteVals), a
+ * category's old single route replacing its routes (productconfig.js categoryRouteVals). Routes equal to `current`
+ * (the stored value, which may be unset) are `current` itself, in its order. Returns { db, ids }.
+ */
+function legacyIds(db, model, vals, current, company) {
+  const res = model === 'product.category' ? { db, ids: vals.route_id ? [vals.route_id] : [] }
+    : legacyRouteIds(db, { route: vals.route ?? undefined, route_id: 'route_id' in vals ? vals.route_id ?? null : undefined, company, current: current ?? [] });
+  return { db: res.db, ids: sameIds(res.ids, current ?? []) ? current : res.ids };
+}
+
+/**
+ * A change set from a client older than route_ids sends products' `route` / `route_id` and categories' `route_id`,
+ * which sync merges past the ORM hooks (and cleanRecord drops): those upserts become route_ids over the stored routes,
+ * as a write would make them, and an edit base holding the old keys is compared through the same reading, so an edit
+ * of the routes lands and a change someone else made meanwhile still conflicts. An edit whose base leaves the old keys
+ * out did not touch the routes and keeps the stored ones. Returns { db (Replenish on Order routes the selection needs,
+ * created or restored), d }.
+ */
+export function legacyProductRouteChanges(db, d) {
+  let next = db;
+  let upserts = d?.upserts;
+  let bases = d?.bases;
+  for (const model of Object.keys(LEGACY_ROUTE_KEYS)) {
+    const recs = d?.upserts?.[model];
+    const modelBases = isRow(d?.bases?.[model]) ? d.bases[model] : null;
+    if (!Array.isArray(recs) || !recs.some((r) => sentLegacy(model, r) || sentLegacy(model, modelBases?.[r?.id]))) continue;
+    const stored = new Map((db.records?.[model] ?? []).map((r) => [r.id, r]));
+    const nextBases = modelBases ? { ...modelBases } : null;
+    const converted = recs.map((raw) => {
+      if (!isRow(raw)) return raw;
+      const base = isRow(modelBases?.[raw.id]) ? modelBases[raw.id] : null;
+      const legacyBase = sentLegacy(model, base) && !('route_ids' in base);
+      if (!sentLegacy(model, raw) && !legacyBase) return raw;
+      if (base && sentLegacy(model, base)) nextBases[raw.id] = withoutLegacy(model, base);
+      // A new client's own route_ids win, as in the ORM hooks; an edit that left the routes alone keeps them.
+      if ('route_ids' in raw || (base && !legacyBase)) return withoutLegacy(model, raw);
+      const prior = stored.get(raw.id);
+      const current = prior?.route_ids;
+      const company = raw.company_id !== undefined ? raw.company_id : prior?.company_id ?? null;
+      if (legacyBase) nextBases[raw.id] = { ...nextBases[raw.id], route_ids: legacyIds(db, model, base, current, company).ids };
+      // An edit changes only the old keys its base holds (one it dropped reads as cleared); a create or an edit
+      // without a base sends them all.
+      const vals = legacyBase ? Object.fromEntries(LEGACY_ROUTE_KEYS[model].filter((k) => k in base).map((k) => [k, raw[k] ?? null])) : raw;
+      const res = legacyIds(next, model, vals, current, company);
+      next = res.db;
+      return { ...withoutLegacy(model, raw), route_ids: res.ids };
+    });
+    upserts = { ...upserts, [model]: converted };
+    if (nextBases) bases = { ...bases, [model]: nextBases };
+  }
+  return { db: next, d: upserts === d?.upserts && bases === d?.bases ? d : { ...d, upserts, bases } };
+}
+
 /** A product's supply as the old selection named it, read from its own routes (for code that still asks that). */
 export function productSupplyKind(db, product) {
   const keys = new Set(productRouteIds(product).map((id) => routeById(db, id)).filter((r) => r && r.active !== false).map((r) => r.global_route));

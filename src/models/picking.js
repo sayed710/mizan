@@ -76,10 +76,32 @@ const lotNameLookup = (db) => {
 /** Free stock of the default location and its shelves after reservations in the active company; lots past their removal date are not free. */
 export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null) {
   const company = getActiveCompany() ?? db.settings?.current_company_id ?? 1;
+  return freeQtyAt(db, productId, { company, exceptPickingId, exceptMoId });
+}
+
+/** The quants of `productId` that are free to use in `locationId` and its shelves for `company` (lots past their removal date are not). */
+const usableQuants = (db, productId, company, locationId) => {
+  const places = childLocationIds(db, locationId);
+  return (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company && places.has(q.location_id) && !(q.lot_id && pastRemoval(db, q.lot_id)));
+};
+
+/**
+ * Free stock of `productId` in `locationId` (default: the company's stock location) and its shelves for `company`,
+ * after reservations, in the product's stock unit (Odoo product free_qty read with a location context, as the
+ * Take From Stock, if unavailable, Trigger Another Rule method does at the rule's source).
+ */
+export function freeQtyAt(db, productId, { company = getActiveCompany() ?? db.settings?.current_company_id ?? 1, locationId = null, exceptPickingId = null, exceptMoId = null } = {}) {
   const location = defaultStockLocationId(db, company);
-  const places = childLocationIds(db, location);
+  if (locationId && locationId !== location) {
+    // Another location: what its quants hold, less what is reserved on them (a database without quants keeps its
+    // stock in the default location only).
+    const usable = usableQuants(db, productId, company, locationId);
+    if (!usable.length) return 0;
+    const allocation = quantReservationMap(db, productId, company, { exceptPickingId, exceptMoId });
+    return usable.reduce((sum, q) => sum + (Number(q.quantity) || 0) - (allocation.get(q.id) || 0), 0);
+  }
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
-  const usable = quants.filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && !(q.lot_id && pastRemoval(db, q.lot_id)));
+  const usable = usableQuants(db, productId, company, location);
   const onHand = quants.length ? usable.reduce((sum, q) => sum + q.quantity, 0)
     : company === (read(db, 'product', productId)?.company_id ?? 1) ? Number(read(db, 'product', productId)?.qty_available) || 0 : 0;
   if (quants.length) {

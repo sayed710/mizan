@@ -49,7 +49,11 @@ function pushSteps(db, productId, first, finalId, values) {
     const destLoc = location(db, current.location_dest_id);
     // Odoo: no warehouse when the destination is in none.
     const warehouseId = locationWarehouseId(db, destLoc) ? current.warehouse_id ?? values.warehouse_id ?? null : null;
-    const rule = getPushRule(db, productId, current.location_dest_id, { route_ids: values.route_ids ?? [], warehouse_id: warehouseId, company_id: values.company_id });
+    // Odoo _get_push_rule searches the move's routes, then its packaging's (the package route here), then the
+    // product's and the warehouse's: the moves a rule creates keep the procurement's packaging.
+    const rule = getPushRule(db, productId, current.location_dest_id, {
+      route_ids: values.route_ids ?? [], package_route_ids: values.package_route_ids ?? [], warehouse_id: warehouseId, company_id: values.company_id,
+    });
     if (!rule) break;
     const dest = towardsFinal(db, rule.location_dest_id, finalId, values.company_id);
     if (!dest || seen.has(dest)) break;

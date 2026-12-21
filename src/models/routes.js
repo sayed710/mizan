@@ -6,7 +6,7 @@ import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.
 import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
-import { doneQty, freeQty } from './picking.js';
+import { doneQty, freeQtyAt } from './picking.js';
 import { getRule } from './stock-rule-search.js';
 import { mainWarehouse } from './stock-location.js';
 import { categoryRouteIds, customerLocationId, productRouteIds, productSupplyKind, ruleSupply } from './product-routes.js';
@@ -47,12 +47,15 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
   if (!customers) return { action: productSupplyKind(db, product), rule: null };
   // Odoo: the order's warehouse (its company's default one when the order names none, as its delivery takes).
   const warehouseId = ctx.warehouse_id ?? mainWarehouse(db, company)?.id ?? null;
-  const values = { route_ids: line.route_id ? [line.route_id] : [], package_route_ids: pkg?.route_id ? [pkg.route_id] : [], warehouse_id: warehouseId, company_id: company, qty: Number(line.qty) || 0, product };
+  // Odoo compares the move's product_qty, the line's quantity in the product's unit.
+  const qty = lineToStockQty(db, { ...line, qty: Number(line.qty) || 0 }, product);
+  const values = { route_ids: line.route_id ? [line.route_id] : [], package_route_ids: pkg?.route_id ? [pkg.route_id] : [], warehouse_id: warehouseId, company_id: company, qty, product };
   const rule = getRule(db, product.id, customers, values);
   // A database whose warehouses have no rules yet supplies as the product's own routes say.
   if (!rule) return { action: productSupplyKind(db, product), rule: null };
-  // Take From Stock, if unavailable, Trigger Another Rule: what is free in the stock location (picking.js freeQty).
-  return ruleSupply(db, product.id, rule, values, () => freeQty(db, product.id));
+  // Take From Stock, if unavailable, Trigger Another Rule: what is free at the rule's source for the order's company
+  // (Odoo stock.move _prepare_procurement_qty: free_qty with the move's source location as context).
+  return ruleSupply(db, product.id, rule, values, (src) => freeQtyAt(db, product.id, { company, locationId: src }));
 }
 
 /** The supply action of a sale line (routeSupply): stock, mto_buy, mto_make or dropship. */
