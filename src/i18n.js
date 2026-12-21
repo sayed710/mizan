@@ -5179,7 +5179,7 @@ const ar = {
   'Select an account that is not receivable, payable, cash or credit card': 'اختر حساباً ليس من المدينين أو الدائنين أو النقدية أو بطاقات الائتمان',
   'The stock valuation account belongs to another company': 'حساب تقييم المخزون يتبع شركة أخرى',
   'Only Accounting users can change the stock valuation account of a location': 'مستخدمو المحاسبة فقط يمكنهم تغيير حساب تقييم المخزون للموقع',
-  'Only inventory loss locations have a stock valuation account': 'حساب تقييم المخزون متاح لمواقع فاقد المخزون فقط',
+  'Only inventory loss and production locations have a stock valuation account': 'حساب تقييم المخزون متاح لمواقع فاقد المخزون ومواقع الإنتاج فقط',
   'Select an active stock valuation account': 'اختر حساب تقييم مخزون نشطاً',
   'Costing Method Change': 'تغيير طريقة التكلفة',
   'Partner Name': 'اسم الشريك',

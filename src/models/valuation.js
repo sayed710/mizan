@@ -162,14 +162,15 @@ export function returnSourceLayers(db, layer, sourceDb = db) {
  * Odoo's location accounts (`stock.location.valuation_account_id`, stock_account stock_move.py
  * `_get_account_move_line_vals`): goods leaving a location with an account are credited to it, else goods
  * arriving at one are debited to it, as the counterpart of the stock valuation account. Scrap and inventory-loss
- * locations use it as their loss account; a count booked without a transfer uses the company's adjustment location.
+ * locations use it as their loss account, production locations as their production account; a count booked without a
+ * transfer uses the company's adjustment location.
  * Without an account, the usual counterpart applies.
  */
 function locationCounterpart(db, layer, picking, company) {
   const locations = picking ? [picking.location_id, picking.location_dest_id].map((id) => id && read(db, 'stock.location', id))
     : layer.kind === 'adjustment' ? [inventoryAdjustmentLocation(db, company, read(db, 'product', layer.product_id))] : [];
   for (const location of locations) {
-    if (location?.usage === 'inventory' && location.valuation_account_id) return configuredAccount(db, location.valuation_account_id, company, 'stock valuation', location.name || 'the location');
+    if (['inventory', 'production'].includes(location?.usage) && location.valuation_account_id) return configuredAccount(db, location.valuation_account_id, company, 'stock valuation', location.name || 'the location');
   }
   return null;
 }

@@ -63,14 +63,17 @@ const EXCLUDED_ACCOUNT_TYPES = ['asset_receivable', 'liability_payable', 'asset_
 /** Choosing the loss account is ledger routing: for Accounting users and administrators. */
 const mayRouteLedger = (ctx) => !ctx || ctx.isAdmin || !ctx.apps || ctx.apps.includes('accounting');
 
-/** A chosen loss account must be one the location's company can post to, on an inventory-loss location. */
+/** Locations whose own account books what leaves stock for them (Odoo stock.location `_get_valuation_account`). */
+const ACCOUNT_USAGES = ['inventory', 'production'];
+
+/** A chosen loss account must be one the location's company can post to, on an inventory-loss or production location. */
 function locationAccountError(db, before, location, ctx) {
   const changed = ['valuation_account_id', 'usage', 'company_id'].some((key) => (before?.[key] ?? null) !== (location[key] ?? null));
   if (!changed) return null;
   const id = location.valuation_account_id ?? null;
   if ((before?.valuation_account_id ?? null) !== id && !mayRouteLedger(ctx)) return 'Only Accounting users can change the stock valuation account of a location';
   if (id == null) return null;
-  if (location.usage !== 'inventory') return 'Only inventory loss locations have a stock valuation account';
+  if (!ACCOUNT_USAGES.includes(location.usage)) return 'Only inventory loss and production locations have a stock valuation account';
   const account = read(db, 'account.account', id);
   if (!account || account.active === false) return 'Select an active stock valuation account';
   if (EXCLUDED_ACCOUNT_TYPES.includes(account.account_type)) return 'Select an account that is not receivable, payable, cash or credit card';
@@ -104,11 +107,11 @@ export const valuationChangeModels = {
         valuation_account_id: {
           type: 'many2one', relation: 'account.account', label: 'Stock Valuation Account',
           domain: (account, r) => account.active !== false && !EXCLUDED_ACCOUNT_TYPES.includes(account.account_type) && accountInCompany(account, r?.company_id ?? 1),
-          hideWhen: (r) => r?.usage !== 'inventory',
+          hideWhen: (r) => !ACCOUNT_USAGES.includes(r?.usage),
           help: 'Expense account used to re-qualify products removed from stock and sent to this location',
         },
       },
-      onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && r.usage !== 'inventory' && r.valuation_account_id ? { valuation_account_id: null } : {}) }),
+      onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && !ACCOUNT_USAGES.includes(r.usage) && r.valuation_account_id ? { valuation_account_id: null } : {}) }),
       guard: (db, before, after, ctx, vals) => base.guard?.(db, before, after, ctx, vals) ?? locationAccountError(db, before, after, ctx),
       form: { ...base.form, groups: [...base.form.groups, ['valuation_account_id']] },
     };
