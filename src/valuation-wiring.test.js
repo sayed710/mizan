@@ -272,7 +272,8 @@ test('bill-before-receipt and invoice-before-delivery show interim account nets 
   assert.equal(delta(f.db, db, '110200'), 0);
   assert.equal(delta(f.db, db, '110100'), 60);
 
-  const sale = create(db, 'sale.order', { partner_id: 1, invoice_policy: 'order', order_line: [{ product_id: f.id, qty: 2, price_unit: 25 }] });
+  db = write(db, 'product', f.id, { invoice_policy: 'order' });
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: f.id, qty: 2, price_unit: 25 }] });
   db = run(sale.db, 'sale.order', sale.id, 'Confirm');
   const delivery = search(db, 'stock.picking').find((p) => p.sale_id === sale.id);
   const draftInv = run(db, 'sale.order', sale.id, 'Create Invoice');

@@ -96,7 +96,7 @@ test('SRV-1: Review > Sales > Invoices To Be Issued / Invoiced Not Delivered fil
     order_line: [
       { product_id: product.id, name: 'Widget To Issue', qty: 5, qty_delivered: 5, qty_invoiced: 2, price_unit: 100, tax: 0 },
       { product_id: product.id, name: 'Widget Inv Not Del', qty: 4, qty_delivered: 1, qty_invoiced: 4, price_unit: 100, tax: 0 },
-      { name: 'Down Payment', qty: 1, qty_delivered: 1, qty_invoiced: 0, price_unit: 100, down_payment_key: 'dp-srv1' },
+      { name: 'Down Payment', qty: 1, qty_delivered: 1, qty_invoiced: 0, price_unit: 100, is_downpayment: true },
     ],
   });
   db = order1.db;
