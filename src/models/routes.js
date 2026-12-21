@@ -26,11 +26,33 @@ export function routeAction(db, product, line = {}) {
   if (!id) return product.route || 'stock';
   const route = read(db, 'stock.route', id);
   if (!route || route.active === false) throw new Error('Select an active route');
+  if (!(route.supply_rule_ids ?? []).length) return ruleAction(db, product, route);
   const categoryIds = new Set();
   for (let c = read(db, 'product.category', product.categ_id); c && !categoryIds.has(c.id); c = read(db, 'product.category', c.parent_id)) categoryIds.add(c.id);
-  const rule = [...(route.rule_ids ?? [])].filter((r) => (!r.product_id || r.product_id === product.id) && (!r.categ_id || categoryIds.has(r.categ_id)) && (!r.package_id || r.package_id === line.package_id)).sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10))[0];
+  const rule = [...(route.supply_rule_ids ?? [])].filter((r) => (!r.product_id || r.product_id === product.id) && (!r.categ_id || categoryIds.has(r.categ_id)) && (!r.package_id || r.package_id === line.package_id)).sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10))[0];
   if (!rule || !['stock', 'mto_buy', 'mto_make', 'dropship'].includes(rule.action)) throw new Error('The selected route has no applicable rule');
   return rule.action;
+}
+
+/**
+ * The supply a route without supply rules gives, read from its stock.rule records: a Buy rule to a customer location
+ * dropships, a Buy or Manufacture rule buys or manufactures on order, and a make-to-order pull (the MTO route) is served
+ * like Odoo's warehouse routes would serve it: Manufacture (sequence 5) when the product has a bill of materials, else
+ * Buy (sequence 10) when it has a vendor. Any other route with rules (receipt, delivery, resupply) serves from stock.
+ */
+function ruleAction(db, product, route) {
+  const rules = (db.records['stock.rule'] ?? []).filter((r) => r.route_id === route.id && r.active !== false);
+  if (!rules.length) throw new Error('The selected route has no applicable rule');
+  const usage = (id) => read(db, 'stock.location', id)?.usage;
+  if (rules.some((r) => r.action === 'buy' && usage(r.location_dest_id) === 'customer')) return 'dropship';
+  if (rules.some((r) => r.action === 'buy')) return 'mto_buy';
+  if (rules.some((r) => r.action === 'manufacture')) return 'mto_make';
+  if (rules.some((r) => ['pull', 'pull_push'].includes(r.action) && r.procure_method === 'make_to_order' && usage(r.location_dest_id) === 'customer')) {
+    if (search(db, 'mrp.bom').some((b) => b.product_id === product.id)) return 'mto_make';
+    if (product.vendor_id) return 'mto_buy';
+    throw new Error('The selected route has no applicable rule');
+  }
+  return 'stock';
 }
 
 /**
@@ -250,13 +272,14 @@ export const routeModels = {
       name: { type: 'char', label: 'Name', required: true }, active: { type: 'boolean', label: 'Active' },
       supplied_wh_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Supplied Warehouse', readonly: true },
       supplier_wh_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Supplier Warehouse', readonly: true },
-      rule_ids: { type: 'one2many', label: 'Rules', fields: {
+      // Mizan's supply rules (before stock.rule): which supply applies to which product, category or package.
+      supply_rule_ids: { type: 'one2many', label: 'Supply Rules', fields: {
         sequence: { type: 'integer', label: 'Sequence' }, product_id: { type: 'many2one', relation: 'product', label: 'Product' },
         categ_id: { type: 'many2one', relation: 'product.category', label: 'Product Category' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' },
         action: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       }, newLine: () => ({ sequence: 10, action: 'stock' }) },
     },
-    defaults: () => ({ active: true, rule_ids: [] }),
+    defaults: () => ({ active: true, supply_rule_ids: [] }),
     guard: (db, before, r) => {
       if (before && ((before.supplied_wh_id ?? null) !== (r.supplied_wh_id ?? null) || (before.supplier_wh_id ?? null) !== (r.supplier_wh_id ?? null))) {
         return 'Supplied and supplier warehouses cannot be changed after creation';
@@ -277,7 +300,7 @@ export const routeModels = {
       return null;
     },
     list: ['name', 'active'],
-    form: { title: 'name', groups: [['active'], ['supplied_wh_id', 'supplier_wh_id']], tabs: [{ label: 'Rules', fields: ['rule_ids'] }] },
+    form: { title: 'name', groups: [['active'], ['supplied_wh_id', 'supplier_wh_id']], tabs: [{ label: 'Supply Rules', fields: ['supply_rule_ids'] }] },
   },
   'stock.location': {
     label: 'Locations',

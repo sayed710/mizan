@@ -33,6 +33,7 @@ import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { propagatePurchaseDeadlines, propagateSaleDeadlines } from './models/picking-corrections.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
+import { ensureWarehouseRoutes } from './models/stock-rules.js';
 import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
@@ -1776,7 +1777,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     if (!currentWh) continue;
     const nextDb = syncWarehouseResupplyRoutes({ ...db, records, seq: stagedSeq }, currentWh, stored(model, rec.id), sentRoutes);
     if (nextDb.records !== records) {
-      growth += json(nextDb.records['stock.route']) - json(records['stock.route']);
+      growth += ['stock.route', 'stock.rule', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
+      records = nextDb.records;
+      stagedSeq = nextDb.seq;
+      seen.records = records;
+    }
+  }
+  // A warehouse's generated routes and rules follow its steps on the server too, for a client that did not send them.
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.warehouse') continue;
+    const nextDb = ensureWarehouseRoutes({ ...db, records, seq: stagedSeq }, rec.id);
+    if (nextDb.records !== records) {
+      growth += ['stock.route', 'stock.rule', 'stock.warehouse', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;

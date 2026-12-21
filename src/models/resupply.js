@@ -55,7 +55,7 @@ function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
     company_id: supplied.company_id ?? 1,
     supplied_wh_id: supplied.id,
     supplier_wh_id: supplier.id,
-    rule_ids: [{ sequence: 10, action: 'stock' }],
+    supply_rule_ids: [{ sequence: 10, action: 'stock' }],
   }).db;
 }
 
