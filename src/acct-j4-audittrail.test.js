@@ -161,13 +161,13 @@ test('local write with company audit_trail generates structured tracking message
     move_type: 'entry',
     company_id: 1,
     date: '2026-02-01',
-    line_ids: [{ line_id: 'item-1', account_id: cash, name: 'Item 1', debit: 50, credit: 0 }],
+    line_ids: [{ account_id: cash, name: 'Item 1', debit: 50, credit: 0 }],
   });
   db = inv.db;
   const updated = write(db, 'account.move', inv.id, {
     line_ids: [
-      { line_id: 'item-1', account_id: cash, name: 'Item 1', debit: 150, credit: 0 },
-      { line_id: 'item-2', account_id: cash, name: 'Item 2', debit: 25, credit: 0 },
+      { account_id: cash, name: 'Item 1', debit: 150, credit: 0 },
+      { account_id: cash, name: 'Item 2', debit: 25, credit: 0 },
     ],
   });
   const rows = collectAuditTrailRows(updated, updated, null, null);
@@ -199,7 +199,9 @@ test('a synced journal item edit keeps its audit field and old/new values, even 
   const move = create(db, 'account.move', { move_type: 'entry', company_id: 1, date: '2026-02-01', line_ids: [{ account_id: cash, name: 'A', debit: 50, credit: 0 }, { account_id: sales, name: 'A', debit: 0, credit: 50 }] });
   const server = applyDiff(db, diffDb(db, move.db), { isAdmin: true });
   const stored = read(server, 'account.move', move.id);
-  const edited = write(server, 'account.move', move.id, { line_ids: stored.line_ids.map((l, i) => ({ ...l, line_id: `client-${i}`, debit: l.debit ? 80 : 0, credit: l.credit ? 80 : 0 })) });
+  const written = write(server, 'account.move', move.id, { line_ids: stored.line_ids.map((l) => ({ ...l, debit: l.debit ? 80 : 0, credit: l.credit ? 80 : 0 })) });
+  // An older client keeps its own line ids on the items it sends; the ORM refuses them, so they are added to the stored record.
+  const edited = { ...written, records: { ...written.records, 'account.move': written.records['account.move'].map((m) => (m.id === move.id ? { ...m, line_ids: m.line_ids.map((l, i) => ({ ...l, line_id: `client-${i}` })) } : m)) } };
   const after = applyDiff(server, diffDb(server, edited), { isAdmin: true });
   const msg = (after.messages ?? []).filter((m) => m.model === 'account.move' && m.res_id === move.id && m.field === 'line_ids').at(-1);
   assert.ok(msg, 'the tracking message keeps its field');

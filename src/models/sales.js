@@ -4,7 +4,7 @@ import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, pickingInstructions, vendorWarnings } from './crm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { models } from '../registry.js';
-import { purchaseLineId } from './purchase-links.js';
+import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
@@ -411,7 +411,9 @@ function invoiceFrom(db, order, moveType, originField, options = {}) {
     .map((l) => ({ ...l, qty: qtyToInvoice(db, l, order) }))
     .filter((l) => l.qty > 0)
     // A line without its own description is labelled with the product, as when the product is picked on the invoice.
-    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }));
+    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
+    // A bill line keeps the link to its order line; receipt and billing bookkeeping stays on the order.
+    .map((l) => (moveType === 'in_invoice' ? billLineOf(l) : l));
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);
   else if (lines.length && moveType === 'out_invoice') {
     if (order.order_line.every((l) => invoiceable(l) >= (Number(l.qty) || 0)) && search(db, 'account.move').some((m) => m.sale_id === order.id && m.move_type === 'out_invoice' && m.state === 'draft' && (m.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0))) throw new Error('Post or cancel the draft down payment before creating the final invoice');

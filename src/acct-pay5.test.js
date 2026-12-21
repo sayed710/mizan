@@ -191,7 +191,7 @@ test('reversing a payment from a posted SEPA batch cancels the line and leaves f
     'res.company': db.records['res.company'].map((c) => c.id === 1 ? { ...c, currency_id: eur.id } : c),
     'account.journal': db.records['account.journal'].map((j) => j.id === bank.id ? { ...j, bank_account_id: 200, currency_id: eur.id } : j),
     'res.partner.bank': [...(db.records['res.partner.bank'] ?? []), { id: 200, account_number: 'DE89370400440532013000', bank_bic: 'COBADEFFXXX' }, { id: 201, account_number: 'FR7630006000011234567890189', partner_id: partner.id, allow_out_payment: true }],
-    'account.move': [...db.records['account.move'], { id: 200, name: 'ENTRY/200', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ id: 2001, account_id: bank.default_account_id ?? 1, debit: 0, credit: 25 }, { id: 2002, account_id: 2, debit: 25, credit: 0 }], company_id: 1 }],
+    'account.move': [...db.records['account.move'], { id: 200, name: 'ENTRY/200', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 25 }, { account_id: 2, debit: 25, credit: 0 }], company_id: 1 }],
     'account.payment': [...(db.records['account.payment'] ?? []), { id: 200, name: 'PAY/200', state: 'posted', move_id: 200, company_id: 1, journal_id: bank.id, payment_type: 'outbound', partner_type: 'supplier', partner_id: partner.id, partner_bank_id: 201, payment_method_line_id: method.id, amount: 25, currency_id: eur.id, memo: 'To Reverse', date: '2026-11-21' }],
     'account.batch.payment': [batch],
   }, seq: { ...db.seq, 'account.batch.payment': 200, 'account.payment': 200, 'account.move': 200, 'res.partner.bank': 201 } };
@@ -255,8 +255,8 @@ test('a partially reversed SEPA batch marks original file ineligible and generat
     ],
     'account.move': [
       ...db.records['account.move'],
-      { id: 251, name: 'ENTRY/251', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ id: 2511, account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { id: 2512, account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
-      { id: 252, name: 'ENTRY/252', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ id: 2521, account_id: bank.default_account_id ?? 1, debit: 0, credit: 45 }, { id: 2522, account_id: 2, debit: 45, credit: 0 }], company_id: 1 },
+      { id: 251, name: 'ENTRY/251', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
+      { id: 252, name: 'ENTRY/252', state: 'posted', move_type: 'entry', date: '2026-11-21', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 45 }, { account_id: 2, debit: 45, credit: 0 }], company_id: 1 },
     ],
     'account.payment': [
       ...(db.records['account.payment'] ?? []),
@@ -510,9 +510,9 @@ test('replacement files receive distinct persisted MsgId and PmtInfId within 35 
       ],
       'account.move': [
         ...db.records['account.move'],
-        { id: 301, name: 'ENTRY/301', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ id: 3011, account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { id: 3012, account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
-        { id: 302, name: 'ENTRY/302', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ id: 3021, account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { id: 3022, account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
-        { id: 303, name: 'ENTRY/303', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ id: 3031, account_id: bank.default_account_id ?? 1, debit: 0, credit: 40 }, { id: 3032, account_id: 2, debit: 40, credit: 0 }], company_id: 1 },
+        { id: 301, name: 'ENTRY/301', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
+        { id: 302, name: 'ENTRY/302', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
+        { id: 303, name: 'ENTRY/303', state: 'posted', move_type: 'entry', date: '2026-11-20', line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 40 }, { account_id: 2, debit: 40, credit: 0 }], company_id: 1 },
       ],
       'account.payment': [
         ...(db.records['account.payment'] ?? []),
@@ -620,8 +620,8 @@ test('cancellation well after original execution date produces an eligible curre
       ],
       'account.move': [
         ...db.records['account.move'],
-        { id: 401, name: 'ENTRY/401', state: 'posted', move_type: 'entry', date: historicalDate, line_ids: [{ id: 4011, account_id: bank.default_account_id ?? 1, debit: 0, credit: 50 }, { id: 4012, account_id: 2, debit: 50, credit: 0 }], company_id: 1 },
-        { id: 402, name: 'ENTRY/402', state: 'posted', move_type: 'entry', date: historicalDate, line_ids: [{ id: 4021, account_id: bank.default_account_id ?? 1, debit: 0, credit: 75 }, { id: 4022, account_id: 2, debit: 75, credit: 0 }], company_id: 1 },
+        { id: 401, name: 'ENTRY/401', state: 'posted', move_type: 'entry', date: historicalDate, line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 50 }, { account_id: 2, debit: 50, credit: 0 }], company_id: 1 },
+        { id: 402, name: 'ENTRY/402', state: 'posted', move_type: 'entry', date: historicalDate, line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 75 }, { account_id: 2, debit: 75, credit: 0 }], company_id: 1 },
       ],
       'account.payment': [
         ...(db.records['account.payment'] ?? []),
@@ -711,8 +711,8 @@ test('synchronized edits to replacement bank files and metadata are rejected unl
       ],
       'account.move': [
         ...db.records['account.move'],
-        { id: 501, name: 'ENTRY/501', state: 'posted', move_type: 'entry', date: today(), line_ids: [{ id: 5011, account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { id: 5012, account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
-        { id: 502, name: 'ENTRY/502', state: 'posted', move_type: 'entry', date: today(), line_ids: [{ id: 5021, account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { id: 5022, account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
+        { id: 501, name: 'ENTRY/501', state: 'posted', move_type: 'entry', date: today(), line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
+        { id: 502, name: 'ENTRY/502', state: 'posted', move_type: 'entry', date: today(), line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
       ],
       'account.payment': [
         ...(db.records['account.payment'] ?? []),
@@ -857,9 +857,9 @@ test('past replacement execution date does not block subsequent payment reversal
       ],
       'account.move': [
         ...db.records['account.move'],
-        { id: 601, name: 'ENTRY/601', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ id: 6011, account_id: bank.default_account_id ?? 1, debit: 0, credit: 10 }, { id: 6012, account_id: 2, debit: 10, credit: 0 }], company_id: 1 },
-        { id: 602, name: 'ENTRY/602', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ id: 6021, account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { id: 6022, account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
-        { id: 603, name: 'ENTRY/603', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ id: 6031, account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { id: 6032, account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
+        { id: 601, name: 'ENTRY/601', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 10 }, { account_id: 2, debit: 10, credit: 0 }], company_id: 1 },
+        { id: 602, name: 'ENTRY/602', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 20 }, { account_id: 2, debit: 20, credit: 0 }], company_id: 1 },
+        { id: 603, name: 'ENTRY/603', state: 'posted', move_type: 'entry', date: pastDate, line_ids: [{ account_id: bank.default_account_id ?? 1, debit: 0, credit: 30 }, { account_id: 2, debit: 30, credit: 0 }], company_id: 1 },
       ],
       'account.payment': [
         ...(db.records['account.payment'] ?? []),
@@ -1048,8 +1048,8 @@ test('bank journal exposes sepa_pain_version defaulting to pain.001.001.09 and S
         ],
         'account.move': [
           ...db.records['account.move'],
-          { id: baseId + 1, name: `ENTRY/${baseId + 1}`, state: 'posted', move_type: 'entry', date: execDate, line_ids: [{ id: baseId * 10 + 1, account_id: seededBank.default_account_id ?? 1, debit: 0, credit: 15 }, { id: baseId * 10 + 2, account_id: 2, debit: 15, credit: 0 }], company_id: 1 },
-          { id: baseId + 2, name: `ENTRY/${baseId + 2}`, state: 'posted', move_type: 'entry', date: execDate, line_ids: [{ id: baseId * 10 + 3, account_id: seededBank.default_account_id ?? 1, debit: 0, credit: 25 }, { id: baseId * 10 + 4, account_id: 2, debit: 25, credit: 0 }], company_id: 1 },
+          { id: baseId + 1, name: `ENTRY/${baseId + 1}`, state: 'posted', move_type: 'entry', date: execDate, line_ids: [{ account_id: seededBank.default_account_id ?? 1, debit: 0, credit: 15 }, { account_id: 2, debit: 15, credit: 0 }], company_id: 1 },
+          { id: baseId + 2, name: `ENTRY/${baseId + 2}`, state: 'posted', move_type: 'entry', date: execDate, line_ids: [{ account_id: seededBank.default_account_id ?? 1, debit: 0, credit: 25 }, { account_id: 2, debit: 25, credit: 0 }], company_id: 1 },
         ],
         'account.payment': [
           ...(db.records['account.payment'] ?? []),

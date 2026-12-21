@@ -2003,6 +2003,8 @@ export const bankModels = {
       } },
       unique_import_id: { type: 'char', label: 'Import ID', readonly: true },
       counterpart_account_id: { type: 'many2one', relation: 'account.account', label: 'Book to Account', domain: (account, record) => eligibleCounterpart(account, record?.company_id ?? 1) },
+      // A chart code from before counterparts were accounts, kept by migration 30 when it matches no single account of the company.
+      counterpart: { type: 'char', label: 'Unresolved Counterpart Code', readonly: true, hidden: true },
       is_cash_difference: { type: 'boolean', label: 'Cash Difference', readonly: true, hidden: true },
       name: { type: 'char', label: 'Name', compute: (r) => r.payment_ref },
     },
