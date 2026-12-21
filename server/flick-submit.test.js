@@ -19,7 +19,7 @@ import { withDefaultBankJournal } from '../src/test-support/accounting-company.j
 import { integrationStatus } from './integrations.js';
 import { flickConfig, flickRequest, pollFlickDocuments, readFlickDocument, refreshFlickStatus, submitFlickDocument } from './flickAe.js';
 
-const API_KEY = 'flk_test_secret_key_0123456789';
+const API_KEY = 'test-only-flick-key';
 const PID = '7b6a1f7e-30cf-4a11-9c5c-2e6f9a4d5b21';
 const TRN = '100123456700003';
 
