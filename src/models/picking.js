@@ -1,6 +1,6 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { queuedDeliveryMail } from './delivery-mail.js';
-import { create, getActiveCompany, read, search, write } from '../orm.js';
+import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
@@ -348,7 +348,45 @@ function partlyReserved(line, chunks, isSerial) {
 }
 
 /** Whether the transfer that brings this one its goods is still to be validated. */
-const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && read(db, 'stock.picking', picking.move_orig_picking_id)?.state !== 'done';
+const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done';
+
+/**
+ * Odoo's state of one open line (stock.move): `waiting` ("Waiting Another Move") while the step before it or the order's
+ * own purchase or manufacturing has not brought its goods, `assigned` or `partially_available` for what it holds, and
+ * `confirmed` ("Waiting") when it waits for stock. A line that needs no stock is available at once.
+ */
+function lineState(db, picking, line) {
+  const demand = Number(line.qty) || 0;
+  if (!demand || !isGoods(db, line)) return 'assigned';
+  const held = heldQty(picking, line);
+  if (held >= demand - EPS) return 'assigned';
+  if (held > EPS) return 'partially_available';
+  return procurementAvailable(db, picking, line) < demand - EPS ? 'waiting' : 'confirmed';
+}
+
+/**
+ * Whether a waiting transfer waits for another operation rather than for stock (Odoo's `waiting` against `confirmed`,
+ * stock_picking.py `_compute_state` through stock_move.py `_get_relevant_state_among_moves`): a later step of a route
+ * whose previous step is not done, or a transfer whose lines wait on the order's procurement. "When all products are
+ * ready" waits for stock as soon as one line does; "As soon as possible" waits for another operation as soon as one
+ * line does.
+ */
+export function waitsAnotherOperation(db, picking) {
+  if (picking?.state !== 'waiting' || !RESERVING.includes(picking.picking_type)) return false;
+  if (awaitsStep(db, picking)) return true;
+  const states = (picking.move_ids ?? []).filter((l) => Number(l.qty) > 0).map((l) => lineState(db, picking, l)).filter((s) => s !== 'assigned');
+  if (!states.includes('waiting')) return false;
+  return shippingPolicy(db, picking) === 'one' ? !states.some((s) => s === 'confirmed' || s === 'partially_available') : true;
+}
+
+/** Odoo's transfer states in its order, with Mizan's keys: `waiting_another` is Odoo's `waiting`, `waiting` its `confirmed`. */
+export const PICKING_DISPLAY_STATES = [['draft', 'Draft'], ['waiting_another', 'Waiting Another Operation'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']];
+
+/**
+ * The status Odoo shows for a transfer. Mizan stores one `waiting` state; it reads as "Waiting Another Operation" while
+ * another operation must bring the goods first, and as "Waiting" while the transfer waits for stock.
+ */
+export const pickingDisplayState = (db, picking) => (picking?.state === 'waiting' && db && waitsAnotherOperation(db, picking) ? 'waiting_another' : picking?.state ?? 'draft');
 
 /** Lines that differ only by quantity become one: a later delivery of stock can add to a place the line already uses. */
 export function joinHeld(lines) {

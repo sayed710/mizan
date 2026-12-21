@@ -2287,7 +2287,7 @@ const ar = {
   'Work Centers': 'مراكز العمل', 'Work Center': 'مركز العمل', Capacity: 'السعة', 'Time Efficiency (%)': 'كفاءة الوقت (%)', 'Cost per Hour': 'التكلفة بالساعة',
   Operation: 'العملية', 'Component Status': 'حالة المكونات', 'Not Available': 'غير متاح',
   'To Consume': 'للاستهلاك', Consumed: 'المستهلك', 'Work Orders': 'أوامر العمل', 'Expected (min)': 'المتوقع (دقيقة)', 'Real (min)': 'الفعلي (دقيقة)',
-  Finished: 'منتهٍ', 'Check Availability': 'التحقق من التوفر', 'Waiting Components': 'بانتظار المكونات', 'Scheduled Date': 'التاريخ المجدول', 'Rescheduled Date': 'تاريخ إعادة الجدولة',
+  Finished: 'منتهٍ', 'Check Availability': 'التحقق من التوفر', 'Waiting Components': 'بانتظار المكونات', 'Waiting Another Operation': 'بانتظار عملية أخرى', 'Waiting Another Move': 'بانتظار حركة أخرى', 'Scheduled Date': 'التاريخ المجدول', 'Rescheduled Date': 'تاريخ إعادة الجدولة',
   'Employee Expenses Payable': 'مصروفات موظفين مستحقة', 'Expense Product': 'منتج المصروف', 'Tax % (included)': 'نسبة الضريبة (مشمولة)',
   'Paid By': 'مدفوع بواسطة', 'Employee (to reimburse)': 'الموظف (للاسترداد)', 'Post Journal Entries': 'ترحيل القيود',
   'To Post': 'للترحيل', 'To Reimburse': 'للاسترداد',
