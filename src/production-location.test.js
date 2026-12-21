@@ -11,6 +11,7 @@ import { postOperationCost } from './models/workorder.js';
 import { receive } from './models/valuation.js';
 import { accountBalance } from './models/ledger.js';
 import { moProductionLocation, productionLocationFor } from './models/production-location.js';
+import { lotTraceability } from './models/lot-trace.js';
 
 /** Company 1 with its own production cost account, and a component in stock for a one-line bill of materials. */
 function factory(finishedVals = {}) {
@@ -154,6 +155,7 @@ test('a production location may name its own stock valuation account', () => {
   assert.equal(read(line.db, 'stock.location', line.id).valuation_account_id, account.id);
   assert.equal(models['stock.location'].fields.valuation_account_id.hideWhen({ usage: 'production' }), false);
   assert.equal(models['stock.location'].fields.valuation_account_id.hideWhen({ usage: 'internal' }), true);
+  assert.match(models['stock.location'].fields.valuation_account_id.help, /production location/);
   const internal = create(line.db, 'stock.location', { name: 'Shelf', usage: 'internal', company_id: 1 });
   assert.throws(() => write(internal.db, 'stock.location', internal.id, { valuation_account_id: account.id }), /Only inventory loss and production locations/);
   // A transfer into that location is booked against it, as a scrap or loss location is.
@@ -161,4 +163,48 @@ test('a production location may name its own stock valuation account', () => {
   const button = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
   const done = button.run(pick.db, read(pick.db, 'stock.picking', pick.id)).db;
   assert.equal(balance(done, account.id), 10);
+});
+
+test('a submitted production location cannot reroute an order\'s stock entries', () => {
+  const base = factory();
+  const own = create(base.db, 'account.account', { code: '991009', name: 'Elsewhere', account_type: 'expense', company_id: 1 });
+  const line = place(own.db, { name: 'Line A' });
+  const elsewhere = place(line.db, { name: 'Line B', valuation_account_id: own.id });
+  const f = { ...base, db: write(elsewhere.db, 'product', base.finished, { property_stock_production: line.id }) };
+  // On creation the location comes from the product, whatever is submitted.
+  const mo = order(f.db, f, { production_location_id: elsewhere.id });
+  assert.equal(read(mo.db, 'mrp.production', mo.id).production_location_id, line.id);
+  // A write that leaves the product and the company as they are keeps it too.
+  const rerouted = write(mo.db, 'mrp.production', mo.id, { production_location_id: elsewhere.id, product_qty: 1 });
+  assert.equal(read(rerouted, 'mrp.production', mo.id).production_location_id, line.id);
+  const confirmed = confirmMo(rerouted, read(rerouted, 'mrp.production', mo.id));
+  const done = produce(confirmed, read(confirmed, 'mrp.production', mo.id)).db;
+  assert.equal(read(done, 'mrp.production', mo.id).production_location_id, line.id);
+  assert.equal(accountsOf(entries(f.db, done)).some(([a]) => a === own.id), false);
+
+  // An order made before the location was stored gets the one it is completed with, and nothing else.
+  const legacy = { ...mo.db, records: { ...mo.db.records, 'mrp.production': mo.db.records['mrp.production'].map((r) => (r.id === mo.id ? { ...r, production_location_id: null } : r)) } };
+  const tried = write(legacy, 'mrp.production', mo.id, { production_location_id: elsewhere.id });
+  assert.equal(read(tried, 'mrp.production', mo.id).production_location_id, line.id);
+  const ready = confirmMo(legacy, read(legacy, 'mrp.production', mo.id));
+  const finished = produce(ready, read(ready, 'mrp.production', mo.id)).db;
+  assert.equal(read(finished, 'mrp.production', mo.id).production_location_id, line.id);
+});
+
+test('an order completed before the location was stored keeps the company\'s production location in its history', () => {
+  const base = factory({ tracking: 'lot' });
+  const company = place(base.db, { name: 'Virtual Production' });
+  const made = make(company.db, base, { lot_name: 'LOT-OLD' });
+  // As stored by an older version: completed, without a production location.
+  const legacy = { ...made.db, records: { ...made.db.records, 'mrp.production': made.db.records['mrp.production'].map((r) => (r.id === made.id ? { ...r, production_location_id: undefined } : r)) } };
+  const line = place(legacy, { name: 'Assembly line' });
+  const later = write(line.db, 'product', base.finished, { property_stock_production: line.id });
+  const mo = read(later, 'mrp.production', made.id);
+  assert.equal(moProductionLocation(later, mo).id, company.id);
+  const lot = search(later, 'stock.lot').find((l) => l.product_id === base.finished && l.name === 'LOT-OLD');
+  const rows = lotTraceability(later, lot.id).filter((r) => r.document === mo.name);
+  assert.deepEqual(rows.map((r) => r.from), ['Virtual Production']);
+  // An order still open uses its product's current location.
+  const open = { ...mo, state: 'confirmed' };
+  assert.equal(moProductionLocation(later, open).id, line.id);
 });

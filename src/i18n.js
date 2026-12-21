@@ -5178,7 +5178,7 @@ const ar = {
   // Inventory valuation package 1: location loss accounts.
   'stock valuation': 'تقييم المخزون',
   'the location': 'الموقع',
-  'Expense account used to re-qualify products removed from stock and sent to this location': 'حساب المصروف المستخدم لإعادة تصنيف المنتجات المسحوبة من المخزون والمرسلة إلى هذا الموقع',
+  'Account booked against stock that leaves for or comes back from this location: the loss account of an inventory loss location, the cost of production account of a production location': 'الحساب الذي يُقيَّد مقابل المخزون الخارج إلى هذا الموقع أو العائد منه: حساب الفاقد لموقع فاقد المخزون، وحساب تكلفة الإنتاج لموقع الإنتاج',
   'Select an account that is not receivable, payable, cash or credit card': 'اختر حساباً ليس من المدينين أو الدائنين أو النقدية أو بطاقات الائتمان',
   'The stock valuation account belongs to another company': 'حساب تقييم المخزون يتبع شركة أخرى',
   'Only Accounting users can change the stock valuation account of a location': 'مستخدمو المحاسبة فقط يمكنهم تغيير حساب تقييم المخزون للموقع',

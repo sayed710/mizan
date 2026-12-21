@@ -19,12 +19,16 @@ export function productionLocationFor(db, product, company) {
     .sort((a, b) => a.id - b.id)[0] ?? null;
 }
 
-/** The production location an order uses: the one stored when it was made, else (orders made before) its product's. */
+/**
+ * The production location an order uses: the one stored when it was made. An order made before it was stored uses its
+ * product's while still open; one already completed then used the company's production location, and keeps that, so a
+ * product's location named afterwards does not rewrite its history.
+ */
 export function moProductionLocation(db, mo) {
   const company = mo?.company_id ?? 1;
   const stored = mo?.production_location_id ? read(db, 'stock.location', mo.production_location_id) : null;
   if (stored?.usage === 'production' && (stored.company_id ?? 1) === company) return stored;
-  return productionLocationFor(db, read(db, 'product', mo?.product_id), company);
+  return productionLocationFor(db, mo?.state === 'done' ? null : read(db, 'product', mo?.product_id), company);
 }
 
 /**
@@ -58,13 +62,20 @@ export function extendProductForProductionLocation(base) {
   };
 }
 
-/** Kept on the order as Odoo stores it: set from the product and the company, and again when either changes. */
+/**
+ * Kept on the order as Odoo stores its computed field: set from the product and the company, and again when either
+ * changes. It is never chosen by hand: a submitted location is replaced by the one the order already uses (for an
+ * order made before it was stored, the one it is completed with), so no caller can reroute its stock entries.
+ */
 const located = (db, vals, before = null) => {
   if (!vals) return vals;
-  if (before ? ['product_id', 'company_id'].every((key) => !(key in vals) || (vals[key] ?? null) === (before[key] ?? null)) : vals.production_location_id != null) return vals;
-  const productId = 'product_id' in vals ? vals.product_id : before?.product_id;
-  const company = ('company_id' in vals ? vals.company_id : before?.company_id) ?? (before ? 1 : getActiveCompany() ?? 1);
-  return { ...vals, production_location_id: productionLocationFor(db, read(db, 'product', productId), company)?.id ?? null };
+  if (!before || ['product_id', 'company_id'].some((key) => key in vals && (vals[key] ?? null) !== (before[key] ?? null))) {
+    const productId = 'product_id' in vals ? vals.product_id : before?.product_id;
+    const company = ('company_id' in vals ? vals.company_id : before?.company_id) ?? (before ? 1 : getActiveCompany() ?? 1);
+    return { ...vals, production_location_id: productionLocationFor(db, read(db, 'product', productId), company)?.id ?? null };
+  }
+  if (!('production_location_id' in vals)) return vals;
+  return { ...vals, production_location_id: moProductionLocation(db, before)?.id ?? null };
 };
 
 export function extendProductionForLocation(base) {

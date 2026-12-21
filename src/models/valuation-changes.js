@@ -108,7 +108,7 @@ export const valuationChangeModels = {
           type: 'many2one', relation: 'account.account', label: 'Stock Valuation Account',
           domain: (account, r) => account.active !== false && !EXCLUDED_ACCOUNT_TYPES.includes(account.account_type) && accountInCompany(account, r?.company_id ?? 1),
           hideWhen: (r) => !ACCOUNT_USAGES.includes(r?.usage),
-          help: 'Expense account used to re-qualify products removed from stock and sent to this location',
+          help: 'Account booked against stock that leaves for or comes back from this location: the loss account of an inventory loss location, the cost of production account of a production location',
         },
       },
       onchange: (r, key, db, ctx) => ({ ...base.onchange?.(r, key, db, ctx), ...(key === 'usage' && !ACCOUNT_USAGES.includes(r.usage) && r.valuation_account_id ? { valuation_account_id: null } : {}) }),
