@@ -22,32 +22,64 @@ function lineQuantity(picking, line) {
   return heldQty(picking, line);
 }
 
+const ZERO = Object.freeze({ value: 0, remaining_qty: 0, remaining_value: 0 });
+const addInto = (sum, layer) => {
+  sum.value += number(layer.value);
+  sum.remaining_qty += number(layer.remaining_qty);
+  sum.remaining_value += number(layer.remaining_value);
+};
+
 /**
- * Valuation of a done transfer's lines from the layers it made (Odoo's stock_account `value`, `remaining_qty` and
- * `remaining_value` on the move). Layers name the transfer and product, not the line, so when a transfer moves one
- * product on several lines its layers are shared out in proportion to the lines' done quantities (equally when none).
+ * Valuation of transfer lines from the layers they made (Odoo's stock_account `value`, `remaining_qty` and
+ * `remaining_value` on the move, read from the move's own layers). A layer names its line by `picking_line` (the
+ * line's index in `move_ids`), so a line keeps its own cost and what FIFO left of it. Layers made before lines were
+ * named carry only the transfer and product: those are shared out between the transfer's lines of that product in
+ * proportion to their done quantities (equally when none).
  */
-function valuationShares(db) {
-  const byKey = new Map();
-  for (const layer of db.records['stock.valuation.layer'] ?? []) {
+function valuationIndex(records) {
+  const pickings = new Map((records['stock.picking'] ?? []).map((p) => [p.id, p]));
+  const byLine = new Map();
+  const byProduct = new Map();
+  for (const layer of records['stock.valuation.layer'] ?? []) {
     if (layer.picking_id == null || layer.product_id == null) continue;
-    const key = `${layer.picking_id}|${layer.product_id}`;
-    const sum = byKey.get(key) ?? { value: 0, remaining_qty: 0, remaining_value: 0 };
-    sum.value += number(layer.value);
-    sum.remaining_qty += number(layer.remaining_qty);
-    sum.remaining_value += number(layer.remaining_value);
-    byKey.set(key, sum);
+    const ref = layer.picking_line;
+    const line = Number.isInteger(ref) ? pickings.get(layer.picking_id)?.move_ids?.[ref] : null;
+    const key = line && line.product_id === layer.product_id ? `${layer.picking_id}|${ref}` : `${layer.picking_id}|p${layer.product_id}`;
+    const target = line && line.product_id === layer.product_id ? byLine : byProduct;
+    const sum = target.get(key) ?? { value: 0, remaining_qty: 0, remaining_value: 0 };
+    addInto(sum, layer);
+    target.set(key, sum);
   }
-  return byKey;
+  return { byLine, byProduct };
 }
 
-function sharesFor(picking, lines, line, byKey) {
-  const sum = picking.state === 'done' ? byKey.get(`${picking.id}|${line.product_id}`) : null;
-  if (!sum) return { value: 0, remaining_qty: 0, remaining_value: 0 };
-  const same = lines.filter((l) => l.product_id === line.product_id);
-  const total = same.reduce((s, l) => s + doneQty(l), 0);
-  const ratio = same.length === 1 ? 1 : total ? doneQty(line) / total : 1 / same.length;
-  return { value: sum.value * ratio, remaining_qty: sum.remaining_qty * ratio, remaining_value: sum.remaining_value * ratio };
+/** Each product's line count and done quantity on one transfer, worked out once per transfer. */
+function productTotals(lines) {
+  const totals = new Map();
+  for (const l of lines) {
+    const t = totals.get(l.product_id) ?? { count: 0, done: 0 };
+    t.count += 1;
+    t.done += doneQty(l);
+    totals.set(l.product_id, t);
+  }
+  return totals;
+}
+
+function lineValuation(picking, line, index, totals, { byLine, byProduct }) {
+  if (picking.state !== 'done') return ZERO;
+  const own = byLine.get(`${picking.id}|${index}`);
+  const shared = byProduct.get(`${picking.id}|p${line.product_id}`);
+  if (!own && !shared) return ZERO;
+  const out = { value: 0, remaining_qty: 0, remaining_value: 0 };
+  if (own) addInto(out, own);
+  if (shared) {
+    const { count, done } = totals.get(line.product_id) ?? { count: 1, done: 0 };
+    const ratio = count === 1 ? 1 : done ? doneQty(line) / done : 1 / count;
+    out.value += shared.value * ratio;
+    out.remaining_qty += shared.remaining_qty * ratio;
+    out.remaining_value += shared.remaining_value * ratio;
+  }
+  return out;
 }
 
 /** The usage of a line end, reading a missing receipt source as the vendor and a missing delivery destination as the customer. */
@@ -69,12 +101,16 @@ export function movesAnalysisLines(db) {
   const products = new Map((records.product ?? []).map((p) => [p.id, p]));
   const locById = new Map((records['stock.location'] ?? []).map((l) => [l.id, l]));
   const scrapIds = buildScrapPickingIds({ records }, null, locById);
-  const valuation = valuationShares({ records });
+  const valuation = valuationIndex(records);
+  // Tracked lines may keep only the lot's name until a lot record carries it, as Moves History reads them.
+  const lotByName = new Map();
+  for (const lot of records['stock.lot'] ?? []) lotByName.set(`${lot.company_id ?? 1}|${lot.product_id}|${lot.name}`, lot.id);
   const rows = [];
   for (const p of records['stock.picking'] ?? []) {
     const lines = p.move_ids ?? [];
     if (!lines.length) continue;
     const companyId = p.company_id ?? 1;
+    const totals = p.state === 'done' ? productTotals(lines) : null;
     let typeId;
     try { typeId = pickingTypeOf(db, p) ?? null; } catch { typeId = p.picking_type_id ?? null; }
     lines.forEach((line, index) => {
@@ -88,7 +124,8 @@ export function movesAnalysisLines(db) {
       const from = fromId != null ? locById.get(fromId) : null;
       const to = toId != null ? locById.get(toId) : null;
       const kind = moveKind(p, from, to, scrapIds);
-      const share = sharesFor(p, lines, line, valuation);
+      const share = lineValuation(p, line, index, totals, valuation);
+      const lotId = line.lot_id ?? (line.lot_name ? lotByName.get(`${companyId}|${product.id}|${line.lot_name}`) ?? null : null);
       rows.push({
         id: p.id * 10000 + index + 1,
         picking_id: p.id,
@@ -103,7 +140,7 @@ export function movesAnalysisLines(db) {
         product_id: product.id,
         product_category_id: product.categ_id ?? null,
         product_uom_id: product.uom_id ?? uomForLegacy(db, product.uom || 'unit')?.id ?? null,
-        lot_id: line.lot_id ?? null,
+        lot_id: lotId,
         location_id: fromId,
         location_dest_id: toId,
         location_usage: usageOf(from, p, 'from'),

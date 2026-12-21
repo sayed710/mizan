@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-import { aggregate, applyFilters, create, groupRecords, isoWeekKey, read, search, setActiveCompany, unlink, write } from './orm.js';
+import { aggregate, applyFilters, create, groupRecords, isoWeekKey, matches, read, search, setActiveCompany, unlink, write } from './orm.js';
 import { apps, findLeaf, models } from './models/index.js';
 import { seed } from './seed.js';
 import { createCompany } from './models/company.js';
@@ -11,6 +11,7 @@ import { applyInventory } from './models/quant.js';
 import { cancelPicking } from './models/picking-actions.js';
 import { movesAnalysisLines } from './models/moves-analysis.js';
 import { movesHistory } from './models/inventory-moves.js';
+import { correctDoneQuantities } from './models/picking-correct-done.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const { Pivot } = await import('./views/Pivot.jsx');
@@ -175,6 +176,117 @@ test('Moves Analysis shares a transfer\'s valuation between lines of the same pr
   const total = search(db, 'stock.valuation.layer').filter((l) => l.picking_id === rec.id).reduce((s, l) => s + l.value, 0);
   assert.ok(total > 0);
   assert.deepEqual(rows.map((r) => r.value), [total * 0.75, total * 0.25]);
+});
+
+function fifoReceipt() {
+  let { db, w } = cleanDb();
+  const p = product(db, { name: 'Line Cost Widget', cost: 5, cost_method: 'fifo', valuation: 'real_time', tracking: 'lot' });
+  db = p.db;
+  const partner = search(db, 'res.partner')[0];
+  // One purchase at two prices received on two lines of one transfer, each line with its own lot.
+  const po = create(db, 'purchase.order', { partner_id: partner.id, state: 'purchase', order_line: [{ product_id: p.id, qty: 3, price_unit: 5 }, { product_id: p.id, qty: 1, price_unit: 9 }] });
+  db = po.db;
+  const rec = transfer(db, w, 'incoming', [{ product_id: p.id, qty: 3, lot_name: 'LC-A' }, { product_id: p.id, qty: 1, lot_name: 'LC-B' }], { extra: { purchase_id: po.id, partner_id: partner.id } });
+  return { db: rec.db, w, p, rec };
+}
+
+test('Moves Analysis gives each line the value of its own layers, and FIFO uses up the line it took from', () => {
+  let { db, w, p, rec } = fifoReceipt();
+  const own = search(db, 'stock.valuation.layer').filter((l) => l.picking_id === rec.id);
+  assert.deepEqual(own.map((l) => [l.picking_line, l.value]), [[0, 15], [1, 9]], 'each layer names the line that made it');
+  const receiptRows = () => rowsOf(db, p.id).filter((r) => r.picking_id === rec.id);
+  assert.deepEqual(receiptRows().map((r) => r.value), [15, 9], 'not 18 and 6 shared out by quantity');
+  // FIFO delivers two of the oldest units, which came in on the first line.
+  const del = transfer(db, w, 'outgoing', [{ product_id: p.id, qty: 2, lot_name: 'LC-A' }]);
+  db = del.db;
+  assert.deepEqual(receiptRows().map((r) => [r.remaining_qty, r.remaining_value]), [[1, 5], [1, 9]]);
+  assert.deepEqual(applyFilters(MODEL, rowsOf(db, p.id), ['remaining'], db).map((r) => r.picking_id), [rec.id, rec.id]);
+  // A delivery of one product on two lines: the first takes the last unit at 5, the second the unit at 9.
+  const out = transfer(db, w, 'outgoing', [{ product_id: p.id, qty: 1, lot_name: 'LC-A' }, { product_id: p.id, qty: 1, lot_name: 'LC-B' }]);
+  db = out.db;
+  assert.deepEqual(rowsOf(db, p.id).filter((r) => r.picking_id === out.id).map((r) => r.value), [-5, -9]);
+  assert.deepEqual(receiptRows().map((r) => r.remaining_qty), [0, 0]);
+});
+
+test('Moves Analysis puts a done-quantity correction on the line it corrected', () => {
+  let { db, p, rec } = fifoReceipt();
+  db = correctDoneQuantities(db, rec.id, { 1: 2 }, { date: '2026-12-11' });
+  const own = search(db, 'stock.valuation.layer').filter((l) => l.picking_id === rec.id);
+  assert.deepEqual(own.map((l) => l.picking_line), [0, 1, 1]);
+  const rows = rowsOf(db, p.id).filter((r) => r.picking_id === rec.id);
+  const added = own.at(-1).value;
+  assert.deepEqual(rows.map((r) => [r.quantity_product_uom, r.remaining_qty, r.value]), [[3, 3, 15], [2, 2, 9 + added]], 'the first line keeps its own value');
+});
+
+test('Moves Analysis shares layers made before lines were named in proportion to done quantities', () => {
+  let { db, p, rec } = fifoReceipt();
+  const layers = db.records['stock.valuation.layer'].map(({ picking_line: _line, ...l }) => l);
+  db = { ...db, records: { ...db.records, 'stock.valuation.layer': layers } };
+  assert.deepEqual(rowsOf(db, p.id).filter((r) => r.picking_id === rec.id).map((r) => [r.value, r.remaining_qty]), [[18, 3], [6, 1]]);
+  // A layer naming a line of another product is read as unnamed too.
+  db = { ...db, records: { ...db.records, 'stock.valuation.layer': layers.map((l) => ({ ...l, picking_line: 7 })) } };
+  assert.deepEqual(rowsOf(db, p.id).filter((r) => r.picking_id === rec.id).map((r) => r.value), [18, 6]);
+});
+
+test('Moves Analysis reads the lot of a tracked line that keeps only its name, and finds the move by that lot', () => {
+  const { db, p, rec } = fifoReceipt();
+  const lines = read(db, 'stock.picking', rec.id).move_ids;
+  assert.ok(lines.every((l) => l.lot_id == null && l.lot_name), 'the validated lines keep lot names only');
+  const lotId = (name) => search(db, 'stock.lot').find((l) => l.product_id === p.id && l.name === name).id;
+  const rows = rowsOf(db, p.id).filter((r) => r.picking_id === rec.id);
+  assert.deepEqual(rows.map((r) => r.lot_id), [lotId('LC-A'), lotId('LC-B')]);
+  assert.deepEqual(rows.filter((r) => matches(db, MODEL, r, ['LC-B'])).map((r) => r.lot_id), [lotId('LC-B')]);
+  // A lot of the same name in another company is not this one.
+  const other = { ...db, records: { ...db.records, 'stock.lot': db.records['stock.lot'].map((l) => (l.id === lotId('LC-B') ? { ...l, company_id: 99 } : l)) } };
+  assert.equal(rowsOf(other, p.id).find((r) => r.picking_id === rec.id && r.product_qty === 1).lot_id, null);
+});
+
+test('Moves Analysis reads each line of a large transfer a few times, not once per line of the same product', () => {
+  let { db, w } = cleanDb();
+  const p = product(db, { name: 'Bulk Widget' });
+  db = p.db;
+  let reads = 0;
+  const line = () => Object.defineProperty({ product_id: p.id, qty: 1 }, 'quantity', { enumerable: true, get: () => { reads += 1; return 1; } });
+  const picking = { id: 100000, name: 'BULK/1', company_id: 1, picking_type: 'incoming', picking_type_id: w.in_type_id, state: 'done', date_done: '2026-12-10',
+    location_dest_id: w.lot_stock_id, move_ids: Array.from({ length: 3000 }, line) };
+  // A layer from before lines were named, shared out over all of them.
+  const layers = [{ id: 900000, picking_id: picking.id, product_id: p.id, company_id: 1, value: 3000, quantity: 3000, remaining_qty: 3000, remaining_value: 3000 }];
+  db = { ...db, records: { ...db.records, 'stock.picking': [picking], 'stock.valuation.layer': layers } };
+  const rows = movesAnalysisLines(db);
+  assert.equal(rows.length, 3000);
+  assert.equal(rows.reduce((s, r) => s + r.value, 0), 3000);
+  assert.ok(rows.every((r) => r.value === 1 && r.remaining_qty === 1));
+  assert.ok(reads <= 3000 * 20, `${reads} reads of the done quantity for 3000 lines (the per-line search read it millions of times)`);
+});
+
+test('Moves Analysis default pivot over many moves sums each month and operation type like the rows it holds', () => {
+  let { db, w } = cleanDb();
+  const p = product(db, { name: 'Bulk Widget' });
+  db = p.db;
+  // Many historical moves over twelve months and three operation types.
+  const kinds = [['incoming', 'in_type_id'], ['outgoing', 'out_type_id'], ['internal', 'int_type_id']];
+  const pickings = Array.from({ length: 36 }, (_, i) => ({
+    id: 100000 + i, name: `BULK/${i}`, company_id: 1, picking_type: kinds[i % 3][0], picking_type_id: w[kinds[i % 3][1]], state: 'done',
+    date_done: `2026-${String(1 + (i % 12)).padStart(2, '0')}-10`, location_id: w.lot_stock_id, location_dest_id: w.lot_stock_id,
+    move_ids: Array.from({ length: 300 + i }, () => ({ product_id: p.id, qty: 1 + (i % 3), quantity: 1 })),
+  }));
+  db = { ...db, records: { ...db.records, 'stock.picking': pickings, 'stock.valuation.layer': [] } };
+  const records = applyFilters(MODEL, search(db, MODEL), ['done'], db);
+  assert.equal(records.length, pickings.reduce((s, pk) => s + pk.move_ids.length, 0));
+  const started = performance.now();
+  const html = renderToStaticMarkup(createElement(Pivot, { db, model: MODEL, records, groupBy: [] }));
+  const rendered = performance.now() - started;
+  // Every cell holds the demand of its month and operation type, in the pivot's own number format.
+  const cells = [...html.matchAll(/<tr><th scope="row">([^<]*)<\/th>((?:<td[^>]*>[^<]*<\/td>)+)<td class="num"><b>/g)]
+    .map(([, month, tds]) => [month, [...tds.matchAll(/>([^<]*)<\/td>/g)].map((m) => m[1])]);
+  assert.equal(cells.length, 12);
+  const columns = groupRecords(db, MODEL, records, 'picking_type_id');
+  const months = groupRecords(db, MODEL, records, 'date_month');
+  const expected = months.map((m) => [m.label, columns.map((c) => records
+    .filter((r) => r.date_month.slice(0, 7) === String(m.key) && r.picking_type_id === c.key)
+    .reduce((sum, r) => sum + r.product_qty, 0))]);
+  assert.deepEqual(cells.map(([month, tds]) => [month, tds.map((t) => Number(t.replace(/,/g, '')))]), expected);
+  assert.ok(rendered < 3000, `pivot rendered in ${rendered} ms`);
 });
 
 test('Moves Analysis rows belong to their company and the ORM shows the active one only', () => {
