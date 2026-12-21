@@ -66,6 +66,25 @@ export function checkLotPermission(db, picking, lot, sign) {
   if (!type.use_existing_lots && !mayCreate && !picking.return_of) throw new Error('This operation type does not allow using existing lots/serial numbers');
 }
 
+/** Whether `partnerId` may be listed as a customer of a lot in `company`: a shared contact or one of that company. */
+const lotCustomerFits = (db, partnerId, company) => {
+  const partner = read(db, 'res.partner', partnerId);
+  return Boolean(partner) && (!partner.company_id || partner.company_id === company);
+};
+
+/**
+ * Odoo stock.move.line._action_done: a lot leaving on a delivery, or shipped on a dropship, records the partner as a
+ * customer. Odoo's transfers only carry partners of their company (check_company), so a contact of another company is
+ * never recorded.
+ */
+export function addLotCustomer(db, lotId, partnerId) {
+  const lot = lotId ? read(db, 'stock.lot', lotId) : null;
+  if (!lot || !partnerId) return db;
+  const partners = lot.partner_ids ?? [];
+  if (partners.includes(partnerId) || !lotCustomerFits(db, partnerId, lot.company_id ?? 1)) return db;
+  return write(db, 'stock.lot', lot.id, { partner_ids: [...partners, partnerId] });
+}
+
 /**
  * Validate lots on a transfer: tracked products need a lot/serial per line; serials are unique units.
  * Incoming creates/raises lots, outgoing lowers them. Returns the new db.
@@ -87,10 +106,8 @@ export function applyLots(db, picking, sign) {
       if (qty < 0) throw new Error(`Lot ${m.lot_name} has only ${lot.qty} units`);
       if (product.tracking === 'serial' && qty > 1) throw new Error(`Serial ${m.lot_name} is already in stock`);
       checkLotPermission(next, picking, lot, sign);
-      // Odoo stock.move.line._action_done: a lot leaving on a delivery records the delivery's partner as a customer.
-      const partner = sign < 0 && picking.picking_type === 'outgoing' ? picking.partner_id : null;
-      const partners = lot.partner_ids ?? [];
-      next = write(next, 'stock.lot', lot.id, { qty, ...(partner && !partners.includes(partner) ? { partner_ids: [...partners, partner] } : {}) });
+      next = write(next, 'stock.lot', lot.id, { qty });
+      if (sign < 0 && picking.picking_type === 'outgoing') next = addLotCustomer(next, lot.id, picking.partner_id);
     }
   }
   return next;
@@ -150,7 +167,8 @@ export const logisticsModels = {
       total_value: { type: 'monetary', label: 'Total Value', readonly: true, hideWhen: notLotValuated, compute: (r, db) => lotTotalValue(db, r) },
       expiration_date: { type: 'date', label: 'Expiration Date' },
       expired: { type: 'boolean', label: 'Expired', compute: (r) => !!r.expiration_date && r.expiration_date < today() },
-      partner_ids: { type: 'many2many', relation: 'res.partner', label: 'Customers', help: 'Customers this lot/serial number was delivered to' },
+      // Odoo's ui_domain: contacts shared by every company or of the lot's company.
+      partner_ids: { type: 'many2many', relation: 'res.partner', label: 'Customers', help: 'Customers this lot/serial number was delivered to', domain: (p, lot) => !p.company_id || p.company_id === (lot?.company_id ?? 1) },
     },
     defaults: () => ({ qty: 0, cost: 0, partner_ids: [] }),
     createDefaults: (db, vals = {}) => {
@@ -187,6 +205,8 @@ export const logisticsModels = {
       const company = lot.company_id ?? 1;
       if ((db.records['stock.lot'] ?? []).some((other) => other.id !== lot.id && (other.company_id ?? 1) === company && other.product_id === lot.product_id && other.name === lot.name)) return 'Lot name must be unique for this product and company';
       if (!Number.isFinite(Number(lot.qty)) || Number(lot.qty) < 0) return 'Lot quantity must be nonnegative';
+      const kept = new Set(before?.partner_ids ?? []);
+      if ((lot.partner_ids ?? []).some((id) => !kept.has(id) && !lotCustomerFits(db, id, company))) return 'Customers of a lot must be shared contacts or contacts of its company';
       if (lot.cost != null && (!Number.isFinite(Number(lot.cost)) || Number(lot.cost) < 0)) return 'Cost must be a nonnegative number';
       if (read(db, 'product', lot.product_id)?.tracking === 'serial' && Number(lot.qty) > 1) return 'A serial number cannot have more than one unit';
       if (before && ['name', 'product_id', 'company_id'].some((key) => (before[key] ?? null) !== (lot[key] ?? null)) && (db.records['stock.quant'] ?? []).some((q) => q.lot_id === lot.id)) return 'A lot in stock cannot change its identity';

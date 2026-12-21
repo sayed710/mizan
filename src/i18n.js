@@ -5841,6 +5841,8 @@ const ar = {
   'Next number must be a nonnegative integer': 'يجب أن يكون الرقم التالي عدداً صحيحاً غير سالب',
   'Invalid prefix or suffix for this sequence': 'بادئة أو لاحقة غير صالحة لهذا التسلسل',
   'Sequence not found': 'لم يُعثر على التسلسل',
+  'Only Settings users can change sequences': 'لا يمكن تعديل التسلسلات إلا لمستخدمي الإعدادات',
+  'Customers of a lot must be shared contacts or contacts of its company': 'يجب أن يكون عملاء الدفعة جهات اتصال مشتركة أو جهات اتصال تابعة لشركتها',
   'Traceability': 'التتبع',
   'Legacy Responsible': 'المسؤول السابق',
   'Automatic Batch': 'دفعة تلقائية',

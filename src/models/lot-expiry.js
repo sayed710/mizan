@@ -61,8 +61,24 @@ const findLot = (db, productId, company, item) => {
  * to a customer or transit location, that moved the lot; and, through done manufacturing orders that consumed the lot,
  * the deliveries of the lots they produced.
  */
+// The lot form reads the deliveries for several fields and its smart button: compute them once per saved state.
+const deliveryCache = new WeakMap();
+
 export function lotDeliveryIds(db, lot) {
   if (!lot?.id) return [];
+  const records = db?.records;
+  const key = `${lot.id}\u0000${lot.company_id ?? 1}\u0000${lot.product_id}\u0000${lot.name}`;
+  let cached = records && typeof records === 'object' ? deliveryCache.get(records) : null;
+  if (cached?.has(key)) return [...cached.get(key)];
+  const ids = findLotDeliveryIds(db, lot);
+  if (records && typeof records === 'object') {
+    if (!cached) deliveryCache.set(records, (cached = new Map()));
+    cached.set(key, ids);
+  }
+  return [...ids];
+}
+
+function findLotDeliveryIds(db, lot) {
   const company = lot.company_id ?? 1;
   const usage = (id) => (id ? read(db, 'stock.location', id)?.usage : null);
   const pickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done' && (p.company_id ?? 1) === company && !isAppliedCount(p));
@@ -77,7 +93,8 @@ export function lotDeliveryIds(db, lot) {
       if (lines.some((m) => p.picking_type === 'outgoing' || ['customer', 'transit'].includes(usage(lineDestination(p, m))))) out.add(p.id);
     }
     for (const mo of productions) {
-      if (!(mo.move_raw ?? []).some((raw) => lotMatchesLine(current, raw))) continue;
+      // Only a component line that consumed the lot (Odoo traces done move lines; an unconsumed line has none).
+      if (!(mo.move_raw ?? []).some((raw) => lotMatchesLine(current, raw) && (Number(raw.consumed ?? raw.to_consume) || 0) > 0)) continue;
       const produced = findLot(db, mo.product_id, company, { lot_id: mo.lot_id, lot_name: mo.lot_name });
       if (produced && !seen.has(produced.id)) {
         seen.add(produced.id);
@@ -222,7 +239,9 @@ function generateWizardSpec(db, r) {
       if (!line) return {};
       const qty = Number(line.qty) || 1;
       const offered = offeredFirstLot(db, line.product_id);
-      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty, ...(offered ? { first_lot: offered } : {}) };
+      // A number another line's sequence offered is not this product's: clear it; keep a number the user typed.
+      const stale = !offered && Boolean(values.first_lot) && tracked.some(({ m }) => offeredFirstLot(db, m.product_id) === values.first_lot);
+      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty, ...(offered || stale ? { first_lot: offered } : {}) };
     },
   };
 }

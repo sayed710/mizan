@@ -256,7 +256,7 @@ test('lot deliveries follow the lots produced from it and count transfers to a c
   assert.equal(lotDeliveryIds(db, read(db, 'stock.lot', other)).length, 1);
 });
 
-test('product prefix and lot customers reach the server through sync, and inventory users may write the sequence', () => {
+test('product prefix and lot customers reach the server through sync, and inventory users may take its numbers', () => {
   let db = ensureMainWarehouse(seed());
   const created = create(db, 'product', { name: 'Phone', type: 'goods', tracking: 'serial', serial_prefix_format: 'SN-' });
   const synced = applyDiff(db, diffDb(db, created.db), { isAdmin: false });
@@ -270,4 +270,141 @@ test('product prefix and lot customers reach the server through sync, and invent
   assert.deepEqual(read(syncedLot, 'stock.lot', lot.id).partner_ids, [1]);
   assert.equal(read(syncedLot, 'stock.lot', lot.id).name, 'SN-0000001');
   assert.equal(seqOf(syncedLot, created.id).number_next_actual, 2);
+});
+
+const inventoryUser = { apps: ['inventory'], companies: new Set([1]), isAdmin: false };
+
+test('inventory users take numbers from a lot sequence but only Settings users change it (Odoo ir.sequence access)', () => {
+  let db = ensureMainWarehouse(seed());
+  const w = wh(db);
+  const phone = create(db, 'product', { name: 'Phone', type: 'goods', tracking: 'serial', serial_prefix_format: 'SN-' });
+  db = phone.db;
+  const seqId = read(db, 'product', phone.id).lot_sequence_id;
+
+  // Configuring the sequence or moving its next number by hand needs Settings.
+  for (const vals of [{ prefix: 'HACK-' }, { number_next_actual: 500 }, { padding: 3 }, { number_increment: 5 }, { name: 'Renamed' }]) {
+    assert.throws(() => applyDiff(db, diffDb(db, write(db, 'ir.sequence', seqId, vals)), inventoryUser), /Only Settings users can change sequences/);
+  }
+  assert.throws(() => applyDiff(db, diffDb(db, create(db, 'ir.sequence', { name: 'Mine', prefix: 'M-' }).db), inventoryUser), /Only Settings users/);
+  const dropped = { ...db, records: { ...db.records, 'ir.sequence': db.records['ir.sequence'].filter((s) => s.id !== seqId) } };
+  assert.throws(() => applyDiff(db, diffDb(db, dropped), inventoryUser), /Only Settings users/);
+  const settings = applyDiff(db, diffDb(db, write(db, 'ir.sequence', seqId, { prefix: 'IMEI-' })), { ...inventoryUser, apps: ['inventory', 'settings'] });
+  assert.equal(read(settings, 'ir.sequence', seqId).prefix, 'IMEI-');
+  assert.equal(read(applyDiff(db, diffDb(db, write(db, 'ir.sequence', seqId, { number_next_actual: 9 })), { isAdmin: true }), 'ir.sequence', seqId).number_next_actual, 9);
+
+  // A lot named with the next number takes it.
+  const lot = create(db, 'stock.lot', { product_id: phone.id });
+  let synced = applyDiff(db, diffDb(db, lot.db), inventoryUser);
+  assert.equal(read(synced, 'stock.lot', lot.id).name, 'SN-0000001');
+  assert.equal(read(synced, 'ir.sequence', seqId).number_next_actual, 2);
+  // ... but a lot that does not carry the number cannot move it.
+  const forged = write(create(synced, 'stock.lot', { product_id: phone.id, name: 'OTHER' }).db, 'ir.sequence', seqId, { number_next_actual: 3 });
+  assert.throws(() => applyDiff(synced, diffDb(synced, forged), inventoryUser), /Only Settings users/);
+
+  // The Generate Serials/Lots wizard moves it past the numbers it put on the receipt.
+  const rec = create(synced, 'stock.picking', { picking_type_id: w.in_type_id, state: 'ready', move_ids: [{ product_id: phone.id, qty: 3 }] });
+  const base = rec.db;
+  const generated = generateSerialsOrLots(base, read(base, 'stock.picking', rec.id), { line_index: 0, first_lot: 'SN-0000002', serial_count: 3 });
+  synced = applyDiff(base, diffDb(base, generated), inventoryUser);
+  assert.equal(read(synced, 'ir.sequence', seqId).number_next_actual, 5);
+  const tooFar = write(generated, 'ir.sequence', seqId, { number_next_actual: 6 });
+  assert.throws(() => applyDiff(base, diffDb(base, tooFar), inventoryUser), /Only Settings users/);
+
+  // A new Custom Lot/Serial on a product creates its sequence, as Odoo does with sudo.
+  const tablet = create(synced, 'product', { name: 'Tablet', type: 'goods', tracking: 'serial', serial_prefix_format: 'TB-' });
+  const withTablet = applyDiff(synced, diffDb(synced, tablet.db), inventoryUser);
+  assert.equal(seqOf(withTablet, tablet.id).prefix, 'TB-');
+});
+
+test('switching the wizard line to a product without a sequence clears the other product\'s offered number, not a typed one', () => {
+  let db = ensureMainWarehouse(seed());
+  const w = wh(db);
+  const phone = create(db, 'product', { name: 'Phone', type: 'goods', tracking: 'serial', serial_prefix_format: 'SN-' });
+  const plain = create(phone.db, 'product', { name: 'Plain Serial', type: 'goods', tracking: 'serial' });
+  db = plain.db;
+  const rec = create(db, 'stock.picking', { picking_type_id: w.in_type_id, state: 'ready', move_ids: [{ product_id: phone.id, qty: 2 }, { product_id: plain.id, qty: 2 }] });
+  const spec = button('stock.picking', 'Generate Serials/Lots').wizard(rec.db, read(rec.db, 'stock.picking', rec.id));
+  assert.equal(spec.onchange({ line_index: '1', first_lot: 'SN-0000001' }, 'line_index').first_lot, '');
+  assert.equal(spec.onchange({ line_index: '1', first_lot: 'MINE-1' }, 'line_index').first_lot, undefined);
+  assert.equal(spec.onchange({ line_index: '0', first_lot: 'MINE-1' }, 'line_index').first_lot, 'SN-0000001');
+});
+
+test('a sequence step above one: generated names count by one and the next number follows Odoo (first number + count)', () => {
+  let db = seed();
+  const s = create(db, 'ir.sequence', { name: 'S', prefix: 'SN', padding: 7, number_increment: 5, number_next_actual: 1 });
+  db = s.db;
+  const seq = () => read(db, 'ir.sequence', s.id);
+  assert.deepEqual(generateLotNames('SN0000001', 3, seq()), ['SN0000001', 'SN0000002', 'SN0000003']);
+  db = advanceAfterGenerate(db, seq(), 'SN0000001', 3);
+  assert.equal(seq().number_next_actual, 4, 'offered 1, three names: next 4, nothing skipped');
+  // The number the lot form just took (next moved from 4 to 9) is reused as the first name.
+  db = takeSequence(db, s.id).db;
+  assert.equal(seq().number_next_actual, 9);
+  db = advanceAfterGenerate(db, seq(), 'SN0000004', 2);
+  assert.equal(seq().number_next_actual, 6);
+});
+
+test('lot deliveries skip manufacturing orders that consumed none of the component lot, and are computed once per state', () => {
+  let db = ensureMainWarehouse(seed());
+  const w = wh(db);
+  const comp = create(db, 'product', { name: 'Chip', type: 'goods', tracking: 'lot' });
+  const fin = create(comp.db, 'product', { name: 'Board', type: 'goods', tracking: 'serial' });
+  db = fin.db;
+  const customer = search(db, 'stock.location', { includeArchived: true }).find((l) => l.usage === 'customer' && (l.company_id ?? 1) === 1)?.id;
+  const put = (model, rec) => {
+    const id = (db.seq[model] ?? 0) + 1;
+    db = { ...db, records: { ...db.records, [model]: [...(db.records[model] ?? []), { ...rec, id }] }, seq: { ...db.seq, [model]: id } };
+    return id;
+  };
+  const chip = put('stock.lot', { name: 'C-9', product_id: comp.id, company_id: 1, qty: 0 });
+  put('stock.lot', { name: 'B-9', product_id: fin.id, company_id: 1, qty: 0 });
+  put('mrp.production', { name: 'MO/9', state: 'done', company_id: 1, product_id: fin.id, lot_name: 'B-9', move_raw: [{ product_id: comp.id, lot_name: 'C-9', to_consume: 1, consumed: 0 }] });
+  const out = put('stock.picking', { name: 'OUT/9', picking_type: 'outgoing', state: 'done', company_id: 1, partner_id: 1, location_id: w.lot_stock_id, location_dest_id: customer, move_ids: [{ product_id: fin.id, qty: 1, quantity: 1, lot_name: 'B-9' }] });
+  assert.deepEqual(lotDeliveryIds(db, read(db, 'stock.lot', chip)), []);
+
+  db = { ...db, records: { ...db.records, 'mrp.production': db.records['mrp.production'].map((mo) => ({ ...mo, move_raw: mo.move_raw.map((r) => ({ ...r, consumed: 1 })) })) } };
+  const first = lotDeliveryIds(db, read(db, 'stock.lot', chip));
+  assert.deepEqual(first, [out]);
+  first.push(999);
+  assert.deepEqual(lotDeliveryIds(db, read(db, 'stock.lot', chip)), [out], 'callers get their own copy of the cached ids');
+});
+
+test('a validated tracked dropship adds its customer to the lot, and contacts of another company never join a lot', () => {
+  let { db, id: product } = create(seed(), 'product', { name: 'Tracked dropship', type: 'goods', tracking: 'lot', route: 'dropship', vendor_id: 7, invoice_policy: 'delivery', cost: 100 });
+  let sale;
+  ({ db, id: sale } = create(db, 'sale.order', { partner_id: 6, order_line: [{ product_id: product, qty: 2, price_unit: 200, tax: 0 }] }));
+  db = run(db, 'sale.order', sale, 'Confirm').db ?? db;
+  const confirmed = (d) => (d.records ? d : d.db);
+  db = confirmed(db);
+  const po = search(db, 'purchase.order').find((p) => p.sale_id === sale);
+  db = confirmed(run(db, 'purchase.order', po.id, 'Confirm Order'));
+  const picking = search(db, 'stock.picking').find((p) => p.purchase_id === po.id);
+  db = write(db, 'stock.picking', picking.id, { move_ids: [{ ...picking.move_ids[0], lot_name: 'DROP-LOT-9' }] });
+  db = confirmed(run(db, 'stock.picking', picking.id, 'Validate'));
+  const lot = () => search(db, 'stock.lot').find((l) => l.product_id === product && l.name === 'DROP-LOT-9');
+  assert.equal(read(db, 'stock.picking', picking.id).state, 'done');
+  assert.deepEqual(lot().partner_ids, [read(db, 'purchase.order', po.id).dropship_partner_id ?? 6]);
+  assert.equal(lot().qty, 0, 'a dropship never holds stock');
+
+  // Contacts of another company: not recorded by a delivery, refused when typed; shared contacts are fine.
+  const other = create(db, 'res.company', { name: 'Other Co' });
+  const foreign = create(other.db, 'res.partner', { name: 'Foreign Customer', company_id: other.id });
+  db = foreign.db;
+  assert.throws(() => write(db, 'stock.lot', lot().id, { partner_ids: [...lot().partner_ids, foreign.id] }), /contacts of its company/);
+  db = write(db, 'stock.lot', lot().id, { partner_ids: [...lot().partner_ids, 3] });
+  assert.equal(models['stock.lot'].fields.partner_ids.domain(read(db, 'res.partner', foreign.id), lot()), false);
+  assert.equal(models['stock.lot'].fields.partner_ids.domain(read(db, 'res.partner', 3), lot()), true);
+});
+
+test('a delivery whose partner belongs to another company does not record it on the lot', async () => {
+  const { addLotCustomer } = await import('./models/logistics.js');
+  let db = seed();
+  const p = create(db, 'product', { name: 'Tracked', type: 'goods', tracking: 'lot' });
+  db = p.db;
+  const lot = create(db, 'stock.lot', { product_id: p.id, name: 'L-X', company_id: 1 });
+  const other = create(lot.db, 'res.company', { name: 'Other Co' });
+  const foreign = create(other.db, 'res.partner', { name: 'Foreign', company_id: other.id });
+  db = foreign.db;
+  assert.deepEqual(read(addLotCustomer(db, lot.id, foreign.id), 'stock.lot', lot.id).partner_ids, []);
+  assert.deepEqual(read(addLotCustomer(db, lot.id, 4), 'stock.lot', lot.id).partner_ids, [4]);
 });

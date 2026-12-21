@@ -153,6 +153,68 @@ export function applySerialPrefixFormat(db, vals, before = null) {
 
 const nonNegativeInteger = (v) => Number.isInteger(Number(v)) && Number(v) >= 0;
 
+/**
+ * Whether the writer may configure sequences (Odoo base.group_system; other users only read ir.sequence and stock
+ * takes numbers with sudo). Only a server-side save names the writer's apps; a user limited to apps other than
+ * Settings is held to the consumption rules below.
+ */
+const managesSequences = (ctx) => !ctx || ctx.isAdmin === true || !Array.isArray(ctx.apps) || ctx.apps.length === 0 || ctx.apps.includes('settings');
+const CONFIG_FIELDS = ['name', 'code', 'prefix', 'suffix', 'padding', 'number_increment'];
+const same = (a, b) => (a ?? '') === (b ?? '') || (a != null && b != null && String(a) === String(b));
+
+/** Lot/serial names the save adds for products numbered by `seqId`: new lots and new transfer line names. */
+function newLotNames(db, original, seqId) {
+  const products = new Set((db.records.product ?? []).filter((p) => p.lot_sequence_id === seqId).map((p) => p.id));
+  const names = new Set();
+  if (!products.size) return names;
+  const oldLots = new Set((original?.records?.['stock.lot'] ?? []).map((l) => l.id));
+  for (const lot of db.records['stock.lot'] ?? []) if (!oldLots.has(lot.id) && products.has(lot.product_id) && lot.name) names.add(String(lot.name));
+  const key = (m) => `${m.product_id}\u0000${m.lot_name}`;
+  const oldLines = new Set((original?.records?.['stock.picking'] ?? []).flatMap((p) => (p.move_ids ?? []).filter((m) => m?.lot_name).map(key)));
+  for (const p of db.records['stock.picking'] ?? []) {
+    for (const m of p.move_ids ?? []) if (m?.lot_name && products.has(m.product_id) && !oldLines.has(key(m))) names.add(String(m.lot_name));
+  }
+  return names;
+}
+
+/**
+ * Whether moving `before`'s next number to `after`'s is what stock does when it hands out numbers in this save: a lot
+ * named with the next number (stock.lot._compute_name, next_by_id) or the names the Generate Serials/Lots wizard just
+ * put on a transfer (stock.move.action_generate_lot_line_vals).
+ */
+function consumedBySave(db, original, before, after) {
+  const prev = Number(before.number_next_actual ?? 1);
+  const next = Number(after.number_next_actual);
+  const names = newLotNames(db, original, before.id);
+  if (!names.size) return false;
+  try {
+    if (next === prev + step(before) && names.has(sequenceNextChar(before, prev))) return true;
+    for (const start of [prev - step(before), prev]) {
+      const count = next - start;
+      if (!(count >= 1 && count <= names.size)) continue;
+      if (generateLotNames(sequenceNextChar(before, start), count, before).every((name) => names.has(name))) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** Odoo ir.sequence access: only Settings users change sequences; stock only takes numbers from them. */
+function sequenceAccessError(db, before, r, ctx) {
+  if (managesSequences(ctx)) return null;
+  const denied = 'Only Settings users can change sequences';
+  if (!before) {
+    // Odoo product_template._inverse_serial_prefix_format creates the sequence with sudo for a new Custom Lot/Serial.
+    const template = r.code === 'stock.lot.serial' && Boolean(r.prefix) && (r.suffix ?? '') === '' && Number(r.padding) === 7
+      && Number(r.number_increment) === 1 && Number(r.number_next_actual) === 1;
+    return template && (db.records.product ?? []).some((p) => p.lot_sequence_id === r.id) ? null : denied;
+  }
+  if (CONFIG_FIELDS.some((f) => !same(before[f], r[f]))) return denied;
+  if (Number(before.number_next_actual ?? 1) === Number(r.number_next_actual)) return null;
+  return consumedBySave(db, ctx?.originalDb, before, r) ? null : denied;
+}
+
 export const lotSequenceModels = {
   'ir.sequence': {
     label: 'Sequences',
@@ -166,13 +228,16 @@ export const lotSequenceModels = {
       number_next_actual: { type: 'integer', label: 'Next Number', required: true, help: 'Next number that will be used.' },
     },
     defaults: () => ({ prefix: '', suffix: '', padding: 0, number_increment: 1, number_next_actual: 1 }),
-    guard: (db, before, r) => {
+    guard: (db, before, r, ctx) => {
+      const denied = sequenceAccessError(db, before, r, ctx);
+      if (denied) return denied;
       if (!nonNegativeInteger(r.padding)) return 'Sequence size must be a nonnegative integer';
       if (!Number.isInteger(Number(r.number_increment)) || Number(r.number_increment) < 1) return 'Step must be a positive integer';
       if (!nonNegativeInteger(r.number_next_actual)) return 'Next number must be a nonnegative integer';
       if (!validSequenceAffixes(r)) return 'Invalid prefix or suffix for this sequence';
       return null;
     },
+    protectDelete: (db, r, staged, ctx) => (managesSequences(ctx) ? null : 'Only Settings users can change sequences'),
     list: ['name', 'code', 'prefix', 'suffix', 'padding', 'number_increment', 'number_next_actual'],
     form: { title: 'name', groups: [['code', 'prefix', 'suffix'], ['padding', 'number_increment', 'number_next_actual']] },
   },
