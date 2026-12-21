@@ -283,6 +283,11 @@ test('migration 116 generates rules for existing warehouses and keeps old route 
   assert.equal(read(db, 'stock.route', wh.reception_route_id).name, 'Main Warehouse: Receive in 3 steps (input + quality + stock)');
   assert.equal(shape(db, wh.delivery_route_id).length, 3);
   assert.equal(wh.buy_to_resupply, true);
+  // Every warehouse keeps buying and manufacturing, and gets exactly its own two routes (linking one warehouse to the
+  // Buy route while the next is not linked yet must not turn the next one's option off).
+  const warehouses = search(db, 'stock.warehouse');
+  assert.deepEqual(warehouses.map((w) => [w.code, w.buy_to_resupply, w.manufacture_to_resupply]), warehouses.map((w) => [w.code, true, true]));
+  assert.equal(search(db, 'stock.route', { includeArchived: true }).filter((r) => r.name.includes(': Receive in') || r.name.includes(': Deliver in')).length, warehouses.length * 2);
   assert.ok(read(db, 'stock.rule', wh.buy_pull_id) && read(db, 'stock.rule', wh.mto_pull_id) && read(db, 'stock.rule', wh.manufacture_pull_id));
   const old = read(db, 'stock.route', 50);
   assert.deepEqual(old.supply_rule_ids.map((l) => l.action), ['mto_buy', 'stock']);
@@ -419,4 +424,88 @@ test('rule search follows Odoo _get_rule: explicit, package, product and categor
   db = write(db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
   db = write(db, 'product', 3, { categ_id: null, route_id: null });
   assert.equal(getRule(db, 3, customers, { warehouse_id: wh.id }).action, 'pull');
+});
+
+test('a warehouse links only the routes generated for it, by the ORM and through sync (Qodo #458)', () => {
+  let db = seed();
+  let depot;
+  ({ db, id: depot } = create(db, 'stock.warehouse', { name: 'Depot', code: 'DEP', company_id: 1 }));
+  db = ensureWarehouseLocations(db, depot);
+  const main = mainWh(db);
+  const other = read(db, 'stock.warehouse', depot);
+  assert.ok(other.reception_route_id && other.delivery_route_id);
+  // Another warehouse's route, a route of its own moved to the other link, a global or custom route: all refused.
+  assert.throws(() => write(db, 'stock.warehouse', depot, { reception_route_id: main.reception_route_id }), /cannot be changed|generated for this warehouse/);
+  assert.throws(() => write(db, 'stock.warehouse', depot, { reception_route_id: other.delivery_route_id }), /cannot be changed|generated for this warehouse/);
+  let custom;
+  ({ db, id: custom } = create(db, 'stock.route', { name: 'Custom', warehouse_selectable: true, warehouse_ids: [depot] }));
+  assert.throws(() => write(db, 'stock.warehouse', depot, { delivery_route_id: custom }), /cannot be changed/);
+  // The links are not moved through sync either, and the other warehouse's route keeps its name and rules.
+  const before = shape(db, main.reception_route_id);
+  const forged = { ...db, records: { ...db.records, 'stock.warehouse': db.records['stock.warehouse'].map((w) => (w.id === depot ? { ...w, reception_route_id: main.reception_route_id, reception_steps: 'two_steps' } : w)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged)), /cannot be changed|generated for this warehouse/);
+  assert.equal(read(db, 'stock.route', main.reception_route_id).name, 'Main Warehouse: Receive in 1 step (stock)');
+  assert.deepEqual(shape(db, main.reception_route_id), before);
+  // The warehouse's own generation still links its routes: a new warehouse gets its own, and regenerating changes nothing.
+  assert.equal(ensureWarehouseRoutes(db, depot), db);
+  assert.equal(new Set(search(db, 'stock.warehouse').flatMap((w) => [w.reception_route_id, w.delivery_route_id])).size, 4);
+});
+
+test('a product with only vendor lines is bought on order through the MTO route (Qodo #458)', () => {
+  let db = seed();
+  const mto = globalRoute(db, 1, 'mto').id;
+  db = write(db, 'stock.route', mto, { active: true });
+  let product;
+  ({ db, id: product } = create(db, 'product', { name: 'Vendor-line part', type: 'goods', is_storable: true, list_price: 20, cost: 8 }));
+  assert.equal(read(db, 'product', product).vendor_id ?? null, null);
+  assert.throws(() => routeAction(db, { ...read(db, 'product', product), route_ids: [mto] }), /no applicable rule/);
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: product, min_qty: 5, price: 7 }).db;
+  assert.equal(routeAction(db, { ...read(db, 'product', product), route_ids: [mto] }), 'mto_buy');
+  // The RFQ goes to that vendor line's partner, even below its minimum (Odoo _pick_supplier drops it).
+  let sale;
+  ({ db, id: sale } = create(db, 'sale.order', { partner_id: 6, order_line: [{ product_id: product, qty: 2, price_unit: 20, tax: 0, route_id: mto }] }));
+  db = run(db, 'sale.order', sale, 'Confirm');
+  const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale);
+  assert.equal(rfq?.partner_id, 2);
+  assert.deepEqual(rfq.order_line.map((l) => [l.product_id, Number(l.qty)]), [[product, 2]]);
+});
+
+test('the supplier MTO rule towards transit moves with the delivery steps, and new resupply routes match migrated ones (Qodo #458)', () => {
+  let db = seed();
+  let s;
+  ({ db, id: s } = create(db, 'stock.warehouse', { name: 'Depot', code: 'DEP', company_id: 1 }));
+  db = ensureWarehouseLocations(db, s);
+  db = write(db, 'stock.warehouse', mainWh(db).id, { resupply_wh_ids: [s] });
+  const mto = globalRoute(db, 1, 'mto').id;
+  const towardsTransit = (all) => search(db, 'stock.rule', { includeArchived: all }).filter((r) => r.route_id === mto && r.warehouse_id === s && locName(db, r.location_dest_id) === 'Inter-warehouse transit');
+  assert.equal(towardsTransit(true).length, 1);
+  const id = towardsTransit(true)[0].id;
+  db = write(db, 'stock.warehouse', s, { delivery_steps: 'pick_ship' });
+  assert.deepEqual(towardsTransit(true).map((r) => [r.id, typeName(db, r.picking_type_id), locName(db, r.location_src_id)]), [[id, 'Pick', 'DEP/Stock']]);
+  db = write(db, 'stock.warehouse', s, { delivery_steps: 'pick_pack_ship' });
+  db = write(db, 'stock.warehouse', s, { delivery_steps: 'ship_only' });
+  assert.deepEqual(towardsTransit(true).map((r) => [r.id, typeName(db, r.picking_type_id), r.active !== false]), [[id, 'Delivery Orders', true]]);
+  // Odoo's inter-warehouse route flags, the same a migrated resupply route gets.
+  const route = search(db, 'stock.route').find((r) => r.supplied_wh_id === mainWh(db).id && r.supplier_wh_id === s);
+  const flags = (r) => [r.product_selectable, r.product_categ_selectable, r.warehouse_selectable, r.sale_selectable];
+  assert.deepEqual(flags(route), [true, true, true, false]);
+  const migrated = search(migrate(legacyDatabase()), 'stock.route').find((r) => r.supplied_wh_id);
+  assert.deepEqual(flags(migrated), flags(route));
+});
+
+test('a route an older client syncs with supply lines in rule_ids keeps them (Qodo #458)', () => {
+  const db = seed();
+  const lamp = read(db, 'product', 4);
+  const id = Math.max(0, ...search(db, 'stock.route', { includeArchived: true }).map((r) => r.id)) + 1;
+  const created = applyDiff(db, { upserts: { 'stock.route': [{ id, name: 'Old client buy', active: true, company_id: 1, rule_ids: [{ sequence: 10, action: 'mto_buy' }] }] } });
+  const stored = created.records['stock.route'].find((r) => r.id === id);
+  assert.deepEqual(stored.supply_rule_ids.map((l) => l.action), ['mto_buy']);
+  assert.equal('rule_ids' in stored, false);
+  assert.equal(routeAction(created, { ...lamp, route_id: id }), 'mto_buy');
+  // An edit from that client (its base in rule_ids too) changes the lines instead of conflicting or dropping them.
+  const base = { name: 'Old client buy', rule_ids: [{ sequence: 10, action: 'mto_buy' }] };
+  const edited = applyDiff(created, { upserts: { 'stock.route': [{ ...stored, supply_rule_ids: undefined, name: 'Old client make', rule_ids: [{ sequence: 10, action: 'mto_make' }] }] }, bases: { 'stock.route': { [id]: base } } });
+  const after = edited.records['stock.route'].find((r) => r.id === id);
+  assert.equal(after.name, 'Old client make');
+  assert.deepEqual(after.supply_rule_ids.map((l) => l.action), ['mto_make']);
 });

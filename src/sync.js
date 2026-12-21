@@ -33,7 +33,7 @@ import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { propagatePurchaseDeadlines, propagateSaleDeadlines } from './models/picking-corrections.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
-import { ensureWarehouseRoutes } from './models/stock-rules.js';
+import { ensureWarehouseRoutes, legacyRouteChanges } from './models/stock-rules.js';
 import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
@@ -1212,6 +1212,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
   d = rebaseConcurrentInvoiceSequence(db, { ...d, sequenceRenamed: [] });
+  // Route supply lines an older client sends as rule_ids (stock-rules.js legacyLines, as the ORM hooks do).
+  d = legacyRouteChanges(d);
   const companyError = (model, ...recs) => (recs.some((r) => r && !visibleTo(companies, model, r, db)) ? `No access to this company's ${model} records` : null);
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {

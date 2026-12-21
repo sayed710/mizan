@@ -38,6 +38,9 @@ export function resupplyWarehouseError(db, wh, before = null) {
 const findResupplyRoute = (db, suppliedId, supplierId) => search(db, 'stock.route', { includeArchived: true })
   .find((r) => r.supplied_wh_id === suppliedId && r.supplier_wh_id === supplierId);
 
+/** Odoo _get_inter_warehouse_route_values: a resupply route applies on products, categories and warehouses, not on order lines. */
+export const RESUPPLY_ROUTE_FLAGS = Object.freeze({ product_selectable: true, product_categ_selectable: true, warehouse_selectable: true, sale_selectable: false });
+
 function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
   const name = resupplyRouteName(supplied.name, supplier.name);
   const existing = findResupplyRoute(db, supplied.id, supplier.id);
@@ -57,6 +60,7 @@ function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
     company_id: supplied.company_id ?? 1,
     supplied_wh_id: supplied.id,
     supplier_wh_id: supplier.id,
+    ...RESUPPLY_ROUTE_FLAGS,
     supply_rule_ids: [{ sequence: 10, action: 'stock' }],
   }).db;
 }

@@ -59,6 +59,21 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
 export const routeAction = (db, product, line = {}, ctx = {}) => routeSupply(db, product, line, ctx).action;
 
 /**
+ * The vendor a buy-on-order or dropship RFQ goes to: the product's own vendor, else the vendor line Odoo's
+ * purchase_stock _pick_supplier settles on, dropping the minimum quantity, then the unit, then the validity dates
+ * (vendorLine in turn, then any line of the company). Null when the product has neither.
+ */
+export function procurementVendor(db, product, { qty = 0, uomId = null, companyId = null, date = today() } = {}) {
+  if (!product) return null;
+  if (product.vendor_id) return product.vendor_id;
+  const line = vendorLine(db, product.id, { qty, date, uomId, companyId })
+    ?? vendorLine(db, product.id, { qty: Infinity, date, uomId, companyId })
+    ?? vendorLine(db, product.id, { qty: Infinity, date, companyId })
+    ?? supplierLines(db, product.id, { companyId }).sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id)[0];
+  return line?.partner_id ?? null;
+}
+
+/**
  * On sale confirmation, apply each product's route:
  * - stock (default): served from stock by the delivery order;
  * - mto_buy: an RFQ to the product vendor for the ordered quantity;
@@ -77,17 +92,18 @@ export function procure(db, order) {
     const demand = Number(line.qty) || 0;
     const stockUnit = p.uom_id ?? uomForLegacy(next, p.uom || 'unit')?.id;
     const purchasePrice = line.uom_id && stockUnit ? convertPrice(next, Number(p.cost) || 0, stockUnit, line.uom_id) : Number(p.cost) || 0;
+    const vendor = ['dropship', 'mto_buy'].includes(route) ? procurementVendor(next, p, { qty: demand, uomId: line.uom_id ?? stockUnit, companyId: order.company_id ?? null }) : null;
     if (route === 'dropship') {
-      if (!p.vendor_id) throw new Error(`${p.name}: set a vendor to dropship`);
-      const key = `drop:${p.vendor_id}`;
+      if (!vendor) throw new Error(`${p.name}: set a vendor to dropship`);
+      const key = `drop:${vendor}`;
       rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: line.qty, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}) }]);
       continue;
     }
     stockLines.push(line);
     if (!(demand > 0)) continue;
     if (route === 'mto_buy') {
-      if (!p.vendor_id) throw new Error(`${p.name}: set a vendor to buy on order`);
-      const key = `buy:${p.vendor_id}`;
+      if (!vendor) throw new Error(`${p.name}: set a vendor to buy on order`);
+      const key = `buy:${vendor}`;
       rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: demand, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}) }]);
     } else if (route === 'mto_make') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === p.id);
