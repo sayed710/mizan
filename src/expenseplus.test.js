@@ -266,3 +266,47 @@ test('seed loads and standalone expense buttons retain the existing posting and 
   assert.equal(read(created.db, 'hr.expense', draft.id).sheet_id, created.id);
   assert.ok(buttons.filter((b) => b.label !== 'Create Report').every((b) => !b.when(read(created.db, 'hr.expense', draft.id))));
 });
+
+test('the analytic distribution follows Odoo 20 expense editability: approvers until posting, nobody after', () => {
+  // Odoo hr.expense._get_locked_fields + _compute_is_editable: open in draft, submitted and approved to the employee's
+  // managers (never to the employee once submitted); closed to every user once posted, paid or refused.
+  const base = [[2, 'mona'], [3, 'youssef'], [4, 'hana']].reduce((db, [id, login]) => write(db, 'hr.employee', id, { user_login: login }), seed());
+  const as = (login) => ({ isAdmin: false, login, author: login });
+  const save = (db, next, who) => applyDiff(db, diffDb(db, next), who);
+  const allocate = (db, id, share = { 2: 100 }) => write(db, 'hr.expense', id, { analytic_distribution: share });
+  const made = addExpense(base, { employee_id: 3, analytic_distribution: { 1: 100 } });
+
+  // Draft: the employee edits their own allocation.
+  assert.deepEqual(read(save(made.db, allocate(made.db, made.id), as('youssef')), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+
+  // Submitted on its own: the employee and an unrelated user are refused; the manager and an administrator may correct it.
+  const submitted = write(made.db, 'hr.expense', made.id, { state: 'submitted' });
+  assert.throws(() => save(submitted, allocate(submitted, made.id), as('youssef')), /Only the employee's manager can change the analytic distribution/);
+  assert.throws(() => save(submitted, allocate(submitted, made.id), as('hana')), /Only the employee's manager can change the analytic distribution/);
+  assert.deepEqual(read(save(submitted, allocate(submitted, made.id), as('mona')), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+  assert.deepEqual(read(save(submitted, allocate(submitted, made.id), { isAdmin: true }), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+  // The older single analytic account is held to the same rule.
+  assert.throws(() => save(submitted, write(submitted, 'hr.expense', made.id, { analytic_account_id: 2 }), as('youssef')), /Only the employee's manager/);
+  // Re-saving the same shares in another key order is not a change.
+  const twoWay = write(made.db, 'hr.expense', made.id, { analytic_distribution: { 1: 60, 2: 40 } });
+  const twoWaySubmitted = write(twoWay, 'hr.expense', made.id, { state: 'submitted' });
+  assert.doesNotThrow(() => save(twoWaySubmitted, write(twoWaySubmitted, 'hr.expense', made.id, { analytic_distribution: { 2: 40, 1: 60 } }), as('youssef')));
+
+  // In a submitted report: the employee is refused, the report's manager may correct it.
+  const sheet = createSheet(made.db, [made.id], { name: 'June expenses' });
+  const inReport = submitSheet(sheet.db, sheet.id);
+  assert.equal(read(inReport, 'hr.expense', made.id).state, 'submitted');
+  assert.throws(() => save(inReport, allocate(inReport, made.id), as('youssef')), /Only the employee's manager/);
+  assert.deepEqual(read(save(inReport, allocate(inReport, made.id), as('mona')), 'hr.expense', made.id).analytic_distribution, { 2: 100 });
+
+  // Posted: nobody changes it, administrators included, so the expense keeps matching its journal entry.
+  const posted = postSheet(approveSheet(inReport, sheet.id, 2), sheet.id, date);
+  assert.equal(read(posted, 'hr.expense', made.id).state, 'posted');
+  for (const who of [as('mona'), as('youssef'), { isAdmin: true }]) {
+    assert.throws(() => save(posted, allocate(posted, made.id), who), /posted, paid or refused expense cannot change/);
+    assert.throws(() => save(posted, write(posted, 'hr.expense', made.id, { analytic_account_id: 2 }), who), /posted, paid or refused expense cannot change/);
+  }
+  // Refused: reset to draft first.
+  const refused = write(made.db, 'hr.expense', made.id, { state: 'refused' });
+  assert.throws(() => save(refused, allocate(refused, made.id), { isAdmin: true }), /posted, paid or refused expense cannot change/);
+});

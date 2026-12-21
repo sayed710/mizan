@@ -748,6 +748,8 @@ const ar = {
   'Only draft expenses can be submitted': 'يمكن تقديم المصروفات المسودة فقط',
   'Select an approver employee': 'اختر موظفاً معتمِداً',
   'Only the report manager can approve': 'لا يمكن أن يعتمد التقرير إلا مديره',
+  'The analytic distribution of a posted, paid or refused expense cannot change': 'لا يمكن تغيير التوزيع التحليلي لمصروف مرحّل أو مدفوع أو مرفوض',
+  "Only the employee's manager can change the analytic distribution of a submitted expense": 'لا يمكن تغيير التوزيع التحليلي لمصروف مُقدَّم إلا لمدير الموظف',
   'All expenses must be approved and unposted': 'يجب أن تكون كل المصروفات معتمدة وغير مرحّلة',
   'Enter a positive reimbursement amount': 'أدخل مبلغ تعويض موجباً',
   'Reimbursement exceeds the outstanding amount': 'مبلغ التعويض يتجاوز المبلغ المستحق',
