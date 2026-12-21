@@ -49,6 +49,7 @@ export const CONFIG = [
   { name: 'MIZAN_FLICK_SELLER_ID', kind: 'text', about: 'TRN (15 digits) or TIN (10 digits) of the company the Flick participant belongs to; documents of other sellers are refused.' },
   { name: 'MIZAN_FLICK_API_URL', kind: 'url', default: 'https://sb-ae-api.flick.network', about: 'Flick UAE API base URL; the default is the sandbox, production needs the address Flick gives.' },
   { name: 'MIZAN_FLICK_TIMEOUT_MS', kind: 'int', default: '30000', about: 'Milliseconds to wait for Flick before a send counts as not confirmed.' },
+  { name: 'MIZAN_FLICK_REPLAY_MAX_HOURS', kind: 'int', default: '24', about: 'Hours after it started that a Flick send whose answer was lost is still replayed with its Idempotency-Key; older ones wait for a manual reconciliation.' },
   { name: 'MIZAN_SHIPPING_TOKEN', kind: 'secret', about: 'Token for carrier rate APIs.' },
   { name: 'MIZAN_MARKETPLACE_TOKEN', kind: 'secret', about: 'Token for marketplace order feeds.' },
   { name: 'MIZAN_DIST', kind: 'path', about: 'Built client folder (default `dist`).' },

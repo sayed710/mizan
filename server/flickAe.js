@@ -5,11 +5,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { read, write } from '../src/orm.js';
 import { buildPintAeXml, isUaeCompany, validatePintAeDocument } from '../src/models/pintAe.js';
-import { FLICK_FIELDS, canRefreshFlick, canSubmitToFlick } from '../src/models/flickAe.js';
+import { FLICK_FIELDS, canRefreshFlick, canSubmitToFlick, isFlickReported } from '../src/models/flickAe.js';
 
 // Sandbox address from the UAE guide; Flick's docs give no production address, so production needs MIZAN_FLICK_API_URL.
 const DEFAULT_API_URL = 'https://sb-ae-api.flick.network';
 const DEFAULT_TIMEOUT_MS = 30000;
+// How long a send whose answer was lost is replayed (assumption A3); after that it waits for a manual reconciliation.
+const DEFAULT_REPLAY_MAX_HOURS = 24;
+// A "sending" claim not owned by this process is taken as abandoned (left by a restart) once it is this much older than
+// the request timeout, so a send still running in another server process is not replayed under it.
+const ABANDONED_GRACE_MS = 60000;
+// Lifecycle statuses Flick documents (data.status); any other answer is not applied to the document.
+const FLICK_LIFECYCLE = new Set(['processing', 'completed', 'failed']);
 const MAX_ERROR_TEXT = 4000;
 
 const clean = (v) => String(v ?? '').trim();
@@ -22,12 +29,14 @@ const activeAttempts = new Set();
 /** Flick configuration, read from the server environment only (never from the database or the browser). */
 export function flickConfig(env = process.env) {
   const timeout = Number(clean(env.MIZAN_FLICK_TIMEOUT_MS));
+  const replayHours = Number(clean(env.MIZAN_FLICK_REPLAY_MAX_HOURS));
   const cfg = {
     apiKey: clean(env.MIZAN_FLICK_API_KEY),
     participantId: clean(env.MIZAN_FLICK_PARTICIPANT_ID),
     sellerId: clean(env.MIZAN_FLICK_SELLER_ID).replace(/\s+/g, ''),
     apiUrl: trimSlash(clean(env.MIZAN_FLICK_API_URL) || DEFAULT_API_URL),
     timeoutMs: Number.isInteger(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
+    replayMaxHours: Number.isInteger(replayHours) && replayHours > 0 ? replayHours : DEFAULT_REPLAY_MAX_HOURS,
   };
   return { ...cfg, env: `${cfg.apiUrl}/v3/${cfg.participantId}` };
 }
@@ -55,11 +64,16 @@ export function flickConfig(env = process.env) {
  *   A2. 408, 429 and 5xx mean the document may or may not have been taken: the send is kept "not confirmed" and the
  *       refresh replays it with the same Idempotency-Key. Network errors and timeouts are handled the same way.
  *   A3. Flick keeps an Idempotency-Key long enough to cover a replay (the docs give no retention period), and a replay
- *       must carry exactly the same body, so the XML sent is kept with the attempt until Flick confirms it.
+ *       must carry exactly the same body, so the XML sent is kept with the attempt until Flick confirms it. A lost send
+ *       is replayed only for MIZAN_FLICK_REPLAY_MAX_HOURS (default 24) after it started; past that the key may have
+ *       expired at Flick and a replay could file a second document, so it waits for a manual reconciliation.
  *   A4. The XML upload gets the same JSON answer as the JSON upload (only the JSON example is shown).
  *   A5. A failed document's details are in data.errors or data.validation.errors, shaped like the 400 errors
  *       (the docs show only validation.result and validation.error_count); data.message is used when present.
- *   A6. Lifecycle "failed" or exchange "failed" means the document failed; lifecycle "completed" means done.
+ *   A6. Lifecycle "failed" or exchange "failed" means the document failed; lifecycle "completed" means done. A 2xx
+ *       answer without the document ID or one of the three lifecycle statuses is not applied (the send stays not
+ *       confirmed; a status check leaves the document as it was). reporting_status "reported" never goes back: once the
+ *       tax authority has the document it is corrected only by a credit note, even if delivery failed.
  *   A7. Any other 4xx (409, 415, 422 ...) on a first send means Flick refused the request without storing it. A
  *       redirect is not followed (the key header must not go to another address) and counts the same way.
  *   A8. The production base URL is not published: it must be set in MIZAN_FLICK_API_URL.
@@ -172,6 +186,7 @@ function classifySend(cfg, r) {
   if (r.status >= 200 && r.status < 300) {
     const doc = readFlickDocument(r.json);
     if (!doc?.id) return { outcome: 'unknown', error: 'Flick answered without a document ID' };
+    if (!FLICK_LIFECYCLE.has(doc.status)) return { outcome: 'unknown', error: 'Flick answered without a known document status' };
     return { outcome: 'ok', doc };
   }
   if (r.status === 400) return { outcome: 'rejected', error: sanitize(errorText(r.json, r.text, 'Flick refused the document'), cfg) };
@@ -198,14 +213,16 @@ function failureText(doc, cfg) {
   return sanitize([head, validation, doc.message, ...lines].filter(Boolean).join('\n'), cfg);
 }
 
-function documentPatch(doc, cfg) {
+/** Filing fields for a Flick answer; values the answer leaves out keep what the document already had (prev). */
+function documentPatch(doc, cfg, prev = {}) {
   const state = filingState(doc);
   return {
     flick_state: state,
     flick_document_id: doc.id,
-    flick_exchange_status: doc.exchangeStatus || null,
-    flick_reporting_status: doc.reportingStatus || null,
-    flick_message_id: doc.messageId || null,
+    flick_exchange_status: doc.exchangeStatus || clean(prev.flick_exchange_status) || null,
+    // "reported" never goes back (assumption A6).
+    flick_reporting_status: isFlickReported(prev) ? prev.flick_reporting_status : doc.reportingStatus || clean(prev.flick_reporting_status) || null,
+    flick_message_id: doc.messageId || clean(prev.flick_message_id) || null,
     flick_error: state === 'failed' ? failureText(doc, cfg) : null,
   };
 }
@@ -408,6 +425,20 @@ export async function submitFlickDocument(env, store, { id }) {
   }
 }
 
+const REPLAY_EXPIRED_MESSAGE = 'The lost Flick send is older than MIZAN_FLICK_REPLAY_MAX_HOURS and is no longer replayed; check the document in Flick and reconcile it by hand';
+
+/** When the attempt started (ms), or null when the attempt does not say. */
+function attemptStartedAt(meta) {
+  const t = Date.parse(meta?.startedAt ?? '');
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Whether a lost send is past the replay window (assumption A3); an attempt with no start time is never replayed blind. */
+function replayExpired(cfg, meta, now = Date.now()) {
+  const started = attemptStartedAt(meta);
+  return started == null || now - started > cfg.replayMaxHours * 3600000;
+}
+
 /** Replays a send whose answer was lost, with its original Idempotency-Key and XML (assumption A3). */
 async function reconcile(cfg, store, move) {
   const meta = parseMeta(move.flick_attempt_meta);
@@ -415,6 +446,12 @@ async function reconcile(cfg, store, move) {
     const msg = 'The lost Flick send cannot be replayed automatically; check the document in Flick and reconcile it by hand';
     commitOwned(store, move.id, move.flick_attempt_id, 'unknown', { flick_error: msg });
     return { found: false, state: 'unknown', message: msg };
+  }
+  if (replayExpired(cfg, meta)) {
+    if (move.flick_error !== REPLAY_EXPIRED_MESSAGE) {
+      commitOwned(store, move.id, move.flick_attempt_id, 'unknown', { flick_error: REPLAY_EXPIRED_MESSAGE });
+    }
+    return { found: false, expired: true, state: 'unknown', message: REPLAY_EXPIRED_MESSAGE };
   }
   activeAttempts.add(move.flick_attempt_id);
   try {
@@ -459,14 +496,23 @@ export async function refreshFlickStatus(env, store, { id }) {
     throw new Error(`Flick status check failed (HTTP ${r.status}): ${sanitize(errorText(r.json, r.text, 'no details'), cfg)}`);
   }
   const doc = readFlickDocument(r.json);
-  if (!doc || (doc.id && doc.id !== documentId)) throw new Error('Flick answered the status check with another document');
-  const patch = documentPatch({ ...doc, id: documentId }, cfg);
+  const malformed = !doc?.id ? 'Flick answered the status check without a document ID'
+    : doc.id !== documentId ? 'Flick answered the status check with another document'
+      : !FLICK_LIFECYCLE.has(doc.status) ? 'Flick answered the status check without a known document status' : null;
 
   store.check?.();
   const current = read(store.get(), 'account.move', move.id);
   if (!current || current.flick_document_id !== documentId || current.flick_state !== move.flick_state) {
     throw new Error('The Flick status changed while refreshing; reload and try again');
   }
+  if (malformed) {
+    // The filing fields stay as they were; the error is noted (a failed document keeps its failure details).
+    if (current.flick_state !== 'failed' && current.flick_error !== malformed) {
+      store.commit(write(store.get(), 'account.move', move.id, { flick_error: malformed }));
+    }
+    throw new Error(malformed);
+  }
+  const patch = documentPatch(doc, cfg, current);
   store.commit(write(store.get(), 'account.move', move.id, patch));
   const message = patch.flick_state === 'processing'
     ? 'Flick is still delivering the e-invoice'
@@ -474,12 +520,27 @@ export async function refreshFlickStatus(env, store, { id }) {
   return { found: true, state: patch.flick_state, documentId, message };
 }
 
+/** Whether the scheduler should pick a document up: open at Flick, a lost send to replay, or a claim left by a restart. */
+function pollable(cfg, m, now) {
+  if (m.state !== 'posted' || m.flick_env !== cfg.env) return false;
+  if (m.flick_state === 'processing') return true;
+  if (m.flick_state !== 'unknown' && m.flick_state !== 'submitting') return false;
+  if (activeAttempts.has(m.flick_attempt_id)) return false;
+  const meta = parseMeta(m.flick_attempt_meta);
+  if (m.flick_state === 'submitting') {
+    // Not owned by this process; old enough that no request in another process can still be running under it.
+    const started = attemptStartedAt(meta);
+    return started == null || now - started > cfg.timeoutMs + ABANDONED_GRACE_MS;
+  }
+  // Past the replay window it is left for a manual reconciliation, once the document says so.
+  return !replayExpired(cfg, meta, now) || m.flick_error !== REPLAY_EXPIRED_MESSAGE;
+}
+
 /** Refreshes every document still open at Flick (scheduled); one failure does not stop the others. */
 export async function pollFlickDocuments(env, store, { onError } = {}) {
   const cfg = flickConfig(env);
-  const open = (store.get().records['account.move'] ?? [])
-    .filter((m) => m.state === 'posted' && ['processing', 'unknown'].includes(m.flick_state) && m.flick_env === cfg.env)
-    .map((m) => m.id);
+  const now = Date.now();
+  const open = (store.get().records['account.move'] ?? []).filter((m) => pollable(cfg, m, now)).map((m) => m.id);
   const results = [];
   for (const id of open) {
     try {
