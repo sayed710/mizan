@@ -8,7 +8,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { createCompany } from './models/company.js';
 import { ensureWarehouseLocations, resupplyTransfer } from './models/warehouse.js';
 import { routeAction, replenish } from './models/routes.js';
-import { ensureWarehouseRoutes, globalRoute, routeRules } from './models/stock-rules.js';
+import { ensureWarehouseRoutes, getRule, globalRoute, routeRules } from './models/stock-rules.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 const mainWh = (db) => search(db, 'stock.warehouse', { includeArchived: true }).find((w) => w.code === 'WH');
@@ -363,3 +363,54 @@ test('sync replays generated routes and rules, generates them for a client that 
   assert.throws(() => applyDiff(synced, diffDb(synced, forged({ ...good, id: 901, route_id: 9999 }))), /existing route/);
 });
 
+test('rule search follows Odoo _get_rule: explicit, package, product and category, then warehouse routes, up the locations', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  const customers = read(db, 'stock.rule', wh.mto_pull_id).location_dest_id;
+  const ruleName = (rule) => rule?.name ?? null;
+  // No product route: the warehouse's delivery route meets a need at Customers, its Buy rule a need in stock (a vendor,
+  // no BoM), and Manufacture (sequence 5) comes before Buy (10) for a product with a bill of materials.
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id })), 'WH: Stock → Customers');
+  assert.equal(getRule(db, 4, wh.lot_stock_id).action, 'buy');
+  db = write(db, 'product', 2, { vendor_id: 2 });
+  assert.equal(getRule(db, 2, wh.lot_stock_id).action, 'manufacture');
+  assert.equal(getRule(db, 1, wh.lot_stock_id), null, 'neither a vendor nor a bill of materials');
+  // A need in a sublocation is met by the rules into its parent.
+  let shelf;
+  ({ db, id: shelf } = create(db, 'stock.location', { name: 'WH/Stock/Shelf 1', parent_id: wh.lot_stock_id, usage: 'internal', company_id: 1 }));
+  assert.equal(getRule(db, 4, shelf).action, 'buy');
+
+  // A custom user route on the product beats the warehouse route; a category route (inherited) applies without one.
+  const userRoute = (name, sequence = 0) => {
+    const res = create(db, 'stock.route', { name, sequence, company_id: 1 });
+    db = create(res.db, 'stock.rule', { name, route_id: res.id, action: 'pull', location_src_id: wh.wh_output_stock_loc_id, location_dest_id: customers, picking_type_id: wh.out_type_id }).db;
+    return res.id;
+  };
+  const productRoute = userRoute('Product route');
+  const categoryRoute = userRoute('Category route');
+  let parent, child;
+  ({ db, id: parent } = create(db, 'product.category', { name: 'Routed parent', route_id: categoryRoute }));
+  ({ db, id: child } = create(db, 'product.category', { name: 'Routed child', parent_id: parent }));
+  db = write(db, 'product', 1, { categ_id: child });
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id })), 'Category route');
+  db = write(db, 'product', 1, { route_id: productRoute });
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id })), 'Product route', 'the product\'s own route goes first');
+  // The package's route comes before the product's; the explicit route (a sale line's) before everything.
+  const packageRoute = userRoute('Package route');
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id, package_route_ids: [packageRoute] })), 'Package route');
+  const dropship = globalRoute(db, 1, 'dropship').id;
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id, package_route_ids: [packageRoute], route_ids: [dropship] })), 'Vendors → Customers');
+  // Archived routes, and routes of another company, are skipped.
+  db = write(db, 'stock.route', productRoute, { active: false });
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id })), 'Category route');
+  // Inside a route, the warehouse's own rule beats a rule for any warehouse, whatever their sequence.
+  ({ db } = create(db, 'stock.rule', { name: 'Any warehouse', route_id: categoryRoute, sequence: 1, action: 'pull', location_src_id: wh.lot_stock_id, location_dest_id: customers, picking_type_id: wh.out_type_id }));
+  const own = search(db, 'stock.rule').find((r) => r.name === 'Category route');
+  db = write(db, 'stock.rule', own.id, { warehouse_id: wh.id, sequence: 30 });
+  assert.equal(ruleName(getRule(db, 1, customers, { warehouse_id: wh.id })), 'Category route');
+  assert.equal(ruleName(getRule(db, 1, customers)), 'Any warehouse', 'without a warehouse the sequence decides');
+  // Push rules never meet a need.
+  db = write(db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  db = write(db, 'product', 3, { categ_id: null, route_id: null });
+  assert.equal(getRule(db, 3, customers, { warehouse_id: wh.id }).action, 'pull');
+});
