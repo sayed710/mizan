@@ -29,7 +29,7 @@ function setupEnv() {
   let db = write(seed(), 'res.company', 1, { annual_inventory_month: '12', annual_inventory_day: 31 });
   const wh = search(db, 'stock.warehouse').find((w) => (w.company_id ?? 1) === 1);
   const stockLoc = wh.lot_stock_id;
-  const binRes = create(db, 'stock.location', { name: 'Shelf A', usage: 'internal', location_id: stockLoc, company_id: 1 });
+  const binRes = create(db, 'stock.location', { name: 'Shelf A', usage: 'internal', parent_id: stockLoc, company_id: 1 });
   db = binRes.db;
   const prod = create(db, 'product', { name: 'Lot Item', type: 'goods', cost: 10, tracking: 'lot' });
   db = ensureQuants(prod.db, [prod.id]);
@@ -283,7 +283,7 @@ test('validate, count (incl. barcode / non-location-writer), transfer, return, a
   assert.throws(() => applyDiff(db, diffDb(db, forgedRaw), { apps: ['inventory'], companies: new Set([1]) }), /last inventory|count/i);
 
   // Older client sending a quant without inventory_date is accepted
-  const bin2 = create(syncedCount, 'stock.location', { name: 'Shelf B', usage: 'internal', location_id: read(syncedCount, 'stock.location', bin).location_id, company_id: 1 });
+  const bin2 = create(syncedCount, 'stock.location', { name: 'Shelf B', usage: 'internal', parent_id: read(syncedCount, 'stock.location', bin).parent_id, company_id: 1 });
   const legacyQuant = { id: (bin2.db.seq['stock.quant'] ?? 100) + 50, product_id: prod.id, location_id: bin2.id, company_id: 1, quantity: 0, reserved_quantity: 0 };
   const legacyDiff = { upserts: { 'stock.quant': [legacyQuant] } };
   const afterLegacy = applyDiff(bin2.db, legacyDiff, { apps: ['inventory'], companies: new Set([1]) });
