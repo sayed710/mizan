@@ -455,3 +455,241 @@ test('Flick: the filing fields are server-owned; clerks cannot write them and st
   assert.throws(() => manager({ flick_state: 'bogus' }), /Invalid Flick e-invoice status/);
   assert.throws(() => manager({ flick_document_id: null }), /document ID is required/);
 });
+
+/** Sets fields on the stored move without the guards, as a restart or an old record would leave them. */
+function forceMove(ctx, id, patch) {
+  ctx.db = { ...ctx.db, records: { ...ctx.db.records, 'account.move': ctx.db.records['account.move'].map((m) => (m.id === id ? { ...m, ...patch } : m)) } };
+}
+const hoursAgo = (h) => new Date(Date.now() - h * 3600000).toISOString();
+const withStart = (move, startedAt, extra = {}) => JSON.stringify({ ...JSON.parse(move.flick_attempt_meta), startedAt, ...extra });
+const managerEdit = (ctx, id, patch) => { ctx.db = applyDiff(ctx.db, diffDb(ctx.db, write(ctx.db, 'account.move', id, patch)), { isAdmin: true }); };
+
+test('Flick: once a send is claimed the fields the XML is built from cannot change, during the request or after', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  const filed = { narration: 'Changed terms', ref: 'PO-CHANGED', payment_reference: 'PAY-CHANGED', invoice_origin: 'SO-CHANGED', invoice_date_due: '2026-04-30', pint_ae_uuid: randomUUID() };
+
+  // During the request (state "sending"): every filed field is refused, even for a manager.
+  const during = [];
+  fake.onIssue = () => {
+    assert.equal(read(ctx.db, 'account.move', id).flick_state, 'submitting');
+    for (const [field, value] of Object.entries(filed)) {
+      try {
+        managerEdit(ctx, id, { [field]: value });
+        during.push(`${field}: accepted`);
+      } catch (e) {
+        during.push(`${field}: ${e.message}`);
+      }
+    }
+    return null;
+  };
+  const out = await submitFlickDocument(env(), makeStore(ctx), { id });
+  assert.equal(out.state, 'processing');
+  assert.deepEqual(during, Object.keys(filed).map((f) => `${f}: Documents sent to Flick cannot be edited; issue a credit note instead`));
+
+  // After acceptance (processing, then completed) the same.
+  for (const [field, value] of Object.entries(filed)) {
+    assert.throws(() => managerEdit(ctx, id, { [field]: value }), /Documents sent to Flick cannot be edited/, field);
+  }
+  const doc = fake.docs.get(read(ctx.db, 'account.move', id).flick_document_id);
+  Object.assign(doc, { status: 'completed', exchange_status: 'delivered', reporting_status: 'reported' });
+  await refreshFlickStatus(env(), makeStore(ctx), { id });
+  assert.throws(() => managerEdit(ctx, id, { narration: 'Later note' }), /Documents sent to Flick cannot be edited/);
+  assert.throws(() => managerEdit(ctx, id, { ref: 'Later ref' }), /Documents sent to Flick cannot be edited/);
+
+  // The stored invoice still matches the filed XML; fields outside the XML (review flag) stay writable.
+  const saved = read(ctx.db, 'account.move', id);
+  assert.ok(doc.xml.includes(`<cbc:UUID>${saved.pint_ae_uuid}</cbc:UUID>`));
+  assert.equal(saved.narration ?? null, null);
+  managerEdit(ctx, id, { to_check: true });
+  assert.equal(read(ctx.db, 'account.move', id).to_check, true);
+});
+
+test('Flick: a lost send keeps the document frozen; a rejected one stays editable', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  fake.onIssue = (_r, n) => (n === 1 ? 'drop' : { status: 400, body: { status: 'failed', message: 'Invalid request payload.', errors: [{ code: 'ibr-001', message: 'Bad' }] } });
+  await submitFlickDocument(env(), makeStore(ctx), { id });
+  assert.equal(read(ctx.db, 'account.move', id).flick_state, 'unknown');
+  assert.throws(() => managerEdit(ctx, id, { payment_reference: 'PAY-2' }), /Documents sent to Flick cannot be edited/);
+
+  const id2 = postInvoice(ctx);
+  await submitFlickDocument(env(), makeStore(ctx), { id: id2 });
+  assert.equal(read(ctx.db, 'account.move', id2).flick_state, 'rejected');
+  managerEdit(ctx, id2, { narration: 'Corrected note' });
+  assert.equal(read(ctx.db, 'account.move', id2).narration, 'Corrected note');
+});
+
+test('Flick: a status answer without a matching ID or a known status leaves the filing as it was', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  await submitFlickDocument(env(), makeStore(ctx), { id });
+  const sent = read(ctx.db, 'account.move', id);
+  const filingOf = (m) => ({ state: m.flick_state, doc: m.flick_document_id, exchange: m.flick_exchange_status, reporting: m.flick_reporting_status, message: m.flick_message_id, env: m.flick_env });
+  const answers = [
+    [{ status: 'success', data: { status: 'completed', exchange_status: 'delivered', reporting_status: 'reported' } }, /without a document ID/],
+    [{ status: 'success', data: { id: '', status: 'completed' } }, /without a document ID/],
+    [{ status: 'success', data: { id: randomUUID(), status: 'completed' } }, /with another document/],
+    [{ status: 'success', data: { id: sent.flick_document_id, exchange_status: 'failed' } }, /without a known document status/],
+    [{ status: 'success', data: { id: sent.flick_document_id, status: 'archived', exchange_status: 'failed' } }, /without a known document status/],
+    [{ status: 'success', message: 'ok' }, /without a document ID/],
+  ];
+  for (const [body, error] of answers) {
+    fake.onGet = () => ({ status: 200, body });
+    await assert.rejects(refreshFlickStatus(env(), makeStore(ctx), { id }), error);
+    const now = read(ctx.db, 'account.move', id);
+    assert.deepEqual(filingOf(now), filingOf(sent));
+    assert.match(now.flick_error, error);
+  }
+  // The scheduled poll reports it and changes nothing either.
+  const polled = await pollFlickDocuments(env(), makeStore(ctx));
+  assert.match(polled[0].error, /without a document ID/);
+  assert.deepEqual(filingOf(read(ctx.db, 'account.move', id)), filingOf(sent));
+
+  // A full answer applies again and clears the note; values it leaves out keep what was stored.
+  fake.onGet = () => ({ status: 200, body: { status: 'success', data: { id: sent.flick_document_id, status: 'processing', exchange_status: 'delivered' } } });
+  const res = await refreshFlickStatus(env(), makeStore(ctx), { id });
+  assert.equal(res.state, 'processing');
+  const after = read(ctx.db, 'account.move', id);
+  assert.equal(after.flick_error ?? null, null);
+  assert.equal(after.flick_exchange_status, 'delivered');
+  assert.equal(after.flick_reporting_status, 'pending');
+  assert.equal(after.flick_message_id, sent.flick_message_id);
+});
+
+test('Flick: a 2xx send answer without a document ID or status keeps the attempt; the replay finishes it', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  for (const partial of [(doc) => ({ id: doc.id }), () => ({ status: 'processing' }), () => null]) {
+    fake.reset();
+    const fresh = postInvoice(ctx);
+    fake.onIssue = (_r, n, store) => {
+      if (n !== 1) return null;
+      const { doc } = store();
+      const data = partial(doc);
+      return { status: 200, body: { status: 'success', message: 'Document submitted successfully', ...(data ? { data } : {}) } };
+    };
+    const out = await submitFlickDocument(env(), makeStore(ctx), { id: fresh });
+    assert.equal(out.state, 'unknown');
+    const pending = read(ctx.db, 'account.move', fresh);
+    assert.equal(pending.flick_state, 'unknown');
+    assert.ok(pending.flick_attempt_id, 'the attempt is kept for the replay');
+    assert.ok(JSON.parse(pending.flick_attempt_meta).idempotencyKey);
+    assert.equal(pending.flick_document_id ?? null, null);
+    assert.match(pending.flick_error, /Flick answered without a (document ID|known document status)/);
+    const res = await refreshFlickStatus(env(), makeStore(ctx), { id: fresh });
+    assert.equal(res.state, 'processing');
+    assert.equal(res.duplicate, true);
+    assert.equal(fake.docs.size, 1);
+  }
+  assert.equal(read(ctx.db, 'account.move', id).flick_state ?? null, null);
+});
+
+test('Flick: the scheduled poll finishes a send a restart left in "sending", through the same-key replay', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  fake.onIssue = (_r, n) => (n === 1 ? 'drop' : null);
+  await submitFlickDocument(env(), makeStore(ctx), { id });
+  const pending = read(ctx.db, 'account.move', id);
+  // As if the server stopped right after claiming, five minutes ago: the claim is owned by no running request.
+  forceMove(ctx, id, { flick_state: 'submitting', flick_error: null, flick_attempt_meta: withStart(pending, new Date(Date.now() - 5 * 60000).toISOString(), { phase: 'posting' }) });
+
+  // A claim younger than the timeout plus a grace period may still be running in another process: left alone.
+  const young = read(ctx.db, 'account.move', id);
+  forceMove(ctx, id, { flick_attempt_meta: withStart(young, new Date().toISOString()) });
+  assert.deepEqual(await pollFlickDocuments(env(), makeStore(ctx)), []);
+  forceMove(ctx, id, { flick_attempt_meta: young.flick_attempt_meta });
+
+  const polled = await pollFlickDocuments(env(), makeStore(ctx));
+  assert.equal(polled.length, 1);
+  assert.equal(polled[0].state, 'processing');
+  assert.equal(polled[0].duplicate, true);
+  assert.equal(issues().length, 2);
+  assert.equal(issues()[0].headers['idempotency-key'], issues()[1].headers['idempotency-key']);
+  assert.equal(fake.docs.size, 1);
+  const saved = read(ctx.db, 'account.move', id);
+  assert.equal(saved.flick_state, 'processing');
+  assert.equal(saved.flick_attempt_id ?? null, null);
+});
+
+test('Flick: a lost send older than MIZAN_FLICK_REPLAY_MAX_HOURS is not replayed; the poll leaves it for a manual reconciliation', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  fake.onIssue = (_r, n) => (n === 1 ? 'drop' : null);
+  await submitFlickDocument(env(), makeStore(ctx), { id });
+  const pending = read(ctx.db, 'account.move', id);
+  forceMove(ctx, id, { flick_attempt_meta: withStart(pending, hoursAgo(25)) });
+  assert.equal(flickConfig(env()).replayMaxHours, 24);
+
+  const polled = await pollFlickDocuments(env(), makeStore(ctx));
+  assert.equal(polled.length, 1);
+  assert.equal(polled[0].expired, true);
+  assert.equal(issues().length, 1, 'nothing is sent past the replay window');
+  let move = read(ctx.db, 'account.move', id);
+  assert.equal(move.flick_state, 'unknown');
+  assert.ok(move.flick_attempt_id);
+  assert.match(move.flick_error, /older than MIZAN_FLICK_REPLAY_MAX_HOURS .* reconcile it by hand/);
+  // Once marked, the scheduler skips it; a manual refresh still sends nothing.
+  assert.deepEqual(await pollFlickDocuments(env(), makeStore(ctx)), []);
+  const manual = await refreshFlickStatus(env(), makeStore(ctx), { id });
+  assert.equal(manual.expired, true);
+  assert.equal(issues().length, 1);
+
+  // A send cut off by a restart past the window is marked the same way, never replayed.
+  const id2 = postInvoice(ctx);
+  fake.onIssue = (_r, n) => (n === 2 ? 'drop' : null);
+  await submitFlickDocument(env(), makeStore(ctx), { id: id2 });
+  const lost = read(ctx.db, 'account.move', id2);
+  forceMove(ctx, id2, { flick_state: 'submitting', flick_attempt_meta: withStart(lost, hoursAgo(30), { phase: 'posting' }) });
+  await pollFlickDocuments(env(), makeStore(ctx));
+  assert.equal(issues().length, 2);
+  assert.equal(read(ctx.db, 'account.move', id2).flick_state, 'unknown');
+  assert.match(read(ctx.db, 'account.move', id2).flick_error, /no longer replayed/);
+
+  // A longer window, set by the owner, lets the replay finish them with the original key.
+  const longer = env({ MIZAN_FLICK_REPLAY_MAX_HOURS: '48' });
+  assert.equal(flickConfig(longer).replayMaxHours, 48);
+  const replayed = await pollFlickDocuments(longer, makeStore(ctx));
+  assert.deepEqual(replayed.map((r) => r.state), ['processing', 'processing']);
+  move = read(ctx.db, 'account.move', id);
+  assert.equal(move.flick_state, 'processing');
+  assert.equal(fake.docs.size, 2);
+});
+
+test('Flick: a document reported to the tax authority stays locked even when its delivery failed', async () => {
+  const ctx = setupUae();
+  const id = postInvoice(ctx);
+  await submitFlickDocument(env(), makeStore(ctx), { id });
+  const first = read(ctx.db, 'account.move', id);
+  Object.assign(fake.docs.get(first.flick_document_id), { status: 'processing', exchange_status: 'failed', reporting_status: 'reported' });
+  const res = await refreshFlickStatus(env(), makeStore(ctx), { id });
+  assert.equal(res.state, 'failed');
+  const failed = read(ctx.db, 'account.move', id);
+  assert.equal(failed.flick_state, 'failed');
+  assert.equal(failed.flick_reporting_status, 'reported');
+
+  // No resend, no reset to draft, no wipe: a correction is a credit note.
+  const check = canSubmitToFlick(failed, `${fake.url}/v3/${PID}`);
+  assert.equal(check.ok, false);
+  assert.match(check.reason, /tax authority already has this e-invoice/);
+  await assert.rejects(submitFlickDocument(env(), makeStore(ctx), { id }), /tax authority already has this e-invoice/);
+  assert.deepEqual(flickResetPatch(failed), {});
+  assert.throws(() => { ctx.db = applyDiff(ctx.db, diffDb(ctx.db, resetMove(ctx.db, failed).db), { isAdmin: true }); }, /cannot be reset to draft/);
+  const wipe = Object.fromEntries(['flick_state', 'flick_document_id', 'flick_exchange_status', 'flick_reporting_status', 'flick_message_id', 'flick_error', 'flick_env'].map((f) => [f, null]));
+  assert.throws(() => managerEdit(ctx, id, wipe), /tax authority already has this e-invoice/);
+  assert.throws(() => managerEdit(ctx, id, { flick_reporting_status: 'pending' }), /tax authority already has this e-invoice/);
+  assert.throws(() => managerEdit(ctx, id, { narration: 'Edited' }), /Documents sent to Flick cannot be edited/);
+  assert.equal(issues().length, 1);
+
+  // A later answer that leaves the reporting status out (or reads pending) does not undo it.
+  fake.onGet = () => ({ status: 200, body: { status: 'success', data: { id: first.flick_document_id, status: 'failed', exchange_status: 'failed', reporting_status: 'pending' } } });
+  await refreshFlickStatus(env(), makeStore(ctx), { id });
+  assert.equal(read(ctx.db, 'account.move', id).flick_reporting_status, 'reported');
+
+  // The credit note goes as its own document.
+  const cn = creditNote(ctx.db, read(ctx.db, 'account.move', id), { refund_method: 'refund', date: '2026-02-12', reason: 'Delivery failed' });
+  const before = ctx.db;
+  ctx.db = applyDiff(before, diffDb(before, postMove(write(cn.db, 'account.move', cn.id, { pint_ae_credit_reason: 'DL8.61.1.C' }), cn.id)), { isAdmin: true });
+  fake.onGet = null;
+  assert.equal((await submitFlickDocument(env(), makeStore(ctx), { id: cn.id })).state, 'processing');
+});
