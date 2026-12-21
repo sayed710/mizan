@@ -9,7 +9,7 @@ import { create, read, write } from '../orm.js';
 import { routeModels } from './routes.js';
 import { pickingTypeModels } from './picking-type.js';
 import { externalLocationId, locationWarehouseId, transitLocationId } from './stock-location.js';
-import { ensureTransitLocation } from './resupply.js';
+import { ensureTransitLocation, RESUPPLY_ROUTE_FLAGS } from './resupply.js';
 import { t } from '../i18n.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
@@ -224,7 +224,9 @@ export function ensureWarehouseRoutes(db, warehouseId) {
   const links = {};
   for (const [field, data] of Object.entries(routesValues(wh))) {
     const update = { name: formatRouteName(wh, data.key), active: on };
-    let route = wh[field] && allRoutes(next).find((r) => r.id === wh[field]);
+    // Read the link again: a nested generation (a warehouse write the route writes trigger) may have set it meanwhile.
+    const linkedId = links[field] ?? read(next, 'stock.warehouse', wh.id)?.[field];
+    let route = linkedId && allRoutes(next).find((r) => r.id === linkedId);
     if (route) {
       const diff = changes(route, update);
       if (Object.keys(diff).length) next = write(next, 'stock.route', route.id, diff);
@@ -238,10 +240,8 @@ export function ensureWarehouseRoutes(db, warehouseId) {
     const desired = ruleValues(next, wh, dict[data.key], { ...data.rules, route_id: route.id }).map((v) => ({ ...v, active: on }));
     next = syncRouteRules(next, route.id, desired);
   }
-  if (Object.keys(links).length) {
-    next = write(next, 'stock.warehouse', wh.id, links);
-    wh = read(next, 'stock.warehouse', wh.id);
-  }
+  if (Object.keys(links).length) next = write(next, 'stock.warehouse', wh.id, links);
+  wh = read(next, 'stock.warehouse', wh.id);
   const globalLinks = {};
   for (const [field, data] of Object.entries(globalRulesValues(next, wh, routeIds))) {
     const rule = wh[field] && allRules(next).find((r) => r.id === wh[field]);
@@ -288,9 +288,18 @@ export function ensureResupplyRules(db, routeId) {
     { ...base, name: formatRuleName(db, s, transit, supplierReceipt), location_src_id: transit, location_dest_id: supplierReceipt, action: 'push', picking_type_id: s.in_type_id, procure_method: 'make_to_stock', warehouse_id: s.id, partner_address_id: w.partner_id ?? null },
   ];
   let next = syncRouteRules(db, route.id, desired);
-  // The supplier's MTO rule towards transit (Rule._create_mto_rule_if_not_exist), created once.
+  // The supplier's MTO rule towards transit (Rule._create_mto_rule_if_not_exist), created once. Odoo keeps it when the
+  // resupply route is archived; a change of the supplier's delivery steps moves it, and the resupply route's pull rule,
+  // to the new first operation type in place (_check_delivery_resupply) rather than adding another rule.
   const mto = globalRoute(next, company, 'mto');
-  if (mto && !allRules(next).some((r) => r.route_id === mto.id && same(r.location_src_id, s.lot_stock_id) && same(r.location_dest_id, transit) && same(r.picking_type_id, outType) && r.procure_method === 'make_to_order')) {
+  if (!mto) return next;
+  const towardsTransit = allRules(next).filter((r) => r.route_id === mto.id && r.action !== 'push' && same(r.location_src_id, s.lot_stock_id) && same(r.location_dest_id, transit));
+  const generatedTypes = [s.out_type_id, s.pick_type_id].filter(Boolean);
+  for (const rule of towardsTransit.filter((r) => !same(r.picking_type_id, outType) && generatedTypes.includes(r.picking_type_id))) {
+    // The locations go with it: the operation type's onchange would otherwise move them to its own defaults.
+    next = write(next, 'stock.rule', rule.id, { picking_type_id: outType, location_src_id: rule.location_src_id, location_dest_id: rule.location_dest_id });
+  }
+  if (!towardsTransit.some((r) => r.procure_method === 'make_to_order')) {
     next = create(next, 'stock.rule', { name: formatRuleName(next, s, s.lot_stock_id, transit, 'MTO'), action: 'pull', auto: 'manual', procure_method: 'make_to_order', propagate_carrier: true,
       location_src_id: s.lot_stock_id, location_dest_id: transit, picking_type_id: outType, warehouse_id: s.id, company_id: company, route_id: mto.id }).db;
   }
@@ -299,8 +308,8 @@ export function ensureResupplyRules(db, routeId) {
 
 /**
  * Migration to rule-based routes: routes stored before keep their supply lines (moved from rule_ids to supply_rule_ids)
- * and stay selectable wherever they could be chosen (products, categories, order lines; resupply routes on warehouses
- * too), then every initialized warehouse generates its routes and rules from its current steps and every resupply
+ * and stay selectable wherever they could be chosen (products, categories, order lines; resupply routes take Odoo's
+ * flags: products, categories and warehouses), then every initialized warehouse generates its routes and rules from its current steps and every resupply
  * route its transit rules. Idempotent.
  */
 export function migrateStockRules(db) {
@@ -313,9 +322,10 @@ export function migrateStockRules(db) {
         if (r.global_route || 'product_selectable' in r) return r;
         const { rule_ids: legacy, ...rest } = r;
         const lines = Array.isArray(legacy) ? legacy.filter(isSupplyLine) : [];
+        // A resupply route takes the flags Odoo gives one (resupply.js RESUPPLY_ROUTE_FLAGS), as new ones get them.
         return { ...rest, supply_rule_ids: [...(r.supply_rule_ids ?? []), ...lines], sequence: r.sequence ?? 0,
-          product_selectable: true, product_categ_selectable: true, sale_selectable: true,
-          warehouse_selectable: Boolean(r.supplied_wh_id), warehouse_ids: r.warehouse_ids ?? [] };
+          ...(r.supplied_wh_id ? RESUPPLY_ROUTE_FLAGS : { product_selectable: true, product_categ_selectable: true, sale_selectable: true, warehouse_selectable: false }),
+          warehouse_ids: r.warehouse_ids ?? [] };
       }),
     },
   } : db;
@@ -478,7 +488,43 @@ const legacyLines = (vals) => {
   return lines.length ? { ...rest, supply_rule_ids: [...(vals.supply_rule_ids ?? []), ...lines] } : rest;
 };
 
+/**
+ * A change set from a client older than stock.rule sends a route's supply lines as `rule_ids`, which the server reads
+ * past the ORM hooks (and drops as the computed rules): its stock.route upserts and their edit bases get the same
+ * legacyLines treatment, so the lines land in supply_rule_ids and the edit is compared with what is stored.
+ */
+export function legacyRouteChanges(d) {
+  const routes = d?.upserts?.['stock.route'];
+  const bases = d?.bases?.['stock.route'];
+  const sentLines = (rows) => (Array.isArray(rows) ? rows : Object.values(rows ?? {})).some((r) => r && typeof r === 'object' && 'rule_ids' in r);
+  if (!sentLines(routes) && !sentLines(bases)) return d;
+  return {
+    ...d,
+    ...(Array.isArray(routes) ? { upserts: { ...d.upserts, 'stock.route': routes.map((r) => (r && typeof r === 'object' ? legacyLines(r) : r)) } } : {}),
+    ...(bases && typeof bases === 'object' ? { bases: { ...d.bases, 'stock.route': Object.fromEntries(Object.entries(bases).map(([id, b]) => [id, b && typeof b === 'object' && !Array.isArray(b) ? legacyLines(b) : b])) } } : {}),
+  };
+}
+
 const globalOf = (db, route, key) => route?.global_route === key;
+
+/**
+ * Odoo creates a warehouse's Receipt and Delivery routes for that warehouse alone and shows the links read-only, and
+ * ensureWarehouseRoutes renames such a route and syncs its rules from the warehouse's steps. So a link is only set (by
+ * the warehouse's own generation, here or on a client) to a route generated for it: one of this warehouse's routes, no
+ * global or resupply route, linked by no other warehouse or field, holding no rule of another warehouse; and a link to
+ * a route that still exists is never moved.
+ */
+function generatedRouteError(db, wh, field, before) {
+  if (before?.[field] && allRoutes(db).some((x) => x.id === before[field])) return 'Warehouse route links cannot be changed';
+  const routeId = wh[field];
+  const route = allRoutes(db).find((x) => x.id === routeId);
+  const otherField = field === 'reception_route_id' ? 'delivery_route_id' : 'reception_route_id';
+  const claimed = wh[otherField] === routeId
+    || (db.records['stock.warehouse'] ?? []).some((w) => w.id !== wh.id && (w.reception_route_id === routeId || w.delivery_route_id === routeId));
+  if (!route || route.global_route || route.supplied_wh_id || route.supplier_wh_id || claimed || !(route.warehouse_ids ?? []).includes(wh.id)
+    || routeRules(db, routeId, { includeArchived: true }).some((x) => x.warehouse_id !== wh.id)) return 'Select the route generated for this warehouse';
+  return null;
+}
 
 export const stockRuleModels = {
   'stock.rule': {
@@ -591,8 +637,11 @@ export const stockRuleModels = {
         }
         const flag = globalOf(next, after, 'buy') ? 'buy_to_resupply' : globalOf(next, after, 'manufacture') ? 'manufacture_to_resupply' : null;
         if (flag && before && JSON.stringify(before.warehouse_ids ?? []) !== JSON.stringify(after.warehouse_ids ?? [])) {
+          // Only the warehouses this write added or removed: one not yet linked while its routes are being generated
+          // (a migration, a new warehouse) keeps its setting.
+          const was = new Set(before.warehouse_ids ?? []);
           const linked = new Set(after.warehouse_ids ?? []);
-          for (const wh of (next.records['stock.warehouse'] ?? []).filter((w) => (w.company_id ?? 1) === (after.company_id ?? 1))) {
+          for (const wh of (next.records['stock.warehouse'] ?? []).filter((w) => (w.company_id ?? 1) === (after.company_id ?? 1) && was.has(w.id) !== linked.has(w.id))) {
             if ((wh[flag] !== false) !== linked.has(wh.id)) next = write(next, 'stock.warehouse', wh.id, { [flag]: linked.has(wh.id) });
           }
         }
@@ -649,8 +698,11 @@ export const stockRuleModels = {
         if (err) return err;
         for (const field of ['reception_route_id', 'delivery_route_id']) {
           if (before?.[field] && !r[field]) return 'Warehouse route links cannot be cleared';
-          const route = r[field] && allRoutes(db).find((x) => x.id === r[field]);
-          if (r[field] && (!route || (route.company_id ?? 1) !== (r.company_id ?? 1))) return 'Select a route in the warehouse company';
+          if (!r[field] || before?.[field] === r[field]) continue;
+          const route = allRoutes(db).find((x) => x.id === r[field]);
+          if (!route || (route.company_id ?? 1) !== (r.company_id ?? 1)) return 'Select a route in the warehouse company';
+          const err = generatedRouteError(db, r, field, before);
+          if (err) return err;
         }
         for (const field of LINKS.slice(2)) {
           const rule = r[field] && allRules(db).find((x) => x.id === r[field]);
