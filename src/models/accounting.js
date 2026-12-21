@@ -5455,7 +5455,8 @@ export const accountingModels = {
         },
         newLine: () => ({ date_from: today(), rate: 0 }),
         sort: (a, b) => String(b.date_from ?? '').localeCompare(String(a.date_from ?? '')) || (b.id ?? 0) - (a.id ?? 0),
-        compute: (account, db) => (account?.id == null ? [] : accountFiscalRatesFor(db, account.id)),
+        // Only the line's own fields: the account and company come from the account being saved.
+        compute: (account, db) => (account?.id == null ? [] : accountFiscalRatesFor(db, account.id).map(({ id, date_from, rate }) => ({ id, date_from, rate }))),
       },
       group_id: { type: 'many2one', relation: 'account.group', label: 'Account Group', readonly: true },
       tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', domain: (r) => r.applicability === 'accounts' },
@@ -5479,6 +5480,8 @@ export const accountingModels = {
       },
       reconcile: { type: 'boolean', label: 'Allow Reconciliation', tracking: true },
       active: { type: 'boolean', label: 'Active', tracking: true },
+      // Odoo 18's flag, kept for accounts that carry it: pickers, postings and account settings refuse it like an archived account.
+      deprecated: { type: 'boolean', label: 'Deprecated', hidden: true, tracking: true },
       is_deferred: {
         type: 'boolean',
         label: 'Deferred',

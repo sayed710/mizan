@@ -584,7 +584,7 @@ test('5. Readonly due date row: in readonly mode renders both populated fields w
   let db = seed();
   const termRes = create(db, 'account.payment.term', {
     name: '30 Days Net',
-    line_ids: [{ value: 'balance', value_amount: 0, days: 30, end_of_month: false }],
+    line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }],
   });
   db = termRes.db;
   const term = read(db, 'account.payment.term', termRes.id);
