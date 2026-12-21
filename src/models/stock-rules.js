@@ -76,6 +76,10 @@ function rulesDict(db, wh) {
     two_steps: [[wh.wh_input_stock_loc_id, wh.lot_stock_id, 'store_type_id', 'push']],
     three_steps: [[wh.wh_input_stock_loc_id, wh.wh_qc_stock_loc_id, 'qc_type_id', 'push'], [wh.wh_qc_stock_loc_id, wh.lot_stock_id, 'store_type_id', 'push']],
     ship_only: [[wh.lot_stock_id, customer, 'out_type_id', 'pull']],
+    // The first Pick rule points at Customers on purpose, as in Odoo 20 (stock_warehouse.py get_rules_dict:
+    // Routing(lot_stock_id, customer_loc, pick_type_id, 'pull') for both pick_ship and pick_pack_ship).
+    // The rule keeps location_dest_from_rule false, so the Pick move lands at the Pick type's default
+    // destination (Output or Packing Zone) and the push rules below carry it on from there.
     pick_ship: [[wh.lot_stock_id, customer, 'pick_type_id', 'pull'], [wh.wh_output_stock_loc_id, customer, 'out_type_id', 'push']],
     pick_pack_ship: [[wh.lot_stock_id, customer, 'pick_type_id', 'pull'], [wh.wh_pack_stock_loc_id, wh.wh_output_stock_loc_id, 'pack_type_id', 'push'], [wh.wh_output_stock_loc_id, customer, 'out_type_id', 'push']],
   };
