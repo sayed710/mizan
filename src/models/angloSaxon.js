@@ -3,6 +3,7 @@ import { findCompanyCurrencyRecord, roundCurrency } from '../money.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { stockAccount } from './stock-accounts.js';
 import { lineToStockQty } from './uom.js';
+import { fromCustomer, toCustomer } from './return-chain.js';
 
 const number = (value) => Number(value) || 0;
 const origin = (line, index) => line.line_id ?? line.id ?? `index:${index}`;
@@ -27,8 +28,9 @@ function layerTotals(db, line, move, link) {
     const picking = read(db, 'stock.picking', layer.picking_id);
     const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
     if (picking?.state !== 'done' || (picking.sale_id ?? original?.sale_id) !== link.order.id) continue;
-    const isDelivery = !picking.return_of && picking.picking_type === 'outgoing' && (layer.kind === 'out' || layer.kind === 'in');
-    const isReturn = Boolean(picking.return_of && original?.picking_type === 'outgoing' && layer.kind === 'in');
+    // A return of a customer return ships to the customer again, so it counts as a delivery (return-chain.js).
+    const isDelivery = toCustomer(db, picking) && (layer.kind === 'out' || layer.kind === 'in');
+    const isReturn = Boolean(original && fromCustomer(db, picking) && layer.kind === 'in');
     if (!isDelivery && !isReturn) continue;
     // Older layers lack an order-line index; their only available attribution is the product on the order.
     if (layer.so_line == null) legacy = true;
@@ -47,7 +49,7 @@ function layerTotals(db, line, move, link) {
     pool.value -= number(layer.value);
     accounts.set(accountId, pool);
     chunks.push({ qty: -number(layer.quantity), value: -number(layer.value), account: accountId,
-      picking: picking.id, source: picking.return_of ?? (layer.kind === 'in' && !picking.return_of ? picking.id : null), shared: layer.so_line == null });
+      picking: picking.id, source: isReturn ? picking.return_of : (layer.kind === 'in' ? picking.id : null), shared: layer.so_line == null });
     qty -= number(layer.quantity);
     if (layer.so_line == null) legacyQty -= number(layer.quantity);
     else indexedQty -= number(layer.quantity);

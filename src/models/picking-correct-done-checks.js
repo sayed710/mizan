@@ -5,6 +5,7 @@ import { lineDestination } from './putaway.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { linesWithAddedQty, linesWithRemovedQty, toStock } from './sales.js';
 import { convert, uomForLegacy } from './uom.js';
+import { reversesFlow } from './return-chain.js';
 
 const EPS = 1e-8;
 export const CORRECTABLE_TYPES = new Set(['incoming', 'outgoing', 'internal']);
@@ -79,7 +80,8 @@ function checkGroupTotals(db, newLines, existingLines, qtyOfNew, qtyOfOld, messa
 }
 
 function checkAlreadyReturned(db, picking, lines, changes) {
-  if (picking.return_of || !changes.some((c) => c.delta < -EPS)) return;
+  // A return that was itself returned cannot go below what its own return took back either.
+  if (!changes.some((c) => c.delta < -EPS)) return;
   const doneReturns = search(db, 'stock.picking').filter((p) => p.return_of === picking.id && p.state === 'done');
   if (!doneReturns.length) return;
   const byIdx = new Map(changes.map((c) => [c.idx, c.newQty]));
@@ -143,7 +145,7 @@ function addPurchaseQty(db, order, moves) {
 /** Update linked sale/purchase order lines' delivered/received quantities after a correction. */
 export function updateOrderQuantities(db, picking, changes) {
   if (picking.picking_type === 'internal') return db;
-  const signedSign = picking.return_of ? -1 : 1;
+  const signedSign = reversesFlow(db, picking) ? -1 : 1;
   const toMove = (c) => ({
     product_id: c.move.product_id, qty: Math.abs(c.delta),
     ...(Number.isInteger(c.move.so_line) ? { so_line: c.move.so_line } : {}),

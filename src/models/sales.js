@@ -13,6 +13,7 @@ import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
+import { reversesFlow, rootPickingType } from './return-chain.js';
 import { arrivedWith, isShort, PICKING_DISPLAY_STATES, pickingDisplayState, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
@@ -829,13 +830,16 @@ export const salesModels = {
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
+                  // A return books against its chain's own side: the customer's (output or COGS), a return of a customer
+                  // return included, or the vendor's (input), a return of a vendor return included.
+                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: rootPickingType(d, p) === 'outgoing' ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
                 });
                 return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
                   stockLine: { company_id: p.company_id } });
               } });
               let next = out.db;
-              const adjust = r.return_of ? removeLineQty : addLineQty;
+              // A return takes its quantities back off the order; a return of a return delivers or receives them again.
+              const adjust = reversesFlow(next, r) ? removeLineQty : addLineQty;
               if (r.sale_id) next = adjust(next, 'sale.order', read(next, 'sale.order', r.sale_id), 'qty_delivered', out.done);
               if (r.purchase_id && (!r.sale_id || r.picking_type === 'dropship')) {
                 const po = read(next, 'purchase.order', r.purchase_id);

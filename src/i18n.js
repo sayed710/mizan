@@ -1000,7 +1000,6 @@ const ar = {
   'This transfer is already processed': 'تمت معالجة هذا التحويل بالفعل',
   'Quantities cannot be negative': 'لا يمكن أن تكون الكميات سالبة',
   'The order replenishment must be received or produced before delivery': 'يجب استلام أو إنتاج توريد الطلب قبل التسليم',
-  'A return cannot be returned; create a new transfer instead': 'لا يمكن إرجاع المرتجع؛ أنشئ تحويلاً جديداً بدلاً من ذلك',
   'Everything in this transfer has already been returned': 'تم إرجاع كل ما في هذا التحويل بالفعل',
   'Select valid planning dates': 'اختر تواريخ تخطيط صالحة',
   'The end date must be on or after the start date': 'يجب أن يكون تاريخ النهاية في تاريخ البداية أو بعده',

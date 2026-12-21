@@ -583,7 +583,11 @@ const lotKey = (l) => `${l.product_id}|${l.lot_name ?? ''}`;
 const returnsOf = (db, picking, excludePickingId = null) => search(db, 'stock.picking')
   .filter((p) => p.return_of === picking.id && p.state !== 'cancel' && p.id !== excludePickingId);
 
-/** Per product, what a done transfer still has to return: its quantities minus those of its other returns. */
+/**
+ * Per product, what a done transfer still has to return: its quantities minus those of its other returns. A return is
+ * itself returned within what it moved (Odoo 20 `_create_return` on a return, `action_return_all`): each transfer of a
+ * chain of returns is limited by its own quantities and its own returns.
+ */
 export function returnableQty(db, picking, excludePickingId = null) {
   const left = new Map();
   for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + doneQty(l));
@@ -596,7 +600,6 @@ export function returnableQty(db, picking, excludePickingId = null) {
 /** Build the return operation type and returnable move lines for a done transfer. */
 export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmpty = false } = {}) {
   if (picking.state !== 'done') throw new Error('Only done transfers can be returned');
-  if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
   const left = returnableQty(db, picking, excludePickingId);
   const byLot = new Map();
   for (const p of returnsOf(db, picking, excludePickingId)) {
