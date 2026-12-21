@@ -10,8 +10,11 @@ export const NOT_FOUND_DELAY = 365;
 
 const days = (v) => Number(v) || 0;
 
-/** The bill of materials a manufacture rule makes a product with (Odoo _bom_find: a manufacturing one of the company). */
-export const manufactureBom = (db, product, companyId = null) => (product ? productBoms(db, product, companyId, { normal: true })[0] ?? null : null);
+/** The bill of materials a manufacture rule makes a product with (Odoo _bom_find: a manufacturing one of the company, by sequence then id). */
+export const manufactureBom = (db, product, companyId = null) => (product
+  ? productBoms(db, product, companyId, { normal: true })
+    .map((b, i) => ({ b, i })).sort((x, y) => Number(x.b.sequence ?? 0) - Number(y.b.sequence ?? 0) || Number(x.b.id ?? 0) - Number(y.b.id ?? 0) || x.i - y.i)[0]?.b ?? null
+  : null);
 
 /**
  * Odoo stock.rule _get_lead_days for `rules` (the rules a need of `product` goes through, e.g. a reordering rule's
@@ -24,15 +27,17 @@ export const manufactureBom = (db, product, companyId = null) => (product ? prod
  *   out a manufacture rule adds the bill of materials' days to prepare;
  * - `companyId`: the company whose days to purchase a buy rule adds (default: the rule's).
  * Returns { total, pull, purchase, daysToPurchase, manufacture, daysToPrepare, notFound } in days (the horizon is not
- * in it: the callers add the company's).
+ * in it: the callers add the company's), with `noVendor` / `noBom` saying which of Odoo's "No Vendor Found" / "No BoM
+ * Found" delays `notFound` holds.
  */
 export function ruleLeadDays(db, rules, product, values = {}) {
-  const out = { total: 0, pull: 0, purchase: 0, daysToPurchase: 0, manufacture: 0, daysToPrepare: 0, notFound: 0 };
+  const out = { total: 0, pull: 0, purchase: 0, daysToPurchase: 0, manufacture: 0, daysToPrepare: 0, notFound: 0, noVendor: false, noBom: false };
   for (const r of rules ?? []) if (PULLING.includes(r.action) && days(r.delay)) out.pull += days(r.delay);
   out.total = out.pull;
   const buy = (rules ?? []).find((r) => r.action === 'buy');
   if (buy) {
     if (!values.vendor) {
+      out.noVendor = true;
       out.notFound += NOT_FOUND_DELAY;
       out.total += NOT_FOUND_DELAY;
       return out;
@@ -47,6 +52,7 @@ export function ruleLeadDays(db, rules, product, values = {}) {
   if (make) {
     const bom = 'bom' in values ? values.bom : manufactureBom(db, product, values.companyId ?? make.company_id ?? null);
     if (!bom) {
+      out.noBom = true;
       out.notFound += NOT_FOUND_DELAY;
       out.total += NOT_FOUND_DELAY;
     }

@@ -1,6 +1,6 @@
 // Buy-route replenishment for reordering rules (additive RFQ lines, explicit supplier_id, A2 min rules).
 import { create, read, search, write } from '../orm.js';
-import { today } from './common.js';
+import { addDays, today } from './common.js';
 import { companyCurrencyRecord } from '../money.js';
 import { rateAt } from './currency.js';
 import { reaches, supplierMinQty, supplierUomId, vendorPrice } from './routes.js';
@@ -107,7 +107,21 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
     } else {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
       lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...lineDate });
+      // Odoo _run_buy: a new line moves the RFQ's order date earlier when the order's receipt date (its earliest line's,
+      // else the new line's) less this vendor's lead time comes before it.
+      const delay = Number(seller?.delay) || 0;
+      const planned = existingRfq.date_planned
+        || (existingRfq.order_line ?? []).map((l) => l.date_planned).filter(Boolean).sort()[0]
+        || op.line_date || addDays(at, delay);
+      const orderDate = addDays(String(planned).slice(0, 10), -delay);
+      if (existingRfq.date_order && orderDate < String(existingRfq.date_order).slice(0, 10)) {
+        // An undated line is due the vendor's lead time from today (datedBuyRule), not from the moved order date.
+        if (!op.line_date) lines[lines.length - 1] = { ...lines[lines.length - 1], date_planned: addDays(at, delay) };
+        return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines, date_order: orderDate }), orderId: existingRfq.id };
+      }
     }
+    // Odoo _update_purchase_order_line: a quantity merged into an existing line changes its quantity and price, not its
+    // dates (nor the order's).
     return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines }), orderId: existingRfq.id };
   }
 

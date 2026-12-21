@@ -140,3 +140,62 @@ test('the Replenish window dates by the route\'s rule delays, the vendor\'s and 
   const [po] = newIds(db, bought, 'purchase.order');
   assert.deepEqual([po.date_order, po.order_line[0].date_planned], [addDays(today(), 2), addDays(today(), 6)]);
 });
+
+test('the RFQ\'s order date follows the vendor of the quantity ordered; a new line moves an open RFQ\'s order date earlier', () => {
+  let db = write(seed(), 'res.company', 1, { days_to_purchase: 2, horizon_days: 0 });
+  // Vendor 3 serves 100 units or more (tried first), vendor 2 anything.
+  db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: 9, price: 1, delay: 10, min_qty: 100, sequence: 1 }).db;
+  db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 9, price: 3, delay: 4, min_qty: 0, sequence: 2 }).db;
+  const made = opAt(db, { product_id: 9, route_id: companyRouteId(db, 'buy'), product_min_qty: 0, product_max_qty: 1, qty_to_order_manual: 200 });
+  db = made.db;
+  const op = read(db, OP, made.id);
+  // Lead days from the rule's vendor for its own plan (vendor 2: 4 + 2 days to purchase), order date from vendor 3.
+  assert.equal(op.lead_days, 6);
+  assert.deepEqual(orderpointDates(db, op, today(), { qty: 200 }), { need: addDays(today(), 6), supply: addDays(today(), 6), orderDate: addDays(today(), -4), vendorDelay: 10 });
+  const [po] = newIds(db, orderOrderpoints(db, [made.id]), 'purchase.order');
+  assert.equal(po.partner_id, 3);
+  assert.deepEqual([po.date_order, po.order_line[0].date_planned], [today(), addDays(today(), 6)], 'never before today, not vendor 2\'s today + 2');
+
+  // An open replenishment RFQ to vendor 2 ordered in 2 days, due in 6; a new product line with a 5-day vendor line.
+  let open = write(seed(), 'res.company', 1, { days_to_purchase: 2, horizon_days: 0 });
+  open = create(open, 'product.supplierinfo', { partner_id: 2, product_id: 9, price: 3, delay: 4, min_qty: 0 }).db;
+  open = create(open, 'product.supplierinfo', { partner_id: 2, product_id: 7, price: 3, delay: 5, min_qty: 0 }).db;
+  const first = opAt(open, { product_id: 9, route_id: companyRouteId(open, 'buy'), product_min_qty: 500, product_max_qty: 600 });
+  const withRfq = orderOrderpoints(first.db, [first.id]);
+  const [rfq] = newIds(first.db, withRfq, 'purchase.order');
+  assert.deepEqual([rfq.date_order, rfq.date_planned], [addDays(today(), 2), addDays(today(), 6)]);
+  // Merging more into the same line keeps its dates (Odoo _update_purchase_order_line).
+  const again = orderOrderpoints(withRfq, [first.id]);
+  assert.deepEqual([read(again, 'purchase.order', rfq.id).date_order, read(again, 'purchase.order', rfq.id).order_line[0].date_planned], [addDays(today(), 2), addDays(today(), 6)]);
+  const second = opAt(withRfq, { product_id: 7, route_id: companyRouteId(withRfq, 'buy'), product_min_qty: 500, product_max_qty: 600 });
+  const extended = orderOrderpoints(second.db, [second.id]);
+  assert.equal(newIds(second.db, extended, 'purchase.order').length, 0, 'the open RFQ is extended');
+  // Odoo _run_buy: the order's receipt date (today + 6) less the new vendor line's 5 days comes before today + 2.
+  assert.equal(read(extended, 'purchase.order', rfq.id).date_order, addDays(today(), 1));
+});
+
+test('a reordering rule manufactures with the bill of materials its lead days come from', () => {
+  let db = write(seed(), 'res.company', 1, { horizon_days: 0 });
+  const kit = search(db, 'mrp.bom').find((b) => b.product_id === 2);
+  // The first stored bill of materials is a kit; the manufacturing one has a 4-day lead time.
+  db = write(db, 'mrp.bom', kit.id, { type: 'phantom', produce_delay: 9 });
+  const normal = create(db, 'mrp.bom', { name: 'Standing Desk (made)', product_id: 2, type: 'normal', produce_delay: 4, company_id: 1, product_qty: 1, components: kit.components });
+  db = normal.db;
+  const made = opAt(db, { product_id: 2, route_id: companyRouteId(db, 'manufacture'), product_min_qty: 30, product_max_qty: 40 });
+  db = made.db;
+  assert.equal(read(db, OP, made.id).lead_days, 4);
+  const [mo] = newIds(db, orderOrderpoints(db, [made.id]), 'mrp.production');
+  assert.equal(mo.bom_id, normal.id);
+  assert.deepEqual([mo.date_start, mo.date_deadline], [today(), addDays(today(), 4)]);
+});
+
+test('the Replenishment Information window explains a year added for a missing vendor or bill of materials', () => {
+  const db = write(seed(), 'res.company', 1, { horizon_days: 0, days_to_purchase: 2 });
+  const lonely = opAt(db, { product_id: 7, route_id: companyRouteId(db, 'buy'), product_min_qty: 500, product_max_qty: 600 });
+  const info = computeOrderpointInfo(lonely.db, lonely.id);
+  assert.deepEqual([info.notFound, info.notFoundLabel, info.receiptDate], [NOT_FOUND_DELAY, 'No Vendor Found', addDays(today(), NOT_FOUND_DELAY)]);
+  const noBom = opAt(db, { product_id: 7, route_id: companyRouteId(db, 'manufacture'), product_min_qty: 500, product_max_qty: 600 });
+  const made = computeOrderpointInfo(noBom.db, noBom.id);
+  assert.deepEqual([made.notFound, made.notFoundLabel, made.manufactureLeadTime], [NOT_FOUND_DELAY, 'No BoM Found', 0]);
+  for (const label of ['No Vendor Found', 'No BoM Found']) assert.notEqual(translate(label, 'ar'), label);
+});

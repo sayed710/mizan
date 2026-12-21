@@ -48,3 +48,29 @@ test('package type routes are searched with the package\'s own route, in the pac
   assert.equal(chain[0].location_dest_id, customers);
   assert.equal(translate('Applicable on Package Type', 'ar') !== 'Applicable on Package Type', true);
 });
+
+test('a sale line\'s package type routes with supply lines: only the sale company\'s, in the rule search\'s order', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  db = ensureWarehouseLocations(db, wh.id);
+  const supplied = (vals) => {
+    const made = create(db, 'stock.route', { product_selectable: false, package_type_selectable: true, ...vals });
+    db = made.db;
+    return made.id;
+  };
+  // Another company's route stored first: its supply lines must not decide this company's sale.
+  const foreign = supplied({ name: 'Other company pallets', company_id: 2, supply_rule_ids: [{ action: 'dropship', sequence: 1 }] });
+  const late = supplied({ name: 'Late pallets', sequence: 20, company_id: 1, supply_rule_ids: [{ action: 'dropship', sequence: 1 }] });
+  const early = supplied({ name: 'Early pallets', sequence: 3, company_id: 1, supply_rule_ids: [{ action: 'mto_buy', sequence: 1 }] });
+  const pallet = create(db, 'stock.package.type', { name: 'Pallet', route_ids: [foreign] });
+  db = pallet.db;
+  const pkg = create(db, 'stock.quant.package', { name: 'PAL-2', package_type_id: pallet.id });
+  db = pkg.db;
+  const action = () => routeSupply(db, read(db, 'product', 7), { product_id: 7, qty: 1, package_id: pkg.id }, { company_id: 1, warehouse_id: wh.id }).action;
+  assert.equal(action(), 'stock', 'the other company\'s route is left out, as getRule leaves it out');
+  // Two routes of the company: the lower sequence decides (getRule's order), not the first stored.
+  db = write(db, 'stock.package.type', pallet.id, { route_ids: [foreign, late, early] });
+  assert.equal(action(), 'mto_buy');
+  db = write(db, 'stock.route', early, { active: false });
+  assert.equal(action(), 'dropship');
+});

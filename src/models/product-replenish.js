@@ -94,6 +94,8 @@ const forecastOf = (db, prod, whId) => productQuantities(db, prod.id, { companyI
  * materials' manufacturing lead time and days to prepare.
  */
 function plannedDate(db, prod, op, qty) {
+  // Odoo stock product.replenish _get_date_planned sums the delay of every rule of the chosen route (route_id.rule_ids:
+  // push rules and other warehouses' rules too), not only those of the chain the procurement runs; kept as Odoo has it.
   const routeDelay = op.route_id ? routeRules(db, op.route_id).reduce((sum, r) => sum + (Number(r.delay) || 0), 0) : 0;
   const date = addDays(today(), routeDelay);
   const kind = routeKind(db, op, prod);

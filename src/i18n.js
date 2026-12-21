@@ -6103,6 +6103,8 @@ const ar = {
   'Create and confirm Manufacturing Orders this many days in advance, to have enough time to replenish components or manufacture semi-finished products.': 'إنشاء أوامر التصنيع وتأكيدها قبل هذا العدد من الأيام، ليتسع الوقت لتوريد المكونات أو تصنيع المنتجات نصف المصنعة.',
   'Applicable on Package Type': 'ينطبق على نوع الطرد',
   'When checked, the route will be selectable on package types': 'عند التحديد، يمكن اختيار المسار في أنواع الطرود',
+  'No Vendor Found': 'لم يتم العثور على مورد',
+  'No BoM Found': 'لم يتم العثور على قائمة مواد',
   'No rule has been found to replenish this product': 'لم يتم العثور على قاعدة لإعادة توريد هذا المنتج',
   'Reordering rule not found': 'قاعدة إعادة الطلب غير موجودة',
   'The following replenishment order has been generated': 'تم إنشاء أمر إعادة التوريد التالي',

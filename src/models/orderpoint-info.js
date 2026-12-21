@@ -110,6 +110,10 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
     // manufacturing lead time.
     ruleDelays: ruleDelays(db, eff, prod, plan),
     manufactureLeadTime: plan.lead?.manufacture ?? 0,
+    // Odoo's "No Vendor Found" / "No BoM Found" lines: the year a buy rule without a vendor, or a manufacture rule
+    // without a bill of materials, adds to the receipt date.
+    notFound: plan.lead?.notFound ?? 0,
+    notFoundLabel: plan.lead?.noVendor ? 'No Vendor Found' : plan.lead?.noBom ? 'No BoM Found' : null,
     receiptDate: addDays(at, plan.leadDays),
     horizonDays: plan.horizonDays,
     forecastAtHorizon: plan.forecastAtHorizon + plan.inProgress,

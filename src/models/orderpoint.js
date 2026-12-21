@@ -16,9 +16,11 @@ import {
   getOnHand,
   getQtyInProgress,
   orderpointRoute,
+  effectiveSupplierForRule,
   qtyToOrderMax,
   resolvedRulePlan,
 } from './orderpoint-forecast.js';
+import { manufactureBom } from './rule-lead-days.js';
 import {
   computeDailyDemand,
   computeMinMaxFromDemand,
@@ -69,7 +71,8 @@ export {
  * (_get_date_planned) from the procurement date.
  */
 export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
-  const bom = search(db, 'mrp.bom').find((b) => b.product_id === op.product_id);
+  // Odoo _get_matching_bom (_bom_find, bom_type 'normal'): the bill of materials the lead days are counted from.
+  const bom = manufactureBom(db, prod ?? read(db, 'product', op.product_id), op.company_id ?? 1);
   if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
   return create(db, 'mrp.production', {
     product_id: op.product_id,
@@ -90,11 +93,17 @@ export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
  * `supply`: the buy or manufacture step's date, `orderDate`: the RFQ's order date (Odoo date_order: the supply date
  * less the vendor's lead time).
  */
-export function orderpointDates(db, op, at = today()) {
+export function orderpointDates(db, op, at = today(), { qty = null, prod = null } = {}) {
   const plan = resolvedRulePlan(db, op, at);
   const need = addDays(at, plan.leadDays);
   const supply = addDays(need, -(plan.lead?.pull ?? 0));
-  const vendorDelay = Number(plan.chosen?.seller?.delay) || 0;
+  // The need's date comes from the lead days (Odoo lead_days_date: the rule's vendor, else _select_seller with no
+  // quantity); the order date from the vendor the RFQ goes to for the quantity ordered (Odoo _run_buy _pick_supplier,
+  // then _prepare_purchase_order: date_planned less that supplier's delay).
+  const seller = qty != null && plan.route === 'buy'
+    ? effectiveSupplierForRule(db, op, prod ?? read(db, 'product', op.product_id), qty, at).seller
+    : plan.chosen?.seller;
+  const vendorDelay = Number(seller?.delay) || 0;
   return { need, supply, orderDate: addDays(supply, -vendorDelay), vendorDelay };
 }
 
@@ -127,7 +136,7 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     const prod = read(next, 'product', op.product_id);
     // Odoo _procure_orderpoint_confirm: the rule found for the location (the rule's own route first) is run.
     const supply = orderpointSupply(next, op, prod);
-    const dates = orderpointDates(next, op, at);
+    const dates = orderpointDates(next, op, at, { qty, prod });
     if (supply.kind === 'resupply') {
       next = resupplyOrderpoint(next, op, supply.route, qty, dates.need);
     } else if (supply.kind === 'pull') {

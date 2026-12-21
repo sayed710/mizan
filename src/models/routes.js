@@ -42,13 +42,24 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
     const route = read(db, 'stock.route', id);
     if (!route || route.active === false) throw new Error('Select an active route');
   }
-  const own = productRouteIds(product).filter((id) => !read(db, 'stock.route', id)?.global_route);
+  const company = ctx.company_id ?? product.company_id ?? 1;
+  const allOwn = productRouteIds(product);
+  const own = allOwn.filter((id) => !read(db, 'stock.route', id)?.global_route);
   const pkgRoutes = packageRouteIds(db, pkg);
-  const first = [line.route_id, ...pkgRoutes, ...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id)).find((r) => r && r.active !== false);
+  // The package's routes in the order the rule search tries them (stock-rule-search.js getRule): the sale's company's
+  // active routes, the product's own first, then by route sequence.
+  const usable = (id) => {
+    const route = id && read(db, 'stock.route', id);
+    return route && route.active !== false && (route.company_id == null || route.company_id === company) ? route : null;
+  };
+  const pkgOrdered = pkgRoutes.map((id, i) => ({ id, i, route: usable(id) })).filter((x) => x.route)
+    .sort((a, b) => Number(!allOwn.includes(a.id)) - Number(!allOwn.includes(b.id)) || Number(a.route.sequence ?? 0) - Number(b.route.sequence ?? 0) || a.i - b.i)
+    .map((x) => x.route);
+  const first = [line.route_id && read(db, 'stock.route', line.route_id), ...pkgOrdered, ...[...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id))]
+    .find((r) => r && r.active !== false && (r.company_id == null || r.company_id === company));
   // A resupply route's generated From Stock line predates its transit rules (resupply.js): its rules decide.
   const ruled = first?.supplied_wh_id && routeRules(db, first.id).length > 0;
   if (first && !ruled && (first.supply_rule_ids ?? []).length) return { action: supplyLineAction(db, product, first, line), rule: null };
-  const company = ctx.company_id ?? product.company_id ?? 1;
   const customers = customerLocationId(db, company);
   if (!customers) return { action: productSupplyKind(db, product), rule: null };
   // Odoo: the order's warehouse (its company's default one when the order names none, as its delivery takes).
