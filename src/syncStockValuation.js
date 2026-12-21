@@ -88,7 +88,9 @@ function valuationOutcome(db, base, scope) {
 const inScope = (db, layer, { pickings, corrected, products, costed, counted, scrapped, landed, adjusted }) => (layer.kind === 'landed' ? (layer.value_adjustment ? adjusted.has(layer.product_id) : landed.size > 0 && products.has(layer.product_id)) : pickings.has(layer.picking_id) || corrected.has(layer.picking_id)) || (layer.opening && products.has(layer.product_id))
   || (layer.kind === 'revaluation' && costed.has(layer.product_id))
   || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id))
-  || (scrapped.has(layer.product_id) && isScrapLayer(db, layer));
+  || (scrapped.has(layer.product_id) && isScrapLayer(db, layer))
+  // Settling negative stock books a layer on the earlier delivery when the goods arrive.
+  || (layer.vacuum_of != null && products.has(layer.product_id));
 
 /** Transfers in the order the client validated them: a batch in its line order, the rest by id. */
 function validationOrder(original, changed, pickings) {

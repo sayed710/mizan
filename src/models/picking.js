@@ -158,7 +158,11 @@ function procurementAvailable(db, picking, line) {
   return Math.max(0, supplied - delivered);
 }
 
-/** Allocate constrained lines (lot, package, location) first, then unrestricted demand from non-past-removal stock. */
+/**
+ * Allocate constrained lines (lot, package, location) first, then unrestricted demand from non-past-removal stock.
+ * `short` is the first line its free stock cannot cover; `blocked` the first that would need stock reserved for
+ * other operations to be covered (more than everything on hand is not blocked: it leaves the stock negative).
+ */
 function pickingShortage(db, picking, moveLines) {
   const company = picking.company_id ?? getActiveCompany() ?? 1;
   const defaultLocation = defaultStockLocationId(db, company);
@@ -181,7 +185,9 @@ function pickingShortage(db, picking, moveLines) {
     if (state.has(productId)) return state.get(productId);
     const all = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
     if (!all.length) {
-      const entry = { quantBased: false, unquantFree: source === defaultLocation ? Math.max(0, freeQty(db, productId, picking.id)) : 0 };
+      const free = source === defaultLocation ? Math.max(0, freeQty(db, productId, picking.id)) : 0;
+      const onHand = source === defaultLocation ? Math.max(0, Number(read(db, 'product', productId)?.qty_available) || 0) : 0;
+      const entry = { quantBased: false, unquantFree: free, unquantHeld: Math.max(0, onHand - free) };
       state.set(productId, entry);
       return entry;
     }
@@ -194,25 +200,29 @@ function pickingShortage(db, picking, moveLines) {
         locationId: q.location_id,
         past: q.lot_id ? pastRemoval(db, q.lot_id, date) : false,
         free: Math.max(0, q.quantity - (reserved.get(q.id) || 0)),
+        held: Math.min(reserved.get(q.id) || 0, Math.max(0, q.quantity)),
       }));
     const entry = { quantBased: true, buckets };
     state.set(productId, entry);
     return entry;
   };
-  let allocated = 0, short = null;
+  let allocated = 0, short = null, blocked = null;
   for (const line of lines) {
     const st = stateFor(line.product_id);
     let take = 0;
+    let held = 0;
     if (!st.quantBased) {
       const avail = line.lot_name ? 0 : st.unquantFree;
       take = Math.min(Math.max(0, line.qty), avail);
       st.unquantFree -= take;
+      held = line.lot_name ? 0 : st.unquantHeld;
     } else {
       let left = Math.max(0, line.qty);
       for (const b of line.places ? [...st.buckets].sort(ownFirst(line.location_id, (x) => x.locationId)) : st.buckets) {
         if (line.lot_name ? b.lotName !== line.lot_name : b.past) continue;
         if (line.package_id && b.packageId !== line.package_id) continue;
         if (line.places && !line.places.has(b.locationId)) continue;
+        held += b.held;
         const used = Math.min(left, b.free);
         b.free -= used;
         left -= used;
@@ -222,8 +232,9 @@ function pickingShortage(db, picking, moveLines) {
     }
     allocated += take;
     if (line.qty > take + 1e-8 && !short) short = line;
+    if (line.qty > take + 1e-8 && held > 1e-8 && !blocked) blocked = line;
   }
-  return { short, allocated };
+  return { short, allocated, blocked };
 }
 
 /** Availability for outgoing and internal transfers at their source. */
@@ -499,10 +510,11 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const sign = picking.picking_type === 'incoming' ? 1 : picking.picking_type === 'outgoing' ? -1 : 0;
   // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
   if (sign < 0 || picking.picking_type === 'internal') {
-    const { short } = pickingShortage(db, picking, done);
+    // More than the stock on hand leaves it negative (Odoo 20); taking what other operations reserved is refused.
+    const { short, blocked } = pickingShortage(db, picking, done);
     if (short && short.lot_name && ['lot', 'serial'].includes(read(db, 'product', short.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === short.lot_name && lot.product_id === short.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${short.lot_name} is not in stock`);
-    if (short?.location_id) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'} in ${read(db, 'stock.location', short.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
-    if (short) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'}: the rest is reserved for other operations`);
+    if (blocked?.location_id) throw new Error(`Not enough free stock for ${read(db, 'product', blocked.product_id)?.name ?? 'a product'} in ${read(db, 'stock.location', blocked.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
+    if (blocked) throw new Error(`Not enough free stock for ${read(db, 'product', blocked.product_id)?.name ?? 'a product'}: the rest is reserved for other operations`);
   }
   // A package keeps its name only when all of it leaves; a part of it arrives loose.
   const whole = sign > 0 ? null : wholePackages(db, done, picking.location_id ?? defaultStockLocationId(db, picking.company_id ?? 1), picking.company_id ?? 1);

@@ -74,7 +74,8 @@ export function ensureQuants(db, productIds) {
 
 /**
  * Quantity primitive for valuation, manufacturing, rentals and legacy callers. Goods leave the location itself first, then
- * the shelves below it.
+ * the shelves below it. What they cannot cover leaves the location itself, whose quant goes negative (Odoo's
+ * `stock.quant._update_available_quantity` has no floor); a serial number cannot go below -1 (`check_quantity`).
  */
 export function moveQuantStock(db, lines, sign) {
   let next = ensureQuants(db, lines.map((l) => l.product_id));
@@ -103,13 +104,10 @@ export function moveQuantStock(db, lines, sign) {
       : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
-      if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
       next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null);
     } else {
       const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
-      const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
       const need = -delta;
-      if (totalAvail + EPS < need) throw new Error('Not enough stock at the source location');
       const loose = candidates.filter((r) => !r.package_id).sort((a, b) => a.id - b.id);
       const packaged = removalOrder(next, p.id, loc.id, candidates.filter((r) => r.package_id));
       let left = need;
@@ -121,6 +119,10 @@ export function moveQuantStock(db, lines, sign) {
         left -= take;
         if (left <= EPS) break;
       }
+      if (left > EPS) next = change(next, p.id, loc.id, lot, company, -left);
+    }
+    if (lot && p.tracking === 'serial' && delta < 0 && companyRows(next, 'stock.quant', company).some((r) => r.product_id === p.id && r.lot_id === lot && r.quantity < -1 - EPS)) {
+      throw new Error(`Serial ${read(next, 'stock.lot', lot)?.name ?? ''} is already out of stock`);
     }
     const total = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
     next = write(next, 'product', p.id, { qty_available: total });

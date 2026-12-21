@@ -73,6 +73,13 @@ function deliveredUnits(chunks) {
   };
   for (const chunk of chunks) {
     if (chunk.qty > 0) { open.push({ ...chunk }); continue; }
+    // A settlement of negative stock changes what the units of its delivery cost, without moving any.
+    if (Math.abs(chunk.qty) <= 1e-9) {
+      const own = open.filter((item) => item.picking === chunk.picking);
+      const total = own.reduce((sum, item) => sum + item.qty, 0);
+      for (const item of own) item.value += chunk.value * item.qty / total;
+      continue;
+    }
     const left = remove(-chunk.qty, (item) => item.picking === chunk.source);
     remove(left, () => true);
   }
