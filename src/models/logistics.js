@@ -4,6 +4,7 @@ import { today } from './common.js';
 import { round } from '../money.js';
 import { effectivePickingType } from './stock-location.js';
 import { lotAvgCost, lotTotalValue, notLotValuated } from './lot-valuation.js';
+import { peekSequence, productLotSequence } from './lot-sequence.js';
 
 let lotReceiptDate = null;
 /** Run `fn` with `date` as the receipt date used when creating new lots for expiring products. */
@@ -151,6 +152,23 @@ export const logisticsModels = {
     createDefaults: (db, vals = {}) => {
       const p = vals.product_id ? read(db, 'product', vals.product_id) : null;
       return p?.lot_valuated ? { cost: Number(p.cost) || 0 } : {};
+    },
+    // Odoo stock.lot._compute_name: a lot created without a name takes the next number of its product's sequence. A name
+    // equal to that number (offered by the form) takes it too, so the sequence never offers it again.
+    prepareCreate: (db, vals = {}) => {
+      const product = vals?.product_id ? read(db, 'product', vals.product_id) : null;
+      const seq = productLotSequence(db, product);
+      if (!seq) return null;
+      const offered = peekSequence(seq);
+      const name = vals.name == null || String(vals.name).trim() === '' ? offered : vals.name;
+      if (name !== offered) return null;
+      const next = Number(seq.number_next_actual ?? 1) + (Number(seq.number_increment) || 1);
+      return { db: write(db, 'ir.sequence', seq.id, { number_next_actual: next }), vals: { ...vals, name } };
+    },
+    onchange: (r, key, db) => {
+      if (key !== 'product_id' || (r.name && String(r.name).trim())) return {};
+      const seq = productLotSequence(db, r.product_id ? read(db, 'product', r.product_id) : null);
+      return seq ? { name: peekSequence(seq) } : {};
     },
     guard: (db, before, lot) => {
       const company = lot.company_id ?? 1;

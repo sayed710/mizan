@@ -7,6 +7,7 @@ import { pastRemoval } from './location-strategy.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
 import { physicalInventoryModels } from './physical-inventory.js';
 import { pickingTypeModels } from './picking-type.js';
+import { advanceAfterGenerate, applySerialPrefixFormat, generateLotNames, peekSequence, productLotSequence } from './lot-sequence.js';
 
 export { pastRemoval };
 
@@ -64,23 +65,6 @@ function lotHasMoves(db, before, lotId) {
     && mo.product_id === before.product_id && (mo.lot_id === lotId || (mo.lot_name && mo.lot_name === before.name)));
 }
 
-/** Increment the last digit group keeping its zero-padded width; start at 0 when no digits exist. */
-function nextLotName(name) {
-  const match = String(name).match(/^(.*?)(\d+)([^\d]*)$/);
-  if (!match) return `${name}0`;
-  const next = String(Number(match[2]) + 1).padStart(match[2].length, '0');
-  return `${match[1]}${next}${match[3]}`;
-}
-
-function generateSequenceNames(first, count) {
-  const out = [];
-  let cur = /\d/.test(first) ? first : `${first}0`;
-  for (let i = 0; i < count; i += 1) {
-    out.push(cur);
-    cur = nextLotName(cur);
-  }
-  return out;
-}
 
 /**
  * Split a receipt line into one line per serial (qty 1) or per lot, preserving every other line attribute
@@ -101,13 +85,16 @@ export function generateSerialsOrLots(db, picking, values = {}) {
   if (!firstLot) throw new Error('Enter the first serial/lot number');
   const demand = Number(line.qty) || 0;
   const company = current.company_id ?? getActiveCompany() ?? 1;
+  const sequence = productLotSequence(db, product);
+  let generated;
   const { lot_id: _lid, lot_name: _ln, quantity: _done, qty: _qty, ...baseLine } = line;
   let replacement;
   if (product.tracking === 'serial') {
     const count = Number(values.serial_count ?? Math.floor(demand));
     if (!Number.isInteger(count) || count <= 0) throw new Error('Number of serials must be a positive integer');
     if (count > demand + 1e-8) throw new Error('Generated quantity cannot exceed line demand');
-    const names = generateSequenceNames(firstLot, count);
+    const names = generateLotNames(firstLot, count, sequence);
+    generated = count;
     const existingLots = new Set((db.records['stock.lot'] ?? [])
       .filter((l) => l.product_id === product.id && (l.company_id ?? 1) === company)
       .map((l) => l.name));
@@ -126,14 +113,21 @@ export function generateSerialsOrLots(db, picking, values = {}) {
     const count = Math.ceil(totalQty / lotQty - 1e-9);
     if (count > MAX_GENERATED_LOTS) throw new Error('Generate at most 1000 lots at a time');
     const chunks = Array.from({ length: count }, (_, i) => roundQty(Math.min(lotQty, totalQty - i * lotQty)));
-    const names = generateSequenceNames(firstLot, count);
+    const names = generateLotNames(firstLot, count, sequence);
+    generated = count;
     replacement = chunks.map((qty, i) => ({ ...baseLine, qty, quantity: qty, lot_name: names[i] }));
     const rem = roundQty(demand - totalQty);
     if (rem > 1e-8) replacement.push({ ...baseLine, qty: rem, quantity: 0, lot_name: '' });
   }
   const move_ids = moves.flatMap((m, i) => (i === lineIndex ? replacement : [m]));
-  return write(db, 'stock.picking', current.id, { move_ids });
+  return advanceAfterGenerate(write(db, 'stock.picking', current.id, { move_ids }), sequence, firstLot, generated);
 }
+
+/** The first serial/lot number the product's sequence offers, or '' when the product has no sequence. */
+const offeredFirstLot = (db, productId) => {
+  const seq = productLotSequence(db, read(db, 'product', productId));
+  return seq ? peekSequence(seq) : '';
+};
 
 function generateWizardSpec(db, r) {
   const moves = r.move_ids ?? [];
@@ -155,7 +149,7 @@ function generateWizardSpec(db, r) {
         options: tracked.map(({ m, i, p }) => [String(i), `${p.name} (${m.qty})`]),
         default: first ? String(first.i) : null,
       },
-      { name: 'first_lot', type: 'char', label: 'First Serial/Lot Number', required: true },
+      { name: 'first_lot', type: 'char', label: 'First Serial/Lot Number', required: true, default: first ? offeredFirstLot(db, first.m.product_id) : '' },
       {
         name: 'serial_count',
         type: 'integer',
@@ -186,7 +180,8 @@ function generateWizardSpec(db, r) {
       const line = moves[Number(values.line_index)];
       if (!line) return {};
       const qty = Number(line.qty) || 1;
-      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty };
+      const offered = offeredFirstLot(db, line.product_id);
+      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty, ...(offered ? { first_lot: offered } : {}) };
     },
   };
 }
@@ -232,16 +227,34 @@ export const lotExpiryModels = {
         use_time: { type: 'integer', label: 'Best Before Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods start deteriorating.' },
         removal_time: { type: 'integer', label: 'Removal Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods should be removed from stock.' },
         alert_time: { type: 'integer', label: 'Alert Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which an alert should be raised.' },
+        lot_sequence_id: { type: 'many2one', relation: 'ir.sequence', label: 'Serial/Lot Numbers Sequence', hideWhen: (r) => !isTrackedGoods(r), help: 'The sequence used to generate serial/lot numbers for this product' },
+        serial_prefix_format: {
+          type: 'char', label: 'Custom Lot/Serial', editable: true, hideWhen: (r) => !isTrackedGoods(r),
+          help: 'Prefix of the serial/lot numbers generated for this product. Products with the same prefix share one sequence.',
+          compute: (r, db) => (r?.lot_sequence_id ? read(db, 'ir.sequence', r.lot_sequence_id)?.prefix ?? '' : ''),
+        },
+        next_serial: {
+          type: 'char', label: 'Next Serial', readonly: true, hideWhen: (r) => !isTrackedGoods(r) || !r?.lot_sequence_id,
+          compute: (r, db) => {
+            const seq = r?.lot_sequence_id ? read(db, 'ir.sequence', r.lot_sequence_id) : null;
+            try { return seq ? peekSequence(seq) : ''; } catch { return ''; }
+          },
+        },
       },
       defaults: (id) => ({ ...base.defaults?.(id), use_expiration_date: false, expiration_time: 0, use_time: 0, removal_time: 0, alert_time: 0 }),
       prepareCreate: (db, vals = {}) => {
-        const prepared = base.prepareCreate?.(db, vals);
+        const sequenced = applySerialPrefixFormat(db, vals);
+        const prepared = base.prepareCreate?.(sequenced.db, sequenced.vals) ?? (sequenced.db === db && sequenced.vals === vals ? null : sequenced);
         const nextDb = prepared?.db ?? db;
         const v = prepared?.vals ?? vals ?? {};
         const def = base.defaults?.(0) ?? {};
         const probe = { type: v.type ?? def.type ?? 'goods', tracking: v.tracking ?? def.tracking ?? 'none' };
         if (!isTrackedGoods(probe) && v.use_expiration_date) return { db: nextDb, vals: { ...v, use_expiration_date: false } };
         return prepared;
+      },
+      prepareWrite: (db, vals, before) => {
+        const sequenced = applySerialPrefixFormat(db, vals, before);
+        return base.prepareWrite?.(sequenced.db, sequenced.vals, before) ?? sequenced;
       },
       onchange: (r, key, db, ctx) => ({
         ...base.onchange?.(r, key, db, ctx),
@@ -258,7 +271,7 @@ export const lotExpiryModels = {
         }
         return null;
       },
-      form: { ...base.form, groups: [...base.form.groups, ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
+      form: { ...base.form, groups: [...base.form.groups, ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
     };
   },
 

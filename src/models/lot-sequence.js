@@ -1,0 +1,179 @@
+// Lot/serial numbering sequences (Odoo base ir.sequence, used by stock: product_template.lot_sequence_id,
+// serial_prefix_format and stock.lot.generate_lot_names). A sequence keeps its next number on the record, so
+// "next" is a read and taking a number is a write of number_next_actual.
+import { create, read, write } from '../orm.js';
+
+// Odoo ir.sequence._get_prefix_suffix: %(key)s placeholders taken from the current date and time.
+const DATE_KEYS = {
+  year: (d) => String(d.getFullYear()).padStart(4, '0'),
+  month: (d) => String(d.getMonth() + 1).padStart(2, '0'),
+  day: (d) => String(d.getDate()).padStart(2, '0'),
+  y: (d) => String(d.getFullYear() % 100).padStart(2, '0'),
+  doy: (d) => String(Math.floor((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1).padStart(3, '0'),
+  woy: (d) => {
+    // %W: week of the year, Monday as the first day; days before the first Monday are week 0.
+    const doy = Math.floor((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000);
+    return String(Math.floor((doy + 7 - ((d.getDay() + 6) % 7)) / 7)).padStart(2, '0');
+  },
+  weekday: (d) => String(d.getDay()),
+  h24: (d) => String(d.getHours()).padStart(2, '0'),
+  h12: (d) => String(((d.getHours() + 11) % 12) + 1).padStart(2, '0'),
+  min: (d) => String(d.getMinutes()).padStart(2, '0'),
+  sec: (d) => String(d.getSeconds()).padStart(2, '0'),
+  isoyear: (d) => String(isoWeekYear(d).year).padStart(4, '0'),
+  isoy: (d) => String(isoWeekYear(d).year % 100).padStart(2, '0'),
+  isoweek: (d) => String(isoWeekYear(d).week).padStart(2, '0'),
+};
+
+function isoWeekYear(d) {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const weekday = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - weekday);
+  const year = date.getUTCFullYear();
+  return { year, week: Math.ceil(((date - Date.UTC(year, 0, 1)) / 86400000 + 1) / 7) };
+}
+
+const INVALID = Symbol('invalid');
+
+/** Python `%` formatting of a prefix or suffix with the sequence placeholders; INVALID when Odoo would raise. */
+function interpolate(text, date) {
+  if (!text) return '';
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== '%') { out += text[i]; continue; }
+    if (text[i + 1] === '%') { out += '%'; i += 1; continue; }
+    const match = /^%\(([a-z0-9_]+)\)s/.exec(text.slice(i));
+    if (!match) return INVALID;
+    const key = match[1].replace(/^(?:range|current)_/, '');
+    if (!DATE_KEYS[key]) return INVALID;
+    out += DATE_KEYS[key](date);
+    i += match[0].length - 1;
+  }
+  return out;
+}
+
+/** Whether the sequence's prefix and suffix can be interpolated. */
+export const validSequenceAffixes = (seq) => interpolate(seq?.prefix, new Date()) !== INVALID && interpolate(seq?.suffix, new Date()) !== INVALID;
+
+/** The interpolated prefix and suffix of `seq` (Odoo _get_prefix_suffix). */
+export function sequencePrefixSuffix(seq, date = new Date()) {
+  const prefix = interpolate(seq?.prefix, date);
+  const suffix = interpolate(seq?.suffix, date);
+  if (prefix === INVALID || suffix === INVALID) throw new Error('Invalid prefix or suffix for this sequence');
+  return [prefix, suffix];
+}
+
+/** The name the sequence gives number `number` (Odoo get_next_char). */
+export function sequenceNextChar(seq, number, date = new Date()) {
+  const [prefix, suffix] = sequencePrefixSuffix(seq, date);
+  const n = BigInt(Math.trunc(Number(number) || 0));
+  const digits = (n < 0n ? -n : n).toString().padStart(Math.max(0, Number(seq.padding) || 0) - (n < 0n ? 1 : 0), '0');
+  return `${prefix}${n < 0n ? '-' : ''}${digits}${suffix}`;
+}
+
+const nextNumber = (seq) => Number(seq?.number_next_actual ?? 1);
+const step = (seq) => Number(seq?.number_increment) || 1;
+
+/** The name the sequence hands out next, without taking it. */
+export const peekSequence = (seq) => sequenceNextChar(seq, nextNumber(seq));
+
+/** Take the next name of sequence `seqId` (Odoo next_by_id): returns the new db and the name. */
+export function takeSequence(db, seqId) {
+  const seq = read(db, 'ir.sequence', seqId);
+  if (!seq) throw new Error('Sequence not found');
+  const name = peekSequence(seq);
+  return { db: write(db, 'ir.sequence', seq.id, { number_next_actual: nextNumber(seq) + step(seq) }), name };
+}
+
+/** The lot/serial sequence of a product, or null when the product has none. */
+export function productLotSequence(db, product) {
+  return product?.lot_sequence_id ? read(db, 'ir.sequence', product.lot_sequence_id) ?? null : null;
+}
+
+/**
+ * Odoo stock.lot.generate_lot_names: `count` names counting up from `firstLot`. The sequence's prefix and suffix are
+ * kept aside, then the last group of digits is incremented keeping its width; a name without digits starts at 0.
+ */
+export function generateLotNames(firstLot, count, seq = null) {
+  let [seqPrefix, seqSuffix] = seq ? sequencePrefixSuffix(seq) : ['', ''];
+  let first = String(firstLot);
+  if (!first.endsWith(seqSuffix)) seqSuffix = '';
+  if (!first.startsWith(seqPrefix)) seqPrefix = '';
+  if (seqSuffix) first = first.slice(0, -seqSuffix.length);
+  if (seqPrefix && first.startsWith(seqPrefix)) first = first.slice(seqPrefix.length);
+  const groups = first.match(/\d+/g);
+  if (!groups) return generateLotNames(`${seqPrefix}${first}0${seqSuffix}`, count, seq);
+  const initial = groups.at(-1);
+  const parts = first.split(initial);
+  const head = parts.slice(0, -1).join(initial);
+  const tail = parts.at(-1);
+  const start = BigInt(initial);
+  return Array.from({ length: count }, (_, i) => `${seqPrefix}${head}${(start + BigInt(i)).toString().padStart(initial.length, '0')}${tail}${seqSuffix}`);
+}
+
+/**
+ * After generating `count` lots from `firstLot`, move the product's sequence past them when the first one is the
+ * number the sequence offered (Odoo stock.move.action_generate_lot_line_vals).
+ */
+export function advanceAfterGenerate(db, seq, firstLot, count) {
+  if (!seq || !firstLot || !(count > 0)) return db;
+  const increment = step(seq);
+  const firstNumber = nextNumber(seq) - increment;
+  let finalNumber = firstNumber;
+  if (firstLot === sequenceNextChar(seq, firstNumber)) finalNumber = firstNumber + count;
+  else if (firstLot === sequenceNextChar(seq, firstNumber + increment)) finalNumber = firstNumber + increment + count;
+  return finalNumber === firstNumber ? db : write(db, 'ir.sequence', seq.id, { number_next_actual: finalNumber });
+}
+
+/**
+ * Odoo product_template._inverse_serial_prefix_format: the sequence with this prefix, or a new one (padding 7).
+ * An empty prefix clears the product's sequence, so its lots are named as before.
+ */
+export function lotSequenceForPrefix(db, prefix, productName) {
+  if (!prefix) return { db, id: null };
+  const existing = (db.records['ir.sequence'] ?? []).find((s) => (s.prefix ?? '') === prefix);
+  if (existing) return { db, id: existing.id };
+  const made = create(db, 'ir.sequence', {
+    name: `${productName || 'Product'} Serial Sequence`, code: 'stock.lot.serial', prefix, suffix: '', padding: 7, number_increment: 1, number_next_actual: 1,
+  });
+  return { db: made.db, id: made.id };
+}
+
+/** Product vals with `serial_prefix_format` turned into `lot_sequence_id` when the prefix changed. */
+export function applySerialPrefixFormat(db, vals, before = null) {
+  if (!vals || !Object.hasOwn(vals, 'serial_prefix_format')) return { db, vals };
+  const { serial_prefix_format: raw, ...rest } = vals;
+  const prefix = raw == null ? '' : String(raw);
+  const currentId = Object.hasOwn(rest, 'lot_sequence_id') ? rest.lot_sequence_id : before?.lot_sequence_id ?? null;
+  const current = currentId ? read(db, 'ir.sequence', currentId) : null;
+  if ((current?.prefix ?? '') === prefix) return { db, vals: rest };
+  const found = lotSequenceForPrefix(db, prefix, rest.name ?? before?.name);
+  return { db: found.db, vals: { ...rest, lot_sequence_id: found.id } };
+}
+
+const nonNegativeInteger = (v) => Number.isInteger(Number(v)) && Number(v) >= 0;
+
+export const lotSequenceModels = {
+  'ir.sequence': {
+    label: 'Sequences',
+    fields: {
+      name: { type: 'char', label: 'Name', required: true },
+      code: { type: 'char', label: 'Sequence Code' },
+      prefix: { type: 'char', label: 'Prefix', help: 'Prefix value of the record for the sequence' },
+      suffix: { type: 'char', label: 'Suffix', help: 'Suffix value of the record for the sequence' },
+      padding: { type: 'integer', label: 'Sequence Size', required: true, help: 'Zeros are added on the left of the next number to reach this size.' },
+      number_increment: { type: 'integer', label: 'Step', required: true, help: 'The next number of the sequence will be incremented by this number' },
+      number_next_actual: { type: 'integer', label: 'Next Number', required: true, help: 'Next number that will be used.' },
+    },
+    defaults: () => ({ prefix: '', suffix: '', padding: 0, number_increment: 1, number_next_actual: 1 }),
+    guard: (db, before, r) => {
+      if (!nonNegativeInteger(r.padding)) return 'Sequence size must be a nonnegative integer';
+      if (!Number.isInteger(Number(r.number_increment)) || Number(r.number_increment) < 1) return 'Step must be a positive integer';
+      if (!nonNegativeInteger(r.number_next_actual)) return 'Next number must be a nonnegative integer';
+      if (!validSequenceAffixes(r)) return 'Invalid prefix or suffix for this sequence';
+      return null;
+    },
+    list: ['name', 'code', 'prefix', 'suffix', 'padding', 'number_increment', 'number_next_actual'],
+    form: { title: 'name', groups: [['code', 'prefix', 'suffix'], ['padding', 'number_increment', 'number_next_actual']] },
+  },
+};
