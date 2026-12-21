@@ -1235,6 +1235,10 @@ export const companyModels = {
       eta_building_number: { type: 'char', label: 'Building Number' },
       eta_person_threshold: { type: 'float', label: 'ETA Person Buyer Threshold', default: 50000, help: 'Invoices to individuals at or above this EGP total need the buyer national ID and address' },
       city: { type: 'char', label: 'City' }, country: { type: 'char', label: 'Country' },
+      // The company address's country and state (Odoo's res.company.country_id/state_id); tax, report and e-invoicing
+      // logic reads them, falling back to the free-text country.
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      state_id: { type: 'many2one', relation: 'res.country.state', label: 'State', domain: (s, r) => !r?.country_id || s.country_id === r.country_id },
       report_footer: { type: 'text', label: 'Report Footer' },
       logo: { type: 'text', label: 'Logo' }, active: { type: 'boolean', label: 'Active' },
       intercompany_rule: { type: 'selection', label: 'Inter-Company Rule', options: [['none', 'None'], ['sale_purchase', 'Create Purchase from Sale'], ['invoice_bill', 'Synchronize invoices/bills']] },

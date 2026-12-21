@@ -828,6 +828,8 @@ export const crmModels = {
       eta_building_number: { type: 'char', label: 'Building Number', optional: 'hide' },
       function: { type: 'char', label: 'Job Position', placeholder: 'e.g. Sales Director' },
       website: { type: 'char', label: 'Website', placeholder: 'e.g. https://www.example.com' },
+      // Internal notes on the contact (Odoo's res.partner.comment); the parent's Contacts & Addresses tab edits a child's.
+      comment: { type: 'text', label: 'Notes' },
       lang: { type: 'selection', label: 'Language', options: LANGUAGES },
       ref: { type: 'char', label: 'Reference' },
       industry_id: { type: 'many2one', relation: 'res.partner.industry', label: 'Industry' },
@@ -935,6 +937,8 @@ export const crmModels = {
           followup_postponed: { type: 'boolean', label: 'Manually Postponed', hidden: true },
           followup_level: { type: 'many2one', relation: 'account.followup.level', label: 'Level' },
           followup_last_level: { type: 'many2one', relation: 'account.followup.level', label: 'Level', hidden: true },
+          // Level whose scheduled activity was last created for this partner and company (kept apart from the reminder level).
+          followup_activity_level: { type: 'many2one', relation: 'account.followup.level', label: 'Activity Level', hidden: true },
           followup_channel: { type: 'char', label: 'Channel', hidden: true },
           followup_delivery_state: { type: 'selection', label: 'Delivery State', options: [['sent', 'Sent'], ['not_sent', 'Not Sent'], ['not_configured', 'Not Configured']], hidden: true },
           followup_delivery_outcome: { type: 'selection', label: 'Delivery Outcome', options: [['sent', 'Sent'], ['outbox_only', 'Outbox Only'], ['failed', 'Failed']], hidden: true },
@@ -1002,6 +1006,7 @@ export const crmModels = {
         label: 'Bank Accounts',
         compute: (r, db) => (r?.id ? (banksByPartner(db).get(r.id) ?? []).map((b) => read(db, 'res.partner.bank', b.id)) : []),
         fields: {
+          id: { type: 'integer', label: 'ID', hidden: true, readonly: true },
           account_number: { type: 'char', label: 'Account Number', required: true },
           bank_id: { type: 'many2one', relation: 'res.bank', label: 'Bank' },
           bank_name: {

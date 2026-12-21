@@ -6,7 +6,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 import './models/index.js';
 import { apps, models } from './models/index.js';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, updateSettings, write } from './orm.js';
 import { seed } from './seed.js';
 import { postMove, registerPayment, resequenceMoves, residual, reverseDepreciation } from './models/accounting.js';
 import { accountId, journalItems, reconciledJournalItems } from './models/ledger.js';
@@ -729,7 +729,7 @@ test('QODO 6: Structural markers prevent document-number and Cash Rounding label
     profit_account_id: profitAcc,
     loss_account_id: lossAcc,
   });
-  db = write(rounding.db, 'res.company', 1, { invoice_cash_rounding_enabled: true });
+  db = updateSettings(rounding.db, { invoice_cash_rounding_enabled: true });
 
   // 1. Invoice with base line description matching its document number -> resequencing preserves base line description
   const invDraft = create(db, 'account.move', {
@@ -893,7 +893,7 @@ test('FINDING 6: Legacy moves without display_type, product display_type on base
     profit_account_id: profitAcc,
     loss_account_id: lossAcc,
   });
-  db = write(rounding.db, 'res.company', 1, { invoice_cash_rounding_enabled: true });
+  db = updateSettings(rounding.db, { invoice_cash_rounding_enabled: true });
 
   // 1. Legacy posted invoice (strip display_type from line_ids): resequence updates counterpart lines & Cash Rounding stays excluded from signedCompanyUntaxed
   const legacyDraft = create(db, 'account.move', {

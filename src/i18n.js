@@ -2322,7 +2322,7 @@ const ar = {
   Requested: 'مطلوب', 'Overdue Requests': 'طلبات متأخرة', 'Not Linked': 'غير مرتبط', 'Create Vendor Bill': 'إنشاء فاتورة مورد', 'Request Signature': 'طلب توقيع',
   'Create Task': 'إنشاء مهمة', Lock: 'قفل', Unlock: 'فتح القفل', 'Request Document': 'طلب مستند',
   'Max. Quantity': 'الحد الأقصى للكمية', Replenishment: 'إعادة التزويد',
-  'Follow-up Levels': 'مستويات المتابعة', 'Follow-up Level': 'مستوى المتابعة', 'Follow-up Progress': 'تقدم المتابعة', Level: 'المستوى', 'Days Overdue': 'أيام التأخير', 'Last Reminder Level (days)': 'آخر مستوى تذكير (أيام)', 'Last Reminder': 'آخر تذكير',
+  'Follow-up Levels': 'مستويات المتابعة', 'Follow-up Level': 'مستوى المتابعة', 'Follow-up Progress': 'تقدم المتابعة', Level: 'المستوى', 'Activity Level': 'مستوى النشاط', 'Days Overdue': 'أيام التأخير', 'Last Reminder Level (days)': 'آخر مستوى تذكير (أيام)', 'Last Reminder': 'آخر تذكير',
   'Tax Name': 'اسم الضريبة', 'Tax Computation': 'حساب الضريبة', 'Tax Type': 'نوع الضريبة',
   'Label on Invoices': 'الاسم على الفواتير', 'Included in Price': 'مشمولة في السعر', 'Tax Exigibility': 'استحقاق الضريبة', 'Based on Invoice': 'حسب الفاتورة',
   'Based on Payment': 'حسب الدفع', 'Tax Account': 'حساب الضريبة', 'Tax Group': 'مجموعة الضريبة', 'Fiscal Positions': 'الأوضاع المالية', 'Fiscal Position': 'الوضع المالي',

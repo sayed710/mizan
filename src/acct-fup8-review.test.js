@@ -51,7 +51,7 @@ test('letters and calls stay pending until confirmed and are not recorded as del
 
 test('a failed email is retried without queuing the successful SMS again', async () => {
   let db = withLevels([{ display_delay: 5, send_email: true, send_sms: true, sms_message: 'Please pay' }]);
-  const p = create(db, 'res.partner', { name: 'Sms And Email', email: 'x@example.test', mobile: '+201000000000', customer_rank: 1 });
+  const p = create(db, 'res.partner', { name: 'Sms And Email', email: 'x@example.test', phone: '+201000000000', customer_rank: 1 });
   db = overdue(p.db, p.id, '2026-03-10');
 
   const first = await processFollowUps(db, [p.id], { companyId: 1, at: AT, deliverEmail: () => { throw new Error('SMTP down'); } });
@@ -150,8 +150,8 @@ test('a sent email with a failed refresh is reported as sent and pending reload,
 
 test('delivered but unrecorded email stops the batch without marking it unsent', async () => {
   let db = withLevels([{ display_delay: 5, send_email: true, send_sms: true }]);
-  const a = create(db, 'res.partner', { name: 'A', email: 'a@example.test', mobile: '+201000000000', customer_rank: 1 });
-  const b = create(a.db, 'res.partner', { name: 'B', email: 'b@example.test', mobile: '+201000000001', customer_rank: 1 });
+  const a = create(db, 'res.partner', { name: 'A', email: 'a@example.test', phone: '+201000000000', customer_rank: 1 });
+  const b = create(a.db, 'res.partner', { name: 'B', email: 'b@example.test', phone: '+201000000001', customer_rank: 1 });
   db = overdue(b.db, a.id, '2026-03-10');
   db = overdue(db, b.id, '2026-03-10');
   let calls = 0;
@@ -164,7 +164,7 @@ test('delivered but unrecorded email stops the batch without marking it unsent',
 
 test('scheduled run recognizes SMS queued by a failed batch email', async () => {
   let db = withLevels([{ display_delay: 5, send_email: true, send_sms: true, sms_message: 'Pay' }]);
-  const p = create(db, 'res.partner', { name: 'Cross path', email: 'x@example.test', mobile: '+201000000000', customer_rank: 1 });
+  const p = create(db, 'res.partner', { name: 'Cross path', email: 'x@example.test', phone: '+201000000000', customer_rank: 1 });
   db = overdue(p.db, p.id, '2026-03-10');
   const batch = await processFollowUps(db, [p.id], { at: AT, deliverEmail: () => { throw new Error('failed'); } });
   const scheduled = await runFollowUps(batch.db, AT, () => ({ status: 'sent' }));
