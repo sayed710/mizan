@@ -77,7 +77,7 @@ function SearchPanel({ model, search, setSearch, onClose, filters = null, groupB
       <section>
         <h3><Icon name="filter" size={14} /> {t('Filters')}</h3>
         {(filters ?? def.filters ?? []).map((group, i) => {
-          const visible = group.filter((f) => !f.hidden);
+          const visible = group.filter((f) => !f.hidden && !f.hiddenWhen?.(db));
           return visible.length > 0 && (
             <ul key={i}>
               {visible.map((f) => (

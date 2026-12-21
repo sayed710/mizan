@@ -224,16 +224,16 @@ export function InventoryMovesReport({ leaf, params }) {
 }
 
 const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['', 'None']];
-const stockHeaders = (showLot) => ['Location', 'Product', ...(showLot ? ['Lot/Serial Number', 'Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
+const stockHeaders = (showLot, showExpiry) => ['Location', 'Product', ...(showLot ? ['Lot/Serial Number'] : []), ...(showLot && showExpiry ? ['Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
 
-function StockRow({ row, showLot }) {
+function StockRow({ row, showLot, showExpiry }) {
   return (
     <tr>
       <td>{row.locationName}</td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
       {showLot && <td>{row.lotName}</td>}
-      {showLot && <td>{day(row.expirationDate)}</td>}
-      {showLot && <td>{day(row.removalDate)}</td>}
+      {showLot && showExpiry && <td>{day(row.expirationDate)}</td>}
+      {showLot && showExpiry && <td>{day(row.removalDate)}</td>}
       <td className="num qty">{fmtQty(row.quantity)}</td>
       <td className="num qty">{fmtQty(row.reserved)}</td>
       <td className="num qty">{fmtQty(row.available)}</td>
@@ -243,13 +243,13 @@ function StockRow({ row, showLot }) {
   );
 }
 
-function StockTable({ tableRef, rows, grouped, showLot, limit, more }) {
-  const qtyIdx = showLot ? 5 : 2;
+function StockTable({ tableRef, rows, grouped, showLot, showExpiry = true, limit, more }) {
+  const qtyIdx = 2 + (showLot ? 1 : 0) + (showLot && showExpiry ? 2 : 0);
   const cols = qtyIdx + 5;
-  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} />);
+  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} showExpiry={showExpiry} />);
   return (
     <div className="list-wrap"><table className="list report" ref={tableRef}>
-      <thead><tr>{stockHeaders(showLot).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
+      <thead><tr>{stockHeaders(showLot, showExpiry).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
       <tbody>
         {grouped.groups ? limitedGroups(grouped.groups, limit).map(({ group: g, rows: shown }) => (
           <Fragment key={g.key}>
@@ -288,17 +288,19 @@ export function StockByLocationReport({ leaf }) {
   const [isPrinting, setIsPrinting] = useState(false);
   const { limit, more, whole } = useRowLimit(isPrinting);
 
-  const rows = useMemo(() => stockByLocation(db, { negativeOnly, expiredOnly }), [db, negativeOnly, expiredOnly]);
+  const rows = useMemo(() => stockByLocation(db, { negativeOnly, expiredOnly: expiredOnly && inventoryFeature(db, 'module_product_expiry') }), [db, negativeOnly, expiredOnly]);
   const grouped = useMemo(() => groupStockByLocation(rows, groupBy), [rows, groupBy]);
   const { company, companies } = printCtx(db, isPrinting);
   const showLot = inventoryFeature(db, 'group_stock_production_lot') || rows.some((r) => r.lotName);
-  const colTypes = ['text', 'text', ...(showLot ? ['text', 'date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
+  // Expiration and removal dates, and the Expired Lots filter, come with Expiration Dates (Odoo product_expiry).
+  const showExpiry = inventoryFeature(db, 'module_product_expiry');
+  const colTypes = ['text', 'text', ...(showLot ? ['text'] : []), ...(showLot && showExpiry ? ['date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
 
   const controls = (
     <div className="control-panel">
       <h1 className="cp-title">{t(leaf?.label || 'Locations')}</h1>
       <button type="button" className={`chip${negativeOnly ? ' active' : ''}`} onClick={() => setNegativeOnly(!negativeOnly)}>{t('Negative Stock')}</button>
-      <button type="button" className={`chip${expiredOnly ? ' active' : ''}`} onClick={() => setExpiredOnly(!expiredOnly)}>{t('Expired Lots')}</button>
+      {showExpiry && <button type="button" className={`chip${expiredOnly ? ' active' : ''}`} onClick={() => setExpiredOnly(!expiredOnly)}>{t('Expired Lots')}</button>}
       <label className="inline-select">
         {t('Group By')}
         <select aria-label={t('Group By')} value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
@@ -314,7 +316,7 @@ export function StockByLocationReport({ leaf }) {
 
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
-      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} limit={limit} more={more} />
+      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} showExpiry={showExpiry} limit={limit} more={more} />
     </ReportPrintView>
   );
 }

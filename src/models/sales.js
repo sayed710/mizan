@@ -693,7 +693,8 @@ export const salesModels = {
           const fields = models['stock.picking']?.fields?.move_ids?.fields ?? {};
           return Object.entries(fields).filter(([k]) => {
             if (k === 'lot_name' || k === 'lot_id') return showLots || hasAny('lot_name', 'lot_id');
-            if (k === 'expiration_date') return showLots || hasAny('expiration_date');
+            // Expiration Dates off: Odoo's move lines have no expiration date (product_expiry adds it).
+            if (k === 'expiration_date') return inventoryFeature(db, 'module_product_expiry') && (showLots || hasAny('expiration_date'));
             if (k === 'package_id' || k === 'result_package_id') return showPkgs || hasAny(k);
             if (k === 'location_id' || k === 'location_dest_id') return showLocs || hasAny(k);
             return true;
@@ -707,7 +708,7 @@ export const salesModels = {
           location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
           location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
           lot_name: { type: 'char', label: 'Lot/Serial Number', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_name && !r?.lot_id },
-          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date },
+          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'module_product_expiry') || (!inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date) },
           package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id },
           result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.result_package_id },
           procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },

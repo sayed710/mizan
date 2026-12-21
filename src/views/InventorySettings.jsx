@@ -70,6 +70,12 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
             onChange={(e) => toggleFeature('group_stock_production_lot', e.target.checked)} />
         </SettingRow>
         {lotsOn && (
+          <SettingRow id="module_product_expiry" label="Expiration Dates" description="Set expiration dates on lots & serial numbers">
+            <input id="module_product_expiry" type="checkbox" checked={inventoryFeature(db, 'module_product_expiry')} disabled={readOnly}
+              onChange={(e) => toggleFeature('module_product_expiry', e.target.checked)} />
+          </SettingRow>
+        )}
+        {lotsOn && (
           <SettingRow id="group_lot_on_delivery_slip" label="Display Lots & Serial Numbers on Delivery Slips" description="Lots & Serial numbers will appear on the delivery slip">
             <input id="group_lot_on_delivery_slip" type="checkbox" checked={inventoryFeature(db, 'group_lot_on_delivery_slip')} disabled={readOnly}
               onChange={(e) => toggleFeature('group_lot_on_delivery_slip', e.target.checked)} />

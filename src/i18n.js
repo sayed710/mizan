@@ -5995,6 +5995,8 @@ const ar = {
   'Track products by lots or unique serial numbers': 'تتبّع المنتجات بأرقام التشغيلة أو الأرقام التسلسلية الفريدة',
   'Display Lots & Serial Numbers on Delivery Slips': 'عرض أرقام التشغيلة والتسلسل في إشعارات التسليم',
   'Lots & Serial numbers will appear on the delivery slip': 'ستظهر أرقام التشغيلة والتسلسل في إشعار التسليم',
+  'Expiration Dates': 'تواريخ انتهاء الصلاحية',
+  'Set expiration dates on lots & serial numbers': 'حدّد تواريخ انتهاء الصلاحية على أرقام التشغيلة والتسلسل',
   'Storage Locations': 'مواقع التخزين',
   'Track product location in your warehouse': 'تتبّع موقع المنتج في مستودعك',
   'Multi-Step Routes': 'مسارات متعددة الخطوات',
