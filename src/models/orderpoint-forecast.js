@@ -14,7 +14,7 @@ import {
 } from './routes.js';
 import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
 import { mainWarehouse } from './warehouse.js';
-import { lineDestination } from './putaway.js';
+import { forecastDestination } from './putaway.js';
 import { orderpointKind, orderpointSupply, rulesFromLocation } from './orderpoint-route.js';
 import { manufactureBom, ruleLeadDays } from './rule-lead-days.js';
 
@@ -167,7 +167,9 @@ function collectPlannedMoves(db, op) {
   const moves = [];
 
   // Every transfer crossing the rule's location counts once, so a routed chain moves the stock at the step that
-  // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt).
+  // really enters or leaves it (the pick of a pick and ship delivery, the storage step of a two-step receipt). An open
+  // step counts where its goods are needed (its forecasted location): a receipt whose storage step is pushed only once
+  // it is done already brings its goods to the stock.
   const isInside = (p, field, locOverride = null) => {
     const loc = locOverride ?? p[field];
     if (loc) return childIds.has(loc);
@@ -181,7 +183,7 @@ function collectPlannedMoves(db, op) {
     if ((p.company_id ?? 1) !== companyId || !['waiting', 'ready'].includes(p.state)) continue;
     for (const m of p.move_ids ?? []) {
       if (m.product_id !== op.product_id) continue;
-      const sign = Number(isInside(p, 'location_dest_id', lineDestination(p, m))) - Number(isInside(p, 'location_id', m.location_id));
+      const sign = Number(isInside(p, 'location_dest_id', forecastDestination(p, m))) - Number(isInside(p, 'location_id', m.location_id));
       if (!sign) continue;
       const qty = lineToStockQty(db, m, prod);
       if (qty) moves.push({ date: planDay(m.date || p.scheduled_date), qty: sign * qty });

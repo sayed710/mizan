@@ -1,7 +1,7 @@
 import { create, read, search, write } from '../orm.js';
 import { locationWarehouseId, transitLocationId } from './stock-location.js';
 import { createChain, ensureWarehouseLocations, warehouseStepPath } from './warehouse.js';
-import { ruleChain } from './rule-steps.js';
+import { ruleChain, stepForecast } from './rule-steps.js';
 import { addDays, today } from './common.js';
 
 export { transitLocationId };
@@ -154,7 +154,7 @@ export function resupplyChain(db, opts = {}) {
 /**
  * The steps of a resupply read from the route's rules (Odoo create_resupply_routes): the need in the supplied
  * warehouse's stock pulls from transit, which pulls from the supplier warehouse's stock; each side's push rules add
- * its other steps. Every step is an internal transfer (transit stock is no company stock). Null when the rules do
+ * its other steps once the step before is done (push-steps.js). Every step is an internal transfer (transit stock is no company stock). Null when the rules do
  * not lead from the supplier's stock through transit.
  */
 function resupplyRuleSpecs(db, route, w, productId, date) {
@@ -166,6 +166,7 @@ function resupplyRuleSpecs(db, route, w, productId, date) {
     return {
       warehouse_id: wh, location_id: step.location_id, location_dest_id: step.location_dest_id, picking_type: 'internal',
       ...(step.picking_type_id ? { picking_type_id: step.picking_type_id } : {}),
+      ...stepForecast(db, step),
       ...(shifted ? { scheduled_date: addDays(date ?? today(), step.offset), date_offset: step.offset } : {}),
     };
   });
@@ -186,7 +187,10 @@ function transitSourceAllowed(db, p, src, dest) {
   }
   if (p.move_orig_picking_id) {
     const orig = read(db, 'stock.picking', p.move_orig_picking_id);
-    const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id);
+    // An open step whose goods are needed in transit (its forecasted location) brings them there through the step its
+    // push rule adds once it is done; the receipt then waits for that step instead (push-steps.js).
+    const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id)
+      || (orig && orig.state !== 'done' && orig.forecasted_location_id === src.id);
     if (!orig || !origDest) return false;
     const dup = (db.records['stock.picking'] ?? []).some(
       (x) => x.id !== p.id && !x.backorder_id && x.move_orig_picking_id === orig.id && x.state !== 'cancel',

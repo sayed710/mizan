@@ -1,9 +1,9 @@
 // The transfers a need creates, read from the stock rules (Odoo 20 stock.rule run / _run_pull / _get_stock_move_values,
-// stock.move _compute_location_dest_id / _action_confirm / _prepare_procurement_values / _push_apply and
-// stock.rule _push_prepare_move_copy_values). A pull rule found for the need location (stock-rules.js getRule) makes
-// the first move; a make-to-order rule asks for the goods at its source location in turn; push rules then carry each
-// move on to the location the goods are needed in. Mizan creates every step of a chain up front (the later ones
-// waiting), so the push rules Odoo applies when a move is done are applied here when the chain is planned.
+// stock.move _compute_location_dest_id / _action_confirm / _prepare_procurement_values). A pull rule found for the need
+// location (stock-rules.js getRule) makes the first move; a make-to-order rule asks for the goods at its source location
+// in turn. Push rules are not applied here: as in Odoo (stock.move _action_done → _push_apply), they create the next step
+// only once a move is done (push-steps.js). A step remembers where the goods are needed (Odoo's forecasted location) so
+// the next step can be pushed there and forecasts count the goods there already.
 import { read } from '../orm.js';
 import { getPushRule, getRule, locationChildOf } from './stock-rule-search.js';
 import { externalLocationId, locationWarehouseId } from './stock-location.js';
@@ -12,6 +12,17 @@ const PULLING = ['pull', 'pull_push'];
 const MAX_STEPS = 20;
 
 const location = (db, id) => (id ? read(db, 'stock.location', id) : null);
+
+/**
+ * A step's forecasted location as a transfer stores it ({ forecasted_location_id } or nothing): where the goods are
+ * needed, kept only while the step's own destination is not already there (Odoo _push_prepare_move_copy_values keeps
+ * forecasted_location_id while location_dest_id is not inside it).
+ */
+export function stepForecast(db, step) {
+  const final = step?.final_id ?? null;
+  if (!final || !step.location_dest_id || step.location_dest_id === final || locationChildOf(db, step.location_dest_id, final)) return {};
+  return { forecasted_location_id: final };
+}
 const typeOf = (db, id) => (id ? read(db, 'stock.picking.type', id) : null);
 
 /**
@@ -25,7 +36,7 @@ export function ruleMoveDest(db, rule, finalId, companyId) {
   return towardsFinal(db, own, finalId, companyId);
 }
 
-function towardsFinal(db, dest, finalId, companyId) {
+export function towardsFinal(db, dest, finalId, companyId) {
   if (!dest || !finalId) return dest ?? null;
   const customer = externalLocationId(db, 'customer', companyId);
   const toTransit = Boolean(customer) && locationChildOf(db, dest, customer) && location(db, finalId)?.usage === 'transit';
@@ -36,14 +47,15 @@ function towardsFinal(db, dest, finalId, companyId) {
 const stepWarehouse = (db, rule, destId) => rule.warehouse_id ?? typeOf(db, rule.picking_type_id)?.warehouse_id ?? locationWarehouseId(db, location(db, destId)) ?? null;
 
 /**
- * The steps that carry a move on (Odoo _push_apply, applied ahead): while the move has not reached `finalId`, the push
+ * The steps push rules would add once each move is done (Odoo _push_apply), only to tell whether the rules bring the
+ * goods where they are needed: while the move has not reached `finalId`, the push
  * rule from its destination adds a step from there to the rule's destination (or to `finalId` once that is inside
  * it), dated the rule's lead time later; an automatic rule (auto = transparent) adds no step and sends the move itself
  * on to the rule's destination.
  */
 function pushSteps(db, productId, first, finalId, values) {
   const steps = [];
-  let current = first;
+  let current = { ...first };
   const seen = new Set([current.location_dest_id]);
   while (current.location_dest_id !== finalId && !locationChildOf(db, finalId, current.location_dest_id) && steps.length < MAX_STEPS) {
     const destLoc = location(db, current.location_dest_id);
@@ -80,14 +92,17 @@ const reaches = (db, steps, finalId) => {
   return Boolean(last) && (last === finalId || locationChildOf(db, finalId, last));
 };
 
+/** Whether `first`, carried on by the push rules once done, brings the goods to `finalId`. */
+const pushedReaches = (db, productId, first, finalId, values) => reaches(db, [first, ...pushSteps(db, productId, first, finalId, values)], finalId);
+
 /**
  * The chain of steps `productId` takes to `needId` (a location), as the rules give it. `values`: { route_ids,
  * package_route_ids, warehouse_id, company_id } for the rule search, `upstream` (default true) to follow a
  * make-to-order rule to its source, and `accept` to keep only some rules. Returns { steps, supply, rule } where steps
- * are { location_id, location_dest_id, picking_type_id, rule_id, warehouse_id, offset (days from the need date),
- * propagate_cancel } in the order goods move, `supply` the buy or manufacture rule the chain starts from (if any),
- * `rule` the rule found for the need and `reached` whether the steps bring the goods to it; null when no rule
- * serves the need.
+ * are the pull moves { location_id, location_dest_id, picking_type_id, rule_id, warehouse_id, offset (days from the
+ * need date), propagate_cancel, final_id (where that move's goods are needed) } in the order goods move, `supply` the
+ * buy or manufacture rule the chain starts from (if any), `rule` the rule found for the need and `reached` whether the
+ * steps, carried on by the push rules once done, bring the goods to it; null when no rule serves the need.
  */
 export function ruleChain(db, productId, needId, values = {}, depth = 0) {
   const company = values.company_id ?? location(db, needId)?.company_id ?? 1;
@@ -98,9 +113,9 @@ export function ruleChain(db, productId, needId, values = {}, depth = 0) {
   const offset = Number(values.offset ?? 0) - Number(rule.delay || 0);
   const dest = ruleMoveDest(db, rule, needId, company);
   const first = { location_id: rule.location_src_id, location_dest_id: dest, picking_type_id: rule.picking_type_id ?? null, rule_id: rule.id,
-    warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? stepWarehouse(db, rule, dest), offset, propagate_cancel: Boolean(rule.propagate_cancel) };
-  const chain = [first, ...pushSteps(db, productId, first, needId, { ...values, company_id: company })];
-  const reached = reaches(db, chain, needId);
+    warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? stepWarehouse(db, rule, dest), offset, propagate_cancel: Boolean(rule.propagate_cancel), final_id: needId };
+  const chain = [first];
+  const reached = pushedReaches(db, productId, first, needId, { ...values, company_id: company });
   if (rule.procure_method !== 'make_to_order' || values.upstream === false || depth >= MAX_STEPS) return { steps: chain, supply: null, rule, reached };
   // Odoo _prepare_procurement_values: the need moves to the rule's source, in the rule's warehouse, or in the supplier
   // warehouse of its route when the source belongs to no warehouse (transit).
@@ -113,9 +128,9 @@ export function ruleChain(db, productId, needId, values = {}, depth = 0) {
 }
 
 /**
- * The receipt chain of an order bought into a warehouse (Odoo purchase _create_picking then _push_apply): the receipt
- * goes from the vendors to the receipt type's destination, then push rules take the goods on to the warehouse stock
- * (or to that destination when it is inside the stock).
+ * The receipt of an order bought into a warehouse (Odoo purchase _create_picking): the receipt goes from the vendors to
+ * the receipt type's destination, its goods needed in the warehouse stock (or in that destination when it is inside the
+ * stock); push rules take them on once it is done (`reached`: whether they would).
  */
 export function receiptChain(db, wh, productId, values = {}) {
   const company = wh.company_id ?? 1;
@@ -125,7 +140,6 @@ export function receiptChain(db, wh, productId, values = {}) {
   const dest = type?.default_location_dest_id ?? wh.lot_stock_id;
   if (!type || !vendors || !dest) return null;
   const finalId = locationChildOf(db, dest, wh.lot_stock_id) ? dest : wh.lot_stock_id;
-  const first = { location_id: vendors, location_dest_id: dest, picking_type_id: type.id, rule_id: null, warehouse_id: wh.id, offset: 0, propagate_cancel: false };
-  const steps = [first, ...pushSteps(db, productId, first, finalId, { ...values, warehouse_id: wh.id, company_id: company })];
-  return { steps, supply: null, rule: null, reached: reaches(db, steps, finalId) };
+  const first = { location_id: vendors, location_dest_id: dest, picking_type_id: type.id, rule_id: null, warehouse_id: wh.id, offset: 0, propagate_cancel: false, final_id: finalId };
+  return { steps: [first], supply: null, rule: null, reached: pushedReaches(db, productId, first, finalId, { ...values, warehouse_id: wh.id, company_id: company }) };
 }

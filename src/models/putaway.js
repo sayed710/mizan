@@ -11,6 +11,15 @@ export function lineDestination(picking, line) {
   return line?.location_dest_id || picking?.location_dest_id || null;
 }
 
+/**
+ * Where a transfer line's goods are counted by forecasts: an open step's forecasted location (where the goods are
+ * needed, which the push rules take them to once it is done), else its destination (Odoo _get_domain_locations_new
+ * reads forecasted_location_id for moves not done yet).
+ */
+export function forecastDestination(picking, line) {
+  return (picking?.state !== 'done' && picking?.forecasted_location_id) || lineDestination(picking, line);
+}
+
 /** Whether `locId` equals `rootId` or is a descendant of `rootId` via `parent_id`. */
 export function isLocationDescendantOrSelf(db, locId, rootId) {
   if (!locId || !rootId) return false;
