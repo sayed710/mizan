@@ -2,9 +2,9 @@
 import { accountInCompany } from './account-company.js';
 import { create, getActiveCompany, postNote, read, search, unlink, write } from '../orm.js';
 import { monthFilters, nextName, promptedAmount, sameCommercialPartner, today, validDate } from './common.js';
-import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, journalItemIdentity, journalId, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
+import { defaultPaymentJournalId, exchangeJournal, installmentSettlementState, invoiceCounterpartAccount, isReconcilableAccount, isNoEntryPayment, journalItemIdentity, journalId, noEntryPaymentAllowed, outstandingAccount, partnerAccount, paymentJournal, paymentName, paymentStatementLines, pendingNoEntryPayments, postEntry, reconciledJournalItems, statementPaymentIds, stornoLine, valueOnlyCurrencyFields } from './ledger.js';
 import { CHARGE_BEARERS, DEFAULT_CHARGE_BEARER } from './sepa.js';
-import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
+import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInbound, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
 import { bankStatementAllocationForRow, bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, rowPartialIds, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
 import { postAnalytic } from './analyticplus.js';
 import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, documentMoney, isCurrencyZero, round, roundCurrency } from '../money.js';
@@ -12,7 +12,7 @@ import { conversionRate, rateAt, toCompany } from './currency.js';
 import { paymentCompanyAmount, settlementCompanyAmount } from './settlement.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
 import { exchangeAccount } from './exchange-account.js';
-import { isLegacyPaymentRelease, isPaymentMatched, unreconcile } from './bank.js';
+import { isLegacyPaymentRelease, isPaymentMatched, noEntryPaymentChanged, noEntryPaymentError, noEntryPaymentWriteError, unreconcile } from './bank.js';
 import { createDocumentPartialLinks, deactivateSettlementPartials, reconcileLedgerItems, unreconcilePartialReconcile } from './glReconcile.js';
 import { shouldBePaid } from './billcontrol.js';
 import { companyFilter, currentCompany, recipientBankCompanyError } from './company.js';
@@ -485,6 +485,7 @@ export function postPayment(db, p) {
       currencyId: currentPayment.currency_id ?? invoice.currency_id ?? companyCurrencyRecord(db, invoice.company_id)?.id,
       withhold: currentPayment.withhold ?? 'payment',
       withholdingLines: currentPayment.withholding_line_ids ?? [],
+      noEntry: true,
       ...(currentPayment.check_number != null ? { checkNumber: currentPayment.check_number } : {}),
       ...(currentPayment.partner_bank_id ? { partnerBankId: currentPayment.partner_bank_id } : {}),
       ...(currentPayment.payment_method_line_id ? { paymentMethodLineId: currentPayment.payment_method_line_id } : {}),
@@ -949,6 +950,7 @@ export function paymentDocuments(db, ids) {
   if (docs.some((d) => d.state !== 'posted')) throw new Error('Only posted invoices and bills can be paid; remove drafts and cancelled documents from the selection');
   if (new Set(docs.map((d) => d.company_id ?? 1)).size > 1) throw new Error('Documents of different companies cannot be paid together');
   if (docs.some((d) => !(residual(d, db) > 0))) throw new Error('Remove fully paid documents from the selection');
+  if (docs.some((d) => pendingNoEntryPayments(db, d).length)) throw new Error('Remove documents whose payments are waiting for the bank from the selection');
   return docs;
 }
 
@@ -1039,6 +1041,21 @@ export function registerPayments(db, ids, values = {}) {
     const whRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingResidual(d, next), 0), leadCurr);
     const netRes = roundCurrency(groupDocs.reduce((s, d) => s + moveWithholdingNetResidual(d, next, residual(d, next)), 0), leadCurr);
     const groupWithhold = values.withhold ?? (whRes > 0 ? (netRes > 0 ? 'withhold_pay' : 'withhold') : 'payment');
+    const noEntryJournal = groupWithhold === 'payment' && restSpecs.length && values.journal_id ? read(next, 'account.journal', values.journal_id) : null;
+    if (noEntryJournal && noEntryPaymentAllowed(next, noEntryJournal, lead.company_id ?? 1, isInbound(lead), values.payment_method_line_id ?? defaultPaymentMethodLineId(next, noEntryJournal.id, isInbound(lead) ? 'inbound' : 'outbound'))) {
+      // Without an outstanding account one payment cannot be split over documents: each document gets its own.
+      if (amountMismatch(requestedAmount ?? totalCashAmount, totalCashAmount)) throw new Error('Register a partial payment without a journal entry one document at a time');
+      for (const spec of invSpecs) {
+        const doc = read(next, 'account.move', spec.id);
+        next = registerPayment(next, doc, {
+          amount: String(spec.cash), date: values.date, journal_id: values.journal_id, currency_id: doc.currency_id ?? undefined,
+          partner_bank_id: values.partner_bank_id ?? null, payment_method_line_id: values.payment_method_line_id,
+          settleAmount: spec.cash, excessAmount: 0, withhold: 'payment', withholding_line_ids: [],
+          ...(values.memo ? { memo: values.memo } : {}),
+        }).db;
+      }
+      continue;
+    }
     const defaultWithholdAmt = groupWithhold === 'withhold' ? whRes : null;
     const amount = requestedAmount ?? (defaultWithholdAmt > 0 ? defaultWithholdAmt : totalCashAmount);
     const partial = amount < totalCashAmount;
@@ -1238,6 +1255,7 @@ export function reverseWriteoff(db, invoiceId, moveId, date, { lineIndex = null 
  * again, cash-basis taxes included. Payments made by a bank reconciliation stay, since the bank line still matches them.
  */
 export function reversePayment(db, p, date = today(), options = {}) {
+  if (isNoEntryPayment(p)) throw new Error('A payment without a journal entry has nothing to reverse; reset it to draft or cancel it');
   if (!p || p.state !== 'posted' || !p.move_id) throw new Error('Only posted payments can be reversed');
   if (p.return_id || p.is_tax_payment) throw new Error('Tax return payments cannot be reversed independently');
 
@@ -1928,6 +1946,7 @@ const DISPLAY_STATES = [['draft', 'Draft'], ['posted', 'Paid'], ['reconciled', '
 
 /** True when a posted payment's counterpart/writeoff reconcilable items have zero residual (Odoo 20 `is_reconciled`). */
 export function isPaymentReconciled(db, payment) {
+  if (isNoEntryPayment(payment)) return Boolean(db) && isPaymentMatched(db, payment);
   if (!db || !payment || payment.state !== 'posted' || !payment.move_id) return false;
   const move = read(db, 'account.move', payment.move_id);
   if (!move || move.state !== 'posted') return false;
@@ -2404,6 +2423,11 @@ export const payModels = {
           return 'Accounting-defining fields of a posted transfer cannot be modified';
         }
       }
+      if (isNoEntryPayment(before) && after.state === 'posted' && noEntryPaymentChanged(before, after) && isPaymentMatched(db, before)) {
+        return 'A payment matched with the bank cannot be changed';
+      }
+      const noEntryErr = noEntryPaymentWriteError(db, before, after);
+      if (noEntryErr) return noEntryErr;
       const lockErr = datedLockGuard([
         'name', 'amount', 'currency_id', 'date', 'state', 'partner_id', 'partner_bank_id',
         'partner_type', 'journal_id', 'payment_method_line_id', 'move_id', 'destination_move_id', 'destination_journal_id',
@@ -2430,7 +2454,7 @@ export const payModels = {
     },
     invariant: (db, after, before, stored) => after.is_internal_transfer
       ? internalTransferInvariant(db, after)
-      : paymentInvariant(db, after, before, stored),
+      : paymentInvariant(db, after, before, stored) ?? (isNoEntryPayment(after) ? noEntryPaymentError(db, after, before) : null),
     fields: {
       name: { type: 'char', label: 'Number', readonly: true, tracking: true },
       payment_type: { type: 'selection', label: 'Payment Type', tracking: true, widget: 'radio', options: [['outbound', 'Send'], ['inbound', 'Receive']] },
@@ -2772,7 +2796,7 @@ export const payModels = {
             return { db: applyPaymentCredit(db, r.id, values.invoice_id, values.date) };
           },
         },
-        { label: 'Reverse', when: (r) => r.state === 'posted', run: (db, r) => ({ db: reversePayment(db, read(db, 'account.payment', r.id)) }) },
+        { label: 'Reverse', when: (r) => r.state === 'posted' && Boolean(r.move_id), run: (db, r) => ({ db: reversePayment(db, read(db, 'account.payment', r.id)) }) },
         {
           label: 'Mark as Sent',
           when: (r, db) => isPaidUnmatched(db, r) && !r.is_sent && paymentMethodCode(db, r) === 'manual',

@@ -19,6 +19,7 @@ const patterns = {
   'Configure the {1} sequence prefix on the selected journal': 'حدّد بادئة تسلسل {1*} على دفتر اليومية المحدد',
   'Configure a positive next {1} sequence number on the selected journal': 'حدّد رقماً تالياً موجباً لتسلسل {1*} على دفتر اليومية المحدد',
   'Configure the inter-company purchase journal for {1}': 'حدّد دفتر يومية المشتريات بين الشركات للشركة {1}',
+  'Payment {1} of {2} registered without a journal entry': 'تم تسجيل الدفعة {1} بقيمة {2} بلا قيد يومية',
   'Configure the default payable account for {1}': 'حدّد حساب الدائنين الافتراضي للشركة {1}',
   'Configure a product for line "{1}"': 'حدّد منتجاً للبند "{1}"',
   'Unable to cancel purchase order(s): {1}. You must first unlock them.': 'تعذّر إلغاء أمر (أوامر) الشراء: {1}. يجب إلغاء قفلها أولاً.',

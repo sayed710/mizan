@@ -30,7 +30,7 @@ import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, noEntryPaymentAllowed, noEntryPaymentsOf, pendingNoEntryPayments, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
@@ -670,6 +670,8 @@ export const paymentState = (r, db) => {
   // Without a resolvable currency the open amount is unknown; say so rather than guess paid or partial.
   if (res == null) return 'unavailable';
   if (res === 0) return 'paid';
+  // Odoo 20: payments that booked no entry wait for the bank match; the amount due stays until then.
+  if (db && pendingNoEntryPayments(db, r).length) return 'in_payment';
   return (Number(r.amount_paid) || 0) > 0 ? 'partial' : 'not_paid';
 };
 
@@ -821,6 +823,7 @@ export function paymentGuard(db, before, after, ctx) {
   if (leavesPosted && isInvoice(before) && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
     return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
   }
+  if (leavesPosted && isInvoice(before) && noEntryPaymentsOf(db, before.id).length) return 'Cancel or reset the payments registered without a journal entry before resetting or cancelling this document';
   if (leavesPosted && !isInvoice(before) && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
   // The books of a settlement entry are fixed once an invoice records it as a payment.
   if (before && ['fx_payment_move_id', 'fx_invoice_id'].some((k) => (before[k] ?? null) !== (after[k] ?? null))) return 'Exchange entry linkage cannot be changed';
@@ -1764,7 +1767,7 @@ export function invoiceCurrencyAmount(db, r, amount, date = today(), currencyId 
  * Record a payment: bank entry against receivable/payable, paid amount on the invoice, and a posted
  * payment record (or `paymentId`, an existing draft payment, gets posted with that entry).
  */
-export function payMove(db, id, amount, date = today(), { paymentId, journalId: payJournal, statementLineId, directBank = false, liquidityAccountId = null, checkNumber, memo, currencyId, paymentAmount, partnerBankId, paymentMethodLineId, settleAmount = null, excessAmount = null, withhold = undefined, withholdingLines = undefined } = {}) {
+export function payMove(db, id, amount, date = today(), { paymentId, journalId: payJournal, statementLineId, directBank = false, liquidityAccountId = null, checkNumber, memo, currencyId, paymentAmount, partnerBankId, paymentMethodLineId, settleAmount = null, excessAmount = null, withhold = undefined, withholdingLines = undefined, noEntry = false } = {}) {
   const r = read(db, 'account.move', id);
   if (!Number.isFinite(Number(amount))) throw new Error('Payment amount must be finite');
   if (r?.state !== 'posted' || !isInvoice(r)) throw new Error('Only posted invoices and bills can be paid');
@@ -1835,6 +1838,18 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
       ?? (via.id === payDefaults.journal_id
         ? payDefaults.payment_method_line_id
         : partnerPaymentMethodDefaults(db, r.partner_id, sale ? 'inbound' : 'outbound', companyId, { journalId: via.id }).payment_method_line_id));
+  // Odoo 20: no outstanding account means no entry; the payment waits for the bank match of the document.
+  if (noEntry && !withholdOnly && !directBank && !liquidityAccountId && !statementLineId
+    && effectiveWithhold === 'payment' && !rawWhLines.length && noEntryPaymentAllowed(db, journal, companyId, sale, methodLineId)) {
+    if (excess > 0) throw new Error('A payment without a journal entry cannot exceed the amount due');
+    if (pendingNoEntryPayments(db, r).length) throw new Error('Match the payments of this document with the bank, or cancel them, before registering another');
+    const enteredTotal = isForeignPayment ? roundCurrency(payAmount, payCurr) : value;
+    const draftName = paymentId ? read(db, 'account.payment', paymentId)?.name : null;
+    const noEntryName = draftName && draftName !== '/' ? draftName : nextName(db, 'account.payment', `P${journal.code}/${date.slice(0, 4)}/`);
+    const record = { state: 'posted', company_id: companyId, currency_id: isForeignPayment ? payCurrId : (r.currency_id ?? null), move_id: null, outstanding_account_id: null, journal_id: via.id, ...(methodLineId ? { payment_method_line_id: methodLineId } : {}), invoice_id: r.id, partner_id: r.partner_id, amount: enteredTotal, unapplied: 0, date, payment_type: sale ? 'inbound' : 'outbound', partner_type: isPurchase(r) ? 'supplier' : 'customer', memo: memo !== undefined ? memo : (r.name || ''), withhold: 'payment', withholding_line_ids: [], name: noEntryName, ...(checkNumber != null ? { check_number: checkNumber } : {}), ...(recipientBankId ? { partner_bank_id: recipientBankId } : {}) };
+    const saved = paymentId ? write(db, 'account.payment', paymentId, record) : create(db, 'account.payment', record).db;
+    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${money(enteredTotal)} registered without a journal entry`);
+  }
   const outstanding = withholdOnly || directBank || liquidityAccountId ? null : outstandingAccount(db, journal, companyId, sale, methodLineId);
   const liquidity = withholdOnly ? null : (liquidityAccountId ?? outstanding ?? via.accountId);
   const allocatedPay = isForeignPayment ? paymentCurrencyAmount(db, r, value, date, payCurrId) : value;
@@ -2593,6 +2608,7 @@ export function payWithDiscount(db, id, amount, date = today(), options = {}) {
     ...(opts.excessAmount != null ? { excessAmount: opts.excessAmount } : {}),
     ...(opts.withhold !== undefined ? { withhold: opts.withhold } : {}),
     ...(opts.withholdingLines !== undefined ? { withholdingLines: opts.withholdingLines } : {}),
+    ...(opts.noEntry ? { noEntry: true } : {}),
   });
   if (!(discount > 0)) return paid;
   return bookEarlyDiscount(paid, id, discount, date);
@@ -2645,6 +2661,7 @@ function registerPayment(db, r, values = {}) {
     paymentMethodLineId: values.payment_method_line_id,
     withhold: effectiveWithhold,
     withholdingLines,
+    noEntry: true,
     ...(values.settleAmount != null ? { settleAmount: values.settleAmount } : {}),
     ...(values.excessAmount != null ? { excessAmount: values.excessAmount } : {}),
   });
@@ -7342,7 +7359,14 @@ export const accountingModels = {
         type: 'selection',
         label: 'Payment Status',
         compute: paymentState,
-        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
+        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['in_payment', 'In Payment'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
+      },
+      matched_payment_ids: {
+        type: 'many2many',
+        relation: 'account.payment',
+        label: 'Matched Payments',
+        readonly: true,
+        compute: (r, db) => (db ? noEntryPaymentsOf(db, r.id).map((p) => p.id) : []),
       },
       status_in_payment: {
         type: 'selection',
@@ -7713,7 +7737,7 @@ export const accountingModels = {
         // Server-only: Claude reads an uploaded bill (image/PDF) into this draft.
         { label: 'Digitize Document', upload: 'image/*,application/pdf', server: '/api/integrations/digitize', requires: 'ai', when: (r, db) => r.state === 'draft' && r.move_type === 'in_invoice' && (db ? read(db, 'res.company', r.company_id ?? 1)?.extract_in_invoice_digitalization_mode : null) !== 'no_send' },
         {
-          label: 'Register Payment', primary: true, when: (r) => r.state === 'posted' && isInvoice(r) && paymentState(r) !== 'paid',
+          label: 'Register Payment', primary: true, when: (r, db) => r.state === 'posted' && isInvoice(r) && !['paid', 'in_payment'].includes(paymentState(r, db)),
           wizard: (db, r) => {
             const initialDate = today();
             const initialCurrId = r.currency_id ?? companyCurrencyRecord(db, r.company_id)?.id;
@@ -8102,7 +8126,7 @@ export const accountingModels = {
         { label: 'Cancel Entry', when: (r) => r.move_type === 'entry' && r.state === 'draft' && Boolean(r.id) && !r.inalterable_hash, run: cancelMove },
         { label: 'Cancel', when: (r) => r.state === 'draft' && !r.inalterable_hash, visible: (r) => isInvoice(r), run: cancelMove },
       ],
-      ribbon: (r) => (r.state === 'cancel' ? 'Cancelled' : paymentState(r) === 'paid' ? 'Paid' : paymentState(r) === 'partial' ? 'Partial' : null),
+      ribbon: (r, db) => (r.state === 'cancel' ? 'Cancelled' : ({ paid: 'Paid', partial: 'Partial', in_payment: 'In Payment' })[paymentState(r, db)] ?? null),
       subtitle: (r, db) => moveDocumentBaseTitle(r, db),
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables or vendor bill duplicates.
