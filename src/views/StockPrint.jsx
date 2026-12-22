@@ -68,7 +68,7 @@ function DeliverySlip({ db, picking, company }) {
   const byPackage = slip.packages.some(Boolean);
   const row = (r, i) => (
     <tr key={`${r.product_id}-${i}`}>
-      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}</td>
+      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}{r.note && <div className="paper-note">{r.note}</div>}</td>
       {slip.showLot ? <td><bdi>{r.lot}</bdi></td> : <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>}
       <td className="num"><Qty db={db} value={r.delivered} uom={r.uom} /></td>
     </tr>
@@ -135,7 +135,7 @@ function Operations({ db, picking, company }) {
           <tbody>
             {ops.products.map((p) => (
               <Fragment key={p.product_id}>
-                <tr><td><b>{p.product}</b></td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
+                <tr><td><b>{p.product}</b>{p.note && <div className="paper-note">{p.note}</div>}</td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
                 {p.details.map((l, i) => (
                   <tr key={i} className="paper-detail"><td><bdi>{l.lot}</bdi></td>{cells(l, false)}{ops.showBarcode && <td>{l.lot && <Barcode value={l.lot} height={32} />}</td>}</tr>
                 ))}
@@ -206,7 +206,7 @@ function BatchTransfer({ db, batch, company }) {
                 <tr className="paper-group"><td colSpan={columns}><div>{t('From')}: <b><bdi>{g.from}</bdi></b></div><div>{t('To')}: <b><bdi>{g.to}</bdi></b></div></td></tr>
                 {g.lines.map((l, i) => (
                   <tr key={i}>
-                    <td>{l.product}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
+                    <td>{l.product}{l.note && <div className="paper-note">{l.note}</div>}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
                     {data.showLot && <td>{l.lot && <Barcode value={l.lot} height={32} text />}</td>}
                     {data.showBarcode && <td>{l.barcode && <Barcode value={l.barcode} height={32} text />}</td>}
                     {data.showPackage && <td><bdi>{[l.fromPackage, l.toPackage].filter(Boolean).join(' → ')}</bdi></td>}

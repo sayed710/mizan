@@ -3,7 +3,7 @@
 // document-serialization-approach). Signing and submission need the taxpayer's token and API credentials.
 import { read, write } from '../orm.js';
 import { allocateCents, findCompanyCurrencyRecord, documentCurrency } from '../money.js';
-import { commercialPartnerId, companyRoundingMethod, today, validDate } from './common.js';
+import { commercialPartnerId, companyRoundingMethod, validDate } from './common.js';
 import { countryIdFor } from './country.js';
 import { documentCompany } from './company.js';
 import { invoiceCurrencyRate, invoiceTaxGroups, rawInvoiceTotalDoc } from './ledger.js';
@@ -604,7 +604,8 @@ export function buildEta(db, move, { etaEnv = null } = {}) {
     mixed: postedMixedFactor(db, move),
   };
   if (!validDate(move.invoice_date)) errors.push('Set the invoice date');
-  else if (move.invoice_date > today()) errors.push('ETA does not accept invoices dated in the future');
+  // The issue time is sent as midnight UTC, so a document dated today is still early in the first hours after local midnight.
+  else if (move.invoice_date > new Date().toISOString().slice(0, 10)) errors.push('ETA does not accept invoices dated in the future');
   const references = [];
   let accepted = null;
   if (move.move_type === 'out_refund') {
