@@ -255,7 +255,8 @@ const orderButton = (ctx, id, label, input) => {
   ctx.db = model.form.buttons.find((b) => b.label === label).run(ctx.db, read(ctx.db, 'sale.order', id), input).db;
 };
 
-test('ETA 24b: an advance made from a sales order keeps the order product for ETA, on the invoice, its credit note and the final invoice', () => {
+test('ETA 24b: an advance made from a sales order keeps the order product for ETA, on the invoice, its credit note and the final invoice', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-10T12:00:00Z') });
   const ctx = egSetup();
   const line = models['sale.order'].fields.order_line.onchange({ product_id: ctx.product, qty: 10, price_unit: 100, tax_ids: [ctx.tax('sale', 'VAT 14%')] }, 'tax_ids', ctx.db, { company_id: ctx.co });
   const order = create(ctx.db, 'sale.order', { partner_id: ctx.buyer, company_id: ctx.co, order_line: [line] });
