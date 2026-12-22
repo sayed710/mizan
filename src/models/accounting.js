@@ -44,7 +44,7 @@ import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } f
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { availableDistribution, checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
-import { allocateCents, companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
+import { allocateCents, companyCurrencyRecord, documentCurrency, documentMoney, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
 import { hasMultiCurrency } from './money.js';
 import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
@@ -760,7 +760,6 @@ export const statusInPayment = (r, db) => {
   if (db && ['exception', 'no'].includes(shouldBePaid(db, r))) return 'blocked';
   return payState;
 };
-const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 /** Ids of the entries that settle invoices (payments, early-payment discounts, and reconciliation exchange entries). */
 export const settlingEntries = (db) => {
@@ -1486,7 +1485,7 @@ function creditCheck(db, note) {
   const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));
   if (!(total(note, db) > 0)) throw new Error('A credit note must have a positive total');
   const credited = creditNotesOf(db, invoice.id, note.id).filter((m) => m.state === 'posted').reduce((s, m) => s + total(m, db), 0);
-  if (docRound(credited + total(note, db)) > docRound(total(invoice, db))) throw new Error(`Credit notes would exceed ${invoice.name}: ${money(docRound(total(invoice, db) - credited))} is left to credit`);
+  if (docRound(credited + total(note, db)) > docRound(total(invoice, db))) throw new Error(`Credit notes would exceed ${invoice.name}: ${documentMoney(db, invoice, docRound(total(invoice, db) - credited))} is left to credit`);
 }
 
 /** Apply an open credit note (reversed_entry_id-linked or standalone) against an open invoice or bill. */
@@ -1570,7 +1569,7 @@ export function applyCreditNote(db, noteId, invoiceId, date = null, amount = nul
     partialReconcileId: linked.partialIds[0],
     partialReconcileIds: linked.partialIds,
   }).db;
-  return postNote(next, 'account.move', invoice.id, `${money(value)} settled by credit note ${note.name}`);
+  return postNote(next, 'account.move', invoice.id, `${documentMoney(next, invoice, value)} settled by credit note ${note.name}`);
 }
 
 /**
@@ -1851,7 +1850,7 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
     const noEntryName = draftName && draftName !== '/' ? draftName : nextName(db, 'account.payment', `P${journal.code}/${date.slice(0, 4)}/`);
     const record = { state: 'posted', company_id: companyId, currency_id: isForeignPayment ? payCurrId : (r.currency_id ?? null), move_id: null, outstanding_account_id: null, journal_id: via.id, ...(methodLineId ? { payment_method_line_id: methodLineId } : {}), invoice_id: r.id, partner_id: r.partner_id, amount: enteredTotal, unapplied: 0, date, payment_type: sale ? 'inbound' : 'outbound', partner_type: isPurchase(r) ? 'supplier' : 'customer', memo: memo !== undefined ? memo : (r.name || ''), withhold: 'payment', withholding_line_ids: [], name: noEntryName, ...(checkNumber != null ? { check_number: checkNumber } : {}), ...(recipientBankId ? { partner_bank_id: recipientBankId } : {}) };
     const saved = paymentId ? write(db, 'account.payment', paymentId, record) : create(db, 'account.payment', record).db;
-    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${money(enteredTotal)} registered without a journal entry`);
+    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${documentMoney(db, record, enteredTotal)} registered without a journal entry`);
   }
   const outstanding = withholdOnly || directBank || liquidityAccountId ? null : outstandingAccount(db, journal, companyId, sale, methodLineId);
   const liquidity = withholdOnly ? null : (liquidityAccountId ?? outstanding ?? via.accountId);
@@ -1962,9 +1961,9 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
     partialReconcileId: linked.partialIds[0],
     partialReconcileIds: linked.partialIds,
     final,
-    note: `Payment of ${money(value)} registered`,
+    note: `Payment of ${documentMoney(linked.db, r, value)} registered`,
   }).db;
-  return excess > 0 ? postNote(next, 'account.move', id, `${money(excess)} paid above the amount due kept as an outstanding credit`) : next;
+  return excess > 0 ? postNote(next, 'account.move', id, `${documentMoney(next, r, excess)} paid above the amount due kept as an outstanding credit`) : next;
 }
 
 /**
@@ -2573,7 +2572,7 @@ export function bookEarlyDiscount(db, id, discount, date = today(), paymentMoveI
     partialReconcileIds: linked.partialIds,
     discount: true,
     releaseCashBasisTaxes: false,
-    note: `Early payment discount of ${money(discount)} applied`,
+    note: `Early payment discount of ${documentMoney(linked.db, after, discount)} applied`,
   }).db;
 }
 
