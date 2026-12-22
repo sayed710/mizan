@@ -123,6 +123,9 @@ export function documentCurrency(db, record) {
   return companyCurrencyRecord(db, record?.company_id ?? null);
 }
 
+/** An amount of `record` as text in its own currency, for notes and messages. */
+export const documentMoney = (db, record, amount) => formatCurrency(amount, documentCurrency(db, record));
+
 /** Resolve the currency printed on a check from explicit payment, invoice, or company configuration. */
 export function checkPaymentCurrency(db, payment, invoice) {
   if (payment?.currency_id) return (db?.records?.['res.currency'] ?? []).find((c) => c.id === payment.currency_id) ?? null;
