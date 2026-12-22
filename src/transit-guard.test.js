@@ -83,7 +83,7 @@ test('a resupply route works only for a warehouse listed under Resupply From', (
 
 test('the information window lists the source chosen on the rule even when the product has no route', () => {
   const e = inTransit(5);
-  const op = create(e.db, 'stock.warehouse.orderpoint', { product_id: e.p, warehouse_id: e.w, location_id: read(e.db, 'stock.warehouse', e.w).lot_stock_id, product_min_qty: 40, product_max_qty: 40, route_id: 'resupply', resupply_route_id: e.route.id });
+  const op = create(e.db, 'stock.warehouse.orderpoint', { product_id: e.p, warehouse_id: e.w, location_id: read(e.db, 'stock.warehouse', e.w).lot_stock_id, product_min_qty: 40, product_max_qty: 40, route_id: e.route.id});
   assert.deepEqual(resupplyOptions(op.db, op.id).map((o) => o.route_id), [e.route.id]);
 });
 

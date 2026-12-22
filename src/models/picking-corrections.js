@@ -319,8 +319,8 @@ function correctionButtons(baseButtons) {
     if (b.label === 'Validate') return { ...b, run: validateReturnAware(b.run) };
     if (b.label !== 'Return') return b;
     return {
-      label: 'Return', when: (r) => r?.state === 'done' && !r.return_of,
-      unavailable: (r) => (r?.return_of ? 'A return cannot be returned; create a new transfer instead' : null),
+      // A done return is returned like any done transfer, within what it moved (Odoo 20 `_create_return`).
+      label: 'Return', when: (r) => r?.state === 'done',
       run: (db, r) => { const out = openReturnPicking(db, r); return { db: out.db, go: `#/inventory/transfers/${out.id}` }; },
     };
   });

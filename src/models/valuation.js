@@ -12,6 +12,7 @@ import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { lineDestination } from './putaway.js';
+import { toCustomer } from './return-chain.js';
 import {
   correctLotValuatedMethodChange, lotValuatedSwitchGuard as lotSwitchGuard,
   openingLotPlans, resolveLotId, revalueLotCostChange as revalueLotCost, revalueLotValuatedProduct,
@@ -147,9 +148,10 @@ function valuationAccounts(db, p, company) {
 export function returnSourceLayers(db, layer, sourceDb = db) {
   const picking = layer?.picking_id && read(db, 'stock.picking', layer.picking_id);
   const original = picking?.return_of && read(sourceDb, 'stock.picking', picking.return_of);
-  const sourcePicking = original?.picking_type === 'outgoing' && original.sale_id
+  // The delivery a customer return reverses may itself be a return of a customer return (return-chain.js).
+  const sourcePicking = original && toCustomer(sourceDb, original) && original.sale_id
     ? original
-    : (!picking?.return_of && picking?.picking_type === 'outgoing' && picking.sale_id ? picking : null);
+    : (toCustomer(sourceDb, picking) && picking.sale_id ? picking : null);
   if (layer?.kind !== 'in' || !sourcePicking) return [];
   const company = layer.company_id ?? 1;
   return (sourceDb.records['stock.valuation.layer'] ?? []).filter((source) => source.picking_id === sourcePicking.id
@@ -187,8 +189,8 @@ export function postValuation(db, layerId, counterpartRole) {
   const defaultOutRole = productProperty(db, p, 'property_stock_account_output_categ_id', compId) ? 'output' : 'cogs';
   const picking = l.picking_id && read(db, 'stock.picking', l.picking_id);
   const original = picking?.return_of && read(db, 'stock.picking', picking.return_of);
-  const customerFlow = (picking?.picking_type === 'outgoing' && !picking.return_of && picking.sale_id)
-    || (l.kind === 'in' && original?.picking_type === 'outgoing' && original.sale_id);
+  const customerFlow = (toCustomer(db, picking) && picking.sale_id)
+    || (l.kind === 'in' && original && toCustomer(db, original) && original.sale_id);
   const angloSaxon = customerFlow && read(db, 'res.company', compId)?.anglo_saxon_accounting;
   if (isPeriodicValuation(db, p, compId) || (!l.value && !diff)) return db;
   // A customer return reverses the counterpart actually booked by its original delivery.
