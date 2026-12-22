@@ -199,7 +199,8 @@ export function ActionView({ leaf, base, params }) {
   const filtered = search.terms.length
     ? baseRecords.filter((r) => matches(db, model, r, search.terms, searchFields, listFields))
     : baseRecords;
-  const records = def.sort ? [...filtered].sort(def.sort) : filtered;
+  const order = leaf.sort ?? def.sort;
+  const records = order ? [...filtered].sort(order) : filtered;
   // The "how to start" help belongs to a truly empty list, not to a search or filter that matched nothing.
   const narrowed = search.terms.length > 0 || search.filters.length > 0 || search.archived;
 
@@ -219,7 +220,7 @@ export function ActionView({ leaf, base, params }) {
   };
   const user = getUser();
   // A model only administrators may write (its guard refuses every other user) offers them no write control.
-  const canWrite = canWriteModel(user, model, { server: isServer() }) && !def.readonly;
+  const canWrite = canWriteModel(user, model, { server: isServer() }) && !def.readonly && !leaf.readonly;
   const canCreate = canWrite && (!isServer() || !user || user.isAdmin || !user.apps?.length
     || (writableModelsForApps(user.apps).has(model) && !readOnlyForApps(user.apps)?.has(model)));
   const replenishDone = useRef(null);
