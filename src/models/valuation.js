@@ -301,8 +301,10 @@ function vacuumNegativeStock(db, incoming) {
 /**
  * Receive and increase stock. Standard costing always values at the standard price and books the gap to the
  * actual cost (purchase price, production cost, refund cost) as a variance, so the standard never drifts.
+ * `pickingLine` is the index of the transfer line that moved the goods in `stock.picking.move_ids`, kept on the layer
+ * as `picking_line` so each line reads back its own value (Odoo's layer `stock_move_id`).
  */
-export function receive(db, productId, qty, unitCost, { date = today(), reference = '', counterpart, counterpart_role, pickingId, stockLine, company_id, lot_id, lot_name } = {}) {
+export function receive(db, productId, qty, unitCost, { date = today(), reference = '', counterpart, counterpart_role, pickingId, pickingLine, stockLine, company_id, lot_id, lot_name } = {}) {
   nonnegative(qty, 'Quantity');
   nonnegative(unitCost, 'Unit cost');
   if (!qty) throw new Error('Receive a positive quantity');
@@ -371,7 +373,7 @@ export function receive(db, productId, qty, unitCost, { date = today(), referenc
   next = moveStock(next, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], 1);
   next = addLayer(next, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Receipt',
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
-    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
+    price_difference: standard ? totalEffectiveValue - value : 0, kind: 'in', counterpart, picking_id: pickingId, picking_line: pickingLine, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
   return settleCost(next, productId, lotId, compId, method);
 }
 
@@ -459,7 +461,7 @@ function consumeBeyondStock(db, { available, onHand, remainingValue, stdCost, qt
 const shortfall = (used) => (used.shortQty > 1e-8 ? { remaining_qty: -used.shortQty, remaining_value: -used.shortValue } : {});
 
 /** Deliver at FIFO/average/standard cost; a delivery beyond the stock on hand leaves the shortfall open on its layer (Odoo 20 negative stock). */
-export function deliver(db, productId, qty, { date = today(), reference = '', counterpart, counterpart_role, pickingId, stockLine, company_id, lot_id, lot_name } = {}) {
+export function deliver(db, productId, qty, { date = today(), reference = '', counterpart, counterpart_role, pickingId, pickingLine, stockLine, company_id, lot_id, lot_name } = {}) {
   nonnegative(qty, 'Quantity');
   if (!qty) throw new Error('Deliver a positive quantity');
   const compId = company_id ?? stockLine?.company_id ?? companyOf(db);
@@ -472,7 +474,7 @@ export function deliver(db, productId, qty, { date = today(), reference = '', co
   const value = used.value;
   const stocked = moveStock(used.db, [{ ...stockLine, ...(lotId != null ? { lot_id: lotId } : {}), product_id: productId, qty, company_id: compId }], -1);
   let out = addLayer(stocked, { product_id: productId, ...(lotId != null ? { lot_id: lotId } : {}), date, reference, description: reference || 'Delivery',
-    quantity: -qty, unit_cost: value / qty, value: -value, ...shortfall(used), kind: 'out', counterpart, picking_id: pickingId, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
+    quantity: -qty, unit_cost: value / qty, value: -value, ...shortfall(used), kind: 'out', counterpart, picking_id: pickingId, picking_line: pickingLine, so_line: stockLine?.so_line, location_id: stockLine?.location_id ?? undefined, company_id: compId }, counterpart_role);
   out = settleCost(out, productId, lotId, compId, method);
   return { db: out, value };
 }
